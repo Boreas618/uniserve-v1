@@ -208,6 +208,34 @@ impl Store {
             .read_events(|table| table.after(after).take(limit).cloned().collect())
     }
 
+    /// The id of the last appended event, which changes with each append: what a subscription
+    /// to the events waits on between two batches.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.core.appended()
+    }
+
+    /// Where a subscription that resumes after the event `after` (`Last-Event-ID`) reads from:
+    /// after it when this store issued it; else, for an id another image of the daemon issued or
+    /// none at all, from the oldest event the store keeps (0).
+    pub fn position(&self, after: u64) -> u64 {
+        self.core.read_events(|table| table.position(after))
+    }
+
+    /// The next batch of a subscription to the events of the kinds `kinds` (every kind when
+    /// empty): the events appended after `after`, at most `limit` of them, oldest first. `None`
+    /// when none was appended after `after`.
+    pub fn batch_after(&self, kinds: &[String], after: u64, limit: usize) -> Option<Batch> {
+        let events = self.events_after(after, limit.max(1));
+        let last = events.last()?.id;
+        let events: Vec<Event> = events
+            .into_iter()
+            .filter(|event| kinds.is_empty() || kinds.iter().any(|k| k == event.kind.as_str()))
+            .collect();
+        let rows = (!events.is_empty()).then(|| Self::encode_event_rows(events, kinds));
+
+        Some(Batch { last, rows })
+    }
+
     /// Serializes a compact Prometheus snapshot of `stats` with one pre-folded row per
     /// `(name, labels)` series in O(series) time, avoiding scanning historical time buckets
     /// on `/metrics` scrapes while matching `packages/telemetry`'s JSON schema identically.
@@ -305,6 +333,16 @@ impl Store {
             .collect();
         serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec())
     }
+}
+
+/// One batch of the events a subscription reads ([`Store::batch_after`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Batch {
+    /// The id of the batch's last event, whatever its kind: the next batch reads after it.
+    pub last: u64,
+    /// The JSON rows of the batch's events of the subscription's kinds, as
+    /// [`Store::events_snapshot_json`] writes them; `None` when none is of them.
+    pub rows: Option<Vec<u8>>,
 }
 
 #[derive(Serialize)]

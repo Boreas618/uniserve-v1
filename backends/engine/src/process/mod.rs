@@ -603,6 +603,59 @@ fn install_term_signal(inbox: Sender<Input>) -> Option<TermSignalGuard> {
     Some(TermSignalGuard { write_fd })
 }
 
+/// What the daemon is handed for the subscription `request`, which the handler at `key` accepted
+/// from the connection's first `consumed` bytes: the subscription's head, which the daemon writes
+/// at once, and the subscription it notifies of each batch of events (`Notify`). On a connection
+/// agreed on a version of the engine interface before subscriptions (`proto::SUBSCRIPTIONS`),
+/// whose daemon notifies none, the request is answered `501`.
+fn subscribed(
+    consumed: usize,
+    key: String,
+    request: evoserve::request::Request,
+    agreed: proto::Version,
+) -> Result<wire::HandledBytes> {
+    let consumed = u64::try_from(consumed).unwrap_or(u64::MAX);
+    if agreed.0 < proto::SUBSCRIPTIONS {
+        return Ok(wire::HandledBytes {
+            need_more: false,
+            consumed,
+            response: handlers::http_error_response(
+                501,
+                "unsupported_action",
+                "this deployment's daemon does not stream events",
+                false,
+            ),
+            close_after: false,
+            compute: None,
+            subscription: None,
+        });
+    }
+    let Some(evoserve::request::Action::Subscribe { head, after, kinds }) = request.action() else {
+        bail!("a subscription's request asks no subscription");
+    };
+    let (head, after, kinds) = (head.clone(), *after, kinds.clone());
+
+    // The head is written once, now: the notifications carry the request without it.
+    let session = handlers::Subscription {
+        key,
+        request: request.accepted(),
+    };
+    let session = service::msgpack::encode(&session)
+        .map_err(|err| anyhow::anyhow!("encoding a subscription: {err}"))?;
+    Ok(wire::HandledBytes {
+        need_more: false,
+        consumed,
+        response: head,
+        close_after: false,
+        compute: None,
+        subscription: Some(wire::Subscription {
+            session,
+            after,
+            kinds,
+        }),
+    })
+}
+
 /// Refuses a launch that states no epoch or host, or a world whose inherited sockets disagree
 /// with the role it states, by name rather than at the claim or the first collective.
 fn check(launch: &EngineArgs) -> Result<()> {
@@ -983,6 +1036,7 @@ impl MainProcess {
                         response: Vec::new(),
                         close_after: false,
                         compute: None,
+                        subscription: None,
                     },
                     handlers::AcceptedFrame::Reply { consumed, bytes } => wire::HandledBytes {
                         need_more: false,
@@ -990,6 +1044,7 @@ impl MainProcess {
                         response: bytes,
                         close_after: false,
                         compute: None,
+                        subscription: None,
                     },
                     handlers::AcceptedFrame::Close { consumed, bytes } => wire::HandledBytes {
                         need_more: false,
@@ -997,6 +1052,7 @@ impl MainProcess {
                         response: bytes,
                         close_after: true,
                         compute: None,
+                        subscription: None,
                     },
                     handlers::AcceptedFrame::Compute {
                         consumed,
@@ -1051,6 +1107,7 @@ impl MainProcess {
                                     response,
                                     close_after: false,
                                     compute: None,
+                                    subscription: None,
                                 })
                             };
                         // A chat request renders its messages into one choice and a
@@ -1183,8 +1240,14 @@ impl MainProcess {
                                 decode_slot: first_task.decode_slot,
                                 choices: tasks,
                             }),
+                            subscription: None,
                         }
                     }
+                    handlers::AcceptedFrame::Subscribe {
+                        consumed,
+                        key,
+                        request,
+                    } => subscribed(consumed, key, request, agreed)?,
                 };
                 Ok(Some(wire::operated::Reports::HandledBytes(handled)))
             })();
@@ -1315,6 +1378,60 @@ impl MainProcess {
                 result,
             }
         }));
+    }
+
+    /// `Notify`: responds to one batch of a subscription's events through the engine-hosted
+    /// wasm `Handler` that accepted it, which reads the batch through the `ObservationObject`
+    /// (`evoserve::base::observation_events`), on the admin pool as the request's acceptance ran.
+    /// The response's bytes are the batch's message (none when its rows are none), and it
+    /// finishes the subscription when the handler ends the stream.
+    fn notify(&mut self, front: usize, req: wire::Notify) {
+        let handlers = Arc::clone(&self.handlers);
+        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+        let chat = self.chat_engine();
+
+        let job: Job = Box::new(move || {
+            let result = (|| -> Result<Option<wire::operated::Reports>> {
+                let handlers::Subscription { key, mut request } =
+                    service::msgpack::decode(&req.session)
+                        .map_err(|err| anyhow::anyhow!("decoding a subscription: {err}"))?;
+                let context = handlers::HandlerContext {
+                    events_json: req.events_json,
+                    generation_config: chat.generation_config().to_vec(),
+                    ..handlers::HandlerContext::default()
+                };
+                let response =
+                    handlers.with_admin(&builtins, package.as_ref(), context, |host| {
+                        host.respond(&key, &request, &[])
+                    })?;
+
+                // What the response kept is the handler's at the batch after it.
+                request.keep(response.state);
+                let session = service::msgpack::encode(&handlers::Subscription { key, request })
+                    .map_err(|err| anyhow::anyhow!("encoding a subscription: {err}"))?;
+                Ok(Some(wire::operated::Reports::FormattedEvents(
+                    wire::FormattedEvents {
+                        session,
+                        response: response.bytes,
+                        finished: response.finished,
+                        failed: false,
+                        samples: Vec::new(),
+                    },
+                )))
+            })();
+            Completed::Operated {
+                front,
+                id: req.id,
+                result,
+            }
+        });
+        if self.admin_pool.send(job).is_err() {
+            let reason = "the engine admin pool ended".to_owned();
+            self.fail(
+                reason.clone(),
+                lifecycle::fault(proto::process::FaultKind::Work, reason, None),
+            );
+        }
     }
 
     fn link_closed(&self) -> crate::worker::completion::Waker {
@@ -2953,6 +3070,12 @@ impl MainProcess {
                 slots = req.slots.len(),
                 "an engine command (Route)"
             ),
+            Kind::Notify(req) => tracing::debug!(
+                front,
+                id = req.id,
+                events_len = req.events_json.len(),
+                "an engine command (Notify)"
+            ),
             _ => tracing::info!(front, command = ?kind, "an engine command"),
         }
         match kind {
@@ -3013,6 +3136,7 @@ impl MainProcess {
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::FormatEvents(format) => self.format_events(front, format),
             Kind::Route(route) => self.route(front, route),
+            Kind::Notify(notify) => self.notify(front, notify),
             Kind::ApplyProgram(program) => self.apply_program(front, program),
             Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
             Kind::Tune(tune) => self.tune(front, &tune),

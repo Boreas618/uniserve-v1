@@ -375,6 +375,23 @@ pub enum AcceptedFrame {
         key: String,
         request: Request,
     },
+    /// A subscription to the observation store's events parsed from `bytes[..consumed]`
+    /// ([`Action::Subscribe`]): the caller writes its head and passes each batch of events to
+    /// [`HandlerHost::respond`] using `key`.
+    Subscribe {
+        consumed: usize,
+        key: String,
+        request: Request,
+    },
+}
+
+/// A subscription as the engine hands it to the daemon and back with each batch of its events
+/// (`wire::Subscription::session`): the key of the handler that accepted it, and the request it
+/// accepted, without its head and with what the handler's last response kept.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Subscription {
+    pub(crate) key: String,
+    pub(crate) request: Request,
 }
 
 fn is_admin_path(path: &str) -> bool {
@@ -506,7 +523,9 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn http_error_response(status: u16, code: &str, message: &str, close: bool) -> Vec<u8> {
+/// An HTTP/1.1 response of `status` whose body is the error document naming `code` and
+/// `message`, which closes its connection when `close`.
+pub(crate) fn http_error_response(status: u16, code: &str, message: &str, close: bool) -> Vec<u8> {
     let error_type = match status {
         401 => "authentication_error",
         500..=599 => "server_error",
@@ -908,6 +927,13 @@ impl HandlerHost {
                 bytes: reply_bytes,
             });
         }
+        if let Some(Action::Subscribe { .. }) = request.action() {
+            return Ok(AcceptedFrame::Subscribe {
+                consumed,
+                key: key.to_owned(),
+                request,
+            });
+        }
 
         Ok(AcceptedFrame::Compute {
             consumed,
@@ -1088,6 +1114,71 @@ mod tests {
         let parsed_ev: Vec<serde_json::Value> = serde_json::from_slice(&filtered_events).unwrap();
         assert_eq!(parsed_ev.len(), 1);
         assert_eq!(parsed_ev[0]["id"], 3);
+    }
+
+    /// An `/admin/query` request for server-sent events is a subscription of the built-in query
+    /// handler: its acceptance hands the base the stream's head and where it resumes, and each
+    /// call with a batch of events in the context responds with that batch's message.
+    #[test]
+    fn an_event_stream_query_is_a_subscription_responded_to_batch_by_batch() {
+        let mut host = HandlerHost::new(
+            registry::tree_builtins().expect("the built-in packages build"),
+            None,
+            "/",
+            HandlerContext::default(),
+        )
+        .expect("instantiate HandlerHost");
+
+        let sql = "SELECT kind FROM events WHERE kind = 'request'";
+        let wire_request = format!(
+            "POST /admin/query HTTP/1.1\r\nHost: local\r\nAccept: text/event-stream\r\n\
+             Last-Event-ID: 41\r\nContent-Length: {}\r\n\r\n{sql}",
+            sql.len()
+        );
+        let AcceptedFrame::Subscribe {
+            consumed,
+            key,
+            request,
+        } = host.accept(wire_request.as_bytes()).unwrap()
+        else {
+            panic!("an event stream query is a subscription");
+        };
+        assert_eq!(consumed, wire_request.len());
+        let Some(Action::Subscribe { head, after, kinds }) = request.action() else {
+            panic!("{request:?}");
+        };
+        assert!(
+            String::from_utf8_lossy(head).contains("content-type: text/event-stream"),
+            "{}",
+            String::from_utf8_lossy(head)
+        );
+        assert_eq!(*after, 41);
+        assert_eq!(kinds, &["request".to_owned()]);
+        let request = request.accepted();
+
+        for (batch, message) in [
+            (
+                r#"[{"id":42,"time":10,"kind":"request","labels":{},"fields":{},"revision":1}]"#,
+                "id: 42\ndata: [{\"kind\":\"request\"}]\n\n",
+            ),
+            (
+                r#"[{"id":43,"time":20,"kind":"request","labels":{},"fields":{},"revision":1},
+                    {"id":44,"time":30,"kind":"request","labels":{},"fields":{},"revision":1}]"#,
+                "id: 44\ndata: [{\"kind\":\"request\"},{\"kind\":\"request\"}]\n\n",
+            ),
+        ] {
+            host.set_context(HandlerContext {
+                events_json: batch.as_bytes().to_vec(),
+                ..HandlerContext::default()
+            });
+            let response = host.respond(&key, &request, &[]).unwrap();
+            assert!(!response.finished);
+            let chunk = evoserve::handler::http::encode_chunk(message.as_bytes());
+            assert_eq!(
+                String::from_utf8_lossy(&response.bytes),
+                String::from_utf8_lossy(&chunk)
+            );
+        }
     }
 
     #[test]

@@ -951,7 +951,9 @@ pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::startup()?.stats_snapshot(names)
 }
 
-/// Reads a JSON snapshot of the daemon's `events` observation table.
+/// Reads a JSON snapshot of the daemon's `events` observation table: the rows the request being
+/// handled may read, and while a subscription's handler responds
+/// ([`Action::Subscribe`](crate::request::Action::Subscribe)) the batch of events it responds to.
 pub fn observation_events(kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::startup()?.events_snapshot(kinds, after_id, limit)
 }

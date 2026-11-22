@@ -209,3 +209,178 @@ async fn node_accepts_connections_through_shm_manager_and_stops_cleanly() {
         .unwrap();
     assert!(TcpStream::connect(&address).await.is_err());
 }
+
+/// Reads from `client` into `read` until it holds `delimiter`; returns the bytes through it.
+async fn read_until(client: &mut TcpStream, read: &mut Vec<u8>, delimiter: &[u8]) -> Vec<u8> {
+    loop {
+        if let Some(at) = read
+            .windows(delimiter.len())
+            .position(|window| window == delimiter)
+        {
+            return read.drain(..at + delimiter.len()).collect();
+        }
+        let mut chunk = [0u8; 4096];
+        let count = tokio::time::timeout(Duration::from_secs(10), client.read(&mut chunk))
+            .await
+            .expect("the subscription's next bytes arrive")
+            .unwrap();
+        assert!(count > 0, "the subscription's connection closed");
+        read.extend_from_slice(&chunk[..count]);
+    }
+}
+
+/// Opens a subscription to every event on `address`, after the event `last_event_id` when it
+/// names one, and reads its head; returns the client and what arrived after the head.
+async fn subscribe(address: &str, last_event_id: Option<u64>) -> (TcpStream, Vec<u8>) {
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let resume = last_event_id
+        .map(|id| format!("last-event-id: {id}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "GET /admin/query?q=SELECT%20*%20FROM%20events HTTP/1.1\r\nhost: admin\r\n\
+         accept: text/event-stream\r\n{resume}\r\n"
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+
+    let mut read = Vec::new();
+    let head = read_until(&mut client, &mut read, b"\r\n\r\n").await;
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    (client, read)
+}
+
+/// The next server-sent event of a subscription: its `id:` and the rows of its `data:`.
+async fn next_message(client: &mut TcpStream, read: &mut Vec<u8>) -> (u64, Vec<serde_json::Value>) {
+    let message = String::from_utf8(read_until(client, read, b"\n\n").await).unwrap();
+    let field = |name: &str| {
+        message
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap_or_else(|| panic!("a message without its {name} {message:?}"))
+    };
+    (
+        field("id: ").parse().unwrap(),
+        serde_json::from_str(field("data: ")).unwrap(),
+    )
+}
+
+/// The ids of the rows of `rows` whose `marker` field is `marker`.
+fn marked(rows: &[serde_json::Value], marker: &str) -> Vec<u64> {
+    rows.iter()
+        .filter(|row| row["fields"]["marker"] == marker)
+        .map(|row| row["id"].as_u64().unwrap())
+        .collect()
+}
+
+/// A subscription to the events streams on one connection: each batch of events appended after
+/// a message is a message of its own, every event is delivered once and in append order, and
+/// each message is named by its last event; a client that reconnects naming an event reads from
+/// the event after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_streams_each_batch_of_events_and_resumes_after_the_last_read() {
+    let leader = Arc::new(scripted_leader());
+    let config = Config::default();
+    let listener = Listener::bind(&AdminConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        ..AdminConfig::default()
+    })
+    .await
+    .unwrap();
+    let address = listener.endpoint().unwrap().to_string();
+
+    let runtime = tempfile::tempdir().unwrap();
+    let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();
+    let instance = service::Instance::create(&runtime, "daemon").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
+    let shutdown = CancellationToken::new();
+    let recorder = leader.recorder().clone();
+    let store = recorder.store().clone();
+    let brought = Deployment {
+        config: config.clone(),
+        stated: crate::config::Stated::default(),
+        leader,
+        daemon: None,
+        streams: Vec::new(),
+        token: shutdown.clone(),
+        next: super::handoff::Next::Serve,
+        refused: None,
+        commanded: None,
+        previous: None,
+    };
+    let start = Start {
+        options: config,
+        deployment: "sim".to_owned(),
+        revisions,
+        recorder,
+        ready: Ready::new(None, instance.path()),
+        instance,
+        connections: ConnectionManager::new(64 * 1024),
+        shutdown: shutdown.clone(),
+    };
+    let command = command::Listener::bind(&crate::test_support::unique_deployment()).unwrap();
+    let server = tokio::spawn(run(
+        start,
+        listener,
+        command,
+        First::Serving(Box::new(brought)),
+    ));
+
+    let append = |marker: &str| {
+        let mut fields = crate::observation::Fields::new();
+        fields.insert("marker".to_owned(), marker.into());
+        store.append(Kind::Log, crate::observation::Labels::new(), fields, 1)
+    };
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    // Reads messages until the event `marker` arrived, each message named by its last event.
+    let read_through = async |client: &mut TcpStream,
+                              read: &mut Vec<u8>,
+                              rows: &mut Vec<serde_json::Value>,
+                              marker: &str| {
+        while marked(rows, marker).is_empty() {
+            let (id, batch) = next_message(client, read).await;
+            assert_eq!(
+                batch.last().and_then(|row| row["id"].as_u64()),
+                Some(id),
+                "a message is named by its last event"
+            );
+            rows.extend(batch);
+        }
+    };
+
+    // Each event is appended once the message of the one before it arrived, so it arrives in a
+    // later message on the same connection. The node may append events of its own meanwhile:
+    // every one arrives too.
+    let first = append("a");
+    let (mut client, mut read) = subscribe(&address, None).await;
+    read_through(&mut client, &mut read, &mut rows, "a").await;
+    let second = append("b");
+    read_through(&mut client, &mut read, &mut rows, "b").await;
+    let third = append("c");
+    read_through(&mut client, &mut read, &mut rows, "c").await;
+
+    assert_eq!(marked(&rows, "a"), vec![first]);
+    assert_eq!(marked(&rows, "b"), vec![second]);
+    assert_eq!(marked(&rows, "c"), vec![third]);
+    let ids: Vec<u64> = rows.iter().map(|row| row["id"].as_u64().unwrap()).collect();
+    assert!(
+        ids.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "every event arrives once, in append order: {ids:?}"
+    );
+
+    // A reconnecting client names the last event it read and reads from the one after it.
+    drop(client);
+    let (mut resumed, mut read) = subscribe(&address, Some(second)).await;
+    let (_, batch) = next_message(&mut resumed, &mut read).await;
+    assert_eq!(batch[0]["id"].as_u64(), Some(second + 1));
+    assert!(marked(&batch, "b").is_empty());
+    assert_eq!(marked(&batch, "c"), vec![third]);
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

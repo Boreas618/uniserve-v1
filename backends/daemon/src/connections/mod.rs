@@ -740,6 +740,19 @@ impl ConnectionManager {
         service::lock(&self.state).live.contains_key(&id)
     }
 
+    /// Waits until connection `id` can be written no more: its peer closed it, the daemon closed
+    /// it, or a handover stopped its writer. At once when `id` is not live.
+    pub(crate) async fn closed(&self, id: ConnId) {
+        let outbound = service::lock(&self.state)
+            .live
+            .get(&id)
+            .map(|conn| conn.outbound.clone());
+        // The writer holds the queue's receiver for as long as it writes the connection.
+        if let Some(outbound) = outbound {
+            outbound.closed().await;
+        }
+    }
+
     /// Snapshots the currently unread bytes buffered on `id` (used when retrying `HandleBytes`
     /// after a mid-call engine switch without cloning the input on the happy path).
     pub(crate) fn unread_bytes(&self, id: ConnId) -> Vec<u8> {
