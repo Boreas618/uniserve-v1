@@ -459,52 +459,12 @@ crates = ["tensor"]
 reason = "starts the threads of its CPU executor (`cpu_backend/executor.rs`)"
 
 [[workspace.metadata.rules.pending.disallowed]]
-crates = [
-    "evoserve-builtins",
-    "layers",
-    "bands",
-    "slab",
-    "chat",
-    "agreement",
-    "chunk",
-    "layout",
-    "trial",
-    "accept",
-    "builtin-kernels",
-    "deepseek-v41",
-    "minimax-h3",
-    "qwen3",
-    "qwen3-vl",
-    "qwen36",
-    "qwen4-exp",
-    "latency",
-    "request-probes",
-    "step-probes",
-    "dynamo",
-    "http-api",
-    "kv-events",
-    "openai",
-    "sql-query",
-    "telemetry",
-    "graph-runner",
-    "arrival",
-    "cache-aware",
-    "chunked-prefill",
-    "deadline",
-    "disaggregation",
-    "pd-schedule",
-    "prefill-share",
-    "priority",
-    "reclaim",
-    "shortest-first",
-    "speculation",
-    "chunked-gated-delta",
-    "chunked-rms-norm",
-    "f16-weights",
-    "mock",
-    "testkit-deployment",
-]
-reason = "no plugin crate has its `clippy.toml` yet"
+crates = ["openai", "sql-query"]
+reason = "reads the system clock in its native build, which serves its tests (`openai/src/response.rs`, `sql-query/src/engine.rs`; the tests of `sql-query` also time a query, `lib.rs`)"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = ["accept", "builtin-kernels"]
+reason = "its tests read its source files (`accept/src/lib.rs`, `builtin-kernels/src/lib.rs`)"
 
 [profile.dev]
 panic = "abort"
