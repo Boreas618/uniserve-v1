@@ -6,6 +6,24 @@ use super::*;
 use crate::harness;
 use crate::machine::{Machine, drain};
 
+/// Has `u` take epoch 1 as serving modules `base` at generation 1, as a deployment's first launch
+/// records it, and takes what it gives.
+fn adopt_serving(u: &mut Updater) {
+    u.take(Input::Adopt {
+        records: vec![(
+            1,
+            EpochRecord {
+                status: EpochStatus::Serving,
+                modules: "base".to_owned(),
+                previous: None,
+                generation: Some(1),
+            },
+        )],
+        unavailable: Vec::new(),
+    });
+    let _ = drain(u);
+}
+
 fn gen_spec() -> UpdateSpec {
     UpdateSpec {
         number: 1,
@@ -48,15 +66,7 @@ fn gen_spec() -> UpdateSpec {
 #[test]
 fn generation_update_commits_on_tick_and_replays_deterministically() {
     let mut u = Updater::new();
-    u.record_epoch(
-        1,
-        EpochRecord {
-            status: EpochStatus::Serving,
-            modules: "base".to_owned(),
-            previous: None,
-            generation: Some(1),
-        },
-    );
+    adopt_serving(&mut u);
 
     let inputs = vec![
         Input::Apply {
@@ -114,15 +124,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
     assert_eq!(u.epochs()[&1].status, EpochStatus::Serving);
 
     let mut replay_u = Updater::new();
-    replay_u.record_epoch(
-        1,
-        EpochRecord {
-            status: EpochStatus::Serving,
-            modules: "base".to_owned(),
-            previous: None,
-            generation: Some(1),
-        },
-    );
+    adopt_serving(&mut replay_u);
     assert_eq!(
         harness::replay_checked(&mut replay_u, trace, Updater::check),
         Ok(4)
@@ -132,15 +134,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
 #[test]
 fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
     let mut start = Updater::new();
-    start.record_epoch(
-        1,
-        EpochRecord {
-            status: EpochStatus::Serving,
-            modules: "base".to_owned(),
-            previous: None,
-            generation: Some(1),
-        },
-    );
+    adopt_serving(&mut start);
     start.take(Input::Apply {
         spec: gen_spec(),
         now_ns: 0,
@@ -204,7 +198,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                 "{:?}|{:?}|{:?}",
                 s.in_flight(),
                 s.ended_updates(),
-                s.active.as_ref().map(|u| (
+                s.phases.active.as_ref().map(|u| (
                     &u.acknowledged,
                     u.back,
                     u.commit_asked,
@@ -230,15 +224,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
 #[test]
 fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
     let mut u = Updater::new();
-    u.record_epoch(
-        1,
-        EpochRecord {
-            status: EpochStatus::Serving,
-            modules: "base".to_owned(),
-            previous: None,
-            generation: Some(1),
-        },
-    );
+    adopt_serving(&mut u);
 
     // Prepare and switch both nodes into Trial.
     for input in [

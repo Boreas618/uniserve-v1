@@ -515,6 +515,38 @@ pub open spec fn spec_updater_start_epoch(pre: SpecUpdater, post: SpecUpdater, n
     &&& post.records.contains_key(target_epoch)
 }
 
+/// Abstract updater transition for `Adopt`: the epoch records and unavailable marks a
+/// deployment carries over join the recorded ones; nothing about an update changes.
+pub open spec fn spec_updater_adopt(pre: SpecUpdater, post: SpecUpdater) -> bool {
+    &&& spec_updater_inv(post)
+    &&& post.active == pre.active
+    &&& post.continuation == pre.continuation
+    &&& post.trial_observing == pre.trial_observing
+    &&& post.retire == pre.retire
+    &&& post.ended == pre.ended
+    &&& pre.records.dom().subset_of(post.records.dom())
+    &&& pre.unavailable.subset_of(post.unavailable)
+}
+
+/// Abstract updater transition for `Done`: the end of an effect in flight of a continuation
+/// moves that continuation on as a node's reply does; any other effect's end moves the update
+/// on as an engine's event does.
+pub open spec fn spec_updater_done(pre: SpecUpdater, post: SpecUpdater) -> bool {
+    ||| spec_updater_effect_reply(pre, post)
+    ||| spec_updater_same_or_settled(pre, post)
+    ||| spec_updater_room_made(pre, post)
+    ||| spec_updater_relaunched(pre, post)
+}
+
+/// A step that changes nothing is one that stays on the same update.
+pub proof fn lemma_same_or_settled_refl(d: SpecUpdater)
+    requires
+        spec_updater_inv(d),
+    ensures
+        spec_updater_same_or_settled(d, d),
+{
+}
+
 /// Abstract updater transition for `BeginTrial`.
 pub open spec fn spec_updater_begin_trial(pre: SpecUpdater, post: SpecUpdater) -> bool {
     match pre.active {
@@ -1335,6 +1367,14 @@ pub open spec fn spec_switch(pre: SpecState, post: SpecState) -> bool {
     &&& post.commit_decided == (pre.commit_decided || spec_daemon_has_committed(post.daemon))
 }
 
+/// 4b. Adopt the epoch records and unavailable marks a deployment carries over (`Updater.tla`
+/// `Adopt`).
+pub open spec fn spec_adopt(pre: SpecState, post: SpecState) -> bool {
+    &&& spec_updater_adopt(pre.daemon, post.daemon)
+    &&& spec_env_unchanged(pre, post)
+    &&& post.commit_decided == pre.commit_decided
+}
+
 /// 5. Arm trial threshold observation (`Updater.tla` `begin_trial`).
 pub open spec fn spec_begin_trial(pre: SpecState, post: SpecState) -> bool {
     &&& spec_updater_begin_trial(pre.daemon, post.daemon)
@@ -1918,6 +1958,7 @@ pub open spec fn spec_next(pre: SpecState, post: SpecState) -> bool {
     ||| post == pre
     ||| spec_start_generation(pre, post)
     ||| spec_start_epoch(pre, post)
+    ||| spec_adopt(pre, post)
     ||| spec_prepare(pre, post)
     ||| spec_switch(pre, post)
     ||| spec_begin_trial(pre, post)
@@ -2152,6 +2193,7 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
         spec_inv(pre),
         spec_start_generation(pre, post)
             || spec_start_epoch(pre, post)
+            || spec_adopt(pre, post)
             || spec_prepare(pre, post)
             || spec_switch(pre, post)
             || spec_begin_trial(pre, post)
@@ -2192,6 +2234,7 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
         if spec_commit_decided(post) && !post.commit_decided {
             if spec_start_generation(pre, post)
                 || spec_start_epoch(pre, post)
+                || spec_adopt(pre, post)
                 || spec_prepare(pre, post)
                 || spec_begin_trial(pre, post)
             {
@@ -2702,6 +2745,7 @@ pub proof fn lemma_spec_next_preserves_inv(pre: SpecState, post: SpecState)
     if post == pre {
     } else if spec_start_generation(pre, post)
         || spec_start_epoch(pre, post)
+        || spec_adopt(pre, post)
         || spec_prepare(pre, post)
         || spec_switch(pre, post)
         || spec_begin_trial(pre, post)

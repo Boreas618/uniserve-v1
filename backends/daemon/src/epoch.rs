@@ -165,22 +165,6 @@ impl Epochs {
         });
     }
 
-    /// Records epoch `epoch` as serving the `deployment` this node started:
-    /// its build configuration and the generation its engines numbered for it. The epoch is recorded
-    /// under the number its launch gave it, as an update's target and an
-    /// adopted epoch are.
-    pub fn install(&self, epoch: u64, deployment: &Epoch, generations: &[u64]) -> EpochId {
-        self.record(
-            epoch,
-            EpochRecord {
-                config: deployment.engine.clone(),
-                previous: None,
-                status: EpochState::Serving,
-                generation: generations.first().copied(),
-            },
-        )
-    }
-
     /// Epoch `epoch`'s record, if the daemon keeps one.
     pub fn get(&self, epoch: u64) -> Option<EpochRecord> {
         service::lock(&self.records).get(&epoch).cloned()

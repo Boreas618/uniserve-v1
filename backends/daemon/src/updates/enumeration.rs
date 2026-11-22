@@ -28,7 +28,7 @@ use crate::supervision::processes::Processes;
 use crate::test_support::Engines;
 use crate::updates::Updater;
 use crate::updates::observe::Trial;
-use crate::updates::update::{EpochSwitch, Node, RoomWanted, Update};
+use crate::updates::update::{EpochSwitch, Node, Update};
 
 const SERVING: u64 = 1;
 const TARGET: u64 = 2;
@@ -66,8 +66,6 @@ struct Configuration {
     refusals: Refusals,
     /// The launch generation the owner of a previous-epoch engine starts it again at.
     relaunch: Option<(u64, u64)>,
-    /// Epochs an earlier update dropped, which the update's first claim retires.
-    retire: Vec<u64>,
     /// How many inputs a sequence holds at most.
     depth: usize,
     /// Whether the nodes' refusal of claims changes between inputs.
@@ -114,7 +112,6 @@ fn configurations() -> Vec<Configuration> {
         keeps,
         refusals: Refusals::default(),
         relaunch: None,
-        retire: Vec::new(),
         depth: 9,
         toggles_claims: false,
     };
@@ -129,7 +126,6 @@ fn configurations() -> Vec<Configuration> {
             keeps: PreviousEpoch::Parked,
             refusals: Refusals::default(),
             relaunch: None,
-            retire: Vec::new(),
             depth: 9,
             toggles_claims: false,
         },
@@ -155,7 +151,6 @@ fn configurations() -> Vec<Configuration> {
             ..epoch("epoch-replicas", PreviousEpoch::Weights)
         },
         Configuration {
-            retire: vec![3],
             toggles_claims: true,
             depth: 8,
             ..epoch("epoch-claims", PreviousEpoch::Weights)
@@ -176,6 +171,10 @@ struct Deployment {
     updater: Updater,
     engines: Engines,
     trace: Arc<Trace>,
+    /// The targets' asks for room, which the leader answers by consuming them.
+    asks: tokio::sync::mpsc::UnboundedReceiver<evoserve_core::updater::Room>,
+    /// The asks taken that no input answered yet.
+    unanswered: Vec<evoserve_core::updater::Room>,
 }
 
 fn scopes(rank: u32) -> Vec<process::Scope> {
@@ -203,7 +202,6 @@ impl Deployment {
             crate::test_support::recorder(),
         );
         let updater = Updater::new(Arc::clone(&epochs), processes);
-        updater.seed_retire(&configuration.retire);
         let trace = Trace::memory();
 
         let serving = Epoch::of(Config::default()).expect("the configuration resolves");
@@ -216,6 +214,8 @@ impl Deployment {
                 generation: Some(1),
             },
         );
+        // The updater takes the serving epoch's record as a daemon's next image does.
+        updater.adopt_records(Vec::new());
         let mut target = serving.clone();
         target.engine.package = Some(proto::config::Package {
             directory: "/deployment".to_owned(),
@@ -291,7 +291,6 @@ impl Deployment {
                     drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
                     complete: false,
                     target_layouts,
-                    retire: Vec::new(),
                     bystanders: configuration.bystanders.iter().map(node).collect(),
                 };
                 Update::epoch(
@@ -306,10 +305,13 @@ impl Deployment {
                 )
             }
         };
+        let asks = updater.room_asks().expect("the asks are read once");
         let deployment = Self {
             updater,
             engines,
             trace,
+            asks,
+            unanswered: Vec::new(),
         };
         deployment.updater.trace_to(Arc::clone(&deployment.trace));
         deployment
@@ -383,8 +385,19 @@ impl Deployment {
                     .controller_rollback(1, "trial", "failure_rate breached".to_owned());
             }
             Input::Relaunched(previous, launch) => {
-                self.engines.started(host_of(*previous), *launch);
-                self.updater.relaunched(*previous, *launch);
+                // The owner of the previous epoch starts again the engine the update asks it to.
+                let asked = self.updater.relaunches();
+                for relaunch in asked {
+                    if relaunch.launch() == *previous {
+                        self.engines.started(host_of(*previous), *launch);
+                        self.updater
+                            .done(|now_ns| relaunch.started(*launch, now_ns));
+                    } else {
+                        self.updater.done(|now_ns| {
+                            relaunch.failed("the owner starts another engine".to_owned(), now_ns)
+                        });
+                    }
+                }
             }
             Input::RefuseClaims(refuse) => {
                 self.engines.refuse(Refusals {
@@ -393,21 +406,28 @@ impl Deployment {
                 });
             }
             Input::RoomMade(launch, ok) => {
-                let wanted = RoomWanted {
-                    update: 1,
-                    host: host_of(*launch).to_owned(),
-                    launch: *launch,
-                    id: 1,
-                    devices: Vec::new(),
-                };
-                let made = if *ok {
-                    Ok(())
-                } else {
-                    Err("the serving engines hold the memory".to_owned())
-                };
-                self.updater.room_made(&wanted, made);
+                // The leader answers the ask the target's launch made, when it made one; the
+                // others wait for their own input.
+                while let Ok(wanted) = self.asks.try_recv() {
+                    self.unanswered.push(wanted);
+                }
+                let (answered, waiting) = std::mem::take(&mut self.unanswered)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|wanted| wanted.launch() == *launch);
+                self.unanswered = waiting;
+                for wanted in answered {
+                    if *ok {
+                        self.updater.done(|now_ns| wanted.made(now_ns));
+                    } else {
+                        self.updater.done(|now_ns| {
+                            wanted.refused("the serving engines hold the memory".to_owned(), now_ns)
+                        });
+                    }
+                }
             }
         }
+        // The nodes reply to what the input made the updater ask of them before the next input.
+        self.engines.settle(&self.updater);
     }
 }
 
@@ -544,7 +564,10 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
         configuration: &'a Configuration,
         deployment: Deployment,
         refusing: bool,
-        last_transition: Option<Value>,
+        /// The transitions the last input made: one per record the updater wrote for it, each
+        /// from the state the one before left, since an input and the replies the nodes give to
+        /// what it asked are each one step of the model.
+        transitions: std::collections::VecDeque<Value>,
     }
 
     impl Machine for EnumMachine<'_> {
@@ -553,7 +576,7 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
 
         fn take(&mut self, input: Input) {
             let before = self.deployment.trace.records().len();
-            let pre = self
+            let mut pre = self
                 .deployment
                 .trace
                 .records()
@@ -562,33 +585,39 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
                 .find_map(daemon_of)
                 .expect("the updater's trace states its pre-state");
             self.deployment.act(self.configuration, &input);
+            self.transitions.clear();
+
             let records = self.deployment.trace.records();
-            let (recorded, out, post) = match records.get(before..) {
-                Some([.., last]) => (
-                    last["input"].clone(),
-                    last["out"].clone(),
-                    daemon_of(last).expect("an updater's record states its state"),
-                ),
-                _ => (stutter_input(&input), serde_json::json!([]), pre.clone()),
-            };
-            match input {
-                Input::RefuseClaims(refuse) => {
+            let recorded = records.get(before..).unwrap_or_default();
+            if recorded.is_empty() {
+                // A switch of the nodes' answers is no input of the updater; any other input it
+                // recorded nothing for leaves its state as it was.
+                if let Input::RefuseClaims(refuse) = input {
                     self.refusing = refuse;
-                    self.last_transition = None;
-                }
-                _ => {
-                    self.last_transition = Some(serde_json::json!({
-                        "pre": pre,
-                        "input": recorded,
-                        "out": out,
-                        "post": post,
+                } else {
+                    self.transitions.push_back(serde_json::json!({
+                        "pre": pre.clone(),
+                        "input": stutter_input(&input),
+                        "out": [],
+                        "post": pre,
                     }));
                 }
+                return;
+            }
+            for record in recorded {
+                let post = daemon_of(record).expect("an updater's record states its state");
+                self.transitions.push_back(serde_json::json!({
+                    "pre": pre,
+                    "input": record["input"].clone(),
+                    "out": record["out"].clone(),
+                    "post": post.clone(),
+                }));
+                pre = post;
             }
         }
 
         fn next(&mut self) -> Option<Value> {
-            self.last_transition.take()
+            self.transitions.pop_front()
         }
     }
 
@@ -618,7 +647,7 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
         configuration,
         deployment: start,
         refusing: false,
-        last_transition: None,
+        transitions: std::collections::VecDeque::new(),
     };
     let report = harness::enumerate(
         initial_machine,
@@ -651,7 +680,7 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
                 configuration,
                 deployment,
                 refusing,
-                last_transition: None,
+                transitions: std::collections::VecDeque::new(),
             }
         },
         |s| format!("{}:{}", s.daemon, s.refusing),

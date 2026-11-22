@@ -43,7 +43,8 @@ use crate::updates::interference::{Throttle, Throttling, control as throttle_con
 use crate::updates::observe::{
     Baseline, Observer, Trial, controller_options, next_record, span as observe_span,
 };
-use crate::updates::update::{EpochSwitch, Node, RoomWanted, Update};
+use crate::updates::update::{EpochSwitch, Node, Update};
+use evoserve_core::updater as core;
 
 /// Whether `path` is a step-effect option the daemon applies itself, rather than one the
 /// engines' schedulers read from [`proto::config::Tuning`].
@@ -310,7 +311,7 @@ impl Leader {
                         let mut states = client.states();
                         if let Some(launch) = client.engine() {
                             self.updates
-                                .stop_launch(crate::engine::control::ENGINE_GROUP, launch);
+                                .stop_engine(crate::engine::control::ENGINE_GROUP, launch);
                         }
                         let _ = tokio::time::timeout(
                             Duration::from_secs(15),
@@ -636,7 +637,7 @@ impl Leader {
             return Ok(false);
         }
         let next = deployment(target)?;
-        self.epochs.install(target_epoch, &next, &[]);
+        self.updates.install(target_epoch, &next);
         let mut processes = self.epochs.processes();
         for client in &recovered {
             if let Some(engine) = client.engine() {
@@ -925,7 +926,6 @@ impl Leader {
                 drain: Duration::from_secs_f64(options.drain_s),
                 complete: processes_otherwise,
                 target_layouts,
-                retire: Vec::new(),
                 bystanders,
             },
             options.trial,
@@ -1021,7 +1021,7 @@ impl Leader {
                     // Serialize only asks that overlap on a GPU; acquire per-GPU locks in
                     // sorted UUID order so multi-GPU asks cannot deadlock.
                     let mut gpus: Vec<storage::manifest::Gpu> =
-                        wanted.devices.iter().map(|&(gpu, _)| gpu).collect();
+                        wanted.devices().iter().map(|&(gpu, _)| gpu).collect();
                     gpus.sort_unstable();
                     gpus.dedup();
                     let locks: Vec<Arc<tokio::sync::Mutex<()>>> = {
@@ -1053,20 +1053,31 @@ impl Leader {
 
                     match &made {
                         Ok(()) => info!(
-                            update = wanted.update,
-                            host = %wanted.host,
-                            launch = wanted.launch,
+                            update = wanted.update(),
+                            host = %wanted.host(),
+                            launch = wanted.launch(),
                             "the serving engines made the room the target asked for"
                         ),
                         Err(reason) => warn!(
-                            update = wanted.update,
-                            host = %wanted.host,
-                            launch = wanted.launch,
+                            update = wanted.update(),
+                            host = %wanted.host(),
+                            launch = wanted.launch(),
                             %reason,
                             "the serving engines could not make the room the target asked for"
                         ),
                     }
-                    leader.updates.room_made(&wanted, made);
+                    let devices = wanted
+                        .devices()
+                        .iter()
+                        .map(|(gpu, bytes)| {
+                            format!("{bytes} bytes on {}", storage::protocol::gpu_name(gpu))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    leader.updates.done(|now_ns| match made {
+                        Ok(()) => wanted.made(now_ns),
+                        Err(reason) => wanted.refused(format!("{reason} ({devices})"), now_ns),
+                    });
                 });
             }
         });
@@ -1074,9 +1085,9 @@ impl Leader {
 
     /// Has every serving engine give back the tail of its KV cache until each GPU `wanted` names
     /// holds the stated bytes beside everything its quota reserves.
-    async fn make_room(&self, wanted: &RoomWanted) -> Result<(), String> {
+    async fn make_room(&self, wanted: &core::Room) -> Result<(), String> {
         let devices: BTreeMap<storage::manifest::Gpu, u64> =
-            wanted.devices.iter().copied().collect();
+            wanted.devices().iter().copied().collect();
         let mut clients: Vec<Arc<EngineClient>> = Vec::new();
         for replica in self.replicas() {
             if let Some(client) = replica.client()
@@ -1482,46 +1493,32 @@ impl Replica {
         }
     }
 
-    /// Starts the previous epoch's world of this replica again for a rollback.
+    /// Starts the previous epoch's world of this replica again for a rollback, from `args`.
     async fn relaunch_previous(
         self: &Arc<Self>,
         control: &Arc<EngineControl>,
-        updater: &Arc<crate::updates::Updater>,
         args: Option<proto::config::EngineArgs>,
-        stopped: &[u64],
     ) -> anyhow::Result<Arc<EngineClient>> {
         let generation = control.launch_number();
-        let started = async {
-            let args = args.context("the replica has no served arguments")?;
-            let sink = stats_sink(
-                Arc::clone(&self.observer),
-                self.recorder.clone(),
-                self.ordinal,
-            );
-            let starting = Arc::clone(control);
-            let client = Arc::new(
-                tokio::task::spawn_blocking(move || {
-                    starting.start(args, LaunchNumbers::StartingAt(generation), sink)
-                })
-                .await??,
-            );
-            self.reload_adapters(&client).await;
-            info!(
-                generation,
-                "the previous epoch started again on the weights it kept"
-            );
-            anyhow::Ok(client)
-        }
-        .await;
-        let launched = started
-            .as_ref()
-            .map(|client| launches(client))
-            .unwrap_or_default();
-        for (index, previous) in stopped.iter().enumerate() {
-            let launch = launched.get(index).copied().unwrap_or(*previous);
-            updater.relaunched(*previous, launch);
-        }
-        started
+        let args = args.context("the replica has no served arguments")?;
+        let sink = stats_sink(
+            Arc::clone(&self.observer),
+            self.recorder.clone(),
+            self.ordinal,
+        );
+        let starting = Arc::clone(control);
+        let client = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                starting.start(args, LaunchNumbers::StartingAt(generation), sink)
+            })
+            .await??,
+        );
+        self.reload_adapters(&client).await;
+        info!(
+            generation,
+            "the previous epoch started again on the weights it kept"
+        );
+        Ok(client)
     }
 }
 
@@ -1746,7 +1743,7 @@ impl Replicas {
         let mut trial = Vec::new();
         let mut serving_again: Vec<Option<Arc<EngineClient>>> =
             before.iter().map(|(client, _)| client.clone()).collect();
-        let mut relaunched = vec![false; previous.len()];
+        let mut relaunched: Vec<Option<Result<Vec<u64>, String>>> = vec![None; previous.len()];
         let mut returned = false;
         let mut phase = updater.phase_of(number);
         while phase.is_some_and(|phase| !phase.ended()) {
@@ -1782,37 +1779,73 @@ impl Replicas {
                         .collect();
                 }
             }
-            let due = updater.relaunch_due();
-            let starting: Vec<usize> = (0..previous.len())
-                .filter(|index| {
-                    !relaunched[*index]
-                        && before[*index].0.as_ref().is_some_and(|client| {
-                            launches(client).iter().any(|launch| due.contains(launch))
-                        })
-                })
-                .collect();
-            if !starting.is_empty() {
-                for index in starting {
-                    relaunched[index] = true;
-                    let replica = &previous[index];
+            // The engines of the previous epoch the rollback starts again, by replica: a replica's
+            // world starts once, and each engine's start is reported by consuming its relaunch.
+            let asked = updater.relaunches();
+            if !asked.is_empty() {
+                let mut wanted: BTreeMap<usize, Vec<core::Relaunch>> = BTreeMap::new();
+                for relaunch in asked {
+                    let replica = (0..previous.len()).find(|index| {
+                        before[*index]
+                            .0
+                            .as_ref()
+                            .is_some_and(|client| launches(client).contains(&relaunch.launch()))
+                    });
+                    match replica {
+                        Some(index) => wanted.entry(index).or_default().push(relaunch),
+                        None => updater.done(|now_ns| {
+                            relaunch.failed(
+                                "no replica of the previous epoch ran the engine".to_owned(),
+                                now_ns,
+                            )
+                        }),
+                    }
+                }
+                for (index, relaunches) in wanted {
+                    if relaunched[index].is_none() {
+                        let replica = &previous[index];
+                        let started = replica
+                            .relaunch_previous(&control, before[index].1.clone())
+                            .await;
+                        relaunched[index] = Some(match started {
+                            Ok(started) => {
+                                tokio::spawn(
+                                    Arc::clone(replica).watch_engine(Arc::downgrade(&started)),
+                                );
+                                let launched = launches(&started);
+                                serving_again[index] = Some(started);
+                                Ok(launched)
+                            }
+                            Err(error) => {
+                                let reason =
+                                    format!("the previous epoch did not start again: {error:#}");
+                                tracing::error!(%reason, "no engine serves the replica's requests");
+                                serving_again[index] = None;
+                                replica.close_hold(reason.clone());
+                                Err(reason)
+                            }
+                        });
+                    }
                     let stopped = before[index].0.as_deref().map(launches).unwrap_or_default();
-                    let started = replica
-                        .relaunch_previous(&control, updater, before[index].1.clone(), &stopped)
-                        .await;
-                    match started {
-                        Ok(started) => {
-                            tokio::spawn(
-                                Arc::clone(replica).watch_engine(Arc::downgrade(&started)),
-                            );
-                            serving_again[index] = Some(started);
-                        }
-                        Err(error) => {
-                            let reason =
-                                format!("the previous epoch did not start again: {error:#}");
-                            tracing::error!(%reason, "no engine serves the replica's requests");
-                            serving_again[index] = None;
-                            replica.close_hold(reason);
-                        }
+                    for relaunch in relaunches {
+                        // The world starts again rank for rank: the engine of the stopped
+                        // world's rank is the new world's of the same place.
+                        let place = stopped
+                            .iter()
+                            .position(|launch| *launch == relaunch.launch());
+                        let outcome = match &relaunched[index] {
+                            Some(Ok(launched)) => place
+                                .and_then(|place| launched.get(place).copied())
+                                .ok_or_else(|| {
+                                    "the started world has no engine in its place".to_owned()
+                                }),
+                            Some(Err(reason)) => Err(reason.clone()),
+                            None => Err("the world did not start".to_owned()),
+                        };
+                        updater.done(|now_ns| match outcome {
+                            Ok(launch) => relaunch.started(launch, now_ns),
+                            Err(reason) => relaunch.failed(reason, now_ns),
+                        });
                     }
                 }
                 returned = false;
@@ -1839,6 +1872,7 @@ impl Replicas {
                         break;
                     }
                 }
+                () = updater.relaunch_wanted() => {}
                 next = Replica::next_phase(
                     updater,
                     number,

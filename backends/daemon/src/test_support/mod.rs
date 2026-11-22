@@ -311,6 +311,40 @@ fn take_sent(sent: &Sent, taken: &Taken, timeline: &std::sync::Mutex<Vec<Seen>>)
 
 type Arm = Box<dyn Fn(&mut testkit::process::Engine)>;
 
+/// How many requests the nodes' thread replied to, which a test waits on instead of polling.
+#[derive(Default)]
+struct Answered {
+    count: std::sync::Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+impl Answered {
+    fn count(&self) -> u64 {
+        *service::lock(&self.count)
+    }
+
+    fn bump(&self) {
+        *service::lock(&self.count) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits until a reply after the `seen`th, or until `deadline`.
+    fn wait_past(&self, seen: u64, deadline: std::time::Instant) {
+        let mut count = service::lock(&self.count);
+        while *count <= seen {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            count = self
+                .changed
+                .wait_timeout(count, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
 /// The engines' and node daemons' ends of a process link, played by `testkit::process`.
 pub(crate) struct Engines {
     timeline: Arc<std::sync::Mutex<Vec<Seen>>>,
@@ -324,6 +358,7 @@ pub(crate) struct Engines {
     armed: Option<Arm>,
     engines: std::collections::BTreeMap<u64, testkit::process::Engine>,
     started: usize,
+    answered: Arc<Answered>,
     _waker: service::Waker,
 }
 
@@ -344,6 +379,8 @@ impl Engines {
             (Arc::clone(&sent), Arc::clone(&taken), Arc::clone(&timeline));
         let refusals = Arc::new(std::sync::Mutex::new(refusals));
         let refused = Arc::clone(&refusals);
+        let answered = Arc::new(Answered::default());
+        let answering = Arc::clone(&answered);
         std::thread::spawn(move || {
             while let Ok((request, reply)) = asked.recv() {
                 take_sent(&node_sent, &node_taken, &recorded);
@@ -352,6 +389,7 @@ impl Engines {
                 }
                 let reply_of = testkit::process::node_reply(&request, &service::lock(&refused));
                 let _ = reply.send(reply_of);
+                answering.bump();
             }
         });
         let (reports, reported) = std::sync::mpsc::channel();
@@ -378,6 +416,7 @@ impl Engines {
             armed: None,
             engines: std::collections::BTreeMap::new(),
             started: 0,
+            answered,
             _waker: waker,
         };
         (engines, link)
@@ -457,13 +496,34 @@ impl Engines {
         delivered
     }
 
+    /// Runs `updater` until nothing changes: every engine's command delivered, every spawn
+    /// started, and every request the nodes replied to, which they do from their own thread.
     pub(crate) fn run(&mut self, updater: &crate::updates::Updater, build: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
+            let seen = self.answered.count();
             updater.advance();
             let started = self.start_spawned(build);
             if !(self.deliver() || started) {
+                if !updater.awaits_replies() || std::time::Instant::now() >= deadline {
+                    return;
+                }
+                self.answered.wait_past(seen, deadline);
+            }
+        }
+    }
+
+    /// Advances `updater` until the nodes replied to every request it sent, which they do from
+    /// their own thread, starting no engine and delivering no command.
+    pub(crate) fn settle(&mut self, updater: &crate::updates::Updater) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let seen = self.answered.count();
+            updater.advance();
+            if !updater.awaits_replies() || std::time::Instant::now() >= deadline {
                 return;
             }
+            self.answered.wait_past(seen, deadline);
         }
     }
 

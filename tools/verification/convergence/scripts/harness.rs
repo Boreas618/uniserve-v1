@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use evoserve_core::machine::Machine;
 use evoserve_core::updater::{
-    EffectReply, EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord, EpochStatus,
-    Failure, FailureKind, Input, KeepPrevious, Node, Output, Scope, Stage, TargetLaunch,
-    UpdateForm, UpdateSpec, Updater,
+    EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure,
+    FailureKind, Input, KeepPrevious, Node, Output, Scope, Stage, TargetLaunch, UpdateForm,
+    UpdateSpec, Updater,
 };
 
 fn fail(prop: &str, msg: &str) -> ! {
@@ -14,42 +14,75 @@ fn fail(prop: &str, msg: &str) -> ! {
     std::process::exit(1);
 }
 
-fn drive(u: &mut Updater, input: Input) -> Vec<Output> {
+/// What the updater gave, as the environment sees it: the fields of an effect the nodes carried
+/// out, or any other output as given.
+enum Seen {
+    Command { launch: u64, command: EngineCommand },
+    Spawn { launch: u64 },
+    Claim { host: String, epoch: u64, scopes: Vec<Scope>, retire: Vec<u64> },
+    Stop { launch: u64 },
+    Other(Output),
+}
+
+/// Takes `input`, the nodes carrying out every effect it gives at once: each copy, spawn, claim,
+/// publication and retention succeeds, and each stop ends with the node reaping the process.
+/// Each effect's end is the input its consumption makes.
+fn drive(u: &mut Updater, input: Input) -> Vec<Seen> {
     let mut out = Vec::new();
     u.take(input);
     while let Some(o) = u.next() {
-        match &o {
-            Output::CopySource { .. } => {
-                u.take(Input::EffectReply(EffectReply::SourceCopied {
-                    ok: true,
-                    reason: String::new(),
-                }));
+        match o {
+            Output::CopySource(copy) => u.take(copy.copied(0)),
+            Output::Spawn(spawn) => {
+                out.push(Seen::Spawn {
+                    launch: spawn.launch(),
+                });
+                u.take(spawn.started(0));
             }
-            Output::Spawn { .. } => {
-                u.take(Input::EffectReply(EffectReply::Spawned {
-                    ok: true,
-                    reason: String::new(),
-                }));
+            Output::Claim(claim) => {
+                out.push(Seen::Claim {
+                    host: claim.host().to_owned(),
+                    epoch: claim.epoch(),
+                    scopes: claim.scopes().to_vec(),
+                    retire: claim.retire().to_vec(),
+                });
+                u.take(claim.claimed(0));
             }
-            Output::Claim { .. } => {
-                u.take(Input::EffectReply(EffectReply::Claimed {
-                    ok: true,
-                    reason: String::new(),
-                }));
+            Output::Publish(publish) => u.take(publish.published(0)),
+            Output::KeepWeights(keep) => u.take(keep.kept(0, String::new(), 0)),
+            Output::Stop(stop) => {
+                out.push(Seen::Stop {
+                    launch: stop.launch(),
+                });
+                u.take(stop.exited(0));
             }
-            Output::KeepWeights { host, .. } => {
-                u.take(Input::EffectReply(EffectReply::WeightsKept {
-                    host: host.clone(),
-                    moved_bytes: 0,
-                    refused: String::new(),
-                    error: None,
-                }));
-            }
-            _ => {}
+            Output::Command(command) => out.push(Seen::Command {
+                launch: command.launch(),
+                command: command.command().clone(),
+            }),
+            other => out.push(Seen::Other(other)),
         }
-        out.push(o);
     }
     out
+}
+
+/// An updater that took the serving epoch's record as a daemon's next image does.
+fn serving_updater() -> Updater {
+    let mut updater = Updater::new();
+    updater.take(Input::Adopt {
+        records: vec![(
+            1,
+            EpochRecord {
+                status: EpochStatus::Serving,
+                modules: "m1".to_owned(),
+                previous: None,
+                generation: Some(1),
+            },
+        )],
+        unavailable: Vec::new(),
+    });
+    while updater.next().is_some() {}
+    updater
 }
 
 fn scope(rank: u32) -> Vec<Scope> {
@@ -95,16 +128,7 @@ struct GenEnv {
 
 impl GenEnv {
     fn new() -> Self {
-        let mut updater = Updater::new();
-        updater.record_epoch(
-            1,
-            EpochRecord {
-                status: EpochStatus::Serving,
-                modules: "m1".to_owned(),
-                previous: None,
-                generation: Some(1),
-            },
-        );
+        let updater = serving_updater();
         let mut gst = BTreeMap::new();
         let mut cur_gen = BTreeMap::new();
         let mut next_gen = BTreeMap::new();
@@ -148,17 +172,17 @@ impl GenEnv {
         }
     }
 
-    fn deliver(&mut self, outputs: Vec<Output>) {
+    fn deliver(&mut self, outputs: Vec<Seen>) {
         for o in outputs {
             match o {
-                Output::Command { launch, command, .. } => {
+                Seen::Command { launch, command } => {
                     self.cmds.entry(launch).or_default().push(command);
                 }
-                Output::UpdateEnded {
+                Seen::Other(Output::UpdateEnded {
                     stage: Stage::RolledBack,
                     snapshot,
                     ..
-                } => {
+                }) => {
                     self.rolled_at = Some(self.stream.len());
                     if let Some(g) = snapshot.generation {
                         self.rolled_gens.insert(g);
@@ -639,16 +663,7 @@ struct EpochEnv {
 
 impl EpochEnv {
     fn new(with_bystander: bool) -> Self {
-        let mut updater = Updater::new();
-        updater.record_epoch(
-            1,
-            EpochRecord {
-                status: EpochStatus::Serving,
-                modules: "m1".to_owned(),
-                previous: None,
-                generation: Some(1),
-            },
-        );
+        let updater = serving_updater();
         let mut seed = BTreeMap::new();
         seed.insert(1, "s1");
         seed.insert(2, "s2");
@@ -751,21 +766,20 @@ impl EpochEnv {
         }
     }
 
-    fn deliver(&mut self, outputs: Vec<Output>) {
+    fn deliver(&mut self, outputs: Vec<Seen>) {
         for o in outputs {
             match o {
-                Output::Command { launch, command, .. } => {
+                Seen::Command { launch, command } => {
                     self.cmds.entry(launch).or_default().push(command);
                 }
-                Output::Spawn { launch, .. } => {
+                Seen::Spawn { launch } => {
                     self.eng_life.insert(launch, "starting");
                 }
-                Output::Claim {
+                Seen::Claim {
                     host,
                     epoch,
                     scopes,
                     retire,
-                    ..
                 } => {
                     let h: u64 = host.strip_prefix('h').unwrap().parse().unwrap();
                     let mut ends: BTreeSet<u64> = retire.into_iter().collect();
@@ -784,7 +798,7 @@ impl EpochEnv {
                         }
                     }
                 }
-                Output::Stop { launch, .. } => {
+                Seen::Stop { launch } => {
                     self.eng_life.insert(launch, "stopped");
                     for rq in self.reqs.values_mut() {
                         if rq.st == "running" && rq.engine == launch {
@@ -795,13 +809,13 @@ impl EpochEnv {
                         }
                     }
                 }
-                Output::Serve { epoch } => {
+                Seen::Other(Output::Serve { epoch }) => {
                     self.served = epoch;
                 }
-                Output::UpdateEnded {
+                Seen::Other(Output::UpdateEnded {
                     stage: Stage::RolledBack,
                     ..
-                } => {
+                }) => {
                     for (&l, &ep) in &self.eng_epoch {
                         if ep == 2 {
                             self.rolled_targets.insert(l);
@@ -886,7 +900,6 @@ impl EpochEnv {
                 drain_ms: 1000,
                 complete: false,
                 target_layouts: vec!["B".to_owned()],
-                retire: Vec::new(),
                 bystanders,
             })),
         };

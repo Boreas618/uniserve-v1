@@ -477,6 +477,7 @@ fn requests_go_to_the_target_from_its_first_serving() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     deployment.engines.start_spawned(BUILD);
     deployment.engines.engine(SPAWNED_PEER).withhold();
     deployment.run();
@@ -528,6 +529,7 @@ fn a_target_lost_while_preparing_abandons_the_update() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
 
@@ -565,18 +567,18 @@ fn a_target_that_lacks_room_parks_once_the_serving_engines_made_it() {
         .expect("the target's ask reached the leader");
     assert_eq!(
         (
-            wanted.update,
-            wanted.host.as_str(),
-            wanted.launch,
-            wanted.id,
-            wanted.devices.as_slice()
+            wanted.update(),
+            wanted.host(),
+            wanted.launch(),
+            wanted.id(),
+            wanted.devices()
         ),
         (1, HOST, SPAWNED, 1, [(GPU, 8 << 30)].as_slice())
     );
     assert!(asks.try_recv().is_err(), "one ask, passed on once");
     assert!(deployment.engines.received(PREVIOUS).is_empty());
 
-    deployment.updater.room_made(&wanted, Ok(()));
+    deployment.updater.done(|now_ns| wanted.made(now_ns));
     deployment.run();
     assert_eq!(
         deployment.engines.received(SPAWNED)[0],
@@ -616,7 +618,7 @@ fn room_the_serving_engines_cannot_make_abandons_the_update_and_they_grow_back()
                    too little room";
     deployment
         .updater
-        .room_made(&wanted, Err(refusal.to_owned()));
+        .done(|now_ns| wanted.refused(refusal.to_owned(), now_ns));
     deployment.run();
 
     let status = deployment.status();
@@ -626,7 +628,7 @@ fn room_the_serving_engines_cannot_make_abandons_the_update_and_they_grow_back()
         .as_str()
         .expect("the failure states a reason");
     assert!(
-        reason.contains(HOST) && reason.contains("8589934592 bytes") && reason.ends_with(refusal),
+        reason.contains(HOST) && reason.ends_with(refusal),
         "{reason}"
     );
     assert_eq!(
@@ -723,12 +725,13 @@ fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_ow
 /// revision's reason and the update's `failure` state of why the update did not stand.
 #[test]
 fn a_target_that_exits_as_it_starts_names_its_error_in_the_failure() {
-    let deployment = Deployment::new(Refusals::default());
+    let mut deployment = Deployment::new(Refusals::default());
     let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
     deployment
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     let error = "reading the launch at descriptor 92: unknown field `boundary_interval`, \
                  expected one of `max_tokens`, `block_size`";
     deployment
@@ -753,16 +756,18 @@ fn a_target_that_exits_as_it_starts_names_its_error_in_the_failure() {
 /// A rollback asked while the target prepares abandons the update.
 #[test]
 fn a_rollback_before_the_switch_abandons_an_epoch_update() {
-    let deployment = Deployment::new(Refusals::default());
+    let mut deployment = Deployment::new(Refusals::default());
     let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
     deployment
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     deployment
         .updater
         .rollback(decision("the wrong revision"))
         .expect("an update is in flight");
+    deployment.settle();
     assert_eq!(deployment.status()["phase"], "abandoned");
     assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
     assert_eq!(deployment.updater.unavailable(&deployment.target), None);
@@ -886,6 +891,7 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     deployment.engines.start_spawned(BUILD);
     deployment.engines.engine(SPAWNED).withhold();
     deployment.run();
@@ -1003,6 +1009,7 @@ fn a_target_that_fails_while_switching_leaves_the_serving_engine_serving() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     deployment.engines.start_spawned(BUILD);
     deployment.engines.engine(SPAWNED).withhold();
     deployment.run();
@@ -1057,20 +1064,12 @@ fn a_previous_epoch_kept_as_weights_is_relaunched_for_a_rollback() {
         .expect("an update is on trial");
     deployment.run();
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
-    assert_eq!(
-        deployment
-            .updater
-            .relaunch_due()
-            .into_iter()
-            .collect::<Vec<_>>(),
-        vec![PREVIOUS]
-    );
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
 
     // Its owner started it again at a new launch generation: requests return
     // to it, and the target drains.
-    deployment.updater.relaunched(PREVIOUS, 12);
+    deployment.relaunch(PREVIOUS, Ok(12));
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
     deployment.run();
     assert_eq!(
@@ -1078,7 +1077,7 @@ fn a_previous_epoch_kept_as_weights_is_relaunched_for_a_rollback() {
         ["promote", "drain"]
     );
     assert_eq!(deployment.status()["phase"], "rolled_back");
-    assert!(deployment.updater.relaunch_due().is_empty());
+    assert!(deployment.updater.relaunches().is_empty());
 }
 
 /// A node that cannot move the weights to host storage keeps them on its
@@ -1116,6 +1115,7 @@ fn a_serving_engine_lost_during_the_switch_is_not_drained() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     deployment.engines.start_spawned(BUILD);
     deployment.engines.engine(SPAWNED).withhold();
     deployment.run();
@@ -1162,12 +1162,110 @@ fn the_unavailable_marks_cross_a_daemon_handover() {
 
     let successor = Deployment::new(Refusals::default());
     assert_eq!(successor.updater.unavailable(&deployment.target), None);
-    successor.updater.adopt_unavailable(marks);
+    successor.updater.adopt_records(marks);
     assert_eq!(
         successor
             .updater
             .unavailable(&deployment.target)
             .map(|mark| mark.reason),
         Some(reason)
+    );
+}
+
+/// A previous-epoch engine its owner cannot start again for a rollback is reported as such: the
+/// rollback goes on without it, nothing serves its replica, no request is moved onto it, and the
+/// status names its launch and why.
+#[test]
+fn a_previous_epoch_that_does_not_start_again_is_reported_unserved() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    deployment.apply(update);
+    deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
+    deployment.run();
+    deployment
+        .updater
+        .rollback(decision("worse"))
+        .expect("an update is on trial");
+    deployment.run();
+    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+
+    let refusal = "the GPUs the epoch ran on are held by another deployment";
+    deployment.relaunch(PREVIOUS, Err(refusal));
+    deployment.run();
+
+    let status = deployment.status();
+    assert_eq!(status["phase"], "rolled_back");
+    let unserved = status["unserved"]
+        .as_array()
+        .expect("the status names the replicas left unserved");
+    assert_eq!(unserved.len(), 1, "{unserved:?}");
+    let entry = unserved[0].as_str().expect("an entry states its launch");
+    assert!(
+        entry.contains(&format!("launch generation {PREVIOUS}")) && entry.ends_with(refusal),
+        "{entry}"
+    );
+    // The previous epoch was never stated to serve again: no request returns to an engine that
+    // did not start.
+    assert_ne!(*deployment.epochs.served().borrow(), SERVING);
+}
+
+/// A commit whose stop of the previous epoch's engine is not proven, here because its node does
+/// not end it in time, reclaims none of that epoch's storage: the commit's claim retires nothing,
+/// and the status says the storage stays held.
+#[test]
+fn a_stop_without_proof_leaves_the_previous_epochs_storage_held() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    deployment.engines.refuse(Refusals {
+        stop: Some("rank-0: the processes of launch generations [4] did not end".to_owned()),
+        ..Refusals::default()
+    });
+
+    assert!(deployment.updater.commit().is_some());
+    deployment.run();
+
+    assert_eq!(deployment.engines.stops(), vec![Some(PREVIOUS)]);
+    let claims = deployment.engines.claims();
+    assert!(
+        claims.iter().all(|claim| !claim.retire.contains(&SERVING)),
+        "a claim retires the unproven epoch: {claims:?}"
+    );
+    let report = deployment.updater.status().expect("the update ran");
+    assert_eq!(report.phase, Phase::Committed);
+    let kept = report
+        .epoch_form
+        .expect("an epoch update's report")
+        .storage_kept;
+    assert!(
+        kept.iter()
+            .any(|kept| kept.starts_with(&format!("epoch {SERVING}:"))),
+        "{kept:?}"
+    );
+    assert!(
+        deployment.updater.retiring().is_empty(),
+        "nor is it retired later"
+    );
+}
+
+/// The same commit with the node's proof of the stop retires the previous epoch's storage.
+#[test]
+fn a_proven_stop_lets_the_commit_retire_the_previous_epoch() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment.apply(update);
+    assert!(deployment.updater.commit().is_some());
+    deployment.run();
+
+    let timeline = deployment.engines.timeline();
+    assert!(seen_at(&timeline, stopping(PREVIOUS)) < seen_at(&timeline, retiring(HOST, SERVING)));
+    let report = deployment.updater.status().expect("the update ran");
+    assert!(
+        report
+            .epoch_form
+            .expect("an epoch update's report")
+            .storage_kept
+            .is_empty()
     );
 }

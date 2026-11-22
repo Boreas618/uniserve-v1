@@ -22,10 +22,12 @@ use std::time::Duration;
 
 use proto::admin::{ManagedProcess, ProcessState};
 use proto::process::{self, Command, Exit, Report, Request, Spawn};
+use evoserve_core::updater as core;
 
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
 use crate::supervision::{Greeting, ProcessCommands, Start, ToService};
+use crate::updates::update::scope_from_core;
 
 /// The update's ends of the leader service: requests down, and what the
 /// service sees up.
@@ -69,6 +71,15 @@ pub(crate) enum Event {
     },
 }
 
+/// Why a spawn started no engine as far as the leader knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unstarted {
+    /// The node refused the spawn and started nothing, for the reason stated.
+    Refused(String),
+    /// Whether the node started the engine is unknown, for the reason stated.
+    Lost(String),
+}
+
 /// One engine process the daemon commands.
 struct Launch {
     /// The node it runs on.
@@ -102,6 +113,10 @@ pub(crate) struct Processes {
     /// Events raised here, ahead of the ones still on the link.
     queued: VecDeque<Event>,
     next_request: u64,
+    /// Where every reply to a request this daemon sent arrives, and its sending end, which each
+    /// request carries to the service.
+    replies: Receiver<process::Reply>,
+    reply_to: Sender<process::Reply>,
     /// What the daemon sends while a trace of convergence records it
     /// ([`crate::updates::trace`]): each command, each request with whether the node refused it,
     /// and each epoch requests are routed to, in the order sent; `None` while nothing records.
@@ -117,6 +132,7 @@ impl Processes {
         link: ProcessLink,
         recorder: Recorder,
     ) -> Self {
+        let (reply_to, replies) = std::sync::mpsc::channel();
         Self {
             epochs,
             deployment,
@@ -126,6 +142,8 @@ impl Processes {
             stopping: BTreeSet::new(),
             queued: VecDeque::new(),
             next_request: 1,
+            replies,
+            reply_to,
             journal: None,
         }
     }
@@ -153,13 +171,12 @@ impl Processes {
         &self.deployment
     }
 
-    /// Sends one request and waits for its reply. The service replies to every request: at once
-    /// for this node, once a member replied for another node, and with the member's loss when
-    /// that node's daemon is lost; a service that ended drops the reply's sender.
-    fn request(&mut self, kind: process::request::Kind) -> Result<process::Reply, String> {
+    /// Sends one request without waiting for its reply, which arrives with [`Self::replies`]
+    /// under the id this returns. The service replies to every request: at once for this node,
+    /// once a member replied for another node, and as lost when that node's daemon is lost.
+    fn send(&mut self, kind: process::request::Kind) -> Result<u64, String> {
         let id = self.next_request;
         self.next_request += 1;
-        let (reply, replied) = std::sync::mpsc::channel();
         self.link
             .requests
             .send((
@@ -167,12 +184,258 @@ impl Processes {
                     id,
                     kind: Some(kind),
                 },
-                reply,
+                self.reply_to.clone(),
             ))
             .map_err(|_| "the daemon's service stopped".to_owned())?;
-        replied
-            .recv()
-            .map_err(|_| format!("the daemon's service ended before it replied to request {id}"))
+        Ok(id)
+    }
+
+    /// The replies to this daemon's requests that arrived since the last call.
+    pub(crate) fn replies(&mut self) -> Vec<process::Reply> {
+        std::iter::from_fn(|| self.replies.try_recv().ok()).collect()
+    }
+
+    /// Asks `claim`'s node to claim its epoch's storage for its scopes, retiring its epochs to
+    /// retire and ending the epoch's retention of its scopes to release; [`Self::claimed`]
+    /// reads the reply. The claim is held before an engine of the epoch maps storage.
+    pub(crate) fn send_claim(&mut self, claim: &core::Claim) -> Result<u64, String> {
+        let scopes: Vec<process::Scope> = claim.scopes().iter().map(scope_from_core).collect();
+        let release: Vec<process::Scope> = claim.release().iter().map(scope_from_core).collect();
+        self.send(process::request::Kind::Claim(process::Claim {
+            host: claim.host().to_owned(),
+            deployment: self.deployment.clone(),
+            scopes,
+            // The node's daemon states the deployment's Storage Server settings.
+            storage: None,
+            epoch: claim.epoch(),
+            retire: claim.retire().to_vec(),
+            release,
+            // The leader's daemon states the deployment's peer secret.
+            peer_secret: Vec::new(),
+        }))
+    }
+
+    /// What the node replied to `claim`: `Ok` when it holds the claim; `reply` is `None` when no
+    /// reply came in time.
+    pub(crate) fn claimed(
+        &mut self,
+        claim: &core::Claim,
+        reply: Option<&process::Reply>,
+    ) -> Result<(), String> {
+        let result = match reply {
+            None => Err("the node did not reply to the claim in time".to_owned()),
+            Some(reply) if reply.error.is_empty() => Ok(()),
+            Some(reply) => Err(reply.error.clone()),
+        };
+        self.note(|| {
+            let epochs = |epochs: &[u64]| {
+                let mut epochs = epochs.to_vec();
+                epochs.sort_unstable();
+                epochs.dedup();
+                epochs
+            };
+            let scopes: Vec<process::Scope> = claim.scopes().iter().map(scope_from_core).collect();
+            let release: Vec<process::Scope> =
+                claim.release().iter().map(scope_from_core).collect();
+            serde_json::json!({
+                "k": "claim", "host": claim.host(), "epoch": claim.epoch(),
+                "scopes": crate::package::trace::scopes(&scopes),
+                "retire": epochs(claim.retire()),
+                "release": crate::package::trace::scopes(&release),
+                "refused": result.is_err(),
+            })
+        });
+        result
+    }
+
+    /// Asks `publish`'s node to publish its committed epoch at the node's Storage Server,
+    /// through the claim of the deployment the node holds; [`Self::published`] reads the reply.
+    pub(crate) fn send_publish(&mut self, publish: &core::Publish) -> Result<u64, String> {
+        self.send(process::request::Kind::PublishEpochs(
+            process::PublishEpochs {
+                host: publish.host().to_owned(),
+                deployment: self.deployment.clone(),
+                epochs: vec![publish.epoch()],
+            },
+        ))
+    }
+
+    /// What the node replied to `publish`: `Err` says why it did not publish (it holds no claim
+    /// of the deployment, or none of the epoch, or it did not reply in time).
+    pub(crate) fn published(
+        &mut self,
+        publish: &core::Publish,
+        reply: Option<&process::Reply>,
+    ) -> Result<(), String> {
+        let result = match reply {
+            None => Err("the node did not reply to the publication in time".to_owned()),
+            Some(reply) if !reply.error.is_empty() => Err(reply.error.clone()),
+            Some(reply) => match reply.kind {
+                Some(process::reply::Kind::EpochsPublished(_)) => Ok(()),
+                _ => Err("the daemon replied to a publication without its result".to_owned()),
+            },
+        };
+        self.note(|| {
+            serde_json::json!({
+                "k": "publish", "host": publish.host(), "epoch": publish.epoch(),
+                "refused": result.is_err(),
+            })
+        });
+        result
+    }
+
+    /// Asks the node of `host` to hold a copy of the source the module of `package` is built
+    /// from, which its engines build the module from (`crate::package::copy`): before an engine's
+    /// launch there and before a generation's preparation. [`Self::copied`] reads the reply.
+    pub(crate) fn send_copy(
+        &mut self,
+        host: &str,
+        (package, builtins): (Option<&proto::config::Package>, &proto::config::Package),
+    ) -> Result<u64, String> {
+        self.send(process::request::Kind::CopySource(
+            crate::package::copy::request(host, package, builtins),
+        ))
+    }
+
+    /// What the node of `host` replied to a copy of the module's source.
+    pub(crate) fn copied(host: &str, reply: Option<&process::Reply>) -> Result<(), String> {
+        match reply {
+            None => Err(format!(
+                "copying the source of the deployment's module to {host}: no reply in time"
+            )),
+            Some(reply) if reply.error.is_empty() => Ok(()),
+            Some(reply) => Err(format!(
+                "copying the source of the deployment's module to {host}: {}",
+                reply.error
+            )),
+        }
+    }
+
+    /// Asks `spawn`'s node to start the engine `launch` describes under `spawn`'s launch
+    /// generation, inheriting the reservations `inherit`; [`Self::spawned`] reads the reply.
+    ///
+    /// The launch generation is the update's, allocated once from the deployment's one allocator
+    /// (`EngineControl::launch_number`): an engine is started at one number and commanded by it,
+    /// so a second number taken here would give one launch two identities.
+    pub(crate) fn send_spawn(
+        &mut self,
+        spawn: &core::Spawn,
+        inherit: Vec<u64>,
+        launch: &proto::config::EngineArgs,
+    ) -> Result<u64, String> {
+        let generation = spawn.launch();
+        if generation == 0 {
+            return Err("a spawn states no launch generation".to_owned());
+        }
+        let mut launch = launch.clone();
+        launch.engine = generation;
+        // The engine finds the modules the revision records by their keys.
+        launch.module_keys = crate::package::revision::recorded_module_keys(&self.deployment)
+            .map_err(|error| format!("reading the revision's module keys: {error:#}"))?;
+        // The node that starts the process writes its launch file (`Spawn::launch`) and runs the
+        // `engine` command of its daemon's image with `--launch` naming it, which is the whole
+        // command line of a main process: the spawn's own arguments are left as the caller stated
+        // them.
+        let encoded = serde_json::to_vec(&launch)
+            .map_err(|error| format!("encoding the launch of engine {generation}: {error}"))?;
+        self.launches.insert(
+            generation,
+            Launch {
+                host: spawn.host().to_owned(),
+                group: spawn.group().to_owned(),
+                rank: u64::from(spawn.rank()),
+                epoch: None,
+                pid: None,
+                interface: None,
+            },
+        );
+        let sent = self.send(process::request::Kind::Spawn(Spawn {
+            host: spawn.host().to_owned(),
+            group: spawn.group().to_owned(),
+            rank: spawn.rank(),
+            generation,
+            inherit,
+            launch: encoded,
+        }));
+        if sent.is_err() {
+            self.launches.remove(&generation);
+        }
+        sent
+    }
+
+    /// What the node replied to the spawn of launch `generation`: its process id, or why it
+    /// started nothing (`Refused`), or that whether it started it is unknown (`Lost`: no reply
+    /// in time, or its node was lost), in which case the launch stays known here, so its
+    /// greeting, reports and exit still find it.
+    pub(crate) fn spawned(
+        &mut self,
+        generation: u64,
+        reply: Option<&process::Reply>,
+    ) -> Result<u32, Unstarted> {
+        let result = match reply {
+            None => Err(Unstarted::Lost(format!(
+                "the node did not reply to the spawn of engine {generation} in time"
+            ))),
+            Some(reply) if reply.lost => Err(Unstarted::Lost(reply.error.clone())),
+            Some(reply) if !reply.error.is_empty() => Err(Unstarted::Refused(reply.error.clone())),
+            Some(reply) => match reply.kind {
+                Some(process::reply::Kind::Spawned(spawned)) => Ok(spawned.pid),
+                _ => Err(Unstarted::Refused(
+                    "the daemon replied to a spawn without a process id".to_owned(),
+                )),
+            },
+        };
+        self.note(
+            || serde_json::json!({"k": "spawn", "launch": generation, "refused": result.is_err()}),
+        );
+        match &result {
+            Ok(pid) => {
+                if let Some(launch) = self.launches.get_mut(&generation) {
+                    launch.pid = Some(*pid);
+                }
+                self.row(generation, ProcessState::Starting);
+            }
+            Err(Unstarted::Refused(_)) => {
+                self.launches.remove(&generation);
+            }
+            Err(Unstarted::Lost(_)) => {}
+        }
+        result
+    }
+
+    /// Asks every node to stop `stop`'s launch of its worker group; [`Self::stopped`] reads the
+    /// reply. Its exit is no failure.
+    pub(crate) fn send_stop(&mut self, stop: &core::Stop) -> Result<u64, String> {
+        self.stopping.insert(stop.launch());
+        self.note(|| serde_json::json!({"k": "stop", "launch": stop.launch()}));
+        self.send(process::request::Kind::Stop(process::Stop {
+            group: stop.group().to_owned(),
+            generation: Some(stop.launch()),
+        }))
+    }
+
+    /// Whether the nodes' reply to `stop` proves its process ended: a node reaped it and names
+    /// it among the exited (`Ok`); otherwise why its end is not proven.
+    pub(crate) fn stopped(stop: &core::Stop, reply: Option<&process::Reply>) -> Result<(), String> {
+        let launch = stop.launch();
+        let Some(reply) = reply else {
+            return Err(format!(
+                "no node replied in time to the stop of the engine of launch generation {launch}"
+            ));
+        };
+        let exited = matches!(
+            &reply.kind,
+            Some(process::reply::Kind::Stopped(stopped)) if stopped.exited.contains(&launch)
+        );
+        if exited {
+            Ok(())
+        } else if reply.error.is_empty() {
+            Err(format!(
+                "no node reaped a process of launch generation {launch} for the stop"
+            ))
+        } else {
+            Err(reply.error.clone())
+        }
     }
 
     /// Raises the `Hello` of the engine whose process link greeted with `greeting` (its launch
@@ -313,212 +576,26 @@ impl Processes {
         });
     }
 
-    /// Claims `epoch`'s storage on `host` for `scopes`, retiring `retire`'s
-    /// epochs and ending the epoch's retention of `release`'s scopes, and holds the claim when it
-    /// returns `Ok`: the claim is held
-    /// before an engine of the epoch maps storage, so it is synchronous and
-    /// has no matching report. `Err` says the node refused and holds nothing.
-    pub(crate) fn claim(
-        &mut self,
-        host: &str,
-        epoch: u64,
-        scopes: &[process::Scope],
-        retire: &[u64],
-        release: &[process::Scope],
-    ) -> Result<(), String> {
-        let reply = self.request(process::request::Kind::Claim(process::Claim {
-            host: host.to_owned(),
-            deployment: self.deployment.clone(),
-            scopes: scopes.to_vec(),
-            // The node's daemon states the deployment's Storage Server settings.
-            storage: None,
-            epoch,
-            retire: retire.to_vec(),
-            release: release.to_vec(),
-            // The leader's daemon states the deployment's peer secret.
-            peer_secret: Vec::new(),
-        }));
-        let refused = reply.as_ref().map_or(true, |reply| !reply.error.is_empty());
-        self.note(|| {
-            let epochs = |epochs: &[u64]| {
-                let mut epochs = epochs.to_vec();
-                epochs.sort_unstable();
-                epochs.dedup();
-                epochs
-            };
-            serde_json::json!({
-                "k": "claim", "host": host, "epoch": epoch,
-                "scopes": crate::package::trace::scopes(scopes),
-                "retire": epochs(retire),
-                "release": crate::package::trace::scopes(release),
-                "refused": refused,
-            })
-        });
-        let reply = reply?;
-        if reply.error.is_empty() {
-            Ok(())
-        } else {
-            Err(reply.error)
+    /// Sends `command` to its engine, translated into `kind`: the leader's service carries it
+    /// down the process link that engine opened under its launch generation. `Err` says why it
+    /// does not reach the engine: no launch of that generation on that host is known here, or
+    /// the service stopped.
+    pub(crate) fn command(&mut self, command: &core::Command, kind: Command) -> Result<(), String> {
+        let (host, generation) = (command.host(), command.launch());
+        match self.launches.get(&generation) {
+            Some(launch) if launch.host == host => {}
+            _ => {
+                return Err(format!(
+                    "no engine of launch generation {generation} on {host} is known to this \
+                     daemon's supervision"
+                ));
+            }
         }
-    }
-
-    /// Publishes the committed `epochs` at `host`'s Storage Server, through
-    /// the claim of the deployment the node holds. `Err` says why the node
-    /// refused: it holds no claim of the deployment, or none of an epoch.
-    pub(crate) fn publish(&mut self, host: &str, epochs: &[u64]) -> Result<(), String> {
-        let reply = self.request(process::request::Kind::PublishEpochs(
-            process::PublishEpochs {
-                host: host.to_owned(),
-                deployment: self.deployment.clone(),
-                epochs: epochs.to_vec(),
-            },
-        ));
-        let published = matches!(
-            &reply,
-            Ok(reply) if reply.error.is_empty()
-                && matches!(reply.kind, Some(process::reply::Kind::EpochsPublished(_)))
-        );
-        for epoch in epochs {
-            self.note(|| {
-                serde_json::json!({"k": "publish", "host": host, "epoch": epoch, "refused": !published})
-            });
-        }
-        let reply = reply?;
-        if !reply.error.is_empty() {
-            return Err(reply.error);
-        }
-        match reply.kind {
-            Some(process::reply::Kind::EpochsPublished(_)) => Ok(()),
-            _ => Err("the daemon replied to a publication without its result".to_owned()),
-        }
-    }
-
-    /// Has the node of `host` hold a copy of the source the module of `package` is built from,
-    /// which its engines build the module from (`crate::package::copy`): before an engine's
-    /// launch there and before a generation's preparation.
-    ///
-    /// # Errors
-    ///
-    /// The leader holds no copy of the source, or the node cannot write it.
-    pub(crate) fn copy_source(
-        &mut self,
-        host: &str,
-        (package, builtins): (Option<&proto::config::Package>, &proto::config::Package),
-    ) -> Result<(), String> {
-        let reply = self.request(process::request::Kind::CopySource(
-            crate::package::copy::request(host, package, builtins),
-        ))?;
-        if !reply.error.is_empty() {
-            return Err(format!(
-                "copying the source of the deployment's module to {host}: {}",
-                reply.error
-            ));
-        }
-        Ok(())
-    }
-
-    /// Starts the engine `spawn` names from `launch`, and returns its process
-    /// id.
-    ///
-    /// The launch generation is the caller's, allocated once from the
-    /// deployment's one allocator (`EngineControl::launch_number`): an engine is
-    /// started at one number and commanded by it, so a second number taken
-    /// here would give one launch two identities.
-    pub(crate) fn spawn(
-        &mut self,
-        mut spawn: Spawn,
-        launch: &proto::config::EngineArgs,
-    ) -> Result<u32, String> {
-        let generation = spawn.generation;
-        if generation == 0 {
-            return Err("a spawn states no launch generation".to_owned());
-        }
-        let config = &launch.engine_config;
-        self.copy_source(&spawn.host, (config.package.as_ref(), &config.builtins))?;
-        let mut launch = launch.clone();
-        launch.engine = generation;
-        // The engine finds the modules the revision records by their keys.
-        launch.module_keys = crate::package::revision::recorded_module_keys(&self.deployment)
-            .map_err(|error| format!("reading the revision's module keys: {error:#}"))?;
-        // The node that starts the process writes its launch file (`Spawn::launch`) and runs the
-        // `engine` command of its daemon's image with `--launch` naming it, which is the whole
-        // command line of a main process: the spawn's own arguments are left as the caller stated
-        // them.
-        spawn.launch = serde_json::to_vec(&launch)
-            .map_err(|error| format!("encoding the launch of engine {generation}: {error}"))?;
-        self.launches.insert(
-            generation,
-            Launch {
-                host: spawn.host.clone(),
-                group: spawn.group.clone(),
-                rank: u64::from(spawn.rank),
-                epoch: None,
-                pid: None,
-                interface: None,
-            },
-        );
-
-        let reply = self.request(process::request::Kind::Spawn(spawn));
-        let spawned = matches!(
-            &reply,
-            Ok(reply) if reply.error.is_empty()
-                && matches!(reply.kind, Some(process::reply::Kind::Spawned(_)))
-        );
-        self.note(|| serde_json::json!({"k": "spawn", "launch": generation, "refused": !spawned}));
-        let reply = reply.inspect_err(|_| {
-            self.launches.remove(&generation);
-        })?;
-        if !reply.error.is_empty() {
-            self.launches.remove(&generation);
-            return Err(reply.error);
-        }
-        let Some(process::reply::Kind::Spawned(spawned)) = reply.kind else {
-            self.launches.remove(&generation);
-            return Err("the daemon replied to a spawn without a process id".to_owned());
-        };
-        if let Some(launch) = self.launches.get_mut(&generation) {
-            launch.pid = Some(spawned.pid);
-        }
-        self.row(generation, ProcessState::Starting);
-        Ok(spawned.pid)
-    }
-
-    /// Stops one launch generation of `group` on every node; every generation
-    /// when `generation` is `None`.
-    pub(crate) fn stop(&mut self, group: &str, generation: Option<u64>) {
-        if let Some(generation) = generation {
-            self.stopping.insert(generation);
-        } else {
-            self.stopping.extend(
-                self.launches
-                    .iter()
-                    .filter(|(_, launch)| launch.group == group)
-                    .map(|(generation, _)| *generation),
-            );
-        }
-        self.note(|| serde_json::json!({"k": "stop", "launch": generation.unwrap_or(0)}));
-        let reply = self.request(process::request::Kind::Stop(process::Stop {
-            group: group.to_owned(),
-            generation,
-        }));
-        if let Err(reason) = reply {
-            tracing::warn!(%group, generation = ?generation, %reason, "the stop did not reach every node");
-        }
-    }
-
-    /// Commands the engine of launch generation `generation` on `host`: the leader's service
-    /// carries it down the process link that engine opened under that number.
-    pub(crate) fn command(&mut self, host: &str, generation: u64, command: Command) {
-        let Some(launch) = self.launches.get(&generation) else {
-            return;
-        };
-        if launch.host != host {
-            return;
-        }
-        self.note(|| crate::package::trace::command_of(generation, &command));
-        if let Err(error) = self.link.commands.send(generation, command) {
-            tracing::warn!(%host, generation, %error, "a command did not reach the engine");
-        }
+        self.note(|| crate::package::trace::command_of(generation, &kind));
+        self.link
+            .commands
+            .send(generation, kind)
+            .map_err(|error| format!("the command did not reach the engine: {error}"))
     }
 
     /// Records the engine of `generation` on `host`, which the daemon's engine control started
@@ -541,40 +618,40 @@ impl Processes {
         self.epochs.announce_serve(epoch);
     }
 
-    /// Retains `epoch`'s weights on `host` once its processes exited, and
-    /// releases the rest of its exclusive storage; with `to_host` the weights
-    /// it alone retains move to host storage. Returns what the node did.
-    pub(crate) fn keep_weights(
-        &mut self,
-        host: &str,
-        epoch: u64,
-        to_host: bool,
-    ) -> Result<process::WeightsKept, String> {
-        let reply = self.request(process::request::Kind::KeepWeights(process::KeepWeights {
-            host: host.to_owned(),
+    /// Asks `keep`'s node to retain its epoch's weights, whose engines on the node were all
+    /// proven ended, and to release the rest of the epoch's exclusive storage there, moving the
+    /// weights it alone retains to host storage when asked; [`Self::kept`] reads the reply.
+    pub(crate) fn send_keep(&mut self, keep: &core::KeepWeights) -> Result<u64, String> {
+        self.send(process::request::Kind::KeepWeights(process::KeepWeights {
+            host: keep.host().to_owned(),
             deployment: self.deployment.clone(),
-            epochs: vec![epoch],
-            to_host,
+            epochs: vec![keep.epoch()],
+            to_host: keep.to_host(),
             cache_keys: Vec::new(),
-        }));
-        let kept = matches!(
-            &reply,
-            Ok(reply) if reply.error.is_empty()
-                && matches!(reply.kind, Some(process::reply::Kind::WeightsKept(_)))
-        );
+        }))
+    }
+
+    /// What the node did of `keep`.
+    pub(crate) fn kept(
+        &mut self,
+        keep: &core::KeepWeights,
+        reply: Option<&process::Reply>,
+    ) -> Result<process::WeightsKept, String> {
+        let result = match reply {
+            None => Err("the node did not reply to the retention in time".to_owned()),
+            Some(reply) if !reply.error.is_empty() => Err(reply.error.clone()),
+            Some(reply) => match &reply.kind {
+                Some(process::reply::Kind::WeightsKept(kept)) => Ok(kept.clone()),
+                _ => Err("the daemon replied to a retention without its report".to_owned()),
+            },
+        };
         self.note(|| {
             serde_json::json!({
-                "k": "keep", "host": host, "epoch": epoch, "toHost": to_host, "refused": !kept,
+                "k": "keep", "host": keep.host(), "epoch": keep.epoch(),
+                "toHost": keep.to_host(), "refused": result.is_err(),
             })
         });
-        let reply = reply?;
-        if !reply.error.is_empty() {
-            return Err(reply.error);
-        }
-        match reply.kind {
-            Some(process::reply::Kind::WeightsKept(kept)) => Ok(kept),
-            _ => Err("the daemon replied to a retention without its report".to_owned()),
-        }
+        result
     }
 
     /// Records the engine `started` describes, which the service started for the daemon's engine
@@ -653,15 +730,39 @@ mod tests {
         (epochs, engines, processes, recorder)
     }
 
-    fn spawn(host: &str, generation: u64) -> Spawn {
-        Spawn {
-            host: host.to_owned(),
-            group: "engine".to_owned(),
-            rank: 0,
-            generation,
-            inherit: Vec::new(),
-            launch: Vec::new(),
+    /// The spawn of the engine of launch `generation` on `host`, as an update asks for it.
+    fn spawn(host: &str, generation: u64) -> core::Spawn {
+        core::replayed::spawn(generation, 0, host, "engine", 0, generation)
+    }
+
+    /// The reply to the request `id`, which the fake node sends from its own thread.
+    fn reply(processes: &mut Processes, id: u64) -> process::Reply {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(reply) = processes.replies().into_iter().find(|reply| reply.id == id) {
+                return reply;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no reply to request {id}"
+            );
+            std::thread::yield_now();
         }
+    }
+
+    /// Starts the engine `spawn` names from `launch` and returns its process id.
+    fn start(
+        processes: &mut Processes,
+        spawn: &core::Spawn,
+        launch: &proto::config::EngineArgs,
+    ) -> u32 {
+        let id = processes
+            .send_spawn(spawn, Vec::new(), launch)
+            .expect("the spawn is sent");
+        let reply = reply(processes, id);
+        processes
+            .spawned(spawn.launch(), Some(&reply))
+            .expect("the node starts it")
     }
 
     /// A launch that names the engine it succeeds, so the engine parks.
@@ -692,9 +793,7 @@ mod tests {
             interface: None,
         }]);
 
-        let pid = processes
-            .spawn(spawn("n0", 7), &launch())
-            .expect("the node starts it");
+        let pid = start(&mut processes, &spawn("n0", 7), &launch());
         assert_eq!(pid, testkit::process::pid(7));
         let rows = epochs.processes();
         assert_eq!(rows.len(), 2);
@@ -726,9 +825,20 @@ mod tests {
         let promote = Command {
             kind: Some(command::Kind::Promote(process::Promote::default())),
         };
-        processes.command("n0", 7, promote.clone());
-        // Another host's engine of that number does not exist.
-        processes.command("n1", 7, promote);
+        let promoting = core::EngineCommand::Promote {
+            recompute: false,
+            grow: false,
+        };
+        processes
+            .command(
+                &core::replayed::command("n0", 7, promoting.clone()),
+                promote.clone(),
+            )
+            .expect("the engine of launch 7 on n0 is commanded");
+        // Another host's engine of that number does not exist: the command reaches nothing, and
+        // says so.
+        let elsewhere = processes.command(&core::replayed::command("n1", 7, promoting), promote);
+        assert!(elsewhere.is_err(), "{elsewhere:?}");
         assert!(engines.deliver());
         assert_eq!(engines.received(7).len(), 1);
         processes.events();
@@ -742,12 +852,13 @@ mod tests {
     async fn a_stop_is_stopped_and_an_exit_nobody_asked_for_failed() {
         let (epochs, engines, mut processes, recorder) = recorded();
         for generation in [7, 8] {
-            processes
-                .spawn(spawn("n0", generation), &launch())
-                .expect("the node starts it");
+            start(&mut processes, &spawn("n0", generation), &launch());
         }
-        processes.stop("engine", Some(7));
+        let stop = core::replayed::stop(3, "engine", 7);
+        let id = processes.send_stop(&stop).expect("the stop is sent");
+        let stopped = reply(&mut processes, id);
         assert_eq!(engines.stops(), vec![Some(7)]);
+        assert_eq!(Processes::stopped(&stop, Some(&stopped)), Ok(()));
         engines.exit("n0", 7, "exit status: 0");
         engines.exit("n0", 8, "signal: 11");
         let events = processes.events();
@@ -848,6 +959,32 @@ mod tests {
         );
     }
 
+    /// A stop whose node names its process as not exited, and one no node replied to in time,
+    /// prove no end of it.
+    #[test]
+    fn a_stop_without_the_nodes_reaping_proves_nothing() {
+        let stop = core::replayed::stop(3, "engine", 7);
+        let unreaped = process::Reply {
+            id: 1,
+            error: String::new(),
+            kind: Some(process::reply::Kind::Stopped(process::Stopped {
+                exited: vec![8],
+            })),
+            lost: false,
+        };
+        assert!(Processes::stopped(&stop, Some(&unreaped)).is_err());
+        let lost = process::Reply {
+            id: 1,
+            error: "the daemon of node 1 (n1) was lost before it replied".to_owned(),
+            kind: Some(process::reply::Kind::Stopped(process::Stopped::default())),
+            lost: false,
+        };
+        let reason =
+            Processes::stopped(&stop, Some(&lost)).expect_err("a lost node proves nothing");
+        assert!(reason.contains("was lost"), "{reason}");
+        assert!(Processes::stopped(&stop, None).is_err());
+    }
+
     /// A claim names the deployment, the epoch, its scopes and what it
     /// retires.
     #[test]
@@ -857,8 +994,21 @@ mod tests {
             group: "engine".to_owned(),
             rank: 0,
         }];
+        let claim = core::replayed::claim(
+            1,
+            "n0",
+            12,
+            vec![core::Scope {
+                group: "engine".to_owned(),
+                rank: 0,
+            }],
+            vec![11],
+            Vec::new(),
+        );
+        let id = processes.send_claim(&claim).expect("the claim is sent");
+        let claimed = reply(&mut processes, id);
         processes
-            .claim("n0", 12, &scopes, &[11], &[])
+            .claimed(&claim, Some(&claimed))
             .expect("the node claims the epoch");
         let claims = engines.claims();
         assert_eq!(claims.len(), 1);
