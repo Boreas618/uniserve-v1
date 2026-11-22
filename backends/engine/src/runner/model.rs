@@ -48,7 +48,7 @@ pub struct Sampling {
     /// The token after each row in its row's tree, which a strided step that reports scores
     /// has scored beside its chosen tokens (`u32::MAX` for a row followed by none): `[rows]`
     /// U32, and their log-probabilities and ranks, written.
-    pub drafts: Option<[Tensor; 3]>,
+    pub successors: Option<[Tensor; 3]>,
     /// A strided step's token ids, `[requests, stride]` U32, the tree whose path to each token
     /// its penalties count (`evoserve::sampling::Sampling::inputs`); `None` for a step of
     /// stride one or a packed step.
@@ -108,14 +108,14 @@ impl Sampling {
                 .as_ref()
                 .map(|scores| scores.part(first, count))
                 .transpose()?,
-            drafts: self
-                .drafts
+            successors: self
+                .successors
                 .as_ref()
-                .map(|drafts| -> tensor::Result<[Tensor; 3]> {
+                .map(|successors| -> tensor::Result<[Tensor; 3]> {
                     Ok([
-                        narrow(&drafts[0])?,
-                        narrow(&drafts[1])?,
-                        narrow(&drafts[2])?,
+                        narrow(&successors[0])?,
+                        narrow(&successors[1])?,
+                        narrow(&successors[2])?,
                     ])
                 })
                 .transpose()?,

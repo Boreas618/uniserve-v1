@@ -965,17 +965,19 @@ impl TensorHost {
                 Access::Write,
             ),
             lend(
-                record.drafts.as_ref().map(|drafts| &drafts[0]),
+                record.successors.as_ref().map(|successors| &successors[0]),
                 Access::Read,
             ),
             lend(
-                record.drafts.as_ref().map(|drafts| &drafts[1]),
+                record.successors.as_ref().map(|successors| &successors[1]),
                 Access::Write,
             ),
             lend(
-                record.drafts.as_ref().map(|drafts| &drafts[2]),
+                record.successors.as_ref().map(|successors| &successors[2]),
                 Access::Write,
             ),
+            lend(record.inputs.as_ref(), Access::Read),
+            lend(record.parents.as_ref(), Access::Read),
         ])
     }
 
