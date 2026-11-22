@@ -14,7 +14,7 @@
 //! | Does a written position change later? | No: [`Context::append`] | A full page is published and other requests map it |
 //! | | Yes: [`Context::overwrite`] | The context is private; a copy is published at page boundaries |
 //! | What does a position depend on? | Every input up to it: the default | The key is the digest of the input prefix |
-//! | | Every input up to some after it: [`Context::reads_ahead`] | The key of a page also covers the inputs after it its last position reads, and a page is published once they are known |
+//! | | Every input up to some after it: [`Context::after`] | The key of a block also covers the inputs after it its last position reads, and a block is published once the record holds them |
 //! | | The input of the call that wrote it: [`Context::content`] | The key is the digest of that input |
 //!
 //! ## A context keyed by content
@@ -29,6 +29,16 @@
 //! | A step that reads it | The rows it holds at the step's tokens, `[tokens, width]`; any row at a token it does not hold | One U8 flag a token, `[tokens, 1]`: set where the context holds the token's position |
 //!
 //! A step whose tokens can hold no row of it (a decode) is lent neither half: both are unbound.
+//!
+//! ## Positions past a step's commit
+//!
+//! Two more facts of an appended context concern the positions around the ones a step commits,
+//! and the base reserves and keys the context from them:
+//!
+//! | Fact | Declared by | What the base does with it |
+//! | --- | --- | --- |
+//! | A step writes positions past the last one it commits (a drafter's chain) | [`Context::ahead`] | It reserves them with the step and publishes none of them |
+//! | A position depends on the input after it (an entry that embeds the next token) | [`Context::after`] | Its block keys cover that many more tokens, and a block is published once the record holds them |
 
 use serde::{Deserialize, Serialize};
 
@@ -44,10 +54,6 @@ pub struct Context {
     appends: bool,
     window: Option<usize>,
     content: bool,
-    /// The inputs after a position its entry depends on beside every input up to it
-    /// ([`Context::reads_ahead`]).
-    #[serde(default)]
-    ahead: usize,
     /// The layers the context keeps, each the same fields.
     layers: usize,
     /// What each layer keeps, in layout order: a field's name, its element type, and the extents
@@ -57,6 +63,12 @@ pub struct Context {
     /// The positions one entry of each field stands for, in the fields' order: one for a field
     /// kept at every position ([`Context::every`]).
     strides: Vec<usize>,
+    /// The positions past the last one a step commits that the step writes ([`Context::ahead`]).
+    #[serde(default)]
+    ahead: usize,
+    /// The input positions past its own that a position depends on ([`Context::after`]).
+    #[serde(default)]
+    after: usize,
     /// What earlier steps wrote: read-only in a forward.
     #[serde(skip, default = "Tensor::unbound")]
     past: Tensor,
@@ -143,18 +155,66 @@ impl Context {
 
     /// States that a position depends only on the input of the call that wrote it, so requests
     /// with the same input share it whatever preceded it.
+    ///
+    /// # Panics
+    ///
+    /// Refused for a context whose positions depend on the input after them ([`Self::after`]),
+    /// which no single call's input determines.
     pub fn content(mut self) -> Self {
+        assert!(
+            self.after == 0,
+            "a context keyed by content depends on no input after its positions, and this one \
+             declares {} positions after",
+            self.after
+        );
         self.content = true;
         self
     }
 
-    /// States that an appended context's entry at a position depends on the `inputs` inputs
-    /// after it beside every input up to it, as a drafter's entry at a position embeds the token
-    /// after it. The base keys a page by those inputs too and publishes it only once they are
-    /// known; a step that computes the position is lent them where the request holds them
-    /// ([`Batch::next`](crate::model::Batch::next)).
-    pub fn reads_ahead(mut self, inputs: usize) -> Self {
-        self.ahead = inputs;
+    /// States that a step writes this appended context at up to `positions` positions past the
+    /// last position it commits: a drafter's chain, whose entries at the drafts it proposes the
+    /// next step reads. The base reserves them with the step, publishes none of them, and treats
+    /// them as unwritten until a later step computes them. Zero positions, the default, writes
+    /// none.
+    ///
+    /// # Panics
+    ///
+    /// Refused for an overwritten context, which keeps a request's state rather than positions.
+    #[must_use]
+    pub fn ahead(mut self, positions: usize) -> Self {
+        assert!(
+            self.appends || positions == 0,
+            "an overwritten context keeps no positions, so a step writes none of it {positions} \
+             positions ahead"
+        );
+        self.ahead = positions;
+        self
+    }
+
+    /// States that position `p` of this appended context depends on the input through
+    /// `p + positions`: an entry that embeds the token after its position (a multi-token
+    /// prediction head's). Its block keys cover `positions` more tokens, and the base publishes a
+    /// block only once the request's record holds them. Zero positions, the default, depends on
+    /// the input up to the position alone.
+    ///
+    /// # Panics
+    ///
+    /// Refused for an overwritten context, whose published copies are keyed by the prefix they
+    /// follow, and for a context keyed by content ([`Self::content`]), keyed by its call's input
+    /// alone.
+    #[must_use]
+    pub fn after(mut self, positions: usize) -> Self {
+        assert!(
+            positions == 0 || (self.appends && !self.content),
+            "only an appended context keyed by prefix depends on input after its positions, and \
+             this one is {}",
+            if self.appends {
+                "keyed by content"
+            } else {
+                "overwritten"
+            }
+        );
+        self.after = positions;
         self
     }
 
@@ -185,10 +245,11 @@ impl Context {
             appends,
             window: None,
             content: false,
-            ahead: 0,
             layers: 0,
             fields: Vec::new(),
             strides: Vec::new(),
+            ahead: 0,
+            after: 0,
             past: Tensor::unbound(),
             present: Tensor::unbound(),
         }
@@ -199,10 +260,11 @@ impl Context {
         Self {
             window: self.window,
             content: self.content,
-            ahead: self.ahead,
             layers: self.layers,
             fields: self.fields.clone(),
             strides: self.strides.clone(),
+            ahead: self.ahead,
+            after: self.after,
             ..Self::new(self.bytes, self.appends)
         }
     }
@@ -233,12 +295,6 @@ impl Context {
         self.content
     }
 
-    /// The inputs after a position its entry depends on ([`Self::reads_ahead`]); zero for an
-    /// entry of the inputs up to its position alone.
-    pub fn ahead(&self) -> usize {
-        self.ahead
-    }
-
     /// The layers the context keeps.
     pub fn layers(&self) -> usize {
         self.layers
@@ -254,6 +310,16 @@ impl Context {
     /// The positions one entry of each field stands for, in the fields' order ([`Self::every`]).
     pub fn strides(&self) -> &[usize] {
         &self.strides
+    }
+
+    /// The positions past the last one a step commits that the step writes ([`Self::ahead`]).
+    pub fn ahead_positions(&self) -> usize {
+        self.ahead
+    }
+
+    /// The input positions past its own that a position depends on ([`Self::after`]).
+    pub fn after_positions(&self) -> usize {
+        self.after
     }
 }
 
@@ -527,5 +593,53 @@ impl crate::kernel::Op for CopyRowsBatch {
             into,
             from,
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::panic::catch_unwind;
+
+    use super::*;
+    use crate::abi;
+
+    fn keys() -> Context {
+        Context::append(2, &[("keys", DType::Bf16, &[4, 64])])
+    }
+
+    fn state() -> Context {
+        Context::overwrite(2, &[("state", DType::F32, &[4, 64, 64])])
+    }
+
+    #[test]
+    fn an_appended_context_declares_positions_ahead_and_after_as_the_base_reads_them() {
+        let context = keys().ahead(3).after(1);
+        assert_eq!(context.ahead_positions(), 3);
+        assert_eq!(context.after_positions(), 1);
+
+        // The base reads the declaration from its wire encoding.
+        let read: Context = abi::decode(&abi::encode(&context.declaration()).unwrap()).unwrap();
+        assert_eq!(read.ahead_positions(), 3);
+        assert_eq!(read.after_positions(), 1);
+
+        // Undeclared, neither reaches past the committed positions.
+        assert_eq!(keys().ahead_positions(), 0);
+        assert_eq!(keys().after_positions(), 0);
+
+        // A content context may still be written ahead; zero positions is the default anywhere.
+        assert_eq!(keys().content().ahead(2).ahead_positions(), 2);
+        assert_eq!(state().ahead(0).after(0).ahead_positions(), 0);
+    }
+
+    #[test]
+    fn a_context_that_keeps_no_positions_or_is_keyed_by_content_refuses_them() {
+        // An overwritten context keeps a request's state, not positions.
+        assert!(catch_unwind(|| state().ahead(1)).is_err());
+        assert!(catch_unwind(|| state().after(1)).is_err());
+
+        // A context keyed by its call's input depends on no input after its positions, in
+        // either order of declaration.
+        assert!(catch_unwind(|| keys().content().after(1)).is_err());
+        assert!(catch_unwind(|| keys().after(1).content()).is_err());
     }
 }
