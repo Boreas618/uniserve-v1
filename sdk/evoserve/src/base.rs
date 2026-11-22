@@ -779,7 +779,7 @@ pub(crate) enum SpanField {
     Reference = 4,
     /// The queue's message (`crate::schedule::Queue`).
     Queue = 5,
-    /// The batch's message (`crate::schedule::Batch`).
+    /// The batch's message (`crate::probe::Batch`).
     Batch = 6,
     /// The most likely tokens at each position, `Vec<Vec<u32>>`'s message.
     Candidates = 7,

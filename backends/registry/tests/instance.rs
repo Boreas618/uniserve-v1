@@ -30,7 +30,9 @@ use evoserve::objects::{
     StatsObject, TensorObject,
 };
 use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Budget as StepBudget, Group, Queue};
+use evoserve::decision::Brand;
+use evoserve::interface::Stub;
+use evoserve::schedule::{Budget as StepBudget, Group, Queue, Schedule as _};
 use evoserve::tensor::DType;
 use evoserve::tier::Key;
 use evoserve::time::Instant;
@@ -578,6 +580,65 @@ fn model_objects_with(
     (objects, CHECKPOINT)
 }
 
+/// A failed call of a schedule through its stub: the registry's error, or the stub's refusal of
+/// the reply.
+#[derive(Debug)]
+enum Failure {
+    Registry(Error),
+    Refused(
+        #[expect(dead_code, reason = "the refusal is read in an assertion's message")]
+        evoserve::Error,
+    ),
+}
+
+impl From<evoserve::Error> for Failure {
+    fn from(error: evoserve::Error) -> Self {
+        Self::Refused(error)
+    }
+}
+
+/// A call of a method of an instance's implementation: its index and encoded arguments, to the
+/// encoded value returned.
+type Invoke<'a> = dyn FnMut(u32, &[u8]) -> std::result::Result<Vec<u8>, Error> + 'a;
+
+/// The step decision of `waiting` (waiting requests, by id) over one group of 1024 free positions,
+/// lent through `invoke` to the schedule at `"schedule"` as the engine lends it: each batch's
+/// work as (request, tokens).
+fn pick(
+    invoke: &mut Invoke<'_>,
+    waiting: &[u64],
+) -> std::result::Result<Vec<Vec<(u64, u32)>>, Failure> {
+    let requests: Vec<Request> = waiting
+        .iter()
+        .map(|&id| Request::new(RequestId(id), None))
+        .collect();
+    let budget = StepBudget {
+        tokens: 8192,
+        requests: 256,
+        buckets: Vec::new(),
+    };
+    let mut call = |method: u32, input: &[u8]| invoke(method, input).map_err(Failure::Registry);
+    let mut schedule = Stub::<dyn evoserve::schedule::Schedule, Failure>::new(&mut call);
+    let batches = Brand::new(|brand| {
+        let groups = vec![Group::new(0, 1024, Vec::new())];
+        let batches = schedule.pick(brand.lend(requests), brand.lend(groups), budget);
+        batches
+            .into_iter()
+            .map(|batch| {
+                batch
+                    .work
+                    .into_iter()
+                    .map(|work| (waiting[brand.index(work.request)], work.tokens.get()))
+                    .collect()
+            })
+            .collect()
+    });
+    match schedule.failure() {
+        Some(failure) => Err(failure),
+        None => Ok(batches),
+    }
+}
+
 fn schedule_objects() -> Objects {
     let mut objects = Objects::new();
     objects.register_service::<dyn QueueObject>(Box::new(TestQueue), Access::Read);
@@ -932,25 +993,17 @@ fn launch_inside_schedule_pick_faults_with_wrong_interface_or_no_handle() {
         BUDGET,
     )
     .expect("registers");
-    let queue = Queue::new(
-        Vec::new(),
-        vec![Request::new(RequestId(999), None)],
-        vec![Group::new(0, 1024, Vec::new())],
-        Instant::from_nanos(0),
-    );
-    let budget = StepBudget {
-        tokens: 8192,
-        requests: 256,
-        buckets: Vec::new(),
-    };
-
-    let err = registry
-        .call::<_, Vec<Batch>>("Schedule", "schedule", 0, &(queue, budget.clone()))
-        .expect_err("launch inside Schedule::pick must fault");
+    let err = pick(
+        &mut |method, input| registry.invoke("Schedule", "schedule", method, input),
+        &[999],
+    )
+    .expect_err("launch inside Schedule::pick must fault");
     assert!(
         matches!(
             err,
-            Error::Fault(Fault::WrongInterface { .. } | Fault::NoHandle(_))
+            Failure::Registry(Error::Fault(
+                Fault::WrongInterface { .. } | Fault::NoHandle(_)
+            ))
         ),
         "expected handle fault, got {err:?}"
     );
@@ -958,17 +1011,12 @@ fn launch_inside_schedule_pick_faults_with_wrong_interface_or_no_handle() {
     // Unregistering the faulted deployment schedule immediately falls back to built-in `arrival`,
     // and serving continues cleanly with zero failed requests!
     assert!(registry.unregister("Schedule", "schedule"));
-    let normal_queue = Queue::new(
-        Vec::new(),
-        vec![Request::new(RequestId(1), None)],
-        vec![Group::new(0, 1024, Vec::new())],
-        Instant::from_nanos(0),
-    );
-    let batches: Vec<Batch> = registry
-        .call("Schedule", "schedule", 0, &(normal_queue, budget))
-        .expect("built-in arrival takes over seamlessly");
-    assert_eq!(batches[0].work[0].request.0, 1);
-    assert_eq!(batches[0].work[0].tokens, 3);
+    let batches = pick(
+        &mut |method, input| registry.invoke("Schedule", "schedule", method, input),
+        &[1],
+    )
+    .expect("built-in arrival takes over seamlessly");
+    assert_eq!(batches[0], [(1, 3)]);
 }
 
 #[test]
@@ -1059,25 +1107,6 @@ fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
 
 #[test]
 fn deployment_covers_evoserve_builtins_and_unregister_restores_arrival() {
-    let two_waiting = || {
-        let waiting = vec![
-            Request::new(RequestId(1), None),
-            Request::new(RequestId(2), None),
-        ];
-        let queue = Queue::new(
-            Vec::new(),
-            waiting,
-            vec![Group::new(0, 1024, Vec::new())],
-            Instant::from_nanos(0),
-        );
-        let budget = StepBudget {
-            tokens: 8192,
-            requests: 256,
-            buckets: Vec::new(),
-        };
-        (queue, budget)
-    };
-
     // Builtins alone serve `arrival` (reads pending = 3 from RequestStore).
     let mut builtins_only = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
@@ -1086,15 +1115,12 @@ fn deployment_covers_evoserve_builtins_and_unregister_restores_arrival() {
         BUDGET,
     )
     .expect("builtins");
-    let batches: Vec<Batch> = builtins_only
-        .call("Schedule", "schedule", 0, &two_waiting())
-        .expect("built-in arrival picks");
-    let work: Vec<(u64, u32)> = batches[0]
-        .work
-        .iter()
-        .map(|w| (w.request.0, w.tokens))
-        .collect();
-    assert_eq!(work, [(1, 3), (2, 3)]);
+    let batches = pick(
+        &mut |method, input| builtins_only.invoke("Schedule", "schedule", method, input),
+        &[1, 2],
+    )
+    .expect("built-in arrival picks");
+    assert_eq!(batches[0], [(1, 3), (2, 3)]);
 
     // Deployment covers `arrival` with `Fifo` (1 token each).
     let mut combined = Registry::with_builtins(
@@ -1104,27 +1130,21 @@ fn deployment_covers_evoserve_builtins_and_unregister_restores_arrival() {
         BUDGET,
     )
     .expect("combined");
-    let batches: Vec<Batch> = combined
-        .call("Schedule", "schedule", 0, &two_waiting())
-        .expect("deployment schedule picks");
-    let work: Vec<(u64, u32)> = batches[0]
-        .work
-        .iter()
-        .map(|w| (w.request.0, w.tokens))
-        .collect();
-    assert_eq!(work, [(1, 1), (2, 1)]);
+    let batches = pick(
+        &mut |method, input| combined.invoke("Schedule", "schedule", method, input),
+        &[1, 2],
+    )
+    .expect("deployment schedule picks");
+    assert_eq!(batches[0], [(1, 1), (2, 1)]);
 
     // `unregister` pops deployment's `Fifo`, falling back to `evoserve-builtins` `arrival`!
     assert!(combined.unregister("Schedule", "schedule"));
-    let batches: Vec<Batch> = combined
-        .call("Schedule", "schedule", 0, &two_waiting())
-        .expect("restored arrival picks");
-    let work: Vec<(u64, u32)> = batches[0]
-        .work
-        .iter()
-        .map(|w| (w.request.0, w.tokens))
-        .collect();
-    assert_eq!(work, [(1, 3), (2, 3)]);
+    let batches = pick(
+        &mut |method, input| combined.invoke("Schedule", "schedule", method, input),
+        &[1, 2],
+    )
+    .expect("restored arrival picks");
+    assert_eq!(batches[0], [(1, 3), (2, 3)]);
 }
 
 #[test]
@@ -1463,15 +1483,12 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
         observed.lock().expect("points").push((function, exit));
     });
     let mut instance = Instance::new(&probed, probe_objects, BUDGET).expect("instantiates");
-    let budget = StepBudget {
-        tokens: 8192,
-        requests: 256,
-        buckets: Vec::new(),
-    };
-    let batches: Vec<Batch> = instance
-        .call("Schedule", "schedule", 0, &(make_queue(), budget))
-        .expect("probed schedule picks");
-    assert_eq!(batches[0].work.len(), 2);
+    let batches = pick(
+        &mut |method, input| instance.invoke("Schedule", "schedule", method, input),
+        &[1, 2],
+    )
+    .expect("probed schedule picks");
+    assert_eq!(batches[0].len(), 2);
     assert_eq!(*points.lock().expect("points"), [(0, false), (0, true)]);
 }
 

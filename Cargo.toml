@@ -502,7 +502,6 @@ crates = [
     "chunked-rms-norm",
     "f16-weights",
     "mock",
-    "registry-deployment",
     "testkit-deployment",
 ]
 reason = "no plugin crate has its `clippy.toml` yet"

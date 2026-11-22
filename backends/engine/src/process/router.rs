@@ -1,9 +1,11 @@
 //! Engine-hosted wasm `Schedule::pick` replica router.
 //!
 //! The leader daemon never links `wasmtime`. Instead, when a compute request is lowered on an
-//! engine process during `HandleBytes`, this module runs the deployment's `Schedule::pick`
+//! engine process during `HandleBytes`, this module lends the deployment's `Schedule::pick`
 //! (defaulting to `evoserve-builtins`'s `arrival`, or overridden by `disaggregation`,
-//! `cache-aware`, etc.) over the serving `(replica, scheduler)` slots passed by the daemon:
+//! `cache-aware`, etc.) the decision of routing over the serving `(replica, scheduler)` slots
+//! passed by the daemon, through the interface's stub (`evoserve::interface::Stub`): the one
+//! request and the slots, as groups, are the decision's candidates.
 //!
 //! 1. As a waiting request with its prompt pending: the group of the batch it appears in is the
 //!    replica that computes its prompt (routing).
@@ -11,11 +13,14 @@
 //!    of the batch it appears in then is the replica that generates its tokens. A different group
 //!    triggers prefill/decode KV handoff (`MigrationCause::Handoff`).
 //!
+//! A step that places the request nowhere routes nothing: the request waits and is routed again.
+//!
 //! Maintains an approximate per-scheduler prefix page table (`Prefixes`) so `cache-aware` routes
 //! repeated prompts to the replica whose prefix cache holds them.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use proto::config::{EngineConfig, Package};
@@ -23,15 +28,15 @@ use proto::request::{GenerationRequest, wire};
 use registry::{Budget as Fuel, Module, Registry};
 use service::lock;
 use tracing::warn;
+use evoserve::decision::Brand;
+use evoserve::interface::Stub;
 use evoserve::options::Options;
 use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve::schedule::{Batch, Budget, Group, Queue};
-use evoserve::time::Instant as Moment;
+use evoserve::schedule::{Budget, Group, Schedule as _};
 
-/// The interface and key the schedule is registered under, and `pick`'s method index.
+/// The interface and key the schedule is registered under.
 const INTERFACE: &str = "Schedule";
 const KEY: &str = "schedule";
-const PICK: u32 = 0;
 
 /// The prompt pages remembered per `(replica, scheduler)`, oldest evicted first.
 const PREFIX_PAGES: usize = 1 << 16;
@@ -102,6 +107,13 @@ impl evoserve::objects::RequestStoreObject for Host {
 
     fn extra(&self, _request: u64, _name: &str) -> Option<String> {
         None
+    }
+}
+
+/// A schedule reads the time on the clock its request's instants are stated in: the router's.
+impl evoserve::objects::ClockObject for Host {
+    fn now(&self) -> u64 {
+        now()
     }
 }
 
@@ -251,6 +263,10 @@ impl Router {
                 registry::Access::Read,
             );
             objects.register_service::<dyn evoserve::objects::RequestStoreObject>(
+                Box::new(host.clone()),
+                registry::Access::Read,
+            );
+            objects.register_service::<dyn evoserve::objects::ClockObject>(
                 Box::new(host),
                 registry::Access::Read,
             );
@@ -358,7 +374,6 @@ impl Router {
             request: id,
             ..Inputs::default()
         };
-        let mut running = Vec::new();
         let mut groups = Vec::with_capacity(slots.len());
         for (index, slot) in slots.iter().enumerate() {
             let mut held_here = Vec::new();
@@ -374,14 +389,9 @@ impl Router {
         }
         inputs.fields.insert(id, fields);
 
-        let waiting = match held {
-            None => vec![View::new(ViewId(id), None)],
-            Some(group) => {
-                running.push(View::new(ViewId(id), Some(group)));
-                Vec::new()
-            }
-        };
-        let queue = Queue::new(running, waiting, groups, Moment::from_nanos(now()));
+        // The one request, waiting or running on the group that holds it, and the slots as
+        // groups are the routing decision's candidates.
+        let request = View::new(ViewId(id), held);
         let budget = budget(config);
         self.host.set_inputs(inputs);
 
@@ -389,54 +399,63 @@ impl Router {
             .served
             .as_mut()
             .ok_or_else(|| "router registry unavailable".to_owned())?;
-        let batches: Vec<Batch> = served
-            .registry
-            .call(INTERFACE, KEY, PICK, &(&queue, &budget))
-            .map_err(|error| error.to_string())?;
-        checked(&batches, slots.len(), id, fields.pending, &budget)
+        let mut call = |method: u32, input: &[u8]| {
+            served
+                .registry
+                .invoke(INTERFACE, KEY, method, input)
+                .map_err(|error| evoserve::Error::new(error.to_string()))
+        };
+        let mut schedule =
+            Stub::<dyn evoserve::schedule::Schedule, evoserve::Error>::new(&mut call);
+        let answer = Brand::new(|brand| {
+            let batches = schedule.pick(
+                brand.lend(vec![request]),
+                brand.lend(groups),
+                budget.clone(),
+            );
+            batches
+                .into_iter()
+                .map(|batch| {
+                    let work = batch
+                        .work
+                        .into_iter()
+                        .map(|work| (brand.index(work.request), work.tokens))
+                        .collect();
+                    (brand.index(batch.group), work)
+                })
+                .collect::<Vec<_>>()
+        });
+        if let Some(failure) = schedule.failure() {
+            return Err(failure.to_string());
+        }
+        checked(answer, fields.pending, &budget)
     }
 }
 
+/// The group a routing answer places the request in, the groups by the slots' positions: the
+/// one request (lent alone, so picked at most once) computes no more than its `pending` tokens,
+/// within `budget`. `None` when the answer places it nowhere.
 fn checked(
-    batches: &[Batch],
-    groups: usize,
-    id: u64,
+    answer: Vec<(usize, Vec<(usize, NonZeroU32)>)>,
     pending: u32,
     budget: &Budget,
 ) -> Result<Option<usize>, String> {
-    let mut seen = HashSet::new();
     let mut found = None;
-    let mut tokens = 0u64;
-    let mut computed = 0usize;
-
-    for batch in batches {
-        if batch.group >= groups {
-            return Err(format!(
-                "a batch of group {}, of {groups} groups",
-                batch.group
-            ));
-        }
-        for work in &batch.work {
-            if !seen.insert(work.request.0) {
-                return Err(format!("request {} twice in one step", work.request.0));
-            }
-            let allowed = if work.request.0 == id { pending } else { 0 };
-            if work.tokens == 0 || work.tokens > allowed {
+    for (group, work) in answer {
+        for (_, tokens) in work {
+            if tokens.get() > pending {
                 return Err(format!(
-                    "{} tokens of request {}, which has {allowed} pending",
-                    work.tokens, work.request.0
+                    "{tokens} tokens of a request which has {pending} pending"
                 ));
             }
-            tokens += u64::from(work.tokens);
-            computed += 1;
-            found.get_or_insert(batch.group);
+            if tokens.get() > budget.tokens || budget.requests == 0 {
+                return Err(format!(
+                    "{tokens} tokens of one request in a step whose budget is {} of {}",
+                    budget.tokens, budget.requests
+                ));
+            }
+            found.get_or_insert(group);
         }
-    }
-    if tokens > u64::from(budget.tokens) || computed > budget.requests as usize {
-        return Err(format!(
-            "{tokens} tokens of {computed} requests in a step whose budget is {} of {}",
-            budget.tokens, budget.requests
-        ));
     }
     Ok(found)
 }

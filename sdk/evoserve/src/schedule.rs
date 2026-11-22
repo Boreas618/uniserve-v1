@@ -1,16 +1,60 @@
 //! The schedule interface: who computes, on which group, how much.
+//!
+//! Each of a schedule's functions is a decision of the base lent to the package: the base lends
+//! the candidates of the decision ([`Candidates`]), the package returns its choice among them as
+//! picks ([`Pick`]), and the base applies it. What the candidates do not allow cannot be
+//! answered: a group or a request the base did not lend, a request that already computes all
+//! the steps it may, one candidate named twice, or a work of no token. What is a number is
+//! checked when the base applies it: no request computes more tokens than it has waiting, and
+//! the step stays within its budget.
+//!
+//! The ways an answer cannot be written:
+//!
+//! ```compile_fail,E0308
+//! use std::num::NonZeroU32;
+//! use evoserve::decision::Candidates;
+//! use evoserve::request::Request;
+//! use evoserve::schedule::Work;
+//!
+//! /// Zero tokens is not a token count.
+//! fn none<'s>(requests: Candidates<'s, Request>) -> Vec<Work<'s>> {
+//!     requests.split().into_iter().map(|(request, _)| Work { request, tokens: 0 }).collect()
+//! }
+//! ```
+//!
+//! ```compile_fail,E0382
+//! use std::num::NonZeroU32;
+//! use evoserve::decision::{Candidates, Pick};
+//! use evoserve::schedule::{Batch, Group};
+//! use evoserve::request::Request;
+//!
+//! /// One request in two groups' batches of a step.
+//! fn twice<'s>(requests: Candidates<'s, Request>, groups: Candidates<'s, Group>) -> Vec<Batch<'s>> {
+//!     let mut groups = groups.split().into_iter().map(|(group, _)| Batch::new(group));
+//!     let (Some(mut first), Some(mut second)) = (groups.next(), groups.next()) else {
+//!         return Vec::new();
+//!     };
+//!     for (request, _) in requests.split() {
+//!         first.push(request, NonZeroU32::MIN);
+//!         second.push(request, NonZeroU32::MIN);
+//!     }
+//!     vec![first, second]
+//! }
+//! ```
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
+use crate::Result;
 use crate::base;
+use crate::decision::{Brand, Candidates, Pick};
 use crate::interface;
+use crate::interface::Answer;
 use crate::options::Options;
 pub use crate::request::GroupId;
-use crate::request::{Forward, Request, RequestId};
-use crate::stats::Series;
+use crate::request::{Forward, Request};
 use crate::time::Instant;
 
 /// A schedule. A step's work is a set of (request, group, tokens): once those are decided,
@@ -18,82 +62,169 @@ use crate::time::Instant;
 /// before it (`reject`), and what gives way in a shortage when it arises (`preempt`).
 #[interface]
 pub trait Schedule {
-    /// Every step: the batch of each group.
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch>;
-
-    /// When a group is short of memory: what gives way, private contexts of requests and
-    /// shared blocks alike, in the order the base takes them.
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim>;
-
-    /// Every step, before `pick` on the same queue: the waiting requests that end now without
-    /// running, each answered with an error (an overload, a quota, a deadline it can no longer
-    /// meet). A waiting request neither rejected nor placed in a batch waits.
+    /// Every step: the batch of each group, of the `requests` that may compute in the step (the
+    /// running ones, each on the group that holds it, then the waiting ones, each in arrival
+    /// order) on the `groups` that may take a batch, within `budget`.
     ///
-    /// Each id must be one of `queue.waiting()` whose admission has not started
-    /// ([`Request::admitting`]), named once. An answer that names any other is refused whole:
-    /// the base rejects none of it and forms nothing of the step, as for a refused `pick`. The
-    /// base rejects exactly the requests the answer names, and `pick` is then handed the queue
-    /// without them.
-    fn reject(&mut self, queue: &Queue) -> Vec<RequestId>;
+    /// A running request ([`Request::group`] names its group) computes on that group; a waiting
+    /// one goes to the group of the batch that names it, which starts its admission. The base
+    /// admits the waiting requests in the order the answer names them until the first whose
+    /// memory it cannot place. Group by group, the routing of a new request over the replicas of
+    /// a deployment is the same decision: its one request waits, and the replicas are the
+    /// groups.
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>>;
+
+    /// When a group is short of memory: what gives way, of the running `requests` and of the
+    /// shared `blocks` the shortage may take, in the order the base takes them.
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        shortage: Shortage,
+    ) -> Vec<Victim<'s>>;
+
+    /// Every step, before `pick` on the same requests: of the waiting `requests` whose admission
+    /// has not started, those that end now without running, each answered with an error (an
+    /// overload, a quota, a deadline it can no longer meet). A waiting request neither rejected
+    /// nor placed in a batch waits; `pick` is then lent the requests without the rejected ones.
+    fn reject<'s>(&mut self, requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>>;
 }
 
-/// The work of one group in one step.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Batch {
-    pub group: GroupId,
-    pub work: Vec<Work>,
-    /// The tokens of the batch that belong to requests still in prefill.
-    prefill: u32,
+/// The work of one group in one step, as a schedule chose it.
+#[derive(Debug)]
+pub struct Batch<'s> {
+    pub group: Pick<'s, Group>,
+    pub work: Vec<Work<'s>>,
 }
 
-impl Batch {
+impl<'s> Batch<'s> {
     /// An empty batch for `group`.
-    pub fn new(group: &Group) -> Self {
-        Self {
-            group: group.id,
-            work: Vec::new(),
-            prefill: 0,
-        }
-    }
-
-    /// The batch the base computed for `group`: `work`, of which `prefill` tokens belong to
-    /// requests that had generated nothing. What the base hands a probe as a span's batch.
-    pub fn computed(group: GroupId, work: Vec<Work>, prefill: u32) -> Self {
+    pub fn new(group: Pick<'s, Group>) -> Self {
         Self {
             group,
-            work,
-            prefill,
+            work: Vec::new(),
         }
     }
 
     /// Computes `tokens` tokens of `request` in this batch.
-    pub fn push(&mut self, request: &Request, tokens: u32) {
-        if request.generated() == 0 {
-            self.prefill += tokens;
-        }
-
-        self.work.push(Work {
-            request: request.id(),
-            tokens,
-        });
-    }
-
-    /// The tokens the batch computes for requests that have generated nothing yet.
-    pub fn prefill_tokens(&self) -> u32 {
-        self.prefill
-    }
-
-    /// The tokens the batch computes.
-    pub fn tokens(&self) -> u32 {
-        self.work.iter().map(|work| work.tokens).sum()
+    pub fn push(&mut self, request: Pick<'s, Request>, tokens: NonZeroU32) {
+        self.work.push(Work { request, tokens });
     }
 }
 
 /// The tokens one request computes in one step.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct Work {
-    pub request: RequestId,
-    pub tokens: u32,
+#[derive(Debug)]
+pub struct Work<'s> {
+    pub request: Pick<'s, Request>,
+    pub tokens: NonZeroU32,
+}
+
+/// What gives way in a shortage, in the order a schedule returns them.
+#[derive(Debug)]
+pub enum Victim<'s> {
+    /// A request gives up its private contexts; it continues from the shared blocks later.
+    Request(Pick<'s, Request>),
+    /// A shared block is dropped; a request that reads it later computes it again.
+    Block(Pick<'s, Block>),
+}
+
+/// The picks of one decision's candidates of one kind, by their position in the order the
+/// candidates crossed the module boundary: what a stub turns an answer's positions back into.
+type Lent<'s, T> = Vec<Option<Pick<'s, T>>>;
+
+/// A step's batches cross the boundary as each batch's group and each work's request by their
+/// candidates' positions.
+impl<'s> Answer<'s> for Vec<Batch<'s>> {
+    type Lent = (Lent<'s, Request>, Lent<'s, Group>);
+    type Wire = Vec<(u32, Vec<(u32, NonZeroU32)>)>;
+
+    fn encode(self, brand: &Brand<'s>) -> Self::Wire {
+        self.into_iter()
+            .map(|batch| {
+                let work = batch
+                    .work
+                    .into_iter()
+                    .map(|work| (interface::position(brand, work.request), work.tokens))
+                    .collect();
+                (interface::position(brand, batch.group), work)
+            })
+            .collect()
+    }
+
+    fn decode(wire: Self::Wire, (requests, groups): &mut Self::Lent) -> Result<Self> {
+        wire.into_iter()
+            .map(|(group, work)| {
+                let group = interface::picked(groups, group)?;
+                let work = work
+                    .into_iter()
+                    .map(|(request, tokens)| {
+                        Ok(Work {
+                            request: interface::picked(requests, request)?,
+                            tokens,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Batch { group, work })
+            })
+            .collect()
+    }
+}
+
+/// Victims cross the boundary by their candidates' positions: `Ok` a request's, `Err` a
+/// block's.
+impl<'s> Answer<'s> for Vec<Victim<'s>> {
+    type Lent = (Lent<'s, Request>, Lent<'s, Block>);
+    type Wire = Vec<std::result::Result<u32, u32>>;
+
+    fn encode(self, brand: &Brand<'s>) -> Self::Wire {
+        self.into_iter()
+            .map(|victim| match victim {
+                Victim::Request(request) => Ok(interface::position(brand, request)),
+                Victim::Block(block) => Err(interface::position(brand, block)),
+            })
+            .collect()
+    }
+
+    fn decode(wire: Self::Wire, (requests, blocks): &mut Self::Lent) -> Result<Self> {
+        wire.into_iter()
+            .map(|victim| match victim {
+                Ok(request) => interface::picked(requests, request).map(Victim::Request),
+                Err(block) => interface::picked(blocks, block).map(Victim::Block),
+            })
+            .collect()
+    }
+}
+
+/// Rejected requests cross the boundary by their candidates' positions.
+impl<'s> Answer<'s> for Vec<Pick<'s, Request>> {
+    type Lent = (Lent<'s, Request>,);
+    type Wire = Vec<u32>;
+
+    fn encode(self, brand: &Brand<'s>) -> Self::Wire {
+        self.into_iter()
+            .map(|request| interface::position(brand, request))
+            .collect()
+    }
+
+    fn decode(wire: Self::Wire, (requests,): &mut Self::Lent) -> Result<Self> {
+        wire.into_iter()
+            .map(|request| interface::picked(requests, request))
+            .collect()
+    }
+}
+
+// NAME-PENDING: `options`.
+/// The options that serve, as a schedule reads them.
+pub fn options() -> Options {
+    match crate::abi::decode(&base::queue_options()) {
+        Ok(options) => options,
+        Err(error) => panic!("the base's options: {error}"),
+    }
 }
 
 /// The capacity of a step: the most tokens and the most requests of one batch, and the shapes
@@ -106,6 +237,28 @@ pub struct Budget {
     pub requests: u32,
     /// Each prepared shape with the step time the base measured for it.
     pub buckets: Vec<Bucket>,
+}
+
+impl Budget {
+    /// Splits the budget in two, as `Vec::split_off` splits a vector: this one keeps at most
+    /// `tokens` tokens and `requests` requests, and the rest is returned. Both keep the prepared
+    /// shapes, which are facts of the runner rather than amounts.
+    ///
+    /// A schedule that composes others divides its budget this way, as it divides its
+    /// candidates with [`Candidates::partition`]: the two parts never add up to more than the
+    /// whole.
+    pub fn split_off(&mut self, tokens: u32, requests: u32) -> Self {
+        let kept_tokens = tokens.min(self.tokens);
+        let kept_requests = requests.min(self.requests);
+        let rest = Self {
+            tokens: self.tokens - kept_tokens,
+            requests: self.requests - kept_requests,
+            buckets: self.buckets.clone(),
+        };
+        self.tokens = kept_tokens;
+        self.requests = kept_requests;
+        rest
+    }
 }
 
 /// A shape a runner prepared: a function at a number of tokens and requests.
@@ -174,21 +327,18 @@ impl Bucket {
     }
 }
 
-/// What a schedule reads: read-only views of state the base holds.
+/// The step's queue as a probe of `Schedule::pick` reads it: the requests that run and those
+/// that wait, each in arrival order, and the groups, at the instant of the step.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Queue {
     pub(crate) running: Vec<Request>,
     pub(crate) waiting: Vec<Request>,
     pub(crate) groups: Vec<Group>,
     pub(crate) now: Instant,
-    /// Lazily cached serving options for this queue snapshot, skipped on the wire so repeated
-    /// `queue.options()` calls within one scheduling step cross the boundary at most once.
-    #[serde(skip)]
-    options: OnceLock<Options>,
 }
 
 impl Queue {
-    /// The view the base hands a schedule at `now`.
+    /// The view the base hands a probe at `now`.
     pub fn new(
         running: Vec<Request>,
         waiting: Vec<Request>,
@@ -200,7 +350,6 @@ impl Queue {
             waiting,
             groups,
             now,
-            options: OnceLock::new(),
         }
     }
 
@@ -222,23 +371,6 @@ impl Queue {
     /// The instant of this step.
     pub fn now(&self) -> Instant {
         self.now
-    }
-
-    /// The options that serve.
-    pub fn options(&self) -> Options {
-        self.options
-            .get_or_init(|| match crate::abi::decode(&base::queue_options()) {
-                Ok(options) => options,
-                Err(error) => panic!("the base's options: {error}"),
-            })
-            .clone()
-    }
-
-    /// The time series named `name`.
-    pub fn stats(&self, name: &str) -> Series {
-        Series {
-            id: base::series(name),
-        }
     }
 }
 
@@ -303,21 +435,16 @@ impl Group {
 }
 
 /// A group's shortage of device memory.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Shortage {
     pub(crate) group: GroupId,
     pub(crate) positions: u32,
-    pub(crate) blocks: Vec<Block>,
 }
 
 impl Shortage {
-    /// Group `group`'s shortage of `positions`, over the shared blocks it holds.
-    pub fn new(group: GroupId, positions: u32, blocks: Vec<Block>) -> Self {
-        Self {
-            group,
-            positions,
-            blocks,
-        }
+    /// Group `group`'s shortage of `positions`.
+    pub fn new(group: GroupId, positions: u32) -> Self {
+        Self { group, positions }
     }
 
     /// The group that is short.
@@ -328,32 +455,6 @@ impl Shortage {
     /// How many positions it is short of.
     pub fn positions(&self) -> u32 {
         self.positions
-    }
-
-    /// The shared blocks the group holds, on its devices and in its host's memory.
-    pub fn blocks(&self) -> &[Block] {
-        &self.blocks
-    }
-}
-
-/// What gives way in a shortage, in the order a schedule returns them.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub enum Victim {
-    /// A request gives up its private contexts; it continues from the shared blocks later.
-    Request(RequestId),
-    /// A shared block is dropped; a request that reads it later computes it again.
-    Block(BlockId),
-}
-
-impl From<&Request> for Victim {
-    fn from(request: &Request) -> Self {
-        Self::Request(request.id())
-    }
-}
-
-impl From<&Block> for Victim {
-    fn from(block: &Block) -> Self {
-        Self::Block(block.id)
     }
 }
 
@@ -381,7 +482,7 @@ impl Block {
         }
     }
 
-    /// The block's identifier, which a [`Victim::Block`] names.
+    /// The block's identifier.
     pub fn id(&self) -> BlockId {
         self.id
     }
@@ -406,6 +507,105 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::RequestId;
+
+    fn requests() -> Vec<Request> {
+        (1..=3)
+            .map(|id| Request::new(RequestId(id), None))
+            .collect()
+    }
+
+    fn groups() -> Vec<Group> {
+        (0..2).map(|id| Group::new(id, 0, Vec::new())).collect()
+    }
+
+    #[test]
+    fn a_budget_split_off_keeps_at_most_what_it_was_asked_and_returns_the_rest() {
+        let mut budget = Budget {
+            tokens: 100,
+            requests: 4,
+            buckets: vec![bucket("decode", 8, 8)],
+        };
+
+        let rest = budget.split_off(30, 8);
+
+        assert_eq!((budget.tokens, budget.requests), (30, 4));
+        assert_eq!((rest.tokens, rest.requests), (70, 0));
+        assert_eq!(rest.buckets, budget.buckets);
+    }
+
+    #[test]
+    fn an_answer_crosses_the_boundary_as_positions_and_comes_back_as_the_picks_lent() {
+        // The host lends three requests and two groups, the requests in the order 3, 1, 2.
+        let decoded: Vec<(usize, Vec<(usize, u32)>)> = Brand::new(|host| {
+            let (first, rest) = host
+                .lend(requests())
+                .partition(|request| request.id().0 == 3);
+            let mut lent_requests: Vec<Option<Pick<'_, Request>>> = Vec::new();
+            for (pick, _) in first.split().into_iter().chain(rest.split()) {
+                lent_requests.push(Some(pick));
+            }
+            let lent_groups: Vec<Option<Pick<'_, Group>>> = host
+                .lend(groups())
+                .split()
+                .into_iter()
+                .map(|(pick, _)| Some(pick))
+                .collect();
+
+            // The instance lends the views again, in the order they crossed, and its schedule
+            // computes request 1 on group 1.
+            let crossed = [3, 1, 2]
+                .map(|id| Request::new(RequestId(id), None))
+                .to_vec();
+            let wire = Brand::new(|guest| {
+                let request = guest
+                    .lend(crossed)
+                    .split()
+                    .into_iter()
+                    .find(|(_, view)| view.id() == RequestId(1))
+                    .map(|(pick, _)| pick)
+                    .unwrap();
+                let group = guest.lend(groups()).split().remove(1).0;
+                let mut batch = Batch::new(group);
+                batch.push(request, NonZeroU32::MIN);
+                vec![batch].encode(&guest)
+            });
+            assert_eq!(wire, [(1, vec![(1, NonZeroU32::MIN)])]);
+
+            let mut lent = (lent_requests, lent_groups);
+            let answer = <Vec<Batch<'_>> as Answer<'_>>::decode(wire, &mut lent).unwrap();
+            answer
+                .into_iter()
+                .map(|batch| {
+                    let work = batch
+                        .work
+                        .into_iter()
+                        .map(|work| (host.index(work.request), work.tokens.get()))
+                        .collect();
+                    (host.index(batch.group), work)
+                })
+                .collect()
+        });
+
+        // Position 1 crossed for request 1, lent at index 0.
+        assert_eq!(decoded, [(1, vec![(0, 1)])]);
+    }
+
+    #[test]
+    fn a_position_of_no_candidate_or_named_twice_is_refused() {
+        Brand::new(|host| {
+            let mut lent: Vec<Option<Pick<'_, Request>>> = host
+                .lend(requests())
+                .split()
+                .into_iter()
+                .map(|(pick, _)| Some(pick))
+                .collect();
+
+            assert!(interface::picked(&mut lent, 3).is_err());
+            assert!(interface::picked(&mut lent, 2).is_ok());
+            assert!(interface::picked(&mut lent, 2).is_err());
+        });
+    }
 
     fn bucket(function: &'static str, tokens: u32, requests: u32) -> Bucket {
         Bucket {

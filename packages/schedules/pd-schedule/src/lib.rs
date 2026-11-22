@@ -38,11 +38,13 @@
 //! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
+use std::num::NonZeroU32;
 use std::ops::Range;
 
+use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
-use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::request::Request;
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 use evoserve::stats::stats;
 use evoserve::time::{Duration, Instant, secs};
 
@@ -114,17 +116,17 @@ impl Disaggregated {
         count.clamp(1, groups - 1)
     }
 
-    /// Reads the latencies once a period and moves one group between the roles when one of
-    /// them misses its target and the other does not.
-    fn tune(&mut self, queue: &Queue) {
-        let groups = queue.groups().len();
+    /// Reads the latencies once a period, at the step's instant, and moves one of the step's
+    /// `groups` between the roles when one of them misses its target and the other does not.
+    fn tune(&mut self, groups: usize) {
         if groups < 2 {
             return;
         }
-        if self.tuned.is_some_and(|tuned| queue.now() - tuned < PERIOD) {
+        let now = Instant::now();
+        if self.tuned.is_some_and(|tuned| now - tuned < PERIOD) {
             return;
         }
-        self.tuned = Some(queue.now());
+        self.tuned = Some(now);
 
         let mut count = self.prefill_groups(groups);
         if self.pinned.is_none() && self.prefill.is_some() {
@@ -148,7 +150,7 @@ impl Disaggregated {
 
     /// The tokens a decoding request verifies this step: its certain token and the drafts worth
     /// verifying, at most `available` in all.
-    fn verified(&self, request: &Request, available: u32) -> u32 {
+    fn verified(&self, request: &Request, available: NonZeroU32) -> NonZeroU32 {
         let survival = request.output("survival");
         if survival.is_empty() {
             return available;
@@ -160,13 +162,20 @@ impl Disaggregated {
             .count();
         let drafts = u32::try_from(worth).unwrap_or(u32::MAX);
 
-        drafts.saturating_add(1).min(available)
+        NonZeroU32::MIN.saturating_add(drafts).min(available)
     }
 }
 
-/// The group of `range` a new prompt goes to: the least loaded while the loads are out of
-/// balance, otherwise the one holding most of what `request` reads, the least loaded among
-/// equals; `None` for an empty range.
+/// The index among the lent `groups` of the group that holds `request`; `None` for a waiting
+/// request or one whose group is not lent.
+fn holding(groups: &[Group], request: &Request) -> Option<usize> {
+    let group = request.group()?;
+    groups.iter().position(|candidate| candidate.id() == group)
+}
+
+/// The group of `range`, by index among the lent `groups`, a new prompt goes to: the least
+/// loaded while the loads are out of balance, otherwise the one holding most of what `request`
+/// reads, the least loaded among equals; `None` for an empty range.
 fn prefill_group(
     groups: &[Group],
     range: Range<usize>,
@@ -186,11 +195,19 @@ fn prefill_group(
 }
 
 impl Schedule for Disaggregated {
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
-        self.tune(queue);
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        self.tune(groups.len());
 
-        let chunk = queue.options().chunked_prefill_size.max(1);
-        let groups = queue.groups();
+        let chunk =
+            NonZeroU32::new(schedule::options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
+        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
+            groups.split().into_iter().unzip();
+        // The first `split` groups, in the order they are lent, prefill.
         let split = self.prefill_groups(groups.len());
         // With one group, it computes both phases.
         let prefills = 0..split;
@@ -199,10 +216,11 @@ impl Schedule for Disaggregated {
         } else {
             split..groups.len()
         };
-        let mut batches: Vec<Batch> = groups.iter().map(Batch::new).collect();
+        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
 
+        // What the step may still compute: tokens, and requests.
         let mut tokens = budget.tokens;
-        let mut requests = budget.requests;
+        let mut requests_left = budget.requests;
         let mut load: Vec<usize> = groups.iter().map(Group::load).collect();
 
         // Running requests in the order they were last served, the one that waited longest for
@@ -210,48 +228,55 @@ impl Schedule for Disaggregated {
         // request waits beyond the steps the budget makes others take. A decode stays on a
         // decode group and moves from a prefill group to the decode group computing the fewest
         // requests; a prompt in progress continues where it began, a chunk a step.
-        let mut running: Vec<&Request> = queue.running().collect();
-        running.sort_by_key(|request| (request.emitted_at(), request.arrived_at(), request.id().0));
-        for request in running {
-            let Some(held) = request.group().filter(|&group| group < batches.len()) else {
+        let (running, waiting) = requests.partition(|request| request.group().is_some());
+        let mut running: Vec<(Pick<'s, Request>, Request)> = running.split();
+        running.sort_by_key(|(_, request)| {
+            (request.emitted_at(), request.arrived_at(), request.id().0)
+        });
+        for (pick, request) in running {
+            let Some(held) = holding(&groups, &request) else {
                 continue;
             };
-            let available = request.pending().min(chunk).min(tokens);
-            if available == 0 || requests == 0 {
+            let available = request.pending().min(chunk.get()).min(tokens);
+            let Some(available) = NonZeroU32::new(available).filter(|_| requests_left > 0) else {
                 continue;
-            }
+            };
 
             if request.generated() == 0 {
-                batches[held].push(request, available);
-                tokens -= available;
-                requests -= 1;
+                batches[held].push(pick, available);
+                tokens -= available.get();
+                requests_left -= 1;
                 continue;
             }
 
-            let group = if decoders.contains(&held) {
+            let index = if decoders.contains(&held) {
                 held
             } else {
-                let Some(group) = decoders.clone().min_by_key(|&group| (load[group], group)) else {
+                let Some(index) = decoders.clone().min_by_key(|&index| (load[index], index)) else {
                     continue;
                 };
                 load[held] = load[held].saturating_sub(1);
-                load[group] += 1;
-                group
+                load[index] += 1;
+                index
             };
 
-            let take = self.verified(request, available);
-            batches[group].push(request, take);
-            tokens -= take;
-            requests -= 1;
+            let take = self.verified(&request, available);
+            batches[index].push(pick, take);
+            tokens -= take.get();
+            requests_left -= 1;
         }
 
         // New prompts go to a prefill group, first come, first served. The base admits them in
         // this order until the first whose memory it cannot place.
-        for request in queue.waiting().filter(|request| request.pending() > 0) {
-            if tokens == 0 || requests == 0 {
+        for (pick, request) in waiting.split() {
+            let Some(pending) = NonZeroU32::new(request.pending()) else {
+                continue;
+            };
+            // Once the step's tokens or requests are spent, every later request waits too.
+            let Some(room) = NonZeroU32::new(tokens).filter(|_| requests_left > 0) else {
                 break;
-            }
-            let Some(group) = prefill_group(groups, prefills.clone(), &load, request) else {
+            };
+            let Some(index) = prefill_group(&groups, prefills.clone(), &load, &request) else {
                 break;
             };
 
@@ -259,40 +284,47 @@ impl Schedule for Disaggregated {
             // generated: its admission brings its prompt's contexts and computes nothing in the
             // step that admits it, so it takes one token of the budget, not its prompt's.
             let take = match request.generated() {
-                0 => request.pending().min(chunk).min(tokens),
-                _ => 1,
+                0 => pending.min(chunk).min(room),
+                _ => NonZeroU32::MIN,
             };
-            batches[group].push(request, take);
-            load[group] += 1;
-            tokens -= take;
-            requests -= 1;
+            batches[index].push(pick, take);
+            load[index] += 1;
+            tokens -= take.get();
+            requests_left -= 1;
         }
 
         batches
     }
 
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
         // Shared blocks go first: the ones no record refers to before the ones a client may
         // still continue from, and among each the one read longest ago.
-        let mut blocks: Vec<&Block> = shortage.blocks().iter().collect();
-        blocks.sort_by_key(|block| (block.holders() > 0, block.used_at()));
+        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks.split();
+        blocks.sort_by_key(|(_, block)| (block.holders() > 0, block.used_at()));
 
         // Then the requests that arrived last on the short group give up their private
         // contexts.
-        let mut requests: Vec<&Request> = queue
-            .groups()
-            .get(shortage.group())
-            .map(|group| group.running().collect())
-            .unwrap_or_default();
-        requests.sort_by_key(|request| Reverse(request.arrived_at()));
+        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
+            .split()
+            .into_iter()
+            .filter(|(_, request)| request.group() == Some(shortage.group()))
+            .collect();
+        requests.sort_by_key(|(_, request)| Reverse(request.arrived_at()));
 
-        let blocks = blocks.into_iter().map(Victim::from);
-        let requests = requests.into_iter().map(Victim::from);
+        let blocks = blocks.into_iter().map(|(block, _)| Victim::Block(block));
+        let requests = requests
+            .into_iter()
+            .map(|(request, _)| Victim::Request(request));
 
         blocks.chain(requests).collect()
     }
 
-    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
 }
@@ -306,7 +338,7 @@ pub fn register(targets: Targets, pinned: Option<usize>) {
 #[cfg(test)]
 mod tests {
     use evoserve::schedule::BlockId;
-    use evoserve_testing::{Base, Record, budget, victims, work};
+    use evoserve_testing::{Base, Record, budget};
 
     use super::*;
 
@@ -340,8 +372,7 @@ mod tests {
         base.series(TTFT, ttft);
         base.series(TPOT, tpot);
         base.at(at * 1_000_000_000);
-        let queue = base.queue(&[4096; 6]);
-        base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        base.pick(schedule, &[4096; 6], budget(8192, 256));
         schedule.prefill_groups(6)
     }
 
@@ -351,14 +382,13 @@ mod tests {
         base.record(1, decoding(1, 0));
         base.record(2, decoding(2, 1));
         base.record(3, waiting(3, 200));
-        let queue = base.queue(&[4096, 4096]);
+        let mut schedule = Disaggregated::new(TARGETS, None);
 
-        let batches =
-            base.run(|| Disaggregated::new(TARGETS, None).pick(&queue, &budget(8192, 256)));
+        let work = base.pick(&mut schedule, &[4096, 4096], budget(8192, 256));
 
         // Two groups: one prefills, one decodes. Request 1 produced its first token on group 0
         // and moves to group 1.
-        assert_eq!(work(&batches), [(0, 3, 200), (1, 1, 1), (1, 2, 1)]);
+        assert_eq!(work, [(0, 3, 200), (1, 1, 1), (1, 2, 1)]);
     }
 
     #[test]
@@ -367,18 +397,16 @@ mod tests {
         let mut schedule = Disaggregated::new(TARGETS, None);
         base.record(1, decoding(1, 2));
         base.record(2, waiting(2, 64));
-        let queue = base.queue(&[4096; 4]);
 
         // Four groups start with two prefilling.
-        let first = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        assert_eq!(work(&first), [(0, 2, 64), (2, 1, 1)]);
+        let first = base.pick(&mut schedule, &[4096; 4], budget(8192, 256));
+        assert_eq!(first, [(0, 2, 64), (2, 1, 1)]);
 
         // Asked again once the request has a token, on the group that computed its prompt: it
         // goes to group 3, which computes nothing, rather than group 2.
         *base.record_mut(2) = decoding(2, 0);
-        let queue = base.queue(&[4096; 4]);
-        let second = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        assert_eq!(work(&second), [(2, 1, 1), (3, 2, 1)]);
+        let second = base.pick(&mut schedule, &[4096; 4], budget(8192, 256));
+        assert_eq!(second, [(2, 1, 1), (3, 2, 1)]);
     }
 
     #[test]
@@ -386,12 +414,11 @@ mod tests {
         let mut base = Base::default();
         base.record(1, decoding(1, 0));
         base.record(2, waiting(2, 300));
-        let queue = base.queue(&[4096]);
+        let mut schedule = Disaggregated::new(TARGETS, None);
 
-        let batches =
-            base.run(|| Disaggregated::new(TARGETS, None).pick(&queue, &budget(8192, 256)));
+        let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
 
-        assert_eq!(work(&batches), [(0, 1, 1), (0, 2, 300)]);
+        assert_eq!(work, [(0, 1, 1), (0, 2, 300)]);
     }
 
     #[test]
@@ -447,9 +474,8 @@ mod tests {
         let schedule = || Disaggregated::new(TARGETS, Some(3));
 
         // Group 1 holds the prompt: it computes there.
-        let queue = base.queue(&[1 << 20; 6]);
-        let batches = base.run(|| schedule().pick(&queue, &budget(16384, 512)));
-        assert_eq!(work(&batches), [(1, 1, 8192)]);
+        let work = base.pick(&mut schedule(), &[1 << 20; 6], budget(16384, 512));
+        assert_eq!(work, [(1, 1, 8192)]);
 
         // Group 1 computes 40 requests and group 0 none: the least loaded takes it.
         for id in 100..140 {
@@ -457,9 +483,8 @@ mod tests {
             base.record_mut(id).generated = 0;
             base.record_mut(id).pending = 0;
         }
-        let queue = base.queue(&[1 << 20; 6]);
-        let batches = base.run(|| schedule().pick(&queue, &budget(16384, 512)));
-        assert_eq!(work(&batches), [(0, 1, 8192)]);
+        let work = base.pick(&mut schedule(), &[1 << 20; 6], budget(16384, 512));
+        assert_eq!(work, [(0, 1, 8192)]);
     }
 
     #[test]
@@ -477,12 +502,11 @@ mod tests {
                 },
             );
         }
-        let queue = base.queue(&[1 << 20]);
+        let mut schedule = Disaggregated::new(TARGETS, None);
 
-        let batches =
-            base.run(|| Disaggregated::new(TARGETS, None).pick(&queue, &budget(8192, 256)));
+        let work = base.pick(&mut schedule, &[1 << 20], budget(8192, 256));
 
-        assert_eq!(work(&batches), [(0, 1, 1), (0, 2, 1)]);
+        assert_eq!(work, [(0, 1, 1), (0, 2, 1)]);
     }
 
     #[test]
@@ -513,12 +537,12 @@ mod tests {
                 ..Record::default()
             },
         );
-        let queue = base.queue(&[4096]);
+        let mut schedule = Disaggregated::new(TARGETS, None);
 
-        let batches = base.run(|| Disaggregated::new(TARGETS, None).pick(&queue, &budget(8192, 2)));
+        let work = base.pick(&mut schedule, &[4096], budget(8192, 2));
 
         // Two requests a step: request 2, then request 3; request 1 waits for the next step.
-        assert_eq!(work(&batches), [(0, 2, 1), (0, 3, 64)]);
+        assert_eq!(work, [(0, 2, 1), (0, 3, 64)]);
     }
 
     #[test]
@@ -539,14 +563,13 @@ mod tests {
                 ..decoding(2, 0)
             },
         );
-        let queue = base.queue(&[4096]);
+        let mut schedule = Disaggregated::new(TARGETS, None);
 
-        let batches =
-            base.run(|| Disaggregated::new(TARGETS, None).pick(&queue, &budget(8192, 256)));
+        let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
 
         // Request 1: its certain token and the two drafts rated at least 0.6. Request 2 stated
         // no survival: it verifies what it has pending.
-        assert_eq!(work(&batches), [(0, 1, 3), (0, 2, 3)]);
+        assert_eq!(work, [(0, 1, 3), (0, 2, 3)]);
     }
 
     #[test]
@@ -554,21 +577,17 @@ mod tests {
         let mut base = Base::default();
         base.record(1, decoding(1, 1));
         base.record(2, decoding(2, 1));
-        let queue = base.queue(&[4096, 0]);
-        let shortage = Shortage::new(
-            1,
-            16,
-            vec![
-                Block::new(BlockId(1), 0, Instant::from_nanos(8), 16),
-                Block::new(BlockId(2), 1, Instant::from_nanos(1), 16),
-                Block::new(BlockId(3), 0, Instant::from_nanos(3), 16),
-            ],
-        );
+        let blocks = vec![
+            Block::new(BlockId(1), 0, Instant::from_nanos(8), 16),
+            Block::new(BlockId(2), 1, Instant::from_nanos(1), 16),
+            Block::new(BlockId(3), 0, Instant::from_nanos(3), 16),
+        ];
+        let mut schedule = Disaggregated::new(TARGETS, None);
 
-        let given = base.run(|| Disaggregated::new(TARGETS, None).preempt(&queue, &shortage));
+        let given = base.preempt(&mut schedule, Shortage::new(1, 16), blocks);
 
         assert_eq!(
-            victims(&given),
+            given,
             ["block 3", "block 1", "block 2", "request 2", "request 1"]
         );
     }

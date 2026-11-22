@@ -6,13 +6,15 @@
 //! priority [`EXCESS`] makes it ask one token more than the request has pending, a value the
 //! interface refuses.
 //!
-//! Its `reject` names every waiting request of priority [`REJECTED`], and `pick` panics on being
-//! handed one, so a rejected request that reached `pick` would trap the instance. A waiting
-//! request of priority [`TWICE`] makes `reject` name it twice, an answer the interface refuses.
+//! Its `reject` picks every waiting request of priority [`REJECTED`], and `pick` panics on being
+//! lent one, so a rejected request that reached `pick` would trap the instance.
 
+use std::num::NonZeroU32;
+
+use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
-use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::request::Request;
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 
 /// The priority of a request whose presence makes `pick` panic.
 const TRAP: i32 = -1;
@@ -20,66 +22,86 @@ const TRAP: i32 = -1;
 /// The priority of a request `pick` asks one token too many of.
 const EXCESS: i32 = -2;
 
-/// The priority of a request `reject` names while it waits.
+/// The priority of a request `reject` picks while it waits.
 const REJECTED: i32 = -3;
-
-/// The priority of a request `reject` names twice while it waits.
-const TWICE: i32 = -4;
 
 struct Ranked;
 
 impl Schedule for Ranked {
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
-        let chunk = queue.options().chunked_prefill_size.max(1);
-        let mut batches: Vec<Batch> = queue.groups().iter().map(Batch::new).collect();
-        let mut ordered: Vec<&Request> = queue
-            .running()
-            .chain(queue.waiting())
-            .filter(|request| request.pending() > 0)
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let chunk = schedule::options().chunked_prefill_size.max(1);
+        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
+            groups.split().into_iter().unzip();
+        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
+        let mut ordered: Vec<(Pick<'s, Request>, Request)> = requests
+            .split()
+            .into_iter()
+            .filter(|(_, request)| request.pending() > 0)
             .collect();
-        ordered.sort_by_key(|request| (request.priority(), request.arrived_at()));
+        ordered.sort_by_key(|(_, request)| (request.priority(), request.arrived_at()));
 
-        let (mut tokens, mut requests) = (budget.tokens, budget.requests);
-        for request in ordered {
+        let (mut tokens, mut left) = (budget.tokens, budget.requests);
+        for (pick, request) in ordered {
             match request.priority() {
                 TRAP => panic!("a request of priority {TRAP}"),
-                REJECTED => panic!("a request `reject` named reached `pick`"),
+                REJECTED => panic!("a request `reject` picked reached `pick`"),
                 _ => {}
             }
             let take = match request.priority() {
                 EXCESS => request.pending() + 1,
                 _ => request.pending().min(chunk).min(tokens),
             };
-            if take == 0 || requests == 0 || take > tokens {
+            let Some(take) = NonZeroU32::new(take) else {
+                break;
+            };
+            if left == 0 || take.get() > tokens {
                 break;
             }
+            // A running request computes on its group; a waiting one is admitted to group 0.
             let group = request.group().unwrap_or(0);
-            batches[group].push(request, take);
-            tokens -= take;
-            requests -= 1;
+            let Some(index) = groups.iter().position(|lent| lent.id() == group) else {
+                continue;
+            };
+            batches[index].push(pick, take);
+            tokens -= take.get();
+            left -= 1;
         }
         batches
     }
 
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
-        let blocks = shortage.blocks().iter().map(Victim::from);
-        let mut running: Vec<&Request> = queue.running().collect();
-        running.sort_by_key(|request| std::cmp::Reverse(request.priority()));
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        _shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        let blocks = blocks
+            .split()
+            .into_iter()
+            .map(|(block, _)| Victim::Block(block));
+        let mut running: Vec<(Pick<'s, Request>, Request)> = requests.split();
+        running.sort_by_key(|(_, request)| std::cmp::Reverse(request.priority()));
         blocks
-            .chain(running.into_iter().map(Victim::from))
+            .chain(
+                running
+                    .into_iter()
+                    .map(|(request, _)| Victim::Request(request)),
+            )
             .collect()
     }
 
-    fn reject(&mut self, queue: &Queue) -> Vec<RequestId> {
-        let mut rejected = Vec::new();
-        for request in queue.waiting().filter(|request| !request.admitting()) {
-            match request.priority() {
-                REJECTED => rejected.push(request.id()),
-                TWICE => rejected.extend([request.id(), request.id()]),
-                _ => {}
-            }
-        }
-        rejected
+    fn reject<'s>(&mut self, requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
+        requests
+            .split()
+            .into_iter()
+            .filter(|(_, request)| request.priority() == REJECTED)
+            .map(|(request, _)| request)
+            .collect()
     }
 }
 

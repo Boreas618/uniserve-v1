@@ -37,22 +37,35 @@ const SCHEDULE: &str = r#"
 struct First;
 
 impl Schedule for First {
-    fn pick(&mut self, queue: &Queue, _budget: &Budget) -> Vec<Batch> {
-        let Some(group) = queue.groups().first() else {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        _budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let Some((group, _)) = groups.split().into_iter().next() else {
             return Vec::new();
         };
+        let (_, waiting) = requests.partition(|request| request.group().is_some());
         let mut batch = Batch::new(group);
-        for request in queue.waiting() {
-            batch.push(request, request.pending());
+        for (request, view) in waiting.split() {
+            if let Some(tokens) = NonZeroU32::new(view.pending()) {
+                batch.push(request, tokens);
+            }
         }
         vec![batch]
     }
 
-    fn preempt(&mut self, queue: &Queue, _shortage: &Shortage) -> Vec<Victim> {
-        queue.running().map(Victim::from).collect()
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        _blocks: Candidates<'s, Block>,
+        _shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        requests.split().into_iter().map(|(request, _)| Victim::Request(request)).collect()
     }
 
-    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
 }
@@ -63,22 +76,35 @@ const SCHEDULE_EDITED: &str = r#"
 struct First;
 
 impl Schedule for First {
-    fn pick(&mut self, queue: &Queue, _budget: &Budget) -> Vec<Batch> {
-        let Some(group) = queue.groups().last() else {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        _budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let Some((group, _)) = groups.split().into_iter().last() else {
             return Vec::new();
         };
+        let (_, waiting) = requests.partition(|request| request.group().is_some());
         let mut batch = Batch::new(group);
-        for request in queue.waiting().take(8) {
-            batch.push(request, request.pending().min(512));
+        for (request, view) in waiting.split().into_iter().take(8) {
+            if let Some(tokens) = NonZeroU32::new(view.pending().min(512)) {
+                batch.push(request, tokens);
+            }
         }
         vec![batch]
     }
 
-    fn preempt(&mut self, _queue: &Queue, _shortage: &Shortage) -> Vec<Victim> {
+    fn preempt<'s>(
+        &mut self,
+        _requests: Candidates<'s, Request>,
+        _blocks: Candidates<'s, Block>,
+        _shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
         Vec::new()
     }
 
-    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
 }
@@ -86,12 +112,15 @@ impl Schedule for First {
 
 /// The crate's operator and imports, which no case edits.
 const PRELUDE: &str = r#"
+use std::num::NonZeroU32;
+
 use evoserve::Result;
 use evoserve::compute::Arg;
+use evoserve::decision::{Candidates, Pick};
 use evoserve::kernel::{Kernel, Op};
 use evoserve::register;
-use evoserve::request::RequestId;
-use evoserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::request::Request;
+use evoserve::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 use evoserve::tensor::Tensor;
 
 struct Twice;

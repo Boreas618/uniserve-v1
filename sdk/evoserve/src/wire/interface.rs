@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 pub use evoserve_core::Access;
 
+use crate::decision::{Brand, Pick};
 use crate::{Error, Result, abi, base};
 
 /// A trait implemented on either side of the module boundary (`#[interface]`).
@@ -172,4 +173,154 @@ pub fn output<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 /// The error of a method index an interface does not declare.
 pub fn unknown(interface: &str, method: u32) -> Error {
     Error::new(format!("{interface} declares no method {method}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decision interfaces
+// ---------------------------------------------------------------------------------------------
+//
+// A decision interface is an interface with a method that takes `Candidates`: the base lends a
+// decision to a package through it (`crate::decision`). For every such interface
+// `#[interface]` generates both sides of the module boundary:
+//
+// - In a package's module, `Interface::dispatch` decodes the candidates' views, opens a decision
+//   of its own (`Brand::new`), lends the views as `Candidates` to the implementation and encodes
+//   the picks it returns as positions (`Answer::encode`): the implementation is given candidates
+//   and returns picks of the same types as on the host.
+// - On the host, `impl Trait for Stub<'_, dyn Trait, E>`: the stub splits the candidates it is
+//   lent, encodes their views in the order lent, calls the implementation in the instance and
+//   turns the positions it answers back into the picks it split (`Answer::decode`), refusing a
+//   position out of range or named twice. The stub is the base's one implementation of a decision
+//   interface.
+//
+// How the stub stays the only one. Rust has no visibility between two particular crates, and a
+// package's crate is compiled natively for its own tests, so neither the trait nor
+// `Candidates::split` can be closed to host code by the type system without closing it to
+// packages. Three facts close it instead:
+//
+// 1. A pick is obtained only by splitting candidates (`Candidates::split`), and candidates only
+//    from the brand of a decision; the base's decisions are opened by the core and the brand
+//    stays there.
+// 2. Every backend crate's `clippy.toml` (`backends/clippy.toml`) disallows `Candidates::split`
+//    and `Candidates::partition`, the only ways to choose among or divide candidates, so host code
+//    can lend candidates and read back picks of its own decision but cannot choose among them; an
+//    `impl` of a decision interface in a backend can answer nothing. This crate's generated stub,
+//    expanded here, is the one host code that splits, and it splits only to turn the positions
+//    a package's instance answered into picks.
+// 3. No base object implements a decision interface: `#[interface]` generates no `Proxy`
+//    implementation for one, so a package cannot route a decision of its own to the base either.
+
+/// A decision's answer as it crosses the module boundary: each pick crosses as the position of
+/// its candidate in the order the candidates were lent across it.
+pub trait Answer<'s>: Sized {
+    // NAME-PENDING: `Answer`.
+    /// The picks a stub turns positions back into, one table per kind of candidate the decision
+    /// lends, in the order of the method's parameters: each entry is a candidate's pick until an
+    /// answer names it.
+    type Lent;
+
+    /// The answer as positions.
+    type Wire: Serialize + DeserializeOwned;
+
+    /// The answer as positions, read with `brand`, the brand of the decision a package's instance
+    /// opened for the views it was lent: a pick's index there is its candidate's position.
+    fn encode(self, brand: &Brand<'s>) -> Self::Wire;
+
+    /// The answer the positions `wire` name, each taken from `lent`.
+    ///
+    /// # Errors
+    ///
+    /// A position of no candidate, or of one an earlier position of the answer took.
+    fn decode(wire: Self::Wire, lent: &mut Self::Lent) -> Result<Self>;
+}
+
+// NAME-PENDING: `position`.
+/// The position `pick` names in the decision of `brand`, as it crosses the boundary.
+pub fn position<'s, T>(brand: &Brand<'s>, pick: Pick<'s, T>) -> u32 {
+    u32::try_from(brand.index(pick)).unwrap_or(u32::MAX)
+}
+
+// NAME-PENDING: `picked`.
+/// The pick of the candidate at `position` of `lent`, taken from it: the stub's check of an
+/// answer's range and uniqueness.
+///
+/// # Errors
+///
+/// `position` names no candidate of `lent`, or one an earlier position took.
+pub fn picked<'s, T>(lent: &mut [Option<Pick<'s, T>>], position: u32) -> Result<Pick<'s, T>> {
+    let candidates = lent.len();
+    let slot = usize::try_from(position)
+        .ok()
+        .and_then(|position| lent.get_mut(position))
+        .ok_or_else(|| {
+            Error::new(format!(
+                "the answer names candidate {position} of {candidates} lent"
+            ))
+        })?;
+    slot.take()
+        .ok_or_else(|| Error::new(format!("the answer names candidate {position} twice")))
+}
+
+/// How a [`Stub`] reaches the implementation: the method's index and its encoded arguments, to
+/// the encoded value returned or the call's failure.
+type Call<'a, E> = dyn FnMut(u32, &[u8]) -> std::result::Result<Vec<u8>, E> + 'a;
+
+// NAME-PENDING: `Stub`.
+/// The host's implementation of a decision interface `I`: a package's implementation in its
+/// instance, called through `call` (the method's index and its encoded arguments, to the
+/// encoded value the implementation returned, or the call's failure, which includes the
+/// implementation's own error: what the registry's `invoke` returns). `#[interface]` implements
+/// `I` for `Stub<'_, dyn I, E>`.
+///
+/// A decision method returns its answer, not a result, so a failure of the call (`call`'s
+/// error, a reply that does not decode, a position out of range or named twice) leaves the stub
+/// answering nothing and is kept: [`Stub::failure`] takes it. Code that lends a decision through
+/// a stub reads it before it uses the answer.
+pub struct Stub<'a, I: ?Sized, E> {
+    call: &'a mut Call<'a, E>,
+    failure: Option<E>,
+    interface: PhantomData<fn() -> Box<I>>,
+}
+
+impl<'a, I: ?Sized, E: From<Error>> Stub<'a, I, E> {
+    /// The stub of the implementation `call` reaches.
+    pub fn new(call: &'a mut Call<'a, E>) -> Self {
+        Self {
+            call,
+            failure: None,
+            interface: PhantomData,
+        }
+    }
+
+    /// The first failure of the calls made through the stub since it was last taken.
+    pub fn failure(&mut self) -> Option<E> {
+        self.failure.take()
+    }
+
+    /// Calls method `method` on `arguments` and decodes the reply as `R`; `None`, with the
+    /// failure kept, when the call fails.
+    #[doc(hidden)]
+    pub fn invoke<A: Serialize, R: DeserializeOwned>(
+        &mut self,
+        method: u32,
+        arguments: &A,
+    ) -> Option<R> {
+        let reply = abi::encode(arguments)
+            .map_err(E::from)
+            .and_then(|input| (self.call)(method, &input))
+            .and_then(|value| abi::decode(&value).map_err(E::from));
+        match reply {
+            Ok(reply) => Some(reply),
+            Err(failure) => {
+                self.fail(failure);
+                None
+            }
+        }
+    }
+
+    /// Keeps `failure` unless an earlier one is kept.
+    #[doc(hidden)]
+    pub fn fail(&mut self, failure: E) {
+        self.failure.get_or_insert(failure);
+    }
 }

@@ -139,4 +139,6 @@ pub use runtime::allocator;
 pub use wire::{interface, options};
 
 pub use error::{Error, Result};
+/// Decisions the base lends a package: [`decision::Candidates`] in, [`decision::Pick`]s out.
+pub use evoserve_core::decision;
 pub use evoserve_macros::{Contexts, interface};

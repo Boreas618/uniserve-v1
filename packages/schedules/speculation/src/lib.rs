@@ -44,10 +44,12 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroU32;
 
+use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
 use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 
 /// A step the schedule granted a request and holds to be on the device.
 #[derive(Clone, Copy, Debug)]
@@ -209,45 +211,69 @@ fn paid(budget: &Budget, certain: u32, survivals: &[f64]) -> Option<u32> {
         .map(|(drafts, _)| drafts as u32)
 }
 
-impl Schedule for Speculation {
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
-        let chunk = queue.options().chunked_prefill_size.max(1);
-        let mut batches: Vec<Batch> = queue.groups().iter().map(Batch::new).collect();
+/// The index among the lent `groups` of the group that holds `request`; `None` for a waiting
+/// request or one whose group is not lent.
+fn holding(groups: &[Group], request: &Request) -> Option<usize> {
+    let group = request.group()?;
+    groups.iter().position(|candidate| candidate.id() == group)
+}
 
+impl Schedule for Speculation {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let chunk =
+            NonZeroU32::new(schedule::options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
+        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
+            groups.split().into_iter().unzip();
+        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
+
+        // What the step may still compute: tokens, and requests.
         let mut tokens = budget.tokens;
-        let mut requests = budget.requests;
-        let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
+        let mut requests_left = budget.requests;
+        let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
+
+        let (running, waiting) = requests.partition(|request| request.group().is_some());
 
         // Every running request takes in the steps that landed since it was last seen; the
         // measurements of the requests no longer running are dropped. A request whose steps are
         // still on the device states its next step all the same and may be granted it.
         self.measured
-            .retain(|id, _| queue.running().any(|request| request.id() == *id));
-        for request in queue.running() {
+            .retain(|id, _| running.iter().any(|request| request.id() == *id));
+        for request in running.iter() {
             self.measured
                 .entry(request.id())
                 .or_default()
                 .observe(request.computed(), request.in_flight());
         }
-        let decoding: Vec<&Request> = queue
-            .running()
-            .filter(|request| prompt_issued(request) && request.pending() > 0)
-            .filter(|request| request.group().is_some_and(|group| group < batches.len()))
+        let (decodes, prompts) = running.partition(prompt_issued);
+        let decoding: Vec<(Pick<'s, Request>, Request, usize)> = decodes
+            .split()
+            .into_iter()
+            .filter(|(_, request)| request.pending() > 0)
+            .filter_map(|(pick, request)| {
+                let index = holding(&groups, &request)?;
+                Some((pick, request, index))
+            })
             .collect();
 
-        // Every decode's certain token, then its drafts in what is left.
-        let mut granted: Vec<(&Request, u32)> = Vec::new();
-        for &request in &decoding {
-            if tokens == 0 || requests == 0 {
+        // Every decode's certain token, then its drafts in what is left. Each grant is the
+        // request's pick, its view, the index of its group, and its work.
+        let mut granted: Vec<(Pick<'s, Request>, Request, usize, NonZeroU32)> = Vec::new();
+        for (pick, request, index) in decoding {
+            if tokens == 0 || requests_left == 0 {
                 break;
             }
-            granted.push((request, 1));
+            granted.push((pick, request, index, NonZeroU32::MIN));
             tokens -= 1;
-            requests -= 1;
+            requests_left -= 1;
         }
         let survivals: Vec<Vec<f64>> = granted
             .iter()
-            .map(|(request, _)| self.drafts(request, request.pending() - 1))
+            .map(|(_, request, ..)| self.drafts(request, request.pending() - 1))
             .collect();
         let mut counts: Vec<u32> = survivals.iter().map(|drafts| drafts.len() as u32).collect();
 
@@ -255,7 +281,7 @@ impl Schedule for Speculation {
         // in arrival order between drafts as likely, so each request keeps its first ones, as a
         // request's drafts survive less one by one.
         let every: Vec<f64> = survivals.iter().flatten().copied().collect();
-        if let Some(paid) = paid(budget, granted.len() as u32, &every) {
+        if let Some(paid) = paid(&budget, granted.len() as u32, &every) {
             let mut likely: Vec<(f64, usize, usize)> = survivals
                 .iter()
                 .enumerate()
@@ -279,95 +305,105 @@ impl Schedule for Speculation {
             }
         }
 
-        for ((_, work), &count) in granted.iter_mut().zip(&counts) {
+        for ((.., work), &count) in granted.iter_mut().zip(&counts) {
             let drafts = count.min(tokens);
-            *work += drafts;
+            *work = work.saturating_add(drafts);
             tokens -= drafts;
         }
-        for (request, work) in granted {
-            let Some(group) = request.group() else {
-                continue;
-            };
-            batches[group].push(request, work);
-            free[group] = free[group].saturating_sub(work);
+        for (pick, request, index, work) in granted {
+            batches[index].push(pick, work);
+            free[index] = free[index].saturating_sub(work.get());
 
             self.measured
                 .entry(request.id())
                 .or_default()
-                .grant(work, work > 1);
+                .grant(work.get(), work.get() > 1);
         }
 
-        for request in queue.running().filter(|request| !prompt_issued(request)) {
-            let Some(group) = request.group().filter(|&group| group < batches.len()) else {
+        for (pick, request) in prompts.split() {
+            let Some(index) = holding(&groups, &request) else {
                 continue;
             };
-            let take = request.pending().min(chunk).min(tokens);
-            if take == 0 || requests == 0 {
+            let take = request.pending().min(chunk.get()).min(tokens);
+            let Some(take) = NonZeroU32::new(take).filter(|_| requests_left > 0) else {
                 continue;
-            }
+            };
 
-            batches[group].push(request, take);
-            free[group] = free[group].saturating_sub(take);
-            tokens -= take;
-            requests -= 1;
+            batches[index].push(pick, take);
+            free[index] = free[index].saturating_sub(take.get());
+            tokens -= take.get();
+            requests_left -= 1;
 
             self.measured
                 .entry(request.id())
                 .or_default()
-                .grant(take, false);
+                .grant(take.get(), false);
         }
 
-        for request in queue.waiting().filter(|request| request.pending() > 0) {
-            if tokens == 0 || requests == 0 {
+        for (pick, request) in waiting.split() {
+            let Some(pending) = NonZeroU32::new(request.pending()) else {
+                continue;
+            };
+            // Once the step's tokens or requests are spent, every later request waits too.
+            let Some(room) = NonZeroU32::new(tokens).filter(|_| requests_left > 0) else {
                 break;
-            }
+            };
 
-            let Some(group) = (0..free.len()).max_by_key(|&group| (free[group], Reverse(group)))
+            let Some(index) = (0..free.len()).max_by_key(|&index| (free[index], Reverse(index)))
             else {
                 break;
             };
-            if request.pending() > free[group] {
+            if pending.get() > free[index] {
                 break;
             }
 
-            let take = request.pending().min(chunk).min(tokens);
-            batches[group].push(request, take);
-            free[group] -= request.pending();
-            tokens -= take;
-            requests -= 1;
+            let take = pending.min(chunk).min(room);
+            batches[index].push(pick, take);
+            free[index] -= pending.get();
+            tokens -= take.get();
+            requests_left -= 1;
 
             self.measured
                 .entry(request.id())
                 .or_default()
-                .grant(take, false);
+                .grant(take.get(), false);
         }
 
         batches
     }
 
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
-        let mut blocks: Vec<&Block> = shortage
-            .blocks()
-            .iter()
-            .filter(|block| block.holders() == 0)
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks
+            .split()
+            .into_iter()
+            .filter(|(_, block)| block.holders() == 0)
             .collect();
-        blocks.sort_by_key(|block| block.used_at());
+        blocks.sort_by_key(|(_, block)| block.used_at());
 
-        let mut requests: Vec<&Request> = queue
-            .groups()
-            .get(shortage.group())
-            .map(|group| group.running().collect())
-            .unwrap_or_default();
-        requests.sort_by_key(|request| Reverse(request.arrived_at()));
+        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
+            .split()
+            .into_iter()
+            .filter(|(_, request)| request.group() == Some(shortage.group()))
+            .collect();
+        requests.sort_by_key(|(_, request)| Reverse(request.arrived_at()));
 
         blocks
             .into_iter()
-            .map(Victim::from)
-            .chain(requests.into_iter().map(Victim::from))
+            .map(|(block, _)| Victim::Block(block))
+            .chain(
+                requests
+                    .into_iter()
+                    .map(|(request, _)| Victim::Request(request)),
+            )
             .collect()
     }
 
-    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
 }
@@ -379,9 +415,9 @@ pub fn register(keep: f64) {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::schedule::{BlockId, Bucket};
+    use evoserve::schedule::{BlockId, Bucket, GroupId};
     use evoserve::time::Instant;
-    use evoserve_testing::{Base, Record, budget, victims, work};
+    use evoserve_testing::{Base, Record, budget};
 
     use super::*;
 
@@ -402,10 +438,10 @@ mod tests {
         }
     }
 
-    /// The base issues the step `batches` granted request `id`: its bound joins the request's
+    /// The base issues the step `work` granted request `id`: its bound joins the request's
     /// positions in flight. Returns the bound.
-    fn issue(base: &mut Base, batches: &[Batch], id: u64) -> u32 {
-        let bound = drafts(batches, id) + 1;
+    fn issue(base: &mut Base, work: &[(GroupId, u64, u32)], id: u64) -> u32 {
+        let bound = drafts(work, id) + 1;
         base.record_mut(id).in_flight += bound;
         bound
     }
@@ -428,11 +464,9 @@ mod tests {
                 ..decoding(1, 4, 5)
             },
         );
-        let queue = base.queue(&[4096]);
+        let work = base.pick(&mut Speculation::new(0.5), &[4096], budget(8192, 256));
 
-        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(8192, 256)));
-
-        assert_eq!(work(&batches), [(0, 1, 4)]);
+        assert_eq!(work, [(0, 1, 4)]);
     }
 
     #[test]
@@ -443,23 +477,21 @@ mod tests {
         base.record(2, decoding(2, 1, 7));
 
         // Before any measurement the acceptance is one half: one draft each.
-        let queue = base.queue(&[4096]);
-        let mut batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        assert_eq!(work(&batches), [(0, 1, 2), (0, 2, 2)]);
+        let mut work = base.pick(&mut schedule, &[4096], budget(8192, 256));
+        assert_eq!(work, [(0, 1, 2), (0, 2, 2)]);
 
         // The target accepts every draft of request 1 and none of request 2: each step is
         // issued and lands before the next is granted.
         for _ in 0..6 {
-            let one = issue(&mut base, &batches, 1);
-            let two = issue(&mut base, &batches, 2);
+            let one = issue(&mut base, &work, 1);
+            let two = issue(&mut base, &work, 2);
             land(&mut base, 1, one, one);
             land(&mut base, 2, two, 1);
-            let queue = base.queue(&[4096]);
-            batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+            work = base.pick(&mut schedule, &[4096], budget(8192, 256));
         }
 
-        assert!(drafts(&batches, 1) >= 4, "{:?}", work(&batches));
-        assert_eq!(drafts(&batches, 2), 1, "{:?}", work(&batches));
+        assert!(drafts(&work, 1) >= 4, "{work:?}");
+        assert_eq!(drafts(&work, 2), 1, "{work:?}");
     }
 
     /// A request states its next verification while its last one is still on the device, and
@@ -472,24 +504,21 @@ mod tests {
         base.record(1, decoding(1, 1, 7));
 
         // A verification is issued, and the next is granted behind it.
-        let queue = base.queue(&[4096]);
-        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        let mut on_device = VecDeque::from([issue(&mut base, &batches, 1)]);
-        let queue = base.queue(&[4096]);
-        let mut batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        on_device.push_back(issue(&mut base, &batches, 1));
+        let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
+        let mut on_device = VecDeque::from([issue(&mut base, &work, 1)]);
+        let mut work = base.pick(&mut schedule, &[4096], budget(8192, 256));
+        on_device.push_back(issue(&mut base, &work, 1));
 
         // From then on the older lands, every draft accepted, and the next is granted behind
         // the one still on the device.
         for _ in 0..8 {
             let bound = on_device.pop_front().unwrap();
             land(&mut base, 1, bound, bound);
-            let queue = base.queue(&[4096]);
-            batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-            on_device.push_back(issue(&mut base, &batches, 1));
+            work = base.pick(&mut schedule, &[4096], budget(8192, 256));
+            on_device.push_back(issue(&mut base, &work, 1));
         }
 
-        assert!(drafts(&batches, 1) >= 4, "{:?}", work(&batches));
+        assert!(drafts(&work, 1) >= 4, "{work:?}");
     }
 
     /// Steps that the schedule cannot tell apart measure nothing: two verifications landing
@@ -503,27 +532,22 @@ mod tests {
 
         // Two verifications on the device, every draft accepted, landing together: were they
         // measured as one, the request would be granted more than one draft.
-        let queue = base.queue(&[4096]);
-        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        let first = issue(&mut base, &batches, 1);
-        let queue = base.queue(&[4096]);
-        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        let second = issue(&mut base, &batches, 1);
+        let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
+        let first = issue(&mut base, &work, 1);
+        let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
+        let second = issue(&mut base, &work, 1);
         land(&mut base, 1, first, first);
         land(&mut base, 1, second, second);
-        let queue = base.queue(&[4096]);
-        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        assert_eq!(drafts(&batches, 1), 1, "{:?}", work(&batches));
+        let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
+        assert_eq!(drafts(&work, 1), 1, "{work:?}");
 
         // Positions on the device the schedule did not grant: they land unmeasured.
         let foreign = 6;
         base.record_mut(1).in_flight += foreign;
-        let queue = base.queue(&[4096]);
-        base.run(|| schedule.pick(&queue, &budget(8192, 256)));
+        base.pick(&mut schedule, &[4096], budget(8192, 256));
         land(&mut base, 1, foreign, foreign);
-        let queue = base.queue(&[4096]);
-        let batches = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        assert_eq!(drafts(&batches, 1), 1, "{:?}", work(&batches));
+        let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
+        assert_eq!(drafts(&work, 1), 1, "{work:?}");
     }
 
     /// A request whose prompt's last chunk is still on the device decodes: its verification
@@ -543,12 +567,10 @@ mod tests {
                 ..Record::default()
             },
         );
-        let queue = base.queue(&[4096]);
-
-        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(8192, 256)));
+        let work = base.pick(&mut Speculation::new(0.5), &[4096], budget(8192, 256));
 
         // Unmeasured, it verifies its first draft only.
-        assert_eq!(work(&batches), [(0, 1, 2)]);
+        assert_eq!(work, [(0, 1, 2)]);
     }
 
     /// Once the verification shapes' step times are measured, a step verifies the drafts its
@@ -573,7 +595,6 @@ mod tests {
                 ..decoding(2, 4, 4)
             },
         );
-        let queue = base.queue(&[4096]);
         let verify = |tokens, micros| Bucket {
             function: "verify".into(),
             tokens,
@@ -589,17 +610,16 @@ mod tests {
         };
 
         let mut schedule = Speculation::new(0.5);
-        let unmeasured = base.run(|| schedule.pick(&queue, &budget(8192, 256)));
-        let bounded = base.run(|| schedule.pick(&queue, &measured));
+        let unmeasured = base.pick(&mut schedule, &[4096], budget(8192, 256));
+        let bounded = base.pick(&mut schedule, &[4096], measured);
 
-        assert_eq!(work(&unmeasured), [(0, 1, 5), (0, 2, 3)]);
-        assert_eq!(work(&bounded), [(0, 1, 3), (0, 2, 1)]);
+        assert_eq!(unmeasured, [(0, 1, 5), (0, 2, 3)]);
+        assert_eq!(bounded, [(0, 1, 3), (0, 2, 1)]);
     }
 
-    /// The drafts request `id` was granted in `batches`.
-    fn drafts(batches: &[Batch], id: u64) -> u32 {
-        work(batches)
-            .iter()
+    /// The drafts request `id` was granted in a step's `work`, each as (group, request, tokens).
+    fn drafts(work: &[(GroupId, u64, u32)], id: u64) -> u32 {
+        work.iter()
             .find(|(_, request, _)| *request == id)
             .map_or(0, |(_, _, tokens)| tokens - 1)
     }
@@ -614,11 +634,9 @@ mod tests {
                 ..decoding(1, 3, 2)
             },
         );
-        let queue = base.queue(&[4096]);
+        let work = base.pick(&mut Speculation::new(0.5), &[4096], budget(8192, 256));
 
-        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(8192, 256)));
-
-        assert_eq!(work(&batches), [(0, 1, 3)]);
+        assert_eq!(work, [(0, 1, 3)]);
     }
 
     #[test]
@@ -634,12 +652,10 @@ mod tests {
                 },
             );
         }
-        let queue = base.queue(&[4096]);
-
-        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(6, 256)));
+        let work = base.pick(&mut Speculation::new(0.5), &[4096], budget(6, 256));
 
         // Three certain tokens, then the three tokens left go to the first request's drafts.
-        assert_eq!(work(&batches), [(0, 1, 4), (0, 2, 1), (0, 3, 1)]);
+        assert_eq!(work, [(0, 1, 4), (0, 2, 1), (0, 3, 1)]);
     }
 
     #[test]
@@ -661,11 +677,9 @@ mod tests {
                 ..Record::default()
             },
         );
-        let queue = base.queue(&[4096]);
+        let work = base.pick(&mut Speculation::new(0.5), &[4096], budget(40, 256));
 
-        let batches = base.run(|| Speculation::new(0.5).pick(&queue, &budget(40, 256)));
-
-        assert_eq!(work(&batches), [(0, 1, 3), (0, 2, 37)]);
+        assert_eq!(work, [(0, 1, 3), (0, 2, 37)]);
     }
 
     #[test]
@@ -673,15 +687,10 @@ mod tests {
         let mut base = Base::default();
         base.record(1, decoding(1, 2, 3));
         base.record(2, decoding(2, 2, 3));
-        let queue = base.queue(&[0]);
-        let shortage = Shortage::new(
-            0,
-            16,
-            vec![Block::new(BlockId(6), 0, Instant::from_nanos(1), 16)],
-        );
+        let blocks = vec![Block::new(BlockId(6), 0, Instant::from_nanos(1), 16)];
 
-        let given = base.run(|| Speculation::new(0.5).preempt(&queue, &shortage));
+        let given = base.preempt(&mut Speculation::new(0.5), Shortage::new(0, 16), blocks);
 
-        assert_eq!(victims(&given), ["block 6", "request 2", "request 1"]);
+        assert_eq!(given, ["block 6", "request 2", "request 1"]);
     }
 }

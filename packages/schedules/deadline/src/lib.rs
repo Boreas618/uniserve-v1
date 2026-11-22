@@ -8,14 +8,15 @@
 //! priority the deployment bounds by no deadline is never rejected.
 //!
 //! Every step, before `pick`, a waiting request whose admission has not started is rejected when
-//! the time it has waited (`queue.now()` less [`Request::arrived_at`]) plus the estimated time of
-//! its prefill exceeds its deadline: it cannot meet it even if it were admitted now, so it ends
-//! at once with an error rather than late. The estimate computes the request's pending tokens in
-//! chunks of `chunked_prefill_size`, each chunk at the step time the base measured for the
-//! smallest prefill shape that holds it, or at the per-token time of the largest measured one for
-//! a chunk beyond every one. The prefill shapes are the budget's buckets of no capability flag
-//! ([`Bucket::flags`](evoserve::schedule::Bucket::flags) `0`) with a measured step time, as the
-//! last `pick` read them; until one is measured, the estimate is zero and the wait alone counts.
+//! the time it has waited (the step's instant, [`Instant::now`], less [`Request::arrived_at`])
+//! plus the estimated time of its prefill exceeds its deadline: it cannot meet it even if it were
+//! admitted now, so it ends at once with an error rather than late. The estimate computes the
+//! request's pending tokens in chunks of `chunked_prefill_size`, each chunk at the step time the
+//! base measured for the smallest prefill shape that holds it, or at the per-token time of the
+//! largest measured one for a chunk beyond every one. The prefill shapes are the budget's buckets
+//! of no capability flag ([`Bucket::flags`](evoserve::schedule::Bucket::flags) `0`) with a
+//! measured step time, as the last `pick` read them; until one is measured, the estimate is zero
+//! and the wait alone counts.
 //!
 //! Everything else is the built-in schedule's ([`Arrival`]): `pick` over the requests left after
 //! the rejections, and `preempt`.
@@ -23,10 +24,11 @@
 use std::collections::BTreeMap;
 
 use arrival::Arrival;
+use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
-use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
-use evoserve::time::Duration;
+use evoserve::request::Request;
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use evoserve::time::{Duration, Instant};
 
 /// The built-in schedule, with the waiting requests past their deadline rejected.
 #[derive(Debug, Default)]
@@ -83,7 +85,12 @@ impl Deadline {
 }
 
 impl Schedule for Deadline {
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
         // The step times the next `reject` estimates prefills by.
         self.prefill = budget
             .buckets
@@ -92,33 +99,42 @@ impl Schedule for Deadline {
             .map(|bucket| (bucket.tokens, bucket.micros))
             .collect();
 
-        self.arrival.pick(queue, budget)
+        self.arrival.pick(requests, groups, budget)
     }
 
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
-        self.arrival.preempt(queue, shortage)
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        self.arrival.preempt(requests, blocks, shortage)
     }
 
-    fn reject(&mut self, queue: &Queue) -> Vec<RequestId> {
+    /// The candidates are the waiting requests whose admission has not started: an admission
+    /// under way is never rejected.
+    fn reject<'s>(&mut self, requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         if self.deadlines.is_empty() {
             return Vec::new();
         }
-        let chunk = queue.options().chunked_prefill_size.max(1);
-        let now = queue.now();
+        let chunk = schedule::options().chunked_prefill_size.max(1);
+        let now = Instant::now();
 
         // The priority first: a request of an unbounded one reads nothing more.
-        let late = |request: &&Request| {
+        let late = |request: &Request| {
             let Some(&deadline) = self.deadlines.get(&request.priority()) else {
                 return false;
             };
-            if request.admitting() {
-                return false;
-            }
             let waited = now - request.arrived_at();
             let prefill = self.prefill_time(request.pending(), chunk);
             waited.saturating_add(prefill) > deadline
         };
-        queue.waiting().filter(late).map(Request::id).collect()
+        requests
+            .split()
+            .into_iter()
+            .filter(|(_, request)| late(request))
+            .map(|(pick, _)| pick)
+            .collect()
     }
 }
 
@@ -184,9 +200,7 @@ mod tests {
     /// Whether `schedule` rejects request 1 of `base` at `at` milliseconds.
     fn rejected_at(base: &mut Base, schedule: &mut Deadline, at: u64) -> bool {
         base.at(at * MS);
-        let queue = base.queue(&[8192]);
-        let rejected = base.run(|| schedule.reject(&queue));
-        rejected == [RequestId(1)]
+        base.reject(schedule) == [1]
     }
 
     #[test]
@@ -197,8 +211,7 @@ mod tests {
         // 300 ms of prefill.
         base.record(1, waiting(BOUNDED, 1100));
         let mut schedule = schedule();
-        let queue = base.queue(&[8192]);
-        base.run(|| schedule.pick(&queue, &measured()));
+        base.pick(&mut schedule, &[8192], measured());
 
         assert!(!rejected_at(&mut base, &mut schedule, 700));
         assert!(rejected_at(&mut base, &mut schedule, 701));
@@ -211,8 +224,7 @@ mod tests {
         // One chunk of 2048 tokens, four times the largest measured shape: 400 ms.
         base.record(1, waiting(BOUNDED, 2048));
         let mut schedule = schedule();
-        let queue = base.queue(&[8192]);
-        base.run(|| schedule.pick(&queue, &measured()));
+        base.pick(&mut schedule, &[8192], measured());
 
         assert!(!rejected_at(&mut base, &mut schedule, 600));
         assert!(rejected_at(&mut base, &mut schedule, 601));
@@ -248,9 +260,8 @@ mod tests {
         );
         // An hour after every request arrived.
         base.at(3_600_000 * MS);
-        let queue = base.queue(&[8192]);
 
-        let rejected = base.run(|| schedule().reject(&queue));
+        let rejected = base.reject(&mut schedule());
 
         assert!(rejected.is_empty(), "{rejected:?}");
     }
