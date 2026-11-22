@@ -1189,7 +1189,6 @@ impl Node {
                         let target_path = request_path_prefix(&bytes);
                         let is_admin_route = is_admin && target_path.is_some_and(is_admin_target);
                         let is_metrics_route = target_path.is_some_and(is_metrics_target);
-                        let needs_events = is_admin_route;
                         let needs_slots = target_path.is_none_or(might_compute_target);
 
                         struct BridgeOpInputs {
@@ -1197,6 +1196,8 @@ impl Node {
                             models: Vec<String>,
                             capabilities: Vec<u8>,
                             stats_json: Vec<u8>,
+                            /// The `events` rows an admin request reads; `None` for another route.
+                            events: Option<AdminEventFetch>,
                             slots: Vec<proto::request::wire::ReplicaSlot>,
                             input: Vec<u8>,
                         }
@@ -1206,12 +1207,18 @@ impl Node {
                             let mut models = vec![bridge_leader.served_model_name().to_string()];
                             models.extend(bridge_leader.adapter_names());
                             let capabilities = Vec::new();
-                            let stats_json = if is_admin_route {
-                                bridge_recorder.store().stats_snapshot_json(&[])
-                            } else if is_metrics_route {
-                                bridge_recorder.store().prometheus_snapshot_json()
-                            } else {
-                                Vec::new()
+                            // Only `/admin*` requests accepted on the admin Unix socket carry the
+                            // store's rows, and only the tables their statement reads.
+                            let reads = is_admin_route.then(|| admin_reads(&input));
+                            let stats_json = match &reads {
+                                Some(AdminReads { stats: true, .. }) => {
+                                    bridge_recorder.store().stats_snapshot_json(&[])
+                                }
+                                Some(AdminReads { stats: false, .. }) => Vec::new(),
+                                None if is_metrics_route => {
+                                    bridge_recorder.store().prometheus_snapshot_json()
+                                }
+                                None => Vec::new(),
                             };
                             let slots = if needs_slots {
                                 bridge_leader.routing_slots()
@@ -1227,6 +1234,7 @@ impl Node {
                                 models,
                                 capabilities,
                                 stats_json,
+                                events: reads.map(|reads| reads.events),
                                 slots,
                                 input,
                             }
@@ -1246,6 +1254,7 @@ impl Node {
                                 models,
                                 capabilities,
                                 stats_json,
+                                events,
                                 slots,
                                 input,
                             } = build_op(input, &target);
@@ -1253,31 +1262,23 @@ impl Node {
                             let api_key = server_cfg.api_key.clone();
                             async move {
                                 let work = async {
-                                    // Only `/admin*` requests accepted on the admin Unix socket gather
-                                    // events and distributed spans so public client traffic and
-                                    // non-admin probes pay zero RPC/serialization overhead. When a
-                                    // `/admin/query` SQL statement only touches `stats` or filters
-                                    // non-span event kinds (e.g. `kind = 'revision'`), skip fetching
-                                    // distributed spans and unrelated log rows so WASM `sql-query`
-                                    // never stalls parsing tens of megabytes of unused rows.
-                                    let events_json = if needs_events {
-                                        match admin_query_events_filter(&input) {
-                                            AdminEventFetch::Skip => Vec::new(),
-                                            AdminEventFetch::Kinds(kinds) => {
-                                                store
-                                                    .events_with_spans_snapshot_json(
-                                                        &kinds, 0, 65_536,
-                                                    )
-                                                    .await
-                                            }
-                                            AdminEventFetch::All => {
-                                                store
-                                                    .events_with_spans_snapshot_json(&[], 0, 65_536)
-                                                    .await
-                                            }
+                                    // Public client traffic and admin statements that read no
+                                    // events gather none, so they pay no span read across the
+                                    // deployment's processes; a statement filtered to one
+                                    // non-span kind (`kind = 'revision'`) fetches no spans and
+                                    // hands WASM `sql-query` no unrelated rows.
+                                    let events_json = match events {
+                                        None | Some(AdminEventFetch::Skip) => Vec::new(),
+                                        Some(AdminEventFetch::Kinds(kinds)) => {
+                                            store
+                                                .events_with_spans_snapshot_json(&kinds, 0, 65_536)
+                                                .await
                                         }
-                                    } else {
-                                        Vec::new()
+                                        Some(AdminEventFetch::All) => {
+                                            store
+                                                .events_with_spans_snapshot_json(&[], 0, 65_536)
+                                                .await
+                                        }
                                     };
                                     target
                                         .operate(crate::engine::client::EngineOp::HandleBytes {
@@ -2404,51 +2405,97 @@ fn percent_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Inspects an `/admin/query` HTTP request so queries over `stats` alone or single non-span event
-/// kinds (`kind = 'revision'`, `kind = 'log'`) do not fetch distributed spans or serialize tens of
-/// thousands of unrelated rows into the WASM SQL evaluator.
-fn admin_query_events_filter(input: &[u8]) -> AdminEventFetch {
+/// What an admin request reads of the deployment's observation store. The store is the daemon's
+/// and the request's handler runs in the engine, so the rows the handler may read cross with the
+/// request, in its one `HandleBytes` message of the request interface (64 MiB at most): rows a
+/// request cannot read are not sent, since the store's `stats` alone outgrows a message while a
+/// deployment serves (each routed expert of each layer writes a row a second).
+struct AdminReads {
+    /// Whether the request may read the `stats` table.
+    stats: bool,
+    /// Which rows of the `events` table it may read.
+    events: AdminEventFetch,
+}
+
+/// What the admin request `input` reads of the observation store: a statement of `/admin/query`
+/// reads a table only when it names it, and a request whose statement has not arrived or another
+/// admin route (a deployment's own handler) may read every row of both.
+fn admin_reads(input: &[u8]) -> AdminReads {
+    let Some(sql) = admin_query_statement(input) else {
+        return AdminReads {
+            stats: true,
+            events: AdminEventFetch::All,
+        };
+    };
+    let lower = sql.to_ascii_lowercase();
+    AdminReads {
+        stats: lower.contains("stats"),
+        events: events_read(&lower),
+    }
+}
+
+/// The SQL statement of the `/admin/query` request `input`, decoded as the query handler reads it
+/// (`packages/protocols/sql-query`, `extract_sql`): its query parameter `q`, else its body by its
+/// content type (a form's field `q`, a JSON object's `q`, or the body itself). `None` for another
+/// path or a request without a statement yet.
+fn admin_query_statement(input: &[u8]) -> Option<String> {
     let head_end = input
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .unwrap_or(input.len());
-    let head = std::str::from_utf8(&input[..head_end]).unwrap_or("");
-    let Some(first_line) = head.lines().next() else {
-        return AdminEventFetch::All;
-    };
-    let mut parts = first_line.split_whitespace();
+    let head = std::str::from_utf8(&input[..head_end]).ok()?;
+    let mut lines = head.lines();
+    let mut parts = lines.next()?.split_whitespace();
     let _method = parts.next();
-    let Some(target) = parts.next() else {
-        return AdminEventFetch::All;
-    };
+    let target = parts.next()?;
     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
     if path != "/admin/query" {
-        return AdminEventFetch::All;
+        return None;
     }
 
-    let mut sql = String::new();
-    for pair in query_str.split('&') {
-        if let Some(val) = pair.strip_prefix("q=") {
-            sql = percent_decode_lossy(val);
-            break;
-        }
-    }
+    let field = |pairs: &str| {
+        pairs.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (percent_decode_lossy(name) == "q").then(|| percent_decode_lossy(value))
+        })
+    };
+    let mut sql = field(query_str).unwrap_or_default();
     if sql.is_empty() && head_end + 4 <= input.len() {
+        let content_type = lines
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-type")
+                    .then(|| value.trim().to_ascii_lowercase())
+            })
+            .unwrap_or_default();
         let body = std::str::from_utf8(&input[head_end + 4..])
             .unwrap_or("")
             .trim();
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body)
-            && let Some(q) = json.get("q").and_then(|v| v.as_str())
+        let json_statement = || {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()?
+                .get("q")?
+                .as_str()
+                .map(str::to_owned)
+        };
+        sql = if content_type.starts_with("application/x-www-form-urlencoded") {
+            field(body).unwrap_or_default()
+        } else if content_type.starts_with("application/json")
+            && let Some(statement) = json_statement()
         {
-            sql = q.to_owned();
+            statement
         } else {
-            sql = body.to_owned();
-        }
+            body.to_owned()
+        };
     }
-    if sql.is_empty() {
-        return AdminEventFetch::All;
-    }
-    let lower = sql.to_ascii_lowercase();
+    (!sql.is_empty()).then_some(sql)
+}
+
+/// Which `events` rows the lowercased statement `lower` reads: none when it does not name the
+/// table, and one non-span kind (`kind = 'revision'`, `kind = 'log'`) when it filters to it alone,
+/// so it fetches no distributed spans and hands the WASM SQL evaluator no unrelated rows.
+fn events_read(lower: &str) -> AdminEventFetch {
     if !lower.contains("events") {
         return AdminEventFetch::Skip;
     }
@@ -3132,5 +3179,62 @@ mod tests {
         assert_eq!(handed.len(), 2);
         let _replaced = std::mem::ManuallyDrop::new(paused);
         shutdown.cancel();
+    }
+
+    /// An admin request carries the `stats` rows exactly when its statement may read them, in
+    /// every form the query handler takes a statement: a statement that reads no `stats` carries
+    /// none of a store that outgrew a message, and one that reads them, however encoded, carries
+    /// them all. A route other than `/admin/query` may be a deployment's handler and carries both
+    /// tables whole.
+    #[test]
+    fn an_admin_request_carries_the_tables_its_statement_reads() {
+        // Every byte percent-encoded, as a client may encode any of them.
+        let encode =
+            |sql: &str| -> String { sql.bytes().map(|byte| format!("%{byte:02X}")).collect() };
+        let get = |sql: &str| {
+            format!(
+                "GET /admin/query?q={} HTTP/1.1\r\nhost: admin\r\n\r\n",
+                encode(sql)
+            )
+            .into_bytes()
+        };
+        let post = |content_type: &str, body: &str| {
+            format!(
+                "POST /admin/query HTTP/1.1\r\nhost: admin\r\nContent-Type: {content_type}\r\n\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        };
+        let reads_stats = |input: Vec<u8>| admin_reads(&input).stats;
+
+        let select_one = admin_reads(&get("SELECT 1"));
+        assert!(!select_one.stats);
+        assert!(matches!(select_one.events, AdminEventFetch::Skip));
+        let revisions = admin_reads(&get("SELECT * FROM events WHERE kind = 'revision'"));
+        assert!(!revisions.stats);
+        assert!(matches!(revisions.events, AdminEventFetch::Kinds(kinds) if kinds == ["revision"]));
+
+        let totals = "SELECT name, sum(value) AS total FROM stats GROUP BY name";
+        assert!(reads_stats(get(totals)));
+        assert!(reads_stats(get(&totals.to_uppercase())));
+        assert!(reads_stats(post(
+            "application/x-www-form-urlencoded",
+            &format!("q={}", encode(totals))
+        )));
+        assert!(reads_stats(post(
+            "application/json",
+            &serde_json::json!({ "q": totals }).to_string()
+        )));
+        assert!(reads_stats(post("text/plain", totals)));
+        // A raw statement is its body whole, a `q=` within it included.
+        assert!(reads_stats(post(
+            "text/plain",
+            "SELECT * FROM stats WHERE name = 'a&q=1'"
+        )));
+
+        let other = admin_reads(b"GET /admin/status HTTP/1.1\r\nhost: admin\r\n\r\n");
+        assert!(other.stats);
+        assert!(matches!(other.events, AdminEventFetch::All));
     }
 }
