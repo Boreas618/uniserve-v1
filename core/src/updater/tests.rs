@@ -318,3 +318,177 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
     assert!(u.check().is_ok());
     assert_eq!(u.stage_of(1), Some(Stage::RolledBack));
 }
+
+/// A program update of `gen_spec`'s two replicas, whose engines of launches 4 and 5 each hold
+/// their world's first rank.
+fn program_spec() -> UpdateSpec {
+    UpdateSpec {
+        form: UpdateForm::Program,
+        ..gen_spec()
+    }
+}
+
+/// The program effects among `outputs`, each as (launch, builds, restores), and the others.
+fn programs_of(outputs: Vec<Output>) -> (Vec<Program>, Vec<Output>) {
+    let mut programs = Vec::new();
+    let mut others = Vec::new();
+    for output in outputs {
+        match output {
+            Output::Program(program) => programs.push(program),
+            other => others.push(other),
+        }
+    }
+    (programs, others)
+}
+
+/// How the update that ended among `outputs` ended, with its failure's reason.
+fn ended_of(outputs: &[Output]) -> Option<(Stage, Option<String>, bool)> {
+    outputs.iter().find_map(|output| match output {
+        Output::UpdateEnded {
+            stage,
+            snapshot,
+            unavailable,
+            ..
+        } => Some((
+            *stage,
+            snapshot
+                .failure
+                .as_ref()
+                .map(|failure| failure.reason.clone()),
+            unavailable.is_some(),
+        )),
+        _ => None,
+    })
+}
+
+/// A program update commands the engines nothing: the first replica's engine builds and takes
+/// the target's program, then the other installs it, and the update commits with the serving
+/// epoch's record stating the target's modules.
+#[test]
+fn a_program_update_commits_once_every_replica_takes_the_program() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+
+    u.take(Input::Apply {
+        spec: program_spec(),
+        now_ns: 10,
+    });
+    let (mut programs, others) = programs_of(drain(&mut u));
+    assert!(
+        others
+            .iter()
+            .all(|output| !matches!(output, Output::Command(_)))
+    );
+    assert_eq!(programs.len(), 1);
+    let build = programs.remove(0);
+    assert_eq!(
+        (build.launch(), build.builds(), build.restores()),
+        (4, true, false)
+    );
+
+    u.take(build.swapped(20));
+    let (mut programs, others) = programs_of(drain(&mut u));
+    assert!(others.contains(&Output::EpochSwitched { epoch: 1 }));
+    assert_eq!(programs.len(), 1);
+    let install = programs.remove(0);
+    assert_eq!(
+        (install.launch(), install.builds(), install.restores()),
+        (5, false, false)
+    );
+    assert_eq!(u.stage_of(1), Some(Stage::Switching));
+
+    u.take(install.swapped(30));
+    let outputs = drain(&mut u);
+    assert!(outputs.contains(&Output::EpochCommitted { epoch: 1 }));
+    assert_eq!(ended_of(&outputs), Some((Stage::Committed, None, false)));
+    assert!(
+        outputs
+            .iter()
+            .all(|output| !matches!(output, Output::Command(_)))
+    );
+    assert_eq!(u.refusals(), 0);
+    assert!(u.check().is_ok());
+}
+
+/// A replica's engine that does not take the target's program takes the update back: every
+/// replica that took it is restored, a restore that does not end in the serving program is
+/// named in the update's failure, and the target is marked unavailable.
+#[test]
+fn a_replica_that_does_not_take_the_program_rolls_every_replica_back() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: program_spec(),
+        now_ns: 10,
+    });
+    let (mut programs, _) = programs_of(drain(&mut u));
+    u.take(programs.remove(0).swapped(20));
+    let (mut programs, _) = programs_of(drain(&mut u));
+
+    u.take(
+        programs
+            .remove(0)
+            .failed("the engine's connection closed".to_owned(), 30),
+    );
+    let (mut programs, _) = programs_of(drain(&mut u));
+    assert_eq!(programs.len(), 1);
+    let restore = programs.remove(0);
+    assert_eq!(
+        (restore.launch(), restore.builds(), restore.restores()),
+        (4, false, true)
+    );
+    assert_eq!(u.stage_of(1), Some(Stage::Switching));
+
+    u.take(restore.failed("the engine did not answer within 600s".to_owned(), 40));
+    let outputs = drain(&mut u);
+    assert!(outputs.contains(&Output::EpochRolledBack { epoch: 1 }));
+    let (stage, reason, marked) = ended_of(&outputs).expect("the update ended");
+    assert_eq!(stage, Stage::RolledBack);
+    assert!(
+        marked,
+        "a program no replica could keep is marked unavailable"
+    );
+    let reason = reason.expect("the update failed");
+    assert!(
+        reason.contains(
+            "launch generation 5 did not take the program: the engine's connection closed"
+        ),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("launch generation 4 was not shown to execute the serving program again")
+            && reason.ends_with("the engine did not answer within 600s"),
+        "{reason}"
+    );
+    assert!(u.check().is_ok());
+}
+
+/// The first replica's engine that finds the modules computing otherwise on the devices
+/// declines the program, and the update goes on as a generation's: every engine prepares.
+#[test]
+fn a_program_the_first_replica_declines_goes_on_as_a_generation_update() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: program_spec(),
+        now_ns: 10,
+    });
+    let (mut programs, _) = programs_of(drain(&mut u));
+    assert_eq!(u.snapshot().map(|update| update.program), Some(true));
+
+    u.take(programs.remove(0).declined(20));
+    let (programs, others) = programs_of(drain(&mut u));
+    assert!(programs.is_empty());
+    let prepared: BTreeSet<u64> = others
+        .iter()
+        .filter_map(|output| match output {
+            Output::Command(command) if *command.command() == EngineCommand::Prepare => {
+                Some(command.launch())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prepared, BTreeSet::from([4, 5]));
+    assert_eq!(u.snapshot().map(|update| update.program), Some(false));
+    assert_eq!(u.stage_of(1), Some(Stage::Preparing));
+}

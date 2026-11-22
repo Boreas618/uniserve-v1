@@ -1,4 +1,5 @@
-//! The deployment updater: pure state machine moving a deployment to a new generation or epoch.
+//! The deployment updater: pure state machine moving a deployment to a new generation, epoch or
+//! program.
 //!
 //! Holds no channels, threads, locks, or clocks: time arrives as monotonic nanoseconds (`now_ns`),
 //! every engine event and operator decision arrives through [`crate::machine::Machine::take`], and every effect
@@ -9,8 +10,8 @@
 //! Every effect on the deployment is a value only the updater constructs: starting an engine
 //! ([`Spawn`], [`Relaunch`]), stopping one ([`Stop`]), commanding one ([`Command`], a rollback
 //! among its commands), claiming and reclaiming storage ([`Claim`], [`KeepWeights`]), publishing an
-//! epoch ([`Publish`]), copying a module's source ([`CopySource`]) and asking for room
-//! ([`Room`]). Their fields are private and they have no public constructor, so a backend carries
+//! epoch ([`Publish`]), copying a module's source ([`CopySource`]), asking for room ([`Room`])
+//! and replacing a replica's host program ([`Program`]). Their fields are private and they have no public constructor, so a backend carries
 //! out what the updater asked for and nothing else. None is `Clone`, and every report of how one
 //! ended is made by consuming it ([`Stop::exited`], [`Stop::unknown`], [`Spawn::started`],
 //! [`Relaunch::failed`], ...), so a backend cannot report an end of an effect it was not handed,
@@ -35,7 +36,28 @@
 //! };
 //! ```
 //!
-//! Nor does one that reports an end the updater did not ask about:
+//! Nor does one that has a replica's engine take a program the updater did not ask it to take:
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::updater::Program;
+//! let forged = Program {
+//!     ticket: 1,
+//!     host: "rank-0".to_owned(),
+//!     launch: 4,
+//!     build: true,
+//!     restore: false,
+//! };
+//! ```
+//!
+//! A program update ([`UpdateForm::Program`]) is a generation update whose replicas first take
+//! the target's program in place: the first replica's engine builds the modules and every other
+//! installs them, each end an input ([`Program::swapped`], [`Program::declined`],
+//! [`Program::failed`]). The update commits once every replica executes the target's program;
+//! a replica that does not take it takes the update back, restoring every replica that did, and
+//! a restore that does not end in the serving program is named in the update's failure. A first
+//! replica that declines the program as a generation's change has the update go on as one.
+//!
+//! A backend that reports an end the updater did not ask about does not compile either:
 //!
 //! ```compile_fail,E0451
 //! use evoserve_core::updater::{Done, Effect, Outcome};

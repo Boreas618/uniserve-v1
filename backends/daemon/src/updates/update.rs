@@ -108,6 +108,9 @@ pub(crate) struct Update {
     nodes: Vec<Node>,
     trial: Duration,
     switch: Option<Box<EpochSwitch>>,
+    /// Whether the serving engines first try to take the target's modules as a program at their
+    /// next step ([`core::UpdateForm::Program`]).
+    program: bool,
 }
 
 impl Update {
@@ -130,6 +133,31 @@ impl Update {
             nodes,
             trial,
             switch: None,
+            program: false,
+        }
+    }
+
+    /// A program update: a generation update whose target's modules differ from the serving
+    /// ones in the program alone, as far as the daemon tells; the serving engines `nodes` take
+    /// the target's program at their next step, and the update goes on as a generation's when
+    /// the first replica's engine finds the modules computing otherwise on the devices.
+    pub(crate) fn program(
+        number: u64,
+        target: Epoch,
+        serving: EpochId,
+        group: String,
+        nodes: Vec<Node>,
+        trial: Duration,
+    ) -> Self {
+        Self {
+            number,
+            target,
+            serving,
+            group,
+            nodes,
+            trial,
+            switch: None,
+            program: true,
         }
     }
 
@@ -154,6 +182,7 @@ impl Update {
             nodes,
             trial,
             switch: Some(Box::new(switch)),
+            program: false,
         }
     }
 
@@ -171,6 +200,7 @@ impl Update {
         let core_nodes: Vec<core::Node> = self.nodes.iter().map(Node::to_core).collect();
 
         let (form, launches, target_epoch, epoch_record) = match self.switch {
+            None if self.program => (core::UpdateForm::Program, Vec::new(), None, None),
             None => (core::UpdateForm::Generation, Vec::new(), None, None),
             Some(switch) => {
                 let target_launches: Vec<core::TargetLaunch> = switch
@@ -562,6 +592,7 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
         "form": match spec.form {
             core::UpdateForm::Generation => "generation",
             core::UpdateForm::Epoch(_) => "epoch",
+            core::UpdateForm::Program => "program",
         },
         "digest": spec.digest,
         "se": spec.serving_epoch,

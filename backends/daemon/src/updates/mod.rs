@@ -167,6 +167,9 @@ pub(crate) struct Updater {
     /// Woken whenever the machine asks the leader to start an engine of the previous epoch
     /// again ([`Self::relaunches`]).
     relaunch: tokio::sync::Notify,
+    /// Woken whenever the machine asks a replica's engine to take a program
+    /// ([`Self::programs`]).
+    program: tokio::sync::Notify,
     trace: OnceLock<Arc<trace::Trace>>,
 }
 
@@ -186,6 +189,9 @@ struct State {
     /// The engines of the previous epoch the machine asked to start again, which the leader
     /// starts and reports.
     relaunches: Vec<core::Relaunch>,
+    /// The programs the machine asked replicas' engines to take, which the leader has them take
+    /// and reports.
+    programs: Vec<core::Program>,
 }
 
 /// Notifications accumulated while the machine takes inputs.
@@ -196,6 +202,7 @@ struct Driven {
     ended: Option<(u64, UpdateReport)>,
     refused_in_progress: bool,
     relaunch: bool,
+    program: bool,
 }
 
 impl State {
@@ -244,6 +251,7 @@ impl Updater {
                 awaiting: Vec::new(),
                 configs: BTreeMap::new(),
                 relaunches: Vec::new(),
+                programs: Vec::new(),
             }),
             phase: tokio::sync::watch::Sender::new(None),
             transitions,
@@ -251,6 +259,7 @@ impl Updater {
             rooms,
             asked: Mutex::new(Some(asked)),
             relaunch: tokio::sync::Notify::new(),
+            program: tokio::sync::Notify::new(),
             trace: OnceLock::new(),
         }
     }
@@ -389,6 +398,19 @@ impl Updater {
             core::Output::Relaunch(relaunch) => {
                 state.relaunches.push(relaunch);
                 driven.relaunch = true;
+                return None;
+            }
+            core::Output::Program(program) => {
+                state.processes.note(|| {
+                    json!({
+                        "k": "program",
+                        "launch": program.launch(),
+                        "build": program.builds(),
+                        "restore": program.restores(),
+                    })
+                });
+                state.programs.push(program);
+                driven.program = true;
                 return None;
             }
             core::Output::AskRoom(room) => {
@@ -590,8 +612,13 @@ impl Updater {
         for wanted in driven.rooms {
             let _ = self.rooms.send(wanted);
         }
+        // One reader takes each kind of effect: a wake that finds it not waiting is kept for its
+        // next wait.
         if driven.relaunch {
-            self.relaunch.notify_waiters();
+            self.relaunch.notify_one();
+        }
+        if driven.program {
+            self.program.notify_one();
         }
         if let Some((number, report)) = driven.ended {
             for (_, phase) in driven.entered {
@@ -726,6 +753,27 @@ impl Updater {
     /// Resolves once the machine asks for another relaunch.
     pub(crate) async fn relaunch_wanted(&self) {
         self.relaunch.notified().await;
+    }
+
+    /// The programs the update in flight asks replicas' engines to take, each of which the
+    /// leader has its engine take and reports by consuming it ([`core::Program::swapped`],
+    /// [`core::Program::declined`], [`core::Program::failed`]).
+    pub(crate) fn programs(&self) -> Vec<core::Program> {
+        std::mem::take(&mut self.lock().programs)
+    }
+
+    /// Resolves once the machine asks a replica's engine to take another program.
+    pub(crate) async fn program_wanted(&self) {
+        self.program.notified().await;
+    }
+
+    /// Whether update `number` is in flight swapping the replicas' programs in place: a program
+    /// update whose first replica did not decline the target's program as a generation's change.
+    pub(crate) fn swaps_program(&self, number: u64) -> bool {
+        self.lock()
+            .core
+            .snapshot()
+            .is_some_and(|update| update.number == number && update.program)
     }
 
     /// Stops the engine of launch `launch` of `group`, which the deployment serves with no more
