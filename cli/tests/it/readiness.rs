@@ -108,9 +108,10 @@ fn awaiting_options() -> (String, u16) {
 /// A daemon whose package asks for port 0 binds its client listener and its admin sockets, in
 /// an instance directory of its own inside the runtime directory, before its deployment starts,
 /// and states them in its readiness record. While the deployment comes up, before any engine serves
-/// its query package, its admin socket answers a query of its observation store at once with `503
-/// Service Unavailable`, a `Retry-After` and an error naming the reason (`docs/admin.md`, Nodes),
-/// and its instance directory goes with it.
+/// it, the node answers each request at once with `503 Service Unavailable` and a `Retry-After`
+/// (`docs/admin.md`, Nodes): its admin socket a query of its observation store with an error naming
+/// the reason, its client listener a client API request with the error code `no_deployment`. Its
+/// instance directory goes with it.
 #[test]
 fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     let runtime = tempfile::tempdir().unwrap();
@@ -147,15 +148,48 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     let mut response = String::new();
     let read = std::io::Read::read_to_string(&mut stream, &mut response);
 
+    // The client listener answers as well, rather than holding the request until an engine
+    // serves.
+    let client = bound_port(listening.endpoints.client.as_ref());
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", client)).unwrap();
+    stream.set_read_timeout(Some(START)).unwrap();
+    std::io::Write::write_all(
+        &mut stream,
+        b"GET /v1/models HTTP/1.1\r\nHost: client\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let mut client_response = String::new();
+    let client_read = std::io::Read::read_to_string(&mut stream, &mut client_response);
+
     terminate(&daemon);
     let status = daemon.wait().unwrap();
+
+    let admin_error = unavailable("the admin socket", read, &response);
+    let message = admin_error["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("query package") && message.contains("not serving"),
+        "{admin_error}"
+    );
+    let client_error = unavailable("the client listener", client_read, &client_response);
+    assert_eq!(
+        client_error["error"]["code"], "no_deployment",
+        "{client_error}"
+    );
+    assert!(status.success(), "{status:?}");
+    assert!(!instance.exists());
+}
+
+/// The error document of `response`, which the read `read` of `listener` returned, after checking
+/// that it is a whole `503 Service Unavailable` with a `Retry-After` of delay-seconds.
+fn unavailable(listener: &str, read: std::io::Result<usize>, response: &str) -> serde_json::Value {
     assert!(
         read.is_ok() && response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
-        "the admin socket's response while the deployment comes up: {read:?}, {response:?}"
+        "{listener}'s response while the deployment comes up: {read:?}, {response:?}"
     );
     let (head, body) = response
         .split_once("\r\n\r\n")
         .expect("a complete response");
+
     // A field name is case-insensitive, and `Retry-After` states delay-seconds (RFC 9110,
     // sections 5.1 and 10.2.3).
     let retry = head.lines().skip(1).find_map(|field| {
@@ -163,15 +197,8 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
         name.eq_ignore_ascii_case("retry-after")
             .then(|| value.trim().parse::<u64>())
     });
-    assert!(matches!(retry, Some(Ok(_))), "{head}");
-    let error: serde_json::Value = serde_json::from_str(body).unwrap();
-    let message = error["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("query package") && message.contains("not serving"),
-        "{body}"
-    );
-    assert!(status.success(), "{status:?}");
-    assert!(!instance.exists());
+    assert!(matches!(retry, Some(Ok(_))), "{listener}: {head}");
+    serde_json::from_str(body).unwrap()
 }
 
 /// A package that names no model is refused before the daemon binds anything, naming what it

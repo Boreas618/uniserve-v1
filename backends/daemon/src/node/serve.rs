@@ -2664,52 +2664,57 @@ fn might_compute_target(path: &str) -> bool {
 }
 
 /// The `Retry-After` delay-seconds (RFC 9110, section 10.2.3) of the node's own `503`: how soon a
-/// client of the admin socket asks again while no engine of the deployment serves, an engine's
-/// start or the switch between two epochs being seconds away.
+/// client asks again while no engine of the deployment serves, an engine's start or the switch
+/// between two epochs being seconds away.
 const RETRY_AFTER: u64 = 1;
 
 /// The node's own answer to `bytes`, the unread bytes of connection `conn_id` of `connections`,
 /// while no engine of its deployment serves them: as the deployment comes up, between two epochs
 /// and as it comes down.
 ///
-/// Every response of the admin socket comes from a package of the deployment (`/admin/query`'s
-/// from its query package, `sql-query`), which only a serving engine runs, so a request of the
-/// admin socket is answered at once, once its head arrived, with `503 Service Unavailable` (RFC
-/// 9110, section 15.6.4), a `Retry-After` of [`RETRY_AFTER`] and an error naming the reason. Its
-/// connection then closes, which leaves the daemon no request body to frame. A request of the
-/// client listener waits, its bytes unread, for the deployment's engines, which the next engine
-/// generation hands them to.
+/// Every response comes from a package of the deployment (the client API's from its protocol
+/// packages, `/admin/query`'s from its query package, `sql-query`), which only a serving engine
+/// runs, so a request is answered at once, once its head arrived, with `503 Service Unavailable`
+/// (RFC 9110, section 15.6.4) and a `Retry-After` of [`RETRY_AFTER`]: on the admin socket with an
+/// error naming the reason, on the client listener with the error code `no_deployment`. Its
+/// connection then closes, which leaves the daemon no request body to frame. Until the head
+/// arrived the bytes stay unread.
 fn service_unavailable(
     connections: &std::sync::Weak<ConnectionManager>,
     conn_id: evoserve_core::connections::ConnId,
     bytes: &[u8],
 ) -> ByteDecision {
+    let Some(head) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return ByteDecision::NeedMore;
+    };
     let admin = connections
         .upgrade()
         .and_then(|connections| connections.listener_of(conn_id))
         == Some(crate::connections::ADMIN_LISTENER);
-    if !admin {
-        return ByteDecision::NeedMore;
-    }
-    let Some(head) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return ByteDecision::NeedMore;
-    };
 
-    let message = match request_path_prefix(bytes) {
-        Some("/admin/query") => "the deployment's query package (sql-query) is not serving: no \
-                                 engine of the deployment serves now"
-            .to_owned(),
-        Some(path) => {
-            format!("no engine of the deployment serves now, so no package answers {path}")
-        }
-        None => "no engine of the deployment serves now".to_owned(),
+    let (code, message) = if admin {
+        let message = match request_path_prefix(bytes) {
+            Some("/admin/query") => "the deployment's query package (sql-query) is not serving: \
+                                     no engine of the deployment serves now"
+                .to_owned(),
+            Some(path) => {
+                format!("no engine of the deployment serves now, so no package answers {path}")
+            }
+            None => "no engine of the deployment serves now".to_owned(),
+        };
+        ("service_unavailable", message)
+    } else {
+        (
+            "no_deployment",
+            "no deployment serves this node now: no engine of the deployment serves".to_owned(),
+        )
     };
     ByteDecision::Commit {
         consumed: head + 4,
         response: http_error_response(
             503,
             "Service Unavailable",
-            "service_unavailable",
+            code,
             &message,
             Some(RETRY_AFTER),
             true,
