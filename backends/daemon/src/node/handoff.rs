@@ -66,6 +66,10 @@ pub(crate) enum Next {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StreamHandoff {
     pub(crate) conn_id: u64,
+    /// When the response's request arrived, in nanoseconds since the Unix epoch: the `arrival`
+    /// of the `request` events of its choices, which the next image records when they end.
+    #[serde(default)]
+    pub(crate) arrival: u64,
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,

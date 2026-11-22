@@ -204,8 +204,21 @@ impl Store {
 
     /// The events appended after `after`, oldest first, at most `limit` of them.
     pub fn events_after(&self, after: u64, limit: usize) -> Vec<Event> {
-        self.core
-            .read_events(|table| table.after(after).take(limit).cloned().collect())
+        self.events_of(&[], after, limit)
+    }
+
+    /// The events of `kinds` (every kind when empty) appended after `after`, oldest first, at
+    /// most `limit` of them: the bound counts the kinds read alone, so events of other kinds never
+    /// crowd out the ones read.
+    fn events_of(&self, kinds: &[String], after: u64, limit: usize) -> Vec<Event> {
+        self.core.read_events(|table| {
+            table
+                .after(after)
+                .filter(|event| kinds.is_empty() || kinds.iter().any(|k| k == event.kind.as_str()))
+                .take(limit)
+                .cloned()
+                .collect()
+        })
     }
 
     /// The id of the last appended event, which changes with each append: what a subscription
@@ -282,7 +295,7 @@ impl Store {
     /// by event `kinds`), up to `limit` rows, matching `packages/sql-query` and
     /// `packages/telemetry`.
     pub fn events_snapshot_json(&self, kinds: &[String], after: u64, limit: usize) -> Vec<u8> {
-        let events = self.events_after(after, limit.max(1));
+        let events = self.events_of(kinds, after, limit.max(1));
         Self::encode_event_rows(events, kinds)
     }
 
@@ -294,7 +307,7 @@ impl Store {
         after: u64,
         limit: usize,
     ) -> Vec<u8> {
-        let mut events = self.events_after(after, limit.max(1));
+        let mut events = self.events_of(kinds, after, limit.max(1));
         let wants_spans = kinds.is_empty() || kinds.iter().any(|k| k == "span");
         if wants_spans {
             events.extend(self.core.spans().await);
