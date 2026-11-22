@@ -171,6 +171,26 @@ pub fn arguments() -> Vec<String> {
     INSTALLED.get().map(Levels::arguments).unwrap_or_default()
 }
 
+/// Logs that the phase `phase` of an update, begun at `began`, ended now: its wall time in
+/// milliseconds (`ms`) and its end on the host's `CLOCK_REALTIME` in milliseconds since the Unix
+/// epoch (`ended_ms`), so the phases the daemon and every engine of a node log line up on one
+/// clock beside the clients' token arrivals. The event observes the work; nothing reads it back.
+pub fn phase(phase: &str, began: std::time::Instant) {
+    let ms = began.elapsed().as_secs_f64() * 1e3;
+    let ended_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |since| since.as_secs_f64() * 1e3);
+    tracing::info!(phase, ms, ended_ms, "an update's phase ended");
+}
+
+/// Runs `work` and logs its wall time as the update phase `phase` ([`phase`]).
+pub fn timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let done = work();
+    phase(name, began);
+    done
+}
+
 #[derive(Debug, Clone, Copy)]
 struct EvoserveLocalTimer {
     local_offset: UtcOffset,

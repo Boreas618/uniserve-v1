@@ -2199,7 +2199,9 @@ impl MainProcess {
         };
         let schedulers = engine.inboxes();
         let chat = self.chat_engine();
+        let queued = std::time::Instant::now();
         self.serial(Box::new(move || {
+            service::logging::phase("queued", queued);
             let result = generation::swap_schedule(&schedulers, &schedule);
             if result.is_ok() {
                 chat.adopt_processor(
