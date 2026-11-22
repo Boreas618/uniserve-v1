@@ -3,25 +3,30 @@
 (* The properties of the Storage Server's device storage and of its        *)
 (* Transfer Server (`properties.toml` lists them with their status), as    *)
 (* formulas over `DeviceStorage`: invariants, and properties of the steps  *)
-(* that grant, retire or copy (`Scoped`, `Retired`, `PriorityOrder`).       *)
+(* that grant, open, retire or copy (`Scoped`, `SessionScoped`, `Retired`, *)
+(* `PriorityOrder`).                                                        *)
 (***************************************************************************)
 EXTENDS DeviceStorage
 
 TypeOK ==
     /\ rs.st \in {"none", "pending", "agreed"}
     /\ ts.st \in {"down", "up"}
-    /\ \A p \in Procs : proc[p].st \in {"idle", "launched", "connected", "closed"}
-    /\ \A p \in Procs : shot[p] \in {"none", "killing", "done"}
+    /\ \A p \in Procs : proc[p].st \in {"idle", "launched", "connected", "closed", "gone"}
+    /\ \A p \in Procs : shot[p] \in {"none", "killing", "done", "failed"}
+    /\ \A s \in Storages : sto[s].st \in {"none", "allocating", "allocated", "retained"}
     /\ \A t \in Tasks : task[t].st \in {"free", "run", "lost", "done", "orphan"}
 
-(* S1 Quota: usage never exceeds a quota.                                   *)
+(* S1 Quota: usage never exceeds a quota. A quota counts every storage its  *)
+(* deployment owns on the GPU, a pending allocation at the size its         *)
+(* allocator observed (or the size asked while it is created).              *)
 QuotaBound == \A d \in Deployments, g \in Gpus : Fits(d, g)
 
 (* S2 Claim: a claim's storage is reached only through its claim. Stated of *)
 (* each step by what it grants: a retainer a tensor gains is borne by a     *)
 (* process of the current claim and of an epoch its deployment holds, of    *)
 (* the tensor's deployment, that reads the tensor (its own epoch published  *)
-(* it, or an epoch no longer private); so is a new writer or standby of an  *)
+(* it, or an epoch no longer private), or is carried from another copy of   *)
+(* its key that a relocation took away; so is a new writer or standby of an *)
 (* exclusive tensor; a reservation grows and a task starts only for a       *)
 (* process of the current claim.                                            *)
 Reads(q, t) ==
@@ -30,16 +35,31 @@ Reads(q, t) ==
 (* The design's `Held`, whatever hazard is switched on.                      *)
 Holds(q) == Current(q) /\ proc[q].e \in dep[Dep(q)].epochs
 GrantOK(q, t) == Holds(q) /\ Reads(q, t)
+(* Retainer r of the copy `id` comes from another copy of its key, which the *)
+(* step took away (`spec_carried_retainer`).                                 *)
+Carried(id, r) ==
+    \E from \in Ids : ten[from].on /\ from[1] = id[1] /\ from # id /\ ~ten'[from].on /\ r \in ten[from].ret
 ScopedStep ==
     /\ \A id \in Ids : ten'[id].on =>
           LET t == ten'[id]
               before == IF ten[id].on THEN ten[id] ELSE NoTensor
-          IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
+          IN /\ \A r \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)) \/ Carried(id, r)
              /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
              /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
     /\ \A p \in Procs : (\E x \in Slots : res'[p][x] > res[p][x]) => Current(p)
     /\ \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs) => Current(task'[t].owner)
 Scoped == [][ScopedStep]_vars
+
+(* S2, for the buffer pool's sessions: a session opens only for a connected *)
+(* head of its deployment that states the deployment's current claim, of an *)
+(* epoch the claim holds.                                                   *)
+SessionStep ==
+    \A k \in Sessions : (~sess[k].on /\ sess'[k].on) =>
+        LET h == sess'[k].opener IN
+        /\ hconn[h] /\ HeadOf[h] = k[1]
+        /\ sess'[k].c > 0 /\ sess'[k].c = dep[k[1]].claim
+        /\ k[2] \in dep[k[1]].epochs
+SessionScoped == [][SessionStep]_vars
 
 (* S2, its consequence for exclusive tensors: one live process writes one. *)
 OneWriter == \A id \in Ids : Exists(id) => Cardinality({q \in ten[id].wrote : proc[q].alive}) <= 1
@@ -73,7 +93,27 @@ PriorityStep ==
         \A u \in Tasks : Queued(u) => task[u].prio <= task[t].prio
 PriorityOrder == [][PriorityStep]_vars
 
-(* The invariants; `Scoped`, `Retired`, `PriorityOrder` and `HandsOver` are *)
-(* stated of steps.                                                         *)
-Safety == QuotaBound /\ OneWriter /\ ReservedLive /\ TaskEnd
+(* S8 Layout: what a storage holds. A tensor lies within its storage, which *)
+(* is retained, at its location and owned by its deployment, as is every    *)
+(* retainer of it; an exclusive tensor lies alone in its storage; a         *)
+(* retained storage holds a tensor and a pending allocation none.           *)
+WithinStorage ==
+    \A id \in Ids : Exists(id) => ten[id].off + ten[id].len <= sto[ten[id].sto].size
+OwnStorage ==
+    \A id \in Ids : Exists(id) =>
+        /\ ten[id].sto \in Storages /\ sto[ten[id].sto].on
+        /\ sto[ten[id].sto].st = "retained" /\ sto[ten[id].sto].loc = id[2]
+        /\ sto[ten[id].sto].dep = ten[id].pub[1]
+        /\ \A r \in ten[id].ret : r[1] = ten[id].pub[1]
+ExclusiveAlone ==
+    \A id, other \in Ids : (Exists(id) /\ Exists(other) /\ id # other /\ ten[id].acc = "x") =>
+        ten[other].sto # ten[id].sto
+StorageHeld ==
+    \A s \in Storages : sto[s].on =>
+        (sto[s].st = "retained" <=> \E id \in Ids : Exists(id) /\ ten[id].sto = s)
+Layout == WithinStorage /\ OwnStorage /\ ExclusiveAlone /\ StorageHeld
+
+(* The invariants; `Scoped`, `SessionScoped`, `Retired`, `PriorityOrder`    *)
+(* and `HandsOver` are stated of steps.                                     *)
+Safety == QuotaBound /\ OneWriter /\ ReservedLive /\ TaskEnd /\ Layout
 =============================================================================

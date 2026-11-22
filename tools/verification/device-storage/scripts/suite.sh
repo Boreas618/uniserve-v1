@@ -17,7 +17,7 @@ results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
 # workers each takes.
-design="MC_Tasks:8 MC_Quota:16 MC_Restart:8 MC_Foreign:8 MC_Claims:48"
+design="MC_Tasks:8 MC_Quota:32 MC_Restart:8 MC_Foreign:8 MC_Claims:48 MC_Moves:8 MC_Merge:8 MC_Sessions:4"
 
 # configuration, hazard switched on, the invariants one of which is reported.
 hazards="
@@ -34,14 +34,19 @@ MC_Claims UnheldEpoch Scoped
 MC_Claims BlindPromote Scoped
 MC_Tasks PriorityBlind PriorityOrder
 MC_Finality BusyHandover TaskFinality
+MC_Moves StatedAdmission QuotaBound
+MC_Merge ForeignMerge OwnStorage
+MC_Sessions UnclaimedSession SessionScoped
 "
 
 # configuration and the witnesses it must violate.
 witnesses="
-MC_Claims NoClaimAnew NoPromotion
-MC_Quota NoFullQuota
+MC_Claims NoClaimAnew NoTakeover
+MC_Quota NoFullQuota NoAllocated
 MC_Tasks NoLostTask NoCancelledEnd NoOvertaking
 MC_Restart NoHandover
+MC_Moves NoPacked NoRelocation NoPrune
+MC_Sessions NoSessionClosing
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for

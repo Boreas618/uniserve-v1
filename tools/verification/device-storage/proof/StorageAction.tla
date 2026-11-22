@@ -441,7 +441,7 @@ LOCAL LEMMA ScopedTsRestart ==
   PROVE  ScopedStep
   <1>0. TypeInv
     BY DEF IndInv
-  <1>1. UNCHANGED <<ten, res>>
+  <1>1. UNCHANGED <<sess, ten, res>>
     BY DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
            StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, carried
   <1>2. \A id \in Ids : ten'[id].on =>
@@ -532,7 +532,7 @@ THEOREM StepScoped ==
     <2>3. CASE \E K \in SUBSET Ids : Retain(p, K)
       <3>1. PICK K \in SUBSET Ids : Retain(p, K)
         BY <2>3
-      <3>2. Holds(p) /\ UNCHANGED <<res, task>>
+      <3>2. Holds(p) /\ UNCHANGED <<sess, res, task>>
         BY <3>1, HeldIffHolds DEF Retain
       <3>3. \A id \in Ids : ten'[id].on =>
               LET t == ten'[id]
@@ -563,7 +563,7 @@ THEOREM StepScoped ==
     <2>4. CASE \E K \in SUBSET Ids, mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
       <3>1. PICK K \in SUBSET Ids, mode \in {"read", "write", "standby"} : Get(p, K, mode)
         BY <2>4
-      <3>2. Holds(p) /\ UNCHANGED <<res, task>>
+      <3>2. Holds(p) /\ UNCHANGED <<sess, res, task>>
         BY <3>1, HeldIffHolds, TensorAdmittedIff DEF Get
       <3>3. \A id \in Ids : ten'[id].on =>
               LET t == ten'[id]
@@ -605,7 +605,7 @@ THEOREM StepScoped ==
                  r == Retainer(p)
                  creating == ~Exists(id0)
                  replacing == Exists(id0) /\ ~Sees(p, ten[id0])
-      <3>2. Holds(p) /\ UNCHANGED <<res, task>>
+      <3>2. Holds(p) /\ UNCHANGED <<sess, res, task>>
         BY <3>1, HeldIffHolds DEF Put
       <3>3. \A id \in Ids :
               ten'[id] = IF id = id0 THEN
@@ -683,7 +683,7 @@ THEOREM StepScoped ==
     <2>6. CASE \E id \in Ids : Promote(p, id)
       <3>1. PICK id0 \in Ids : Promote(p, id0)
         BY <2>6
-      <3>2. Holds(p) /\ Exists(id0) /\ Reads(p, ten[id0]) /\ UNCHANGED <<res, task>>
+      <3>2. Holds(p) /\ Exists(id0) /\ Reads(p, ten[id0]) /\ UNCHANGED <<sess, res, task>>
         BY <3>1, DesignOff, HeldIffHolds, SeesIffReads DEF Promote
       <3>3. ten' = [ten EXCEPT ![id0].writer = p, ![id0].standby = @ \ {p}, ![id0].wrote = @ \cup {p}]
         BY <3>1 DEF Promote
@@ -721,7 +721,7 @@ THEOREM StepScoped ==
       <3>1. PICK g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
               Reserve(p, g, lim, {<<i, b>>})
         BY <2>7
-      <3>2. Current(p) /\ UNCHANGED <<ten, task>> /\ \A q \in Procs : q # p => res'[q] = res[q]
+      <3>2. Current(p) /\ UNCHANGED <<sess, ten, task>> /\ \A q \in Procs : q # p => res'[q] = res[q]
         BY <1>0, <3>1, AdmittedIff DEF Reserve, TypeInv, ResType
       <3>3. \A q \in Procs : (\E x \in Slots : res'[q][x] > res[q][x]) => Current(q)
         BY <1>0, <3>2 DEF TypeInv, ResType
@@ -732,7 +732,7 @@ THEOREM StepScoped ==
       <3>1. PICK t0 \in Tasks, src \in Ids, dst \in Ids, prio \in Priorities, dl \in BOOLEAN :
               Submit(p, t0, {src}, {dst}, prio, dl)
         BY <2>8
-      <3>2. Current(p) /\ UNCHANGED <<ten, res>>
+      <3>2. Current(p) /\ UNCHANGED <<sess, ten, res>>
             /\ task'[t0].owner = p
             /\ (\A t \in Tasks : t # t0 => task'[t] = task[t])
         BY <1>0, <3>1, AdmittedIff DEF Submit, TypeInv, TaskType
