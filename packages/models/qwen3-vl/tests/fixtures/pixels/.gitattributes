@@ -1,3 +1,4 @@
-# The images and the reference's patches are raw bytes, compared whole.
+# The containers, the images and the reference's patches are raw bytes, compared whole.
+*.png binary
 *.in binary
 *.out binary
