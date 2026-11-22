@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 
 use crate::worker::completion::{Status, Submission};
 use anyhow::{Context as _, Result, anyhow, bail};
-use crossbeam_channel::{RecvTimeoutError, Sender};
+use crossbeam_channel::{RecvTimeoutError, Sender, TryRecvError};
 use service::lock;
 
 use crate::batch::{Generations, Numerics};
@@ -1181,8 +1181,11 @@ pub(crate) fn uncompared(workers: &[Arc<Worker>]) -> Vec<String> {
 ///
 /// Paired forwards follow served batches alone (when no client traffic is active, the controller /
 /// daemon submits a normal probe request through the ordinary request path). A pass responds once
-/// its shadow batches ended. Until this process's `workers` paired a batch (`Worker::paired`), a
-/// further pass is opened over the next batches until `bound` elapses.
+/// its shadow batches ended and, for a scheduler that forms progress batches, one of them was a
+/// decode or a verification ([`Shadow::open`]). A pass still open at `bound` is closed on the
+/// batches it shadowed when they all ended ([`Shadow::close`]): its scheduler's running requests
+/// formed prompts alone meanwhile. Until this process's `workers` paired a batch
+/// (`Worker::paired`), a further pass is opened over the next batches until `bound` elapses.
 pub(crate) fn shadow(
     shadows: &[Arc<Mutex<Shadow>>],
     workers: &[Arc<Worker>],
@@ -1219,7 +1222,20 @@ pub(crate) fn shadow(
         }
 
         for (index, replied) in replies.iter().enumerate() {
-            let failed = match replied.recv_deadline(deadline) {
+            // At the bound, a pass that shadowed batches which all ended, none of them a
+            // progress batch, responds with what they compared; one that shadowed none, or
+            // whose shadow batches are still in flight, stays unanswered and times out.
+            let response = match replied.recv_deadline(deadline) {
+                Err(RecvTimeoutError::Timeout) => {
+                    lock(&shadows[index]).close();
+                    replied.try_recv().map_err(|error| match error {
+                        TryRecvError::Empty => RecvTimeoutError::Timeout,
+                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                    })
+                }
+                received => received,
+            };
+            let failed = match response {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(anyhow!("scheduler {index}: {error}")),
                 Err(RecvTimeoutError::Disconnected) => Some(anyhow!(
