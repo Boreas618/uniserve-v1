@@ -32,7 +32,7 @@ FreshInv == \A r \in Requests : fresh[r] <=> pending[r] > 0
 \* A request passed over beyond the bound faulted the schedule.
 IdleInv == \A r \in Requests : idle[r] > Stall => h.stalled
 
-Flags == ~h.unasked /\ ~h.restated /\ ~h.wrongEnd
+Flags == ~h.unlent /\ ~h.restated /\ ~h.wrongEnd
 
 CoreInv ==
     /\ TypeOK
@@ -216,39 +216,7 @@ LEMMA CoreInitInv == Init => CoreInv
                       Flags, None
 
 LEMMA CoreInvSafe == CoreInv => Safety
-  BY DEF CoreInv, Safety, AnsweredAsked, InOrder, Stated, Watchdog, IdleInv, Flags
-
-\* Asking the next question keeps the order of the steps: they lie below the question asked.
-LEMMA AskOrder ==
-  ASSUME CoreInv, NEW kn, NEW pe, NEW gr, NEW inf, NEW qu,
-         AskIn(kn, pe, gr, inf, qu),
-         qu \in [Groups -> Seq(Flights)],
-         \A g \in Groups : \A i, j \in 1..Len(qu[g]) : i < j => qu[g][i].step < qu[g][j].step,
-         \A g \in Groups : \A i \in 1..Len(qu[g]) : qu[g][i].step < step,
-         asked # None => \A g \in Groups : \A i \in 1..Len(qu[g]) : qu[g][i].step < asked
-  PROVE  /\ asked' \in Nat \cup {None}
-         /\ step' \in Nat
-         /\ step <= step'
-         /\ \A g \in Groups : \A i \in 1..Len(qu[g]) : qu[g][i].step < step'
-         /\ asked' # None => /\ asked' + 1 = step'
-                             /\ \A g \in Groups : \A i \in 1..Len(qu[g]) : qu[g][i].step < asked'
-  <1>1. step \in Nat /\ asked \in Nat \cup {None} /\ (asked # None => asked + 1 = step)
-    BY DEF CoreInv, TypeOK, Order
-  <1>2. CASE asked = None /\ step < MaxSteps /\ \E r \in Requests : ReadyIn(kn, pe, gr, inf, qu, r)
-    <2>1. asked' = step /\ step' = step + 1
-      BY <1>2 DEF AskIn
-    <2>2. \A g \in Groups : \A i \in 1..Len(qu[g]) : qu[g][i].step \in Nat
-      <3> SUFFICES ASSUME NEW g \in Groups, NEW i \in 1..Len(qu[g]) PROVE qu[g][i].step \in Nat
-        OBVIOUS
-      <3>0. qu[g] \in Seq(Flights) OBVIOUS
-      <3>1. qu[g][i] \in Flights BY <3>0, ElementOfSeq
-      <3> QED BY <3>1 DEF Flights
-    <2> QED BY <1>1, <2>1, <2>2 DEF None
-  <1>3. CASE ~(asked = None /\ step < MaxSteps /\ \E r \in Requests : ReadyIn(kn, pe, gr, inf, qu, r))
-    <2>1. asked' = asked /\ step' = step
-      BY <1>3 DEF AskIn
-    <2> QED BY <1>1, <2>1
-  <1> QED BY <1>2, <1>3
+  BY DEF CoreInv, Safety, FromCandidates, InOrder, Stated, Watchdog, IdleInv, Flags
 
 -----------------------------------------------------------------------------
 (* The inputs that change no request or batch.                             *)
@@ -259,30 +227,11 @@ LEMMA CoreStutter ==
   BY DEF CoreInv, TypeOK, Depth, Window, Isolation, Order, Members, FreshInv, IdleInv, Flags,
          vars, Count, SumSeq, Fold
 
-LEMMA CoreTick ==
-  ASSUME CoreInv, Tick
-  PROVE  CoreInv'
-  <1>1. /\ asked' \in Nat \cup {None} /\ step' \in Nat
-        /\ \A g \in Groups : \A i \in 1..Len(queue[g]) : queue[g][i].step < step'
-        /\ asked' # None => /\ asked' + 1 = step'
-                            /\ \A g \in Groups : \A i \in 1..Len(queue[g]) : queue[g][i].step < asked'
-    <2>1. AskIn(known, pending, group, inflight, queue) BY DEF Tick
-    <2> QED BY <2>1, AskOrder DEF CoreInv, TypeOK, Order
-  <1> QED
-    BY <1>1 DEF Tick, CoreInv, TypeOK, Depth, Window, Isolation, Order, Members, FreshInv,
-                IdleInv, Flags
-
 LEMMA CorePickRefused ==
   ASSUME CoreInv, NEW ans, PickRefused(ans)
   PROVE  CoreInv'
   BY DEF PickRefused, CoreInv, TypeOK, Depth, Window, Isolation, Order, Members, FreshInv,
          IdleInv, Flags, None
-
-LEMMA CorePickStale ==
-  ASSUME CoreInv, NEW s \in 0..step, PickStale(s)
-  PROVE  CoreInv'
-  BY DEF PickStale, Refuse, CoreInv, TypeOK, Depth, Window, Isolation, Order, Members, FreshInv,
-         IdleInv, Flags
 
 LEMMA CoreFinishStale ==
   ASSUME CoreInv, NEW s \in 0..step, NEW g \in Groups, FinishStale(s, g)
@@ -299,16 +248,10 @@ LEMMA CoreDemand ==
   <1>0. /\ known' = known \cup {r}
         /\ pending' = [pending EXCEPT ![r] = p]
         /\ fresh' = [fresh EXCEPT ![r] = p > 0]
-        /\ AskIn(known', pending', group, inflight, queue)
-        /\ UNCHANGED <<group, inflight, idle, queue, refused, h>>
+        /\ UNCHANGED <<group, inflight, idle, queue, step, refused, h>>
     BY DEF Demand
-  <1>1. /\ asked' \in Nat \cup {None} /\ step' \in Nat
-        /\ \A g \in Groups : \A i \in 1..Len(queue[g]) : queue[g][i].step < step'
-        /\ asked' # None => /\ asked' + 1 = step'
-                            /\ \A g \in Groups : \A i \in 1..Len(queue[g]) : queue[g][i].step < asked'
-    BY <1>0, AskOrder DEF CoreInv, TypeOK, Order
   <1>2. TypeOK'
-    BY <1>0, <1>1 DEF CoreInv, TypeOK
+    BY <1>0 DEF CoreInv, TypeOK
   <1>3. Isolation'
     <2> SUFFICES ASSUME NEW x \in Requests
                  PROVE  /\ (group'[x] = None) <=> (inflight'[x] = 0)
@@ -321,7 +264,7 @@ LEMMA CoreDemand ==
       BY <1>0 DEF CoreInv, TypeOK
     <2> QED BY <1>0, <2>1, <2>2 DEF CoreInv, Isolation
   <1>4. Order'
-    BY <1>0, <1>1 DEF CoreInv, Order
+    BY <1>0 DEF CoreInv, Order
   <1>5. Members'
     BY <1>0 DEF CoreInv, Members
   <1>6. FreshInv'
@@ -342,8 +285,7 @@ LEMMA CoreDropped ==
         /\ idle' = [idle EXCEPT ![r] = 0]
         /\ fresh' = [fresh EXCEPT ![r] = FALSE]
         /\ h' = [h EXCEPT !.dropped = TRUE]
-        /\ AskIn(known', pending', group', inflight', queue')
-        /\ UNCHANGED refused
+        /\ UNCHANGED <<step, refused>>
     BY DEF Dropped
   <1>0. /\ \A g \in Groups : queue'[g] = Strip(queue[g], r)
         /\ queue' \in [Groups -> Seq(Flights)]
@@ -358,17 +300,9 @@ LEMMA CoreDropped ==
     <2>3. queue' = [g \in Groups |-> Strip(queue[g], r)]
       BY DEF Dropped, Strip
     <2> QED BY <2>1, <2>2, <2>3, StripProps
-  <1>1. /\ asked' \in Nat \cup {None} /\ step' \in Nat
+  <1>1. /\ step' \in Nat
         /\ \A g \in Groups : \A i \in 1..Len(queue'[g]) : queue'[g][i].step < step'
-        /\ asked' # None => /\ asked' + 1 = step'
-                            /\ \A g \in Groups : \A i \in 1..Len(queue'[g]) : queue'[g][i].step < asked'
-    <2>2. \A g \in Groups : \A i, j \in 1..Len(queue'[g]) : i < j => queue'[g][i].step < queue'[g][j].step
-      BY <1>0 DEF CoreInv, Order
-    <2>3. \A g \in Groups : \A i \in 1..Len(queue'[g]) : queue'[g][i].step < step
-      BY <1>0 DEF CoreInv, Order
-    <2>4. asked # None => \A g \in Groups : \A i \in 1..Len(queue'[g]) : queue'[g][i].step < asked
-      BY <1>0 DEF CoreInv, Order
-    <2> QED BY <1>a, <1>0, <2>2, <2>3, <2>4, AskOrder
+    BY <1>a, <1>0 DEF CoreInv, TypeOK, Order
   <1>2. TypeOK'
     BY <1>a, <1>0, <1>1 DEF CoreInv, TypeOK, None
   <1>3. Isolation'
@@ -423,8 +357,7 @@ LEMMA CoreFinish ==
         /\ inflight' = [r \in Requests |-> IF ends(r) THEN inflight[r] - 1 ELSE inflight[r]]
         /\ group' = [r \in Requests |-> IF ends(r) /\ inflight[r] = 1 THEN None ELSE group[r]]
         /\ h' = [h EXCEPT !.wrongEnd = @ \/ Head(queue[g]).step # s]
-        /\ AskIn(known, pending, group', inflight', queue')
-        /\ UNCHANGED <<known, pending, idle, refused, fresh>>
+        /\ UNCHANGED <<known, pending, idle, step, refused, fresh>>
     BY DEF Finish, CoreInv, TypeOK
   <1>1. /\ Tail(queue[g]) \in Seq(Flights)
         /\ Len(Tail(queue[g])) = Len(queue[g]) - 1
@@ -457,12 +390,9 @@ LEMMA CoreFinish ==
     <2>2. CASE g2 # g
       BY <1>q, <2>2 DEF CoreInv, Order
     <2> QED BY <2>1, <2>2
-  <1>7. \A g2 \in Groups : \A i \in 1..Len(queue'[g2]) :
-          /\ queue'[g2][i].step < step
-          /\ asked # None => queue'[g2][i].step < asked
+  <1>7. \A g2 \in Groups : \A i \in 1..Len(queue'[g2]) : queue'[g2][i].step < step
     <2> SUFFICES ASSUME NEW g2 \in Groups, NEW i \in 1..Len(queue'[g2])
-                 PROVE  /\ queue'[g2][i].step < step
-                        /\ asked # None => queue'[g2][i].step < asked
+                 PROVE  queue'[g2][i].step < step
       OBVIOUS
     <2>1. CASE g2 = g
       <3>1. i + 1 \in 1..Len(queue[g]) /\ queue'[g2][i] = queue[g][i + 1]
@@ -471,15 +401,9 @@ LEMMA CoreFinish ==
     <2>2. CASE g2 # g
       BY <1>q, <2>2 DEF CoreInv, Order
     <2> QED BY <2>1, <2>2
-  <1>9. /\ asked' \in Nat \cup {None} /\ step' \in Nat
+  <1>9. /\ step' \in Nat
         /\ \A g2 \in Groups : \A i \in 1..Len(queue'[g2]) : queue'[g2][i].step < step'
-        /\ asked' # None => /\ asked' + 1 = step'
-                            /\ \A g2 \in Groups : \A i \in 1..Len(queue'[g2]) : queue'[g2][i].step < asked'
-    <2>1. \A g2 \in Groups : \A i \in 1..Len(queue'[g2]) : queue'[g2][i].step < step
-      BY <1>7
-    <2>2. asked # None => \A g2 \in Groups : \A i \in 1..Len(queue'[g2]) : queue'[g2][i].step < asked
-      BY <1>7
-    <2> QED BY <1>0, <1>q, <1>6, <2>1, <2>2, AskOrder
+    BY <1>0, <1>7 DEF CoreInv, TypeOK
   <1>10. \A r \in done : inflight[r] >= 1 /\ Count(Tail(queue[g]), r) = inflight[r] - 1
     <2> SUFFICES ASSUME NEW r \in done
                  PROVE  inflight[r] >= 1 /\ Count(Tail(queue[g]), r) = inflight[r] - 1
@@ -543,7 +467,7 @@ LEMMA CoreFinish ==
     <2>2. group' \in [Requests -> Groups \cup {None}]
       BY <1>0 DEF CoreInv, TypeOK
     <2>3. h' \in [stalled : BOOLEAN, refusedAnswer : BOOLEAN, launched : BOOLEAN,
-                  unasked : BOOLEAN, restated : BOOLEAN, wrongEnd : BOOLEAN, dropped : BOOLEAN]
+                  unlent : BOOLEAN, restated : BOOLEAN, wrongEnd : BOOLEAN, dropped : BOOLEAN]
       BY <1>0 DEF CoreInv, TypeOK
     <2> QED BY <1>0, <1>q, <1>9, <2>1, <2>2, <2>3 DEF CoreInv, TypeOK
   <1>14. Depth' /\ Window'
@@ -557,11 +481,17 @@ LEMMA CoreFinish ==
     BY <1>11, <1>12, <1>13, <1>14, <1>15, <1>16 DEF CoreInv
 
 -----------------------------------------------------------------------------
-(* The package's answer to the open question.                              *)
+(* The package's answer to the step's decision.                           *)
 
-\* The slot of an answer that names `r`, and what `Check` states of it.
+\* Without a hazard, a decision lends exactly the formed answers.
+LEMMA LentFormed ==
+  ASSUME NEW ans, Lent(ans)
+  PROVE  Formed(ans)
+  BY DEF Lent, Formed
+
+\* The slot of a lent answer that names `r`, and what the decision and `Check` state of it.
 LEMMA AnswerSlot ==
-  ASSUME CoreInv, NEW ans, Check(ans), NEW r \in Requests, Mentioned(ans, r)
+  ASSUME CoreInv, NEW ans, Lent(ans), Check(ans), NEW r \in Requests, Mentioned(ans, r)
   PROVE  /\ GroupOf(ans, r) \in Groups
          /\ r \in known
          /\ inflight[r] < CallWindow
@@ -572,7 +502,7 @@ LEMMA AnswerSlot ==
   <1> DEFINE t == CHOOSE t \in Slots(ans) : WorkAt(ans, t[1], t[2]).req = r
   <1>1. t \in Slots(ans) /\ WorkAt(ans, t[1], t[2]).req = r
     BY DEF Mentioned
-  <1>2. ans \in Seq(BatchRecs) BY DEF Check
+  <1>2. ans \in Seq(BatchRecs) BY DEF Lent
   <1>3. t[1] \in 1..Len(ans) /\ t[2] \in 1..Len(ans[t[1]].work)
     BY <1>1 DEF Slots
   <1>4. ans[t[1]] \in BatchRecs BY <1>2, <1>3, ElementOfSeq
@@ -585,7 +515,7 @@ LEMMA AnswerSlot ==
         /\ inflight[r] < CallWindow
         /\ group[r] \in {None, ans[t[1]].group}
         /\ 1 <= WorkAt(ans, t[1], t[2]).tokens /\ WorkAt(ans, t[1], t[2]).tokens <= pending[r]
-    BY <1>1 DEF Check
+    BY <1>1 DEF Lent, Check
   <1>6a. pending[r] >= 1
     BY <1>4a, <1>6 DEF Works, CoreInv, TypeOK
   <1>7. LaunchesOn(ans, GroupOf(ans, r))
@@ -602,7 +532,7 @@ LEMMA AnswerSlot ==
       <3>1. PICK u \in Slots(ans) : ans[u[1]].group = g /\ WorkAt(ans, u[1], u[2]).req = r
         BY <2>1 DEF MembersOn
       <3>2. u = t
-        BY <1>1, <3>1 DEF Check
+        BY <1>1, <3>1 DEF Lent
       <3> QED BY <1>5, <3>1, <3>2
     <2>2. ASSUME g = GroupOf(ans, r) PROVE r \in MembersOn(ans, g)
       BY <1>1, <1>5, <2>2 DEF MembersOn
@@ -610,13 +540,14 @@ LEMMA AnswerSlot ==
   <1> QED BY <1>5, <1>6, <1>6a, <1>7, <1>8
 
 LEMMA CoreAnswer ==
-  ASSUME CoreInv, NEW s \in 0..step, NEW ans \in Answers, Answer(s, ans)
+  ASSUME CoreInv, NEW ans \in Answers, Answer(ans)
   PROVE  CoreInv'
-  <1> DEFINE M(r) == Mentioned(ans, r)
+  <1> DEFINE s == step
+             M(r) == Mentioned(ans, r)
              L(g) == LaunchesOn(ans, g)
              B(g) == [step |-> s, members |-> MembersOn(ans, g)]
-  <1>0. /\ asked # None /\ s = asked /\ Check(ans)
-        /\ asked' = None
+  <1>0. /\ step < MaxSteps /\ Lent(ans) /\ Check(ans)
+        /\ step' = step + 1
         /\ queue' = [g \in Groups |-> IF L(g) THEN Append(queue[g], B(g)) ELSE queue[g]]
         /\ pending' = [r \in Requests |-> IF M(r) THEN 0 ELSE pending[r]]
         /\ group' = [r \in Requests |-> IF M(r) THEN GroupOf(ans, r) ELSE group[r]]
@@ -625,24 +556,30 @@ LEMMA CoreAnswer ==
                       IF Ready(r) THEN (IF M(r) THEN 0 ELSE IncIdle(idle[r])) ELSE idle[r]]
         /\ fresh' = [r \in Requests |-> IF M(r) THEN FALSE ELSE fresh[r]]
         /\ h'.stalled = (h.stalled \/ \E r \in Requests : Ready(r) /\ ~M(r) /\ IncIdle(idle[r]) > Stall)
-        /\ h'.unasked = (h.unasked \/ s # asked)
+        /\ h'.unlent = (h.unlent \/ ~Formed(ans))
         /\ h'.restated = (h.restated \/ \E r \in Requests : M(r) /\ ~fresh[r])
         /\ h'.wrongEnd = h.wrongEnd
         /\ h' \in [stalled : BOOLEAN, refusedAnswer : BOOLEAN, launched : BOOLEAN,
-                   unasked : BOOLEAN, restated : BOOLEAN, wrongEnd : BOOLEAN, dropped : BOOLEAN]
-        /\ UNCHANGED <<known, step, refused>>
+                   unlent : BOOLEAN, restated : BOOLEAN, wrongEnd : BOOLEAN, dropped : BOOLEAN]
+        /\ UNCHANGED <<known, refused>>
     BY DEF Answer, CoreInv, TypeOK
-  <1>1. s \in Nat /\ s + 1 = step
+  <1>1. s \in Nat /\ step' = s + 1
         /\ \A g \in Groups : \A i \in 1..Len(queue[g]) : queue[g][i].step < s
-    BY <1>0 DEF CoreInv, TypeOK, Order, None
+    BY <1>0 DEF CoreInv, TypeOK, Order
+  <1>1a. \A g \in Groups : \A i \in 1..Len(queue[g]) : queue[g][i].step \in Nat
+    <2> SUFFICES ASSUME NEW g \in Groups, NEW i \in 1..Len(queue[g]) PROVE queue[g][i].step \in Nat
+      OBVIOUS
+    <2>0. queue[g] \in Seq(Flights) BY DEF CoreInv, TypeOK
+    <2>1. queue[g][i] \in Flights BY <2>0, ElementOfSeq
+    <2> QED BY <2>1 DEF Flights
   <1>2. \A g \in Groups : L(g) => Len(queue[g]) < QueueDepth
     <2> SUFFICES ASSUME NEW g \in Groups, L(g) PROVE Len(queue[g]) < QueueDepth OBVIOUS
     <2>1. PICK i \in 1..Len(ans) : ans[i].group = g /\ Len(ans[i].work) > 0
       BY DEF LaunchesOn
-    <2> QED BY <1>0, <2>1 DEF Check, FreeIn
+    <2> QED BY <1>0, <2>1 DEF Lent, FreeIn
   <1>3a. \A g \in Groups : MembersOn(ans, g) \subseteq Requests
     <2> SUFFICES ASSUME NEW g \in Groups PROVE MembersOn(ans, g) \subseteq Requests OBVIOUS
-    <2>1. ans \in Seq(BatchRecs) BY <1>0 DEF Check
+    <2>1. ans \in Seq(BatchRecs) BY <1>0 DEF Lent
     <2>2. \A u \in Slots(ans) : WorkAt(ans, u[1], u[2]) \in Works
       <3> SUFFICES ASSUME NEW u \in Slots(ans) PROVE WorkAt(ans, u[1], u[2]) \in Works OBVIOUS
       <3>1. u[1] \in 1..Len(ans) /\ u[2] \in 1..Len(ans[u[1]].work) BY DEF Slots
@@ -770,12 +707,14 @@ LEMMA CoreAnswer ==
         <4>1. CASE i = Len(queue[g]) + 1
           BY <1>0, <1>1, <1>5, <1>5a, <3>1, <4>1
         <4>2. CASE i # Len(queue[g]) + 1
-          BY <1>0, <1>5, <1>5a, <3>1, <4>2 DEF CoreInv, Order
+          <5>1. i \in 1..Len(queue[g]) /\ queue'[g][i] = queue[g][i] BY <1>5, <1>5a, <3>1, <4>2
+          <5> QED BY <1>1, <1>1a, <5>1
         <4> QED BY <4>1, <4>2
       <3>2. CASE ~L(g)
-        BY <1>0, <1>5a, <3>2 DEF CoreInv, Order
+        <4>1. i \in 1..Len(queue[g]) /\ queue'[g][i] = queue[g][i] BY <1>5a, <3>2
+        <4> QED BY <1>1, <1>1a, <4>1
       <3> QED BY <3>1, <3>2
-    <2> QED BY <1>0, <2>1, <2>2 DEF Order, None
+    <2> QED BY <1>0, <2>1, <2>2 DEF Order
   <1>13. Members'
     <2> SUFFICES ASSUME NEW g \in Groups, NEW i \in 1..Len(queue'[g]), NEW x \in queue'[g][i].members
                  PROVE  x \in known' /\ group'[x] = g
@@ -814,7 +753,8 @@ LEMMA CoreAnswer ==
       <3> SUFFICES ASSUME NEW x \in Requests, M(x) PROVE fresh[x] OBVIOUS
       <3>1. pending[x] >= 1 BY <1>0, AnswerSlot
       <3> QED BY <3>1 DEF CoreInv, FreshInv, TypeOK
-    <2> QED BY <1>0, <2>1 DEF CoreInv, Flags
+    <2>2. Formed(ans) BY <1>0, LentFormed
+    <2> QED BY <1>0, <2>1, <2>2 DEF CoreInv, Flags
   <1> QED
     BY <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16 DEF CoreInv
 
@@ -827,21 +767,17 @@ THEOREM CoreStep == CoreInv /\ [Next]_vars => CoreInv'
     BY <1>1, CoreDemand
   <1>2. CASE \E r \in Requests : Dropped(r)
     BY <1>2, CoreDropped
-  <1>3. CASE Tick
-    BY <1>3, CoreTick
-  <1>4. CASE \E s \in 0..step, ans \in Answers : Answer(s, ans)
+  <1>4. CASE \E ans \in Answers : Answer(ans)
     BY <1>4, CoreAnswer
   <1>5. CASE \E ans \in Answers : PickRefused(ans)
     BY <1>5, CorePickRefused
-  <1>6. CASE \E s \in 0..step : PickStale(s)
-    BY <1>6, CorePickStale
   <1>7. CASE \E s \in 0..step, g \in Groups : Finish(s, g)
     BY <1>7, CoreFinish
   <1>8. CASE \E s \in 0..step, g \in Groups : FinishStale(s, g)
     BY <1>8, CoreFinishStale
   <1>9. CASE UNCHANGED vars
     BY <1>9, CoreStutter
-  <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF Next
+  <1> QED BY <1>1, <1>2, <1>4, <1>5, <1>7, <1>8, <1>9 DEF Next
 
 THEOREM CoreInvariant == Spec => []CoreInv
   BY CoreInitInv, CoreStep, PTL DEF Spec
