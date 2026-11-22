@@ -5,7 +5,8 @@
 //! faults again before it decides a step fails it. A value the interface refuses is counted and
 //! forms nothing; on trial the kept schedule serves again. A waiting request the schedule's
 //! `reject` names ends rejected before the step's `pick`, and a rejection the interface refuses
-//! rejects nothing.
+//! rejects nothing. A prompt the schedule names behind pipelined decodes in every step is computed
+//! between them, where the group's queue holds one more batch only.
 //!
 //! The deployment's module is `tests/deployment` (`Ranked`): requests by priority, faulting on
 //! and rejecting the priorities its cases name.
@@ -15,7 +16,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use engine::scheduler::{Message, Output};
-use proto::request::{Event, RejectionKind, RequestId};
+use proto::request::{Event, FinishReason, RejectionKind, RequestId};
 
 use crate::harness::{Deployment, Harness, builtins, token};
 
@@ -206,6 +207,54 @@ fn a_request_the_schedule_rejects_ends_rejected_before_any_pick() {
         .sum();
     assert_eq!(refused, 0);
     assert!(rolled_back(&harness).is_empty());
+    assert_eq!(harness.failure(), None);
+}
+
+/// A schedule that names a running request's prompt behind the decodes of an earlier request
+/// in every step has both computed on a device that keeps each batch through the step after it,
+/// where the group's queue holds one more batch only: the prompt's chunks run between the
+/// decodes, and its request ends while the earlier one still decodes, rather than waiting for
+/// the earlier request's last token or the starvation bound (SD §3.4, §7.2 "Starvation bound").
+#[test]
+fn a_prompt_named_behind_pipelined_decodes_is_computed_between_them() {
+    let mut harness = Deployment::tokens()
+        .batch(8, 32)
+        .chunk(8)
+        .schedule(ranked())
+        .build();
+    harness.fake.hold();
+    let decoding = harness.submit(token(1, 4, 40));
+    for _ in 0..20 {
+        if harness.tokens(decoding).len() >= 2 {
+            break;
+        }
+        harness.step_slow();
+    }
+    let decoded = harness.tokens(decoding).len();
+
+    // `Ranked` names the decode first, by arrival, and the prompt of five chunks after it.
+    let prompt = harness.submit(token(2, 40, 2));
+    for _ in 0..100 {
+        if harness.terminal(prompt).is_some() {
+            break;
+        }
+        harness.step_slow();
+    }
+    assert!(
+        harness.finished_with(prompt, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert!(harness.terminal(decoding).is_none(), "it still decodes");
+    assert!(
+        harness.tokens(decoding).len() > decoded,
+        "it decoded beside the prompt"
+    );
+
+    harness.fake.resume();
+    harness.settle(200);
+    assert_eq!(harness.tokens(decoding).len(), 40);
+    assert_eq!(harness.tokens(prompt).len(), 2);
     assert_eq!(harness.failure(), None);
 }
 

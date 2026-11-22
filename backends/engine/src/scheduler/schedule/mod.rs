@@ -203,14 +203,15 @@ impl Scheduler {
     /// The policy is told what changed and asked for the step's decision: first the waiting
     /// requests it rejects, which leave at once, then the step's work over the queue without them;
     /// a fault rolls it back and forms nothing, and a refused rejection rejects nothing. The
-    /// running requests named in the decision's work are scheduled in its order, then the draft
-    /// refills it names; then every running request whose blocks no longer cover its next call and
-    /// the low watermark asks for more, ahead of the step's admissions; then the blocks the policy
-    /// offloads are stored to the host and the waiting requests it names are prefetched for; then,
-    /// unless the scheduler drains, the waiting requests it admits start their admission, resumed
-    /// requests first and in its order otherwise, until the first that does not fit. A group with
-    /// copies its workers have not finished, for which the step formed no batch, is sent an empty
-    /// one, which runs the copies (SD §2.1).
+    /// running requests named in the decision's work are scheduled in its order, but by age where
+    /// a group's queue has fewer places free than the functions they call there (`aging`), then
+    /// the draft refills it names; then every running request whose blocks no longer cover its
+    /// next call and the low watermark asks for more, ahead of the step's admissions; then the
+    /// blocks the policy offloads are stored to the host and the waiting requests it names are
+    /// prefetched for; then, unless the scheduler drains, the waiting requests it admits start
+    /// their admission, resumed requests first and in its order otherwise, until the first that
+    /// does not fit. A group with copies its workers have not finished, for which the step formed
+    /// no batch, is sent an empty one, which runs the copies (SD §2.1).
     ///
     /// Nothing is formed while every group's queue is full, and nothing once the scheduler has
     /// failed (a starved request alone, or a batch the step could not seal).
@@ -244,7 +245,9 @@ impl Scheduler {
             HashSet::with_capacity(work.len());
 
         // 1. Running requests first, in the schedule's order (vLLM: "First, schedule the RUNNING
-        //    requests"); the waiting requests it names are admitted after them.
+        //    requests") but where a group's queue is short of places (`aging`); the waiting
+        //    requests it names are admitted after them.
+        let work = self.aging(work);
         let mut admissions = Vec::new();
         // The core accepts or refuses each call before anything of the call changes here.
         let mut pick = self.core.begin_step();
@@ -332,6 +335,77 @@ impl Scheduler {
         sealed.extend(empty);
         self.record_batches(&sealed, (called, dispatched));
         sealed
+    }
+
+    /// `work`, the schedule's decision, in the order its running calls take places in the groups'
+    /// queues: the schedule's order, except among the running calls of a group whose queue has
+    /// fewer places free than the functions the step names there. Each function's calls form one
+    /// batch of their own (`join_batch`), which takes one place, so the calls named after the
+    /// last place is taken are left out. There the functions take the places by age (aging, the
+    /// remedy for starvation of priority scheduling: Silberschatz, Galvin and Gagne, *Operating
+    /// System Concepts*, 10th ed., §5.3.4): the function of the call whose request has waited
+    /// longest since its last progress first, each function's calls together and in the
+    /// schedule's order.
+    /// Otherwise a schedule that names a request's prompt behind the decodes of earlier requests
+    /// would see the decodes, whose batches keep one place filled while they pipeline, take the
+    /// last place step after step, and the prompt wait until the starvation bound, though the
+    /// schedule named it every step. Waiting requests, and the work of every other group, keep
+    /// their places in `work`.
+    fn aging(&self, mut work: Vec<package::Work>) -> Vec<package::Work> {
+        // Each running call: its place in `work`, the index of the group that serves its next
+        // function, the function, and when its request last made progress.
+        let calls: Vec<(usize, usize, &str, Instant)> = work
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| self.is_running(entry.request))
+            .filter_map(|(place, entry)| {
+                let request = self.requests.get(&entry.request)?;
+                let function = request.ready_functions(&self.groups).next()?;
+                let group = self.group_index(*request.groups.get(function)?)?;
+                Some((place, group, function, request.last_progress))
+            })
+            .collect();
+
+        let mut groups: Vec<usize> = calls.iter().map(|call| call.1).collect();
+        groups.sort_unstable();
+        groups.dedup();
+
+        for group in groups {
+            // The group's calls, by their places in `work`, which ascend.
+            let mine: Vec<(usize, &str, Instant)> = calls
+                .iter()
+                .filter(|call| call.1 == group)
+                .map(|&(place, _, function, at)| (place, function, at))
+                .collect();
+            let mut functions: Vec<&str> = mine.iter().map(|call| call.1).collect();
+            functions.sort_unstable();
+            functions.dedup();
+
+            // The places `join_batch` finds free: a full queue forms nothing whatever the order.
+            let entry = &self.groups[group];
+            let depth = entry.config.queue_depth.min(self.core.queue_depth());
+            let room = depth.saturating_sub(entry.occupancy.in_flight() as usize);
+            if room == 0 || functions.len() <= room {
+                continue;
+            }
+
+            // A function's age is the earliest last progress among its calls, its first place in
+            // `work` breaking ties; its calls follow one another in the schedule's order.
+            let age = |function: &str| {
+                let of = mine.iter().filter(|call| call.1 == function);
+                let oldest = of.clone().map(|call| call.2).min();
+                let first = of.map(|call| call.0).min();
+                (oldest, first)
+            };
+            let mut ordered = mine.clone();
+            ordered.sort_by_key(|&(place, function, _)| (age(function), place));
+
+            let entries: Vec<package::Work> = ordered.iter().map(|call| work[call.0]).collect();
+            for (call, entry) in mine.iter().zip(entries) {
+                work[call.0] = entry;
+            }
+        }
+        work
     }
 
     /// Request `id`, which runs, computes in this step what the schedule gave it, `asked` tokens:
