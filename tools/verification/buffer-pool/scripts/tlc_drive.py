@@ -344,6 +344,9 @@ SimImport(o, ps, l)   == ReadyGuard /\ Import(o, ps, l) /\ UNCHANGED rare
 SimBorrow(o)          == ReadyGuard /\ Borrow(o) /\ UNCHANGED rare
 SimGiveBack           == ReadyGuard /\ (\E t \in tasks : GiveBack(t)) /\ UNCHANGED rare
 SimReleaseBorrow      == ReadyGuard /\ (\E t \in tasks : ReleaseBorrow(t)) /\ UNCHANGED rare
+(* A borrow's connection closes, and later its revocation is answered. *)
+SimBorrowerGone       == ReadyGuard /\ (\E t \in tasks : BorrowerGone(t)) /\ UNCHANGED rare
+SimRevoked            == ReadyGuard /\ (\E t \in tasks : Revoked(t)) /\ UNCHANGED rare
 SimImportEnd          == ReadyGuard /\ (\E t \in tasks, ok \in BOOLEAN : ImportEnd(t, ok)) /\ UNCHANGED rare
 SimReplicateEnd       == ReadyGuard /\ (\E t \in tasks, ok \in BOOLEAN : ReplicateEnd(t, ok)) /\ UNCHANGED rare
 SimCommitUpdate(e)    == ReadyGuard /\ CommitUpdate(e) /\ UNCHANGED rare
@@ -399,6 +402,8 @@ SimNext ==
     \/ \E o \in Owners : SimBorrow(o)
     \/ SimGiveBack
     \/ SimReleaseBorrow
+    \/ SimBorrowerGone
+    \/ SimRevoked
     \/ SimImportEnd
     \/ SimReplicateEnd
     \/ \E e \in Epochs : SimCommitUpdate(e) \/ SimRollback(e)
@@ -533,7 +538,7 @@ BUFFER_POOL_DRIVER_RS = (
     + r"""
 use std::collections::{BTreeMap, BTreeSet};
 use evoserve_core::buffer_pool::model::SessionNames;
-use evoserve_core::buffer_pool::{BufferPool, ClientId, Group, Memories, QueueId};
+use evoserve_core::buffer_pool::{BufferPool, ClientId, Group, Memories, QueueId, Revoke};
 use evoserve_core::key::Key;
 use evoserve_core::storage::{
     BlockState, Cause, Class, Completion, GroupId, Lender, Medium, OwnerId, Request, RequestId,
@@ -762,6 +767,10 @@ struct Driver {
     active_tasks: BTreeMap<TaskKey, (QueueId, RequestId, Vec<Key>)>,
     // Active borrows keyed by (tla_owner, sorted_tla_units) -> peer_id
     active_borrows: BTreeMap<(String, Vec<String>), u64>,
+    // Borrows whose connection closed, held for their revocation: the pool's `Revoke` of each,
+    // keyed as the model's expired borrow (tla_owner, sorted_tla_units). Borrows of one lend with
+    // the same blocks are one record of the model's `tasks`, so a key may hold several.
+    revokes: BTreeMap<(String, Vec<String>), Vec<Revoke>>,
     next_peer_id: u64,
     // Accumulated expected & actual outputs within current step/burst
     exp_completions: Vec<(QueueId, RequestId, Completion)>,
@@ -1115,6 +1124,7 @@ impl Driver {
             pending_replicates: Vec::new(),
             active_tasks: BTreeMap::new(),
             active_borrows: BTreeMap::new(),
+            revokes: BTreeMap::new(),
             next_peer_id: 1,
             exp_completions: Vec::new(),
             got_completions: Vec::new(),
@@ -2041,12 +2051,14 @@ impl Driver {
                 if accepted {
                     self.pending_lends.insert(o.to_owned(), (q, rid));
                 } else {
+                    // `BufferPool::lend` refuses an owner that is not settled (gone, of another
+                    // session, or moving) for the owner, and one that a copy writes for or whose
+                    // crossing waits or runs for the copy.
                     let cause = if !self.pool.has_session(q.0) {
                         Cause::Request
                     } else if prev.get("ostate").tla_fn_get(o).as_str() != "live"
                         || self.cfg.owner_epoch[o] != ep
                         || self.is_moving_tla(prev, o)
-                        || self.is_replicating_tla(prev, o)
                     {
                         Cause::Owner
                     } else {
@@ -2430,6 +2442,62 @@ impl Driver {
                     .unwrap_or_else(|| panic!("missing active borrow for {o} at step {step_idx}"));
                 let changed = self.pool.release_borrows(peer, (client, oid));
                 assert!(changed, "step {step_idx} SimReleaseBorrow({o}) returned false");
+                self.drain_outputs();
+            }
+
+            "SimBorrowerGone" => {
+                // The model replaces the borrow by an expired one, which may already stand
+                // (the same blocks borrowed again and closed before): the borrow taken is the
+                // one that left `tasks` unexpired.
+                let removed = jval_set_diff(prev.get("tasks").as_tla_set(), post.get("tasks").as_tla_set());
+                let gone: Vec<&JVal> = removed
+                    .into_iter()
+                    .filter(|t| t.get("kind").as_str() == "borrow" && !t.get("expired").as_bool())
+                    .collect();
+                assert_eq!(gone.len(), 1, "step {step_idx} SimBorrowerGone: one borrow closes");
+                let t = gone[0];
+                let o = t.get("o").as_str();
+                let mut units: Vec<String> = t
+                    .get("units")
+                    .as_tla_set()
+                    .iter()
+                    .map(|v| v.as_str().to_owned())
+                    .collect();
+                units.sort();
+                let key = (o.to_owned(), units);
+                let peer = self
+                    .active_borrows
+                    .remove(&key)
+                    .unwrap_or_else(|| panic!("missing active borrow for {o} at step {step_idx}"));
+                // R9: the pool keeps the borrow's blocks and asks for its revocation, one per
+                // borrow of the closed connection.
+                let asked = self.pool.borrower_gone(peer);
+                assert_eq!(asked.len(), 1, "step {step_idx} SimBorrowerGone({o}): one revocation asked");
+                self.revokes.entry(key).or_default().extend(asked);
+                self.drain_outputs();
+            }
+
+            "SimRevoked" => {
+                let removed = jval_set_diff(prev.get("tasks").as_tla_set(), post.get("tasks").as_tla_set());
+                assert_eq!(removed.len(), 1);
+                let t = removed[0];
+                let o = t.get("o").as_str();
+                let mut units: Vec<String> = t
+                    .get("units")
+                    .as_tla_set()
+                    .iter()
+                    .map(|v| v.as_str().to_owned())
+                    .collect();
+                units.sort();
+                let asked = self
+                    .revokes
+                    .remove(&(o.to_owned(), units))
+                    .unwrap_or_else(|| panic!("missing revocation for {o} at step {step_idx}"));
+                // Every connection's borrow the model's one expired record stands for is let go.
+                for revoke in asked {
+                    let released = self.pool.revoked(revoke.revoked());
+                    assert!(released, "step {step_idx} SimRevoked({o}) released nothing");
+                }
                 self.drain_outputs();
             }
 
@@ -2910,18 +2978,6 @@ impl Driver {
                 .as_tla_set()
                 .iter()
                 .any(|d| d.get("kind").as_str() == "lend" && d.get("o").as_str() == o)
-    }
-
-    fn is_replicating_tla(&self, st: &JVal, o: &str) -> bool {
-        st.get("tasks")
-            .as_tla_set()
-            .iter()
-            .any(|t| t.get("kind").as_str() == "replicate" && t.get("o").as_str() == o)
-            || st
-                .get("deferred")
-                .as_tla_set()
-                .iter()
-                .any(|d| d.get("kind").as_str() == "replicate" && d.get("o").as_str() == o)
     }
 
     fn rust_free_units_in(&self, region: u8) -> BTreeSet<u32> {
