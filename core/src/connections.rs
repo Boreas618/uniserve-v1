@@ -1139,6 +1139,91 @@ proof fn lemma_conns_insert_map(
     };
 }
 
+/// Removing the entry at `idx` of a sorted connection table keeps it sorted.
+proof fn lemma_conns_remove_sorted(
+    old_e: Seq<(ConnId, ConnectionRecord)>,
+    new_e: Seq<(ConnId, ConnectionRecord)>,
+    idx: int,
+)
+    requires
+        conns_sorted(old_e),
+        0 <= idx < old_e.len(),
+        new_e =~= old_e.remove(idx),
+    ensures
+        conns_sorted(new_e),
+{
+    assert forall|a: int, b: int| 0 <= a < b < new_e.len() implies new_e[a].0 < new_e[b].0 by {
+        // Entry `k` of `new_e` is entry `k` of `old_e` below `idx` and `k + 1` from it on.
+        let oa = if a < idx { a } else { a + 1 };
+        let ob = if b < idx { b } else { b + 1 };
+        assert(new_e[a] == old_e[oa]);
+        assert(new_e[b] == old_e[ob]);
+    };
+}
+
+/// Removing the entry at `idx` of a connection table that stays sorted removes exactly its key
+/// from the map view.
+///
+/// Both tables' order and map view are hidden: the proof uses [`lemma_conns_map_at`] and
+/// [`lemma_conns_dom_index`] at the indices it names, and the order only to compare the
+/// removed index with one other. Unfolded, the quadratic order quantifier and the `choose` of
+/// each map view instantiate against every index term of the query, a search whose cost depends
+/// on the queries the solver ran before it in the module.
+proof fn lemma_conns_remove_map(
+    old_e: Seq<(ConnId, ConnectionRecord)>,
+    new_e: Seq<(ConnId, ConnectionRecord)>,
+    idx: int,
+)
+    requires
+        conns_sorted(old_e),
+        conns_sorted(new_e),
+        0 <= idx < old_e.len(),
+        new_e =~= old_e.remove(idx),
+    ensures
+        conns_to_map(new_e) =~= conns_to_map(old_e).remove(old_e[idx].0),
+{
+    hide(conns_sorted);
+    hide(conns_to_map);
+    let id = old_e[idx].0;
+    let old_m = conns_to_map(old_e);
+    let new_m = conns_to_map(new_e);
+    let target = old_m.remove(id);
+    assert forall|k: ConnId| new_m.dom().contains(k) <==> target.dom().contains(k) by {
+        if new_m.dom().contains(k) {
+            lemma_conns_dom_index(new_e, k);
+            let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+            // Entry `j` of `new_e` is entry `j` of `old_e` below `idx` and `j + 1` from it on.
+            let oj = if j < idx { j } else { j + 1 };
+            assert(new_e[j] == old_e[oj]);
+            assert(k != id) by {
+                reveal(conns_sorted);
+                if oj < idx {
+                    assert(old_e[oj].0 < old_e[idx].0);
+                } else {
+                    assert(old_e[idx].0 < old_e[oj].0);
+                }
+            };
+            lemma_conns_map_at(old_e, oj);
+        }
+        if target.dom().contains(k) {
+            lemma_conns_dom_index(old_e, k);
+            let oj = choose|oj: int| 0 <= oj < old_e.len() && old_e[oj].0 == k;
+            let j = if oj < idx { oj } else { oj - 1 };
+            assert(new_e[j] == old_e[oj]);
+            lemma_conns_map_at(new_e, j);
+        }
+    };
+    assert forall|k: ConnId| new_m.dom().contains(k) implies new_m[k] == target[k] by {
+        lemma_conns_dom_index(new_e, k);
+        let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+        let oj = if j < idx { j } else { j + 1 };
+        assert(new_e[j] == old_e[oj]);
+        lemma_conns_map_at(new_e, j);
+        lemma_conns_map_at(old_e, oj);
+    };
+    assert(new_m =~= target);
+}
+
 /// Removes the connection entry at `idx`, preserving sorted order and map view.
 fn conn_remove_at(
     entries: &mut Vec<(ConnId, ConnectionRecord)>,
@@ -1154,51 +1239,8 @@ fn conn_remove_at(
 {
     let removed = entries.remove(idx);
     proof {
-        let id = removed.0;
-        let n = old(entries)@.len();
-        assert(conns_sorted(entries@)) by {
-            assert forall|a: int, b: int| 0 <= a < b < entries@.len() implies
-                entries@[a].0 < entries@[b].0
-            by {
-                let oa = if a < idx as int { a } else { a + 1 };
-                let ob = if b < idx as int { b } else { b + 1 };
-                assert(entries@[a] == old(entries)@[oa]);
-                assert(entries@[b] == old(entries)@[ob]);
-            };
-        };
-        assert forall|k: ConnId|
-            conns_to_map(entries@).dom().contains(k) <==>
-                conns_to_map(old(entries)@).remove(id).dom().contains(k)
-        by {
-            if conns_to_map(entries@).dom().contains(k) {
-                lemma_conns_dom_index(entries@, k);
-                let j = choose|j: int| 0 <= j < entries@.len() && entries@[j].0 == k;
-                let oj = if j < idx as int { j } else { j + 1 };
-                assert(old(entries)@[oj].0 == k);
-                if oj < idx as int {
-                    assert(old(entries)@[oj].0 < old(entries)@[idx as int].0);
-                } else {
-                    assert(old(entries)@[idx as int].0 < old(entries)@[oj].0);
-                }
-                lemma_conns_map_at(old(entries)@, oj);
-            }
-            if conns_to_map(old(entries)@).remove(id).dom().contains(k) {
-                lemma_conns_dom_index(old(entries)@, k);
-                let oj = choose|oj: int| 0 <= oj < n && old(entries)@[oj].0 == k;
-                assert(oj != idx as int);
-                let j = if oj < idx as int { oj } else { oj - 1 };
-                lemma_conns_map_at(entries@, j);
-            }
-        };
-        assert forall|k: ConnId| conns_to_map(entries@).dom().contains(k) implies
-            conns_to_map(entries@)[k] == conns_to_map(old(entries)@).remove(id)[k]
-        by {
-            lemma_conns_dom_index(entries@, k);
-            let j = choose|j: int| 0 <= j < entries@.len() && entries@[j].0 == k;
-            let oj = if j < idx as int { j } else { j + 1 };
-            lemma_conns_map_at(entries@, j);
-            lemma_conns_map_at(old(entries)@, oj);
-        };
+        lemma_conns_remove_sorted(old(entries)@, entries@, idx as int);
+        lemma_conns_remove_map(old(entries)@, entries@, idx as int);
     }
     removed
 }
@@ -1961,6 +2003,91 @@ fn flight_upsert(entries: &mut Vec<(ConnId, AcceptFlight)>, id: ConnId, flight: 
     }
 }
 
+/// Removing the entry at `idx` of a sorted accept-flight table keeps it sorted.
+proof fn lemma_flights_remove_sorted(
+    old_e: Seq<(ConnId, AcceptFlight)>,
+    new_e: Seq<(ConnId, AcceptFlight)>,
+    idx: int,
+)
+    requires
+        flights_sorted(old_e),
+        0 <= idx < old_e.len(),
+        new_e =~= old_e.remove(idx),
+    ensures
+        flights_sorted(new_e),
+{
+    assert forall|a: int, b: int| 0 <= a < b < new_e.len() implies new_e[a].0 < new_e[b].0 by {
+        // Entry `k` of `new_e` is entry `k` of `old_e` below `idx` and `k + 1` from it on.
+        let oa = if a < idx { a } else { a + 1 };
+        let ob = if b < idx { b } else { b + 1 };
+        assert(new_e[a] == old_e[oa]);
+        assert(new_e[b] == old_e[ob]);
+    };
+}
+
+/// Removing the entry at `idx` of an accept-flight table that stays sorted removes exactly its
+/// key from the map view.
+///
+/// Both tables' order and map view are hidden: the proof uses [`lemma_flights_map_at`] and
+/// [`lemma_flights_dom_index`] at the indices it names, and the order only to compare the
+/// removed index with one other. Unfolded, the quadratic order quantifier and the `choose` of
+/// each map view instantiate against every index term of the query, a search whose cost depends
+/// on the queries the solver ran before it in the module.
+proof fn lemma_flights_remove_map(
+    old_e: Seq<(ConnId, AcceptFlight)>,
+    new_e: Seq<(ConnId, AcceptFlight)>,
+    idx: int,
+)
+    requires
+        flights_sorted(old_e),
+        flights_sorted(new_e),
+        0 <= idx < old_e.len(),
+        new_e =~= old_e.remove(idx),
+    ensures
+        flights_to_map(new_e) =~= flights_to_map(old_e).remove(old_e[idx].0),
+{
+    hide(flights_sorted);
+    hide(flights_to_map);
+    let id = old_e[idx].0;
+    let old_m = flights_to_map(old_e);
+    let new_m = flights_to_map(new_e);
+    let target = old_m.remove(id);
+    assert forall|k: ConnId| new_m.dom().contains(k) <==> target.dom().contains(k) by {
+        if new_m.dom().contains(k) {
+            lemma_flights_dom_index(new_e, k);
+            let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+            // Entry `j` of `new_e` is entry `j` of `old_e` below `idx` and `j + 1` from it on.
+            let oj = if j < idx { j } else { j + 1 };
+            assert(new_e[j] == old_e[oj]);
+            assert(k != id) by {
+                reveal(flights_sorted);
+                if oj < idx {
+                    assert(old_e[oj].0 < old_e[idx].0);
+                } else {
+                    assert(old_e[idx].0 < old_e[oj].0);
+                }
+            };
+            lemma_flights_map_at(old_e, oj);
+        }
+        if target.dom().contains(k) {
+            lemma_flights_dom_index(old_e, k);
+            let oj = choose|oj: int| 0 <= oj < old_e.len() && old_e[oj].0 == k;
+            let j = if oj < idx { oj } else { oj - 1 };
+            assert(new_e[j] == old_e[oj]);
+            lemma_flights_map_at(new_e, j);
+        }
+    };
+    assert forall|k: ConnId| new_m.dom().contains(k) implies new_m[k] == target[k] by {
+        lemma_flights_dom_index(new_e, k);
+        let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+        let oj = if j < idx { j } else { j + 1 };
+        assert(new_e[j] == old_e[oj]);
+        lemma_flights_map_at(new_e, j);
+        lemma_flights_map_at(old_e, oj);
+    };
+    assert(new_m =~= target);
+}
+
 fn flight_remove(entries: &mut Vec<(ConnId, AcceptFlight)>, id: ConnId)
     requires
         flights_sorted(old(entries)@),
@@ -1971,47 +2098,8 @@ fn flight_remove(entries: &mut Vec<(ConnId, AcceptFlight)>, id: ConnId)
     if let Ok(idx) = flight_search(entries, id) {
         let _ = entries.remove(idx);
         proof {
-            let n = old(entries)@.len();
-            assert(flights_sorted(entries@)) by {
-                assert forall|a: int, b: int| 0 <= a < b < entries@.len() implies
-                    entries@[a].0 < entries@[b].0
-                by {
-                    let oa = if a < idx as int { a } else { a + 1 };
-                    let ob = if b < idx as int { b } else { b + 1 };
-                    assert(entries@[a] == old(entries)@[oa]);
-                    assert(entries@[b] == old(entries)@[ob]);
-                };
-            };
-            assert forall|k: ConnId|
-                flights_to_map(entries@).dom().contains(k) <==>
-                    flights_to_map(old(entries)@).remove(id).dom().contains(k)
-            by {
-                if flights_to_map(entries@).dom().contains(k) {
-                    let j = choose|j: int| 0 <= j < entries@.len() && entries@[j].0 == k;
-                    let oj = if j < idx as int { j } else { j + 1 };
-                    assert(old(entries)@[oj].0 == k);
-                    if oj < idx as int {
-                        assert(old(entries)@[oj].0 < old(entries)@[idx as int].0);
-                    } else {
-                        assert(old(entries)@[idx as int].0 < old(entries)@[oj].0);
-                    }
-                    lemma_flights_map_at(old(entries)@, oj);
-                }
-                if flights_to_map(old(entries)@).remove(id).dom().contains(k) {
-                    let oj = choose|oj: int| 0 <= oj < n && old(entries)@[oj].0 == k;
-                    assert(oj != idx as int);
-                    let j = if oj < idx as int { oj } else { oj - 1 };
-                    lemma_flights_map_at(entries@, j);
-                }
-            };
-            assert forall|k: ConnId| flights_to_map(entries@).dom().contains(k) implies
-                flights_to_map(entries@)[k] == flights_to_map(old(entries)@).remove(id)[k]
-            by {
-                let j = choose|j: int| 0 <= j < entries@.len() && entries@[j].0 == k;
-                let oj = if j < idx as int { j } else { j + 1 };
-                lemma_flights_map_at(entries@, j);
-                lemma_flights_map_at(old(entries)@, oj);
-            };
+            lemma_flights_remove_sorted(old(entries)@, entries@, idx as int);
+            lemma_flights_remove_map(old(entries)@, entries@, idx as int);
         }
     } else {
         proof {
