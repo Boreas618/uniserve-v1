@@ -1,17 +1,19 @@
 //! The numerics a block's key is bound to (SD §4.3): a generation's kernels key the blocks they
 //! write by what they compute with, a restart of the same kernels keys them alike, and a trial's
-//! blocks are found by no request once the trial rolled back.
+//! blocks are found by no request once the trial rolled back. An image's encoder output is
+//! keyed alike: found under the numerics that encoded it, and under no other.
 
 use std::collections::HashSet;
 
 use proto::config::KvCacheConfig;
+use proto::request::{ImageEncoder, ImageEncoderInput, ImageInput, Request, RequestId};
 use storage::Key;
 use storage::runtime;
 
 use super::super::super::{Blocks, Message, RequestStatus};
-use super::{Session, batch, full, serving};
+use super::{DEVICE, Session, batch, full, layout, pin, serving, sized};
 use crate::batch::Numerics;
-use proto::request::RequestId;
+use crate::scheduler::types::span;
 
 /// What the kernels of another generation than the tests' compute with.
 fn other() -> Numerics {
@@ -53,6 +55,59 @@ fn computes_prompt(session: &mut Session, id: RequestId) -> Vec<Key> {
         .scheduler
         .commit_filled(id, (&batch("prefill", 0), 0, 0));
     committed(session)
+}
+
+/// The class of encoder outputs in a session of one cache group: the class after it.
+const ENCODER_CLASS: u8 = 1;
+
+/// Chat request `id` of the prompt `1..=3` whose one image, of digest `[9; 32]`, takes 32 rows
+/// of features after its first token, its encoder output keyed as its admission keys it.
+fn showing_an_image(session: &mut Session, id: u64) -> RequestId {
+    let id = session.request(id, vec![1, 2, 3]);
+    let image = ImageInput {
+        digest: [9; 32],
+        encoded: Vec::new(),
+        position: 1,
+        num_positions: 1,
+        encoders: vec![ImageEncoderInput {
+            encoder: ImageEncoder::Vision,
+            num_cache_tokens: Some(32),
+            max_cache_tokens: None,
+            height: None,
+            width: None,
+        }],
+    };
+    let Request::Generation(input) = &mut session.row_mut(id).input;
+    input.multimodal_inputs.images = vec![image];
+    key_encoding(session, id);
+    id
+}
+
+/// Keys request `id`'s encoder output, which it holds no position of, by the numerics the
+/// scheduler serves, as its admission does when it holds no key.
+fn key_encoding(session: &mut Session, id: RequestId) {
+    let encodings = session.scheduler.kv.encodings_of(session.row(id));
+    session.row_mut(id).encodings = encodings;
+}
+
+/// The key request `id` names its one encoder output by.
+fn encoding(session: &Session, id: RequestId) -> Key {
+    let [(key, None)] = session.row(id).encodings[..] else {
+        panic!(
+            "one encoder output held nowhere: {:?}",
+            session.row(id).encodings
+        );
+    };
+    key
+}
+
+/// What request `id`'s admission asks for its encoder output: a `Pin` of the output the buffer
+/// pool holds under its key, or an `Allocate` that the encode computes it into.
+fn asks_for_its_encoding(session: &mut Session, id: RequestId) -> Vec<runtime::Request> {
+    let asks = session.scheduler.admission_requests(id);
+    asks.into_iter()
+        .filter(|ask| span(ask).and_then(|(_, class, _)| class) == Some(ENCODER_CLASS))
+        .collect()
 }
 
 /// The keys of the `Commit`s the scheduler submitted since the last call.
@@ -137,4 +192,51 @@ fn a_rollback_finds_no_block_the_trial_wrote() {
     session.row_mut(early).num_computed_tokens = 13;
     session.scheduler.commit_tails(early);
     assert!(committed(&session).is_empty());
+}
+
+#[test]
+fn an_image_s_encoding_is_reused_under_the_numerics_that_encoded_it_and_under_no_other() {
+    let mut session = layout(&[full(4)], KvCacheConfig::default(), 14);
+    let kept = crate::scheduler::tests::numerics();
+
+    // The buffer pool holds on the device the output the serving numerics encoded of request 1's
+    // image: under the same numerics, as after a restart of the same kernels, its admission pins
+    // that output instead of encoding the image again.
+    let waiting = showing_an_image(&mut session, 1);
+    let encoded = encoding(&session, waiting);
+    session.list(&[(encoded, ENCODER_CLASS, DEVICE)]);
+    assert_eq!(
+        asks_for_its_encoding(&mut session, waiting),
+        [pin(1, ENCODER_CLASS, 0, &[encoded])]
+    );
+
+    // Request 2 runs and has not encoded its image of the same bytes yet.
+    let running = showing_an_image(&mut session, 2);
+    session.row_mut(running).status = RequestStatus::Running;
+    session.row_mut(running).queued = false;
+    assert_eq!(encoding(&session, running), encoded);
+
+    // Another generation's kernels encode from the next batch on: the waiting request gives up
+    // its keys, and keyed again it allocates its output for the image's encode, finding nothing
+    // under the output's key of the numerics that served. The running request's encode is the
+    // new numerics', so its output is committed under their key.
+    renumber(&mut session, other());
+    assert!(session.row(waiting).encodings.is_empty());
+    key_encoding(&mut session, waiting);
+    let computed_otherwise = encoding(&session, waiting);
+    assert_ne!(computed_otherwise, encoded);
+    assert_eq!(
+        asks_for_its_encoding(&mut session, waiting),
+        [sized(1, ENCODER_CLASS, 0, 2)]
+    );
+    assert_eq!(encoding(&session, running), computed_otherwise);
+
+    // The served numerics compute again, as after a rollback: keyed again, the waiting request
+    // pins the output they encoded.
+    renumber(&mut session, kept);
+    key_encoding(&mut session, waiting);
+    assert_eq!(
+        asks_for_its_encoding(&mut session, waiting),
+        [pin(1, ENCODER_CLASS, 0, &[encoded])]
+    );
 }

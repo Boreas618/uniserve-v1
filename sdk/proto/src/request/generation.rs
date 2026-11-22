@@ -34,7 +34,9 @@ pub struct ImageInput {
     /// (`CachePolicy::isolation_key`), which the server folds in so that
     /// requests of other partitions share no encoder output. The engine keys
     /// the image's encoder outputs, in its encoder cache and in the host
-    /// encoder pools, by this digest, the encoder and, for an encoder that
+    /// encoder pools, by this digest, the engine build that decodes the image
+    /// ([`crate::ENGINE_BUILD`]), the encoder, the identity of its weights,
+    /// the numerics of the kernels that encode it and, for an encoder that
     /// samples, the request's draw.
     pub digest: [u8; 32],
     /// The encoded image file, its bytes as the request fetched them.
