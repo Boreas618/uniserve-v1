@@ -110,7 +110,7 @@ use storage::runtime::{Medium, Open, RequestId};
 use super::peers::Secrets;
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
-use crate::buffer_pool::{ClientId as PoolSession, NamedPage, NamedRun, QueueId, Revoke};
+use crate::buffer_pool::{ClientId as PoolSession, QueueId, Revoke};
 use hosts::Here;
 use polling::{HostPart, Notice};
 
@@ -190,10 +190,6 @@ pub(crate) struct Sessions {
     gone: BTreeMap<Engine, (PoolSession, Vec<Arc<OwnedFd>>)>,
     /// The host regions the sessions stated, by deployment and name.
     hosts: BTreeMap<(String, String), HostRegion>,
-    /// The bytes of one rank's part of a unit of every region the sessions stated, by deployment
-    /// and name: how the pool's pages of a region are counted in the units its ranks place
-    /// ([`Self::units`]).
-    part_bytes: BTreeMap<(String, String), u64>,
     /// The parts of the host regions, by deployment, region and part (the
     /// index in their groups of the ranks that share it).
     parts: BTreeMap<(String, String, u32), Part>,
@@ -319,8 +315,6 @@ pub(crate) struct SessionsHandoff {
     /// the index of its pidfd in the handoff.
     gone: Vec<(Engine, (PoolSession, Vec<usize>))>,
     hosts: Vec<((String, String), HostRegion)>,
-    #[serde(default)]
-    part_bytes: Vec<((String, String), u64)>,
     parts: Vec<((String, String, u32), Part)>,
     places: Vec<(Place, handoff::Rank)>,
     remote: Vec<(Engine, BTreeSet<(u32, String)>)>,
@@ -432,58 +426,16 @@ impl Sessions {
         self.secrets.clone()
     }
 
-    /// The units of its region the page `page` of `deployment` covers, as the region's ranks
-    /// place them ([`handoff::Rank`]): its first unit and its count, of the bytes of one rank's
-    /// part of a unit. A page that does not start and end on a unit's boundary covers no whole
-    /// units, and the ranks place no bytes of it apart from its neighbours'.
-    ///
-    /// # Errors
-    ///
-    /// A region no session of the deployment stated, or a page that covers no whole units.
-    pub(super) fn units(&self, deployment: &str, page: &NamedPage) -> Result<NamedRun, String> {
-        let (region, offset, bytes) = page;
-        let part = *self
-            .part_bytes
-            .get(&(deployment.to_owned(), region.clone()))
-            .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
-        let whole = part > 0 && offset % part == 0 && bytes % part == 0;
-        let first = u32::try_from(offset / part.max(1)).ok();
-        let count = u32::try_from(bytes / part.max(1)).ok();
-        match (whole, first, count) {
-            (true, Some(first), Some(count)) => Ok((region.clone(), first, count)),
-            _ => Err(format!(
-                "the page of {region} at byte {offset} of {bytes} bytes covers no whole units of \
-                 {part} bytes, which its ranks place"
-            )),
-        }
-    }
-
-    /// The units of the pages `pages` of `deployment`, in order ([`Self::units`]).
-    ///
-    /// # Errors
-    ///
-    /// The first page that covers no whole units.
-    pub(super) fn runs(&self, deployment: &str, pages: &[NamedPage]) -> Result<Vec<NamedRun>, String> {
-        pages
-            .iter()
-            .map(|page| self.units(deployment, page))
-            .collect()
-    }
-
-    /// The tensor byte ranges, on this host, of the pages `pages` of `deployment`'s regions in
-    /// the memories `memories` (every memory that maps a region, for none named): per local rank
-    /// of each, every field's bytes of the units the page covers, as `(tensor key, location,
-    /// first byte, end)` with bytes counted from the tensor's first. None when a page covers no
-    /// whole units ([`Self::units`]): the ranks place no bytes of it alone.
+    /// The tensor byte ranges, on this host, of the runs `runs` of `deployment`'s regions in the
+    /// memories `memories` (every memory that maps a region, for none named): per local rank of
+    /// each, every field's bytes of the run's units, as `(tensor key, location, first byte, end)`
+    /// with bytes counted from the tensor's first.
     pub(super) fn run_bytes(
         &self,
         deployment: &str,
         memories: &[String],
-        pages: &[NamedPage],
+        runs: &[crate::buffer_pool::NamedRun],
     ) -> Vec<(Key, storage::Location, u64, u64)> {
-        let Ok(runs) = self.runs(deployment, pages) else {
-            return Vec::new();
-        };
         let mut bytes = Vec::new();
         for ((of, region, memory, _), rank) in &self.places {
             if of != deployment
@@ -492,7 +444,7 @@ impl Sessions {
             {
                 continue;
             }
-            for (named, first, count) in &runs {
+            for (named, first, count) in runs {
                 if named != region {
                     continue;
                 }
@@ -547,7 +499,6 @@ impl Sessions {
             open: BTreeMap::new(),
             gone: BTreeMap::new(),
             hosts: BTreeMap::new(),
-            part_bytes: BTreeMap::new(),
             parts: BTreeMap::new(),
             next_pool: 1,
             places: BTreeMap::new(),
@@ -622,7 +573,6 @@ impl Sessions {
                 })
                 .collect(),
             hosts: std::mem::take(&mut self.hosts).into_iter().collect(),
-            part_bytes: std::mem::take(&mut self.part_bytes).into_iter().collect(),
             parts: std::mem::take(&mut self.parts).into_iter().collect(),
             places: std::mem::take(&mut self.places).into_iter().collect(),
             remote: std::mem::take(&mut self.remote).into_iter().collect(),
@@ -663,7 +613,6 @@ impl Sessions {
             sessions.gone.insert(engine, (pool, pidfds));
         }
         sessions.hosts = handoff.hosts.into_iter().collect();
-        sessions.part_bytes = handoff.part_bytes.into_iter().collect();
         sessions.parts = handoff.parts.into_iter().collect();
         sessions.next_pool = sessions
             .parts
@@ -739,12 +688,6 @@ impl Sessions {
             self.hosts.insert(
                 (deployment.to_owned(), region.name.clone()),
                 (region.limit, region.unit_bytes, region.part_bytes),
-            );
-        }
-        for region in &open.regions {
-            self.part_bytes.insert(
-                (deployment.to_owned(), region.name.clone()),
-                region.part_bytes,
             );
         }
         self.open.insert(engine, (id, pool));
@@ -1644,8 +1587,7 @@ impl Sessions {
                 // The slot row: memory of the ranks' own processes.
                 continue;
             };
-            let (reads, writes) = (self.runs(deployment, reads)?, self.runs(deployment, writes)?);
-            for write in &writes {
+            for write in writes {
                 let (region, first, count) = write;
                 let read = match (reads.iter().find(|read| *read == write), reads.as_slice()) {
                     (Some(read), _) | (None, [read]) => read,
@@ -1761,10 +1703,9 @@ impl Sessions {
                 to: (_, filled),
                 ..
             } = copy;
-            let (Some(key), Some(page)) = (key, writes.first()) else {
+            let (Some(key), Some((region, first, count))) = (key, writes.first()) else {
                 continue;
             };
-            let (region, first, count) = &self.units(deployment, page)?;
             let named = if upload { holding } else { filled };
             let (parts, mut hosts) = self.parts_at(deployment, engine, region, named);
             if parts == 0 {

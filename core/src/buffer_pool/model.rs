@@ -114,7 +114,7 @@ impl BufferPool {
         let runs: Vec<String> = self
 .block_stated(bid)
 .into_iter()
-.map(|place| format!("{}:{}", place.arena, place.offset))
+.map(|run| format!("{}:{}", run.0, run.1))
 .collect();
         runs.join("+")
     }
@@ -204,16 +204,19 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             owner,
             after: stamps,
         } => format!("detach o={} after={}", owned(owner), after(stamps)),
-        Request::Grow { group, items, .. } => {
-            let owners: Vec<String> = items
-.iter()
-.map(|(owner, through)| format!("{}@{through}", owned(owner)))
-.collect();
-            format!("grow g={session}.g{} os={}", group.0, owners.join(","))
+        Request::Allocate {
+            owner,
+            class,
+            at,
+            count,
+..
+        } => {
+            format!(
+                "allocate o={} class={class} ps={}",
+                owned(owner),
+                span(*at, *count as usize)
+            )
         }
-        Request::Answer { question, .. } => format!("answer q={question}"),
-        Request::Moved { id, ok, .. } => format!("moved m={id} ok={ok}"),
-        Request::Instance => "instance".into(),
         Request::Pin {
             owner,
             class,
@@ -296,8 +299,10 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             )
         }
         Request::Evict { keys: named } => format!("evict ks={}", keys(named)),
+        Request::Victims {.. } => "victims".into(),
         Request::List => "list".into(),
         Request::Resize {.. } => "resize".into(),
+        Request::Tail {.. } => "tail".into(),
         Request::Load {
             owner,
             class,
@@ -391,7 +396,10 @@ impl BufferPool {
                 let units: Vec<String> = table
 .iter()
 .flat_map(|(_, entry)| self.block_stated(entry.block_id()))
-.map(|place| format!("{}:{}+{}", place.arena, place.offset, place.bytes))
+.map(|(region, first, count)| match count {
+                        1 => format!("{region}:{first}"),
+                        _ => format!("{region}:{first}-{}", first + count - 1),
+                    })
 .collect();
                 if !units.is_empty() {
                     held.push(format!(
@@ -857,28 +865,6 @@ impl BufferPool {
                 continue;
             }
             match copies.first().map(|copy| &copy.to) {
-                // An import whose executor was lost: answered `Failed` and its importing record
-                // gone, its copies keep what they read and write until its end (R9).
-                Some(Target::Import { .. }) => {
-                    let reads: BTreeSet<String> = copies
-                        .iter()
-                        .flat_map(|copy| copy.reads.iter().copied().map(&unit))
-                        .collect();
-                    let writes: BTreeSet<String> = copies.iter().map(|copy| unit(copy.write)).collect();
-                    let joined = |set: BTreeSet<String>| {
-                        if set.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            set.into_iter().collect::<Vec<_>>().join(",")
-                        }
-                    };
-                    lines.push(format!(
-                        "task lost reads={} writes={} s={}",
-                        joined(reads),
-                        joined(writes),
-                        names.of(self.epoch(task.0.0), task.0.0)
-                    ));
-                }
                 Some(Target::Memory {
                     owner, at, group,..
                 }) => lines.push(format!(
@@ -1021,18 +1007,6 @@ impl BufferPool {
         self.imports_find(*task).is_some()
     }
 
-    /// Whether `task` is an import whose executor was lost: answered, it holds its copies until
-    /// its end.
-    pub fn lost_import(&self, task: &((u32, u16), crate::storage::RequestId)) -> bool {
-        self.imports_find(*task).is_none()
-            && self.copies_find(*task).is_some_and(|idx| {
-                matches!(
-                    self.copies.val_at(idx).first().map(|copy| &copy.to),
-                    Some(Target::Import { .. })
-                )
-            })
-    }
-
     /// Copies in flight by the request that started each: worker copies (`tasks == false`) or
     /// tasks (`tasks == true`, including empty imports).
     pub fn in_flight(&self, tasks: bool) -> Vec<((u32, u16), crate::storage::RequestId)> {
@@ -1097,9 +1071,10 @@ impl BufferPool {
         self.open(client, epoch, trial, classes, groups);
     }
 
-    /// Runs `settle` directly (used by forged-transition verification).
+    /// Runs `settle` and `settle_counts` directly (used by forged-transition verification).
     pub fn settle_for_verification(&mut self) {
         self.settle();
+        self.settle_counts();
     }
 
     /// Returns a pure-Rust snapshot of owners, cache, lends, and imports for data-plane checking.

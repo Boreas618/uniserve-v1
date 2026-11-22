@@ -8,13 +8,14 @@
 
 use vstd::prelude::*;
 
+use crate::key::Key;
 use crate::storage::Medium;
 
 use super::util::{
-    sat_add_u32, take_units,
+    binary_search_key, sat_add_u32, sat_sub_u32, sort_dedup_keys, take_units,
 };
 #[cfg(verus_keep_ghost)]
-use super::util::{byte_interval, ranges_byte_set, ranges_wf};
+use super::util::{byte_interval, keys_strictly_sorted, ranges_byte_set, ranges_wf};
 
 verus! {
 
@@ -74,6 +75,14 @@ impl Run {
             res == self.count,
     {
         self.count
+    }
+
+    /// The run as a completion states it.
+    pub(crate) fn stated(&self) -> (res: crate::storage::Run)
+        ensures
+            res == (self.region, self.first, self.count),
+    {
+        (self.region, self.first, self.count)
     }
 
     /// Splits off the first `count` units; the rest stays in `self`.
@@ -1288,8 +1297,16 @@ pub(crate) struct Region {
     pub(crate) span: (u32, u32),
     /// Slot rows given back, last-returned last.
     pub(crate) returned: Vec<u32>,
+    /// Per queue pair, eviction order keys (first first).
+    pub(crate) orders: Vec<((u32, u16), Vec<Key>)>,
     /// Cached sum of units in `free`.
     pub(crate) free_units: u32,
+    /// Units of evictable shared blocks here.
+    pub(crate) evictable: u32,
+    /// Units of retired blocks here.
+    pub(crate) retiring: u32,
+    /// Per queue pair with an order here: `(queue, sorted_unique_keys, evictable_units)`.
+    pub(crate) installed: Vec<((u32, u16), Vec<Key>, u32)>,
 }
 
 impl Region {
@@ -1303,6 +1320,15 @@ impl Region {
         &&& self.free_units as int == runs_sum(self.free@)
         &&& self.units as int + runs_sum(self.outside@) == self.span.1 as int - self.span.0 as int
         &&& self.free_units <= self.units
+        &&& self.orders@.len() == self.installed@.len()
+        &&& forall|i: int, j: int|
+            #![trigger self.orders@[i], self.orders@[j]]
+            0 <= i < j < self.orders@.len() ==> self.orders@[i].0 != self.orders@[j].0
+        &&& forall|i: int| 0 <= i < self.orders@.len() ==> {
+            &&& (#[trigger] self.installed@[i]).0 == self.orders@[i].0
+            &&& keys_strictly_sorted(self.installed@[i].1@)
+            &&& self.installed@[i].1@.to_set() =~= self.orders@[i].1@.to_set()
+        }
     }
 
     /// Set of free units in this region.
@@ -1370,6 +1396,16 @@ impl Region {
         self.outside@
     }
 
+    /// Spec view of `orders`.
+    pub(crate) open spec fn orders_seq(&self) -> Seq<((u32, u16), Vec<Key>)> {
+        self.orders@
+    }
+
+    /// Spec view of `installed`.
+    pub(crate) open spec fn installed_seq(&self) -> Seq<((u32, u16), Vec<Key>, u32)> {
+        self.installed@
+    }
+
     /// A region of `limit` units numbered from 0, of which `[reserved, reserved + units)` are
     /// in the region and free, and `[reserved + units, limit)` are outside.
     #[allow(clippy::too_many_arguments)]
@@ -1392,6 +1428,8 @@ impl Region {
             res.span == (reserved, limit),
             res.units == units,
             res.free_units == units,
+            res.evictable == 0,
+            res.retiring == 0,
             res.space == space,
             res.unit_bytes == unit_bytes,
             res.part_bytes == part_bytes,
@@ -1399,6 +1437,7 @@ impl Region {
             !res.closed,
             res.free_set() =~= unit_interval(reserved as int, units as int),
             res.outside_set() =~= unit_interval(reserved as int + units as int, (limit - reserved - units) as int),
+            res.orders@.len() == 0,
     {
         let mut free: Vec<Run> = Vec::new();
         let mut outside: Vec<Run> = Vec::new();
@@ -1431,7 +1470,11 @@ impl Region {
             units,
             span: (reserved, limit),
             returned: Vec::new(),
+            orders: Vec::new(),
             free_units: units,
+            evictable: 0,
+            retiring: 0,
+            installed: Vec::new(),
         };
         proof {
             if units > 0 {
@@ -1474,12 +1517,14 @@ impl Region {
         res
     }
 
-    /// The region an image states, numbered `id`.
+    /// The region an image states, numbered `id`, with the counts the pool derives from its
+    /// holders (`evictable`, `retiring`, and the installed orders' units) zero.
     ///
     /// `None` unless the image's runs make a region: its free and its outside runs are each
     /// well formed in its span (runs of region `id`, non-empty, inside the span, ascending,
     /// disjoint and non-adjacent), no free run shares a unit with an outside run, its units and
-    /// the outside runs fill the span, and its free units are among its units.
+    /// the outside runs fill the span, its free units are among its units, and no queue pair
+    /// has two eviction orders in it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_image(
         id: u8,
@@ -1495,6 +1540,7 @@ impl Region {
         units: u32,
         span: (u32, u32),
         returned: Vec<u32>,
+        orders: Vec<((u32, u16), Vec<Key>)>,
     ) -> (res: Option<Self>)
         ensures
             match res {
@@ -1513,6 +1559,7 @@ impl Region {
                     &&& region.units == units
                     &&& region.span == span
                     &&& region.returned@ == returned@
+                    &&& region.orders@ == orders@
                 },
                 None => true,
             },
@@ -1551,6 +1598,51 @@ impl Region {
         if units as u64 + outside_units as u64 != (span.1 - span.0) as u64 || free_units > units {
             return None;
         }
+        // One eviction order per queue pair.
+        let mut a: usize = 0;
+        while a < orders.len()
+            invariant
+                0 <= a <= orders@.len(),
+                forall|x: int, y: int|
+                    #![trigger orders@[x], orders@[y]]
+                    0 <= x < y < orders@.len() && x < a ==> orders@[x].0 != orders@[y].0,
+            decreases orders@.len() - a,
+        {
+            let mut b: usize = a + 1;
+            while b < orders.len()
+                invariant
+                    a < orders@.len(),
+                    a + 1 <= b <= orders@.len(),
+                    forall|x: int, y: int|
+                        #![trigger orders@[x], orders@[y]]
+                        0 <= x < y < orders@.len() && x < a ==> orders@[x].0 != orders@[y].0,
+                    forall|y: int| a < y < b ==> orders@[a as int].0 != (#[trigger] orders@[y]).0,
+                decreases orders@.len() - b,
+            {
+                if orders[a].0 == orders[b].0 {
+                    return None;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        let mut installed: Vec<((u32, u16), Vec<Key>, u32)> = Vec::with_capacity(orders.len());
+        let mut j: usize = 0;
+        while j < orders.len()
+            invariant
+                0 <= j <= orders@.len(),
+                installed@.len() == j as int,
+                forall|k: int| 0 <= k < j as int ==> {
+                    &&& (#[trigger] installed@[k]).0 == orders@[k].0
+                    &&& keys_strictly_sorted(installed@[k].1@)
+                    &&& installed@[k].1@.to_set() =~= orders@[k].1@.to_set()
+                },
+            decreases orders@.len() - j,
+        {
+            let sorted = sort_dedup_keys(orders[j].1.as_slice());
+            installed.push((orders[j].0, sorted, 0));
+            j = j + 1;
+        }
         Some(Self {
             id,
             name,
@@ -1565,7 +1657,11 @@ impl Region {
             units,
             span,
             returned,
+            orders,
             free_units,
+            evictable: 0,
+            retiring: 0,
+            installed,
         })
     }
 
@@ -1605,6 +1701,8 @@ impl Region {
             final(self).units == old(self).units,
             final(self).free_units == old(self).free_units,
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
     {
         self.closed = false;
     }
@@ -1622,11 +1720,45 @@ impl Region {
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
             final(self).units as int - final(self).free_units as int == old(self).units as int - old(self).free_units as int,
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
             forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
     {
         let left = self.shrink_from(0);
         self.closed = true;
         left
+    }
+
+    /// The eviction order a queue pair installed in this region.
+    pub(crate) fn order_for(&self, queue: (u32, u16)) -> (res: &[Key]) {
+        let mut i: usize = 0;
+        while i < self.orders.len()
+            invariant
+                0 <= i <= self.orders@.len(),
+            decreases self.orders@.len() - i,
+        {
+            if self.orders[i].0.0 == queue.0 && self.orders[i].0.1 == queue.1 {
+                return self.orders[i].1.as_slice();
+            }
+            i = i + 1;
+        }
+        &[]
+    }
+
+    /// Slice of all installed orders `(queue, keys)`.
+    pub(crate) fn orders_slice(&self) -> (res: &[((u32, u16), Vec<Key>)])
+        ensures
+            res@ == self.orders@,
+    {
+        self.orders.as_slice()
+    }
+
+    /// Slice of all installed summaries `(queue, sorted_unique_keys, units)`.
+    pub(crate) fn installed_slice(&self) -> (res: &[((u32, u16), Vec<Key>, u32)])
+        ensures
+            res@ == self.installed@,
+    {
+        self.installed.as_slice()
     }
 
     /// The first unit that can be allocated and the limit of the numbering.
@@ -1690,7 +1822,7 @@ impl Region {
         sum
     }
 
-    /// Recounts the free units from the free runs (for image assembly).
+    /// Resets cached counts and re-indexes `installed` from `orders` (for image assembly).
     pub(crate) fn recount(&mut self)
         requires
             old(self).wf(old(self).id),
@@ -1701,6 +1833,8 @@ impl Region {
             final(self).outside@ =~= old(self).outside@,
             final(self).span == old(self).span,
             final(self).units == old(self).units,
+            final(self).evictable == 0,
+            final(self).retiring == 0,
             final(self).free_units as int == runs_sum(final(self).free@),
     {
         let mut sum: u32 = 0;
@@ -1739,22 +1873,255 @@ impl Region {
             assert(self.free@.subrange(0, self.free@.len() as int) =~= self.free@);
         }
         self.free_units = sum;
+        self.evictable = 0;
+        self.retiring = 0;
+        let mut installed: Vec<((u32, u16), Vec<Key>, u32)> = Vec::with_capacity(self.orders.len());
+        let mut j: usize = 0;
+        while j < self.orders.len()
+            invariant
+                0 <= j <= self.orders@.len(),
+                installed@.len() == j as int,
+                forall|k: int| 0 <= k < j as int ==> {
+                    &&& (#[trigger] installed@[k]).0 == self.orders@[k].0
+                    &&& keys_strictly_sorted(installed@[k].1@)
+                    &&& installed@[k].1@.to_set() =~= self.orders@[k].1@.to_set()
+                },
+            decreases self.orders@.len() - j,
+        {
+            let sorted = sort_dedup_keys(self.orders[j].1.as_slice());
+            installed.push((self.orders[j].0, sorted, 0));
+            j = j + 1;
+        }
+        self.installed = installed;
     }
 
-    /// Whether a free run holds `count` units: a run of `count` can be taken.
-    pub(crate) fn holds_free_run(&self, count: u32) -> bool {
+    /// Replaces the eviction order a queue pair installed; `units` is its evictable unit count.
+    pub(crate) fn install(&mut self, queue: (u32, u16), keys: Vec<Key>, units: u32)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).wf(old(self).id),
+            final(self).free@ =~= old(self).free@,
+            final(self).outside@ =~= old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
+    {
+        let ghost orig_keys = keys@;
+        let sorted = sort_dedup_keys(keys.as_slice());
+        let ghost orig_sorted = sorted@;
         let mut i: usize = 0;
-        while i < self.free.len()
+        while i < self.orders.len()
             invariant
-                0 <= i <= self.free@.len(),
-            decreases self.free@.len() - i,
+                self.wf(self.id),
+                0 <= i <= self.orders@.len(),
+                keys@ == orig_keys,
+                sorted@ == orig_sorted,
+                keys_strictly_sorted(orig_sorted),
+                orig_sorted.to_set() =~= orig_keys.to_set(),
+                forall|k: int| 0 <= k < i as int ==> self.orders@[k].0 != queue,
+            decreases self.orders@.len() - i,
         {
-            if self.free[i].count >= count {
-                return true;
+            if self.orders[i].0.0 == queue.0 && self.orders[i].0.1 == queue.1 {
+                let ghost old_orders = self.orders@;
+                let ghost old_installed = self.installed@;
+                self.orders[i] = (queue, keys);
+                self.installed[i] = (queue, sorted, units);
+                proof {
+                    assert(self.orders@[i as int].0 == old_orders[i as int].0);
+                    assert(self.orders@[i as int].1@ =~= orig_keys);
+                    assert(self.installed@[i as int].1@ =~= orig_sorted);
+                    assert forall|k: int| 0 <= k < self.orders@.len() && k != i as int implies {
+                        &&& self.orders@[k] == old_orders[k]
+                        &&& self.installed@[k] == old_installed[k]
+                    } by {};
+                }
+                return;
             }
             i = i + 1;
         }
-        false
+        self.orders.push((queue, keys));
+        self.installed.push((queue, sorted, units));
+    }
+
+    /// Drops the orders of every queue pair belonging to session `client`.
+    pub(crate) fn uninstall(&mut self, client: u32)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).wf(old(self).id),
+            final(self).free@ =~= old(self).free@,
+            final(self).outside@ =~= old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
+    {
+        let mut new_orders: Vec<((u32, u16), Vec<Key>)> = Vec::new();
+        let mut new_installed: Vec<((u32, u16), Vec<Key>, u32)> = Vec::new();
+        let mut rev_orders: Vec<((u32, u16), Vec<Key>)> = Vec::new();
+        let mut rev_inst: Vec<((u32, u16), Vec<Key>, u32)> = Vec::new();
+        while self.orders.len() > 0
+            invariant
+                self.id == old(self).id,
+                self.span == old(self).span,
+                self.free@ =~= old(self).free@,
+                self.outside@ =~= old(self).outside@,
+                self.units == old(self).units,
+                self.free_units == old(self).free_units,
+                self.evictable == old(self).evictable,
+                self.retiring == old(self).retiring,
+                self.orders@.len() == self.installed@.len(),
+                rev_orders@.len() == rev_inst@.len(),
+                forall|a: int, b: int|
+                    #![trigger self.orders@[a], self.orders@[b]]
+                    0 <= a < b < self.orders@.len() ==> self.orders@[a].0 != self.orders@[b].0,
+                forall|a: int, b: int|
+                    #![trigger rev_orders@[a], rev_orders@[b]]
+                    0 <= a < b < rev_orders@.len() ==> rev_orders@[a].0 != rev_orders@[b].0,
+                forall|a: int, b: int|
+                    #![trigger self.orders@[a], rev_orders@[b]]
+                    0 <= a < self.orders@.len() && 0 <= b < rev_orders@.len()
+                        ==> self.orders@[a].0 != rev_orders@[b].0,
+                forall|k: int| 0 <= k < self.orders@.len() ==> {
+                    &&& (#[trigger] self.installed@[k]).0 == self.orders@[k].0
+                    &&& keys_strictly_sorted(self.installed@[k].1@)
+                    &&& self.installed@[k].1@.to_set() =~= self.orders@[k].1@.to_set()
+                },
+                forall|k: int| 0 <= k < rev_orders@.len() ==> {
+                    &&& (#[trigger] rev_inst@[k]).0 == rev_orders@[k].0
+                    &&& keys_strictly_sorted(rev_inst@[k].1@)
+                    &&& rev_inst@[k].1@.to_set() =~= rev_orders@[k].1@.to_set()
+                },
+            decreases self.orders@.len(),
+        {
+            if let (Some(ord), Some(inst)) = (self.orders.pop(), self.installed.pop()) {
+                if ord.0.0 != client {
+                    rev_orders.push(ord);
+                    rev_inst.push(inst);
+                }
+            }
+        }
+        while rev_orders.len() > 0
+            invariant
+                rev_orders@.len() == rev_inst@.len(),
+                new_orders@.len() == new_installed@.len(),
+                forall|a: int, b: int|
+                    #![trigger rev_orders@[a], rev_orders@[b]]
+                    0 <= a < b < rev_orders@.len() ==> rev_orders@[a].0 != rev_orders@[b].0,
+                forall|a: int, b: int|
+                    #![trigger new_orders@[a], new_orders@[b]]
+                    0 <= a < b < new_orders@.len() ==> new_orders@[a].0 != new_orders@[b].0,
+                forall|a: int, b: int|
+                    #![trigger rev_orders@[a], new_orders@[b]]
+                    0 <= a < rev_orders@.len() && 0 <= b < new_orders@.len()
+                        ==> rev_orders@[a].0 != new_orders@[b].0,
+                forall|k: int| 0 <= k < rev_orders@.len() ==> {
+                    &&& (#[trigger] rev_inst@[k]).0 == rev_orders@[k].0
+                    &&& keys_strictly_sorted(rev_inst@[k].1@)
+                    &&& rev_inst@[k].1@.to_set() =~= rev_orders@[k].1@.to_set()
+                },
+                forall|k: int| 0 <= k < new_orders@.len() ==> {
+                    &&& (#[trigger] new_installed@[k]).0 == new_orders@[k].0
+                    &&& keys_strictly_sorted(new_installed@[k].1@)
+                    &&& new_installed@[k].1@.to_set() =~= new_orders@[k].1@.to_set()
+                },
+            decreases rev_orders@.len(),
+        {
+            if let (Some(ord), Some(inst)) = (rev_orders.pop(), rev_inst.pop()) {
+                new_orders.push(ord);
+                new_installed.push(inst);
+            }
+        }
+        self.orders = new_orders;
+        self.installed = new_installed;
+    }
+
+    /// Counts `units` of a shared block cached under `key` that nothing but its entry holds
+    /// (`adds`), or subtracts them once something else holds it or it leaves.
+    pub(crate) fn count_evictable(&mut self, key: &Key, units: u32, adds: bool)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
+            final(self).free@ =~= old(self).free@,
+            final(self).outside@ =~= old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).retiring == old(self).retiring,
+    {
+        self.evictable = if adds {
+            sat_add_u32(self.evictable, units)
+        } else {
+            sat_sub_u32(self.evictable, units)
+        };
+        let mut i: usize = 0;
+        while i < self.installed.len()
+            invariant
+                self.wf(self.id),
+                self.state() == old(self).state(),
+                0 <= i <= self.installed@.len(),
+                self.free@ =~= old(self).free@,
+                self.outside@ =~= old(self).outside@,
+                self.units == old(self).units,
+                self.free_units == old(self).free_units,
+                self.span == old(self).span,
+                self.retiring == old(self).retiring,
+            decreases self.installed@.len() - i,
+        {
+            if binary_search_key(self.installed[i].1.as_slice(), key).is_ok() {
+                let prev = self.installed[i].2;
+                let next = if adds {
+                    sat_add_u32(prev, units)
+                } else {
+                    sat_sub_u32(prev, units)
+                };
+                self.installed[i].2 = next;
+            }
+            i = i + 1;
+        }
+    }
+
+    /// Counts `units` of a retired block (`adds`), or subtracts them once no longer retired.
+    pub(crate) fn count_retiring(&mut self, units: u32, adds: bool)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
+            final(self).free@ =~= old(self).free@,
+            final(self).outside@ =~= old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+    {
+        self.retiring = if adds {
+            sat_add_u32(self.retiring, units)
+        } else {
+            sat_sub_u32(self.retiring, units)
+        };
+    }
+
+    /// Units an allocation of `queue` can take: `free_units + installed(queue)`.
+    pub(crate) fn available(&self, queue: (u32, u16)) -> (res: u32) {
+        let mut i: usize = 0;
+        while i < self.installed.len()
+            invariant
+                0 <= i <= self.installed@.len(),
+            decreases self.installed@.len() - i,
+        {
+            if self.installed[i].0.0 == queue.0 && self.installed[i].0.1 == queue.1 {
+                return sat_add_u32(self.free_units, self.installed[i].2);
+            }
+            i = i + 1;
+        }
+        self.free_units
     }
 
     /// Slice of free runs.
@@ -1791,6 +2158,8 @@ impl Region {
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
             match res {
                 None => {
                     &&& final(self).free@ =~= old(self).free@
@@ -1885,6 +2254,8 @@ impl Region {
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
             row.wf(old(self).id, old(self).span.0, old(self).span.1),
             row.count == 1,
             row.first == unit,
@@ -1996,6 +2367,8 @@ impl Region {
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
             match res {
                 None => {
                     &&& final(self).free@ =~= old(self).free@
@@ -2018,6 +2391,8 @@ impl Region {
                 self.units == old(self).units,
                 self.free_units == old(self).free_units,
                 self.span == old(self).span,
+                self.evictable == old(self).evictable,
+                self.retiring == old(self).retiring,
             decreases self.returned@.len(),
         {
             let unit = match self.returned.pop() {
@@ -2072,6 +2447,8 @@ impl Region {
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
             final(self).free_set() =~= old(self).free_set().union(run.unit_set()),
             final(self).free_units as int == old(self).free_units as int + run.count as int,
     {
@@ -2099,6 +2476,8 @@ impl Region {
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
             final(self).free_set() =~= old(self).free_set().union(run.unit_set()),
             final(self).free_units as int == old(self).free_units as int + run.count as int,
     {
@@ -2134,6 +2513,8 @@ impl Region {
         ensures
             final(self).wf(old(self).id),
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
             final(self).units as int - final(self).free_units as int == old(self).units as int - old(self).free_units as int,
             end == 0 ==> final(self).free_units == 0 && final(self).free@.len() == 0,
@@ -2179,6 +2560,10 @@ impl Region {
                 end == 0 ==> kept@.len() == 0 && kept_sum == 0,
                 forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
                 // preserve unrelated fields
+                self.orders@ == old(self).orders@,
+                self.installed@ == old(self).installed@,
+                self.evictable == old(self).evictable,
+                self.retiring == old(self).retiring,
             decreases n - i,
         {
             let mut run = self.free[i];
@@ -2271,6 +2656,8 @@ impl Region {
             ranges_wf(final(quota)@),
             grown <= count,
             final(self).span == old(self).span,
+            final(self).evictable == old(self).evictable,
+            final(self).retiring == old(self).retiring,
             final(self).units as int == old(self).units as int + grown as int,
             final(self).free_units as int == old(self).free_units as int + grown as int,
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
@@ -2317,6 +2704,10 @@ impl Region {
                     == runs_sum(old(self).outside@) - grown as int,
                 self.units as int == old(self).units as int,
                 self.free_units as int == old(self).free_units as int,
+                self.orders@ == old(self).orders@,
+                self.installed@ == old(self).installed@,
+                self.evictable == old(self).evictable,
+                self.retiring == old(self).retiring,
             decreases n - i,
         {
             let mut run = self.outside[i];
@@ -2510,6 +2901,32 @@ impl Region {
         true
     }
 
+    /// Appends every queue pair's eviction order as `(Key, idx)` pairs into `raw` in O(N) time
+    /// so the caller can sort and deduplicate in O(N log N) instead of O(N^2) sorted insertions.
+    pub(crate) fn append_eviction_order(&self, raw: &mut Vec<(Key, usize)>)
+        requires
+            self.wf(self.id),
+    {
+        let mut i: usize = 0;
+        while i < self.orders.len()
+            invariant
+                self.wf(self.id),
+                0 <= i <= self.orders@.len(),
+            decreases self.orders@.len() - i,
+        {
+            let order = &self.orders[i].1;
+            let mut idx: usize = 0;
+            while idx < order.len()
+                invariant
+                    0 <= idx <= order@.len(),
+                decreases order@.len() - idx,
+            {
+                raw.push((order[idx], idx));
+                idx = idx + 1;
+            }
+            i = i + 1;
+        }
+    }
 }
 
 } // verus!
@@ -2543,7 +2960,7 @@ mod tests {
         let mut region = region(8, 9);
         let first = region.take(3).unwrap();
         let second = region.take(2).unwrap();
-        assert_eq!((first.first, first.count, second.first, second.count), (1, 3, 4, 2));
+        assert_eq!((first.stated(), second.stated()), ((0, 1, 3), (0, 4, 2)));
         assert_eq!(region.free_units(), 3);
 
         region.give(second);
@@ -2612,7 +3029,7 @@ mod tests {
         let low = region.take(2).unwrap();
         let high = region.take(4).unwrap();
         region.give(low);
-        assert_eq!((high.first, high.count), (3, 4));
+        assert_eq!(high.stated(), (0, 3, 4));
 
         let left = region.shrink_from(region.tail_of(4));
         assert_eq!(left, [(7 * 64, 2 * 64)]);

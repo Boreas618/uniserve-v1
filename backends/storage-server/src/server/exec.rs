@@ -914,10 +914,8 @@ mod tests {
         }
     }
 
-    /// An engine's session goes on across an exec: its queue pair keeps its indices, a commit
-    /// taken before the exec takes effect after it when its stamp is reached, and the allocator's
-    /// answer to a question asked before the exec places its page after it, while an answer to
-    /// a question never asked is dropped.
+    /// An engine's session goes on across an exec: its queue pair keeps its indices, and a
+    /// commit taken before the exec takes effect after it when its stamp is reached.
     #[test]
     fn a_session_survives_an_exec_with_a_request_deferred_across_it() {
         use ::storage::runtime::{
@@ -950,7 +948,7 @@ mod tests {
             segments: Vec::new(),
             memory: String::new(),
         };
-        let mut open = Open {
+        let open = Open {
             oldest: VERSIONS.oldest(),
             newest: Some(VERSIONS.newest()),
             epoch: 0,
@@ -961,8 +959,6 @@ mod tests {
                 host: None,
                 tensors: [0; 32],
                 encoding: [0; 32],
-                context: Some(::storage::runtime::Context::Appended { positions: 64 }),
-                pages: vec![(64, 64)],
             }],
             trajectory: 0,
             groups: vec![Group {
@@ -975,8 +971,6 @@ mod tests {
             }],
             schedulers: vec![vec![GroupId(0)]],
         };
-        // The KV arena numbers its pages from its first byte: it reserves no unit.
-        open.regions[0].reserved = 0;
         // The daemon's claim, under which the engine's main process opens its session.
         let mut daemon = Client::connect(
             &path,
@@ -1010,36 +1004,6 @@ mod tests {
             request.encode(RequestId(number), &mut record);
             assert!(pair.submit(&record).unwrap());
         };
-        // The allocator's answer to the question `question` of the pool: `offset` for its one page.
-        let answer = |question, offset| Request::Answer {
-            question,
-            offsets: vec![Some(offset)],
-            moves: Vec::new(),
-        };
-        // The pool's question to the queue pair's allocator, under request number 0: its number,
-        // and what it states the arena holds when the allocator answers its first.
-        let asked = |pair: &mut ::storage::QueuePair| {
-            let (number, question) = completion(pair);
-            assert_eq!(number, RequestId(0));
-            let Completion::Ask {
-                question,
-                migrate: false,
-                demands,
-                held,
-            } = question
-            else {
-                panic!("the pool asked {question:?}");
-            };
-            assert_eq!(demands.len(), 1);
-            (question, held)
-        };
-        let arena = u32::from(opened.regions[0].0);
-        let page = |offset| ::storage::runtime::Page {
-            arena,
-            offset,
-            bytes: 64,
-        };
-
         submit(
             &mut pair,
             1,
@@ -1051,33 +1015,17 @@ mod tests {
         submit(
             &mut pair,
             2,
-            Request::Grow {
-                group: GroupId(0),
-                stamp: 1,
-                items: vec![(OwnerId(1), 64)],
+            Request::Allocate {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                count: 1,
+                units: 0,
             },
-        );
-        assert_eq!(
-            completion(&mut pair),
-            (RequestId(1), Completion::Attached { slot: 1 })
-        );
-        let (first, held) = asked(&mut pair);
-        assert_eq!(held, Some(Vec::new()));
-        submit(&mut pair, 3, answer(first, 0));
-        assert_eq!(
-            completion(&mut pair),
-            (
-                RequestId(2),
-                Completion::Place {
-                    owner: OwnerId(1),
-                    through: 64,
-                    blocks: vec![(0, 0, vec![page(0)])],
-                }
-            )
         );
         submit(
             &mut pair,
-            4,
+            3,
             Request::Commit {
                 owner: OwnerId(1),
                 class: 0,
@@ -1087,21 +1035,16 @@ mod tests {
                 after: vec![(GroupId(0), 2)],
             },
         );
-        // The owner's next page is asked, and the question left unanswered.
-        submit(
-            &mut pair,
-            5,
-            Request::Grow {
-                group: GroupId(0),
-                stamp: 2,
-                items: vec![(OwnerId(1), 128)],
-            },
+        assert_eq!(
+            completion(&mut pair),
+            (RequestId(1), Completion::Attached { slot: 1 })
         );
-        let (second, held) = asked(&mut pair);
-        assert_eq!(held, None);
+        assert!(matches!(
+            completion(&mut pair),
+            (RequestId(2), Completion::Allocated { .. })
+        ));
 
-        // The exec: the question stays unanswered and the commit waits for batch 2, in the pool
-        // the state carries.
+        // The exec: the commit waits for batch 2 in the pool the state carries.
         control.ask_exec(None);
         let (server, settings) = thread.join().unwrap().unwrap();
         let handoff = server.freeze(settings, lock.hand_over()).unwrap();
@@ -1110,62 +1053,24 @@ mod tests {
         let control = Arc::new(Control::new().unwrap());
         let thread = running(server, Arc::clone(&control));
 
-        // An answer to a question the pool never asked is dropped; the allocator's answer to the
-        // one it asked before the exec places the page.
-        submit(&mut pair, 6, answer(second + 1_000, 128));
-        submit(&mut pair, 7, answer(second, 64));
-        assert_eq!(
-            completion(&mut pair),
-            (
-                RequestId(5),
-                Completion::Place {
-                    owner: OwnerId(1),
-                    through: 128,
-                    blocks: vec![(0, 1, vec![page(64)])],
-                }
-            )
-        );
-
         // The workers complete batch 2 after the exec, and submit more.
         pair.register(completed).store(2, Ordering::Release);
         pair.notify_registers();
-        assert_eq!(completion(&mut pair), (RequestId(4), Completion::Committed));
-        // At the step's end the allocator is asked for the moves it wants on its own; it wants
-        // none.
-        let (number, migrate) = completion(&mut pair);
-        let Completion::Ask {
-            question,
-            migrate: true,
-            demands,
-            held: None,
-        } = migrate
-        else {
-            panic!("the pool asked {migrate:?}");
-        };
-        assert_eq!((number, demands.len()), (RequestId(0), 0));
-        submit(
-            &mut pair,
-            8,
-            Request::Answer {
-                question,
-                offsets: Vec::new(),
-                moves: Vec::new(),
-            },
-        );
-        submit(&mut pair, 9, Request::List);
+        assert_eq!(completion(&mut pair), (RequestId(3), Completion::Committed));
+        submit(&mut pair, 4, Request::List);
         let listing = Completion::Listing {
             keys: vec![(Key([7; 32]), 0, 64, 0b001, 0b01, 0)],
         };
-        assert_eq!(completion(&mut pair), (RequestId(9), listing));
+        assert_eq!(completion(&mut pair), (RequestId(4), listing));
         submit(
             &mut pair,
-            10,
+            5,
             Request::Detach {
                 owner: OwnerId(1),
                 after: Vec::new(),
             },
         );
-        assert_eq!(completion(&mut pair), (RequestId(10), Completion::Done));
+        assert_eq!(completion(&mut pair), (RequestId(5), Completion::Done));
         let listing = engine.list().unwrap();
         let groups = listing.buffer_pools.iter().flat_map(|pool| &pool.groups);
         assert_eq!(groups.map(|group| group.completed).collect::<Vec<_>>(), [2]);

@@ -21,42 +21,14 @@ use super::trace::{
     HOLD, HOLDINGS, IMAGE, Input, LOST, OPEN, PUBLISH, RELEASE_BORROWS, RELEASE_HOLDS, REQUEST,
     REVOKED, ROLL_BACK, START, TICK, Task, WITHDRAW,
 };
-use super::outstanding::Outstanding;
 use super::{BufferPool, ClientId, QueueId, Revoke};
-use evoserve_core::Machine;
 pub(crate) use evoserve_core::buffer_pool::model::{SessionNames, joined, stated_request};
-
-/// What the buffer pool's thread holds for a pool between its inputs, as a replay holds it:
-/// the revocations the pool asked and no input answered yet, the tokens of what it asked its
-/// queue pairs' allocators ([`Outstanding`]), and the completions under request number 0 that
-/// stated them, in order, until the replay takes them.
-#[derive(Default)]
-pub(crate) struct Held {
-    pub(crate) revoking: Vec<Revoke>,
-    pub(crate) outstanding: Outstanding,
-    pub(crate) asked: VecDeque<(QueueId, Completion)>,
-}
-
-impl Held {
-    /// Takes what the pool asked its allocators as the thread takes it: each token held, each
-    /// completion that states one kept in order.
-    fn take_asked(&mut self, pool: &mut BufferPool) {
-        while let Some(output) = pool.next_asked() {
-            if let Ok(stated) = self.outstanding.take(output) {
-                self.asked.push_back(stated);
-            }
-        }
-    }
-}
 
 /// Acts on an input as the buffer pool's thread does: the replay's pool and
 /// the enumeration's are driven by the same inputs the thread records. An
 /// unreadable request is responded to by the thread and changes nothing. The revocations the
-/// pool asked and that no input answered yet wait in `held`: an answer is made from the
-/// revocation it answers, as the server makes it. So do the tokens of what the pool asked its
-/// allocators, taken after every input: a reply consumes the token it names, and one that names
-/// none changes nothing; a session that closes leaves its questions unanswered and ends its
-/// moves unfinished.
+/// pool asked and that no input answered yet wait in `revoking`: an answer is made from the
+/// revocation it answers, as the server makes it.
 ///
 /// Returns the pool's response to an input that has one (an `Open`, a grant, a
 /// withdrawal): admitted, or refused and why, having changed nothing.
@@ -66,47 +38,22 @@ impl Held {
 /// Fails on an image that is not one, and on an answer to a revocation the pool did not ask.
 pub(crate) fn apply(
     pool: &mut BufferPool,
-    held: &mut Held,
+    revoking: &mut Vec<Revoke>,
     input: &Input,
 ) -> Result<Option<Result<(), String>>, String> {
-    let response = act(pool, held, input)?;
-    held.take_asked(pool);
-    Ok(response)
-}
-
-fn act(
-    pool: &mut BufferPool,
-    held: &mut Held,
-    input: &Input,
-) -> Result<Option<Result<(), String>>, String> {
-    let revoking = &mut held.revoking;
     match input {
         Input::Image(image) => {
-            let (restored, outstanding) =
-                super::serde_image::from_slice(image).map_err(|error| error.to_string())?;
-            *pool = restored;
-            held.outstanding = Outstanding::default();
-            held.outstanding.resume(outstanding);
+            *pool = super::serde_image::from_slice(image).map_err(|error| error.to_string())?;
         }
         Input::Open(client, open, _) => {
             return Ok(Some(pool.admit(*client, open).map(|_| ())));
         }
-        Input::Close(client) => {
-            pool.end(*client);
-            held.take_asked(pool);
-            for ended in held.outstanding.close(*client) {
-                Machine::take(pool, ended);
+        Input::Close(client) => pool.end(*client),
+        Input::Request(queue, record) => {
+            if let Ok((id, request)) = Request::decode(record) {
+                pool.take(*queue, id, request);
             }
         }
-        Input::Request(queue, record) => match Request::decode(record) {
-            Ok((_, request)) if Outstanding::replies(&request) => {
-                if let Some(reply) = held.outstanding.reply(*queue, request) {
-                    Machine::take(pool, reply);
-                }
-            }
-            Ok((id, request)) => pool.take(*queue, id, request),
-            Err(_) => {}
-        },
         Input::Completed(client, group, value) => pool.advance(*client, *group, *value),
         Input::Tick(now) => {
             pool.tick(*now);
@@ -234,19 +181,12 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         records.push((at, input));
     }
     let completions = read(&inputs.with_extension("completions"))?;
-    // The completions of requests, and apart from them those under request number 0, which
-    // state what the pool asked its allocators: the thread takes each kind in its own order.
     let mut recorded = VecDeque::new();
-    let mut recorded_asked = VecDeque::new();
     for (at, kind, mut body) in frames(&completions)? {
         if kind != COMPLETION {
             return Err(format!("the completion at byte {at} is of the kind {kind}"));
         }
-        let queue = queue(&mut body)?;
-        match storage::runtime::number(body) {
-            Some(RequestId(0)) => recorded_asked.push_back((at, queue, body.to_vec())),
-            _ => recorded.push_back((at, queue, body.to_vec())),
-        }
+        recorded.push_back((at, queue(&mut body)?, body.to_vec()));
     }
 
     // An attach is written alike in every version, so this build's reads
@@ -262,7 +202,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
     }
 
     let mut pool = BufferPool::new((0, 0));
-    let mut held = Held::default();
+    let mut revoking = Vec::new();
     let mut granted = Grants::default();
     let mut names = SessionNames::default();
     let mut started = VecDeque::new();
@@ -301,7 +241,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         // The input as the pool it acts on names it: a closing session's
         // epoch is named before it closes.
         let text = stated_input(&pool, &names, input);
-        let response = apply(&mut pool, &mut held, input)
+        let response = apply(&mut pool, &mut revoking, input)
             .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
         // The replay's pool responds to an `Open`, a grant and a withdrawal as the run's did.
         if let (Some(ran), Some(replayed)) = (recorded_response(input), &response)
@@ -344,21 +284,6 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
                 None => {}
             }
         }
-        while let Some((queue, completion)) = held.asked.pop_front() {
-            let mut record = Vec::new();
-            completion.encode(RequestId(0), &mut record);
-            match recorded_asked.pop_front() {
-                Some((_, ran, ran_record)) if ran == queue && ran_record == record => {}
-                Some((_, ran, ran_record)) => {
-                    return Err(format!(
-                        "after {}: the run asked {} on queue pair {ran:?}, the replay {completion:?} on {queue:?}",
-                        named(&pool, &names),
-                        shown(&ran_record)
-                    ));
-                }
-                None => {}
-            }
-        }
         while let Some(task) = pool.next_started() {
             started.push_back(task);
         }
@@ -383,7 +308,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
             pool.replay_classes(&names)
         ))?;
     }
-    if let Some((at, queue, record)) = recorded.pop_front().or_else(|| recorded_asked.pop_front()) {
+    if let Some((at, queue, record)) = recorded.pop_front() {
         return Err(format!(
             "the run completed {} on queue pair {queue:?} (byte {at} of its completions), and the replay did not",
             shown(&record)

@@ -1,15 +1,13 @@
-//! The allocator packages over the core's buffer pool: the shifting workload of the comparison
-//! with SGLang's unified memory replayed for Qwen3.6-35B-A3B on one GPU through the pool's arena
-//! ledger, which asks the allocator every question and checks its every answer, each allocator
-//! called natively with its base functions served by `evoserve_testing::Base`. Each replay
-//! reproduces the published measures of its workload, every model's pages are placed with either
-//! allocator with no offset refused, and the indexed `slab` answers every call
-//! as the scanning rule it implements does.
+//! The allocator packages over the core's checks of one arena: the shifting workload of the
+//! comparison with SGLang's unified memory replayed for Qwen3.6-35B-A3B on one GPU, each
+//! allocator called natively with its base functions served by `evoserve_testing::Base`. Each
+//! replay reproduces the published measures of its workload, and the indexed `slab` answers
+//! every call as the scanning rule it implements does.
 
 #![cfg(test)]
 
+mod arena;
 mod fuel;
-mod models;
 mod replay;
 mod scan;
 mod trace;
