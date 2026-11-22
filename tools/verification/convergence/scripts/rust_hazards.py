@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Rust-side hazard verification runner for the `convergence` model.
 
-Covers ALL 14 hazards (15 rows) listed in `tools/verification/convergence/scripts/suite.sh`:
+Covers all 17 hazards (18 rows) listed in `tools/verification/convergence/scripts/suite.sh`:
 
   Updater core hazards (directly mutating shipped `core/src/updater/`):
     - `MC_Generation EarlyRolledBack` -> `NoNewAfterRollback`
     - `MC_Epoch      EarlyRolledBack` -> `NoNewAfterRollback`
     - `MC_Epoch      RetireEarly`     -> `Holding|Faithful`
+    - `MC_Unproven   ReclaimUnproven` -> `Holding|Faithful`
+    - `MC_Recovery   RetainUnproven`  -> `Holding|Faithful`
+    - `MC_Recovery   ServeUnstarted`  -> `RoutedStarted`
 
   Revisions hazards (real filesystem revision state directory + verbatim shipped
   guard verification in `backends/daemon/src/package/revision.rs` & `node/serve.rs`):
@@ -29,7 +32,9 @@ Covers ALL 14 hazards (15 rows) listed in `tools/verification/convergence/script
 
 Compiles ONLY `collections`, `machine`, and `updater` from shipped `core/src/`
 via `rustc --edition=2024 -C panic=abort` against cached Verus rlibs.
-Unmutated baseline MUST pass (exit 0); EVERY hazard MUST fail reporting
+The harness (`harness.rs`) ends each effect the machine asks for as the input its consumption
+makes (`stop.exited(now)`, `stop.unknown(reason, now)`, `command.undelivered(reason, now)`, ...).
+The unmutated baseline must pass (exit 0); every hazard must fail reporting
 `VIOLATED:<expected_prop>` matching `suite.sh`.
 """
 
@@ -113,10 +118,9 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         shipped_guards=(
             VerbatimGuard(
                 rel_path="backends/engine/src/process/generation/mod.rs",
-                snippet="""    for chunk in order.chunks(SWITCHED_TOGETHER) {
-        let keys = chunk.to_vec();
-        ended(vec![route.ready(generation, Some(keys.clone()))], &what)?;
-        ended(vec![route.switch_buckets(generation, keys)], &what)?;
+                snippet="""    for group in groups.drain(..before) {
+        ended(vec![route.ready(generation, Some(group.clone()))], &what)?;
+        ended(vec![route.switch_buckets(generation, group)], &what)?;
     }""",
             ),
             VerbatimGuard(
@@ -187,7 +191,11 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
             VerbatimGuard(
                 rel_path="backends/engine/src/runner/graphs/update.rs",
                 snippet="""        let kept = std::mem::replace(&mut state.serving, next);
-        state.update = Update::Trial { kept };""",
+        state.update = Update::Trial {
+            kept,
+            held,
+            pending,
+        };""",
             ),
         ),
         mutations=(
@@ -318,7 +326,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
             let early_epoch = match &self.active {
                 Some(u) => match &u.form {
                     ActiveForm::Epoch(t) => Some(t.plan.epoch),
-                    ActiveForm::Generation => None,
+                    _ => None,
                 },
                 None => None,
             };
@@ -428,6 +436,9 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
                 .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
                 .map(|_| {
                     snapshot.store(Arc::new(tuning));
+                    for inbox in &schedulers {
+                        let _ = inbox.send(Message::Retune);
+                    }
                     None
                 })""",
             ),
@@ -499,8 +510,8 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         shipped_guards=(
             VerbatimGuard(
                 rel_path="backends/daemon/src/node/serve.rs",
-                snippet="""                match leader.update_phase(id) {
-                    Some(Phase::Committed) => break Ok(()),
+                snippet="""                        break Ok(());
+                    }
                     Some(Phase::RolledBack | Phase::Abandoned) | None => {""",
             ),
         ),
@@ -536,6 +547,75 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
                 target="harness",
                 old="        let start_rev = self.current();",
                 new="        let start_rev = self.numbers().last().copied();",
+            ),
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # Ends without proof and failed starts (`core/src/updater/`, 3 rows)
+    # ------------------------------------------------------------------
+    ConvergenceHazard(
+        config="MC_Unproven",
+        name="ReclaimUnproven",
+        expected_prop="Holding|Faithful",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/transitions.rs",
+                snippet="""        let awaiting = match &self.active {
+            Some(u) => Self::unproven(u, stopped.as_slice()),""",
+            ),
+            VerbatimGuard(
+                rel_path="core/src/updater/transitions.rs",
+                snippet="            Some(u) => Self::unproven_epochs(u, stopped.as_slice()),",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/transitions.rs",
+                old="""        let awaiting = match &self.active {
+            Some(u) => Self::unproven(u, stopped.as_slice()),""",
+                new="""        let awaiting = match &self.active {
+            Some(u) => Vec::new(),""",
+            ),
+            SourceMutation(
+                target="core:updater/transitions.rs",
+                old="            Some(u) => Self::unproven_epochs(u, stopped.as_slice()),",
+                new="            Some(u) => Vec::new(),",
+            ),
+        ),
+    ),
+    ConvergenceHazard(
+        config="MC_Recovery",
+        name="RetainUnproven",
+        expected_prop="Holding|Faithful",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/transitions.rs",
+                snippet="            if retention.unproven.len() > 0 {",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/transitions.rs",
+                old="            if retention.unproven.len() > 0 {",
+                new="            if false && retention.unproven.len() > 0 {",
+            ),
+        ),
+    ),
+    ConvergenceHazard(
+        config="MC_Recovery",
+        name="ServeUnstarted",
+        expected_prop="RoutedStarted",
+        shipped_guards=(
+            VerbatimGuard(
+                rel_path="core/src/updater/transitions.rs",
+                snippet="                    r.started.len() > 0,",
+            ),
+        ),
+        mutations=(
+            SourceMutation(
+                target="core:updater/transitions.rs",
+                old="                    r.started.len() > 0,",
+                new="                    true,",
             ),
         ),
     ),
@@ -717,7 +797,7 @@ def run_case(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Run all 14 Rust-side hazards (15 rows) for the convergence model."
+        description="Run all 17 Rust-side hazards (18 rows) for the convergence model."
     )
     ap.add_argument("--deps-dir", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=8)
