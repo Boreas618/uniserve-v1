@@ -5,9 +5,11 @@
 // - `evoserve_mtp_prepare`: builds entry-pass `next_ids`, `entry_slots`, `last_idx`,
 //   `chain_offsets`, `chain_queries`, AND precomputes all `drafts - 1` chained steps'
 //   rotary positions, visible KV lengths, and MTP KV write slots in one launch. The entry at a
-//   position embeds the token after it: the row's next input id inside its span, at its last
-//   position the token the base states after it (`following`, the prompt's next token after a
-//   chunk that does not end the prompt) or else the token the step chose.
+//   position embeds the token after it: the step's `following` token where the base states one
+//   (the next staged token of a prompt chunk, or the prompt token after a chunk that does not
+//   end the prompt), else the token the step chose after that position (a row continued from
+//   the device, a prompt's last token). The chain writes the `drafts - 1` positions after the
+//   row's last standing position, which the drafter's context declares ahead of the commit.
 // - `evoserve_mtp_pack_proposal`: packs up to 4 draft token vectors (`[rows] u32`) into
 //   `Proposal { tokens: [rows, drafts] u32, parents: [rows, drafts] i32 }` in one launch.
 
@@ -56,11 +58,49 @@ __device__ __forceinline__ uint32_t resolve_slot(
   return static_cast<uint32_t>(static_cast<int64_t>(unit) * page + off);
 }
 
+// The logits row of token `token` among the step's `count` logits rows, or -1 when the step
+// chooses no token after it. `logits` holds the sampling rows' token indices in increasing order,
+// then the shape's padding rows, which repeat an index no greater than the last real one (0 by
+// default): the real rows are the longest strictly increasing prefix, found by bisection.
+__device__ __forceinline__ int32_t logits_row(
+    const uint32_t* __restrict__ logits,
+    int32_t count,
+    uint32_t token) {
+  int32_t real = (count > 0) ? 1 : 0;
+  int32_t past = count;
+  while (real < past) {
+    const int32_t middle = (real + past) >> 1;
+    if (logits[middle] > logits[middle - 1]) {
+      real = middle + 1;
+    } else {
+      past = middle;
+    }
+  }
+
+  int32_t low = 0;
+  int32_t high = real;
+  while (low < high) {
+    const int32_t middle = (low + high) >> 1;
+    if (logits[middle] < token) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return (low < real && logits[low] == token) ? low : -1;
+}
+
 }  // namespace
 
 // Grid: `(rows, 1, 1)`, Block: `(128, 1, 1)` (4 warps).
+//
+// `following[t]` is the token after token `t` where the base states it, `kNoSlot` where the step
+// chooses it. The step's choice after token `t` is `chosen[t]` in a verification (`is_verify`:
+// the committed token after each position, every token a logits row), and otherwise `chosen[l]`
+// for the logits row `l` of token `t` (`logits`, `logits_count` rows). A row's tokens past its
+// queries (`queries[row]`, the tokens it writes) are padding of a strided layout: they write no
+// entry and never stand.
 extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
-    const uint32_t* __restrict__ ids,
     const int32_t* __restrict__ positions,
     const uint32_t* __restrict__ offsets,
     const uint32_t* __restrict__ lengths,
@@ -68,6 +108,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
     const uint32_t* __restrict__ tables,
     const uint32_t* __restrict__ writable,
     const uint32_t* __restrict__ chosen,
+    const uint32_t* __restrict__ logits,
     const uint32_t* __restrict__ commit,
     const uint32_t* __restrict__ following,
     uint32_t* __restrict__ next_ids,
@@ -85,7 +126,8 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
     int32_t page,
     int32_t pos_axes,
     int32_t drafts,
-    int32_t is_verify) {
+    int32_t is_verify,
+    int32_t logits_count) {
   const uint32_t vocab_cap = static_cast<uint32_t>(vocab_cap_i32);
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= rows) {
@@ -119,6 +161,18 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
 
   __shared__ int32_t s_max[4];
 
+  // The token after token `pos`, clamped into the vocabulary: the stated following token, else
+  // the step's choice after it, else id 0 (a token the step chooses nothing after: padding).
+  const auto after = [&](int32_t pos) -> uint32_t {
+    uint32_t token = following[pos];
+    if (token == kNoSlot) {
+      const int32_t chosen_row =
+          (is_verify != 0) ? pos : logits_row(logits, logits_count, static_cast<uint32_t>(pos));
+      token = (chosen_row >= 0) ? chosen[chosen_row] : 0u;
+    }
+    return (token > vocab_cap) ? vocab_cap : token;
+  };
+
   int32_t last_tok = 0;
   int32_t last_kv = 0;
 
@@ -126,15 +180,9 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
     int32_t local_max = 0;
     for (int32_t j = tid; j < count; j += 128) {
       const int32_t pos = start + j;
-      const uint32_t c = commit[pos];
-      uint32_t comm = chosen[pos];
-      if (comm > vocab_cap) {
-        comm = vocab_cap;
-      }
-      const bool stands = (c != 0u);
-      const bool write_this = is_real && stands && (j < q);
-      const uint32_t slot = resolve_slot(table, row_writable, kv_start + j, page, max_pages, write_this);
-      next_ids[pos] = is_real ? comm : 0u;
+      const bool stands = (commit[pos] != 0u) && (j < q);
+      const uint32_t slot = resolve_slot(table, row_writable, kv_start + j, page, max_pages, is_real && stands);
+      next_ids[pos] = is_real ? after(pos) : 0u;
       entry_slots[pos] = slot;
       if (stands && j > local_max) {
         local_max = j;
@@ -155,28 +203,17 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
       last_kv = is_real ? (kv_start + best) : 0;
     }
   } else {
-    // The token after the row's span: the one the base states after its last token (a
-    // prompt's next token after a chunk that does not end the prompt), else the one the step
-    // chose for the row.
-    const uint32_t row_next = (count > 0) ? following[start + count - 1] : kNoSlot;
-    uint32_t row_after = (row_next != kNoSlot) ? row_next : chosen[row];
-    if (row_after > vocab_cap) {
-      row_after = vocab_cap;
-    }
+    // Every position the row writes stands, so its last written token is its last standing one.
+    const int32_t written = (count < q) ? count : q;
     for (int32_t j = tid; j < count; j += 128) {
       const int32_t pos = start + j;
-      const bool is_last = (j == count - 1);
-      uint32_t nxt = is_last ? row_after : ids[pos + 1];
-      if (nxt > vocab_cap) {
-        nxt = vocab_cap;
-      }
-      const uint32_t slot = resolve_slot(table, row_writable, kv_start + j, page, max_pages, is_real);
-      next_ids[pos] = is_real ? nxt : 0u;
+      const uint32_t slot = resolve_slot(table, row_writable, kv_start + j, page, max_pages, is_real && j < q);
+      next_ids[pos] = is_real ? after(pos) : 0u;
       entry_slots[pos] = slot;
     }
     if (tid == 0) {
-      last_tok = is_real ? (end - 1) : 0;
-      last_kv = is_real ? (seq_len - 1) : 0;
+      last_tok = is_real ? (start + written - 1) : 0;
+      last_kv = is_real ? (kv_start + written - 1) : 0;
     }
   }
 
