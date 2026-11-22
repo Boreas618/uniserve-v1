@@ -77,7 +77,7 @@ pub fn limits(settings: &ServerSettings) -> (u64, u64) {
 #[cfg(test)]
 mod image_tests {
     use super::*;
-    use storage::runtime::{Completion, GroupId, Lender, OwnerId, Request, RequestId, Medium, TransportCode};
+    use storage::runtime::{Completion, Context, GroupId, Lender, OwnerId, Request, RequestId, Medium, TransportCode};
 
     fn roundtrip_pool() -> BufferPool {
         let mut pool = BufferPool::new((1_000, 1_000));
@@ -94,8 +94,15 @@ mod image_tests {
         pool.open_region("host", Medium::Host, 3, (64, 64), 0, 4, 8);
         pool.open_region("latents", Medium::Host, 4, (64, 64), 0, 4, 8);
         let classes = vec![
-            Class { units: 1, host: Some((3, 1)), tensors: [1; 32], encoding: [0; 32] },
-            Class { units: 0, host: Some((4, 0)), tensors: [2; 32], encoding: [0; 32] },
+            Class {
+                units: 1,
+                host: Some((3, 1)),
+                tensors: [1; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 1 }),
+                pages: vec![(64, 64)],
+            },
+            Class { units: 0, host: Some((4, 0)), tensors: [2; 32], encoding: [0; 32], context: None, pages: Vec::new() },
         ];
         let g0 = Group::new(0, 1, vec![vec![0], Vec::new()]).with_parts(vec![Memories::one(2), Memories::one(2)]);
         let g1 = Group::new(1, 2, vec![vec![0], Vec::new()]).with_parts(vec![Memories::one(2), Memories::one(2)]);
@@ -108,7 +115,7 @@ mod image_tests {
         let mut pool = roundtrip_pool();
         let q = (1, 0);
         pool.take(q, RequestId(1), Request::Attach { owner: OwnerId(1), group: GroupId(0) });
-        pool.take(q, RequestId(2), Request::Allocate { owner: OwnerId(1), class: 0, at: 0, count: 1, units: 0 });
+        pool.take(q, RequestId(2), Request::Grow { group: GroupId(0), stamp: 1, items: vec![(OwnerId(1), 1)] });
         pool.take(q, RequestId(3), Request::Lend { owner: OwnerId(1), lease: 1_000, after: Vec::new() });
         pool.take(q, RequestId(4), Request::Attach { owner: OwnerId(2), group: GroupId(1) });
         pool.take(

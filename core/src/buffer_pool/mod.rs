@@ -8,10 +8,11 @@
 //! so a handler is one atomic step, and what is not atomic is three steps:
 //! taken, due, finished ([`Deferred`], [`Copy`]).
 //!
-//! Every live block lives in a Verus-verified arena (`blocks: Vec<Option<Block>>`,
+//! Every live block lives in a Verus-verified table (`blocks: Vec<Option<Block>>`,
 //! addressed by `BlockId = usize` with explicit reference count `refs: u32`).
-//! [`BufferPool::reclaim`] is the only code that returns runs to a region: it
-//! requires the last reference (`refs == 1`).
+//! [`BufferPool::reclaim`] is the only code that returns a block's memory, on its last
+//! reference (`refs == 1`): a block of a class of the model's contexts gives its pages back to
+//! the arena ledger that placed them ([`pages`]), any other block its runs to its region.
 //!
 //! The rules R1 to R11 of the design are guards of this module; each is
 //! marked where it stands. The design model is `tools/verification/buffer-pool`,
@@ -26,6 +27,7 @@ mod lends;
 mod machine;
 #[cfg(any(test, feature = "verification"))]
 pub mod model;
+mod pages;
 mod region;
 mod sessions;
 pub mod spec;
@@ -34,6 +36,7 @@ mod tasks;
 mod util;
 
 pub use machine::{Input, Output, PoolView, SpanEvent};
+pub use pages::{Allocate, Answer, Migrate, Move};
 
 use std::time::Duration;
 use vstd::prelude::*;
@@ -41,7 +44,8 @@ use vstd::prelude::*;
 use crate::collections::{DenseMap, FifoQueue};
 use crate::key::Key;
 use crate::storage::{
-    Cause, Completion, GroupId, Groups, Medium, OwnerId, Request, RequestId, Segments, Stamps,
+    Cause, Completion, GroupId, Groups, Medium, OwnerId, Page, Request, RequestId, Segments,
+    Stamps,
 };
 
 pub use image::FORMATS;
@@ -50,13 +54,10 @@ pub use lends::{ImportWork, LentBlocks, NamedRun, REVOKING, Revoke, Revoked};
 /// its host region by the pool's number of that region.
 pub use crate::storage::Class;
 
+use arena::Arenas;
+use pages::{Paged, Placing};
 use region::{Region, Run};
-use util::{
-    Queue, clone_stamps, clone_vec_u8, clone_vec_usize, contains_usize, group_bit,
-    insert_sorted_unique_key, key_eq, lookup_place_sorted, sat_add_u32, sat_add_u64,
-    sort_and_dedup_place,
-    sort_dedup_keys, sort_listing_entries,
-};
+use util::{Queue, clone_stamps, clone_vec_usize, group_bit, sat_add_u32};
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
 #[cfg(verus_keep_ghost)]
@@ -269,47 +270,25 @@ impl Validity {
     }
 }
 
-/// The capacity word of their regions a block's units count in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Capacity {
-    /// Private, held as a shared block by more than its entry, or free.
-    Nothing,
-    /// Shared under the key and held by nothing but its entry:
-    /// `evictable`, and `available` to the queue pairs whose order names
-    /// the key.
-    Evictable(Key),
-    /// Retired: `retiring`.
-    Retired,
-}
-
-/// Equality check for [`Capacity`].
-pub(crate) fn capacity_eq(a: Capacity, b: Capacity) -> bool {
-    match (a, b) {
-        (Capacity::Nothing, Capacity::Nothing) => true,
-        (Capacity::Retired, Capacity::Retired) => true,
-        (Capacity::Evictable(ka), Capacity::Evictable(kb)) => key_eq(&ka, &kb),
-        _ => false,
-    }
-}
-
-/// A block's memory: one run for a KV block, an encoder output or a
-/// trajectory; one run per backing rank of a product, and one more in each
-/// memory a `Replicate` brought it to.
+/// A block's memory: the pages of a block of a class of the model's contexts, in the arena of
+/// its group ([`Paged`]); otherwise runs of units: one run for an encoder output, a trajectory or
+/// a host copy, one run per backing rank of a product, and one more in each memory a `Replicate`
+/// brought it to.
 pub struct Block {
     /// The session class it is a block of; `None` for a slot row.
     pub(crate) class: Option<u8>,
     /// The runs, the first the one it was allocated with: a cached block is
-    /// found in its entry by the region of its first run.
+    /// found in its entry by the region of its first run. None for a paged block.
     pub(crate) runs: Vec<Run>,
+    /// Its pages, for a block of a class of the model's contexts.
+    pub(crate) paged: Option<Paged>,
     /// The memories that hold the block's content, a bit each.
     pub(crate) valid: Validity,
     /// The key it is cached under, while an entry of the cache holds it.
     pub(crate) cached: Option<Key>,
     /// The references that make it private (§8).
     pub(crate) owned: u32,
-    /// What its units are counted as now.
-    pub(crate) counted: Capacity,
-    /// Total active holder references to this arena block (`>= 1` while live).
+    /// Total active holder references to this block (`>= 1` while live).
     pub(crate) refs: u32,
 }
 
@@ -344,28 +323,34 @@ impl Block {
         ensures
             res.class == class,
             res.runs@ == runs@,
+            res.paged.is_none(),
             res.valid == valid,
             res.cached.is_none(),
             res.owned == owned,
-            res.counted == Capacity::Nothing,
             res.refs == refs,
     {
         Self {
             class,
             runs,
+            paged: None,
             valid,
             cached: None,
             owned,
-            counted: Capacity::Nothing,
             refs,
         }
     }
 
+    /// The region it lies in: its arena's for a paged block, its first run's otherwise.
     pub(crate) fn region(&self) -> u8 {
-        if self.runs.len() > 0 {
-            self.runs[0].region()
-        } else {
-            0
+        match &self.paged {
+            Some(paged) => paged.arena,
+            None => {
+                if self.runs.len() > 0 {
+                    self.runs[0].region()
+                } else {
+                    0
+                }
+            }
         }
     }
 
@@ -383,22 +368,14 @@ impl Block {
         total
     }
 
-    pub(crate) fn stated(&self) -> Vec<crate::storage::Run> {
-        let mut out: Vec<crate::storage::Run> = Vec::with_capacity(self.runs.len());
-        let mut i: usize = 0;
-        while i < self.runs.len()
-            invariant
-                0 <= i <= self.runs@.len(),
-            decreases self.runs@.len() - i,
-        {
-            out.push(self.runs[i].stated());
-            i = i + 1;
-        }
-        out
-    }
 
+    /// The regions the block holds bytes in: a paged block's arena first, then the region of
+    /// each run.
     pub(crate) fn regions(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::with_capacity(self.runs.len());
+        let mut out: Vec<u8> = Vec::new();
+        if let Some(paged) = &self.paged {
+            out.push(paged.arena);
+        }
         let mut i: usize = 0;
         while i < self.runs.len()
             invariant
@@ -749,6 +726,7 @@ pub open(crate) spec fn keeps_outputs(pre: BufferPool, post: BufferPool) -> bool
     &&& seq_extends(pre.started.view(), post.started.view())
     &&& seq_extends(pre.stopped.view(), post.stopped.view())
     &&& seq_extends(pre.spans.view(), post.spans.view())
+    &&& seq_extends(pre.asked.view(), post.asked.view())
     &&& post.responses_out.view() == pre.responses_out.view()
 }
 
@@ -815,6 +793,7 @@ pub open(crate) spec fn keeps_outputs_of_others(
     &&& seq_extends(pre.started.view(), post.started.view())
     &&& seq_extends(pre.stopped.view(), post.stopped.view())
     &&& seq_extends(pre.spans.view(), post.spans.view())
+    &&& seq_extends(pre.asked.view(), post.asked.view())
     &&& post.responses_out.view() == pre.responses_out.view()
 }
 
@@ -969,8 +948,6 @@ pub struct BufferPool {
     pub(crate) copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
     /// The tasks whose request is not responded to yet, with the keys done so far.
     pub(crate) responses: DenseMap<(QueueId, RequestId), Vec<Key>>,
-    /// The host copies each prefetch whose request is not responded to yet evicted.
-    pub(crate) evictions: DenseMap<(QueueId, RequestId), Vec<Key>>,
     /// The epoch of each open session.
     pub(crate) sessions: DenseMap<ClientId, u64>,
     /// Per epoch, whether it is on trial; an epoch whose update was rolled back is absent.
@@ -994,118 +971,23 @@ pub struct BufferPool {
     pub(crate) imports: DenseMap<(QueueId, RequestId), lends::Import>,
     /// The blocks of a lend another host's Storage Server borrowed.
     pub(crate) borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
-    /// The blocks whose holders the handler running now changed.
-    pub(crate) touched: Vec<BlockId>,
+
     /// Handoff span lifecycle events produced by the machine for the backend to emit.
     pub(crate) spans: FifoQueue<SpanEvent>,
+    /// Per queue pair that owns arenas, the ledger of its arenas and its allocator's questions.
+    pub(crate) ledgers: DenseMap<QueueId, Arenas>,
+    /// The page sets asked of a ledger and not yet placed or short, by number.
+    pub(crate) placing: DenseMap<u64, Placing>,
+    /// The paged block that holds each place `(arena, offset)` placed for it.
+    pub(crate) places: DenseMap<(u32, u64), u64>,
+    /// The number of the next page set.
+    pub(crate) next_set: usize,
+    /// The allocators' questions, moves, freed places and refusals, for the backend.
+    pub(crate) asked: FifoQueue<Output>,
     /// Control responses queued by the [`crate::Machine`] interface.
     pub(crate) responses_out: FifoQueue<Output>,
     /// The trace id of each import's request.
     pub(crate) traces: DenseMap<(QueueId, RequestId), u64>,
-}
-
-/// Inserts a simulated run `(first, count)` into a sorted disjoint `(u32, u32)` free-run list,
-/// joining adjacent runs and updating `holds` (how many blocks of `size` units fit).
-fn sim_insert_run(runs: &mut Vec<(u32, u32)>, first_in: u32, count_in: u32, size: u32, holds: &mut u64)
-    requires
-        size > 0,
-{
-    if count_in == 0 {
-        return;
-    }
-    let mut first = first_in;
-    let mut count = count_in;
-    // Find insertion position by ascending `first`.
-    let mut pos: usize = 0;
-    while pos < runs.len() && runs[pos].0 < first
-        invariant
-            0 <= pos <= runs@.len(),
-        decreases runs@.len() - pos,
-    {
-        pos = pos + 1;
-    }
-    // Join with following run if adjacent (`first + count == next.0`).
-    if pos < runs.len() && count <= u32::MAX - first && first + count == runs[pos].0 {
-        let next = runs.remove(pos).1;
-        let sub = (next / size) as u64;
-        if *holds >= sub {
-            *holds = *holds - sub;
-        } else {
-            *holds = 0;
-        }
-        count = sat_add_u32(count, next);
-    }
-    // Join with preceding run if adjacent (`prev.0 + prev.1 == first`).
-    if pos > 0 {
-        let (p_first, p_len) = runs[pos - 1];
-        if p_len <= u32::MAX - p_first && p_first + p_len == first {
-            let _ = runs.remove(pos - 1);
-            pos = pos - 1;
-            let sub = (p_len / size) as u64;
-            if *holds >= sub {
-                *holds = *holds - sub;
-            } else {
-                *holds = 0;
-            }
-            first = p_first;
-            count = sat_add_u32(count, p_len);
-        }
-    }
-    runs.insert(pos, (first, count));
-    *holds = sat_add_u64(*holds, (count / size) as u64);
-}
-
-/// Exact simulation of calling `Region::take(size)` in descending `size` order over `runs`.
-fn sim_fits(runs: &[(u32, u32)], sorted_needs: &[(u32, u32)]) -> bool
-    requires
-        forall|k: int| 0 <= k < sorted_needs@.len() ==> sorted_needs@[k].1 > 0,
-{
-    let mut remaining: Vec<u32> = Vec::with_capacity(runs.len());
-    let mut i: usize = 0;
-    while i < runs.len()
-        invariant
-            0 <= i <= runs@.len(),
-        decreases runs@.len() - i,
-    {
-        remaining.push(runs[i].1);
-        i = i + 1;
-    }
-    let mut ni: usize = 0;
-    while ni < sorted_needs.len()
-        invariant
-            0 <= ni <= sorted_needs@.len(),
-            forall|k: int| 0 <= k < sorted_needs@.len() ==> sorted_needs@[k].1 > 0,
-        decreases sorted_needs@.len() - ni,
-    {
-        let blocks = sorted_needs[ni].0;
-        let size = sorted_needs[ni].1;
-        let mut need = blocks;
-        let mut ri: usize = 0;
-        while ri < remaining.len() && need > 0
-            invariant
-                0 <= ri <= remaining@.len(),
-                size > 0,
-            decreases remaining@.len() - ri,
-        {
-            let length = remaining[ri];
-            let cap = length / size;
-            let take = if cap < need { cap } else { need };
-            proof {
-                assert((take as int) * (size as int) <= length as int) by (nonlinear_arith)
-                    requires
-                        size > 0,
-                        take <= length / size;
-            }
-            remaining.set(ri, length - take * size);
-            need = need - take;
-            ri = ri + 1;
-        }
-        if need > 0 {
-            return false;
-        }
-        ni = ni + 1;
-    }
-    true
 }
 
 impl BufferPool {
@@ -1144,7 +1026,6 @@ impl BufferPool {
         &&& self.groups.wf()
         &&& self.copies.wf()
         &&& self.responses.wf()
-        &&& self.evictions.wf()
         &&& self.sessions.wf()
         &&& self.trial.wf()
         &&& self.numbers.wf()
@@ -1158,6 +1039,11 @@ impl BufferPool {
         &&& self.stopped.wf()
         &&& self.spans.wf()
         &&& self.responses_out.wf()
+        &&& self.ledgers.wf()
+        &&& forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) ==> self.ledgers.map_view()[q].wf()
+        &&& self.placing.wf()
+        &&& self.places.wf()
+        &&& self.asked.wf()
     }
 
     /// Concrete safety properties (P3 conservation/disjointness + P7 region capacity identity).
@@ -1212,7 +1098,6 @@ impl BufferPool {
             groups: DenseMap::new(),
             copies: DenseMap::new(),
             responses: DenseMap::new(),
-            evictions: DenseMap::new(),
             sessions: DenseMap::new(),
             trial: DenseMap::new(),
             numbers: DenseMap::new(),
@@ -1225,10 +1110,14 @@ impl BufferPool {
             lends: DenseMap::new(),
             imports: DenseMap::new(),
             borrows: DenseMap::new(),
-            touched: Vec::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
             traces: DenseMap::new(),
+            ledgers: DenseMap::new(),
+            placing: DenseMap::new(),
+            places: DenseMap::new(),
+            next_set: 0,
+            asked: FifoQueue::new(),
         };
         proof {
             res.lemma_new_refines_spec_safety();
@@ -1335,6 +1224,21 @@ impl BufferPool {
         self.spans.pop_front()
     }
 
+    /// The next output the arena ledgers send to the backend, in order: a question for an
+    /// allocator, a move to carry out, freed pages, or a count of refused answers.
+    pub fn next_asked(&mut self) -> Option<Output>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).spec_view() == old(self).spec_view(),
+            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
+    {
+        self.asked.pop_front()
+    }
+
     // -------------------------------------------------------------------------
     // Arena readers & mutators
     // -------------------------------------------------------------------------
@@ -1405,17 +1309,6 @@ impl BufferPool {
         }
     }
 
-    pub(crate) fn block_counted(&self, id: BlockId) -> Capacity {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.counted,
-                None => Capacity::Nothing,
-            }
-        } else {
-            Capacity::Nothing
-        }
-    }
-
     pub(crate) fn block_class(&self, id: BlockId) -> Option<u8> {
         if id < self.blocks.len() {
             match &self.blocks[id] {
@@ -1427,15 +1320,57 @@ impl BufferPool {
         }
     }
 
-    pub(crate) fn block_stated(&self, id: BlockId) -> Vec<crate::storage::Run> {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.stated(),
-                None => Vec::new(),
-            }
+    /// The place of a run of units of its region, as the queue pairs state places: the region's
+    /// number as the arena's, in the bytes of one rank's part of its units.
+    pub(crate) fn run_page(&self, run: Run) -> Page {
+        let part = if (run.region() as usize) < self.regions.len() {
+            self.regions[run.region() as usize].part_bytes
         } else {
-            Vec::new()
+            0
+        };
+        Page {
+            arena: run.region() as u32,
+            offset: util::sat_mul_u64(run.first() as u64, part),
+            bytes: util::sat_mul_u64(run.count() as u64, part),
         }
+    }
+
+    /// A block's places, as the queue pairs state them: a paged block's pages that lie in its
+    /// arena, a block of a region its runs.
+    pub(crate) fn block_stated(&self, id: BlockId) -> Vec<Page> {
+        let mut out: Vec<Page> = Vec::new();
+        if id >= self.blocks.len() {
+            return out;
+        }
+        if let Some(b) = &self.blocks[id] {
+            match &b.paged {
+                Some(paged) => {
+                    let mut i: usize = 0;
+                    while i < paged.pages.len()
+                        invariant
+                            0 <= i <= paged.pages@.len(),
+                        decreases paged.pages@.len() - i,
+                    {
+                        if let crate::storage::Location::Page(p) = paged.pages[i] {
+                            out.push(p);
+                        }
+                        i = i + 1;
+                    }
+                }
+                None => {
+                    let mut i: usize = 0;
+                    while i < b.runs.len()
+                        invariant
+                            0 <= i <= b.runs@.len(),
+                        decreases b.runs@.len() - i,
+                    {
+                        out.push(self.run_page(b.runs[i]));
+                        i = i + 1;
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn block_regions(&self, id: BlockId) -> Vec<u8> {
@@ -1449,64 +1384,31 @@ impl BufferPool {
         }
     }
 
-    pub(crate) fn block_runs_len(&self, id: BlockId) -> usize {
+    /// Whether a block can be committed under a key: a block of a region holds one run, a paged
+    /// block its placed pages and no run a crossing added.
+    pub(crate) fn block_committable(&self, id: BlockId) -> bool {
         if id < self.blocks.len() {
             match &self.blocks[id] {
-                Some(b) => b.runs.len(),
-                None => 0,
+                Some(b) => match &b.paged {
+                    Some(paged) => b.runs.len() == 0 && paged.pages.len() > 0,
+                    None => b.runs.len() == 1,
+                },
+                None => false,
             }
         } else {
-            0
+            false
         }
     }
 
-    pub(crate) fn block_single_run(&self, id: BlockId) -> Option<crate::storage::Run> {
+    pub(crate) fn block_single_run(&self, id: BlockId) -> Option<Page> {
         if id < self.blocks.len() {
             match &self.blocks[id] {
-                Some(b) if b.runs.len() == 1 => Some(b.runs[0].stated()),
+                Some(b) if b.runs.len() == 1 => Some(self.run_page(b.runs[0])),
                 _ => None,
             }
         } else {
             None
         }
-    }
-
-    fn block_lies_past(&self, id: BlockId, region: u8, end: u32) -> bool
-        requires
-            self.inv(),
-    {
-        if id >= self.blocks.len() {
-            return false;
-        }
-        let b = match &self.blocks[id] {
-            Some(b) => b,
-            None => return false,
-        };
-        let mut i: usize = 0;
-        while i < b.runs.len()
-            invariant
-                self.inv(),
-                id < self.blocks@.len(),
-                self.blocks@[id as int].is_some(),
-                b == self.blocks@[id as int].unwrap(),
-                0 <= i <= b.runs@.len(),
-            decreases b.runs@.len() - i,
-        {
-            proof {
-                assert(b.wf(self.regions@));
-                let run = b.runs@[i as int];
-                assert(run.wf(
-                    run.region,
-                    self.regions@[run.region as int].span_spec().0,
-                    self.regions@[run.region as int].span_spec().1,
-                ));
-            }
-            if b.runs[i].region() == region && Region::lies_past(&b.runs[i], end) {
-                return true;
-            }
-            i = i + 1;
-        }
-        false
     }
 
     /// Increments the reference count of a live arena block (saturating at `u32::MAX`).
@@ -1675,112 +1577,6 @@ impl BufferPool {
         }
     }
 
-    /// Sets `counted` of a live arena block without adjusting region words (for `recount`).
-    pub(crate) fn set_block_counted_raw(&mut self, id: BlockId, counted: Capacity)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            same_state(*old(self), *final(self)),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            final(self).groups == old(self).groups,
-    {
-        if id < self.blocks.len() {
-            let mut slot = self.blocks[id].take();
-            if let Some(mut b) = slot {
-                b.counted = counted;
-                slot = Some(b);
-            }
-            self.blocks.set(id, slot);
-            proof {
-                assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
-            }
-        }
-    }
-
-    /// Transitions a live arena block's `counted` capacity classification and updates each
-    /// region's `evictable`, `retiring`, and `installed` counters accordingly.
-    pub(crate) fn set_block_counted(&mut self, id: BlockId, now: Capacity)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            same_state(*old(self), *final(self)),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            final(self).groups == old(self).groups,
-    {
-        if id >= self.blocks.len() {
-            return;
-        }
-        let was = match &self.blocks[id] {
-            Some(b) => b.counted,
-            None => return,
-        };
-        if capacity_eq(was, now) {
-            return;
-        }
-        // Snapshot the `(region, count)` pairs so we can mutate `self.regions` cleanly.
-        let mut run_info: Vec<(u8, u32)> = Vec::new();
-        if let Some(b) = &self.blocks[id] {
-            let mut i: usize = 0;
-            while i < b.runs.len()
-                invariant
-                    0 <= i <= b.runs@.len(),
-                decreases b.runs@.len() - i,
-            {
-                run_info.push((b.runs[i].region(), b.runs[i].count()));
-                i = i + 1;
-            }
-        }
-        let mut ri: usize = 0;
-        while ri < run_info.len()
-            invariant
-                self.inv(),
-                same_state(*old(self), *self),
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.blocks@.len() == old(self).blocks@.len(),
-                self.groups == old(self).groups,
-                0 <= ri <= run_info@.len(),
-            decreases run_info@.len() - ri,
-        {
-            let r_idx = run_info[ri].0 as usize;
-            let u = run_info[ri].1;
-            if r_idx < self.regions.len() {
-                match was {
-                    Capacity::Evictable(key) => {
-                        self.regions[r_idx].count_evictable(&key, u, false);
-                    }
-                    Capacity::Retired => {
-                        self.regions[r_idx].count_retiring(u, false);
-                    }
-                    Capacity::Nothing => {}
-                }
-                match now {
-                    Capacity::Evictable(key) => {
-                        self.regions[r_idx].count_evictable(&key, u, true);
-                    }
-                    Capacity::Retired => {
-                        self.regions[r_idx].count_retiring(u, true);
-                    }
-                    Capacity::Nothing => {}
-                }
-                proof {
-                    assert(regions_state(self.regions@) =~= regions_state(old(self).regions@));
-                }
-            }
-            ri = ri + 1;
-        }
-        self.set_block_counted_raw(id, now);
-    }
-
     /// Allocates a free slot in `self.blocks` (reusing `self.free_blocks` when possible)
     /// and stores `block` into it.
     fn insert_arena_block(&mut self, block: Block) -> (id: BlockId)
@@ -1906,28 +1702,6 @@ impl BufferPool {
                 id
             }
         }
-    }
-
-    /// Allocates an arena block with no runs yet (used by multi-region `allocate`).
-    pub(crate) fn alloc_empty_block(
-        &mut self,
-        class: Option<u8>,
-        valid: Validity,
-        owned: u32,
-    ) -> (id: BlockId)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            id < final(self).blocks@.len(),
-            final(self).blocks@[id as int].is_some(),
-    {
-        let block = Block::new(class, Vec::new(), valid, owned, 1);
-        self.insert_arena_block(block)
     }
 
     /// Takes `size` contiguous units from `region` and allocates a new block in the arena.
@@ -2211,11 +1985,9 @@ impl BufferPool {
         };
         if refs > 1 {
             self.set_block_refs(id, refs - 1);
-            self.touch(id);
             return;
         }
-        // Last reference: drop its capacity counts before freeing its runs.
-        self.uncount(id);
+        // Last reference: its runs go back to their regions, its pages to their ledger.
         let ghost pre_blocks = self.blocks@;
         let mut taken: Option<Block> = None;
         self.blocks.set_and_swap(id, &mut taken);
@@ -2225,6 +1997,7 @@ impl BufferPool {
             None => return,
         };
         let is_row = block.class.is_none();
+        let paged = block.paged;
         let runs = block.runs;
         let mut i: usize = 0;
         while i < runs.len()
@@ -2319,6 +2092,25 @@ impl BufferPool {
             }
             i = i + 1;
         }
+        self.release_pages(paged);
+    }
+
+    /// A paged block of class `class`, valid in `valid`, whose pages `paged` names: held by the
+    /// owner's table and by its placement (`refs == 2`), private to the owner.
+    pub(crate) fn alloc_paged_block(&mut self, class: u8, valid: Validity, paged: Paged) -> (id: BlockId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            id < final(self).blocks@.len(),
+    {
+        let mut block = Block::new(Some(class), Vec::new(), valid, 1, 2);
+        block.paged = Some(paged);
+        self.insert_arena_block(block)
     }
 
     /// Disowns an owner's slot and all private table entries, returning all its block ids
@@ -2458,7 +2250,7 @@ impl BufferPool {
     }
 
     /// Shrinks `region` to units below `end`, returning freed byte ranges to its space's quota.
-    fn shrink_region_to_quota(&mut self, region: u8, end: u32)
+    pub(crate) fn shrink_region_to_quota(&mut self, region: u8, end: u32)
         requires
             old(self).inv(),
         ensures
@@ -2657,32 +2449,6 @@ impl BufferPool {
             final(self).groups == old(self).groups,
     {
         self.regions[idx].reopen();
-    }
-
-    pub(crate) fn region_uninstall_all(&mut self, client: ClientId)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-    {
-        let mut i: usize = 0;
-        while i < self.regions.len()
-            invariant
-                self.inv(),
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                0 <= i <= self.regions@.len(),
-            decreases self.regions@.len() - i,
-        {
-            self.regions[i].uninstall(client);
-            i = i + 1;
-        }
     }
 
     pub(crate) fn recount_all_regions(&mut self)
@@ -3127,6 +2893,7 @@ impl BufferPool {
             final(self).started.view() == old(self).started.view(),
             final(self).stopped.view() == old(self).stopped.view(),
             final(self).spans.view() == old(self).spans.view(),
+            final(self).asked.view() == old(self).asked.view(),
             final(self).responses_out.view() == old(self).responses_out.view(),
     {
         let ghost all = self.completions.view();
@@ -3262,32 +3029,6 @@ impl BufferPool {
             final(self).groups == old(self).groups,
     {
         self.responses.remove(&task)
-    }
-
-    pub(crate) fn evictions_insert(&mut self, task: (QueueId, RequestId), keys: Vec<Key>)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-    {
-        let _ = self.evictions.insert(task, keys);
-    }
-
-    pub(crate) fn evictions_remove(&mut self, task: (QueueId, RequestId)) -> Option<Vec<Key>>
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-    {
-        self.evictions.remove(&task)
     }
 
     pub(crate) fn imports_find(&self, task: (QueueId, RequestId)) -> (res: Option<usize>)
@@ -3538,13 +3279,11 @@ impl BufferPool {
             Ok(()) => match request {
                 Request::Attach { owner, group } => self.attach(queue, owner, group),
                 Request::Detach { owner, after } => self.detach(queue, owner, &after),
-                Request::Allocate {
-                    owner,
-                    class,
-                    at,
-                    count,
-                    units,
-                } => self.allocate(queue, owner, class, at, count, units),
+                Request::Grow { group, stamp, items } => self.grow(queue, id, group, stamp, items.as_slice()),
+                // An answer or a move's end reaches the pool only as the token it answers
+                // (`Input::Answer`): the Storage Server consumes the token it holds.
+                Request::Answer { .. } | Request::Moved { .. } => Err(Cause::Request),
+                Request::Instance => self.instance(queue),
                 Request::Pin {
                     owner,
                     class,
@@ -3584,10 +3323,8 @@ impl BufferPool {
                     }
                 },
                 Request::Evict { keys } => Ok(Some(self.evict(keys.as_slice()))),
-                Request::Victims { region, keys } => self.victims(queue, region, keys),
                 Request::List => Ok(Some(self.list(queue.0))),
-                Request::Resize { region, units } => self.resize(queue, region, units),
-                Request::Tail { region, units } => self.tail(region, units),
+                Request::Resize { arena, bytes } => self.resize(queue, arena, bytes),
                 Request::Clone {
                     owner,
                     class,
@@ -3658,7 +3395,6 @@ impl BufferPool {
             Err(cause) => self.complete(queue, id, Completion::Refused { cause }),
         }
         self.settle();
-        self.settle_counts();
     }
 
     /// R1: a request's number is above every number its queue pair's
@@ -4053,7 +3789,7 @@ impl BufferPool {
         let slots = self.groups.val_at(gidx).slots;
         let (block_id, slot) = match self.take_row_and_alloc_block(slots) {
             Some(pair) => pair,
-            None => return Ok(Some(Completion::Full { region: slots })),
+            None => return Ok(Some(Completion::Shortage { owner: Some(owner) })),
         };
         let class_count = match self.classes_find(client) {
             Some(cidx) => self.classes.val_at(cidx).0.len(),
@@ -4248,239 +3984,8 @@ impl BufferPool {
             decreases writes@.len() - wi,
         {
             self.disown_block(writes[wi]);
-            self.touch(writes[wi]);
             wi = wi + 1;
         }
-    }
-
-    /// The keys whose copies in `region` are to be evicted, in the order the
-    /// queue pair installed there, so that `blocks` runs of `size` units are
-    /// free; none when the whole order would not make them fit.
-    /// Any block in `skip` is treated as held (in addition to `refs != 1`).
-    pub(crate) fn room(
-        &self,
-        queue: QueueId,
-        region: u8,
-        blocks: u32,
-        size: u32,
-        skip: &[BlockId],
-    ) -> Option<Vec<Key>>
-        requires
-            self.inv(),
-    {
-        let r_idx = region as usize;
-        if r_idx >= self.regions.len() || size == 0 {
-            return None;
-        }
-        let found = &self.regions[r_idx];
-        let free_slice = found.free_slice();
-        let mut runs: Vec<(u32, u32)> = Vec::with_capacity(free_slice.len());
-        let mut holds: u64 = 0;
-        let mut fi: usize = 0;
-        while fi < free_slice.len()
-            invariant
-                0 <= fi <= free_slice@.len(),
-                size > 0,
-            decreases free_slice@.len() - fi,
-        {
-            let f = free_slice[fi].first();
-            let c = free_slice[fi].count();
-            runs.push((f, c));
-            holds = sat_add_u64(holds, (c / size) as u64);
-            fi = fi + 1;
-        }
-        let mut keys: Vec<Key> = Vec::new();
-        let mut seen: Vec<Key> = Vec::new();
-        let order = found.order_for(queue);
-        let mut oi: usize = 0;
-        while oi < order.len() && holds < (blocks as u64)
-            invariant
-                self.inv(),
-                util::keys_strictly_sorted(seen@),
-                0 <= oi <= order@.len(),
-                size > 0,
-            decreases order@.len() - oi,
-        {
-            let key = order[oi];
-            let bid_opt = match self.cache_find(&key) {
-                Some(cidx) => self.entry_copy_in_at(cidx, region),
-                None => None,
-            };
-            if let Some(bid) = bid_opt {
-                if self.block_refs(bid) == 1
-                    && !contains_usize(skip, bid)
-                    && insert_sorted_unique_key(&mut seen, key)
-                {
-                    if bid < self.blocks.len() {
-                        if let Some(b) = &self.blocks[bid] {
-                            let mut ri: usize = 0;
-                            while ri < b.runs.len()
-                                invariant
-                                    0 <= ri <= b.runs@.len(),
-                                    size > 0,
-                                decreases b.runs@.len() - ri,
-                            {
-                                if b.runs[ri].region() == region {
-                                    sim_insert_run(
-                                        &mut runs,
-                                        b.runs[ri].first(),
-                                        b.runs[ri].count(),
-                                        size,
-                                        &mut holds,
-                                    );
-                                }
-                                ri = ri + 1;
-                            }
-                        }
-                    }
-                    keys.push(key);
-                }
-            }
-            oi = oi + 1;
-        }
-        if holds >= (blocks as u64) {
-            Some(keys)
-        } else {
-            None
-        }
-    }
-
-    /// Multi-size version of [`Self::room`], used by `BufferPool::import`.
-    pub(crate) fn room_for(
-        &self,
-        queue: QueueId,
-        region: u8,
-        needs: &[(u32, u32)],
-        skip: &[BlockId],
-    ) -> Option<Vec<Key>>
-        requires
-            self.inv(),
-    {
-        let mut ni: usize = 0;
-        while ni < needs.len()
-            invariant
-                0 <= ni <= needs@.len(),
-            decreases needs@.len() - ni,
-        {
-            if needs[ni].1 == 0 {
-                return None;
-            }
-            ni = ni + 1;
-        }
-        if needs.len() == 1 {
-            return self.room(queue, region, needs[0].0, needs[0].1, skip);
-        }
-        let r_idx = region as usize;
-        if r_idx >= self.regions.len() {
-            return None;
-        }
-        let mut sorted: Vec<(u32, u32)> = Vec::new();
-        let mut i: usize = 0;
-        while i < needs.len()
-            invariant
-                0 <= i <= needs@.len(),
-                forall|k: int| 0 <= k < sorted@.len() ==> sorted@[k].1 > 0,
-            decreases needs@.len() - i,
-        {
-            if needs[i].0 > 0 && needs[i].1 > 0 {
-                sorted.push(needs[i]);
-            }
-            i = i + 1;
-        }
-        // Sort `sorted` by descending `size` (`pair.1`).
-        let sn = sorted.len();
-        let mut si: usize = 1;
-        while si < sn
-            invariant
-                sorted@.len() == sn,
-                1 <= si <= sn || sn == 0,
-                forall|k: int| 0 <= k < sorted@.len() ==> sorted@[k].1 > 0,
-            decreases if sn > si { sn - si } else { 0 },
-        {
-            let mut sj = si;
-            while sj > 0 && sorted[sj].1 > sorted[sj - 1].1
-                invariant
-                    sorted@.len() == sn,
-                    0 <= sj <= si < sn,
-                    forall|k: int| 0 <= k < sorted@.len() ==> sorted@[k].1 > 0,
-                decreases sj,
-            {
-                let prev = sorted[sj - 1];
-                let cur = sorted[sj];
-                sorted.set(sj - 1, cur);
-                sorted.set(sj, prev);
-                sj = sj - 1;
-            }
-            si = si + 1;
-        }
-        let found = &self.regions[r_idx];
-        let free_slice = found.free_slice();
-        let mut runs: Vec<(u32, u32)> = Vec::with_capacity(free_slice.len());
-        let mut fi: usize = 0;
-        while fi < free_slice.len()
-            invariant
-                0 <= fi <= free_slice@.len(),
-            decreases free_slice@.len() - fi,
-        {
-            runs.push((free_slice[fi].first(), free_slice[fi].count()));
-            fi = fi + 1;
-        }
-        let mut keys: Vec<Key> = Vec::new();
-        let mut seen: Vec<Key> = Vec::new();
-        if sim_fits(runs.as_slice(), sorted.as_slice()) {
-            return Some(keys);
-        }
-        let order = found.order_for(queue);
-        let mut oi: usize = 0;
-        let mut dummy_holds: u64 = 0;
-        while oi < order.len()
-            invariant
-                self.inv(),
-                util::keys_strictly_sorted(seen@),
-                0 <= oi <= order@.len(),
-                forall|k: int| 0 <= k < sorted@.len() ==> sorted@[k].1 > 0,
-            decreases order@.len() - oi,
-        {
-            let key = order[oi];
-            let bid_opt = match self.cache_find(&key) {
-                Some(cidx) => self.entry_copy_in_at(cidx, region),
-                None => None,
-            };
-            if let Some(bid) = bid_opt {
-                if self.block_refs(bid) == 1
-                    && !contains_usize(skip, bid)
-                    && insert_sorted_unique_key(&mut seen, key)
-                {
-                    if bid < self.blocks.len() {
-                        if let Some(b) = &self.blocks[bid] {
-                            let mut ri: usize = 0;
-                            while ri < b.runs.len()
-                                invariant
-                                    0 <= ri <= b.runs@.len(),
-                                decreases b.runs@.len() - ri,
-                            {
-                                if b.runs[ri].region() == region {
-                                    sim_insert_run(
-                                        &mut runs,
-                                        b.runs[ri].first(),
-                                        b.runs[ri].count(),
-                                        1,
-                                        &mut dummy_holds,
-                                    );
-                                }
-                                ri = ri + 1;
-                            }
-                        }
-                    }
-                    keys.push(key);
-                    if sim_fits(runs.as_slice(), sorted.as_slice()) {
-                        return Some(keys);
-                    }
-                }
-            }
-            oi = oi + 1;
-        }
-        None
     }
 
     /// Removes a key's copy in a region from the cache when nothing else
@@ -4567,13 +4072,14 @@ impl BufferPool {
 
     /// Takes `count` blocks of `size` units from a region, evicting `keys`
     /// first: what [`Self::room`] found to make them fit.
+    /// Up to `count` new blocks of `size` units each of `region`, as long as its free runs hold
+    /// them: a region's blocks take its free units and evict nothing.
     pub(crate) fn obtain(
         &mut self,
         region: u8,
         class: u8,
         count: u32,
         size: u32,
-        keys: &[Key],
         valid: Validity,
     ) -> Vec<BlockId>
         requires
@@ -4585,20 +4091,6 @@ impl BufferPool {
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
     {
-        let mut ki: usize = 0;
-        while ki < keys.len()
-            invariant
-                self.inv(),
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                0 <= ki <= keys@.len(),
-            decreases keys@.len() - ki,
-        {
-            let _ = self.evict_in(&keys[ki], region);
-            ki = ki + 1;
-        }
         let mut blocks: Vec<BlockId> = Vec::new();
         let mut n: u32 = 0;
         while n < count
@@ -4618,202 +4110,6 @@ impl BufferPool {
             n = n + 1;
         }
         blocks
-    }
-
-    fn allocate(
-        &mut self,
-        queue: QueueId,
-        owner: OwnerId,
-        class: u8,
-        at: u32,
-        count: u32,
-        units: u32,
-    ) -> Taken
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-    {
-        let client = queue.0;
-        let group = match self.settled(client, owner) {
-            Ok(idx) => self.owners.val_at(idx).group,
-            Err(c) => return Err(c),
-        };
-        let class_units = match self.class(client, class) {
-            Ok(c) => c.units,
-            Err(e) => return Err(e),
-        };
-        // R1: a sized class states its size, and no other does.
-        let size = if class_units == 0 && units > 0 {
-            units
-        } else if class_units > 0 && units == 0 {
-            class_units
-        } else {
-            return Err(Cause::Size);
-        };
-        if count == 0 || !self.free_positions(client, owner, class, at, count) {
-            return Err(Cause::Position);
-        }
-        let regions: Vec<u8> = match self.groups_find(client, group) {
-            Some(gidx) => {
-                let regs = &self.groups.val_at(gidx).regions;
-                if (class as usize) < regs.len() {
-                    clone_vec_u8(&regs[class as usize])
-                } else {
-                    Vec::new()
-                }
-            }
-            None => Vec::new(),
-        };
-        if regions.len() == 0 {
-            return Err(Cause::Class);
-        }
-        // All or none: every region must have room before any is touched.
-        let empty_skip: Vec<BlockId> = Vec::new();
-        let mut evictions: Vec<Vec<Key>> = Vec::with_capacity(regions.len());
-        let mut ri: usize = 0;
-        while ri < regions.len()
-            invariant
-                self.inv(),
-                keeps_outputs(*old(self), *self),
-                0 <= ri <= regions@.len(),
-                evictions@.len() == ri,
-            decreases regions@.len() - ri,
-        {
-            match self.room(queue, regions[ri], count, size, empty_skip.as_slice()) {
-                Some(keys) => evictions.push(keys),
-                None => return Ok(Some(Completion::Full { region: regions[ri] })),
-            }
-            ri = ri + 1;
-        }
-
-        let spread = self.spread(regions.as_slice(), self.memory(client, group));
-        let valid = Validity::In(if spread.count() == 1 {
-            spread
-        } else {
-            Memories::NONE
-        });
-
-        let mut block_ids: Vec<BlockId> = Vec::with_capacity(count as usize);
-        let mut bi: u32 = 0;
-        while bi < count
-            invariant
-                self.inv(),
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                0 <= bi <= count,
-                block_ids@.len() == bi as int,
-            decreases count - bi,
-        {
-            let bid = self.alloc_empty_block(Some(class), valid, 1);
-            block_ids.push(bid);
-            bi = bi + 1;
-        }
-
-        let mut evicted: Vec<Key> = Vec::new();
-        let mut rj: usize = 0;
-        while rj < regions.len()
-            invariant
-                self.inv(),
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                evictions@.len() == regions@.len(),
-                0 <= rj <= regions@.len(),
-            decreases regions@.len() - rj,
-        {
-            let region = regions[rj];
-            let keys = &evictions[rj];
-            let mut ki: usize = 0;
-            while ki < keys.len()
-                invariant
-                    self.inv(),
-                    keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    self.groups == old(self).groups,
-                    0 <= ki <= keys@.len(),
-                decreases keys@.len() - ki,
-            {
-                let _ = self.evict_in(&keys[ki], region);
-                evicted.push(keys[ki]);
-                ki = ki + 1;
-            }
-            let mut bk: usize = 0;
-            while bk < block_ids.len()
-                invariant
-                    self.inv(),
-                    keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    self.groups == old(self).groups,
-                    0 <= bk <= block_ids@.len(),
-                decreases block_ids@.len() - bk,
-            {
-                let _ = self.take_and_append_run(block_ids[bk], region, size);
-                bk = bk + 1;
-            }
-            rj = rj + 1;
-        }
-
-        let mut runs: Vec<crate::storage::Run> = Vec::new();
-        let mut bl: usize = 0;
-        while bl < block_ids.len()
-            invariant
-                0 <= bl <= block_ids@.len(),
-            decreases block_ids@.len() - bl,
-        {
-            let st = self.block_stated(block_ids[bl]);
-            let mut si: usize = 0;
-            while si < st.len()
-                invariant
-                    0 <= si <= st@.len(),
-                decreases st@.len() - si,
-            {
-                runs.push(st[si]);
-                si = si + 1;
-            }
-            bl = bl + 1;
-        }
-
-        if let Some(oidx) = self.owners_find(client, owner) {
-            let mut found = Owner {
-                group,
-                slot: 0,
-                tables: Vec::new(),
-                moving: false,
-            };
-            self.owners.swap_val(oidx, &mut found);
-            if (class as usize) < found.tables.len() {
-                let mut pos_off: usize = 0;
-                while pos_off < block_ids.len()
-                    invariant
-                        (class as usize) < found.tables@.len(),
-                        0 <= pos_off <= block_ids@.len(),
-                        block_ids@.len() == count as int,
-                        count <= u32::MAX - at,
-                    decreases block_ids@.len() - pos_off,
-                {
-                    let pos = at + (pos_off as u32);
-                    let _ = table_insert(
-                        &mut found.tables[class as usize],
-                        pos,
-                        Held::Private(block_ids[pos_off]),
-                    );
-                    pos_off = pos_off + 1;
-                }
-            }
-            self.owners.swap_val(oidx, &mut found);
-        }
-
-        Ok(Some(Completion::Allocated { runs, evicted }))
     }
 
     /// The device copy of a key that a group of a session may use.
@@ -4922,7 +4218,7 @@ impl BufferPool {
             hi = hi + 1;
         }
 
-        let mut stated: Vec<Vec<crate::storage::Run>> = Vec::with_capacity(blocks.len());
+        let mut stated: Vec<Vec<Page>> = Vec::with_capacity(blocks.len());
         let mut bi: usize = 0;
         while bi < blocks.len()
             invariant
@@ -4937,7 +4233,6 @@ impl BufferPool {
             let bid = blocks[bi];
             stated.push(self.block_stated(bid));
             self.retain_block(bid);
-            self.touch(bid);
             bi = bi + 1;
         }
 
@@ -5150,7 +4445,7 @@ impl BufferPool {
             }
             gi = gi + 1;
         }
-        if self.block_runs_len(bid) != 1 {
+        if !self.block_committable(bid) {
             return Err(Cause::Class);
         }
         // The waiting commit makes the block private too, whatever its owner does meanwhile (R6).
@@ -5388,8 +4683,10 @@ impl BufferPool {
                 grp.completed = completed;
                 self.groups.swap_val(gidx, &mut grp);
                 self.settle();
-                self.settle_counts();
             }
+            // Every ledger learns the group's word, raised or read again: bytes whose readers it
+            // reaches return, among them those of the blocks the work just done gave up.
+            self.advance_ledgers(client, group, completed);
         }
     }
 
@@ -5684,7 +4981,6 @@ impl BufferPool {
             }
         }
         self.set_block_cached(block, Some(key));
-        self.touch(block);
         let maker = self.made_by(client);
         let cidx = self.cache_ensure(key, class, tokens);
         self.cache_push_device(cidx, block, maker);
@@ -5751,43 +5047,6 @@ impl BufferPool {
         Completion::Evicted { keys: evicted }
     }
 
-    fn victims(&mut self, queue: QueueId, region: u8, keys: Vec<Key>) -> Taken
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-    {
-        let r_idx = region as usize;
-        if r_idx >= self.regions.len() {
-            return Err(Cause::Class);
-        }
-        let distinct = sort_dedup_keys(keys.as_slice());
-        let mut units: u32 = 0;
-        let mut i: usize = 0;
-        while i < distinct.len()
-            invariant
-                self.inv(),
-                keeps_outputs(*old(self), *self),
-                0 <= i <= distinct@.len(),
-            decreases distinct@.len() - i,
-        {
-            if let Some(cidx) = self.cache_find(&distinct[i]) {
-                if let Some(bid) = self.entry_copy_in_at(cidx, region) {
-                    if matches!(self.block_counted(bid), Capacity::Evictable(_)) {
-                        units = sat_add_u32(units, self.block_units(bid));
-                    }
-                }
-            }
-            i = i + 1;
-        }
-        self.regions[r_idx].install(queue, keys, units);
-        Ok(Some(Completion::Done))
-    }
-
     fn list(&self, client: ClientId) -> Completion
         requires
             self.inv(),
@@ -5807,25 +5066,12 @@ impl BufferPool {
             gi = gi + 1;
         }
 
-        let mut raw_place: Vec<(Key, usize)> = Vec::new();
-        let mut ri: usize = 0;
-        while ri < self.regions.len()
-            invariant
-                self.inv(),
-                0 <= ri <= self.regions@.len(),
-            decreases self.regions@.len() - ri,
-        {
-            self.regions[ri].append_eviction_order(&mut raw_place);
-            ri = ri + 1;
-        }
-        let place = sort_and_dedup_place(raw_place);
-
-        let mut ranked: Vec<(usize, (Key, u8, u16, u8, Groups, Groups))> = Vec::new();
+        // The keys are listed in their cache order.
+        let mut keys: Vec<(Key, u8, u16, u8, Groups, Groups)> = Vec::new();
         let mut ci: usize = 0;
         while ci < self.cache.len()
             invariant
                 self.inv(),
-                util::key_pairs_strictly_sorted(place@),
                 0 <= ci <= self.cache.keys_spec().len(),
             decreases self.cache.keys_spec().len() - ci,
         {
@@ -5868,128 +5114,13 @@ impl BufferPool {
             let t2: u8 = if entry.remote { 4 } else { 0 };
             let tiers: u8 = t0 | t1 | t2;
             if tiers != 0 {
-                let at = lookup_place_sorted(place.as_slice(), &key);
-                ranked.push((at, (key, entry.class, entry.tokens, tiers, held, hosts)));
+                keys.push((key, entry.class, entry.tokens, tiers, held, hosts));
             }
             ci = ci + 1;
-        }
-
-        let ranked = sort_listing_entries(ranked);
-        let mut keys: Vec<(Key, u8, u16, u8, Groups, Groups)> = Vec::with_capacity(ranked.len());
-        let mut r: usize = 0;
-        while r < ranked.len()
-            invariant
-                0 <= r <= ranked@.len(),
-            decreases ranked@.len() - r,
-        {
-            keys.push(ranked[r].1);
-            r = r + 1;
         }
         Completion::Listing { keys }
     }
 
-    fn tail(&self, region: u8, units: u32) -> Taken
-        requires
-            self.inv(),
-    {
-        let r_idx = region as usize;
-        if r_idx >= self.regions.len() {
-            return Err(Cause::Class);
-        }
-        let end = self.regions[r_idx].tail_of(units);
-        let mut keys: Vec<Key> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.cache.len()
-            invariant
-                self.inv(),
-                0 <= i <= self.cache.keys_spec().len(),
-            decreases self.cache.keys_spec().len() - i,
-        {
-            let key = *self.cache.key_at(i);
-            if self.lies_past(&key, region, end) {
-                keys.push(key);
-            }
-            i = i + 1;
-        }
-        let sorted = sort_dedup_keys(keys.as_slice());
-        Ok(Some(Completion::Tail { keys: sorted }))
-    }
-
-    /// Whether the copy of `key` in region `region` has a unit at or past `end`.
-    fn lies_past(&self, key: &Key, region: u8, end: u32) -> bool
-        requires
-            self.inv(),
-    {
-        let bid = match self.cache_find(key) {
-            Some(cidx) => match self.entry_copy_in_at(cidx, region) {
-                Some(b) => b,
-                None => return false,
-            },
-            None => return false,
-        };
-        self.block_lies_past(bid, region, end)
-    }
-
-    fn resize(&mut self, queue: QueueId, region: u8, units: u32) -> Taken
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-    {
-        let r_idx = region as usize;
-        if r_idx >= self.regions.len() {
-            return Err(Cause::Class);
-        }
-        let now = self.regions[r_idx].units();
-        let mut evicted: Vec<Key> = Vec::new();
-        if units < now {
-            let end = self.regions[r_idx].tail_of(units);
-            let mut past: Vec<Key> = Vec::new();
-            let order = self.regions[r_idx].order_for(queue);
-            let mut i: usize = 0;
-            while i < order.len()
-                invariant
-                    self.inv(),
-                    keeps_outputs(*old(self), *self),
-                    0 <= i <= order@.len(),
-                decreases order@.len() - i,
-            {
-                let key = order[i];
-                if self.lies_past(&key, region, end) {
-                    past.push(key);
-                }
-                i = i + 1;
-            }
-            let mut pi: usize = 0;
-            while pi < past.len()
-                invariant
-                    self.inv(),
-                    keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    self.groups == old(self).groups,
-                    0 <= pi <= past@.len(),
-                decreases past@.len() - pi,
-            {
-                if self.evict_in(&past[pi], region) {
-                    evicted.push(past[pi]);
-                }
-                pi = pi + 1;
-            }
-            self.shrink_region_to_quota(region, end);
-        } else if units > now {
-            let _ = self.grow_region_from_quota(region, units - now);
-        }
-        let new_units = self.regions[r_idx].units();
-        Ok(Some(Completion::Resized {
-            units: new_units,
-            evicted,
-        }))
-    }
 }
 
 proof fn lemma_due_list_weight_remove_zero(s: Seq<(ClientId, Deferred)>)

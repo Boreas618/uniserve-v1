@@ -948,7 +948,7 @@ mod tests {
             segments: Vec::new(),
             memory: String::new(),
         };
-        let open = Open {
+        let mut open = Open {
             oldest: VERSIONS.oldest(),
             newest: Some(VERSIONS.newest()),
             epoch: 0,
@@ -959,6 +959,8 @@ mod tests {
                 host: None,
                 tensors: [0; 32],
                 encoding: [0; 32],
+                context: Some(::storage::runtime::Context::Appended { positions: 64 }),
+                pages: vec![(64, 64)],
             }],
             trajectory: 0,
             groups: vec![Group {
@@ -971,6 +973,8 @@ mod tests {
             }],
             schedulers: vec![vec![GroupId(0)]],
         };
+        // The KV arena numbers its pages from its first byte: it reserves no unit.
+        open.regions[0].reserved = 0;
         // The daemon's claim, under which the engine's main process opens its session.
         let mut daemon = Client::connect(
             &path,
@@ -1015,12 +1019,10 @@ mod tests {
         submit(
             &mut pair,
             2,
-            Request::Allocate {
-                owner: OwnerId(1),
-                class: 0,
-                at: 0,
-                count: 1,
-                units: 0,
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), 64)],
             },
         );
         submit(
@@ -1041,7 +1043,7 @@ mod tests {
         );
         assert!(matches!(
             completion(&mut pair),
-            (RequestId(2), Completion::Allocated { .. })
+            (RequestId(2), Completion::Place { .. })
         ));
 
         // The exec: the commit waits for batch 2 in the pool the state carries.

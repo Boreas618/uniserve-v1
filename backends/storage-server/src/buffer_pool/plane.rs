@@ -112,13 +112,17 @@ fn fields(input: &Input) -> Option<Value> {
         } => {
             json!({ "k": "lend", "o": owner(o.0), "lease": lease })
         }
-        Request::Allocate {
-            owner: o,
-            class,
-            at,
-            count,
-            ..
-        } => json!({ "k": "allocate", "o": owner(o.0), "c": class, "at": at, "n": count }),
+        Request::Grow {
+            group,
+            stamp,
+            items,
+        } => {
+            let items: Vec<(String, u32)> = items
+                .iter()
+                .map(|(o, through)| (owner(o.0), *through))
+                .collect();
+            json!({ "k": "grow", "g": group.0, "stamp": stamp, "items": items })
+        }
         Request::Pin {
             owner: o,
             class,

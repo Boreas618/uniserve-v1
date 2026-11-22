@@ -5,9 +5,12 @@
 //! open/close, an update commit/rollback, a segment grant/withdrawal, a hold/borrow lifecycle
 //! event, the answer to a revocation) is one variant of [`Input`]. Every action the pool asks its
 //! backend to perform (a queue-pair completion, a task start/stop, a handoff span event, the
-//! revocation of a borrow whose connection closed, or a synchronous control response) leaves in
-//! order via [`Machine::next`]. A revocation is a value only the pool makes ([`Revoke`]), and its
-//! answer only consuming it makes ([`Revoked`]).
+//! revocation of a borrow whose connection closed, a question to a queue pair's allocator, a move
+//! to carry out, places the allocator learns are free, or a synchronous control response) leaves
+//! in order via [`Machine::next`]. A revocation is a value only the pool makes ([`Revoke`]), and
+//! its answer only consuming it makes ([`Revoked`]); so are the allocator's questions
+//! ([`Allocate`], [`Migrate`]) and a move ([`Move`]), whose answer or end only consuming them
+//! makes ([`Answer`]).
 //!
 //! The machine's steps are stated over [`PoolView`], the pool's abstraction: the design model's
 //! state ([`BufferPool::spec_view`]) and every output queued and not yet taken.
@@ -18,11 +21,12 @@ use vstd::prelude::*;
 
 use crate::key::Key;
 use crate::machine::Machine;
-use crate::storage::{Completion, GroupId, Open, OwnerId, Request, RequestId, Run, Segment};
+use crate::storage::{Completion, GroupId, Open, OwnerId, Page, Request, RequestId, Segment};
 
 #[cfg(verus_keep_ghost)]
 use super::bridge::spec_kv_conserved;
 use super::spec::SpecPoolState;
+use super::pages::{Allocate, Answer, Migrate, Move};
 use super::{BufferPool, ClientId, LentBlocks, QueueId, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
 use super::{completions_of_others, seq_extends};
@@ -107,6 +111,9 @@ pub enum Input {
     BorrowerGone { peer: u64 },
     /// The answer to a revocation the pool asked ([`BufferPool::revoked`]).
     Revoked(Revoked),
+    /// An allocator's answer to a question the pool asked, or the end of a move, made by consuming
+    /// the token ([`Allocate::answer`], [`Migrate::answer`], [`Move::finished`]).
+    Answer(Answer),
 }
 
 /// Every output [`BufferPool`] produces through [`Machine::next`].
@@ -128,8 +135,8 @@ pub enum Output {
     Admitted(Result<Vec<(u8, u32)>, String>),
     /// Result of [`Input::GrantSegment`] or [`Input::WithdrawSegment`].
     Segment(Result<(), String>),
-    /// Runs held by [`Input::Hold`].
-    Held(Vec<(Key, Run)>),
+    /// Places held by [`Input::Hold`].
+    Held(Vec<(Key, Page)>),
     /// Blocks borrowed by [`Input::Borrow`].
     Borrowed(Option<LentBlocks>),
     /// Revoke what may still read the blocks of a borrow whose connection closed, then answer
@@ -138,6 +145,19 @@ pub enum Output {
     /// Boolean result of [`Input::Tick`], [`Input::ReleaseHolds`], [`Input::GiveBack`],
     /// [`Input::ReleaseBorrows`], or [`Input::Revoked`].
     Changed(bool),
+    /// The question `allocate` to the allocator of [`Allocate::owner`], which the backend holds
+    /// until its answer ([`Completion::Ask`] on the queue pair).
+    Allocate(Allocate),
+    /// The question `migrate` to the allocator of [`Migrate::owner`] ([`Completion::Ask`]).
+    Migrate(Migrate),
+    /// A move to carry out, which the backend holds until its end ([`Completion::Move`]).
+    Move(Move),
+    /// Places the allocator of queue pair `queue` learns are free ([`Completion::Freed`]).
+    Freed { queue: QueueId, pages: Vec<Page> },
+    /// Values a ledger refused of the allocator of queue pair `queue`: offsets and moves that
+    /// break its invariants, and answers or ends of nothing it asked
+    /// (`evoserve_allocator_refusals_total`).
+    Refused { queue: QueueId, count: u64 },
 }
 
 /// The abstraction of a [`BufferPool`] that its machine steps are stated over.
@@ -145,7 +165,8 @@ pub enum Output {
 /// `kv` is the pool in the terms of the design model `KvCore` ([`BufferPool::spec_view`]); the
 /// queues are every output produced and not yet taken by [`Machine::next`], each in the order
 /// `next` gives it: `next` takes the completions first, then the tasks to start, the tasks to
-/// stop, the span events, and the control responses.
+/// stop, the span events, the allocators' questions, moves, freed places and refusals, and the
+/// control responses.
 pub ghost struct PoolView {
     pub kv: SpecPoolState,
     /// How many regions the pool numbers.
@@ -154,6 +175,7 @@ pub ghost struct PoolView {
     pub started: Seq<(QueueId, RequestId)>,
     pub stopped: Seq<(QueueId, RequestId)>,
     pub spans: Seq<SpanEvent>,
+    pub asked: Seq<Output>,
     pub responses: Seq<Output>,
 }
 
@@ -167,6 +189,7 @@ impl BufferPool {
             started: self.started.view(),
             stopped: self.stopped.view(),
             spans: self.spans.view(),
+            asked: self.asked.view(),
             responses: self.responses_out.view(),
         }
     }
@@ -178,6 +201,7 @@ pub open spec fn spec_tasks_kept(pre: PoolView, post: PoolView) -> bool {
     &&& seq_extends(pre.started, post.started)
     &&& seq_extends(pre.stopped, post.stopped)
     &&& seq_extends(pre.spans, post.spans)
+    &&& seq_extends(pre.asked, post.asked)
 }
 
 /// The step queues one control response, which `answers` describes, after those already queued.
@@ -197,8 +221,9 @@ pub open spec fn spec_revokes(pre: Seq<Output>, post: Seq<Output>) -> bool {
 ///
 /// - **Outputs.** A step retracts no output: every completion already queued stays queued in
 ///   order with any new ones after it, except that closing a session drops its own undelivered
-///   completions (its queue pairs are gone); the same holds for the tasks to start and to stop and
-///   the span events. A control input (`Admit`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegment`,
+///   completions (its queue pairs are gone); the same holds for the tasks to start and to stop,
+///   the span events, and the allocators' questions, moves, freed places and refusals. A control
+///   input (`Admit`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegment`,
 ///   `WithdrawSegment`, `Borrow`, `GiveBack`, `ReleaseBorrows`, `Revoked`) queues exactly one
 ///   control response, of its own kind, after those already queued; `BorrowerGone` queues one
 ///   revocation for each borrow of the closed connection, and nothing else; every other input
@@ -241,7 +266,8 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         | Input::Ended { .. }
         | Input::Lost { .. }
         | Input::CommitUpdate(_)
-        | Input::RollBack(_) => post.responses == pre.responses,
+        | Input::RollBack(_)
+        | Input::Answer(_) => post.responses == pre.responses,
     }
     &&& match input {
         Input::Tick(now) => post.kv.now == now && post.regions == pre.regions,
@@ -263,6 +289,7 @@ impl BufferPool {
             final(self).started.view() == old(self).started.view(),
             final(self).stopped.view() == old(self).stopped.view(),
             final(self).spans.view() == old(self).spans.view(),
+            final(self).asked.view() == old(self).asked.view(),
             final(self).responses_out.view().len() == old(self).responses_out.view().len() + 1,
             final(self).responses_out.view().drop_last() == old(self).responses_out.view(),
             final(self).responses_out.view().last() == response,
@@ -287,6 +314,7 @@ impl BufferPool {
             final(self).started.view() == old(self).started.view(),
             final(self).stopped.view() == old(self).stopped.view(),
             final(self).spans.view() == old(self).spans.view(),
+            final(self).asked.view() == old(self).asked.view(),
             spec_revokes(old(self).responses_out.view(), final(self).responses_out.view()),
     {
         let mut asked = asked;
@@ -307,6 +335,7 @@ impl BufferPool {
                 self.started.view() == old(self).started.view(),
                 self.stopped.view() == old(self).stopped.view(),
                 self.spans.view() == old(self).spans.view(),
+                self.asked.view() == old(self).asked.view(),
                 spec_revokes(old(self).responses_out.view(), self.responses_out.view()),
             decreases reversed@.len(),
         {
@@ -379,8 +408,8 @@ impl Machine for BufferPool {
             Input::CommitUpdate(epoch) => self.commit_update(epoch),
             Input::RollBack(epoch) => self.roll_back(epoch),
             Input::Hold { holder, keys } => {
-                let runs = self.hold(holder, keys.as_slice());
-                self.respond(Output::Held(runs));
+                let places = self.hold(holder, keys.as_slice());
+                self.respond(Output::Held(places));
             }
             Input::ReleaseHolds(holder) => {
                 let changed = self.release_holds(holder);
@@ -423,6 +452,7 @@ impl Machine for BufferPool {
                 let released = self.revoked(answer);
                 self.respond(Output::Changed(released));
             }
+            Input::Answer(answer) => self.answered(answer),
         }
         proof {
             // The design model's capacity conservation, from the representation invariant.
@@ -447,6 +477,9 @@ impl Machine for BufferPool {
         }
         if let Some(span) = self.next_span() {
             return Some(Output::Span(span));
+        }
+        if let Some(asked) = self.asked.pop_front() {
+            return Some(asked);
         }
         self.responses_out.pop_front()
     }

@@ -24,10 +24,10 @@
 
 use vstd::prelude::*;
 
-use crate::key::Key;
-use crate::storage::{Cause, Completion, Lender, OwnerId, RequestId, Stamps, TransportCode};
+use crate::storage::{Cause, Completion, Lender, OwnerId, Page, RequestId, Stamps, TransportCode};
 
-use super::util::{clone_lender, clone_vec_key, sat_add_u32, sat_add_u64, str_eq};
+use super::util::{clone_lender, sat_add_u32, sat_add_u64, str_eq};
+use super::pages::{Continuation, Effect};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target, Validity,
 };
@@ -64,15 +64,14 @@ pub(crate) struct Import {
     pub(crate) lender: Lender,
     pub(crate) push: bool,
     pub(crate) transport: TransportCode,
-    /// The keys evicted for its blocks, which its response lists.
-    pub(crate) evicted: Vec<Key>,
 }
 
 /// The blocks a lent owner holds, by class and position, as a borrow states them
 /// ([`BufferPool::borrow`]), with the memory its group addresses.
 pub type LentBlocks = (String, Vec<(u8, u32, Vec<NamedRun>)>);
 
-/// A run of units by the name of its region, its first unit and its count.
+/// A run of units by the name of its region, its first unit and its count: what a task of the
+/// Transfer Server names ([`BufferPool::units_of`]).
 pub type NamedRun = (String, u32, u32);
 
 /// The bit a borrow's holder takes once the connection that held the borrow closed: the borrow
@@ -142,7 +141,7 @@ pub struct Revoked {
 }
 
 impl BufferPool {
-    /// A block's runs by the names of their regions.
+    /// A block's places as runs of units by the names of their regions.
     fn named_runs(&self, block_id: BlockId) -> Vec<NamedRun>
         requires
             self.inv(),
@@ -156,8 +155,8 @@ impl BufferPool {
                 0 <= i <= stated@.len(),
             decreases stated@.len() - i,
         {
-            let (region, first, count) = stated[i];
-            out.push((self.region_name(region).to_owned(), first, count));
+            let (name, first, count) = self.units_of(stated[i]);
+            out.push((name.to_owned(), first, count));
             i = i + 1;
         }
         out
@@ -262,7 +261,6 @@ impl BufferPool {
         }
         self.sweep();
         self.settle();
-        self.settle_counts();
         true
     }
 
@@ -439,7 +437,6 @@ impl BufferPool {
         {
             let block_id = blocks[i].2;
             self.retain_block(block_id);
-            self.touch(block_id);
             held.push(block_id);
             i = i + 1;
         }
@@ -472,7 +469,6 @@ impl BufferPool {
             stated.push((class, position, self.named_runs(block_id)));
             j = j + 1;
         }
-        self.settle_counts();
         let mem_name = if (memory as usize) < self.memories.len() {
             self.memories[memory as usize].0.as_str().to_owned()
         } else {
@@ -638,7 +634,6 @@ impl BufferPool {
             k = k + 1;
         }
         self.sweep();
-        self.settle_counts();
         true
     }
 
@@ -765,7 +760,7 @@ impl BufferPool {
                 Ok(c) => c.units,
                 Err(cause) => return Err(cause),
             };
-            if size == 0 {
+            if size == 0 && !self.paged_class(client, class) {
                 return Err(Cause::Size);
             }
             if count == 0 || !self.free_positions(client, owner, class, at, count) {
@@ -820,215 +815,78 @@ impl BufferPool {
 
         // All or none: every region has room for all its classes' block sizes simultaneously
         // before any is taken (sorted by region id for determinism matching `BTreeMap`).
-        let mut needs: Vec<(u8, Vec<(u32, u32)>)> = Vec::new();
+        // A class of a region takes units of the region now, as long as its free runs hold them;
+        // a context class's blocks are pages its group's allocator places, and the import's task
+        // starts once every one of them is placed.
+        let mut taken: Vec<Vec<BlockId>> = Vec::with_capacity(wanted.len());
         let mut wi: usize = 0;
         while wi < wanted.len()
             invariant
                 self.inv(),
                 super::keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
                 0 <= wi <= wanted@.len(),
+                taken@.len() == wi,
             decreases wanted@.len() - wi,
         {
-            let (_, _, count, region, size) = wanted[wi];
-            let mut pos: usize = 0;
-            let mut found = false;
-            while pos < needs.len()
-                invariant_except_break
-                    !found,
-                invariant
-                    0 <= pos <= needs@.len(),
-                ensures
-                    found ==> pos < needs@.len(),
-                decreases needs@.len() - pos,
-            {
-                if needs[pos].0 == region {
-                    found = true;
-                    break;
+            let (class, _, count, region, size) = wanted[wi];
+            let mut allocated: Vec<BlockId> = Vec::new();
+            if !self.paged_class(client, class) {
+                allocated = self.obtain(region, class, count, size, Validity::In(memory));
+                if allocated.len() < count as usize {
+                    // Nothing of the import is held: what was taken goes back.
+                    let mut gone = taken;
+                    gone.push(allocated);
+                    self.reclaim_all(gone);
+                    return Ok(Some(Completion::Shortage { owner: Some(owner) }));
                 }
-                if needs[pos].0 > region {
-                    break;
-                }
-                pos = pos + 1;
             }
-            if !found {
-                let mut entries: Vec<(u32, u32)> = Vec::new();
-                entries.push((count, size));
-                needs.insert(pos, (region, entries));
-            } else {
-                let mut pair: (u8, Vec<(u32, u32)>) = (region, Vec::new());
-                needs.set_and_swap(pos, &mut pair);
-                let mut ei: usize = 0;
-                let mut merged = false;
-                while ei < pair.1.len()
-                    invariant
-                        0 <= ei <= pair.1@.len(),
-                    decreases pair.1@.len() - ei,
-                {
-                    if pair.1[ei].1 == size {
-                        let prev = pair.1[ei].0;
-                        pair.1.set(ei, (sat_add_u32(prev, count), size));
-                        merged = true;
-                        break;
-                    }
-                    ei = ei + 1;
-                }
-                if !merged {
-                    pair.1.push((count, size));
-                }
-                needs.set_and_swap(pos, &mut pair);
-            }
+            taken.push(allocated);
             wi = wi + 1;
         }
-
-        // Collect all read blocks into `skip` so `room_for` never evicts them.
-        let mut skip: Vec<BlockId> = Vec::with_capacity(reads.len());
-        let mut ri: usize = 0;
-        while ri < reads.len()
-            invariant
-                0 <= ri <= reads@.len(),
-            decreases reads@.len() - ri,
-        {
-            skip.push(reads[ri].2);
-            ri = ri + 1;
-        }
-
-        let mut evictions: Vec<(u8, Vec<Key>)> = Vec::new();
-        let mut ni: usize = 0;
-        while ni < needs.len()
-            invariant
-                self.inv(),
-                super::keeps_outputs(*old(self), *self),
-                0 <= ni <= needs@.len(),
-            decreases needs@.len() - ni,
-        {
-            let region = needs[ni].0;
-            match self.room_for(queue, region, needs[ni].1.as_slice(), skip.as_slice()) {
-                Some(keys) => evictions.push((region, keys)),
-                None => return Ok(Some(Completion::Full { region })),
-            }
-            ni = ni + 1;
-        }
-        let mut evi: usize = 0;
-        while evi < evictions.len()
+        let mut effects: Vec<Effect> = Vec::new();
+        let mut waits = false;
+        let mut wp: usize = 0;
+        while wp < wanted.len()
             invariant
                 self.inv(),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                0 <= evi <= evictions@.len(),
-            decreases evictions@.len() - evi,
+                taken@.len() == wanted@.len(),
+                0 <= wp <= wanted@.len(),
+            decreases wanted@.len() - wp,
         {
-            let region = evictions[evi].0;
-            let keys = clone_vec_key(&evictions[evi].1);
-            let mut ki: usize = 0;
-            while ki < keys.len()
-                invariant
-                    self.inv(),
-                    super::keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    0 <= ki <= keys@.len(),
-                decreases keys@.len() - ki,
-            {
-                let _ = self.evict_in(&keys[ki], region);
-                ki = ki + 1;
+            let (class, at, count, _, _) = wanted[wp];
+            if self.paged_class(client, class) {
+                let mut sources: Vec<Option<Vec<Page>>> = Vec::new();
+                let mut c: u32 = 0;
+                while c < count
+                    invariant
+                        0 <= c <= count,
+                    decreases count - c,
+                {
+                    sources.push(None);
+                    c = c + 1;
+                }
+                if let Some((blocks, asked)) =
+                    self.alloc_pages(queue, request, (owner, group, class, at), &sources, Continuation::Task)
+                {
+                    taken.set(wp, blocks);
+                    let mut rest = asked;
+                    while rest.len() > 0
+                        decreases rest@.len(),
+                    {
+                        effects.push(rest.remove(0));
+                    }
+                    waits = true;
+                }
             }
-            evi = evi + 1;
+            wp = wp + 1;
         }
-
         if let Some(oidx) = self.owners_find(client, owner) {
             self.owner_set_moving(oidx, true);
-        }
-
-        // Take larger contiguous blocks before smaller ones (matching `room_for`), preserving
-        // `wanted` order for `copies` and `Completion::Imported`.
-        let mut order: Vec<usize> = Vec::with_capacity(wanted.len());
-        let mut oi: usize = 0;
-        while oi < wanted.len()
-            invariant
-                0 <= oi <= wanted@.len(),
-                order@.len() == oi,
-                forall|k: int| 0 <= k < oi as int ==> order@[k] < wanted@.len(),
-            decreases wanted@.len() - oi,
-        {
-            order.push(oi);
-            oi = oi + 1;
-        }
-        // Stable descending insertion sort by `wanted[idx].4` (block size).
-        let mut si: usize = 1;
-        while si < order.len()
-            invariant
-                order@.len() == wanted@.len(),
-                1 <= si <= order@.len() || order@.len() == 0,
-                forall|k: int| 0 <= k < order@.len() ==> order@[k] < wanted@.len(),
-            decreases if order@.len() > si { order@.len() - si } else { 0 },
-        {
-            let mut sj = si;
-            while sj > 0 && wanted[order[sj]].4 > wanted[order[sj - 1]].4
-                invariant
-                    order@.len() == wanted@.len(),
-                    0 <= sj <= si < order@.len(),
-                    forall|k: int| 0 <= k < order@.len() ==> order@[k] < wanted@.len(),
-                decreases sj,
-            {
-                let a = order[sj - 1];
-                let b = order[sj];
-                order[sj - 1] = b;
-                order[sj] = a;
-                sj = sj - 1;
-            }
-            si = si + 1;
-        }
-
-        let mut taken: Vec<Vec<BlockId>> = Vec::with_capacity(wanted.len());
-        let mut ti2: usize = 0;
-        while ti2 < wanted.len()
-            invariant
-                0 <= ti2 <= wanted@.len(),
-                taken@.len() == ti2,
-            decreases wanted@.len() - ti2,
-        {
-            taken.push(Vec::new());
-            ti2 = ti2 + 1;
-        }
-
-        let mut ok_idx: usize = 0;
-        while ok_idx < order.len()
-            invariant
-                self.inv(),
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                order@.len() == wanted@.len(),
-                taken@.len() == wanted@.len(),
-                0 <= ok_idx <= order@.len(),
-                forall|k: int| 0 <= k < order@.len() ==> order@[k] < wanted@.len(),
-            decreases order@.len() - ok_idx,
-        {
-            let index = order[ok_idx];
-            let (class, _, count, region, size) = wanted[index];
-            let mut allocated: Vec<BlockId> = Vec::with_capacity(count as usize);
-            let mut c: u32 = 0;
-            while c < count
-                invariant
-                    self.inv(),
-                    super::keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    0 <= c <= count,
-                decreases count - c,
-            {
-                if size > 0 {
-                    if let Some(block_id) =
-                        self.take_and_alloc_block(region, class, size, Validity::In(memory), 0)
-                    {
-                        allocated.push(block_id);
-                    }
-                }
-                c = c + 1;
-            }
-            taken[index] = allocated;
-            ok_idx = ok_idx + 1;
         }
 
         let deadline = Some(Deadline::At(sat_add_u64(self.now, self.limits.0)));
@@ -1084,61 +942,6 @@ impl BufferPool {
         }
 
         let task = (queue, request);
-        if let Some(trace) = self.traces_get(task) {
-            let mut bytes: u64 = 0;
-            let mut ci: usize = 0;
-            while ci < copies.len()
-                invariant
-                    self.inv(),
-                    super::keeps_outputs(*old(self), *self),
-                    0 <= ci <= copies@.len(),
-                decreases copies@.len() - ci,
-            {
-                let stated = self.block_stated(copies[ci].write);
-                let mut si2: usize = 0;
-                while si2 < stated.len()
-                    invariant
-                        self.inv(),
-                        super::keeps_outputs(*old(self), *self),
-                        0 <= si2 <= stated@.len(),
-                    decreases stated@.len() - si2,
-                {
-                    let (reg, _, cnt) = stated[si2];
-                    let unit = if (reg as usize) < self.regions.len() {
-                        self.regions[reg as usize].unit_bytes
-                    } else {
-                        0
-                    };
-                    let add = super::util::sat_mul_u64(cnt as u64, unit);
-                    bytes = sat_add_u64(bytes, add);
-                    si2 = si2 + 1;
-                }
-                ci = ci + 1;
-            }
-            self.spans.push_back(super::SpanEvent::Begin { trace, bytes });
-        }
-
-        let mut all_evicted: Vec<Key> = Vec::new();
-        let mut ei2: usize = 0;
-        while ei2 < evictions.len()
-            invariant
-                0 <= ei2 <= evictions@.len(),
-            decreases evictions@.len() - ei2,
-        {
-            let mut ki2: usize = 0;
-            while ki2 < evictions[ei2].1.len()
-                invariant
-                    ei2 < evictions@.len(),
-                    0 <= ki2 <= evictions@[ei2 as int].1@.len(),
-                decreases evictions@[ei2 as int].1@.len() - ki2,
-            {
-                all_evicted.push(evictions[ei2].1[ki2]);
-                ki2 = ki2 + 1;
-            }
-            ei2 = ei2 + 1;
-        }
-
-        // An import of no page still starts a task, of no copy: the main loop returns its lend.
         self.hold_copies(task, copies);
         self.imports_insert(
             task,
@@ -1147,16 +950,17 @@ impl BufferPool {
                 lender,
                 push,
                 transport,
-                evicted: all_evicted,
             },
         );
         self.responses_insert(task, Vec::new());
-        self.started.push_back(task);
+        if !waits {
+            self.begin_span(task);
+            self.started.push_back(task);
+        }
+        self.apply(effects);
         Ok(None)
     }
 
-    /// What the import `task` copies, for the main loop that runs it; `None` for a task that is
-    /// no import.
     pub fn import_work(&self, task: (QueueId, RequestId)) -> Option<ImportWork>
         requires
             self.inv(),
@@ -1267,7 +1071,7 @@ impl BufferPool {
         if !ok {
             return Some(Completion::Failed);
         }
-        let mut runs: Vec<crate::storage::Run> = Vec::new();
+        let mut runs: Vec<crate::storage::Page> = Vec::new();
         let mut ci: usize = 0;
         while ci < copies.len()
             invariant
@@ -1315,13 +1119,9 @@ impl BufferPool {
                 0 <= ci2 <= copies@.len(),
             decreases copies@.len() - ci2,
         {
-            self.touch(copies[ci2].write);
             ci2 = ci2 + 1;
         }
-        Some(Completion::Imported {
-            runs,
-            evicted: importing.evicted,
-        })
+        Some(Completion::Imported { pages: runs })
     }
 }
 

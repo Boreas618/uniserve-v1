@@ -344,12 +344,12 @@ impl Versions {
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
-        VERSIONS.spec_oldest() == 13,
-        VERSIONS.spec_newest() == 13,
+        VERSIONS.spec_oldest() == 14,
+        VERSIONS.spec_newest() == 14,
 {
     Versions {
-        oldest: 13,
-        newest: 13,
+        oldest: 14,
+        newest: 14,
     }
 }
 
@@ -551,6 +551,11 @@ pub struct Region {
 }
 
 /// A kind of block declared by a session layout.
+///
+/// A class of a context the model declares (`context` stated) holds its blocks as pages of the
+/// arena of its owner's group, each block one page of every shape of `pages`, placed by the
+/// arena's allocator. Any other class (encoder outputs, stored trajectories) holds its blocks as
+/// units of a region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
@@ -559,6 +564,27 @@ pub struct Class {
     pub host: Option<(u8, u32)>,
     pub tensors: [u8; 32],
     pub encoding: [u8; 32],
+    /// How the context of the class's blocks grows with a request.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    // NAME-PENDING: `context`; `kv_cache_spec` (vLLM v1 `KVCacheSpec`, vllm/v1/kv_cache_interface.py).
+    pub context: Option<Context>,
+    /// The pages of one block, `(bytes, alignment)` each, in the order the kernels read them.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    // NAME-PENDING: `pages`; `page_sizes` (vLLM v1 `KVCacheSpec.page_size_bytes`), `shapes` (NumPy array shape).
+    pub pages: Vec<(u64, u64)>,
+}
+
+/// How a context grows with its request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
+// NAME-PENDING: `Context`; `KVCacheSpec` with `Appended` as `FullAttentionSpec` and `Overwritten` as `MambaSpec` (vLLM v1, vllm/v1/kv_cache_interface.py).
+pub enum Context {
+    /// Appended to as the request advances: one block every `positions` positions.
+    Appended { positions: u32 },
+    /// Kept once per request and overwritten as it advances (a recurrent state): one block.
+    Overwritten,
 }
 
 /// One worker group of a session layout.
@@ -672,14 +698,60 @@ pub struct Lender {
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Registers {
     pub completed: Vec<u32>,
-    pub capacity: Vec<(u8, u32)>,
 }
 
 /// Stamps `(group, sequence)` that deferred work waits for.
 pub type Stamps = Vec<(GroupId, u64)>;
 
-/// A run of units `(region, first_unit, count)`.
-pub type Run = (u8, u32, u32);
+/// A page's place: an arena, by its number on the host, and the page's bytes there, in the bytes
+/// of one rank's part (the ranks of a group share every offset). An arena is memory mapped once:
+/// a group's device arena, whose pages the queue pair's allocator places, or a region of the
+/// session layout, whose units a block of the region holds (`offset` is then its first unit
+/// times the region's part bytes). A page grants nothing: it states a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+// NAME-PENDING: `Page` (Linux mm `struct page`; vLLM PagedAttention, Kwon et al., SOSP 2023); `Block` (vLLM `KVCacheBlock`).
+pub struct Page {
+    pub arena: u32,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+/// Where a page's bytes are, or go: a place in an arena, or a tier by its number among the tiers
+/// the deployment registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+// NAME-PENDING: `Location`; `Backing` (Linux mm backing store, `struct backing_dev_info`), `Tier` (Linux mm/memory-tiers.c).
+pub enum Location {
+    Page(Page),
+    Tier(u32),
+}
+
+/// A page a step needs, or a copy the base may keep, as the queue pair's allocator is asked for
+/// it (`evoserve::allocator::Demand`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+// NAME-PENDING: `Demand`; `AllocContext` (Linux mm/internal.h `struct alloc_context`), `Reservation` (Linux hugetlb reservations, mm/hugetlb.c).
+pub struct Demand {
+    /// The request whose context grows, or whose page the copy duplicates.
+    pub owner: OwnerId,
+    /// The context, as its class.
+    pub context: u32,
+    /// The position after the page's last one.
+    pub position: u32,
+    /// The arena the page goes in.
+    pub arena: u32,
+    pub bytes: u64,
+    /// The alignment its kernel reads it at: the offset must be a multiple of it.
+    pub align: u64,
+    /// Whether the base may go without the page.
+    pub optional: bool,
+    /// What the page copies: `None` for bytes a step computes, else where they are now.
+    pub copy_of: Option<Location>,
+}
 
 /// A request on the buffer pool's submission queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -691,13 +763,6 @@ pub enum Request {
     Detach {
         owner: OwnerId,
         after: Stamps,
-    },
-    Allocate {
-        owner: OwnerId,
-        class: u8,
-        at: u32,
-        count: u32,
-        units: u32,
     },
     Pin {
         owner: OwnerId,
@@ -734,10 +799,6 @@ pub enum Request {
     Evict {
         keys: Vec<Key>,
     },
-    Victims {
-        region: u8,
-        keys: Vec<Key>,
-    },
     Load {
         owner: OwnerId,
         class: u8,
@@ -771,13 +832,11 @@ pub enum Request {
         deadline: u64,
     },
     List,
+    /// The quota of arena `arena` changed: it takes `bytes`, which it does when it grows, and when
+    /// it shrinks once no page it holds reaches past them (`Completion::Resized`).
     Resize {
-        region: u8,
-        units: u32,
-    },
-    Tail {
-        region: u8,
-        units: u32,
+        arena: u32,
+        bytes: u64,
     },
     Replicate {
         owner: OwnerId,
@@ -795,27 +854,55 @@ pub enum Request {
         transport: TransportCode,
         trace: u64,
     },
+    /// The step of group `group` whose batch `stamp` writes the pages it needs: each item is an
+    /// owner and the positions its contexts reach in the step. The pool asks the queue pair's
+    /// allocator for the pages of the blocks they reach that the owner does not hold, each item's
+    /// placed whole or not at all, and responds to each item with `Place`, or with `Shortage`
+    /// once the allocator found no room after migrating.
+    // NAME-PENDING: `Grow`; `AllocExtend` (SGLang `TokenToKVPoolAllocator.alloc_extend`), `AppendSlots` (vLLM v0 `BlockSpaceManager.append_slots`).
+    Grow {
+        group: GroupId,
+        stamp: u64,
+        items: Vec<(OwnerId, u32)>,
+    },
+    /// The allocator's answer to the question `question` (`Completion::Ask`): `offsets` to
+    /// `allocate`, `moves` to `migrate`. The Storage Server answers the question it holds with it.
+    // NAME-PENDING: `Answer`; `Reply` (seL4 `seL4_Reply`; L4 IPC reply, Liedtke 1995).
+    Answer {
+        question: u64,
+        offsets: Vec<Option<u64>>,
+        moves: Vec<(Page, Location)>,
+    },
+    /// The end of the move `id` (`Completion::Move`): `ok` when its copy and the repointing of
+    /// its tables were carried out, with the stamps of the last batches launched with the page's
+    /// old place.
+    // NAME-PENDING: `Moved`; `Migrated` (Linux mm/migrate.c `migrate_pages`, `nr_succeeded`).
+    Moved {
+        id: u64,
+        ok: bool,
+        after: Stamps,
+    },
+    /// A new allocator instance answers the queue pair's questions from now on: the next
+    /// question states every place its arenas hold.
+    // NAME-PENDING: `Instance`; `Register` (Linux `register_shrinker`), `Rebind` (Zircon `zx_pager_create` binding a pager to its VMOs).
+    Instance,
 }
 
 /// The result a completion on the buffer pool's completion queue carries.
+///
+/// `Ask`, `Move` and `Freed` respond to no request: they are written under request number 0,
+/// which no request takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Completion {
     Done,
     Refused {
         cause: Cause,
     },
-    Full {
-        region: u8,
-    },
     Attached {
         slot: u32,
     },
-    Allocated {
-        runs: Vec<Run>,
-        evicted: Vec<Key>,
-    },
     Pinned {
-        blocks: Vec<Vec<Run>>,
+        blocks: Vec<Vec<Page>>,
         host: u32,
     },
     Committed,
@@ -823,9 +910,8 @@ pub enum Completion {
     Copy {
         group: GroupId,
         keys: Vec<Key>,
-        from: Vec<Run>,
-        to: Vec<Run>,
-        evicted: Vec<Key>,
+        from: Vec<Page>,
+        to: Vec<Page>,
         encodings: Option<([u8; 32], [u8; 32])>,
         parts: Vec<u64>,
     },
@@ -838,29 +924,61 @@ pub enum Completion {
     Restored,
     Failed,
     Imported {
-        runs: Vec<Run>,
-        evicted: Vec<Key>,
+        pages: Vec<Page>,
     },
     Evicted {
         keys: Vec<Key>,
     },
     Prefetched {
         found: u32,
-        evicted: Vec<Key>,
     },
     Listing {
         keys: Vec<(Key, u8, u16, u8, Groups, Groups)>,
     },
+    /// The arena's bytes after a `Resize`.
     Resized {
-        units: u32,
-        evicted: Vec<Key>,
-    },
-    Tail {
-        keys: Vec<Key>,
+        bytes: u64,
     },
     Replicated {
-        runs: Vec<Run>,
-        evicted: Vec<Key>,
+        pages: Vec<Page>,
+    },
+    /// A question to the queue pair's allocator, which `Request::Answer` answers:
+    /// `allocate(demands)`, or `migrate(demands)` when `migrate`. `held` states every place the
+    /// queue pair's arenas hold, to an allocator instance that answers its first question.
+    // NAME-PENDING: `Ask`; `Fault` (the L4 pager protocol: the kernel sends a page fault to the user-level pager, Liedtke 1995; seL4 fault endpoints), `Upcall` (Clark, SOSP 1985).
+    Ask {
+        question: u64,
+        migrate: bool,
+        demands: Vec<Demand>,
+        held: Option<Vec<Page>>,
+    },
+    /// The pages of a `Grow` item: every block of the owner's contexts up to position `through`
+    /// is placed, and `blocks` states the new ones as `(class, position, pages)`.
+    // NAME-PENDING: `Place`; `Map` (L4 `map` operation, Liedtke 1995; seL4 `seL4_ARM_Page_Map`).
+    Place {
+        owner: OwnerId,
+        through: u32,
+        blocks: Vec<(u8, u32, Vec<Page>)>,
+    },
+    /// A move to carry out: copy `page` to `to` after the batches `after`, repoint the tables,
+    /// and report its end with `Request::Moved`.
+    // NAME-PENDING: `Move`; `Migrate` (Linux mm/migrate.c `migrate_pages`).
+    Move {
+        id: u64,
+        page: Page,
+        to: Location,
+        after: Stamps,
+    },
+    /// Places the queue pair's allocator learns are free (`Allocator::deallocate`).
+    // NAME-PENDING: `Freed`; `Unmap` (L4 `unmap`, Liedtke 1995), `ReleasePages` (Linux mm/swap.c `release_pages`).
+    Freed {
+        pages: Vec<Page>,
+    },
+    /// A request's pages found no room once the allocator migrated, or a region no units: the
+    /// owner's whose context it grew, if any. Nothing of it is held.
+    // NAME-PENDING: `Shortage`; `Oom` (Linux mm/oom_kill.c), `Preempted` (vLLM scheduler preemption by recomputation).
+    Shortage {
+        owner: Option<OwnerId>,
     },
 }
 
@@ -976,25 +1094,193 @@ pub open spec fn spec_encode_keys(keys: Seq<Key>) -> Seq<u8> {
     spec_u32_to_le_bytes(keys.len() as u32) + spec_keys_body(keys)
 }
 
-/// Spec encoding of one [`Run`].
-pub open spec fn spec_encode_run(run: Run) -> Seq<u8> {
-    seq![run.0] + spec_u32_to_le_bytes(run.1) + spec_u32_to_le_bytes(run.2)
+/// Spec encoding of one entry of an import's tables, `(class, first position, count)`.
+pub open spec fn spec_encode_table(table: (u8, u32, u32)) -> Seq<u8> {
+    seq![table.0] + spec_u32_to_le_bytes(table.1) + spec_u32_to_le_bytes(table.2)
 }
 
-/// Spec encoding of a sequence of runs (without the leading count).
-pub open spec fn spec_runs_body(runs: Seq<Run>) -> Seq<u8>
-    decreases runs.len(),
+/// Spec encoding of an import's tables (without the leading count).
+pub open spec fn spec_tables_body(tables: Seq<(u8, u32, u32)>) -> Seq<u8>
+    decreases tables.len(),
 {
-    if runs.len() == 0 {
+    if tables.len() == 0 {
         Seq::empty()
     } else {
-        spec_runs_body(runs.drop_last()) + spec_encode_run(runs.last())
+        spec_tables_body(tables.drop_last()) + spec_encode_table(tables.last())
     }
 }
 
-/// Spec encoding of a length-prefixed run list.
-pub open spec fn spec_encode_runs(runs: Seq<Run>) -> Seq<u8> {
-    spec_u32_to_le_bytes(runs.len() as u32) + spec_runs_body(runs)
+/// Spec encoding of an import's length-prefixed tables.
+pub open spec fn spec_encode_tables(tables: Seq<(u8, u32, u32)>) -> Seq<u8> {
+    spec_u32_to_le_bytes(tables.len() as u32) + spec_tables_body(tables)
+}
+
+/// Spec encoding of one [`Page`].
+pub open spec fn spec_encode_page(page: Page) -> Seq<u8> {
+    spec_u32_to_le_bytes(page.arena) + spec_u64_to_le_bytes(page.offset) + spec_u64_to_le_bytes(page.bytes)
+}
+
+/// Spec encoding of a sequence of pages (without the leading count).
+pub open spec fn spec_pages_body(pages: Seq<Page>) -> Seq<u8>
+    decreases pages.len(),
+{
+    if pages.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_pages_body(pages.drop_last()) + spec_encode_page(pages.last())
+    }
+}
+
+/// Spec encoding of a length-prefixed page list.
+pub open spec fn spec_encode_pages(pages: Seq<Page>) -> Seq<u8> {
+    spec_u32_to_le_bytes(pages.len() as u32) + spec_pages_body(pages)
+}
+
+/// Spec encoding of one [`Location`].
+pub open spec fn spec_encode_location(location: Location) -> Seq<u8> {
+    match location {
+        Location::Page(page) => seq![0u8] + spec_encode_page(page),
+        Location::Tier(tier) => seq![1u8] + spec_u32_to_le_bytes(tier),
+    }
+}
+
+/// Spec encoding of what a demand copies.
+pub open spec fn spec_encode_copy_of(copy_of: Option<Location>) -> Seq<u8> {
+    match copy_of {
+        None => seq![0u8],
+        Some(location) => seq![1u8] + spec_encode_location(location),
+    }
+}
+
+/// Spec encoding of one [`Demand`].
+pub open spec fn spec_encode_demand(d: Demand) -> Seq<u8> {
+    spec_u64_to_le_bytes(d.owner.0)
+        + spec_u32_to_le_bytes(d.context)
+        + spec_u32_to_le_bytes(d.position)
+        + spec_u32_to_le_bytes(d.arena)
+        + spec_u64_to_le_bytes(d.bytes)
+        + spec_u64_to_le_bytes(d.align)
+        + seq![if d.optional { 1u8 } else { 0u8 }]
+        + spec_encode_copy_of(d.copy_of)
+}
+
+/// Spec encoding of a sequence of demands (without the leading count).
+pub open spec fn spec_demands_body(demands: Seq<Demand>) -> Seq<u8>
+    decreases demands.len(),
+{
+    if demands.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_demands_body(demands.drop_last()) + spec_encode_demand(demands.last())
+    }
+}
+
+/// Spec encoding of a length-prefixed demand list.
+pub open spec fn spec_encode_demands(demands: Seq<Demand>) -> Seq<u8> {
+    spec_u32_to_le_bytes(demands.len() as u32) + spec_demands_body(demands)
+}
+
+/// Spec encoding of one offset an allocator answered.
+pub open spec fn spec_encode_offset(offset: Option<u64>) -> Seq<u8> {
+    match offset {
+        None => seq![0u8],
+        Some(o) => seq![1u8] + spec_u64_to_le_bytes(o),
+    }
+}
+
+/// Spec encoding of a sequence of offsets (without the leading count).
+pub open spec fn spec_offsets_body(offsets: Seq<Option<u64>>) -> Seq<u8>
+    decreases offsets.len(),
+{
+    if offsets.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_offsets_body(offsets.drop_last()) + spec_encode_offset(offsets.last())
+    }
+}
+
+/// Spec encoding of a length-prefixed offset list.
+pub open spec fn spec_encode_offsets(offsets: Seq<Option<u64>>) -> Seq<u8> {
+    spec_u32_to_le_bytes(offsets.len() as u32) + spec_offsets_body(offsets)
+}
+
+/// Spec encoding of one move an allocator answered.
+pub open spec fn spec_encode_move(m: (Page, Location)) -> Seq<u8> {
+    spec_encode_page(m.0) + spec_encode_location(m.1)
+}
+
+/// Spec encoding of a sequence of moves (without the leading count).
+pub open spec fn spec_moves_body(moves: Seq<(Page, Location)>) -> Seq<u8>
+    decreases moves.len(),
+{
+    if moves.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_moves_body(moves.drop_last()) + spec_encode_move(moves.last())
+    }
+}
+
+/// Spec encoding of a length-prefixed move list.
+pub open spec fn spec_encode_moves(moves: Seq<(Page, Location)>) -> Seq<u8> {
+    spec_u32_to_le_bytes(moves.len() as u32) + spec_moves_body(moves)
+}
+
+/// Spec encoding of one item of a `Grow`.
+pub open spec fn spec_encode_item(item: (OwnerId, u32)) -> Seq<u8> {
+    spec_u64_to_le_bytes(item.0.0) + spec_u32_to_le_bytes(item.1)
+}
+
+/// Spec encoding of a sequence of `Grow` items (without the leading count).
+pub open spec fn spec_items_body(items: Seq<(OwnerId, u32)>) -> Seq<u8>
+    decreases items.len(),
+{
+    if items.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_items_body(items.drop_last()) + spec_encode_item(items.last())
+    }
+}
+
+/// Spec encoding of a length-prefixed item list.
+pub open spec fn spec_encode_items(items: Seq<(OwnerId, u32)>) -> Seq<u8> {
+    spec_u32_to_le_bytes(items.len() as u32) + spec_items_body(items)
+}
+
+/// Spec encoding of one block a `Place` states: its class, position and pages.
+pub open spec fn spec_encode_placed(block: (u8, u32, Vec<Page>)) -> Seq<u8> {
+    seq![block.0] + spec_u32_to_le_bytes(block.1) + spec_encode_pages(block.2@)
+}
+
+/// Spec encoding of a sequence of placed blocks (without the leading count).
+pub open spec fn spec_placed_body(blocks: Seq<(u8, u32, Vec<Page>)>) -> Seq<u8>
+    decreases blocks.len(),
+{
+    if blocks.len() == 0 {
+        Seq::empty()
+    } else {
+        spec_placed_body(blocks.drop_last()) + spec_encode_placed(blocks.last())
+    }
+}
+
+/// Spec encoding of a length-prefixed list of placed blocks.
+pub open spec fn spec_encode_placed_blocks(blocks: Seq<(u8, u32, Vec<Page>)>) -> Seq<u8> {
+    spec_u32_to_le_bytes(blocks.len() as u32) + spec_placed_body(blocks)
+}
+
+/// Spec encoding of the places a question states as held.
+pub open spec fn spec_encode_held(held: Option<Vec<Page>>) -> Seq<u8> {
+    match held {
+        None => seq![0u8],
+        Some(pages) => seq![1u8] + spec_encode_pages(pages@),
+    }
+}
+
+/// Spec encoding of an optional owner.
+pub open spec fn spec_encode_opt_owner(owner: Option<OwnerId>) -> Seq<u8> {
+    match owner {
+        None => seq![0u8],
+        Some(o) => seq![1u8] + spec_u64_to_le_bytes(o.0),
+    }
 }
 
 /// Spec encoding of a sequence of stamps (without the leading count).
@@ -1033,14 +1319,14 @@ pub open spec fn spec_u64s_body(values: Seq<u64>) -> Seq<u8>
     }
 }
 
-/// Spec encoding of a sequence of run-lists (`Vec<Vec<Run>>`, without leading count).
-pub open spec fn spec_blocks_body(blocks: Seq<Vec<Run>>) -> Seq<u8>
+/// Spec encoding of a sequence of page lists (`Vec<Vec<Page>>`, without leading count).
+pub open spec fn spec_blocks_body(blocks: Seq<Vec<Page>>) -> Seq<u8>
     decreases blocks.len(),
 {
     if blocks.len() == 0 {
         Seq::empty()
     } else {
-        spec_blocks_body(blocks.drop_last()) + spec_encode_runs(blocks.last()@)
+        spec_blocks_body(blocks.drop_last()) + spec_encode_pages(blocks.last()@)
     }
 }
 
@@ -1073,14 +1359,6 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
         }
         Request::Detach { owner, after } => {
             seq![1u8] + spec_u64_to_le_bytes(owner.0) + spec_encode_stamps(after@)
-        }
-        Request::Allocate { owner, class, at, count, units } => {
-            seq![2u8]
-                + spec_u64_to_le_bytes(owner.0)
-                + seq![class]
-                + spec_u32_to_le_bytes(at)
-                + spec_u32_to_le_bytes(count)
-                + spec_u32_to_le_bytes(units)
         }
         Request::Pin { owner, class, at, keys } => {
             seq![3u8]
@@ -1122,9 +1400,6 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
         Request::Evict { keys } => {
             seq![8u8] + spec_encode_keys(keys@)
         }
-        Request::Victims { region, keys } => {
-            seq![9u8] + seq![region] + spec_encode_keys(keys@)
-        }
         Request::Load { owner, class, at, keys } => {
             seq![10u8]
                 + spec_u64_to_le_bytes(owner.0)
@@ -1156,11 +1431,8 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + spec_u64_to_le_bytes(deadline)
         }
         Request::List => seq![16u8],
-        Request::Resize { region, units } => {
-            seq![17u8] + seq![region] + spec_u32_to_le_bytes(units)
-        }
-        Request::Tail { region, units } => {
-            seq![20u8] + seq![region] + spec_u32_to_le_bytes(units)
+        Request::Resize { arena, bytes } => {
+            seq![17u8] + spec_u32_to_le_bytes(arena) + spec_u64_to_le_bytes(bytes)
         }
         Request::Replicate { owner, class, at, from, group, after } => {
             seq![18u8]
@@ -1178,7 +1450,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
             };
             seq![19u8]
                 + spec_u64_to_le_bytes(owner.0)
-                + spec_encode_runs(tables@)
+                + spec_encode_tables(tables@)
                 + spec_encode_opt_bytes(endpoint_bytes)
                 + spec_u32_to_le_bytes(lender.session)
                 + spec_u64_to_le_bytes(lender.owner.0)
@@ -1186,6 +1458,22 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + seq![transport.0]
                 + spec_u64_to_le_bytes(trace)
         }
+        Request::Grow { group, stamp, items } => {
+            seq![21u8] + seq![group.0] + spec_u64_to_le_bytes(stamp) + spec_encode_items(items@)
+        }
+        Request::Answer { question, offsets, moves } => {
+            seq![22u8]
+                + spec_u64_to_le_bytes(question)
+                + spec_encode_offsets(offsets@)
+                + spec_encode_moves(moves@)
+        }
+        Request::Moved { id, ok, after } => {
+            seq![23u8]
+                + spec_u64_to_le_bytes(id)
+                + seq![if ok { 1u8 } else { 0u8 }]
+                + spec_encode_stamps(after@)
+        }
+        Request::Instance => seq![24u8],
     }
 }
 
@@ -1194,11 +1482,7 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
     spec_u64_to_le_bytes(id.0) + match comp {
         Completion::Done => seq![0u8],
         Completion::Refused { cause } => seq![1u8] + seq![spec_cause_byte(cause)],
-        Completion::Full { region } => seq![2u8] + seq![region],
         Completion::Attached { slot } => seq![3u8] + spec_u32_to_le_bytes(slot),
-        Completion::Allocated { runs, evicted } => {
-            seq![4u8] + spec_encode_runs(runs@) + spec_encode_keys(evicted@)
-        }
         Completion::Pinned { blocks, host } => {
             seq![5u8]
                 + spec_u32_to_le_bytes(blocks@.len() as u32)
@@ -1207,7 +1491,7 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
         }
         Completion::Committed => seq![6u8],
         Completion::Duplicate => seq![7u8],
-        Completion::Copy { group, keys, from, to, evicted, encodings, parts } => {
+        Completion::Copy { group, keys, from, to, encodings, parts } => {
             let enc_bytes = match encodings {
                 None => seq![0u8],
                 Some((src, dst)) => seq![1u8] + src@ + dst@,
@@ -1215,9 +1499,8 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
             seq![8u8]
                 + seq![group.0]
                 + spec_encode_keys(keys@)
-                + spec_encode_runs(from@)
-                + spec_encode_runs(to@)
-                + spec_encode_keys(evicted@)
+                + spec_encode_pages(from@)
+                + spec_encode_pages(to@)
                 + enc_bytes
                 + spec_u32_to_le_bytes(parts@.len() as u32)
                 + spec_u64s_body(parts@)
@@ -1227,24 +1510,37 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
         Completion::Stored { keys } => seq![11u8] + spec_encode_keys(keys@),
         Completion::Saved => seq![12u8],
         Completion::Restored => seq![13u8],
-        Completion::Imported { runs, evicted } => {
-            seq![14u8] + spec_encode_runs(runs@) + spec_encode_keys(evicted@)
-        }
+        Completion::Imported { pages } => seq![14u8] + spec_encode_pages(pages@),
         Completion::Failed => seq![15u8],
         Completion::Evicted { keys } => seq![16u8] + spec_encode_keys(keys@),
-        Completion::Prefetched { found, evicted } => {
-            seq![17u8] + spec_u32_to_le_bytes(found) + spec_encode_keys(evicted@)
-        }
+        Completion::Prefetched { found } => seq![17u8] + spec_u32_to_le_bytes(found),
         Completion::Listing { keys } => {
             seq![18u8] + spec_u32_to_le_bytes(keys@.len() as u32) + spec_listing_body(keys@)
         }
-        Completion::Resized { units, evicted } => {
-            seq![19u8] + spec_u32_to_le_bytes(units) + spec_encode_keys(evicted@)
+        Completion::Resized { bytes } => seq![19u8] + spec_u64_to_le_bytes(bytes),
+        Completion::Replicated { pages } => seq![20u8] + spec_encode_pages(pages@),
+        Completion::Ask { question, migrate, demands, held } => {
+            seq![22u8]
+                + spec_u64_to_le_bytes(question)
+                + seq![if migrate { 1u8 } else { 0u8 }]
+                + spec_encode_demands(demands@)
+                + spec_encode_held(held)
         }
-        Completion::Replicated { runs, evicted } => {
-            seq![20u8] + spec_encode_runs(runs@) + spec_encode_keys(evicted@)
+        Completion::Place { owner, through, blocks } => {
+            seq![23u8]
+                + spec_u64_to_le_bytes(owner.0)
+                + spec_u32_to_le_bytes(through)
+                + spec_encode_placed_blocks(blocks@)
         }
-        Completion::Tail { keys } => seq![21u8] + spec_encode_keys(keys@),
+        Completion::Move { id, page, to, after } => {
+            seq![24u8]
+                + spec_u64_to_le_bytes(id)
+                + spec_encode_page(page)
+                + spec_encode_location(to)
+                + spec_encode_stamps(after@)
+        }
+        Completion::Freed { pages } => seq![25u8] + spec_encode_pages(pages@),
+        Completion::Shortage { owner } => seq![26u8] + spec_encode_opt_owner(owner),
     }
 }
 
@@ -1392,42 +1688,317 @@ fn push_keys(out: &mut Vec<u8>, keys: &[Key])
     }
 }
 
-fn push_run(out: &mut Vec<u8>, run: &Run)
+fn push_table(out: &mut Vec<u8>, table: &(u8, u32, u32))
     ensures
-        final(out)@ =~= old(out)@ + spec_encode_run(*run),
+        final(out)@ =~= old(out)@ + spec_encode_table(*table),
 {
-    out.push(run.0);
-    push_u32_le(out, run.1);
-    push_u32_le(out, run.2);
+    out.push(table.0);
+    push_u32_le(out, table.1);
+    push_u32_le(out, table.2);
 }
 
-fn push_runs(out: &mut Vec<u8>, runs: &[Run])
+fn push_tables(out: &mut Vec<u8>, tables: &[(u8, u32, u32)])
     ensures
-        final(out)@ =~= old(out)@ + spec_encode_runs(runs@),
+        final(out)@ =~= old(out)@ + spec_encode_tables(tables@),
 {
-    let ghost base = old(out)@ + spec_u32_to_le_bytes(runs@.len() as u32);
-    push_u32_le(out, runs.len() as u32);
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(tables@.len() as u32);
+    push_u32_le(out, tables.len() as u32);
     let mut i: usize = 0;
-    while i < runs.len()
+    while i < tables.len()
         invariant
-            i <= runs@.len(),
-            out@ =~= base + spec_runs_body(runs@.subrange(0, i as int)),
-        decreases runs@.len() - i,
+            i <= tables@.len(),
+            out@ =~= base + spec_tables_body(tables@.subrange(0, i as int)),
+        decreases tables@.len() - i,
     {
-        let ghost prev = runs@.subrange(0, i as int);
-        let ghost next = runs@.subrange(0, (i + 1) as int);
-        push_run(out, &runs[i]);
+        let ghost prev = tables@.subrange(0, i as int);
+        let ghost next = tables@.subrange(0, (i + 1) as int);
+        push_table(out, &tables[i]);
         proof {
             assert(next.drop_last() =~= prev);
-            assert(next.last() == runs@[i as int]);
-            assert(spec_runs_body(next) =~= spec_runs_body(prev) + spec_encode_run(runs@[i as int]));
-            assert((base + spec_runs_body(prev)) + spec_encode_run(runs@[i as int])
-                =~= base + spec_runs_body(next));
+            assert(next.last() == tables@[i as int]);
+            assert(spec_tables_body(next) =~= spec_tables_body(prev) + spec_encode_table(tables@[i as int]));
+            assert((base + spec_tables_body(prev)) + spec_encode_table(tables@[i as int])
+                =~= base + spec_tables_body(next));
         }
         i += 1;
     }
     proof {
-        assert(runs@.subrange(0, runs@.len() as int) =~= runs@);
+        assert(tables@.subrange(0, tables@.len() as int) =~= tables@);
+    }
+}
+
+fn push_page(out: &mut Vec<u8>, page: &Page)
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_page(*page),
+{
+    push_u32_le(out, page.arena);
+    push_u64_le(out, page.offset);
+    push_u64_le(out, page.bytes);
+}
+
+fn push_pages(out: &mut Vec<u8>, pages: &[Page])
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_pages(pages@),
+{
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(pages@.len() as u32);
+    push_u32_le(out, pages.len() as u32);
+    let mut i: usize = 0;
+    while i < pages.len()
+        invariant
+            i <= pages@.len(),
+            out@ =~= base + spec_pages_body(pages@.subrange(0, i as int)),
+        decreases pages@.len() - i,
+    {
+        let ghost prev = pages@.subrange(0, i as int);
+        let ghost next = pages@.subrange(0, (i + 1) as int);
+        push_page(out, &pages[i]);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == pages@[i as int]);
+            assert(spec_pages_body(next) =~= spec_pages_body(prev) + spec_encode_page(pages@[i as int]));
+            assert((base + spec_pages_body(prev)) + spec_encode_page(pages@[i as int])
+                =~= base + spec_pages_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(pages@.subrange(0, pages@.len() as int) =~= pages@);
+    }
+}
+
+fn push_location(out: &mut Vec<u8>, location: &Location)
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_location(*location),
+{
+    match location {
+        Location::Page(page) => {
+            out.push(0);
+            push_page(out, page);
+        }
+        Location::Tier(tier) => {
+            out.push(1);
+            push_u32_le(out, *tier);
+        }
+    }
+}
+
+fn push_copy_of(out: &mut Vec<u8>, copy_of: &Option<Location>)
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_copy_of(*copy_of),
+{
+    match copy_of {
+        None => out.push(0),
+        Some(location) => {
+            out.push(1);
+            push_location(out, location);
+        }
+    }
+}
+
+fn push_demand(out: &mut Vec<u8>, demand: &Demand)
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_demand(*demand),
+{
+    let ghost base = old(out)@;
+    push_u64_le(out, demand.owner.0);
+    push_u32_le(out, demand.context);
+    push_u32_le(out, demand.position);
+    push_u32_le(out, demand.arena);
+    push_u64_le(out, demand.bytes);
+    push_u64_le(out, demand.align);
+    out.push(if demand.optional { 1 } else { 0 });
+    push_copy_of(out, &demand.copy_of);
+    proof {
+        assert(out@ =~= base + spec_u64_to_le_bytes(demand.owner.0) + spec_u32_to_le_bytes(demand.context)
+            + spec_u32_to_le_bytes(demand.position) + spec_u32_to_le_bytes(demand.arena)
+            + spec_u64_to_le_bytes(demand.bytes) + spec_u64_to_le_bytes(demand.align)
+            + seq![if demand.optional { 1u8 } else { 0u8 }] + spec_encode_copy_of(demand.copy_of));
+    }
+}
+
+fn push_demands(out: &mut Vec<u8>, demands: &[Demand])
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_demands(demands@),
+{
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(demands@.len() as u32);
+    push_u32_le(out, demands.len() as u32);
+    let mut i: usize = 0;
+    while i < demands.len()
+        invariant
+            i <= demands@.len(),
+            out@ =~= base + spec_demands_body(demands@.subrange(0, i as int)),
+        decreases demands@.len() - i,
+    {
+        let ghost prev = demands@.subrange(0, i as int);
+        let ghost next = demands@.subrange(0, (i + 1) as int);
+        push_demand(out, &demands[i]);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == demands@[i as int]);
+            assert(spec_demands_body(next) =~= spec_demands_body(prev) + spec_encode_demand(demands@[i as int]));
+            assert((base + spec_demands_body(prev)) + spec_encode_demand(demands@[i as int])
+                =~= base + spec_demands_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(demands@.subrange(0, demands@.len() as int) =~= demands@);
+    }
+}
+
+fn push_offsets(out: &mut Vec<u8>, offsets: &[Option<u64>])
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_offsets(offsets@),
+{
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(offsets@.len() as u32);
+    push_u32_le(out, offsets.len() as u32);
+    let mut i: usize = 0;
+    while i < offsets.len()
+        invariant
+            i <= offsets@.len(),
+            out@ =~= base + spec_offsets_body(offsets@.subrange(0, i as int)),
+        decreases offsets@.len() - i,
+    {
+        let ghost prev = offsets@.subrange(0, i as int);
+        let ghost next = offsets@.subrange(0, (i + 1) as int);
+        match offsets[i] {
+            None => out.push(0),
+            Some(offset) => {
+                out.push(1);
+                push_u64_le(out, offset);
+            }
+        }
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == offsets@[i as int]);
+            assert(spec_offsets_body(next) =~= spec_offsets_body(prev) + spec_encode_offset(offsets@[i as int]));
+            assert((base + spec_offsets_body(prev)) + spec_encode_offset(offsets@[i as int])
+                =~= base + spec_offsets_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(offsets@.subrange(0, offsets@.len() as int) =~= offsets@);
+    }
+}
+
+fn push_moves(out: &mut Vec<u8>, moves: &[(Page, Location)])
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_moves(moves@),
+{
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(moves@.len() as u32);
+    push_u32_le(out, moves.len() as u32);
+    let mut i: usize = 0;
+    while i < moves.len()
+        invariant
+            i <= moves@.len(),
+            out@ =~= base + spec_moves_body(moves@.subrange(0, i as int)),
+        decreases moves@.len() - i,
+    {
+        let ghost prev = moves@.subrange(0, i as int);
+        let ghost next = moves@.subrange(0, (i + 1) as int);
+        push_page(out, &moves[i].0);
+        push_location(out, &moves[i].1);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == moves@[i as int]);
+            assert(spec_moves_body(next) =~= spec_moves_body(prev) + spec_encode_move(moves@[i as int]));
+            assert((base + spec_moves_body(prev)) + spec_encode_move(moves@[i as int])
+                =~= base + spec_moves_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(moves@.subrange(0, moves@.len() as int) =~= moves@);
+    }
+}
+
+fn push_items(out: &mut Vec<u8>, items: &[(OwnerId, u32)])
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_items(items@),
+{
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(items@.len() as u32);
+    push_u32_le(out, items.len() as u32);
+    let mut i: usize = 0;
+    while i < items.len()
+        invariant
+            i <= items@.len(),
+            out@ =~= base + spec_items_body(items@.subrange(0, i as int)),
+        decreases items@.len() - i,
+    {
+        let ghost prev = items@.subrange(0, i as int);
+        let ghost next = items@.subrange(0, (i + 1) as int);
+        push_u64_le(out, items[i].0.0);
+        push_u32_le(out, items[i].1);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == items@[i as int]);
+            assert(spec_items_body(next) =~= spec_items_body(prev) + spec_encode_item(items@[i as int]));
+            assert((base + spec_items_body(prev)) + spec_encode_item(items@[i as int])
+                =~= base + spec_items_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(items@.subrange(0, items@.len() as int) =~= items@);
+    }
+}
+
+fn push_placed_blocks(out: &mut Vec<u8>, blocks: &[(u8, u32, Vec<Page>)])
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_placed_blocks(blocks@),
+{
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(blocks@.len() as u32);
+    push_u32_le(out, blocks.len() as u32);
+    let mut i: usize = 0;
+    while i < blocks.len()
+        invariant
+            i <= blocks@.len(),
+            out@ =~= base + spec_placed_body(blocks@.subrange(0, i as int)),
+        decreases blocks@.len() - i,
+    {
+        let ghost prev = blocks@.subrange(0, i as int);
+        let ghost next = blocks@.subrange(0, (i + 1) as int);
+        out.push(blocks[i].0);
+        push_u32_le(out, blocks[i].1);
+        push_pages(out, blocks[i].2.as_slice());
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == blocks@[i as int]);
+            assert(spec_placed_body(next) =~= spec_placed_body(prev) + spec_encode_placed(blocks@[i as int]));
+            assert((base + spec_placed_body(prev)) + spec_encode_placed(blocks@[i as int])
+                =~= base + spec_placed_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+    }
+}
+
+fn push_held(out: &mut Vec<u8>, held: &Option<Vec<Page>>)
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_held(*held),
+{
+    match held {
+        None => out.push(0),
+        Some(pages) => {
+            out.push(1);
+            push_pages(out, pages.as_slice());
+        }
+    }
+}
+
+fn push_opt_owner(out: &mut Vec<u8>, owner: &Option<OwnerId>)
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_opt_owner(*owner),
+{
+    match owner {
+        None => out.push(0),
+        Some(o) => {
+            out.push(1);
+            push_u64_le(out, o.0);
+        }
     }
 }
 
@@ -1784,43 +2355,43 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn run(&mut self) -> (res: Result<Run, WireError>)
+    fn table(&mut self) -> (res: Result<(u8, u32, u32), WireError>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).buf == old(self).buf,
             match res {
-                Ok(r) => old(self).rem() =~= spec_encode_run(r) + final(self).rem(),
+                Ok(t) => old(self).rem() =~= spec_encode_table(t) + final(self).rem(),
                 Err(_) => old(self).rem().len() < 9,
             },
     {
-        let r0 = self.byte()?;
-        let r1 = self.word()?;
-        let r2 = self.word()?;
+        let t0 = self.byte()?;
+        let t1 = self.word()?;
+        let t2 = self.word()?;
         proof {
-            assert(old(self).rem() =~= spec_encode_run((r0, r1, r2)) + self.rem());
+            assert(old(self).rem() =~= spec_encode_table((t0, t1, t2)) + self.rem());
         }
-        Ok((r0, r1, r2))
+        Ok((t0, t1, t2))
     }
 
-    fn runs(&mut self) -> (res: Result<Vec<Run>, WireError>)
+    fn tables(&mut self) -> (res: Result<Vec<(u8, u32, u32)>, WireError>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).buf == old(self).buf,
             match res {
-                Ok(rs) => {
-                    &&& rs@.len() <= u32::MAX
-                    &&& old(self).rem() =~= spec_encode_runs(rs@) + final(self).rem()
+                Ok(ts) => {
+                    &&& ts@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_tables(ts@) + final(self).rem()
                 }
                 Err(_) => true,
             },
     {
         let count = self.length(9)?;
         let ghost after_len = self.rem();
-        let mut out: Vec<Run> = Vec::with_capacity(count);
+        let mut out: Vec<(u8, u32, u32)> = Vec::with_capacity(count);
         let mut i: usize = 0;
         while i < count
             invariant
@@ -1829,24 +2400,516 @@ impl<'a> Reader<'a> {
                 self.wf(),
                 self.buf == old(self).buf,
                 out@.len() == i,
-                after_len =~= spec_runs_body(out@) + self.rem(),
+                after_len =~= spec_tables_body(out@) + self.rem(),
             decreases count - i,
         {
-            let r = self.run()?;
+            let t = self.table()?;
             let ghost prev_out = out@;
-            out.push(r);
+            out.push(t);
             proof {
                 assert(out@.drop_last() =~= prev_out);
-                assert(out@.last() == r);
-                assert(spec_runs_body(out@) =~= spec_runs_body(prev_out) + spec_encode_run(r));
-                assert(after_len =~= spec_runs_body(out@) + self.rem());
+                assert(out@.last() == t);
+                assert(spec_tables_body(out@) =~= spec_tables_body(prev_out) + spec_encode_table(t));
+                assert(after_len =~= spec_tables_body(out@) + self.rem());
             }
             i += 1;
         }
         proof {
-            assert(old(self).rem() =~= spec_encode_runs(out@) + self.rem());
+            assert(old(self).rem() =~= spec_encode_tables(out@) + self.rem());
         }
         Ok(out)
+    }
+
+    fn page(&mut self) -> (res: Result<Page, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(p) => old(self).rem() =~= spec_encode_page(p) + final(self).rem(),
+                Err(_) => true,
+            },
+    {
+        let arena = self.word()?;
+        let offset = self.long()?;
+        let bytes = self.long()?;
+        let page = Page { arena, offset, bytes };
+        proof {
+            assert(old(self).rem() =~= spec_encode_page(page) + self.rem());
+        }
+        Ok(page)
+    }
+
+    fn pages(&mut self) -> (res: Result<Vec<Page>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(ps) => {
+                    &&& ps@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_pages(ps@) + final(self).rem()
+                }
+                Err(_) => true,
+            },
+    {
+        let count = self.length(20)?;
+        let ghost after_len = self.rem();
+        let mut out: Vec<Page> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                count <= u32::MAX,
+                self.wf(),
+                self.buf == old(self).buf,
+                out@.len() == i,
+                after_len =~= spec_pages_body(out@) + self.rem(),
+            decreases count - i,
+        {
+            let p = self.page()?;
+            let ghost prev_out = out@;
+            out.push(p);
+            proof {
+                assert(out@.drop_last() =~= prev_out);
+                assert(out@.last() == p);
+                assert(spec_pages_body(out@) =~= spec_pages_body(prev_out) + spec_encode_page(p));
+                assert(after_len =~= spec_pages_body(out@) + self.rem());
+            }
+            i += 1;
+        }
+        proof {
+            assert(old(self).rem() =~= spec_encode_pages(out@) + self.rem());
+        }
+        Ok(out)
+    }
+
+    fn location(&mut self) -> (res: Result<Location, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(l) => old(self).rem() =~= spec_encode_location(l) + final(self).rem(),
+                Err(_) => true,
+            },
+    {
+        let tag = self.byte()?;
+        let ghost r1 = self.rem();
+        if tag == 0 {
+            let page = self.page()?;
+            proof {
+                assert(old(self).rem() =~= seq![0u8] + r1);
+                assert(old(self).rem() =~= spec_encode_location(Location::Page(page)) + self.rem());
+            }
+            Ok(Location::Page(page))
+        } else if tag == 1 {
+            let tier = self.word()?;
+            proof {
+                assert(old(self).rem() =~= seq![1u8] + r1);
+                assert(old(self).rem() =~= spec_encode_location(Location::Tier(tier)) + self.rem());
+            }
+            Ok(Location::Tier(tier))
+        } else {
+            Err(wire_err_u8("a location states kind ", tag, ""))
+        }
+    }
+
+    fn copy_of(&mut self) -> (res: Result<Option<Location>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(c) => old(self).rem() =~= spec_encode_copy_of(c) + final(self).rem(),
+                Err(_) => true,
+            },
+    {
+        if self.flag()? {
+            let ghost r1 = self.rem();
+            let location = self.location()?;
+            proof {
+                assert(old(self).rem() =~= seq![1u8] + r1);
+                assert(old(self).rem() =~= spec_encode_copy_of(Some(location)) + self.rem());
+            }
+            Ok(Some(location))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn demand(&mut self) -> (res: Result<Demand, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(d) => old(self).rem() =~= spec_encode_demand(d) + final(self).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost r0 = self.rem();
+        let owner = OwnerId(self.long()?);
+        let ghost r1 = self.rem();
+        let context = self.word()?;
+        let ghost r2 = self.rem();
+        let position = self.word()?;
+        let ghost r3 = self.rem();
+        let arena = self.word()?;
+        let ghost r4 = self.rem();
+        let bytes = self.long()?;
+        let ghost r5 = self.rem();
+        let align = self.long()?;
+        let ghost r6 = self.rem();
+        let optional = self.flag()?;
+        let ghost r7 = self.rem();
+        let copy_of = self.copy_of()?;
+        let demand = Demand { owner, context, position, arena, bytes, align, optional, copy_of };
+        proof {
+            let b1 = spec_u64_to_le_bytes(owner.0);
+            let b2 = b1 + spec_u32_to_le_bytes(context);
+            let b3 = b2 + spec_u32_to_le_bytes(position);
+            let b4 = b3 + spec_u32_to_le_bytes(arena);
+            let b5 = b4 + spec_u64_to_le_bytes(bytes);
+            let b6 = b5 + spec_u64_to_le_bytes(align);
+            let b7 = b6 + seq![if optional { 1u8 } else { 0u8 }];
+            let b8 = b7 + spec_encode_copy_of(copy_of);
+            lemma_seq_step(Seq::empty(), b1, r1, r0);
+            lemma_seq_step(b1, spec_u32_to_le_bytes(context), r2, r1);
+            lemma_seq_step(b2, spec_u32_to_le_bytes(position), r3, r2);
+            lemma_seq_step(b3, spec_u32_to_le_bytes(arena), r4, r3);
+            lemma_seq_step(b4, spec_u64_to_le_bytes(bytes), r5, r4);
+            lemma_seq_step(b5, spec_u64_to_le_bytes(align), r6, r5);
+            lemma_seq_step(b6, seq![if optional { 1u8 } else { 0u8 }], r7, r6);
+            lemma_seq_step(b7, spec_encode_copy_of(copy_of), self.rem(), r7);
+            assert(Seq::<u8>::empty() + r0 =~= r0);
+            assert(spec_encode_demand(demand) == b8);
+        }
+        Ok(demand)
+    }
+
+    fn demands(&mut self) -> (res: Result<Vec<Demand>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(ds) => {
+                    &&& ds@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_demands(ds@) + final(self).rem()
+                }
+                Err(_) => true,
+            },
+    {
+        let count = self.length(38)?;
+        let ghost after_len = self.rem();
+        let mut out: Vec<Demand> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                count <= u32::MAX,
+                self.wf(),
+                self.buf == old(self).buf,
+                out@.len() == i,
+                after_len =~= spec_demands_body(out@) + self.rem(),
+            decreases count - i,
+        {
+            let d = self.demand()?;
+            let ghost prev_out = out@;
+            out.push(d);
+            proof {
+                assert(out@.drop_last() =~= prev_out);
+                assert(out@.last() == d);
+                assert(spec_demands_body(out@) =~= spec_demands_body(prev_out) + spec_encode_demand(d));
+                assert(after_len =~= spec_demands_body(out@) + self.rem());
+            }
+            i += 1;
+        }
+        proof {
+            assert(old(self).rem() =~= spec_encode_demands(out@) + self.rem());
+        }
+        Ok(out)
+    }
+
+    fn offset(&mut self) -> (res: Result<Option<u64>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(o) => old(self).rem() =~= spec_encode_offset(o) + final(self).rem(),
+                Err(_) => true,
+            },
+    {
+        if self.flag()? {
+            let ghost r1 = self.rem();
+            let offset = self.long()?;
+            proof {
+                assert(old(self).rem() =~= seq![1u8] + r1);
+                assert(old(self).rem() =~= spec_encode_offset(Some(offset)) + self.rem());
+            }
+            Ok(Some(offset))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn offsets(&mut self) -> (res: Result<Vec<Option<u64>>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(os) => {
+                    &&& os@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_offsets(os@) + final(self).rem()
+                }
+                Err(_) => true,
+            },
+    {
+        let count = self.length(1)?;
+        let ghost after_len = self.rem();
+        let mut out: Vec<Option<u64>> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                count <= u32::MAX,
+                self.wf(),
+                self.buf == old(self).buf,
+                out@.len() == i,
+                after_len =~= spec_offsets_body(out@) + self.rem(),
+            decreases count - i,
+        {
+            let o = self.offset()?;
+            let ghost prev_out = out@;
+            out.push(o);
+            proof {
+                assert(out@.drop_last() =~= prev_out);
+                assert(out@.last() == o);
+                assert(spec_offsets_body(out@) =~= spec_offsets_body(prev_out) + spec_encode_offset(o));
+                assert(after_len =~= spec_offsets_body(out@) + self.rem());
+            }
+            i += 1;
+        }
+        proof {
+            assert(old(self).rem() =~= spec_encode_offsets(out@) + self.rem());
+        }
+        Ok(out)
+    }
+
+    fn moves(&mut self) -> (res: Result<Vec<(Page, Location)>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(ms) => {
+                    &&& ms@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_moves(ms@) + final(self).rem()
+                }
+                Err(_) => true,
+            },
+    {
+        let count = self.length(25)?;
+        let ghost after_len = self.rem();
+        let mut out: Vec<(Page, Location)> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                count <= u32::MAX,
+                self.wf(),
+                self.buf == old(self).buf,
+                out@.len() == i,
+                after_len =~= spec_moves_body(out@) + self.rem(),
+            decreases count - i,
+        {
+            let ghost r0 = self.rem();
+            let page = self.page()?;
+            let ghost r1 = self.rem();
+            let to = self.location()?;
+            let m = (page, to);
+            let ghost prev_out = out@;
+            out.push(m);
+            proof {
+                lemma_seq_step(Seq::empty(), spec_encode_page(page), r1, r0);
+                lemma_seq_step(spec_encode_page(page), spec_encode_location(to), self.rem(), r1);
+                assert(Seq::<u8>::empty() + r0 =~= r0);
+                assert(r0 =~= spec_encode_move(m) + self.rem());
+                assert(out@.drop_last() =~= prev_out);
+                assert(out@.last() == m);
+                assert(spec_moves_body(out@) =~= spec_moves_body(prev_out) + spec_encode_move(m));
+                assert(after_len =~= spec_moves_body(out@) + self.rem());
+            }
+            i += 1;
+        }
+        proof {
+            assert(old(self).rem() =~= spec_encode_moves(out@) + self.rem());
+        }
+        Ok(out)
+    }
+
+    fn items(&mut self) -> (res: Result<Vec<(OwnerId, u32)>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(is) => {
+                    &&& is@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_items(is@) + final(self).rem()
+                }
+                Err(_) => true,
+            },
+    {
+        let count = self.length(12)?;
+        let ghost after_len = self.rem();
+        let mut out: Vec<(OwnerId, u32)> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                count <= u32::MAX,
+                self.wf(),
+                self.buf == old(self).buf,
+                out@.len() == i,
+                after_len =~= spec_items_body(out@) + self.rem(),
+            decreases count - i,
+        {
+            let owner = OwnerId(self.long()?);
+            let through = self.word()?;
+            let item = (owner, through);
+            let ghost prev_out = out@;
+            out.push(item);
+            proof {
+                assert(out@.drop_last() =~= prev_out);
+                assert(out@.last() == item);
+                assert(spec_items_body(out@) =~= spec_items_body(prev_out) + spec_encode_item(item));
+                assert(after_len =~= spec_items_body(out@) + self.rem());
+            }
+            i += 1;
+        }
+        proof {
+            assert(old(self).rem() =~= spec_encode_items(out@) + self.rem());
+        }
+        Ok(out)
+    }
+
+    fn placed_blocks(&mut self) -> (res: Result<Vec<(u8, u32, Vec<Page>)>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(bs) => {
+                    &&& bs@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_placed_blocks(bs@) + final(self).rem()
+                }
+                Err(_) => true,
+            },
+    {
+        let count = self.length(9)?;
+        let ghost after_len = self.rem();
+        let mut out: Vec<(u8, u32, Vec<Page>)> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                count <= u32::MAX,
+                self.wf(),
+                self.buf == old(self).buf,
+                out@.len() == i,
+                after_len =~= spec_placed_body(out@) + self.rem(),
+            decreases count - i,
+        {
+            let ghost r0 = self.rem();
+            let class = self.byte()?;
+            let ghost r1 = self.rem();
+            let at = self.word()?;
+            let ghost r2 = self.rem();
+            let pages = self.pages()?;
+            let ghost pages_view = pages@;
+            let block = (class, at, pages);
+            let ghost prev_out = out@;
+            out.push(block);
+            proof {
+                lemma_seq_step(Seq::empty(), seq![class], r1, r0);
+                lemma_seq_step(seq![class], spec_u32_to_le_bytes(at), r2, r1);
+                lemma_seq_step(seq![class] + spec_u32_to_le_bytes(at), spec_encode_pages(pages_view), self.rem(), r2);
+                assert(Seq::<u8>::empty() + r0 =~= r0);
+                assert(out@.last() == block);
+                assert(r0 =~= spec_encode_placed(out@.last()) + self.rem());
+                assert(out@.drop_last() =~= prev_out);
+                assert(spec_placed_body(out@) =~= spec_placed_body(prev_out) + spec_encode_placed(out@.last()));
+                assert(after_len =~= spec_placed_body(out@) + self.rem());
+            }
+            i += 1;
+        }
+        proof {
+            assert(old(self).rem() =~= spec_encode_placed_blocks(out@) + self.rem());
+        }
+        Ok(out)
+    }
+
+    fn held(&mut self) -> (res: Result<Option<Vec<Page>>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(h) => old(self).rem() =~= spec_encode_held(h) + final(self).rem(),
+                Err(_) => true,
+            },
+    {
+        if self.flag()? {
+            let ghost r1 = self.rem();
+            let pages = self.pages()?;
+            proof {
+                assert(old(self).rem() =~= seq![1u8] + r1);
+                assert(old(self).rem() =~= spec_encode_held(Some(pages)) + self.rem());
+            }
+            Ok(Some(pages))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn opt_owner(&mut self) -> (res: Result<Option<OwnerId>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(o) => old(self).rem() =~= spec_encode_opt_owner(o) + final(self).rem(),
+                Err(_) => true,
+            },
+    {
+        if self.flag()? {
+            let ghost r1 = self.rem();
+            let owner = OwnerId(self.long()?);
+            proof {
+                assert(old(self).rem() =~= seq![1u8] + r1);
+                assert(old(self).rem() =~= spec_encode_opt_owner(Some(owner)) + self.rem());
+            }
+            Ok(Some(owner))
+        } else {
+            Ok(None)
+        }
     }
 
     fn stamps(&mut self) -> (res: Result<Stamps, WireError>)
@@ -2051,7 +3114,7 @@ impl DecodedRequest {
                 spec_u64_to_le_bytes(id.0)
                     + seq![19u8]
                     + spec_u64_to_le_bytes(owner.0)
-                    + spec_encode_runs(tables@)
+                    + spec_encode_tables(tables@)
                     + spec_encode_opt_bytes(ep)
                     + spec_u32_to_le_bytes(session)
                     + spec_u64_to_le_bytes(lender_owner.0)
@@ -2063,7 +3126,7 @@ impl DecodedRequest {
     }
 }
 
-fn push_blocks(out: &mut Vec<u8>, blocks: &[Vec<Run>])
+fn push_blocks(out: &mut Vec<u8>, blocks: &[Vec<Page>])
     ensures
         final(out)@ =~= old(out)@ + spec_u32_to_le_bytes(blocks@.len() as u32)
             + spec_blocks_body(blocks@),
@@ -2079,13 +3142,13 @@ fn push_blocks(out: &mut Vec<u8>, blocks: &[Vec<Run>])
     {
         let ghost prev = blocks@.subrange(0, i as int);
         let ghost next = blocks@.subrange(0, (i + 1) as int);
-        push_runs(out, blocks[i].as_slice());
+        push_pages(out, blocks[i].as_slice());
         proof {
             assert(next.drop_last() =~= prev);
             assert(next.last() == blocks@[i as int]);
             assert(spec_blocks_body(next)
-                =~= spec_blocks_body(prev) + spec_encode_runs(blocks@[i as int]@));
-            assert((base + spec_blocks_body(prev)) + spec_encode_runs(blocks@[i as int]@)
+                =~= spec_blocks_body(prev) + spec_encode_pages(blocks@[i as int]@));
+            assert((base + spec_blocks_body(prev)) + spec_encode_pages(blocks@[i as int]@)
                 =~= base + spec_blocks_body(next));
         }
         i += 1;
@@ -2165,7 +3228,7 @@ fn push_listing_entries(out: &mut Vec<u8>, keys: &[(Key, u8, u16, u8, Groups, Gr
     }
 }
 
-fn read_blocks(reader: &mut Reader<'_>) -> (res: Result<Vec<Vec<Run>>, WireError>)
+fn read_blocks(reader: &mut Reader<'_>) -> (res: Result<Vec<Vec<Page>>, WireError>)
     requires
         old(reader).wf(),
     ensures
@@ -2182,7 +3245,7 @@ fn read_blocks(reader: &mut Reader<'_>) -> (res: Result<Vec<Vec<Run>>, WireError
 {
     let count = reader.length(4)?;
     let ghost after_len = reader.rem();
-    let mut blocks: Vec<Vec<Run>> = Vec::with_capacity(count);
+    let mut blocks: Vec<Vec<Page>> = Vec::with_capacity(count);
     let mut i: usize = 0;
     while i < count
         invariant
@@ -2194,13 +3257,13 @@ fn read_blocks(reader: &mut Reader<'_>) -> (res: Result<Vec<Vec<Run>>, WireError
             after_len =~= spec_blocks_body(blocks@) + reader.rem(),
         decreases count - i,
     {
-        let runs = reader.runs()?;
+        let pages = reader.pages()?;
         let ghost prev = blocks@;
-        blocks.push(runs);
+        blocks.push(pages);
         proof {
             assert(blocks@.drop_last() =~= prev);
-            assert(blocks@.last() == runs);
-            assert(spec_blocks_body(blocks@) =~= spec_blocks_body(prev) + spec_encode_runs(runs@));
+            assert(blocks@.last() == pages);
+            assert(spec_blocks_body(blocks@) =~= spec_blocks_body(prev) + spec_encode_pages(pages@));
             assert(after_len =~= spec_blocks_body(blocks@) + reader.rem());
         }
         i += 1;
@@ -2322,7 +3385,6 @@ impl Request {
                 *self,
                 Self::Attach {.. }
                     | Self::Detach {.. }
-                    | Self::Allocate {.. }
                     | Self::Pin {.. }
                     | Self::Release {.. }
                     | Self::Commit {.. }
@@ -2342,14 +3404,6 @@ impl Request {
                 record.push(1);
                 push_u64_le(record, owner.0);
                 push_stamps(record, after);
-            }
-            Self::Allocate { owner, class, at, count, units } => {
-                record.push(2);
-                push_u64_le(record, owner.0);
-                record.push(*class);
-                push_u32_le(record, *at);
-                push_u32_le(record, *count);
-                push_u32_le(record, *units);
             }
             Self::Pin { owner, class, at, keys } => {
                 record.push(3);
@@ -2392,7 +3446,6 @@ impl Request {
                 *self,
                 Self::Lend {.. }
                     | Self::Evict {.. }
-                    | Self::Victims {.. }
                     | Self::Load {.. }
                     | Self::Store {.. }
                     | Self::Save {.. }
@@ -2411,11 +3464,6 @@ impl Request {
             }
             Self::Evict { keys } => {
                 record.push(8);
-                push_keys(record, keys.as_slice());
-            }
-            Self::Victims { region, keys } => {
-                record.push(9);
-                record.push(*region);
                 push_keys(record, keys.as_slice());
             }
             Self::Load { owner, class, at, keys } => {
@@ -2486,11 +3534,11 @@ impl Request {
                 lemma_seq_append(base, hdr + b0, spec_u64_to_le_bytes(owner.0));
                 lemma_seq_append(hdr, b0, spec_u64_to_le_bytes(owner.0));
             }
-            let ghost b2 = b1 + spec_encode_runs(tables@);
-            push_runs(record, tables.as_slice());
+            let ghost b2 = b1 + spec_encode_tables(tables@);
+            push_tables(record, tables.as_slice());
             proof {
-                lemma_seq_append(base, hdr + b1, spec_encode_runs(tables@));
-                lemma_seq_append(hdr, b1, spec_encode_runs(tables@));
+                lemma_seq_append(base, hdr + b1, spec_encode_tables(tables@));
+                lemma_seq_append(hdr, b1, spec_encode_tables(tables@));
             }
             let ghost ep = match &lender.endpoint {
                 Some(s) => Some(encode_utf8(s@)),
@@ -2547,7 +3595,6 @@ impl Request {
                     | Self::Prefetch {.. }
                     | Self::List
                     | Self::Resize {.. }
-                    | Self::Tail {.. }
                     | Self::Replicate {.. }
                     | Self::Import {.. }
             ),
@@ -2578,17 +3625,11 @@ impl Request {
                 push_u64_le(record, id.0);
                 record.push(16);
             }
-            Self::Resize { region, units } => {
+            Self::Resize { arena, bytes } => {
                 push_u64_le(record, id.0);
                 record.push(17);
-                record.push(*region);
-                push_u32_le(record, *units);
-            }
-            Self::Tail { region, units } => {
-                push_u64_le(record, id.0);
-                record.push(20);
-                record.push(*region);
-                push_u32_le(record, *units);
+                push_u32_le(record, *arena);
+                push_u64_le(record, *bytes);
             }
             Self::Replicate { owner, class, at, from, group, after } => {
                 push_u64_le(record, id.0);
@@ -2604,6 +3645,44 @@ impl Request {
         }
     }
 
+    fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(*self, Self::Grow {.. } | Self::Answer {.. } | Self::Moved {.. } | Self::Instance),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
+    {
+        push_u64_le(record, id.0);
+        match self {
+            Self::Grow { group, stamp, items } => {
+                record.push(21);
+                record.push(group.0);
+                push_u64_le(record, *stamp);
+                push_items(record, items.as_slice());
+            }
+            Self::Answer { question, offsets, moves } => {
+                let ghost base = record@;
+                record.push(22);
+                push_u64_le(record, *question);
+                push_offsets(record, offsets.as_slice());
+                push_moves(record, moves.as_slice());
+                proof {
+                    assert(record@ =~= base + seq![22u8] + spec_u64_to_le_bytes(*question)
+                        + spec_encode_offsets(offsets@) + spec_encode_moves(moves@));
+                }
+            }
+            Self::Moved { id: moved, ok, after } => {
+                record.push(23);
+                push_u64_le(record, *moved);
+                record.push(if *ok { 1 } else { 0 });
+                push_stamps(record, after);
+            }
+            Self::Instance => {
+                record.push(24);
+            }
+            _ => {}
+        }
+    }
+
     /// Appends the wire record of this request under `id` to `record`.
     pub fn encode(&self, id: RequestId, record: &mut Vec<u8>)
         ensures
@@ -2612,14 +3691,12 @@ impl Request {
         match self {
             Self::Attach {.. }
             | Self::Detach {.. }
-            | Self::Allocate {.. }
             | Self::Pin {.. }
             | Self::Release {.. }
             | Self::Commit {.. }
             | Self::Clone {.. } => self.encode_part_a(id, record),
             Self::Lend {.. }
             | Self::Evict {.. }
-            | Self::Victims {.. }
             | Self::Load {.. }
             | Self::Store {.. }
             | Self::Save {.. }
@@ -2628,9 +3705,11 @@ impl Request {
             | Self::Prefetch {.. }
             | Self::List
             | Self::Resize {.. }
-            | Self::Tail {.. }
             | Self::Replicate {.. }
             | Self::Import {.. } => self.encode_part_c(id, record),
+            Self::Grow {.. } | Self::Answer {.. } | Self::Moved {.. } | Self::Instance => {
+                self.encode_part_d(id, record)
+            }
         }
     }
 
@@ -2672,67 +3751,6 @@ impl Request {
             tokens,
             after,
         }))
-    }
-
-    fn decode_allocate(
-        Ghost(id): Ghost<RequestId>,
-        reader: &mut Reader<'_>,
-    ) -> (res: Result<DecodedRequest, WireError>)
-        requires
-            old(reader).wf(),
-        ensures
-            final(reader).wf(),
-            final(reader).buf == old(reader).buf,
-            match res {
-                Ok(decoded) => spec_u64_to_le_bytes(id.0) + seq![2u8] + old(reader).rem()
-                    =~= decoded.spec_encode(id) + final(reader).rem(),
-                Err(_) => true,
-            },
-    {
-        let ghost b0 = seq![2u8];
-        let ghost r0 = reader.rem();
-        let owner = OwnerId(reader.long()?);
-        let ghost r1 = reader.rem();
-        let ghost b1 = b0 + spec_u64_to_le_bytes(owner.0);
-        proof {
-            lemma_seq_step(b0, spec_u64_to_le_bytes(owner.0), r1, r0);
-        }
-        let class = reader.byte()?;
-        let ghost r2 = reader.rem();
-        let ghost b2 = b1 + seq![class];
-        proof {
-            lemma_seq_step(b1, seq![class], r2, r1);
-        }
-        let at = reader.word()?;
-        let ghost r3 = reader.rem();
-        let ghost b3 = b2 + spec_u32_to_le_bytes(at);
-        proof {
-            lemma_seq_step(b2, spec_u32_to_le_bytes(at), r3, r2);
-        }
-        let count = reader.word()?;
-        let ghost r4 = reader.rem();
-        let ghost b4 = b3 + spec_u32_to_le_bytes(count);
-        proof {
-            lemma_seq_step(b3, spec_u32_to_le_bytes(count), r4, r3);
-        }
-        let units = reader.word()?;
-        let ghost r5 = reader.rem();
-        let ghost b5 = b4 + spec_u32_to_le_bytes(units);
-        let decoded = DecodedRequest::Ready(Self::Allocate {
-            owner,
-            class,
-            at,
-            count,
-            units,
-        });
-        proof {
-            lemma_seq_step(b4, spec_u32_to_le_bytes(units), r5, r4);
-            assert(b0 + r0 == b5 + r5);
-            assert(decoded.spec_encode(id) == spec_u64_to_le_bytes(id.0) + b5);
-            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
-            lemma_seq_step(spec_u64_to_le_bytes(id.0), b5, r5, b5 + r5);
-        }
-        Ok(decoded)
     }
 
     fn decode_release(
@@ -2876,7 +3894,7 @@ impl Request {
                 owner: OwnerId(reader.long()?),
                 after: reader.stamps()?,
             })),
-            2 => Self::decode_allocate(Ghost(id), reader),
+            2 => Err(wire_err("request variant 2 is of no version this build speaks")),
             3 => Self::decode_pin(Ghost(id), reader),
             4 => Self::decode_release(Ghost(id), reader),
             5 => Self::decode_commit(Ghost(id), reader),
@@ -3107,10 +4125,7 @@ impl Request {
             8 => Ok(DecodedRequest::Ready(Self::Evict {
                 keys: reader.keys()?,
             })),
-            9 => Ok(DecodedRequest::Ready(Self::Victims {
-                region: reader.byte()?,
-                keys: reader.keys()?,
-            })),
+            9 => Err(wire_err("request variant 9 is of no version this build speaks")),
             10 => Self::decode_load(Ghost(id), reader),
             11 => Self::decode_store(Ghost(id), reader),
             12 => Self::decode_save(Ghost(id), reader),
@@ -3183,11 +4198,11 @@ impl Request {
         proof {
             lemma_seq_step(b0, spec_u64_to_le_bytes(owner.0), r1, r0);
         }
-        let tables = reader.runs()?;
+        let tables = reader.tables()?;
         let ghost r2 = reader.rem();
-        let ghost b2 = b1 + spec_encode_runs(tables@);
+        let ghost b2 = b1 + spec_encode_tables(tables@);
         proof {
-            lemma_seq_step(b1, spec_encode_runs(tables@), r2, r1);
+            lemma_seq_step(b1, spec_encode_tables(tables@), r2, r1);
         }
         let endpoint = reader.opt_bytes()?;
         let ghost r3 = reader.rem();
@@ -3334,15 +4349,49 @@ impl Request {
             15 => Self::decode_prefetch(Ghost(id), reader),
             16 => Ok(DecodedRequest::Ready(Self::List)),
             17 => Ok(DecodedRequest::Ready(Self::Resize {
-                region: reader.byte()?,
-                units: reader.word()?,
+                arena: reader.word()?,
+                bytes: reader.long()?,
             })),
             18 => Self::decode_replicate(Ghost(id), reader),
             19 => Self::decode_import(Ghost(id), reader),
-            _ => Ok(DecodedRequest::Ready(Self::Tail {
-                region: reader.byte()?,
-                units: reader.word()?,
+            _ => Err(wire_err("request variant 20 is of no version this build speaks")),
+        }
+    }
+
+    fn decode_tag_d(
+        Ghost(id): Ghost<RequestId>,
+        tag: u8,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<DecodedRequest, WireError>)
+        requires
+            old(reader).wf(),
+            21 <= tag && tag <= 24,
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(decoded) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                    =~= decoded.spec_encode(id) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        match tag {
+            21 => Ok(DecodedRequest::Ready(Self::Grow {
+                group: GroupId(reader.byte()?),
+                stamp: reader.long()?,
+                items: reader.items()?,
             })),
+            22 => Ok(DecodedRequest::Ready(Self::Answer {
+                question: reader.long()?,
+                offsets: reader.offsets()?,
+                moves: reader.moves()?,
+            })),
+            23 => Ok(DecodedRequest::Ready(Self::Moved {
+                id: reader.long()?,
+                ok: reader.flag()?,
+                after: reader.stamps()?,
+            })),
+            _ => Ok(DecodedRequest::Ready(Self::Instance)),
         }
     }
 
@@ -3364,11 +4413,13 @@ impl Request {
             Self::decode_tag_b(Ghost(id), tag, &mut reader)?
         } else if tag <= 20 {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
+        } else if tag <= 24 {
+            Self::decode_tag_d(Ghost(id), tag, &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (13)",
+                " is of no version this build speaks (14)",
             ));
         };
         reader.end()?;
@@ -3417,9 +4468,7 @@ impl Completion {
                 *self,
                 Self::Done
                     | Self::Refused {.. }
-                    | Self::Full {.. }
                     | Self::Attached {.. }
-                    | Self::Allocated {.. }
                     | Self::Pinned {.. }
                     | Self::Committed
                     | Self::Duplicate
@@ -3436,18 +4485,9 @@ impl Completion {
                 record.push(1);
                 record.push(cause_byte(*cause));
             }
-            Self::Full { region } => {
-                record.push(2);
-                record.push(*region);
-            }
             Self::Attached { slot } => {
                 record.push(3);
                 push_u32_le(record, *slot);
-            }
-            Self::Allocated { runs, evicted } => {
-                record.push(4);
-                push_runs(record, runs.as_slice());
-                push_keys(record, evicted.as_slice());
             }
             Self::Pinned { blocks, host } => {
                 record.push(5);
@@ -3475,7 +4515,6 @@ impl Completion {
             keys,
             from,
             to,
-            evicted,
             encodings,
             parts,
         } = self
@@ -3502,23 +4541,17 @@ impl Completion {
                 lemma_seq_append(base, hdr + b1, spec_encode_keys(keys@));
                 lemma_seq_append(hdr, b1, spec_encode_keys(keys@));
             }
-            let ghost b3 = b2 + spec_encode_runs(from@);
-            push_runs(record, from.as_slice());
+            let ghost b3 = b2 + spec_encode_pages(from@);
+            push_pages(record, from.as_slice());
             proof {
-                lemma_seq_append(base, hdr + b2, spec_encode_runs(from@));
-                lemma_seq_append(hdr, b2, spec_encode_runs(from@));
+                lemma_seq_append(base, hdr + b2, spec_encode_pages(from@));
+                lemma_seq_append(hdr, b2, spec_encode_pages(from@));
             }
-            let ghost b4 = b3 + spec_encode_runs(to@);
-            push_runs(record, to.as_slice());
+            let ghost b5 = b3 + spec_encode_pages(to@);
+            push_pages(record, to.as_slice());
             proof {
-                lemma_seq_append(base, hdr + b3, spec_encode_runs(to@));
-                lemma_seq_append(hdr, b3, spec_encode_runs(to@));
-            }
-            let ghost b5 = b4 + spec_encode_keys(evicted@);
-            push_keys(record, evicted.as_slice());
-            proof {
-                lemma_seq_append(base, hdr + b4, spec_encode_keys(evicted@));
-                lemma_seq_append(hdr, b4, spec_encode_keys(evicted@));
+                lemma_seq_append(base, hdr + b3, spec_encode_pages(to@));
+                lemma_seq_append(hdr, b3, spec_encode_pages(to@));
             }
             let ghost enc_bytes = match *encodings {
                 None => seq![0u8],
@@ -3601,11 +4634,10 @@ impl Completion {
                 push_u64_le(record, id.0);
                 record.push(13);
             }
-            Self::Imported { runs, evicted } => {
+            Self::Imported { pages } => {
                 push_u64_le(record, id.0);
                 record.push(14);
-                push_runs(record, runs.as_slice());
-                push_keys(record, evicted.as_slice());
+                push_pages(record, pages.as_slice());
             }
             _ => {}
         }
@@ -3621,7 +4653,6 @@ impl Completion {
                     | Self::Listing {.. }
                     | Self::Resized {.. }
                     | Self::Replicated {.. }
-                    | Self::Tail {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
@@ -3635,28 +4666,79 @@ impl Completion {
                 record.push(16);
                 push_keys(record, keys.as_slice());
             }
-            Self::Prefetched { found, evicted } => {
+            Self::Prefetched { found } => {
                 record.push(17);
                 push_u32_le(record, *found);
-                push_keys(record, evicted.as_slice());
             }
             Self::Listing { keys } => {
                 record.push(18);
                 push_listing_entries(record, keys.as_slice());
             }
-            Self::Resized { units, evicted } => {
+            Self::Resized { bytes } => {
                 record.push(19);
-                push_u32_le(record, *units);
-                push_keys(record, evicted.as_slice());
+                push_u64_le(record, *bytes);
             }
-            Self::Replicated { runs, evicted } => {
+            Self::Replicated { pages } => {
                 record.push(20);
-                push_runs(record, runs.as_slice());
-                push_keys(record, evicted.as_slice());
+                push_pages(record, pages.as_slice());
             }
-            Self::Tail { keys } => {
-                record.push(21);
-                push_keys(record, keys.as_slice());
+            _ => {}
+        }
+    }
+
+    fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(
+                *self,
+                Self::Ask {.. } | Self::Place {.. } | Self::Move {.. } | Self::Freed {.. } | Self::Shortage {.. }
+            ),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        let ghost start = record@;
+        push_u64_le(record, id.0);
+        let ghost base = record@;
+        match self {
+            Self::Ask { question, migrate, demands, held } => {
+                record.push(22);
+                push_u64_le(record, *question);
+                record.push(if *migrate { 1 } else { 0 });
+                push_demands(record, demands.as_slice());
+                push_held(record, held);
+                proof {
+                    assert(record@ =~= base + seq![22u8] + spec_u64_to_le_bytes(*question)
+                        + seq![if *migrate { 1u8 } else { 0u8 }] + spec_encode_demands(demands@)
+                        + spec_encode_held(*held));
+                }
+            }
+            Self::Place { owner, through, blocks } => {
+                record.push(23);
+                push_u64_le(record, owner.0);
+                push_u32_le(record, *through);
+                push_placed_blocks(record, blocks.as_slice());
+                proof {
+                    assert(record@ =~= base + seq![23u8] + spec_u64_to_le_bytes(owner.0)
+                        + spec_u32_to_le_bytes(*through) + spec_encode_placed_blocks(blocks@));
+                }
+            }
+            Self::Move { id: moved, page, to, after } => {
+                record.push(24);
+                push_u64_le(record, *moved);
+                push_page(record, page);
+                push_location(record, to);
+                push_stamps(record, after);
+                proof {
+                    assert(record@ =~= base + seq![24u8] + spec_u64_to_le_bytes(*moved)
+                        + spec_encode_page(*page) + spec_encode_location(*to) + spec_encode_stamps(after@));
+                }
+            }
+            Self::Freed { pages } => {
+                record.push(25);
+                push_pages(record, pages.as_slice());
+            }
+            Self::Shortage { owner } => {
+                record.push(26);
+                push_opt_owner(record, owner);
             }
             _ => {}
         }
@@ -3670,9 +4752,7 @@ impl Completion {
         match self {
             Self::Done
             | Self::Refused {.. }
-            | Self::Full {.. }
             | Self::Attached {.. }
-            | Self::Allocated {.. }
             | Self::Pinned {.. }
             | Self::Committed
             | Self::Duplicate => self.encode_part_a(id, record),
@@ -3688,8 +4768,12 @@ impl Completion {
             | Self::Prefetched {.. }
             | Self::Listing {.. }
             | Self::Resized {.. }
-            | Self::Replicated {.. }
-            | Self::Tail {.. } => self.encode_part_c(id, record),
+            | Self::Replicated {.. } => self.encode_part_c(id, record),
+            Self::Ask {.. }
+            | Self::Place {.. }
+            | Self::Move {.. }
+            | Self::Freed {.. }
+            | Self::Shortage {.. } => self.encode_part_d(id, record),
         }
     }
 
@@ -3728,15 +4812,13 @@ impl Completion {
                 };
                 Ok(Self::Refused { cause })
             }
-            2 => Ok(Self::Full {
-                region: reader.byte()?,
-            }),
+            2 | 4 => Err(wire_err_u8(
+                "completion variant ",
+                tag,
+                " is of no version this build speaks",
+            )),
             3 => Ok(Self::Attached {
                 slot: reader.word()?,
-            }),
-            4 => Ok(Self::Allocated {
-                runs: reader.runs()?,
-                evicted: reader.keys()?,
             }),
             5 => {
                 let blocks = read_blocks(reader)?;
@@ -3804,23 +4886,17 @@ impl Completion {
         proof {
             lemma_seq_step(b1, spec_encode_keys(keys@), r2, r1);
         }
-        let from = reader.runs()?;
+        let from = reader.pages()?;
         let ghost r3 = reader.rem();
-        let ghost b3 = b2 + spec_encode_runs(from@);
+        let ghost b3 = b2 + spec_encode_pages(from@);
         proof {
-            lemma_seq_step(b2, spec_encode_runs(from@), r3, r2);
+            lemma_seq_step(b2, spec_encode_pages(from@), r3, r2);
         }
-        let to = reader.runs()?;
-        let ghost r4 = reader.rem();
-        let ghost b4 = b3 + spec_encode_runs(to@);
-        proof {
-            lemma_seq_step(b3, spec_encode_runs(to@), r4, r3);
-        }
-        let evicted = reader.keys()?;
+        let to = reader.pages()?;
         let ghost r5 = reader.rem();
-        let ghost b5 = b4 + spec_encode_keys(evicted@);
+        let ghost b5 = b3 + spec_encode_pages(to@);
         proof {
-            lemma_seq_step(b4, spec_encode_keys(evicted@), r5, r4);
+            lemma_seq_step(b3, spec_encode_pages(to@), r5, r3);
         }
         let encodings = Self::read_opt_encodings(reader)?;
         let ghost r6 = reader.rem();
@@ -3842,7 +4918,6 @@ impl Completion {
             keys,
             from,
             to,
-            evicted,
             encodings,
             parts,
         };
@@ -3883,8 +4958,7 @@ impl Completion {
             12 => Ok(Self::Saved),
             13 => Ok(Self::Restored),
             _ => Ok(Self::Imported {
-                runs: reader.runs()?,
-                evicted: reader.keys()?,
+                pages: reader.pages()?,
             }),
         }
     }
@@ -3913,21 +4987,60 @@ impl Completion {
             }),
             17 => Ok(Self::Prefetched {
                 found: reader.word()?,
-                evicted: reader.keys()?,
             }),
             18 => Ok(Self::Listing {
                 keys: read_listing_entries(reader)?,
             }),
             19 => Ok(Self::Resized {
-                units: reader.word()?,
-                evicted: reader.keys()?,
+                bytes: reader.long()?,
             }),
             20 => Ok(Self::Replicated {
-                runs: reader.runs()?,
-                evicted: reader.keys()?,
+                pages: reader.pages()?,
             }),
-            _ => Ok(Self::Tail {
-                keys: reader.keys()?,
+            _ => Err(wire_err("completion variant 21 is of no version this build speaks")),
+        }
+    }
+
+    fn decode_tag_d(
+        Ghost(id): Ghost<RequestId>,
+        tag: u8,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+            22 <= tag && tag <= 26,
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        match tag {
+            22 => Ok(Self::Ask {
+                question: reader.long()?,
+                migrate: reader.flag()?,
+                demands: reader.demands()?,
+                held: reader.held()?,
+            }),
+            23 => Ok(Self::Place {
+                owner: OwnerId(reader.long()?),
+                through: reader.word()?,
+                blocks: reader.placed_blocks()?,
+            }),
+            24 => Ok(Self::Move {
+                id: reader.long()?,
+                page: reader.page()?,
+                to: reader.location()?,
+                after: reader.stamps()?,
+            }),
+            25 => Ok(Self::Freed {
+                pages: reader.pages()?,
+            }),
+            _ => Ok(Self::Shortage {
+                owner: reader.opt_owner()?,
             }),
         }
     }
@@ -3953,11 +5066,13 @@ impl Completion {
             Self::decode_tag_b(Ghost(id), tag, &mut reader)?
         } else if tag <= 21 {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
+        } else if tag <= 26 {
+            Self::decode_tag_d(Ghost(id), tag, &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (13)",
+                " is of no version this build speaks (14)",
             ));
         };
         reader.end()?;
@@ -4145,9 +5260,16 @@ mod tests {
         let comp = Completion::Copy {
             group: GroupId(2),
             keys: vec![Key([3; 32])],
-            from: vec![(1, 2, 3)],
-            to: vec![(4, 5, 6)],
-            evicted: vec![Key([4; 32])],
+            from: vec![Page {
+                arena: 1,
+                offset: 2 << 20,
+                bytes: 4096,
+            }],
+            to: vec![Page {
+                arena: 4,
+                offset: 5,
+                bytes: 6,
+            }],
             encodings: Some(([5; 32], [6; 32])),
             parts: vec![7, 8],
         };
@@ -4155,5 +5277,89 @@ mod tests {
         comp.encode(RequestId(77), &mut cbuf);
         assert_eq!(number(&cbuf), Some(RequestId(77)));
         assert_eq!(Completion::decode(&cbuf).unwrap(), (RequestId(77), comp));
+    }
+
+    /// The records of the arena's questions, placements and moves read back as written.
+    #[test]
+    fn arena_records_round_trip() {
+        let page = Page {
+            arena: 3,
+            offset: 128 << 10,
+            bytes: 128 << 10,
+        };
+        let requests = [
+            Request::Grow {
+                group: GroupId(1),
+                stamp: 9,
+                items: vec![(OwnerId(4), 8192), (OwnerId(5), 64)],
+            },
+            Request::Answer {
+                question: 11,
+                offsets: vec![Some(0), None, Some(u64::MAX)],
+                moves: vec![(page, Location::Page(page)), (page, Location::Tier(2))],
+            },
+            Request::Moved {
+                id: 12,
+                ok: false,
+                after: vec![(GroupId(0), 3)],
+            },
+            Request::Instance,
+            Request::Resize {
+                arena: 3,
+                bytes: 8_523_776_000,
+            },
+        ];
+        for request in requests {
+            let mut buf = Vec::new();
+            request.encode(RequestId(21), &mut buf);
+            assert_eq!(Request::decode(&buf).unwrap(), (RequestId(21), request));
+        }
+
+        let demand = Demand {
+            owner: OwnerId(4),
+            context: 1,
+            position: 8256,
+            arena: 3,
+            bytes: 2 << 20,
+            align: 256,
+            optional: true,
+            copy_of: Some(Location::Page(page)),
+        };
+        let completions = [
+            Completion::Ask {
+                question: 11,
+                migrate: false,
+                demands: vec![demand, Demand { copy_of: None, ..demand }],
+                held: Some(vec![page]),
+            },
+            Completion::Ask {
+                question: 12,
+                migrate: true,
+                demands: Vec::new(),
+                held: None,
+            },
+            Completion::Place {
+                owner: OwnerId(4),
+                through: 8192,
+                blocks: vec![(0, 127, vec![page; 10]), (1, 0, Vec::new())],
+            },
+            Completion::Move {
+                id: 12,
+                page,
+                to: Location::Tier(1),
+                after: vec![(GroupId(0), 3), (GroupId(1), 2)],
+            },
+            Completion::Freed { pages: vec![page] },
+            Completion::Shortage {
+                owner: Some(OwnerId(4)),
+            },
+            Completion::Shortage { owner: None },
+            Completion::Resized { bytes: 1 << 33 },
+        ];
+        for completion in completions {
+            let mut buf = Vec::new();
+            completion.encode(RequestId(0), &mut buf);
+            assert_eq!(Completion::decode(&buf).unwrap(), (RequestId(0), completion));
+        }
     }
 }
