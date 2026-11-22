@@ -117,9 +117,9 @@ pub(crate) struct Processes {
     /// request carries to the service.
     replies: Receiver<process::Reply>,
     reply_to: Sender<process::Reply>,
-    /// What the daemon sends while a trace of convergence records it
-    /// ([`crate::updates::trace`]): each command, each request with whether the node refused it,
-    /// and each epoch requests are routed to, in the order sent; `None` while nothing records.
+    /// What the updater asks for while a trace of convergence records it
+    /// ([`crate::package::trace`]): each command and each effect as the updater gives it, and each
+    /// epoch requests are routed to, in the order given; `None` while nothing records.
     journal: Option<Vec<serde_json::Value>>,
 }
 
@@ -157,6 +157,11 @@ impl Processes {
     /// nothing recorded.
     pub(crate) fn sent(&mut self) -> Vec<serde_json::Value> {
         self.journal.take().unwrap_or_default()
+    }
+
+    /// Whether anything was recorded since [`Self::journal`].
+    pub(crate) fn journaled(&self) -> bool {
+        self.journal.as_ref().is_some_and(|journal| !journal.is_empty())
     }
 
     /// Records `output` while a trace records what is sent.
@@ -215,37 +220,14 @@ impl Processes {
         }))
     }
 
-    /// What the node replied to `claim`: `Ok` when it holds the claim; `reply` is `None` when no
+    /// What the node replied to a claim: `Ok` when it holds the claim; `reply` is `None` when no
     /// reply came in time.
-    pub(crate) fn claimed(
-        &mut self,
-        claim: &core::Claim,
-        reply: Option<&process::Reply>,
-    ) -> Result<(), String> {
-        let result = match reply {
+    pub(crate) fn claimed(reply: Option<&process::Reply>) -> Result<(), String> {
+        match reply {
             None => Err("the node did not reply to the claim in time".to_owned()),
             Some(reply) if reply.error.is_empty() => Ok(()),
             Some(reply) => Err(reply.error.clone()),
-        };
-        self.note(|| {
-            let epochs = |epochs: &[u64]| {
-                let mut epochs = epochs.to_vec();
-                epochs.sort_unstable();
-                epochs.dedup();
-                epochs
-            };
-            let scopes: Vec<process::Scope> = claim.scopes().iter().map(scope_from_core).collect();
-            let release: Vec<process::Scope> =
-                claim.release().iter().map(scope_from_core).collect();
-            serde_json::json!({
-                "k": "claim", "host": claim.host(), "epoch": claim.epoch(),
-                "scopes": crate::package::trace::scopes(&scopes),
-                "retire": epochs(claim.retire()),
-                "release": crate::package::trace::scopes(&release),
-                "refused": result.is_err(),
-            })
-        });
-        result
+        }
     }
 
     /// Asks `publish`'s node to publish its committed epoch at the node's Storage Server,
@@ -260,28 +242,17 @@ impl Processes {
         ))
     }
 
-    /// What the node replied to `publish`: `Err` says why it did not publish (it holds no claim
-    /// of the deployment, or none of the epoch, or it did not reply in time).
-    pub(crate) fn published(
-        &mut self,
-        publish: &core::Publish,
-        reply: Option<&process::Reply>,
-    ) -> Result<(), String> {
-        let result = match reply {
+    /// What the node replied to a publication: `Err` says why it did not publish (it holds no
+    /// claim of the deployment, or none of the epoch, or it did not reply in time).
+    pub(crate) fn published(reply: Option<&process::Reply>) -> Result<(), String> {
+        match reply {
             None => Err("the node did not reply to the publication in time".to_owned()),
             Some(reply) if !reply.error.is_empty() => Err(reply.error.clone()),
             Some(reply) => match reply.kind {
                 Some(process::reply::Kind::EpochsPublished(_)) => Ok(()),
                 _ => Err("the daemon replied to a publication without its result".to_owned()),
             },
-        };
-        self.note(|| {
-            serde_json::json!({
-                "k": "publish", "host": publish.host(), "epoch": publish.epoch(),
-                "refused": result.is_err(),
-            })
-        });
-        result
+        }
     }
 
     /// Asks the node of `host` to hold a copy of the source the module of `package` is built
@@ -385,9 +356,6 @@ impl Processes {
                 )),
             },
         };
-        self.note(
-            || serde_json::json!({"k": "spawn", "launch": generation, "refused": result.is_err()}),
-        );
         match &result {
             Ok(pid) => {
                 if let Some(launch) = self.launches.get_mut(&generation) {
@@ -407,7 +375,6 @@ impl Processes {
     /// reply. Its exit is no failure.
     pub(crate) fn send_stop(&mut self, stop: &core::Stop) -> Result<u64, String> {
         self.stopping.insert(stop.launch());
-        self.note(|| serde_json::json!({"k": "stop", "launch": stop.launch()}));
         self.send(process::request::Kind::Stop(process::Stop {
             group: stop.group().to_owned(),
             generation: Some(stop.launch()),
@@ -591,7 +558,6 @@ impl Processes {
                 ));
             }
         }
-        self.note(|| crate::package::trace::command_of(generation, &kind));
         self.link
             .commands
             .send(generation, kind)
@@ -656,27 +622,17 @@ impl Processes {
         }))
     }
 
-    /// What the node did of `keep`.
-    pub(crate) fn kept(
-        &mut self,
-        keep: &core::KeepWeights,
-        reply: Option<&process::Reply>,
-    ) -> Result<process::WeightsKept, String> {
-        let result = match reply {
+    /// What the node did of a retention of weights, `reply` being its reply (`None` when none
+    /// came in time).
+    pub(crate) fn kept(reply: Option<&process::Reply>) -> Result<process::WeightsKept, String> {
+        match reply {
             None => Err("the node did not reply to the retention in time".to_owned()),
             Some(reply) if !reply.error.is_empty() => Err(reply.error.clone()),
             Some(reply) => match &reply.kind {
                 Some(process::reply::Kind::WeightsKept(kept)) => Ok(kept.clone()),
                 _ => Err("the daemon replied to a retention without its report".to_owned()),
             },
-        };
-        self.note(|| {
-            serde_json::json!({
-                "k": "keep", "host": keep.host(), "epoch": keep.epoch(),
-                "toHost": keep.to_host(), "refused": result.is_err(),
-            })
-        });
-        result
+        }
     }
 
     /// Records the engine `started` describes, which the service started for the daemon's engine
@@ -1032,9 +988,7 @@ mod tests {
         );
         let id = processes.send_claim(&claim).expect("the claim is sent");
         let claimed = reply(&mut processes, id);
-        processes
-            .claimed(&claim, Some(&claimed))
-            .expect("the node claims the epoch");
+        Processes::claimed(Some(&claimed)).expect("the node claims the epoch");
         let claims = engines.claims();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].host, "n0");

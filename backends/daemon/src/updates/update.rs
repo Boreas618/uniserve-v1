@@ -635,15 +635,33 @@ pub(crate) fn snapshot_to_report(
     }
 }
 
+
+// =============================================================================
+// The updater in the terms of the convergence model (`Updater.tla`). Hosts are named as the
+// daemon names them (`scripts/steps.py` numbers them in their names' order), indices into the
+// update's sequences are the model's (1-based), and lists the model holds as sets are sorted.
+// =============================================================================
+
+fn sorted<T: Ord + Clone>(items: &[T]) -> Vec<T> {
+    let mut items = items.to_vec();
+    items.sort();
+    items.dedup();
+    items
+}
+
+fn core_scopes_json(scopes: &[core::Scope]) -> Value {
+    let proto_scopes: Vec<process::Scope> = scopes.iter().map(scope_from_core).collect();
+    trace_scopes(&proto_scopes)
+}
+
 fn core_node_json(node: &core::Node) -> Value {
-    let proto_scopes: Vec<process::Scope> = node.scopes.iter().map(scope_from_core).collect();
     json!({
         "launch": node.launch,
         "host": node.host,
         "head": node.head,
         "layout": node.layout,
         "epoch": node.epoch,
-        "scopes": trace_scopes(&proto_scopes),
+        "scopes": core_scopes_json(&node.scopes),
         "gen": node.generation.unwrap_or(0),
         "shares": match node.shares {
             None => "none",
@@ -654,14 +672,13 @@ fn core_node_json(node: &core::Node) -> Value {
 }
 
 fn target_launch_json(launch: &core::TargetLaunch) -> Value {
-    let proto_scopes: Vec<process::Scope> = launch.scopes.iter().map(scope_from_core).collect();
     json!({
         "launch": launch.launch,
         "host": launch.host,
         "head": launch.head,
         "layout": launch.layout,
         "epoch": launch.epoch,
-        "scopes": trace_scopes(&proto_scopes),
+        "scopes": core_scopes_json(&launch.scopes),
     })
 }
 
@@ -675,8 +692,35 @@ fn recovery_replicas_json(replicas: &[(u64, String)]) -> Value {
     )
 }
 
+/// Engines named by the host and launch of their world's first rank (a program update's
+/// replicas and standbys).
+fn engines_json(engines: &[(String, u64)]) -> Value {
+    json!(
+        engines
+            .iter()
+            .map(|(host, launch)| json!({"host": host, "launch": launch}))
+            .collect::<Vec<_>>()
+    )
+}
+
 fn indices_json(set: &BTreeSet<usize>) -> Vec<usize> {
     set.iter().map(|i| i + 1).collect()
+}
+
+/// A program update's swap (`u.program`); `None` names no swap.
+fn program_json(program: Option<&core::ProgramModel>) -> Value {
+    match program {
+        Some(swap) => json!({
+            "on": true,
+            "replicas": engines_json(&swap.replicas),
+            "swapped": swap.swapped,
+            "switched": swap.switched,
+            "standbys": engines_json(&swap.standbys),
+        }),
+        None => json!({
+            "on": false, "replicas": [], "swapped": [], "switched": false, "standbys": [],
+        }),
+    }
 }
 
 /// Projects an initial [`core::UpdateSpec`] into the `Updater.tla` `apply` input record.
@@ -691,71 +735,50 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
         },
         "digest": spec.digest,
         "se": spec.serving_epoch,
-        "phase": "preparing",
-        "back": false,
-        "failed": false,
-        "commitAsked": false,
-        "rollbackAsked": false,
-        "trialBegan": false,
-        "switchBegan": false,
         "nodes": spec.nodes.iter().map(core_node_json).collect::<Vec<_>>(),
-        "acked": [],
         "tmods": spec.target_modules,
-        "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
-        "draining": false, "drained": [], "tdraining": false, "tleft": [],
-        "prevStopped": false, "prevExited": [], "weightsKept": [], "relaunchDue": [],
-        "claimed": false, "keeps": "parked", "recompute": false, "complete": false,
-        "tlayouts": [], "retire": [], "bystanders": [],
+        "source": spec.has_package_source,
+        "te": 0, "launches": [], "keeps": "parked", "recompute": false, "complete": false,
+        "tlayouts": [], "retire": sorted(queued_retire), "bystanders": [], "standbys": [],
+        "replicas": [], "rhosts": [],
     });
-    if let (
+    let Some(fields) = model.as_object_mut() else {
+        return model;
+    };
+    match &spec.form {
+        core::UpdateForm::Generation => {}
+        core::UpdateForm::Program { standbys } => {
+            fields.insert("standbys".to_owned(), engines_json(standbys));
+        }
         core::UpdateForm::Recovery {
             epoch,
             replicas,
             hosts,
-        },
-        Some(fields),
-    ) = (&spec.form, model.as_object_mut())
-    {
-        fields.insert("te".to_owned(), json!(epoch));
-        fields.insert("replicas".to_owned(), recovery_replicas_json(replicas));
-        fields.insert("hosts".to_owned(), json!(hosts));
-    }
-    if let (core::UpdateForm::Epoch(plan), Some(fields)) = (&spec.form, model.as_object_mut()) {
-        let mut layouts = plan.target_layouts.clone();
-        layouts.sort();
-        layouts.dedup();
-        let mut retire = queued_retire.to_vec();
-        retire.sort_unstable();
-        retire.dedup();
-        let entries = [
-            ("te", json!(plan.epoch)),
-            ("tmods", json!(plan.modules)),
-            (
-                "launches",
-                json!(
-                    plan.launches
-                        .iter()
-                        .map(target_launch_json)
-                        .collect::<Vec<_>>()
+        } => {
+            fields.insert("te".to_owned(), json!(epoch));
+            fields.insert("replicas".to_owned(), recovery_replicas_json(replicas));
+            fields.insert("rhosts".to_owned(), json!(hosts));
+        }
+        core::UpdateForm::Epoch(plan) => {
+            let entries = [
+                ("te", json!(plan.epoch)),
+                ("tmods", json!(plan.modules)),
+                (
+                    "launches",
+                    json!(plan.launches.iter().map(target_launch_json).collect::<Vec<_>>()),
                 ),
-            ),
-            ("keeps", json!(plan.keeps.name())),
-            ("recompute", json!(plan.recompute)),
-            ("complete", json!(plan.complete)),
-            ("tlayouts", json!(layouts)),
-            ("retire", json!(retire)),
-            (
-                "bystanders",
-                json!(
-                    plan.bystanders
-                        .iter()
-                        .map(core_node_json)
-                        .collect::<Vec<_>>()
+                ("keeps", json!(plan.keeps.name())),
+                ("recompute", json!(plan.recompute)),
+                ("complete", json!(plan.complete)),
+                ("tlayouts", json!(sorted(&plan.target_layouts))),
+                (
+                    "bystanders",
+                    json!(plan.bystanders.iter().map(core_node_json).collect::<Vec<_>>()),
                 ),
-            ),
-        ];
-        for (field, value) in entries {
-            fields.insert(field.to_owned(), value);
+            ];
+            for (field, value) in entries {
+                fields.insert(field.to_owned(), value);
+            }
         }
     }
     model
@@ -784,49 +807,53 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         "nodes": m.nodes.iter().map(core_node_json).collect::<Vec<_>>(),
         "acked": indices_json(&m.acknowledged),
         "tmods": m.target_modules,
+        "source": m.has_package_source,
+        "program": program_json(m.program.as_ref()),
+    });
+    let Some(fields) = model.as_object_mut() else {
+        return model;
+    };
+    // The fields of the forms the update is not, as the model's `NoUpdate` states them.
+    let unset = json!({
         "te": 0, "launches": [], "targets": [], "build": "", "parked": [], "tserving": [],
-        "draining": false, "drained": [], "tdraining": false, "tleft": [],
+        "draining": false, "drained": [], "tdraining": false, "tleft": [], "texited": [],
         "prevStopped": false, "prevExited": [], "weightsKept": [], "relaunchDue": [],
         "claimed": false, "keeps": "parked", "recompute": false, "complete": false,
         "tlayouts": [], "retire": [], "bystanders": [],
+        "replicas": [], "rhosts": [], "started": [], "rfailed": false,
     });
-    if let (Some(recovery), Some(fields)) = (&m.recovery, model.as_object_mut()) {
-        fields.insert("te".to_owned(), json!(recovery.epoch));
-        fields.insert(
-            "replicas".to_owned(),
-            recovery_replicas_json(&recovery.replicas),
-        );
-        fields.insert("hosts".to_owned(), json!(recovery.hosts));
-        fields.insert(
-            "started".to_owned(),
-            json!(
-                recovery
-                    .started
-                    .iter()
-                    .map(|(replica, launch)| json!({"replica": replica, "launch": launch}))
-                    .collect::<Vec<_>>()
-            ),
-        );
-        fields.insert("failedStarts".to_owned(), json!(recovery.failed.len()));
+    if let Value::Object(unset) = unset {
+        fields.extend(unset);
     }
-    if let (Some(ep), Some(fields)) = (&m.epoch, model.as_object_mut()) {
-        let mut layouts = ep.target_layouts.clone();
-        layouts.sort();
-        layouts.dedup();
-        let mut retire = ep.retire.clone();
-        retire.sort_unstable();
-        retire.dedup();
+    if let Some(recovery) = &m.recovery {
+        let mut started: Vec<(u64, u64)> = recovery.started.clone();
+        started.sort_unstable();
+        let entries = [
+            ("te", json!(recovery.epoch)),
+            ("replicas", recovery_replicas_json(&recovery.replicas)),
+            ("rhosts", json!(recovery.hosts)),
+            (
+                "started",
+                json!(
+                    started
+                        .iter()
+                        .map(|(replica, launch)| json!({"replica": replica, "launch": launch}))
+                        .collect::<Vec<_>>()
+                ),
+            ),
+            ("rfailed", json!(!recovery.failed.is_empty())),
+        ];
+        for (field, value) in entries {
+            fields.insert(field.to_owned(), value);
+        }
+    }
+    if let Some(ep) = &m.epoch {
         let entries = [
             ("te", json!(ep.target_epoch)),
             ("tmods", json!(ep.modules)),
             (
                 "launches",
-                json!(
-                    ep.launches
-                        .iter()
-                        .map(target_launch_json)
-                        .collect::<Vec<_>>()
-                ),
+                json!(ep.launches.iter().map(target_launch_json).collect::<Vec<_>>()),
             ),
             (
                 "targets",
@@ -839,6 +866,7 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
             ("drained", json!(indices_json(&ep.drained))),
             ("tdraining", json!(ep.targets_draining)),
             ("tleft", json!(indices_json(&ep.target_left))),
+            ("texited", json!(sorted(&ep.targets_exited))),
             ("prevStopped", json!(ep.previous_stopped)),
             ("prevExited", json!(indices_json(&ep.previous_exited))),
             ("weightsKept", json!(indices_json(&ep.weights_kept))),
@@ -847,8 +875,8 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
             ("keeps", json!(ep.keeps.name())),
             ("recompute", json!(ep.recompute)),
             ("complete", json!(ep.complete)),
-            ("tlayouts", json!(layouts)),
-            ("retire", json!(retire)),
+            ("tlayouts", json!(sorted(&ep.target_layouts))),
+            ("retire", json!(sorted(&ep.retire))),
             (
                 "bystanders",
                 json!(ep.bystanders.iter().map(core_node_json).collect::<Vec<_>>()),
@@ -859,4 +887,229 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         }
     }
     model
+}
+
+/// The continuation of the update in flight (`cont`); `None` is the model's `NoCont`.
+pub(crate) fn continuation_json(cont: Option<&core::ContinuationModel>) -> Value {
+    let none = core::ContinuationModel {
+        kind: "none",
+        ticket: 0,
+        next: 0,
+        hosts: Vec::new(),
+        steps: Vec::new(),
+        cursor: 0,
+        err: false,
+        finish: core::FinishModel {
+            kind: "none",
+            retire: Vec::new(),
+            engines: Vec::new(),
+            hosts: Vec::new(),
+            epoch: 0,
+            claimed: false,
+        },
+        stopped: Vec::new(),
+        awaiting: Vec::new(),
+        pending: Vec::new(),
+    };
+    let c = cont.unwrap_or(&none);
+    json!({
+        "k": c.kind,
+        "ticket": c.ticket,
+        "next": c.next,
+        "hosts": c.hosts,
+        "steps": c.steps.iter().map(|step| json!({
+            "host": step.host,
+            "epoch": step.epoch,
+            "scopes": core_scopes_json(&step.scopes),
+            "retire": sorted(&step.retire),
+            "release": core_scopes_json(&step.release),
+            "batch": step.batch,
+        })).collect::<Vec<_>>(),
+        "cursor": c.cursor,
+        "err": c.err,
+        "finish": {
+            "k": c.finish.kind,
+            "retire": sorted(&c.finish.retire),
+            "engines": c.finish.engines.iter().map(core_node_json).collect::<Vec<_>>(),
+            "growHosts": sorted(&c.finish.hosts),
+            "epoch": c.finish.epoch,
+            "claimed": c.finish.claimed,
+        },
+        "stopped": sorted(&c.stopped),
+        "awaiting": sorted(&c.awaiting),
+        "pending": c.pending.iter().map(|p| json!({
+            "ticket": p.ticket, "index": p.index, "restore": p.restore, "replica": p.replica,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The retention in flight (`retention`); `None` is the model's `NoRetention`.
+pub(crate) fn retention_json(retention: Option<&core::RetentionModel>) -> Value {
+    match retention {
+        Some(r) => json!({
+            "on": true,
+            "epochs": r.epochs,
+            "hosts": r.hosts,
+            "stopping": r.stopping.iter().map(|(ticket, launch)| json!({"ticket": ticket, "launch": launch}))
+                .collect::<Vec<_>>(),
+            "unproven": r.unproven,
+            "began": r.began,
+            "keeping": r.keeping,
+            "failed": r.failed,
+        }),
+        None => json!({
+            "on": false, "epochs": [], "hosts": [], "stopping": [], "unproven": false,
+            "began": false, "keeping": [], "failed": false,
+        }),
+    }
+}
+
+/// A command to the engine of launch `launch` as the model states it.
+fn engine_command_json(launch: u64, command: &core::EngineCommand) -> Value {
+    match command {
+        core::EngineCommand::Prepare => json!({"k": "prepare", "to": launch}),
+        core::EngineCommand::Switch { generation } => {
+            json!({"k": "switch", "to": launch, "g": generation})
+        }
+        core::EngineCommand::Commit => json!({"k": "commit", "to": launch}),
+        core::EngineCommand::Rollback { .. } => json!({"k": "rollback", "to": launch}),
+        core::EngineCommand::Promote { recompute, grow } => json!({
+            "k": "promote", "to": launch, "recompute": recompute, "grow": grow,
+        }),
+        core::EngineCommand::Drain {
+            epoch,
+            shrink,
+            complete,
+            ..
+        } => json!({
+            "k": "drain", "to": launch, "epoch": epoch, "shrink": shrink, "complete": complete,
+        }),
+        core::EngineCommand::Grow => json!({"k": "grow", "to": launch}),
+        core::EngineCommand::Room { id, refused } => json!({
+            "k": "room", "to": launch, "id": id, "refused": !refused.is_empty(),
+        }),
+    }
+}
+
+/// What the model's `out` states of `output`: each command and each effect, with its ticket,
+/// the adoption of an engine a recovery started, and a retention's end; `None` for the records
+/// and notices the backend keeps, and for the routed epoch, which the supervision states as it
+/// routes to it.
+pub(crate) fn output_json(output: &core::Output) -> Option<Value> {
+    let value = match output {
+        core::Output::Adopt {
+            launch,
+            epoch: Some(epoch),
+            ..
+        } => json!({"k": "adopt", "launch": launch, "epoch": epoch}),
+        core::Output::CopySource(copy) => {
+            json!({"k": "copy", "ticket": copy.ticket(), "host": copy.host()})
+        }
+        core::Output::Spawn(spawn) => {
+            json!({"k": "spawn", "ticket": spawn.ticket(), "launch": spawn.launch()})
+        }
+        core::Output::Command(command) => engine_command_json(command.launch(), command.command()),
+        core::Output::Stop(stop) => {
+            json!({"k": "stop", "ticket": stop.ticket(), "launch": stop.launch()})
+        }
+        core::Output::Claim(claim) => json!({
+            "k": "claim", "ticket": claim.ticket(), "host": claim.host(), "epoch": claim.epoch(),
+            "scopes": core_scopes_json(claim.scopes()),
+            "retire": sorted(claim.retire()),
+            "release": core_scopes_json(claim.release()),
+        }),
+        core::Output::Publish(publish) => json!({
+            "k": "publish", "ticket": publish.ticket(), "host": publish.host(),
+            "epoch": publish.epoch(),
+        }),
+        core::Output::KeepWeights(keep) => json!({
+            "k": "keep", "ticket": keep.ticket(), "host": keep.host(), "epoch": keep.epoch(),
+            "toHost": keep.to_host(),
+        }),
+        core::Output::Relaunch(relaunch) => {
+            json!({"k": "relaunch", "ticket": relaunch.ticket(), "launch": relaunch.launch()})
+        }
+        core::Output::AskRoom(room) => json!({
+            "k": "ask_room", "ticket": room.ticket(), "update": room.update(), "host": room.host(),
+            "launch": room.launch(), "id": room.id(),
+        }),
+        core::Output::Program(program) => json!({
+            "k": "program", "ticket": program.ticket(), "launch": program.launch(),
+            "build": program.builds(), "restore": program.restores(),
+        }),
+        core::Output::Restart(restart) => json!({
+            "k": "restart", "ticket": restart.ticket(), "replica": restart.replica(),
+            "epoch": restart.epoch(),
+        }),
+        core::Output::Retained { kept, .. } => json!({"k": "retained", "kept": kept}),
+        _ => return None,
+    };
+    Some(value)
+}
+
+/// The end of an effect as the model's `done` input states it: its ticket, the effect it ends
+/// and how it ended. Any other input is no end, and states only its kind.
+pub(crate) fn done_json(input: &core::Input) -> Value {
+    let core::Input::Done { done, .. } = input else {
+        return json!({"k": "other"});
+    };
+    let effect = match done.effect() {
+        core::Effect::CopySource { host } => json!({"k": "copy", "host": host}),
+        core::Effect::Spawn { launch, .. } => json!({"k": "spawn", "launch": launch}),
+        core::Effect::Command { host, launch } => {
+            json!({"k": "command", "host": host, "launch": launch})
+        }
+        core::Effect::Stop { launch } => json!({"k": "stop", "launch": launch}),
+        core::Effect::Claim { host, epoch } => json!({"k": "claim", "host": host, "epoch": epoch}),
+        core::Effect::Publish { host, epoch } => {
+            json!({"k": "publish", "host": host, "epoch": epoch})
+        }
+        core::Effect::KeepWeights { host, epoch } => {
+            json!({"k": "keep", "host": host, "epoch": epoch})
+        }
+        core::Effect::Relaunch { launch } => json!({"k": "relaunch", "launch": launch}),
+        core::Effect::Room {
+            update,
+            host,
+            launch,
+            id,
+        } => json!({"k": "room", "update": update, "host": host, "launch": launch, "id": id}),
+        core::Effect::Program { launch, restore } => {
+            json!({"k": "program", "launch": launch, "restore": restore})
+        }
+        core::Effect::Restart { replica } => json!({"k": "restart", "replica": replica}),
+    };
+    // Every outcome names a launch, the one an engine started at or 0, so that the model's
+    // outcomes are one record shape.
+    let (kind, launch) = match done.outcome() {
+        core::Outcome::Done => ("done", 0),
+        core::Outcome::Kept { .. } => ("kept", 0),
+        core::Outcome::Started(launch) => ("started", *launch),
+        core::Outcome::Failed(_) => ("failed", 0),
+        core::Outcome::Unknown(_) => ("unknown", 0),
+        core::Outcome::Declined => ("declined", 0),
+    };
+    let outcome = json!({"k": kind, "launch": launch});
+    json!({"k": "done", "ticket": done.ticket(), "effect": effect, "outcome": outcome})
+}
+
+/// The epochs and unavailable marks an adoption takes, as the model's `adopt` input states them.
+pub(crate) fn adopt_json(
+    records: &[(u64, core::EpochRecord)],
+    marks: &[core::UnavailableMark],
+) -> Value {
+    let recs: serde_json::Map<String, Value> = records
+        .iter()
+        .map(|(epoch, record)| {
+            let fields = json!({
+                "status": record.status.name(),
+                "mods": record.modules,
+                "prev": record.previous.clone().unwrap_or_else(|| "none".to_owned()),
+                "gen": record.generation.unwrap_or(0),
+            });
+            (epoch.to_string(), fields)
+        })
+        .collect();
+    let digests: Vec<String> = marks.iter().map(|mark| mark.digest.clone()).collect();
+    json!({"k": "adopt", "recs": recs, "unavailable": sorted(&digests)})
 }

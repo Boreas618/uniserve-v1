@@ -2957,6 +2957,77 @@ impl Failure {
     }
 }
 
+// The identities effects and their ends carry, read by the backends that record them (the
+// convergence trace states each effect and each end by its ticket).
+
+impl Done {
+    /// The identity of the effect this reports the end of: 0 for a command's undelivery, which
+    /// carries none.
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl CopySource {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl Spawn {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl Stop {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl Claim {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl Publish {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl KeepWeights {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl Relaunch {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl Restart {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl Program {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
+impl Room {
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+}
+
 /// Complete convergence-model view of the active update (`Updater.tla` record `u`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveModel {
@@ -2974,8 +3045,94 @@ pub struct ActiveModel {
     pub nodes: Vec<Node>,
     pub acknowledged: BTreeSet<usize>,
     pub target_modules: String,
+    /// Whether the update copies the deployment package's source to its engines' hosts before
+    /// they prepare (`u.source`).
+    pub has_package_source: bool,
     pub epoch: Option<ActiveEpochModel>,
     pub recovery: Option<ActiveRecoveryModel>,
+    /// The swap of a program update, while its first replica has not declined it.
+    pub program: Option<ProgramModel>,
+}
+
+/// The swap of a [`UpdateForm::Program`] update (`u.program`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramModel {
+    /// Each replica, by the host and launch of the engine holding its world's first rank.
+    pub replicas: Vec<(String, u64)>,
+    /// The replicas executing the target's program, by index into `replicas`, in the order they
+    /// took it.
+    pub swapped: Vec<usize>,
+    pub switched: bool,
+    pub standbys: Vec<(String, u64)>,
+}
+
+/// One claim of a claim sequence (`cont.steps[i]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimStepModel {
+    pub host: String,
+    pub epoch: u64,
+    pub scopes: Vec<Scope>,
+    pub retire: Vec<u64>,
+    pub release: Vec<Scope>,
+    pub batch: usize,
+}
+
+/// What ends a claim sequence (`cont.finish`): its kind (`prepare`, `abandon`, `commit` or
+/// `rollback`) and the fields that kind states, the others empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishModel {
+    pub kind: &'static str,
+    pub retire: Vec<u64>,
+    /// The serving engines and bystanders of a preparation, the targets of a commit.
+    pub engines: Vec<Node>,
+    /// The hosts the end grows engines on.
+    pub hosts: Vec<String>,
+    pub epoch: u64,
+    pub claimed: bool,
+}
+
+/// One effect in flight of a continuation that awaits several (`cont.pending[i]`): a program's
+/// replica index and whether it restores, or a restart's replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingModel {
+    pub ticket: Ticket,
+    pub index: usize,
+    pub restore: bool,
+    pub replica: u64,
+}
+
+/// The continuation of the update in flight (`Updater.tla` `cont`), one shape whatever its
+/// kind: `copies`, `spawns`, `claims`, `programs`, `restarts` or `publications`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContinuationModel {
+    pub kind: &'static str,
+    /// The effect in flight of a sequence that awaits one at a time; 0 while a claim sequence
+    /// awaits its stops.
+    pub ticket: Ticket,
+    /// The copies' next host, or the spawn in flight, by index into its sequence.
+    pub next: usize,
+    pub hosts: Vec<String>,
+    pub steps: Vec<ClaimStepModel>,
+    /// The claim in flight, by index into `steps`.
+    pub cursor: usize,
+    pub err: bool,
+    pub finish: FinishModel,
+    pub stopped: Vec<u64>,
+    pub awaiting: Vec<u64>,
+    pub pending: Vec<PendingModel>,
+}
+
+/// The retention in flight (`Updater.tla` `retention`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetentionModel {
+    pub epochs: Vec<u64>,
+    pub hosts: Vec<String>,
+    /// The stops in flight, each by its ticket and the launch it stops.
+    pub stopping: Vec<(Ticket, u64)>,
+    pub unproven: bool,
+    pub began: bool,
+    pub keeping: Vec<Ticket>,
+    pub failed: bool,
 }
 
 /// Recovery-specific fields of [`ActiveModel`].
@@ -3013,6 +3170,65 @@ pub struct ActiveEpochModel {
     pub target_layouts: Vec<String>,
     pub retire: Vec<u64>,
     pub bystanders: Vec<Node>,
+    /// The launches of the targets proven ended.
+    pub targets_exited: Vec<u64>,
+}
+
+/// The model's index (1-based) of a machine index (0-based).
+fn model_index(index: usize) -> usize {
+    index.saturating_add(1)
+}
+
+fn finish_model(finish: &ClaimFinish) -> FinishModel {
+    let empty = FinishModel {
+        kind: "none",
+        retire: Vec::new(),
+        engines: Vec::new(),
+        hosts: Vec::new(),
+        epoch: 0,
+        claimed: false,
+    };
+    match finish {
+        ClaimFinish::Prepare {
+            retire,
+            serving,
+            hosts,
+            ..
+        } => FinishModel {
+            kind: "prepare",
+            retire: retire.clone(),
+            engines: serving.clone(),
+            hosts: hosts.clone(),
+            ..empty
+        },
+        ClaimFinish::Abandon {
+            epoch,
+            hosts,
+            claimed,
+            ..
+        } => FinishModel {
+            kind: "abandon",
+            hosts: hosts.clone(),
+            epoch: *epoch,
+            claimed: *claimed,
+            ..empty
+        },
+        ClaimFinish::Commit {
+            released_hosts,
+            targets,
+            ..
+        } => FinishModel {
+            kind: "commit",
+            engines: targets.clone(),
+            hosts: released_hosts.clone(),
+            ..empty
+        },
+        ClaimFinish::Rollback { released_hosts, .. } => FinishModel {
+            kind: "rollback",
+            hosts: released_hosts.clone(),
+            ..empty
+        },
+    }
 }
 
 impl Updater {
@@ -3064,8 +3280,15 @@ impl Updater {
                 target_layouts: t.plan.target_layouts.clone(),
                 retire: t.retire.clone(),
                 bystanders: t.plan.bystanders.clone(),
+                targets_exited: t.targets_exited.clone(),
             }),
         };
+        let program = u.program.as_ref().map(|swap| ProgramModel {
+            replicas: swap.replicas.clone(),
+            swapped: swap.swapped.iter().copied().map(model_index).collect(),
+            switched: swap.switched,
+            standbys: swap.standbys.clone(),
+        });
         Some(ActiveModel {
             number: u.number,
             is_epoch: epoch.is_some(),
@@ -3081,8 +3304,142 @@ impl Updater {
             nodes: u.nodes.clone(),
             acknowledged: u.acknowledged.iter().copied().collect(),
             target_modules: u.target_modules.clone(),
+            has_package_source: u.has_package_source,
             epoch,
             recovery,
+            program,
+        })
+    }
+
+    /// The identities of the effects whose end the updater awaits, ascending (`asked`).
+    pub fn asked(&self) -> Vec<Ticket> {
+        let mut asked = self.phases.asked.clone();
+        asked.sort_unstable();
+        asked
+    }
+
+    /// The identity the next effect asked for takes (`ticket`).
+    pub fn next_ticket(&self) -> Ticket {
+        self.phases.next_ticket
+    }
+
+    /// The continuation of the update in flight (`cont`), with the model's 1-based indices.
+    pub fn continuation_model(&self) -> Option<ContinuationModel> {
+        let empty = ContinuationModel {
+            kind: "none",
+            ticket: 0,
+            next: 0,
+            hosts: Vec::new(),
+            steps: Vec::new(),
+            cursor: 0,
+            err: false,
+            finish: FinishModel {
+                kind: "none",
+                retire: Vec::new(),
+                engines: Vec::new(),
+                hosts: Vec::new(),
+                epoch: 0,
+                claimed: false,
+            },
+            stopped: Vec::new(),
+            awaiting: Vec::new(),
+            pending: Vec::new(),
+        };
+        let pending = |ticket: Ticket, index: usize, restore: bool, replica: u64| PendingModel {
+            ticket,
+            index,
+            restore,
+            replica,
+        };
+        let model = match self.phases.continuation.as_ref()? {
+            Continuation::CopySources {
+                hosts,
+                next_index,
+                ticket,
+                ..
+            } => ContinuationModel {
+                kind: "copies",
+                ticket: *ticket,
+                next: model_index(*next_index),
+                hosts: hosts.clone(),
+                ..empty
+            },
+            Continuation::SpawnTargets {
+                next_index, ticket, ..
+            } => ContinuationModel {
+                kind: "spawns",
+                ticket: *ticket,
+                next: model_index(*next_index),
+                ..empty
+            },
+            Continuation::ClaimSeq {
+                steps,
+                cursor,
+                first_error,
+                finish,
+                ticket,
+                stopped,
+                awaiting,
+            } => ContinuationModel {
+                kind: "claims",
+                ticket: ticket.unwrap_or(0),
+                steps: steps
+                    .iter()
+                    .map(|step| ClaimStepModel {
+                        host: step.host.clone(),
+                        epoch: step.epoch,
+                        scopes: step.scopes.clone(),
+                        retire: step.retire.clone(),
+                        release: step.release.clone(),
+                        batch: step.batch,
+                    })
+                    .collect(),
+                cursor: model_index(*cursor),
+                err: first_error.is_some(),
+                finish: finish_model(finish),
+                stopped: stopped.clone(),
+                awaiting: awaiting.clone(),
+                ..empty
+            },
+            Continuation::Programs { pending: effects } => ContinuationModel {
+                kind: "programs",
+                pending: effects
+                    .iter()
+                    .map(|(ticket, index, restore)| pending(*ticket, model_index(*index), *restore, 0))
+                    .collect(),
+                ..empty
+            },
+            Continuation::Restarts { pending: effects } => ContinuationModel {
+                kind: "restarts",
+                pending: effects
+                    .iter()
+                    .map(|(ticket, replica)| pending(*ticket, 0, false, *replica))
+                    .collect(),
+                ..empty
+            },
+            Continuation::Publications { pending: effects } => ContinuationModel {
+                kind: "publications",
+                pending: effects
+                    .iter()
+                    .map(|ticket| pending(*ticket, 0, false, 0))
+                    .collect(),
+                ..empty
+            },
+        };
+        Some(model)
+    }
+
+    /// The retention in flight (`retention`).
+    pub fn retention_model(&self) -> Option<RetentionModel> {
+        let retention = self.phases.retention.as_ref()?;
+        Some(RetentionModel {
+            epochs: retention.epochs.clone(),
+            hosts: retention.hosts.clone(),
+            stopping: retention.stopping.clone(),
+            unproven: !retention.unproven.is_empty(),
+            began: retention.began,
+            keeping: retention.keeping.clone(),
+            failed: !retention.failed.is_empty(),
         })
     }
 }
