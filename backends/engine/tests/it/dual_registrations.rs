@@ -235,8 +235,10 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         window: 0,
         by_content: false,
         bytes_per_position: 64,
+        ahead: 0,
+        after: 0,
     }];
-    let mut ctxs = Contexts::new(4, 64, 8, 2, decls, vec![32], 32);
+    let mut ctxs = Contexts::new(4, 64, 8, 2, decls, 1);
     let mut reqs = Requests::new([0, 1], 2);
     let mut sched = Scheduler::new(
         1,
@@ -288,6 +290,10 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         request: ctx_req,
         bound: 5,
     });
+    ctxs.take(CtxInput::Placed {
+        request: ctx_req,
+        through: 5,
+    });
     reqs.take(ReqInput::Launch {
         request: 1,
         bound: 5,
@@ -335,6 +341,10 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         request: ctx_req,
         bound: 4,
     });
+    ctxs.take(CtxInput::Placed {
+        request: ctx_req,
+        through: 9,
+    });
     reqs.take(ReqInput::Launch {
         request: 1,
         bound: 4,
@@ -369,6 +379,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     while reqs.next().is_some() {}
     while sched.next().is_some() {}
 
+    assert_eq!(ctxs.requests()[ctx_req].n, 9);
     let record = reqs.records().get(&1).expect("request record");
     assert_eq!(record.generated, vec![1000, 1001, 1002, 1003, 1004]);
     assert!(ctxs.check().is_ok());

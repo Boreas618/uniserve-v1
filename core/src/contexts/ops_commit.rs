@@ -1,4800 +1,807 @@
+//! A step lands: `Commit`.
+//!
+//! The oldest step of a running request (`steps[0]`, forwarded) lands: the request's record
+//! becomes the record the step left, its committed positions become the step's, and every cell
+//! the landing can change is walked once, from the committed positions less the window (below
+//! them every cell is shared or empty: `req_inv`, Filled and Windowed) to the end of the old
+//! reservation. A private block the kept positions fill is published under its key (or maps
+//! the shared block of the group under that key), a block the window passed is dropped, a
+//! private block past what the steps still in flight reserve is released, and each listed
+//! overwritten context takes a snapshot at the block boundary the step crossed.
+
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::set_lib::*;
 
+use crate::collections::DenseMap;
+use crate::key::Key;
+
+use super::keys;
 #[cfg(verus_keep_ghost)]
-use super::proofs::*;
+use super::keys::*;
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;
 
 verus! {
 
+// ---------------------------------------------------------------------------
+// The cells a commit walks and the catalogue it builds
+// ---------------------------------------------------------------------------
+
+/// Request `r` is running and its oldest step has run: `Commit(r)` is enabled.
+pub open(crate) spec fn commit_landing(pre: Contexts, r: int) -> bool {
+    &&& 0 <= r < pre.reqs@.len()
+    &&& pre.reqs@[r].state == RequestState::Running
+    &&& pre.reqs@[r].steps@.len() > 0
+    &&& pre.reqs@[r].steps@[0].forwarded
+}
+
+/// The first block index of appended context `c` a commit of `p` can change. Every block
+/// below it lies within the committed positions less the window: under Filled and Windowed
+/// it is shared (and stays, the window not passing it) or empty.
+pub open(crate) spec fn commit_lo(pre: Contexts, p: Request, c: int) -> int {
+    let w = pre.decls@[c].window as int;
+    let n = p.n as int;
+    (if n >= w { n - w } else { 0 }) / (pre.block_size as int)
+}
+
+/// One past the last block index of appended context `c` a commit of `p` can change: the end
+/// of the old reservation (`UpperC`), past which no cell is held.
+pub open(crate) spec fn commit_hi(pre: Contexts, p: Request, c: int) -> int {
+    let b = pre.block_size as int;
+    (spec_upper_c(p, pre.decls@[c].ahead as nat) + b - 1) / b
+}
+
+/// Whether cell `(c2, k2)` comes before cell `(c, k)` in the order a commit walks them.
+pub open(crate) spec fn commit_before(c2: int, k2: int, c: int, k: int) -> bool {
+    c2 < c || (c2 == c && k2 < k)
+}
+
+/// The catalogue `map` of the landing request's group once a commit walked every cell before
+/// `(c, k)`: the group's shared blocks, the fresh filled blocks walked, and the new snapshots of
+/// the contexts walked, each new one the entry `spec_commit` names. Freshness is judged
+/// against the group's catalogue before the commit.
+#[verifier::opaque]
+pub open(crate) spec fn commit_map_at(
+    pre: Contexts,
+    p: Request,
+    snaps: Seq<usize>,
+    map: Map<Key, Shared>,
+    c: int,
+    k: int,
+) -> bool {
+    let g = p.group as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    &&& forall|x: Key| #[trigger] map.contains_key(x) <==> (
+        pre.has(g, x)
+        || (exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2))
+        || (exists|c2: int|
+            0 <= c2 < nc && c2 < c && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2)))
+    &&& forall|x: Key| pre.has(g, x) ==> #[trigger] map[x] == pre.entry(g, x)
+    &&& forall|x: Key| #[trigger] map.contains_key(x) && !pre.has(g, x) ==> (
+        (exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+            && commit_fresh_entry(pre, p, c2, k2, map[x]))
+        || (exists|c2: int|
+            0 <= c2 < nc && c2 < c && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2) && commit_snap_entry(pre, p, c2, map[x])))
+}
+
+/// The private values of the landed request whose cells are `tab`: an `Own` block keeps what
+/// it held but the positions `commit_clear` drops; every other block holds nothing.
+pub open(crate) spec fn commit_pval(
+    pre: Contexts,
+    p: Request,
+    tab: Seq<Vec<Cell>>,
+) -> Seq<Seq<Seq<Option<SpecContent>>>> {
+    let b = pre.block_size as nat;
+    Seq::new(
+        pre.decls@.len(),
+        |c: int| Seq::new(
+            pre.num_indices as nat,
+            |k: int| if tab[c]@[k] == Cell::Own {
+                Seq::new(b, |j: int| if commit_clear(pre, p, c, k, j) { None } else { p.pval@[c][k][j] })
+            } else {
+                blank_val(b)
+            },
+        ),
+    )
+}
+
+/// What the commit of `r` leaves in `post`, cell by cell and entry by entry: the facts
+/// `lemma_commit_refines` turns into `spec_commit`.
+pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>) -> bool {
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    let s = p.steps@[0];
+    let r2 = s.record@;
+    let m = s.committed_pos as int;
+    let b = pre.block_size as nat;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    &&& spec_same_config(pre, post)
+    &&& post.ver == pre.ver
+    &&& spec_others_same(pre, post, r)
+    &&& spec_shared_same_except(pre, post, p.group as int)
+    &&& commit_map_at(pre, p, snaps, post.shared@[p.group as int].map_view(), nc, 0)
+    &&& post.ever@ == add_prefixes(pre.ever@, r2, (m + 1) as nat)
+    &&& q.rec@ == r2
+    &&& q.group == p.group
+    &&& spec_chain_ok(q, b)
+    &&& spec_req_shape(q, nc, ni, b)
+    &&& if r2.len() >= pre.max_len as int {
+        &&& q.state == RequestState::Done
+        &&& q.n == 0
+        &&& q.steps@.len() == 0
+        &&& spec_cells_released(q, b)
+    } else {
+        &&& q.state == RequestState::Running
+        &&& q.n as int == m
+        &&& q.steps@ == commit_rest(p)
+        &&& q.live@ == p.live@
+        &&& q.lval@ == p.lval@
+        &&& forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni ==>
+            commit_cell(pre, p, snaps, c, k, #[trigger] q.tab@[c]@[k])
+        &&& q.pval@ == commit_pval(pre, p, q.tab@)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Facts of the state a commit lands in
+// ---------------------------------------------------------------------------
+
+/// Keys are compared by their digests' bytes (H1): equal bytes are the same key.
+pub(crate) proof fn lemma_key_ext(x: Key, y: Key)
+    requires
+        x.0@ == y.0@,
+    ensures
+        x == y,
+{
+    assert(x.0@ =~= y.0@);
+    assert(x.0 == y.0);
+}
+
+/// `x / b` counts the whole blocks of `b` positions in `x`.
+pub(crate) proof fn lemma_div_floor(x: int, b: int)
+    requires
+        x >= 0,
+        b >= 1,
+    ensures
+        x / b >= 0,
+        (x / b) * b <= x,
+        x < (x / b) * b + b,
+{
+    lemma_fundamental_div_mod(x, b);
+    lemma_mod_pos_bound(x, b);
+    let q = x / b;
+    assert(q * b == b * q) by (nonlinear_arith);
+    assert(q >= 0) by (nonlinear_arith)
+        requires x == b * q + x % b, 0 <= x % b < b, b >= 1, x >= 0;
+}
+
+/// What the invariant states of the landing step of running request `r`.
+pub(crate) proof fn lemma_landing(pre: Contexts, r: int)
+    requires
+        pre.state_wf(),
+        commit_landing(pre, r),
+    ensures
+        ({
+            let p = pre.reqs@[r];
+            let s = p.steps@[0];
+            let b = pre.block_size as nat;
+            &&& s.base == p.n
+            &&& s.top as int == p.n as int + s.bound as int
+            &&& p.n < s.committed_pos
+            &&& s.committed_pos <= s.top
+            &&& s.record@ =~= p.rec@ + s.out@
+            &&& (s.committed_pos as int) < s.record@.len()
+            &&& 1 <= s.bound <= pre.max_bound
+            &&& spec_sum_bounds(p.steps@) == s.bound as nat + spec_sum_bounds(commit_rest(p))
+            &&& spec_upper(p) <= pre.max_len as int
+            &&& p.rec@.len() >= 1
+            &&& (p.rec@.len() as int) < pre.max_len as int
+            &&& spec_chain_ok(p, b)
+            &&& spec_req_shape(p, pre.decls@.len() as int, pre.num_indices as int, b)
+            &&& (p.group as int) < pre.shared@.len()
+            &&& pre.shared@[p.group as int].wf()
+        }),
+{
+    reveal(Contexts::step_inv);
+    let p = pre.reqs@[r];
+    assert(pre.reqs@[r] == p);
+    let s = p.steps@[0];
+    assert(p.steps@[0] == s);
+    lemma_sum_bounds_tail(p.steps@);
+}
+
+/// Every step that ran leaves a record that extends the landing step's, and a committed
+/// position at or past its, within the bounds of the steps through it.
+proof fn lemma_records_extend(p: Request, j: int)
+    requires
+        0 <= j < p.steps@.len(),
+        forall|i: int| 0 <= i <= j ==> (#[trigger] p.steps@[i]).forwarded,
+        forall|i: int| 0 <= i < p.steps@.len() && (#[trigger] p.steps@[i]).forwarded ==> {
+            &&& p.steps@[i].record@ =~= spec_prev_record(p, i) + p.steps@[i].out@
+            &&& p.steps@[i].base as int == spec_prev_n(p, i)
+            &&& p.steps@[i].top as int == p.steps@[i].base as int + p.steps@[i].bound as int
+            &&& p.steps@[i].base < p.steps@[i].committed_pos
+            &&& p.steps@[i].committed_pos <= p.steps@[i].top
+        },
+    ensures
+        p.steps@[j].record@.len() >= p.steps@[0].record@.len(),
+        p.steps@[j].record@.subrange(0, p.steps@[0].record@.len() as int) =~= p.steps@[0].record@,
+        p.steps@[j].committed_pos >= p.steps@[0].committed_pos,
+        p.steps@[j].committed_pos as int <= p.n as int + spec_sum_bounds(p.steps@.subrange(0, j + 1)),
+    decreases j,
+{
+    assert(p.steps@.subrange(0, j + 1).drop_last() =~= p.steps@.subrange(0, j));
+    assert(p.steps@.subrange(0, j + 1).last() == p.steps@[j]);
+    if j == 0 {
+        assert(p.steps@.subrange(0, 0) =~= Seq::<Step>::empty());
+    }
+    if j > 0 {
+        lemma_records_extend(p, j - 1);
+        let prev = p.steps@[j - 1].record@;
+        let cur = p.steps@[j].record@;
+        let first = p.steps@[0].record@;
+        assert(p.steps@[j].forwarded);
+        assert(cur =~= prev + p.steps@[j].out@);
+        assert forall|i: int| 0 <= i < first.len() implies cur[i] == first[i] by {
+            assert(cur[i] == prev[i]);
+            assert(prev.subrange(0, first.len() as int)[i] == first[i]);
+        };
+    }
+}
+
+/// The device's progress of landing request `r` is at or past what the step commits, over a
+/// record extending the one it leaves; the request the commit leaves running has the same
+/// progress; and the positions the steps that ran wrote reach past it.
+pub(crate) proof fn lemma_commit_dev(pre: Contexts, r: int, q: Request)
+    requires
+        pre.state_wf(),
+        commit_landing(pre, r),
+    ensures
+        ({
+            let p = pre.reqs@[r];
+            let s = p.steps@[0];
+            let rest = commit_rest(p);
+            &&& spec_dev_n(p) >= s.committed_pos as int
+            &&& spec_dev_n(p) <= spec_upper(p)
+            &&& spec_dev_rec(p).len() >= s.record@.len()
+            &&& spec_dev_rec(p).subrange(0, s.record@.len() as int) =~= s.record@
+            &&& forall|ahead: nat| #[trigger] spec_written_max(s.committed_pos as int, rest, ahead) >= spec_dev_n(p)
+            &&& (q.n == s.committed_pos && q.rec@ == s.record@ && q.steps@ == rest) ==> {
+                &&& spec_dev_n(q) == spec_dev_n(p)
+                &&& spec_dev_rec(q) == spec_dev_rec(p)
+            }
+        }),
+{
+    reveal(Contexts::step_inv);
+    let p = pre.reqs@[r];
+    assert(pre.reqs@[r] == p);
+    let s = p.steps@[0];
+    let rest = commit_rest(p);
+    let len = p.steps@.len() as int;
+
+    lemma_ran_count_props(p.steps@);
+    lemma_ran_count_tail_fwd(p.steps@);
+    let rc = spec_ran_count(p.steps@) as int;
+    assert(rc >= 1);
+    assert forall|i: int| 0 <= i < len && (#[trigger] p.steps@[i]).forwarded implies {
+        &&& p.steps@[i].record@ =~= spec_prev_record(p, i) + p.steps@[i].out@
+        &&& p.steps@[i].base as int == spec_prev_n(p, i)
+        &&& p.steps@[i].top as int == p.steps@[i].base as int + p.steps@[i].bound as int
+        &&& p.steps@[i].base < p.steps@[i].committed_pos
+        &&& p.steps@[i].committed_pos <= p.steps@[i].top
+    } by {};
+    lemma_records_extend(p, rc - 1);
+    lemma_sum_bounds_subrange_mono(p.steps@, rc, len);
+    assert(p.steps@.subrange(0, len) =~= p.steps@);
+    assert(spec_dev_n(p) == p.steps@[rc - 1].committed_pos as int);
+    assert(spec_dev_rec(p) == p.steps@[rc - 1].record@);
+    assert(p.steps@[rc - 1].committed_pos <= p.steps@[rc - 1].top);
+
+    // The steps that ran past the landing one wrote through their top and `ahead`.
+    assert forall|ahead: nat| #[trigger] spec_written_max(s.committed_pos as int, rest, ahead) >= spec_dev_n(p) by {
+        lemma_written_max_props(s.committed_pos as int, rest, ahead);
+        if rc >= 2 {
+            assert(rest[rc - 2] == p.steps@[rc - 1]);
+        }
+    };
+
+    if q.n == s.committed_pos && q.rec@ == s.record@ && q.steps@ == rest {
+        assert(spec_ran_count(q.steps@) == (rc - 1) as nat);
+        if rc >= 2 {
+            assert(q.steps@[rc - 2] == p.steps@[rc - 1]);
+        }
+    }
+}
+
+/// A block digest depends on the record's tokens through the block and the `after` past it.
+pub(crate) proof fn lemma_block_digest_prefix(
+    ver: nat,
+    c: nat,
+    by_content: bool,
+    after: nat,
+    s1: Seq<Token>,
+    s2: Seq<Token>,
+    k: int,
+    b: nat,
+)
+    requires
+        b >= 1,
+        k >= 0,
+        (k + 1) * (b as int) + (after as int) <= s1.len(),
+        s1.len() <= s2.len(),
+        s2.subrange(0, s1.len() as int) =~= s1,
+    ensures
+        spec_block_digest(ver, c, by_content, after, s1, k, b) == spec_block_digest(ver, c, by_content, after, s2, k, b),
+{
+    let bi = b as int;
+    let e = (k + 1) * bi;
+    assert(k * bi >= 0 && k * bi + bi == e) by (nonlinear_arith)
+        requires k >= 0, bi >= 1, e == (k + 1) * bi;
+    assert forall|i: int| 0 <= i < s1.len() implies s2[i] == s1[i] by {
+        assert(s2.subrange(0, s1.len() as int)[i] == s2[i]);
+    };
+    if by_content {
+        assert(s1.subrange(k * bi, e) =~= s2.subrange(k * bi, e));
+    } else {
+        assert(((k + 1) as nat * b) as int == e) by (nonlinear_arith)
+            requires k >= 0, e == (k + 1) * bi, bi == b as int;
+        assert(s1.subrange(0, e) =~= s2.subrange(0, e));
+        lemma_chain_prefix(s1, s2, (k + 1) as nat, b);
+        assert(s1.subrange(e, e + after as int) =~= s2.subrange(e, e + after as int));
+    }
+}
+
+/// A cell of appended context `c` outside `commit_lo .. commit_hi` is no private block, and the
+/// commit leaves it as it is.
+pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+    requires
+        pre.state_wf(),
+        commit_landing(pre, r),
+        0 <= c < pre.decls@.len(),
+        pre.decls@[c].kind == Kind::Append,
+        0 <= k < pre.num_indices as int,
+        k < commit_lo(pre, pre.reqs@[r], c) || k >= commit_hi(pre, pre.reqs@[r], c),
+    ensures
+        pre.reqs@[r].tab@[c]@[k] != Cell::Own,
+        commit_cell(pre, pre.reqs@[r], snaps, c, k, pre.reqs@[r].tab@[c]@[k]),
+{
+    let p = pre.reqs@[r];
+    assert(pre.reqs@[r] == p);
+    lemma_landing(pre, r);
+    let b = pre.block_size as int;
+    let n = p.n as int;
+    let w = pre.decls@[c].window as int;
+    let u = spec_upper_c(p, pre.decls@[c].ahead as nat);
+    let x = if n >= w { n - w } else { 0 };
+    let lo = commit_lo(pre, p, c);
+    let hi = commit_hi(pre, p, c);
+    assert(lo == x / b);
+    assert(u >= n);
+
+    // `hi` is the least block index whose first position is at or past the reservation's end,
+    // and `lo` the greatest whose block ends within `n - w`.
+    lemma_div_floor(u + b - 1, b);
+    lemma_div_floor(x, b);
+    assert(hi * b >= u);
+    assert(k < lo ==> (k + 1) * b <= x) by (nonlinear_arith)
+        requires b >= 1, x >= 0, lo * b <= x, k >= 0;
+    assert(k >= hi ==> k * b >= u) by (nonlinear_arith)
+        requires b >= 1, hi * b >= u;
+    assert(k * b + b == (k + 1) * b) by (nonlinear_arith);
+
+    let cell = p.tab@[c]@[k];
+    assert(cell == p.tab@[c]@[k]);
+    match cell {
+        Cell::Empty => {},
+        Cell::Own => {
+            assert(k * b < u && (k + 1) * b > n);
+        },
+        Cell::Shared(d) => {
+            assert((k + 1) * b <= n);
+            assert(w == 0 || (k + 1) * b + w > n);
+            assert(!commit_passed(pre, p, c, k));
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The catalogue as the commit walks the cells
+// ---------------------------------------------------------------------------
+
+/// Before any cell is walked the catalogue is the group's.
+proof fn lemma_map_at_start(pre: Contexts, p: Request, snaps: Seq<usize>)
+    requires
+        (p.group as int) < pre.shared@.len(),
+    ensures
+        commit_map_at(pre, p, snaps, pre.shared@[p.group as int].map_view(), 0, 0),
+{
+    reveal(commit_map_at);
+}
+
+/// A key the catalogue walked so far lacks is no key the group had.
+proof fn lemma_map_at_absent(
+    pre: Contexts,
+    p: Request,
+    snaps: Seq<usize>,
+    map: Map<Key, Shared>,
+    c: int,
+    k: int,
+    d: Key,
+)
+    requires
+        commit_map_at(pre, p, snaps, map, c, k),
+        !map.contains_key(d),
+    ensures
+        !pre.found(p.group as int, d.0@),
+{
+    reveal(commit_map_at);
+    if pre.found(p.group as int, d.0@) {
+        let y = choose|y: Key| y.0@ == d.0@ && #[trigger] pre.has(p.group as int, y);
+        lemma_key_ext(y, d);
+        assert(map.contains_key(y));
+    }
+}
+
+/// The catalogue is unchanged while the commit walks from `(c, k)` to `(c1, k1)` cells that
+/// add no key it lacks.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+proof fn lemma_map_at_advance(
+    pre: Contexts,
+    p: Request,
+    snaps: Seq<usize>,
+    map: Map<Key, Shared>,
+    c: int,
+    k: int,
+    c1: int,
+    k1: int,
+)
+    requires
+        commit_map_at(pre, p, snaps, map, c, k),
+        c < c1 || (c == c1 && k <= k1),
+        forall|c2: int, k2: int|
+            0 <= c2 < pre.decls@.len() && 0 <= k2 < pre.num_indices as int
+            && !commit_before(c2, k2, c, k) && commit_before(c2, k2, c1, k1)
+            && #[trigger] commit_fresh(pre, p, c2, k2) ==>
+            exists|y: Key| map.contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2),
+        forall|c2: int|
+            0 <= c2 < pre.decls@.len() && c <= c2 < c1 && #[trigger] commit_new_snap(pre, p, snaps, c2) ==>
+            exists|y: Key| map.contains_key(y) && y.0@ == commit_snap_bytes(pre, p, c2),
+    ensures
+        commit_map_at(pre, p, snaps, map, c1, k1),
+{
+    reveal(commit_map_at);
+    let g = p.group as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    assert forall|x: Key| #[trigger] map.contains_key(x) <==> (
+        pre.has(g, x)
+        || (exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c1, k1)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2))
+        || (exists|c2: int|
+            0 <= c2 < nc && c2 < c1 && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2)))
+    by {
+        if exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c1, k1)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+        {
+            let (c2, k2) = choose|c2: int, k2: int|
+                0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c1, k1)
+                && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2);
+            if !commit_before(c2, k2, c, k) {
+                let y = choose|y: Key| map.contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2);
+                lemma_key_ext(x, y);
+            }
+        }
+        if exists|c2: int|
+            0 <= c2 < nc && c2 < c1 && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2)
+        {
+            let c2 = choose|c2: int|
+                0 <= c2 < nc && c2 < c1 && #[trigger] commit_new_snap(pre, p, snaps, c2)
+                && x.0@ == commit_snap_bytes(pre, p, c2);
+            if c2 >= c {
+                let y = choose|y: Key| map.contains_key(y) && y.0@ == commit_snap_bytes(pre, p, c2);
+                lemma_key_ext(x, y);
+            }
+        }
+    };
+    assert forall|x: Key| #[trigger] map.contains_key(x) && !pre.has(g, x) implies (
+        (exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c1, k1)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+            && commit_fresh_entry(pre, p, c2, k2, map[x]))
+        || (exists|c2: int|
+            0 <= c2 < nc && c2 < c1 && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2) && commit_snap_entry(pre, p, c2, map[x])))
+    by {
+        if exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+            && commit_fresh_entry(pre, p, c2, k2, map[x])
+        {
+            let (c2, k2) = choose|c2: int, k2: int|
+                0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k)
+                && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+                && commit_fresh_entry(pre, p, c2, k2, map[x]);
+            assert(commit_before(c2, k2, c1, k1));
+        } else {
+            let c2 = choose|c2: int|
+                0 <= c2 < nc && c2 < c && #[trigger] commit_new_snap(pre, p, snaps, c2)
+                && x.0@ == commit_snap_bytes(pre, p, c2) && commit_snap_entry(pre, p, c2, map[x]);
+            assert(c2 < c1);
+        }
+    };
+}
+
+/// Publishing the fresh filled block `(c, k)` under `d` walks it.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+proof fn lemma_map_at_publish(
+    pre: Contexts,
+    p: Request,
+    snaps: Seq<usize>,
+    map: Map<Key, Shared>,
+    c: int,
+    k: int,
+    d: Key,
+    e: Shared,
+)
+    requires
+        commit_map_at(pre, p, snaps, map, c, k),
+        0 <= c < pre.decls@.len(),
+        0 <= k < pre.num_indices as int,
+        !map.contains_key(d),
+        commit_fresh(pre, p, c, k),
+        d.0@ == commit_pub_bytes(pre, p, c, k),
+        commit_fresh_entry(pre, p, c, k, e),
+    ensures
+        commit_map_at(pre, p, snaps, map.insert(d, e), c, k + 1),
+{
+    reveal(commit_map_at);
+    let g = p.group as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    let m2 = map.insert(d, e);
+    assert(!pre.has(g, d));
+    assert forall|x: Key| #[trigger] m2.contains_key(x) <==> (
+        pre.has(g, x)
+        || (exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k + 1)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2))
+        || (exists|c2: int|
+            0 <= c2 < nc && c2 < c && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2)))
+    by {
+        if x == d {
+            assert(commit_before(c, k, c, k + 1));
+        } else if exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k + 1)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+        {
+            let (c2, k2) = choose|c2: int, k2: int|
+                0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k + 1)
+                && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2);
+            if c2 == c && k2 == k {
+                lemma_key_ext(x, d);
+            } else {
+                assert(commit_before(c2, k2, c, k));
+            }
+        }
+    };
+    assert forall|x: Key| pre.has(g, x) implies #[trigger] m2[x] == pre.entry(g, x) by {
+        assert(x != d);
+    };
+    assert forall|x: Key| #[trigger] m2.contains_key(x) && !pre.has(g, x) implies (
+        (exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k + 1)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+            && commit_fresh_entry(pre, p, c2, k2, m2[x]))
+        || (exists|c2: int|
+            0 <= c2 < nc && c2 < c && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2) && commit_snap_entry(pre, p, c2, m2[x])))
+    by {
+        if x == d {
+            assert(commit_before(c, k, c, k + 1));
+            assert(m2[x] == e);
+        } else {
+            assert(m2[x] == map[x]);
+            if exists|c2: int, k2: int|
+                0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k)
+                && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+                && commit_fresh_entry(pre, p, c2, k2, map[x])
+            {
+                let (c2, k2) = choose|c2: int, k2: int|
+                    0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, k)
+                    && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+                    && commit_fresh_entry(pre, p, c2, k2, map[x]);
+                assert(commit_before(c2, k2, c, k + 1));
+            }
+        }
+    };
+}
+
+/// Taking the new snapshot of overwritten context `c` under `d` walks the context.
+proof fn lemma_map_at_snapshot(
+    pre: Contexts,
+    p: Request,
+    snaps: Seq<usize>,
+    map: Map<Key, Shared>,
+    c: int,
+    d: Key,
+    e: Shared,
+)
+    requires
+        commit_map_at(pre, p, snaps, map, c, 0),
+        0 <= c < pre.decls@.len(),
+        pre.decls@[c].kind == Kind::Overwrite,
+        !map.contains_key(d),
+        commit_new_snap(pre, p, snaps, c),
+        d.0@ == commit_snap_bytes(pre, p, c),
+        commit_snap_entry(pre, p, c, e),
+    ensures
+        commit_map_at(pre, p, snaps, map.insert(d, e), c + 1, 0),
+{
+    reveal(commit_map_at);
+    let g = p.group as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    let m2 = map.insert(d, e);
+    assert(!pre.has(g, d));
+    assert forall|x: Key| #[trigger] m2.contains_key(x) <==> (
+        pre.has(g, x)
+        || (exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c + 1, 0)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2))
+        || (exists|c2: int|
+            0 <= c2 < nc && c2 < c + 1 && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2)))
+    by {
+        if x != d {
+            if exists|c2: int, k2: int|
+                0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c + 1, 0)
+                && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+            {
+                let (c2, k2) = choose|c2: int, k2: int|
+                    0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c + 1, 0)
+                    && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2);
+                assert(c2 != c);
+                assert(commit_before(c2, k2, c, 0));
+            }
+            if exists|c2: int|
+                0 <= c2 < nc && c2 < c + 1 && #[trigger] commit_new_snap(pre, p, snaps, c2)
+                && x.0@ == commit_snap_bytes(pre, p, c2)
+            {
+                let c2 = choose|c2: int|
+                    0 <= c2 < nc && c2 < c + 1 && #[trigger] commit_new_snap(pre, p, snaps, c2)
+                    && x.0@ == commit_snap_bytes(pre, p, c2);
+                if c2 == c {
+                    lemma_key_ext(x, d);
+                }
+            }
+        }
+    };
+    assert forall|x: Key| pre.has(g, x) implies #[trigger] m2[x] == pre.entry(g, x) by {
+        assert(x != d);
+    };
+    assert forall|x: Key| #[trigger] m2.contains_key(x) && !pre.has(g, x) implies (
+        (exists|c2: int, k2: int|
+            0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c + 1, 0)
+            && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+            && commit_fresh_entry(pre, p, c2, k2, m2[x]))
+        || (exists|c2: int|
+            0 <= c2 < nc && c2 < c + 1 && #[trigger] commit_new_snap(pre, p, snaps, c2)
+            && x.0@ == commit_snap_bytes(pre, p, c2) && commit_snap_entry(pre, p, c2, m2[x])))
+    by {
+        if x == d {
+            assert(m2[x] == e);
+        } else {
+            assert(m2[x] == map[x]);
+            if exists|c2: int, k2: int|
+                0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, 0)
+                && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+                && commit_fresh_entry(pre, p, c2, k2, map[x])
+            {
+                let (c2, k2) = choose|c2: int, k2: int|
+                    0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c, 0)
+                    && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+                    && commit_fresh_entry(pre, p, c2, k2, map[x]);
+                assert(commit_before(c2, k2, c + 1, 0));
+            } else {
+                let c2 = choose|c2: int|
+                    0 <= c2 < nc && c2 < c && #[trigger] commit_new_snap(pre, p, snaps, c2)
+                    && x.0@ == commit_snap_bytes(pre, p, c2) && commit_snap_entry(pre, p, c2, map[x]);
+                assert(c2 < c + 1);
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// The commit
+// ---------------------------------------------------------------------------
+
 impl Contexts {
-    // -----------------------------------------------------------------------
-    // 7. Commit (`Commit(r)`)
-    // -----------------------------------------------------------------------
-
-    pub open(super) spec fn commit_unheld(&self, c: int, k: int, m: int) -> bool {
-        self.decls@[c].window > 0
-            && (k + 1) * (self.block_size as int) + (self.decls@[c].window as int) <= m
-    }
-
-    pub open(super) spec fn count_new_snaps_from(
-        &self,
-        g: usize,
-        inp: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        c: int,
-    ) -> nat
-        decreases (if 0 <= c <= self.spec_decls().len() { self.spec_decls().len() - c } else { 0 }),
-    {
-        if c < 0 || c >= self.decls@.len() {
-            0
-        } else {
-            let rest = self.count_new_snaps_from(g, inp, boundary, take_snaps, c + 1);
-            if take_snaps[c]
-                && !self.has_shared_key(g, snap_key_spec(self.ver as nat, c as nat, inp, boundary))
-            {
-                rest + 1
-            } else {
-                rest
-            }
-        }
-    }
-
-    proof fn lemma_count_new_snaps_same_after_snap(
-        &self,
-        after: &Self,
-        g: usize,
-        inp: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        c0: int,
-        c: int,
-        b_new: int,
-    )
-        requires
-            self.decls@ == after.decls@,
-            self.ver == after.ver,
-            self.blocks@.len() == after.blocks@.len(),
-            0 <= b_new < self.blocks@.len(),
-            forall|i: int| 0 <= i < self.blocks@.len() && i != b_new ==>
-                after.blocks@[i] == self.blocks@[i],
-            self.blocks@[b_new].state == BlockState::Free,
-            after.blocks@[b_new].state == BlockState::Shared,
-            after.blocks@[b_new].key.is_some(),
-            after.blocks@[b_new].key.unwrap().ctx as int == c0,
-            0 <= c0 < c,
-            c <= self.decls@.len(),
-            take_snaps.len() == self.decls@.len(),
-        ensures
-            after.count_new_snaps_from(g, inp, boundary, take_snaps, c)
-                == self.count_new_snaps_from(g, inp, boundary, take_snaps, c),
-        decreases self.decls@.len() - c,
-    {
-        if c < self.decls@.len() {
-            let key = snap_key_spec(self.ver as nat, c as nat, inp, boundary);
-            assert(after.has_shared_key(g, key) == self.has_shared_key(g, key)) by {
-                if after.has_shared_key(g, key) {
-                    let b = choose|b: int| 0 <= b < after.blocks@.len()
-                        && after.blocks@[b].state == BlockState::Shared
-                        && after.blocks@[b].group == Some(g)
-                        && match after.blocks@[b].key {
-                            Some(bk) => bk.spec_view() == key,
-                            None => false,
-                        };
-                    assert(b != b_new);
-                    assert(self.blocks@[b] == after.blocks@[b]);
-                }
-                if self.has_shared_key(g, key) {
-                    let b = choose|b: int| 0 <= b < self.blocks@.len()
-                        && self.blocks@[b].state == BlockState::Shared
-                        && self.blocks@[b].group == Some(g)
-                        && match self.blocks@[b].key {
-                            Some(bk) => bk.spec_view() == key,
-                            None => false,
-                        };
-                    assert(b != b_new);
-                    assert(after.blocks@[b] == self.blocks@[b]);
-                }
-            };
-            self.lemma_count_new_snaps_same_after_snap(
-                after, g, inp, boundary, take_snaps, c0, c + 1, b_new,
-            );
-        }
-    }
-
-    fn commit_count_new_snaps(
-        &self,
-        g: usize,
-        inp: &Vec<Token>,
-        boundary: usize,
-        take_snaps: &Vec<bool>,
-    ) -> (cnt: usize)
-        requires
-            self.wf(),
-            (g as int) < self.caps@.len(),
-            take_snaps@.len() == self.decls@.len(),
-            (boundary as int) <= inp@.len(),
-            forall|c: int| 0 <= c < self.decls@.len() && take_snaps@[c] ==>
-                self.decls@[c].kind == Kind::Overwrite && boundary > 0,
-        ensures
-            cnt as nat == self.count_new_snaps_from(g, inp@, boundary as int, take_snaps@, 0),
-    {
-        let nc = self.decls.len();
-        let mut c: usize = nc;
-        let mut cnt: usize = 0;
-        while c > 0
-            invariant
-                self.wf(),
-                0 <= c <= nc,
-                nc == self.decls@.len(),
-                (g as int) < self.caps@.len(),
-                take_snaps@.len() == nc as int,
-                (boundary as int) <= inp@.len(),
-                cnt <= nc - c,
-                cnt as nat == self.count_new_snaps_from(g, inp@, boundary as int, take_snaps@, c as int),
-                forall|cc: int| 0 <= cc < nc as int && take_snaps@[cc] ==>
-                    self.decls@[cc].kind == Kind::Overwrite && boundary > 0,
-            decreases c,
-        {
-            c = c - 1;
-            if take_snaps[c] {
-                let key = self.make_snap_key(c, inp, boundary);
-                if self.lookup_shared(g, &key).is_none() {
-                    cnt = cnt + 1;
-                }
-            }
-        }
-        cnt
-    }
-
-    proof fn lemma_count_new_snaps_same_state(
-        &self,
-        other: &Self,
-        g: usize,
-        inp: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        c: int,
-    )
-        requires
-            self.decls@ == other.decls@,
-            self.ver == other.ver,
-            self.blocks@ == other.blocks@,
-            0 <= c <= self.decls@.len(),
-            take_snaps.len() == self.decls@.len(),
-        ensures
-            other.count_new_snaps_from(g, inp, boundary, take_snaps, c)
-                == self.count_new_snaps_from(g, inp, boundary, take_snaps, c),
-        decreases self.decls@.len() - c,
-    {
-        if c < self.decls@.len() {
-            let key = snap_key_spec(self.ver as nat, c as nat, inp, boundary);
-            assert(other.has_shared_key(g, key) == self.has_shared_key(g, key));
-            self.lemma_count_new_snaps_same_state(other, g, inp, boundary, take_snaps, c + 1);
-        }
-    }
-
-    fn commit_extend_ever(&mut self, r2: &Vec<Token>, m: usize)
+    /// `Input::Commit`: lands the oldest step of running `request` (`Contexts.tla` `Commit`),
+    /// taking a snapshot of each overwritten context `snapshots` lists at the block boundary the
+    /// step crossed, and emits `Output::Committed`. Emits `Output::Rejected` and changes nothing
+    /// else when the request is not running, its oldest step has not run, or `snapshots` lists
+    /// a context that is not overwritten or any while the step crossed no boundary.
+    pub(crate) fn commit(&mut self, request: usize, snapshots: Vec<usize>)
         requires
             old(self).wf(),
-            (m as int) <= r2@.len(),
         ensures
             final(self).wf(),
-            final(self).ever@ =~= add_prefixes(old(self).ever@, r2@, m as nat),
-            forall|p: Seq<Token>| old(self).ever@.contains(p) ==> final(self).ever@.contains(p),
-            forall|d: int| 1 <= d <= m as int ==> final(self).ever@.contains(r2@.subrange(0, d)),
-            final(self).reqs@ == old(self).reqs@,
-            final(self).blocks@ == old(self).blocks@,
-            final(self).decls@ == old(self).decls@,
-            final(self).caps@ == old(self).caps@,
-            final(self).used@ == old(self).used@,
-            final(self).free_count == old(self).free_count,
-            final(self).ver == old(self).ver,
-            final(self).block_size == old(self).block_size,
-            final(self).max_len == old(self).max_len,
-            final(self).max_bound == old(self).max_bound,
-            final(self).max_in_flight == old(self).max_in_flight,
-            final(self).num_indices == old(self).num_indices,
+            spec_commit(*old(self), *final(self), request, snapshots@) || spec_stutter(*old(self), *final(self)),
     {
-        let mut d: usize = 0;
-        while d < m
-            invariant
-                0 <= d <= m,
-                (m as int) <= r2@.len(),
-                self.ever.wf(),
-                self.ever@ =~= add_prefixes(old(self).ever@, r2@, d as nat),
-                self.reqs@ == old(self).reqs@,
-                self.blocks@ == old(self).blocks@,
-                self.decls@ == old(self).decls@,
-                self.caps@ == old(self).caps@,
-                self.used@ == old(self).used@,
-                self.free_count == old(self).free_count,
-                self.ver == old(self).ver,
-                self.block_size == old(self).block_size,
-                self.max_len == old(self).max_len,
-                self.max_bound == old(self).max_bound,
-                self.max_in_flight == old(self).max_in_flight,
-                self.num_indices == old(self).num_indices,
-                self.outputs == old(self).outputs,
-            decreases m - d,
-        {
-            let next_d = d + 1;
-            let pref = slice_tokens(r2, 0, next_d);
-            self.ever.insert(pref);
-            d = next_d;
+        if request >= self.reqs.len() {
+            self.emit(Output::Rejected { reason: "commit: no such request" });
+            return;
         }
+
+        let landing = {
+            let req = &self.reqs[request];
+            matches!(req.state, RequestState::Running) && req.steps.len() > 0 && req.steps[0].forwarded
+        };
+        if !landing {
+            self.emit(Output::Rejected { reason: "commit: the request has no step that ran" });
+            return;
+        }
+
+        // The deepest block boundary the step crossed and committed (`commit_boundary`).
+        let b = self.block_size;
+        let kept = self.reqs[request].steps[0].committed_pos;
+        let base = self.reqs[request].steps[0].base;
         proof {
-            lemma_add_prefixes_props(old(self).ever@, r2@, m as nat);
-            assert(self.config_wf());
-            assert(self.block_inv()) by {
-                assert forall|b: int| 0 <= b < self.blocks@.len() implies {
-                    let blk = #[trigger] self.blocks@[b];
-                    blk.state == BlockState::Shared ==> match blk.key {
-                        Some(k) => self.valid_key(k.spec_view()),
-                        None => false,
-                    }
-                } by {
-                    let blk = self.blocks@[b];
-                    if blk.state == BlockState::Shared {
-                        let k = blk.key.unwrap();
-                        assert(old(self).valid_key(k.spec_view()));
-                    }
-                };
-            };
-            assert(self.count_inv());
-            assert(self.req_inv());
-            assert(self.step_inv()) by {
-                reveal(Contexts::step_inv);
-            };
-            assert(self.content_inv()) by {
-                reveal(Contexts::content_inv);
-            };
-            assert(self.retained_inv()) by {
-                reveal(Contexts::retained_inv);
-            };
-            assert forall|rr: int, bb: int| 0 <= rr < self.reqs@.len() && 0 <= bb < self.blocks@.len()
-                implies self.spec_holds(rr, bb) == old(self).spec_holds(rr, bb)
-            by {};
-            assert(self.priv_unique()) by {
-                reveal(Contexts::priv_unique);
-            };
+            assert(((kept / b) as int) * (b as int) <= kept as int) by (nonlinear_arith)
+                requires b >= 1;
         }
-    }
+        let crossed = (kept / b) * b;
+        let boundary = if crossed > base { crossed } else { 0 };
 
-    #[verifier::opaque]
-    spec fn spec_commit_snaps_frame(
-        old_m: Contexts,
-        new_m: Contexts,
-        g: usize,
-        r2: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-    ) -> bool {
-        let nc = old_m.decls@.len() as int;
-        let nb = old_m.blocks@.len() as int;
-        let bs = old_m.block_size as nat;
-        &&& new_m.blocks@.len() == nb
-        &&& forall|b: int| 0 <= b < nb && old_m.blocks@[b].state != BlockState::Free ==>
-            new_m.blocks@[b] == old_m.blocks@[b]
-        &&& forall|b: int| 0 <= b < nb && (#[trigger] new_m.blocks@[b]) != old_m.blocks@[b] ==> {
-            &&& old_m.blocks@[b].state == BlockState::Free
-            &&& exists|c: int|
-                0 <= c < nc
-                && take_snaps[c]
-                && !old_m.has_shared_key(g, snap_key_spec(old_m.ver as nat, c as nat, r2, boundary))
-                && new_m.blocks@[b].state == BlockState::Shared
-                && new_m.blocks@[b].group == Some(g)
-                && new_m.blocks@[b].key.is_some()
-                && new_m.blocks@[b].key.unwrap().spec_view() == snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)
-                && new_m.blocks@[b].val@ =~= key_content(snap_key_spec(old_m.ver as nat, c as nat, r2, boundary), bs)
-        }
-    }
-
-    proof fn lemma_commit_snaps_step(
-        init: Contexts,
-        pre: Contexts,
-        cur: Contexts,
-        g: usize,
-        r2: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        c: int,
-        b_alloc: usize,
-    )
-        requires
-            0 <= c < init.decls@.len(),
-            take_snaps.len() == init.decls@.len(),
-            take_snaps[c],
-            (b_alloc as int) < init.blocks@.len(),
-            pre.blocks@.len() == init.blocks@.len(),
-            cur.blocks@.len() == init.blocks@.len(),
-            Self::spec_commit_snaps_frame(init, pre, g, r2, boundary, take_snaps),
-            !pre.has_shared_key(g, snap_key_spec(init.ver as nat, c as nat, r2, boundary)),
-            pre.blocks@[b_alloc as int].state == BlockState::Free,
-            forall|j: int| 0 <= j < init.blocks@.len() && j != b_alloc as int ==>
-                cur.blocks@[j] == pre.blocks@[j],
-            cur.blocks@[b_alloc as int].state == BlockState::Shared,
-            cur.blocks@[b_alloc as int].group == Some(g),
-            cur.blocks@[b_alloc as int].key.is_some(),
-            cur.blocks@[b_alloc as int].key.unwrap().spec_view() == snap_key_spec(init.ver as nat, c as nat, r2, boundary),
-            cur.blocks@[b_alloc as int].val@ =~= key_content(snap_key_spec(init.ver as nat, c as nat, r2, boundary), init.block_size as nat),
-        ensures
-            Self::spec_commit_snaps_frame(init, cur, g, r2, boundary, take_snaps),
-    {
-        reveal(Contexts::spec_commit_snaps_frame);
-        let nc = init.decls@.len() as int;
-        let nb = init.blocks@.len() as int;
-        let bs = init.block_size as nat;
-        let sk = snap_key_spec(init.ver as nat, c as nat, r2, boundary);
-        assert(!init.has_shared_key(g, sk)) by {
-            if init.has_shared_key(g, sk) {
-                let sb = choose|sb: int| 0 <= sb < nb
-                    && init.blocks@[sb].state == BlockState::Shared
-                    && init.blocks@[sb].group == Some(g)
-                    && init.blocks@[sb].key.is_some()
-                    && init.blocks@[sb].key.unwrap().spec_view() == sk;
-                assert(pre.blocks@[sb] == init.blocks@[sb]);
-                assert(pre.has_shared_key(g, sk));
-            }
+        let mask = match self.snapshot_mask(boundary, &snapshots) {
+            Some(mask) => mask,
+            None => {
+                self.emit(Output::Rejected {
+                    reason: "commit: a listed snapshot is of no overwritten context at a crossed boundary",
+                });
+                return;
+            },
         };
-        assert(init.blocks@[b_alloc as int].state == BlockState::Free) by {
-            if init.blocks@[b_alloc as int].state != BlockState::Free {
-                assert(pre.blocks@[b_alloc as int] == init.blocks@[b_alloc as int]);
-            }
-        };
-        assert forall|b: int| 0 <= b < nb && (#[trigger] cur.blocks@[b]) != init.blocks@[b] implies {
-            &&& init.blocks@[b].state == BlockState::Free
-            &&& exists|cc: int|
-                0 <= cc < nc
-                && take_snaps[cc]
-                && !init.has_shared_key(g, snap_key_spec(init.ver as nat, cc as nat, r2, boundary))
-                && cur.blocks@[b].state == BlockState::Shared
-                && cur.blocks@[b].group == Some(g)
-                && cur.blocks@[b].key.is_some()
-                && cur.blocks@[b].key.unwrap().spec_view() == snap_key_spec(init.ver as nat, cc as nat, r2, boundary)
-                && cur.blocks@[b].val@ =~= key_content(snap_key_spec(init.ver as nat, cc as nat, r2, boundary), bs)
-        } by {
-            if b == b_alloc as int {
-                assert(0 <= c < nc && take_snaps[c]);
-            } else {
-                assert(cur.blocks@[b] == pre.blocks@[b]);
-            }
-        };
+        self.land(request, boundary, &mask, Ghost(snapshots@));
     }
 
-    #[verifier::rlimit(30)]
-    fn commit_alloc_snaps(
-        &mut self,
-        g: usize,
-        r2: &Vec<Token>,
-        boundary: usize,
-        take_snaps: &Vec<bool>,
-    ) -> (snap_blocks: Vec<Option<usize>>)
-        requires
-            old(self).wf(),
-            (g as int) < old(self).caps@.len(),
-            take_snaps@.len() == old(self).decls@.len(),
-            (boundary as int) <= r2@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() && take_snaps@[c] ==>
-                old(self).decls@[c].kind == Kind::Overwrite && boundary > 0,
-            boundary > 0 ==> {
-                &&& boundary >= old(self).block_size
-                &&& (boundary as nat) % (old(self).block_size as nat) == 0
-                &&& old(self).ever@.contains(r2@.subrange(0, boundary as int))
-            },
-            old(self).count_new_snaps_from(g, r2@, boundary as int, take_snaps@, 0)
-                <= (old(self).caps@[g as int] - old(self).used@[g as int]) as nat,
-            old(self).count_new_snaps_from(g, r2@, boundary as int, take_snaps@, 0)
-                <= old(self).free_count as nat,
-        ensures
-            final(self).wf(),
-            final(self).reqs@ == old(self).reqs@,
-            final(self).decls@ == old(self).decls@,
-            final(self).caps@ == old(self).caps@,
-            final(self).ver == old(self).ver,
-            final(self).ever == old(self).ever,
-            final(self).block_size == old(self).block_size,
-            final(self).max_len == old(self).max_len,
-            final(self).max_bound == old(self).max_bound,
-            final(self).max_in_flight == old(self).max_in_flight,
-            final(self).num_indices == old(self).num_indices,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].state != BlockState::Free ==>
-                final(self).blocks@[b] == old(self).blocks@[b],
-            Self::spec_commit_snaps_frame(*old(self), *final(self), g, r2@, boundary as int, take_snaps@),
-            snap_blocks@.len() == final(self).decls@.len(),
-            forall|c: int| 0 <= c < final(self).decls@.len() ==> match #[trigger] snap_blocks@[c] {
-                Some(b) => {
-                    &&& take_snaps@[c]
-                    &&& final(self).decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < final(self).blocks@.len()
-                    &&& final(self).blocks@[b as int].state == BlockState::Shared
-                    &&& final(self).blocks@[b as int].group == Some(g)
-                    &&& final(self).blocks@[b as int].key.is_some()
-                    &&& final(self).blocks@[b as int].key.unwrap().spec_view()
-                        == snap_key_spec(final(self).ver as nat, c as nat, r2@, boundary as int)
-                }
-                None => !take_snaps@[c],
-            },
-    {
-        let nc = self.decls.len();
-        let mut snap_blocks: Vec<Option<usize>> = Vec::new();
-        let mut c: usize = 0;
-        proof {
-            assert(Self::spec_commit_snaps_frame(*old(self), *self, g, r2@, boundary as int, take_snaps@)) by {
-                reveal(Contexts::spec_commit_snaps_frame);
-            };
-        }
-        while c < nc
-            invariant
-                self.wf(),
-                0 <= c <= nc,
-                nc == self.decls@.len(),
-                (g as int) < self.caps@.len(),
-                take_snaps@.len() == nc as int,
-                (boundary as int) <= r2@.len(),
-                self.reqs@ == old(self).reqs@,
-                self.decls@ == old(self).decls@,
-                self.caps@ == old(self).caps@,
-                self.ver == old(self).ver,
-                self.ever == old(self).ever,
-                self.block_size == old(self).block_size,
-                self.max_len == old(self).max_len,
-                self.max_bound == old(self).max_bound,
-                self.max_in_flight == old(self).max_in_flight,
-                self.num_indices == old(self).num_indices,
-                self.blocks@.len() == old(self).blocks@.len(),
-                forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].state != BlockState::Free ==>
-                    self.blocks@[b] == old(self).blocks@[b],
-                Self::spec_commit_snaps_frame(*old(self), *self, g, r2@, boundary as int, take_snaps@),
-                forall|cc: int| 0 <= cc < nc as int && take_snaps@[cc] ==>
-                    self.decls@[cc].kind == Kind::Overwrite && boundary > 0,
-                boundary > 0 ==> {
-                    &&& boundary >= self.block_size
-                    &&& (boundary as nat) % (self.block_size as nat) == 0
-                    &&& self.ever@.contains(r2@.subrange(0, boundary as int))
-                },
-                self.count_new_snaps_from(g, r2@, boundary as int, take_snaps@, c as int)
-                    <= (self.caps@[g as int] - self.used@[g as int]) as nat,
-                self.count_new_snaps_from(g, r2@, boundary as int, take_snaps@, c as int)
-                    <= self.free_count as nat,
-                snap_blocks@.len() == c as int,
-                forall|cc: int| 0 <= cc < c as int ==> match #[trigger] snap_blocks@[cc] {
-                    Some(b) => {
-                        &&& take_snaps@[cc]
-                        &&& self.decls@[cc].kind == Kind::Overwrite
-                        &&& (b as int) < self.blocks@.len()
-                        &&& self.blocks@[b as int].state == BlockState::Shared
-                        &&& self.blocks@[b as int].group == Some(g)
-                        &&& self.blocks@[b as int].key.is_some()
-                        &&& self.blocks@[b as int].key.unwrap().spec_view()
-                            == snap_key_spec(self.ver as nat, cc as nat, r2@, boundary as int)
-                    }
-                    None => !take_snaps@[cc],
-                },
-            decreases nc - c,
-        {
-            if take_snaps[c] {
-                let key = self.make_snap_key(c, r2, boundary);
-                let sb = match self.lookup_shared(g, &key) {
-                    Some(b) => b,
-                    None => {
-                        let ghost pre = *self;
-                        let b = self.alloc_shared_block(g, key);
-                        proof {
-                            Self::lemma_commit_snaps_step(
-                                *old(self), pre, *self, g, r2@, boundary as int, take_snaps@, c as int, b,
-                            );
-                            pre.lemma_count_new_snaps_same_after_snap(
-                                self,
-                                g,
-                                r2@,
-                                boundary as int,
-                                take_snaps@,
-                                c as int,
-                                (c as int) + 1,
-                                b as int,
-                            );
-                            assert forall|cc: int| 0 <= cc < c as int implies match #[trigger] snap_blocks@[cc] {
-                                Some(b2) => {
-                                    &&& take_snaps@[cc]
-                                    &&& self.decls@[cc].kind == Kind::Overwrite
-                                    &&& (b2 as int) < self.blocks@.len()
-                                    &&& self.blocks@[b2 as int].state == BlockState::Shared
-                                    &&& self.blocks@[b2 as int].group == Some(g)
-                                    &&& self.blocks@[b2 as int].key.is_some()
-                                    &&& self.blocks@[b2 as int].key.unwrap().spec_view()
-                                        == snap_key_spec(self.ver as nat, cc as nat, r2@, boundary as int)
-                                }
-                                None => !take_snaps@[cc],
-                            } by {
-                                if let Some(b2) = snap_blocks@[cc] {
-                                    assert(b2 != b);
-                                    assert(self.blocks@[b2 as int] == pre.blocks@[b2 as int]);
-                                }
-                            };
-                        }
-                        b
-                    }
-                };
-                snap_blocks.push(Some(sb));
-            } else {
-                snap_blocks.push(None);
-            }
-            c = c + 1;
-        }
-        snap_blocks
-    }
-
-    fn commit_rest_bounds(&self, r: usize) -> (res: usize)
-        requires
-            self.wf(),
-            (r as int) < self.reqs@.len(),
-            self.reqs@[r as int].state == RequestState::Running,
-            self.reqs@[r as int].steps@.len() >= 1,
-            self.reqs@[r as int].steps@[0].forwarded,
-        ensures
-            res as nat == spec_sum_bounds(
-                self.reqs@[r as int].steps@.subrange(1, self.reqs@[r as int].steps@.len() as int),
-            ),
-            (self.reqs@[r as int].steps@[0].committed_pos as int) + (res as int)
-                <= spec_upper(self.reqs@[r as int]),
-            (self.reqs@[r as int].steps@[0].committed_pos as int) + (res as int)
-                <= self.max_len as int,
-    {
-        let n = self.reqs[r].steps.len();
-        let ghost steps = self.reqs@[r as int].steps@;
-        let ghost rest = steps.subrange(1, n as int);
-        let ghost m = steps[0].committed_pos as int;
-        proof {
-            reveal(Contexts::step_inv);
-            lemma_sum_bounds_tail(steps);
-            assert(steps[0].base == self.reqs@[r as int].n);
-            assert(steps[0].top as int == steps[0].base as int + steps[0].bound as int);
-            assert(m <= steps[0].top as int);
-            assert(m + (spec_sum_bounds(rest) as int) <= spec_upper(self.reqs@[r as int]));
-        }
-        let mut sum: usize = 0;
-        let mut j: usize = 1;
-        while j < n
-            invariant
-                self.wf(),
-                (r as int) < self.reqs@.len(),
-                1 <= j <= n,
-                n == steps.len(),
-                steps == self.reqs@[r as int].steps@,
-                rest == steps.subrange(1, n as int),
-                m == steps[0].committed_pos as int,
-                m + (spec_sum_bounds(rest) as int) <= spec_upper(self.reqs@[r as int]),
-                spec_upper(self.reqs@[r as int]) <= self.max_len as int,
-                sum as nat == spec_sum_bounds(rest.subrange(0, (j as int) - 1)),
-                m + (sum as int) <= spec_upper(self.reqs@[r as int]),
-            decreases n - j,
-        {
-            let b = self.reqs[r].steps[j].bound;
-            proof {
-                let sub_next = rest.subrange(0, j as int);
-                assert(sub_next.drop_last() =~= rest.subrange(0, (j as int) - 1));
-                assert(sub_next.last() == steps[j as int]);
-                lemma_sum_bounds_subrange_mono(rest, j as int, rest.len() as int);
-                assert(rest.subrange(0, rest.len() as int) =~= rest);
-                assert(spec_sum_bounds(sub_next) == (sum as nat) + (b as nat));
-                assert(m + (sum as int) + (b as int) <= spec_upper(self.reqs@[r as int]));
-            }
-            sum = sum + b;
-            j = j + 1;
-        }
-        proof {
-            assert(rest.subrange(0, (n as int) - 1) =~= rest);
-        }
-        sum
-    }
-
-    fn commit_rest_written(&self, r: usize, m: usize) -> (res: usize)
-        requires
-            self.wf(),
-            (r as int) < self.reqs@.len(),
-            self.reqs@[r as int].state == RequestState::Running,
-            self.reqs@[r as int].steps@.len() >= 1,
-            self.reqs@[r as int].steps@[0].forwarded,
-            m == self.reqs@[r as int].steps@[0].committed_pos,
-        ensures
-            res as int == spec_written_max(
-                m as int,
-                self.reqs@[r as int].steps@.subrange(1, self.reqs@[r as int].steps@.len() as int),
-            ),
-            res as int >= m as int,
-            res as int >= spec_dev_n(self.reqs@[r as int]),
-            res <= self.max_len,
-    {
-        let n = self.reqs[r].steps.len();
-        let ghost steps = self.reqs@[r as int].steps@;
-        let ghost rest = steps.subrange(1, n as int);
-        proof {
-            reveal(Contexts::step_inv);
-            lemma_ran_count_props(steps);
-            lemma_step_chain_bounds(self.reqs@[r as int], self.max_len as int);
-            assert(spec_ran_count(steps) >= 1);
-            assert(steps[0].committed_pos <= steps[0].top);
-            assert((steps[0].top as int) <= spec_upper(self.reqs@[r as int]));
-            assert(rest.subrange(0, 0) =~= Seq::empty());
-        }
-        let mut w: usize = m;
-        let mut j: usize = 1;
-        while j < n
-            invariant
-                self.wf(),
-                (r as int) < self.reqs@.len(),
-                self.reqs@[r as int].state == RequestState::Running,
-                1 <= j <= n,
-                n == steps.len(),
-                steps == self.reqs@[r as int].steps@,
-                steps[0].forwarded,
-                m == steps[0].committed_pos,
-                rest == steps.subrange(1, n as int),
-                w as int == spec_written_max(m as int, rest.subrange(0, (j as int) - 1)),
-                m <= w <= self.max_len,
-            decreases n - j,
-        {
-            let ghost prev_sub = rest.subrange(0, (j as int) - 1);
-            let ghost next_sub = rest.subrange(0, j as int);
-            proof {
-                reveal(Contexts::step_inv);
-                lemma_ran_count_props(steps);
-                lemma_step_chain_bounds(self.reqs@[r as int], self.max_len as int);
-                assert(next_sub.drop_last() =~= prev_sub);
-                assert(next_sub.last() == steps[j as int]);
-                if steps[j as int].forwarded {
-                    assert((j as int) < spec_ran_count(steps) as int);
-                    assert(steps[j as int].top <= self.max_len);
-                }
-            }
-            if self.reqs[r].steps[j].forwarded && self.reqs[r].steps[j].top > w {
-                w = self.reqs[r].steps[j].top;
-            }
-            j = j + 1;
-        }
-        proof {
-            reveal(Contexts::step_inv);
-            assert(rest.subrange(0, (n as int) - 1) =~= rest);
-            lemma_written_max_props(m as int, rest);
-            lemma_ran_count_props(steps);
-            lemma_ran_count_tail_fwd(steps);
-            lemma_step_chain_bounds(self.reqs@[r as int], self.max_len as int);
-            let rc = spec_ran_count(steps) as int;
-            if rc == 1 {
-                assert(spec_dev_n(self.reqs@[r as int]) == m as int);
-            } else {
-                assert(2 <= rc <= n as int);
-                assert(rest[rc - 2] == steps[rc - 1]);
-                assert(steps[rc - 1].forwarded);
-                assert(rest[rc - 2].forwarded);
-                assert(spec_dev_n(self.reqs@[r as int]) == steps[rc - 1].committed_pos as int);
-                assert(steps[rc - 1].committed_pos <= steps[rc - 1].top);
-                assert((rest[rc - 2].top as int) <= w as int);
-            }
-        }
-        w
-    }
-
-    proof fn lemma_commit_full_block_matches_key(
-        &self,
-        r: int,
-        c: int,
-        k: int,
-        m: int,
-        r2: Seq<Token>,
-    )
-        requires
-            self.wf(),
-            0 <= r < self.reqs@.len(),
-            self.reqs@[r].state == RequestState::Running,
-            self.reqs@[r].steps@.len() >= 1,
-            self.reqs@[r].steps@[0].forwarded,
-            m == self.reqs@[r].steps@[0].committed_pos as int,
-            r2 == self.reqs@[r].steps@[0].out@,
-            forall|d: int| 1 <= d <= m ==> self.ever@.contains(r2.subrange(0, d)),
-            0 <= c < self.decls@.len(),
-            self.decls@[c].kind == Kind::Append,
-            0 <= k < self.num_indices as int,
-            self.reqs@[r].tab@[c]@[k].is_some(),
-            (k + 1) * (self.block_size as int) <= m,
-        ensures
-            self.valid_key(
-                block_key_spec(
-                    self.ver as nat,
-                    c as nat,
-                    self.decls@[c].by_content,
-                    r2,
-                    k,
-                    self.block_size as int,
-                )
-            ),
-            self.blocks@[self.reqs@[r].tab@[c]@[k].unwrap() as int].val@
-                =~= key_content(
-                    block_key_spec(
-                        self.ver as nat,
-                        c as nat,
-                        self.decls@[c].by_content,
-                        r2,
-                        k,
-                        self.block_size as int,
-                    ),
-                    self.block_size as nat,
-                ),
-    {
-        let bs = self.block_size as int;
-        let req = self.reqs@[r];
-        let b = req.tab@[c]@[k].unwrap() as int;
-        let by_c = self.decls@[c].by_content;
-        let key = block_key_spec(self.ver as nat, c as nat, by_c, r2, k, bs);
-        let kc = key_content(key, bs as nat);
-
-        reveal(Contexts::content_inv);
-        reveal(Contexts::step_inv);
-        lemma_step_chain_bounds(req, self.max_len as int);
-        lemma_ran_count_tail_fwd(req.steps@);
-        let dn = spec_dev_n(req);
-        let drec = spec_dev_rec(req);
-        assert(m <= dn);
-        assert(m < r2.len());
-        assert(r2.len() <= drec.len());
-        assert(drec.subrange(0, r2.len() as int) =~= r2);
-
-        assert(k * bs >= 0) by (nonlinear_arith) requires k >= 0, bs >= 1;
-        assert((k + 1) * bs == k * bs + bs) by (nonlinear_arith) requires k >= 0, bs >= 1;
-        assert((k + 1) * bs >= bs) by (nonlinear_arith) requires k >= 0, bs >= 1;
-        lemma_block_slot_roundtrip(k + 1, 0, bs);
-        assert(((k + 1) * bs) % bs == 0);
-        if !by_c {
-            assert(1 <= (k + 1) * bs <= m);
-            assert(self.ever@.contains(r2.subrange(0, (k + 1) * bs)));
-        }
-        assert(self.valid_key(key));
-
-        lemma_block_key_content_match(self.ver as nat, c as nat, by_c, r2, k, bs);
-
-        assert forall|j: int| 0 <= j < bs implies self.blocks@[b].val@[j] == kc[j] by {
-            lemma_block_slot_roundtrip(k, j, bs);
-            let i = k * bs + j;
-            assert(block_of(i, bs) == k);
-            assert(slot_of(i, bs) == j);
-            assert(0 <= i < m);
-            assert(i < dn);
-            assert(self.blocks@[b].val@[j] == Some(pos_content(self.ver as nat, c as nat, by_c, drec, i)));
-            if by_c {
-                assert(drec[i] == drec.subrange(0, r2.len() as int)[i]);
-                assert(drec[i] == r2[i]);
-            } else {
-                assert(drec.subrange(0, i + 1) =~= r2.subrange(0, i + 1));
-            }
-            assert(pos_content(self.ver as nat, c as nat, by_c, drec, i)
-                == pos_content(self.ver as nat, c as nat, by_c, r2, i));
-        };
-        assert(self.blocks@[b].val@.len() == bs);
-        assert(kc.len() == bs);
-    }
-
-    pub open(super) spec fn commit_append_cell_post(
-        &self,
-        r: int,
-        c: int,
-        k: int,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        cell: Option<usize>,
-    ) -> bool {
-        let old_cell = self.reqs@[r].tab@[c]@[k];
-        let bs = self.block_size as int;
-        let g = self.reqs@[r].group;
-        match old_cell {
-            None => cell.is_none(),
-            Some(b) => {
-                let is_priv = self.blocks@[b as int].state == BlockState::Private;
-                let unheld = self.commit_unheld(c, k, m);
-                let dropped = is_priv && (k * bs >= reserved || unheld);
-                let full = is_priv && (k + 1) * bs <= m && !unheld;
-                if dropped || unheld {
-                    cell.is_none()
-                } else if full {
-                    let kv = block_key_spec(
-                        self.ver as nat,
-                        c as nat,
-                        self.decls@[c].by_content,
-                        r2,
-                        k,
-                        bs,
-                    );
-                    if self.has_shared_key(g, kv) {
-                        match cell {
-                            Some(nb) => {
-                                &&& (nb as int) < self.blocks@.len()
-                                &&& self.blocks@[nb as int].state == BlockState::Shared
-                                &&& self.blocks@[nb as int].group == Some(g)
-                                &&& self.blocks@[nb as int].key.is_some()
-                                &&& self.blocks@[nb as int].key.unwrap().spec_view() == kv
-                            }
-                            None => false,
-                        }
-                    } else {
-                        cell == Some(b)
-                    }
-                } else {
-                    cell == Some(b)
-                }
-            }
-        }
-    }
-
-    spec fn spec_commit_plan_sound_pub_at(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        r2: Seq<Token>,
-        c_lim: int,
-        k_lim: int,
-        b: usize,
-        key: BlockKey,
-    ) -> bool {
-        let ni = m.num_indices as int;
-        let bs = m.block_size as int;
-        let nb = m.blocks@.len() as int;
-        &&& (b as int) < nb
-        &&& exists|cc: int, kk: int|
-            ((0 <= cc < c_lim && 0 <= kk < ni) || (cc == c_lim && 0 <= kk < k_lim))
-            && m.decls@[cc].kind == Kind::Append
-            && (#[trigger] m.reqs@[r].tab@[cc]@[kk]) == Some(b)
-            && spec_commit_full(m, r, cc, kk, m_pos)
-            && !spec_commit_dup(m, r, cc, kk, m_pos, r2)
-            && key.spec_view() == block_key_spec(
-                m.ver as nat,
-                cc as nat,
-                m.decls@[cc].by_content,
-                r2,
-                kk,
-                bs,
-            )
-    }
-
-    spec fn spec_commit_plan_sound_free_at(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        c_lim: int,
-        k_lim: int,
-        b: usize,
-    ) -> bool {
-        let ni = m.num_indices as int;
-        exists|cc: int, kk: int|
-            ((0 <= cc < c_lim && 0 <= kk < ni) || (cc == c_lim && 0 <= kk < k_lim))
-            && m.decls@[cc].kind == Kind::Append
-            && (#[trigger] m.reqs@[r].tab@[cc]@[kk]) == Some(b)
-            && (spec_commit_dropped(m, r, cc, kk, m_pos, reserved)
-                || spec_commit_dup(m, r, cc, kk, m_pos, r2))
-    }
-
-    #[verifier::opaque]
-    spec fn spec_commit_plan_sound(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        done: bool,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        c_lim: int,
-        k_lim: int,
-    ) -> bool {
-        &&& forall|i: int| 0 <= i < to_publish.len() ==> {
-            let (b, key) = #[trigger] to_publish[i];
-            Self::spec_commit_plan_sound_pub_at(m, r, m_pos, r2, c_lim, k_lim, b, key)
-        }
-        &&& (!done ==> forall|i: int| 0 <= i < to_free.len() ==>
-            Self::spec_commit_plan_sound_free_at(m, r, m_pos, reserved, r2, c_lim, k_lim, #[trigger] to_free[i]))
-    }
-
-    #[verifier::opaque]
-    spec fn spec_commit_plan_complete(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        done: bool,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        c_lim: int,
-        k_lim: int,
-        done_live_lim: int,
-    ) -> bool {
-        let ni = m.num_indices as int;
-        let nb = m.blocks@.len() as int;
-        &&& forall|cc: int, kk: int|
-            ((0 <= cc < c_lim && 0 <= kk < ni) || (cc == c_lim && 0 <= kk < k_lim))
-            && spec_commit_full(m, r, cc, kk, m_pos)
-            && !spec_commit_dup(m, r, cc, kk, m_pos, r2)
-            && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some() ==>
-            exists|i: int| 0 <= i < to_publish.len() && to_publish[i].0 == m.reqs@[r].tab@[cc]@[kk].unwrap()
-        &&& if !done {
-            forall|cc: int, kk: int|
-                ((0 <= cc < c_lim && 0 <= kk < ni) || (cc == c_lim && 0 <= kk < k_lim))
-                && (spec_commit_dropped(m, r, cc, kk, m_pos, reserved)
-                    || spec_commit_dup(m, r, cc, kk, m_pos, r2))
-                && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some() ==>
-                exists|i: int| 0 <= i < to_free.len() && to_free[i] == m.reqs@[r].tab@[cc]@[kk].unwrap()
-        } else {
-            &&& forall|cc: int, kk: int|
-                ((0 <= cc < c_lim && 0 <= kk < ni) || (cc == c_lim && 0 <= kk < k_lim))
-                && m.decls@[cc].kind == Kind::Append
-                && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some()
-                && (m.reqs@[r].tab@[cc]@[kk].unwrap() as int) < nb
-                && m.blocks@[m.reqs@[r].tab@[cc]@[kk].unwrap() as int].state == BlockState::Private
-                && !(spec_commit_full(m, r, cc, kk, m_pos) && !spec_commit_dup(m, r, cc, kk, m_pos, r2)) ==>
-                exists|i: int| 0 <= i < to_free.len() && to_free[i] == m.reqs@[r].tab@[cc]@[kk].unwrap()
-            &&& forall|cc: int|
-                0 <= cc < done_live_lim
-                && m.decls@[cc].kind == Kind::Overwrite
-                && (#[trigger] m.reqs@[r].live@[cc]).is_some() ==>
-                exists|i: int| 0 <= i < to_free.len() && to_free[i] == m.reqs@[r].live@[cc].unwrap()
-        }
-    }
-
-    spec fn spec_commit_plan_lists(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        done: bool,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        c_lim: int,
-        k_lim: int,
-        done_live_lim: int,
-    ) -> bool {
-        &&& Self::spec_commit_plan_sound(m, r, m_pos, reserved, r2, done, to_free, to_publish, c_lim, k_lim)
-        &&& Self::spec_commit_plan_complete(m, r, m_pos, reserved, r2, done, to_free, to_publish, c_lim, k_lim, done_live_lim)
-    }
-
-    proof fn lemma_commit_plan_lists_init(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        done: bool,
-    )
-        ensures
-            Self::spec_commit_plan_lists(m, r, m_pos, reserved, r2, done, Seq::empty(), Seq::empty(), 0, 0, 0),
-    {
-        reveal(Contexts::spec_commit_plan_sound);
-        reveal(Contexts::spec_commit_plan_complete);
-    }
-
-    proof fn lemma_commit_plan_lists_append_step(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        done: bool,
-        prev_free: Seq<usize>,
-        next_free: Seq<usize>,
-        prev_pub: Seq<(usize, BlockKey)>,
-        next_pub: Seq<(usize, BlockKey)>,
-        c: int,
-        k: int,
-    )
-        requires
-            0 <= r < m.reqs@.len(),
-            0 <= c < m.decls@.len(),
-            m.decls@[c].kind == Kind::Append,
-            0 <= k < m.num_indices as int,
-            m.block_size >= 1,
-            m_pos <= reserved,
-            m.reqs@[r].tab@.len() == m.decls@.len(),
-            forall|cc: int| 0 <= cc < m.decls@.len() ==> (#[trigger] m.reqs@[r].tab@[cc])@.len() == m.num_indices as int,
-            Self::spec_commit_plan_lists(m, r, m_pos, reserved, r2, done, prev_free, prev_pub, c, k, 0),
-            match m.reqs@[r].tab@[c]@[k] {
-                None => next_free == prev_free && next_pub == prev_pub,
-                Some(b) => {
-                    &&& (b as int) < m.blocks@.len()
-                    &&& if spec_commit_dropped(m, r, c, k, m_pos, reserved) {
-                        next_free == prev_free.push(b) && next_pub == prev_pub
-                    } else if m.commit_unheld(c, k, m_pos) {
-                        next_free == prev_free && next_pub == prev_pub
-                    } else if spec_commit_full(m, r, c, k, m_pos) {
-                        if spec_commit_dup(m, r, c, k, m_pos, r2) {
-                            next_free == prev_free.push(b) && next_pub == prev_pub
-                        } else {
-                            next_free == prev_free
-                            && next_pub.len() == prev_pub.len() + 1
-                            && (forall|i: int| 0 <= i < prev_pub.len() ==> next_pub[i] == prev_pub[i])
-                            && next_pub[prev_pub.len() as int].0 == b
-                            && next_pub[prev_pub.len() as int].1.spec_view() == block_key_spec(
-                                m.ver as nat,
-                                c as nat,
-                                m.decls@[c].by_content,
-                                r2,
-                                k,
-                                m.block_size as int,
-                            )
-                        }
-                    } else {
-                        next_pub == prev_pub
-                        && if done && m.blocks@[b as int].state == BlockState::Private {
-                            next_free == prev_free.push(b)
-                        } else {
-                            next_free == prev_free
-                        }
-                    }
-                }
-            },
-        ensures
-            Self::spec_commit_plan_lists(m, r, m_pos, reserved, r2, done, next_free, next_pub, c, k + 1, 0),
-    {
-        let ni = m.num_indices as int;
-        let bs = m.block_size as int;
-        let nb = m.blocks@.len() as int;
-        assert(m.spec_decls() == m.decls@);
-        assert(m.spec_reqs() == m.reqs@);
-        assert(m.spec_blocks() == m.blocks@);
-
-        assert(Self::spec_commit_plan_sound(m, r, m_pos, reserved, r2, done, next_free, next_pub, c, k + 1)) by {
-            reveal(Contexts::spec_commit_plan_sound);
-            assert forall|i: int| 0 <= i < next_pub.len() implies {
-                let (b, key) = #[trigger] next_pub[i];
-                &&& (b as int) < nb
-                &&& exists|cc: int, kk: int|
-                    ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k + 1))
-                    && m.decls@[cc].kind == Kind::Append
-                    && (#[trigger] m.reqs@[r].tab@[cc]@[kk]) == Some(b)
-                    && spec_commit_full(m, r, cc, kk, m_pos)
-                    && !spec_commit_dup(m, r, cc, kk, m_pos, r2)
-                    && key.spec_view() == block_key_spec(m.ver as nat, cc as nat, m.decls@[cc].by_content, r2, kk, bs)
-            } by {
-                if i < prev_pub.len() {
-                    assert(next_pub[i] == prev_pub[i]);
-                    let (b, key) = prev_pub[i];
-                    let (cc, kk) = choose|cc: int, kk: int|
-                        ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k))
-                        && m.decls@[cc].kind == Kind::Append
-                        && (#[trigger] m.reqs@[r].tab@[cc]@[kk]) == Some(b)
-                        && spec_commit_full(m, r, cc, kk, m_pos)
-                        && !spec_commit_dup(m, r, cc, kk, m_pos, r2)
-                        && key.spec_view() == block_key_spec(m.ver as nat, cc as nat, m.decls@[cc].by_content, r2, kk, bs);
-                    assert(m.reqs@[r].tab@[cc]@[kk] == Some(b));
-                    assert((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k + 1));
-                } else {
-                    assert(0 <= c && 0 <= k < k + 1);
-                    assert(m.reqs@[r].tab@[c]@[k] == Some(next_pub[i].0));
-                }
-            };
-            if !done {
-                assert forall|i: int| 0 <= i < next_free.len() implies {
-                    let b = #[trigger] next_free[i];
-                    exists|cc: int, kk: int|
-                        ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k + 1))
-                        && m.decls@[cc].kind == Kind::Append
-                        && (#[trigger] m.reqs@[r].tab@[cc]@[kk]) == Some(b)
-                        && (spec_commit_dropped(m, r, cc, kk, m_pos, reserved)
-                            || spec_commit_dup(m, r, cc, kk, m_pos, r2))
-                } by {
-                    let b = next_free[i];
-                    if i < prev_free.len() {
-                        assert(next_free[i] == prev_free[i]);
-                        let (cc, kk) = choose|cc: int, kk: int|
-                            ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k))
-                            && m.decls@[cc].kind == Kind::Append
-                            && (#[trigger] m.reqs@[r].tab@[cc]@[kk]) == Some(b)
-                            && (spec_commit_dropped(m, r, cc, kk, m_pos, reserved)
-                                || spec_commit_dup(m, r, cc, kk, m_pos, r2));
-                        assert(m.reqs@[r].tab@[cc]@[kk] == Some(b));
-                        assert((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k + 1));
-                    } else {
-                        assert(i == prev_free.len() as int);
-                        assert(0 <= c && 0 <= k < k + 1);
-                        assert(m.decls@[c].kind == Kind::Append);
-                        assert(m.reqs@[r].tab@[c]@[k] == Some(b));
-                        assert(spec_commit_dropped(m, r, c, k, m_pos, reserved) || spec_commit_dup(m, r, c, k, m_pos, r2));
-                    }
-                };
-            }
-        };
-
-        assert(Self::spec_commit_plan_complete(m, r, m_pos, reserved, r2, done, next_free, next_pub, c, k + 1, 0)) by {
-            reveal(Contexts::spec_commit_plan_complete);
-            assert forall|cc: int, kk: int|
-                ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k + 1))
-                && spec_commit_full(m, r, cc, kk, m_pos)
-                && !spec_commit_dup(m, r, cc, kk, m_pos, r2)
-                && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some()
-            implies exists|i: int| 0 <= i < next_pub.len() && next_pub[i].0 == m.reqs@[r].tab@[cc]@[kk].unwrap() by {
-                let b = m.reqs@[r].tab@[cc]@[kk].unwrap();
-                if cc == c && kk == k {
-                    assert(!spec_commit_dropped(m, r, c, k, m_pos, reserved)) by {
-                        assert(k * bs < (k + 1) * bs) by (nonlinear_arith) requires bs >= 1;
-                    };
-                    assert(next_pub[prev_pub.len() as int].0 == b);
-                } else {
-                    let i = choose|i: int| 0 <= i < prev_pub.len() && prev_pub[i].0 == b;
-                    assert(next_pub[i] == prev_pub[i]);
-                }
-            };
-            if !done {
-                assert forall|cc: int, kk: int|
-                    ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k + 1))
-                    && (spec_commit_dropped(m, r, cc, kk, m_pos, reserved)
-                        || spec_commit_dup(m, r, cc, kk, m_pos, r2))
-                    && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some()
-                implies exists|i: int| 0 <= i < next_free.len() && next_free[i] == m.reqs@[r].tab@[cc]@[kk].unwrap() by {
-                    let b = m.reqs@[r].tab@[cc]@[kk].unwrap();
-                    if cc == c && kk == k {
-                        if spec_commit_dup(m, r, c, k, m_pos, r2) && !spec_commit_dropped(m, r, c, k, m_pos, reserved) {
-                            assert(!m.commit_unheld(c, k, m_pos));
-                        }
-                        assert(next_free[prev_free.len() as int] == b);
-                    } else {
-                        let i = choose|i: int| 0 <= i < prev_free.len() && prev_free[i] == b;
-                        assert(next_free[i] == prev_free[i]);
-                    }
-                };
-            } else {
-                assert forall|cc: int, kk: int|
-                    ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k + 1))
-                    && m.decls@[cc].kind == Kind::Append
-                    && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some()
-                    && (m.reqs@[r].tab@[cc]@[kk].unwrap() as int) < nb
-                    && m.blocks@[m.reqs@[r].tab@[cc]@[kk].unwrap() as int].state == BlockState::Private
-                    && !(spec_commit_full(m, r, cc, kk, m_pos) && !spec_commit_dup(m, r, cc, kk, m_pos, r2))
-                implies exists|i: int| 0 <= i < next_free.len() && next_free[i] == m.reqs@[r].tab@[cc]@[kk].unwrap() by {
-                    let b = m.reqs@[r].tab@[cc]@[kk].unwrap();
-                    if cc == c && kk == k {
-                        if m.commit_unheld(c, k, m_pos) {
-                            assert(spec_commit_dropped(m, r, c, k, m_pos, reserved));
-                        }
-                        assert(next_free[prev_free.len() as int] == b);
-                    } else {
-                        let i = choose|i: int| 0 <= i < prev_free.len() && prev_free[i] == b;
-                        assert(next_free[i] == prev_free[i]);
-                    }
-                };
-            }
-        };
-    }
-
-    proof fn lemma_commit_plan_sound_next_row(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        done: bool,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        c: int,
-    )
-        requires
-            0 <= r < m.reqs@.len(),
-            0 <= c < m.decls@.len(),
-            m.reqs@[r].tab@.len() == m.decls@.len(),
-            forall|cc: int| 0 <= cc < m.decls@.len() ==> (#[trigger] m.reqs@[r].tab@[cc])@.len() == m.num_indices as int,
-            Self::spec_commit_plan_sound(
-                m, r, m_pos, reserved, r2, done, to_free, to_publish,
-                c, if m.decls@[c].kind == Kind::Append { m.num_indices as int } else { 0 },
-            ),
-        ensures
-            Self::spec_commit_plan_sound(m, r, m_pos, reserved, r2, done, to_free, to_publish, c + 1, 0),
-    {
-        reveal(Contexts::spec_commit_plan_sound);
-        let ni = m.num_indices as int;
-        let bs = m.block_size as int;
-        let k_lim = if m.decls@[c].kind == Kind::Append { ni } else { 0 };
-        assert forall|i: int| 0 <= i < to_publish.len() implies ({
-            let (b, key) = #[trigger] to_publish[i];
-            Self::spec_commit_plan_sound_pub_at(m, r, m_pos, r2, c + 1, 0, b, key)
-        }) by {
-            let (b, key) = to_publish[i];
-            assert(Self::spec_commit_plan_sound_pub_at(m, r, m_pos, r2, c, k_lim, b, key));
-            let (cc, kk) = choose|cc: int, kk: int|
-                ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k_lim))
-                && m.decls@[cc].kind == Kind::Append
-                && (#[trigger] m.reqs@[r].tab@[cc]@[kk]) == Some(b)
-                && spec_commit_full(m, r, cc, kk, m_pos)
-                && !spec_commit_dup(m, r, cc, kk, m_pos, r2)
-                && key.spec_view() == block_key_spec(m.ver as nat, cc as nat, m.decls@[cc].by_content, r2, kk, bs);
-            assert(m.reqs@[r].tab@[cc]@[kk] == Some(b));
-            assert(0 <= cc < c + 1 && 0 <= kk < ni);
-        };
-        if !done {
-            assert forall|i: int| 0 <= i < to_free.len() implies
-                Self::spec_commit_plan_sound_free_at(m, r, m_pos, reserved, r2, c + 1, 0, #[trigger] to_free[i])
-            by {
-                let b = to_free[i];
-                assert(Self::spec_commit_plan_sound_free_at(m, r, m_pos, reserved, r2, c, k_lim, b));
-                let (cc, kk) = choose|cc: int, kk: int|
-                    ((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k_lim))
-                    && m.decls@[cc].kind == Kind::Append
-                    && (#[trigger] m.reqs@[r].tab@[cc]@[kk]) == Some(b)
-                    && (spec_commit_dropped(m, r, cc, kk, m_pos, reserved)
-                        || spec_commit_dup(m, r, cc, kk, m_pos, r2));
-                assert(m.reqs@[r].tab@[cc]@[kk] == Some(b));
-                assert(0 <= cc < c + 1 && 0 <= kk < ni);
-            };
-        }
-    }
-
-    proof fn lemma_commit_plan_complete_next_row(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        done: bool,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        c: int,
-    )
-        requires
-            0 <= r < m.reqs@.len(),
-            0 <= c < m.decls@.len(),
-            m.reqs@[r].tab@.len() == m.decls@.len(),
-            forall|cc: int| 0 <= cc < m.decls@.len() ==> (#[trigger] m.reqs@[r].tab@[cc])@.len() == m.num_indices as int,
-            Self::spec_commit_plan_complete(
-                m, r, m_pos, reserved, r2, done, to_free, to_publish,
-                c, if m.decls@[c].kind == Kind::Append { m.num_indices as int } else { 0 }, 0,
-            ),
-        ensures
-            Self::spec_commit_plan_complete(m, r, m_pos, reserved, r2, done, to_free, to_publish, c + 1, 0, 0),
-    {
-        reveal(Contexts::spec_commit_plan_complete);
-        let ni = m.num_indices as int;
-        let nb = m.blocks@.len() as int;
-        let k_lim = if m.decls@[c].kind == Kind::Append { ni } else { 0 };
-        assert forall|cc: int, kk: int|
-            ((0 <= cc < c + 1 && 0 <= kk < ni) || (cc == c + 1 && 0 <= kk < 0))
-            && spec_commit_full(m, r, cc, kk, m_pos)
-            && !spec_commit_dup(m, r, cc, kk, m_pos, r2)
-            && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some()
-        implies exists|i: int| 0 <= i < to_publish.len() && to_publish[i].0 == m.reqs@[r].tab@[cc]@[kk].unwrap() by {
-            assert(m.decls@[cc].kind == Kind::Append);
-            assert((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k_lim));
-        };
-        if !done {
-            assert forall|cc: int, kk: int|
-                ((0 <= cc < c + 1 && 0 <= kk < ni) || (cc == c + 1 && 0 <= kk < 0))
-                && (spec_commit_dropped(m, r, cc, kk, m_pos, reserved)
-                    || spec_commit_dup(m, r, cc, kk, m_pos, r2))
-                && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some()
-            implies exists|i: int| 0 <= i < to_free.len() && to_free[i] == m.reqs@[r].tab@[cc]@[kk].unwrap() by {
-                assert(m.decls@[cc].kind == Kind::Append);
-                assert((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k_lim));
-            };
-        } else {
-            assert forall|cc: int, kk: int|
-                ((0 <= cc < c + 1 && 0 <= kk < ni) || (cc == c + 1 && 0 <= kk < 0))
-                && m.decls@[cc].kind == Kind::Append
-                && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some()
-                && (m.reqs@[r].tab@[cc]@[kk].unwrap() as int) < nb
-                && m.blocks@[m.reqs@[r].tab@[cc]@[kk].unwrap() as int].state == BlockState::Private
-                && !(spec_commit_full(m, r, cc, kk, m_pos) && !spec_commit_dup(m, r, cc, kk, m_pos, r2))
-            implies exists|i: int| 0 <= i < to_free.len() && to_free[i] == m.reqs@[r].tab@[cc]@[kk].unwrap() by {
-                assert((0 <= cc < c && 0 <= kk < ni) || (cc == c && 0 <= kk < k_lim));
-            };
-        }
-    }
-
-    proof fn lemma_commit_plan_lists_next_row(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        done: bool,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        c: int,
-    )
-        requires
-            0 <= r < m.reqs@.len(),
-            0 <= c < m.decls@.len(),
-            m.reqs@[r].tab@.len() == m.decls@.len(),
-            forall|cc: int| 0 <= cc < m.decls@.len() ==> (#[trigger] m.reqs@[r].tab@[cc])@.len() == m.num_indices as int,
-            Self::spec_commit_plan_lists(
-                m, r, m_pos, reserved, r2, done, to_free, to_publish,
-                c, if m.decls@[c].kind == Kind::Append { m.num_indices as int } else { 0 }, 0,
-            ),
-        ensures
-            Self::spec_commit_plan_lists(m, r, m_pos, reserved, r2, done, to_free, to_publish, c + 1, 0, 0),
-    {
-        Self::lemma_commit_plan_sound_next_row(m, r, m_pos, reserved, r2, done, to_free, to_publish, c);
-        Self::lemma_commit_plan_complete_next_row(m, r, m_pos, reserved, r2, done, to_free, to_publish, c);
-    }
-
-    proof fn lemma_commit_plan_lists_done_live_step(
-        m: Contexts,
-        r: int,
-        m_pos: int,
-        reserved: int,
-        r2: Seq<Token>,
-        prev_free: Seq<usize>,
-        next_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        lc: int,
-    )
-        requires
-            0 <= r < m.reqs@.len(),
-            0 <= lc < m.decls@.len(),
-            Self::spec_commit_plan_lists(
-                m, r, m_pos, reserved, r2, true, prev_free, to_publish, m.decls@.len() as int, 0, lc,
-            ),
-            if m.decls@[lc].kind == Kind::Overwrite {
-                m.reqs@[r].live@[lc].is_some()
-                && next_free == prev_free.push(m.reqs@[r].live@[lc].unwrap())
-            } else {
-                next_free == prev_free
-            },
-        ensures
-            Self::spec_commit_plan_lists(
-                m, r, m_pos, reserved, r2, true, next_free, to_publish, m.decls@.len() as int, 0, lc + 1,
-            ),
-    {
-        let nc = m.decls@.len() as int;
-        let ni = m.num_indices as int;
-        let nb = m.blocks@.len() as int;
-        assert(Self::spec_commit_plan_sound(m, r, m_pos, reserved, r2, true, next_free, to_publish, nc, 0)) by {
-            reveal(Contexts::spec_commit_plan_sound);
-        };
-        assert(Self::spec_commit_plan_complete(m, r, m_pos, reserved, r2, true, next_free, to_publish, nc, 0, lc + 1)) by {
-            reveal(Contexts::spec_commit_plan_complete);
-            assert forall|cc: int, kk: int|
-                ((0 <= cc < nc && 0 <= kk < ni) || (cc == nc && 0 <= kk < 0))
-                && m.decls@[cc].kind == Kind::Append
-                && (#[trigger] m.reqs@[r].tab@[cc]@[kk]).is_some()
-                && (m.reqs@[r].tab@[cc]@[kk].unwrap() as int) < nb
-                && m.blocks@[m.reqs@[r].tab@[cc]@[kk].unwrap() as int].state == BlockState::Private
-                && !(spec_commit_full(m, r, cc, kk, m_pos) && !spec_commit_dup(m, r, cc, kk, m_pos, r2))
-            implies exists|i: int| 0 <= i < next_free.len() && next_free[i] == m.reqs@[r].tab@[cc]@[kk].unwrap() by {
-                let b = m.reqs@[r].tab@[cc]@[kk].unwrap();
-                let i = choose|i: int| 0 <= i < prev_free.len() && prev_free[i] == b;
-                assert(next_free[i] == prev_free[i]);
-            };
-            assert forall|cc: int|
-                0 <= cc < lc + 1
-                && m.decls@[cc].kind == Kind::Overwrite
-                && (#[trigger] m.reqs@[r].live@[cc]).is_some()
-            implies exists|i: int| 0 <= i < next_free.len() && next_free[i] == m.reqs@[r].live@[cc].unwrap() by {
-                let lb = m.reqs@[r].live@[cc].unwrap();
-                if cc == lc {
-                    assert(next_free[prev_free.len() as int] == lb);
-                } else {
-                    let i = choose|i: int| 0 <= i < prev_free.len() && prev_free[i] == lb;
-                    assert(next_free[i] == prev_free[i]);
-                }
-            };
-        };
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(40)]
-    fn commit_plan_append_row(
-        &self,
-        r: usize,
-        c: usize,
-        m: usize,
-        reserved: usize,
-        r2: &Vec<Token>,
-        done: bool,
-        to_free: &mut Vec<usize>,
-        to_publish: &mut Vec<(usize, BlockKey)>,
-        free_coords: Ghost<Seq<(int, int)>>,
-        pub_coords: Ghost<Seq<(int, int)>>,
-    ) -> (res: (Vec<Option<usize>>, Ghost<Seq<(int, int)>>, Ghost<Seq<(int, int)>>))
-        requires
-            self.wf(),
-            (r as int) < self.reqs@.len(),
-            self.reqs@[r as int].state == RequestState::Running,
-            self.reqs@[r as int].steps@.len() >= 1,
-            self.reqs@[r as int].steps@[0].forwarded,
-            (c as int) < self.decls@.len(),
-            self.decls@[c as int].kind == Kind::Append,
-            m == self.reqs@[r as int].steps@[0].committed_pos,
-            r2@ == self.reqs@[r as int].steps@[0].out@,
-            m <= reserved,
-            forall|d: int| 1 <= d <= m as int ==> self.ever@.contains(r2@.subrange(0, d)),
-            Self::spec_commit_plan_lists(*self, r as int, m as int, reserved as int, r2@, done, old(to_free)@, old(to_publish)@, c as int, 0, 0),
-            free_coords@.len() == old(to_free)@.len(),
-            pub_coords@.len() == old(to_publish)@.len(),
-            forall|i: int| 0 <= i < old(to_free)@.len() ==> {
-                let b = (#[trigger] old(to_free)@[i]) as int;
-                let (cc, kk) = free_coords@[i];
-                &&& 0 <= cc < c as int
-                &&& 0 <= kk < self.num_indices as int
-                &&& self.decls@[cc].kind == Kind::Append
-                &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize)
-                &&& 0 <= b < self.blocks@.len()
-                &&& self.blocks@[b].state == BlockState::Private
-            },
-            forall|i: int, j: int|
-                0 <= i < old(to_free)@.len() && 0 <= j < old(to_free)@.len() && i != j ==>
-                    old(to_free)@[i] != old(to_free)@[j],
-            forall|i: int| 0 <= i < old(to_publish)@.len() ==> {
-                let (b, key) = #[trigger] old(to_publish)@[i];
-                let (cc, kk) = pub_coords@[i];
-                &&& 0 <= cc < c as int
-                &&& 0 <= kk < self.num_indices as int
-                &&& self.decls@[cc].kind == Kind::Append
-                &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b)
-                &&& (kk + 1) * (self.block_size as int) <= m as int
-                &&& (b as int) < self.blocks@.len()
-                &&& self.blocks@[b as int].state == BlockState::Private
-                &&& self.blocks@[b as int].group == Some(self.reqs@[r as int].group)
-                &&& self.valid_key(key.spec_view())
-                &&& self.blocks@[b as int].val@ =~= key_content(key.spec_view(), self.block_size as nat)
-            },
-            forall|i: int, j: int|
-                0 <= i < old(to_publish)@.len() && 0 <= j < old(to_publish)@.len() && i != j ==>
-                    old(to_publish)@[i].0 != old(to_publish)@[j].0,
-            forall|i: int, j: int|
-                0 <= i < old(to_publish)@.len() && 0 <= j < old(to_free)@.len() ==>
-                    old(to_publish)@[i].0 != old(to_free)@[j],
-        ensures
-            res.0@.len() == self.num_indices as int,
-            forall|k: int| 0 <= k < self.num_indices as int ==>
-                self.commit_append_cell_post(r as int, c as int, k, m as int, reserved as int, r2@, #[trigger] res.0@[k]),
-            Self::spec_commit_plan_lists(
-                *self, r as int, m as int, reserved as int, r2@, done, final(to_free)@, final(to_publish)@, c as int, self.num_indices as int, 0,
-            ),
-            final(to_free)@.len() >= old(to_free)@.len(),
-            forall|i: int| 0 <= i < old(to_free)@.len() ==> final(to_free)@[i] == old(to_free)@[i],
-            res.1@.len() == final(to_free)@.len(),
-            forall|i: int| 0 <= i < old(to_free)@.len() ==> res.1@[i] == free_coords@[i],
-            forall|i: int| old(to_free)@.len() <= i < final(to_free)@.len() ==> {
-                let b = (#[trigger] final(to_free)@[i]) as int;
-                let (cc, kk) = res.1@[i];
-                &&& cc == c as int
-                &&& 0 <= kk < self.num_indices as int
-                &&& self.reqs@[r as int].tab@[c as int]@[kk] == Some(b as usize)
-                &&& 0 <= b < self.blocks@.len()
-                &&& self.blocks@[b].state == BlockState::Private
-                &&& (!done ==> res.0@[kk] != Some(b as usize))
-            },
-            forall|i: int| 0 <= i < final(to_free)@.len() ==> {
-                let b = (#[trigger] final(to_free)@[i]) as int;
-                let (cc, kk) = res.1@[i];
-                &&& 0 <= cc <= c as int
-                &&& 0 <= kk < self.num_indices as int
-                &&& self.decls@[cc].kind == Kind::Append
-                &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize)
-                &&& 0 <= b < self.blocks@.len()
-                &&& self.blocks@[b].state == BlockState::Private
-            },
-            forall|i: int, j: int|
-                0 <= i < final(to_free)@.len() && 0 <= j < final(to_free)@.len() && i != j ==>
-                    final(to_free)@[i] != final(to_free)@[j],
-            final(to_publish)@.len() >= old(to_publish)@.len(),
-            forall|i: int| 0 <= i < old(to_publish)@.len() ==> final(to_publish)@[i] == old(to_publish)@[i],
-            res.2@.len() == final(to_publish)@.len(),
-            forall|i: int| 0 <= i < final(to_publish)@.len() ==> {
-                let (b, key) = #[trigger] final(to_publish)@[i];
-                let (cc, kk) = res.2@[i];
-                &&& 0 <= cc <= c as int
-                &&& 0 <= kk < self.num_indices as int
-                &&& self.decls@[cc].kind == Kind::Append
-                &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b)
-                &&& (kk + 1) * (self.block_size as int) <= m as int
-                &&& (b as int) < self.blocks@.len()
-                &&& self.blocks@[b as int].state == BlockState::Private
-                &&& self.blocks@[b as int].group == Some(self.reqs@[r as int].group)
-                &&& self.valid_key(key.spec_view())
-                &&& self.blocks@[b as int].val@ =~= key_content(key.spec_view(), self.block_size as nat)
-            },
-            forall|i: int, j: int|
-                0 <= i < final(to_publish)@.len() && 0 <= j < final(to_publish)@.len() && i != j ==>
-                    final(to_publish)@[i].0 != final(to_publish)@[j].0,
-            forall|i: int, j: int|
-                0 <= i < final(to_publish)@.len() && 0 <= j < final(to_free)@.len() ==>
-                    final(to_publish)@[i].0 != final(to_free)@[j],
-    {
-        let ni = self.num_indices;
-        let bs = self.block_size;
-        let g = self.reqs[r].group;
-        let win = self.decls[c].window;
-        let mut row: Vec<Option<usize>> = Vec::new();
-        let mut fc: Ghost<Seq<(int, int)>> = free_coords;
-        let mut pc: Ghost<Seq<(int, int)>> = pub_coords;
-        let mut k: usize = 0;
-        proof {
-            reveal(Contexts::step_inv);
-            assert((m as int) < r2@.len());
-        }
-        while k < ni
-            invariant
-                self.wf(),
-                0 <= k <= ni,
-                ni == self.num_indices,
-                bs == self.block_size,
-                (r as int) < self.reqs@.len(),
-                self.reqs@[r as int].state == RequestState::Running,
-                self.reqs@[r as int].steps@.len() >= 1,
-                self.reqs@[r as int].steps@[0].forwarded,
-                g == self.reqs@[r as int].group,
-                (c as int) < self.decls@.len(),
-                self.decls@[c as int].kind == Kind::Append,
-                win == self.decls@[c as int].window,
-                m == self.reqs@[r as int].steps@[0].committed_pos,
-                r2@ == self.reqs@[r as int].steps@[0].out@,
-                (m as int) < r2@.len(),
-                m <= reserved,
-                forall|d: int| 1 <= d <= m as int ==> self.ever@.contains(r2@.subrange(0, d)),
-                Self::spec_commit_plan_lists(*self, r as int, m as int, reserved as int, r2@, done, to_free@, to_publish@, c as int, k as int, 0),
-                row@.len() == k as int,
-                forall|kk: int| 0 <= kk < k as int ==>
-                    self.commit_append_cell_post(r as int, c as int, kk, m as int, reserved as int, r2@, #[trigger] row@[kk]),
-                to_free@.len() >= old(to_free)@.len(),
-                forall|i: int| 0 <= i < old(to_free)@.len() ==> to_free@[i] == old(to_free)@[i],
-                fc@.len() == to_free@.len(),
-                forall|i: int| 0 <= i < old(to_free)@.len() ==> fc@[i] == free_coords@[i],
-                forall|i: int| old(to_free)@.len() <= i < to_free@.len() ==> {
-                    let b = (#[trigger] to_free@[i]) as int;
-                    let (cc, kk) = fc@[i];
-                    &&& cc == c as int
-                    &&& 0 <= kk < k as int
-                    &&& self.reqs@[r as int].tab@[c as int]@[kk] == Some(b as usize)
-                    &&& 0 <= b < self.blocks@.len()
-                    &&& self.blocks@[b].state == BlockState::Private
-                    &&& (!done ==> row@[kk] != Some(b as usize))
-                },
-                forall|i: int| 0 <= i < to_free@.len() ==> {
-                    let b = (#[trigger] to_free@[i]) as int;
-                    let (cc, kk) = fc@[i];
-                    &&& 0 <= cc <= c as int
-                    &&& 0 <= kk < self.num_indices as int
-                    &&& (cc < c as int || kk < k as int)
-                    &&& self.decls@[cc].kind == Kind::Append
-                    &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize)
-                    &&& 0 <= b < self.blocks@.len()
-                    &&& self.blocks@[b].state == BlockState::Private
-                },
-                forall|i: int, j: int|
-                    0 <= i < to_free@.len() && 0 <= j < to_free@.len() && i != j ==>
-                        to_free@[i] != to_free@[j],
-                to_publish@.len() >= old(to_publish)@.len(),
-                forall|i: int| 0 <= i < old(to_publish)@.len() ==> to_publish@[i] == old(to_publish)@[i],
-                pc@.len() == to_publish@.len(),
-                forall|i: int| 0 <= i < to_publish@.len() ==> {
-                    let (b, key) = #[trigger] to_publish@[i];
-                    let (cc, kk) = pc@[i];
-                    &&& 0 <= cc <= c as int
-                    &&& 0 <= kk < self.num_indices as int
-                    &&& (cc < c as int || kk < k as int)
-                    &&& self.decls@[cc].kind == Kind::Append
-                    &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b)
-                    &&& (kk + 1) * (self.block_size as int) <= m as int
-                    &&& (b as int) < self.blocks@.len()
-                    &&& self.blocks@[b as int].state == BlockState::Private
-                    &&& self.blocks@[b as int].group == Some(self.reqs@[r as int].group)
-                    &&& self.valid_key(key.spec_view())
-                    &&& self.blocks@[b as int].val@ =~= key_content(key.spec_view(), self.block_size as nat)
-                },
-                forall|i: int, j: int|
-                    0 <= i < to_publish@.len() && 0 <= j < to_publish@.len() && i != j ==>
-                        to_publish@[i].0 != to_publish@[j].0,
-                forall|i: int, j: int|
-                    0 <= i < to_publish@.len() && 0 <= j < to_free@.len() ==>
-                        to_publish@[i].0 != to_free@[j],
-            decreases ni - k,
-        {
-            let ghost prev_free = to_free@;
-            let ghost prev_pub = to_publish@;
-            proof {
-                assert((k as int) * (bs as int) <= (ni as int) * (bs as int)) by (nonlinear_arith)
-                    requires 0 <= (k as int) < (ni as int), bs >= 1;
-                assert(((k as int) + 1) * (bs as int) <= (ni as int) * (bs as int)) by (nonlinear_arith)
-                    requires 0 <= (k as int) < (ni as int), bs >= 1;
-            }
-            let start = k * bs;
-            let end = (k + 1) * bs;
-            match self.reqs[r].tab[c][k] {
-                None => {
-                    row.push(None);
-                }
-                Some(b) => {
-                    let is_priv = matches!(self.blocks[b].state, BlockState::Private);
-                    let unheld = win > 0 && win <= m && end <= m - win;
-                    let dropped = is_priv && (start >= reserved || unheld);
-                    let full = is_priv && end <= m && !unheld;
-
-                    proof {
-                        assert(unheld == self.commit_unheld(c as int, k as int, m as int));
-                        assert(dropped == spec_commit_dropped(*self, r as int, c as int, k as int, m as int, reserved as int));
-                        assert(full == spec_commit_full(*self, r as int, c as int, k as int, m as int));
-                        if is_priv {
-                            reveal(Contexts::priv_unique);
-                            assert forall|i: int| 0 <= i < to_free@.len() implies to_free@[i] != b by {
-                                let bf = to_free@[i];
-                                let (cc, kk) = fc@[i];
-                                assert(cc < c as int || kk < k as int);
-                                if bf == b {
-                                    assert(cc == c as int && kk == k as int);
-                                }
-                            };
-                            assert forall|i: int| 0 <= i < to_publish@.len() implies to_publish@[i].0 != b by {
-                                let (bp, _kp) = to_publish@[i];
-                                let (cc, kk) = pc@[i];
-                                assert(cc < c as int || kk < k as int);
-                                if bp == b {
-                                    assert(cc == c as int && kk == k as int);
-                                }
-                            };
-                        }
-                    }
-
-                    if dropped || unheld {
-                        row.push(None);
-                        if dropped {
-                            to_free.push(b);
-                            fc = Ghost(fc@.push((c as int, k as int)));
-                        }
-                    } else if full {
-                        let key = self.make_block_key(c, r2, k);
-                        proof {
-                            self.lemma_commit_full_block_matches_key(r as int, c as int, k as int, m as int, r2@);
-                        }
-                        match self.lookup_shared(g, &key) {
-                            Some(sb) => {
-                                proof {
-                                    assert(self.has_shared_key(g, key.spec_view()));
-                                    assert(spec_commit_dup(*self, r as int, c as int, k as int, m as int, r2@));
-                                }
-                                row.push(Some(sb));
-                                to_free.push(b);
-                                fc = Ghost(fc@.push((c as int, k as int)));
-                            }
-                            None => {
-                                proof {
-                                    assert(!spec_commit_dup(*self, r as int, c as int, k as int, m as int, r2@));
-                                }
-                                row.push(Some(b));
-                                to_publish.push((b, key));
-                                pc = Ghost(pc@.push((c as int, k as int)));
-                            }
-                        }
-                    } else {
-                        row.push(Some(b));
-                        if done && is_priv {
-                            to_free.push(b);
-                            fc = Ghost(fc@.push((c as int, k as int)));
-                        }
-                    }
-                }
-            }
-            proof {
-                Self::lemma_commit_plan_lists_append_step(
-                    *self, r as int, m as int, reserved as int, r2@, done, prev_free, to_free@, prev_pub, to_publish@, c as int, k as int,
-                );
-            }
-            k = k + 1;
-        }
-        (row, fc, pc)
-    }
-
-    fn commit_plan_overwrite_row(
-        &self,
-        r: usize,
-        c: usize,
-        boundary: usize,
-        take_snaps: &Vec<bool>,
-        snap_blocks: &Vec<Option<usize>>,
-    ) -> (row: Vec<Option<usize>>)
-        requires
-            self.wf(),
-            (r as int) < self.reqs@.len(),
-            self.reqs@[r as int].state == RequestState::Running,
-            (c as int) < self.decls@.len(),
-            self.decls@[c as int].kind == Kind::Overwrite,
-            take_snaps@.len() == self.decls@.len(),
-            snap_blocks@.len() == self.decls@.len(),
-        ensures
-            row@.len() == self.num_indices as int,
-            forall|k: int| 0 <= k < self.num_indices as int ==>
-                (#[trigger] row@[k]) == (
-                    if take_snaps@[c as int] && (k + 1) * (self.block_size as int) == boundary as int {
-                        snap_blocks@[c as int]
-                    } else {
-                        self.reqs@[r as int].tab@[c as int]@[k]
-                    }
-                ),
-    {
-        let ni = self.num_indices;
-        let bs = self.block_size;
-        let mut row: Vec<Option<usize>> = Vec::new();
-        let mut k: usize = 0;
-        while k < ni
-            invariant
-                self.wf(),
-                0 <= k <= ni,
-                ni == self.num_indices,
-                bs == self.block_size,
-                (r as int) < self.reqs@.len(),
-                (c as int) < self.decls@.len(),
-                take_snaps@.len() == self.decls@.len(),
-                snap_blocks@.len() == self.decls@.len(),
-                row@.len() == k as int,
-                forall|kk: int| 0 <= kk < k as int ==>
-                    (#[trigger] row@[kk]) == (
-                        if take_snaps@[c as int] && (kk + 1) * (bs as int) == boundary as int {
-                            snap_blocks@[c as int]
-                        } else {
-                            self.reqs@[r as int].tab@[c as int]@[kk]
-                        }
-                    ),
-            decreases ni - k,
-        {
-            proof {
-                assert(((k as int) + 1) * (bs as int) <= (ni as int) * (bs as int)) by (nonlinear_arith)
-                    requires 0 <= (k as int) < (ni as int), bs >= 1;
-            }
-            if take_snaps[c] && (k + 1) * bs == boundary {
-                row.push(snap_blocks[c]);
-            } else {
-                row.push(self.reqs[r].tab[c][k]);
-            }
-            k = k + 1;
-        }
-        row
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(100)]
-    fn commit_plan(
-        &self,
-        r: usize,
-        m: usize,
-        reserved: usize,
-        r2: &Vec<Token>,
-        done: bool,
-        boundary: usize,
-        take_snaps: &Vec<bool>,
-        snap_blocks: &Vec<Option<usize>>,
-    ) -> (res: (Vec<Vec<Option<usize>>>, Vec<usize>, Vec<(usize, BlockKey)>))
-        requires
-            self.wf(),
-            (r as int) < self.reqs@.len(),
-            self.reqs@[r as int].state == RequestState::Running,
-            self.reqs@[r as int].steps@.len() >= 1,
-            self.reqs@[r as int].steps@[0].forwarded,
-            m == self.reqs@[r as int].steps@[0].committed_pos,
-            r2@ == self.reqs@[r as int].steps@[0].out@,
-            m <= reserved,
-            forall|d: int| 1 <= d <= m as int ==> self.ever@.contains(r2@.subrange(0, d)),
-            take_snaps@.len() == self.decls@.len(),
-            snap_blocks@.len() == self.decls@.len(),
-            forall|c: int| 0 <= c < self.decls@.len() ==> match #[trigger] snap_blocks@[c] {
-                Some(b) => {
-                    &&& take_snaps@[c]
-                    &&& self.decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < self.blocks@.len()
-                    &&& self.blocks@[b as int].state == BlockState::Shared
-                    &&& self.blocks@[b as int].group == Some(self.reqs@[r as int].group)
-                }
-                None => !take_snaps@[c],
-            },
-        ensures
-            res.0@.len() == self.decls@.len(),
-            forall|c: int| 0 <= c < self.decls@.len() ==> (#[trigger] res.0@[c])@.len() == self.num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < self.decls@.len()
-                && self.decls@[c].kind == Kind::Append
-                && 0 <= k < self.num_indices as int ==>
-                self.commit_append_cell_post(r as int, c, k, m as int, reserved as int, r2@, #[trigger] res.0@[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < self.decls@.len()
-                && self.decls@[c].kind == Kind::Overwrite
-                && 0 <= k < self.num_indices as int ==>
-                (#[trigger] res.0@[c]@[k]) == (
-                    if take_snaps@[c] && (k + 1) * (self.block_size as int) == boundary as int {
-                        snap_blocks@[c]
-                    } else {
-                        self.reqs@[r as int].tab@[c]@[k]
-                    }
-                ),
-            forall|i: int| 0 <= i < res.1@.len() ==> {
-                let b = (#[trigger] res.1@[i]) as int;
-                &&& 0 <= b < self.blocks@.len()
-                &&& self.blocks@[b].state == BlockState::Private
-                &&& self.spec_holds(r as int, b)
-                &&& (!done ==> (
-                    !self.spec_holds_live(r as int, b)
-                    && forall|cc: int, kk: int|
-                        0 <= cc < self.decls@.len() && 0 <= kk < self.num_indices as int ==>
-                            res.0@[cc]@[kk] != Some(b as usize)
-                ))
-            },
-            forall|i: int, j: int|
-                0 <= i < res.1@.len() && 0 <= j < res.1@.len() && i != j ==>
-                    res.1@[i] != res.1@[j],
-            forall|i: int| 0 <= i < res.2@.len() ==> {
-                let (b, key) = #[trigger] res.2@[i];
-                &&& (b as int) < self.blocks@.len()
-                &&& self.blocks@[b as int].state == BlockState::Private
-                &&& self.blocks@[b as int].group == Some(self.reqs@[r as int].group)
-                &&& self.valid_key(key.spec_view())
-                &&& self.blocks@[b as int].val@ =~= key_content(key.spec_view(), self.block_size as nat)
-                &&& exists|cc: int, kk: int|
-                    0 <= cc < self.decls@.len()
-                    && self.decls@[cc].kind == Kind::Append
-                    && 0 <= kk < self.num_indices as int
-                    && self.reqs@[r as int].tab@[cc]@[kk] == Some(b)
-                    && (kk + 1) * (self.block_size as int) <= m as int
-            },
-            forall|i: int, j: int|
-                0 <= i < res.2@.len() && 0 <= j < res.2@.len() && i != j ==>
-                    res.2@[i].0 != res.2@[j].0,
-            forall|i: int, j: int|
-                0 <= i < res.2@.len() && 0 <= j < res.1@.len() ==>
-                    res.2@[i].0 != res.1@[j],
-            Self::spec_commit_plan_lists(
-                *self,
-                r as int,
-                m as int,
-                reserved as int,
-                r2@,
-                done,
-                res.1@,
-                res.2@,
-                self.decls@.len() as int,
-                0,
-                if done { self.decls@.len() as int } else { 0 },
-            ),
-    {
-        let nc = self.decls.len();
-        let mut new_tab: Vec<Vec<Option<usize>>> = Vec::new();
-        let mut to_free: Vec<usize> = Vec::new();
-        let mut to_publish: Vec<(usize, BlockKey)> = Vec::new();
-        let mut fc: Ghost<Seq<(int, int)>> = Ghost(Seq::empty());
-        let mut pc: Ghost<Seq<(int, int)>> = Ghost(Seq::empty());
-        let mut c: usize = 0;
-        proof {
-            Self::lemma_commit_plan_lists_init(*self, r as int, m as int, reserved as int, r2@, done);
-        }
-
-        while c < nc
-            invariant
-                self.wf(),
-                0 <= c <= nc,
-                nc == self.decls@.len(),
-                (r as int) < self.reqs@.len(),
-                self.reqs@[r as int].state == RequestState::Running,
-                self.reqs@[r as int].steps@.len() >= 1,
-                self.reqs@[r as int].steps@[0].forwarded,
-                m == self.reqs@[r as int].steps@[0].committed_pos,
-                r2@ == self.reqs@[r as int].steps@[0].out@,
-                m <= reserved,
-                forall|d: int| 1 <= d <= m as int ==> self.ever@.contains(r2@.subrange(0, d)),
-                Self::spec_commit_plan_lists(*self, r as int, m as int, reserved as int, r2@, done, to_free@, to_publish@, c as int, 0, 0),
-                take_snaps@.len() == nc as int,
-                snap_blocks@.len() == nc as int,
-                new_tab@.len() == c as int,
-                forall|cc: int| 0 <= cc < c as int ==> (#[trigger] new_tab@[cc])@.len() == self.num_indices as int,
-                forall|cc: int, kk: int|
-                    0 <= cc < c as int
-                    && self.decls@[cc].kind == Kind::Append
-                    && 0 <= kk < self.num_indices as int ==>
-                    self.commit_append_cell_post(r as int, cc, kk, m as int, reserved as int, r2@, #[trigger] new_tab@[cc]@[kk]),
-                forall|cc: int, kk: int|
-                    0 <= cc < c as int
-                    && self.decls@[cc].kind == Kind::Overwrite
-                    && 0 <= kk < self.num_indices as int ==>
-                    (#[trigger] new_tab@[cc]@[kk]) == (
-                        if take_snaps@[cc] && (kk + 1) * (self.block_size as int) == boundary as int {
-                            snap_blocks@[cc]
-                        } else {
-                            self.reqs@[r as int].tab@[cc]@[kk]
-                        }
-                    ),
-                fc@.len() == to_free@.len(),
-                forall|i: int| 0 <= i < to_free@.len() ==> {
-                    let b = (#[trigger] to_free@[i]) as int;
-                    let (cc, kk) = fc@[i];
-                    &&& 0 <= cc < c as int
-                    &&& 0 <= kk < self.num_indices as int
-                    &&& self.decls@[cc].kind == Kind::Append
-                    &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize)
-                    &&& 0 <= b < self.blocks@.len()
-                    &&& self.blocks@[b].state == BlockState::Private
-                    &&& (!done ==> new_tab@[cc]@[kk] != Some(b as usize))
-                },
-                forall|i: int, j: int|
-                    0 <= i < to_free@.len() && 0 <= j < to_free@.len() && i != j ==>
-                        to_free@[i] != to_free@[j],
-                pc@.len() == to_publish@.len(),
-                forall|i: int| 0 <= i < to_publish@.len() ==> {
-                    let (b, key) = #[trigger] to_publish@[i];
-                    let (cc, kk) = pc@[i];
-                    &&& 0 <= cc < c as int
-                    &&& 0 <= kk < self.num_indices as int
-                    &&& self.decls@[cc].kind == Kind::Append
-                    &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b)
-                    &&& (kk + 1) * (self.block_size as int) <= m as int
-                    &&& (b as int) < self.blocks@.len()
-                    &&& self.blocks@[b as int].state == BlockState::Private
-                    &&& self.blocks@[b as int].group == Some(self.reqs@[r as int].group)
-                    &&& self.valid_key(key.spec_view())
-                    &&& self.blocks@[b as int].val@ =~= key_content(key.spec_view(), self.block_size as nat)
-                },
-                forall|i: int, j: int|
-                    0 <= i < to_publish@.len() && 0 <= j < to_publish@.len() && i != j ==>
-                        to_publish@[i].0 != to_publish@[j].0,
-                forall|i: int, j: int|
-                    0 <= i < to_publish@.len() && 0 <= j < to_free@.len() ==>
-                        to_publish@[i].0 != to_free@[j],
-            decreases nc - c,
-        {
-            if matches!(self.decls[c].kind, Kind::Append) {
-                let (row, fc2, pc2) = self.commit_plan_append_row(
-                    r, c, m, reserved, r2, done, &mut to_free, &mut to_publish, fc, pc,
-                );
-                new_tab.push(row);
-                fc = fc2;
-                pc = pc2;
-            } else {
-                let row = self.commit_plan_overwrite_row(r, c, boundary, take_snaps, snap_blocks);
-                new_tab.push(row);
-            }
-            proof {
-                Self::lemma_commit_plan_lists_next_row(*self, r as int, m as int, reserved as int, r2@, done, to_free@, to_publish@, c as int);
-            }
-            c = c + 1;
-        }
-
-        if done {
-            let ghost tab_free_len = to_free@.len();
-            let mut lc: usize = 0;
-            while lc < nc
-                invariant
-                    self.wf(),
-                    0 <= lc <= nc,
-                    nc == self.decls@.len(),
-                    (r as int) < self.reqs@.len(),
-                    self.reqs@[r as int].state == RequestState::Running,
-                    Self::spec_commit_plan_lists(*self, r as int, m as int, reserved as int, r2@, true, to_free@, to_publish@, nc as int, 0, lc as int),
-                    to_free@.len() >= tab_free_len,
-                    fc@.len() == tab_free_len,
-                    forall|i: int| 0 <= i < tab_free_len ==> {
-                        let b = (#[trigger] to_free@[i]) as int;
-                        let (cc, kk) = fc@[i];
-                        &&& 0 <= cc < nc as int
-                        &&& 0 <= kk < self.num_indices as int
-                        &&& self.decls@[cc].kind == Kind::Append
-                        &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize)
-                        &&& 0 <= b < self.blocks@.len()
-                        &&& self.blocks@[b].state == BlockState::Private
-                    },
-                    forall|i: int| tab_free_len <= i < to_free@.len() ==> {
-                        let b = (#[trigger] to_free@[i]) as int;
-                        &&& 0 <= b < self.blocks@.len()
-                        &&& self.blocks@[b].state == BlockState::Private
-                        &&& exists|cc: int| 0 <= cc < lc as int
-                            && self.reqs@[r as int].live@[cc] == Some(b as usize)
-                    },
-                    forall|i: int, j: int|
-                        0 <= i < to_free@.len() && 0 <= j < to_free@.len() && i != j ==>
-                            to_free@[i] != to_free@[j],
-                    pc@.len() == to_publish@.len(),
-                    forall|i: int| 0 <= i < to_publish@.len() ==> {
-                        let (b, key) = #[trigger] to_publish@[i];
-                        let (cc, kk) = pc@[i];
-                        &&& 0 <= cc < nc as int
-                        &&& 0 <= kk < self.num_indices as int
-                        &&& self.decls@[cc].kind == Kind::Append
-                        &&& self.reqs@[r as int].tab@[cc]@[kk] == Some(b)
-                        &&& (kk + 1) * (self.block_size as int) <= m as int
-                        &&& (b as int) < self.blocks@.len()
-                        &&& self.blocks@[b as int].state == BlockState::Private
-                        &&& self.blocks@[b as int].group == Some(self.reqs@[r as int].group)
-                        &&& self.valid_key(key.spec_view())
-                        &&& self.blocks@[b as int].val@ =~= key_content(key.spec_view(), self.block_size as nat)
-                    },
-                    forall|i: int, j: int|
-                        0 <= i < to_publish@.len() && 0 <= j < to_free@.len() ==>
-                            to_publish@[i].0 != to_free@[j],
-                decreases nc - lc,
-            {
-                let ghost prev_free = to_free@;
-                if matches!(self.decls[lc].kind, Kind::Overwrite) {
-                    let lb = match self.reqs[r].live[lc] {
-                        Some(lb) => lb,
-                        None => {
-                            proof { assert(false); }
-                            0
-                        }
-                    };
-                    proof {
-                        reveal(Contexts::priv_unique);
-                        assert(self.reqs@[r as int].live@[lc as int] == Some(lb));
-                        assert forall|i: int| 0 <= i < to_free@.len() implies to_free@[i] != lb by {
-                            let bf = to_free@[i];
-                            if i < tab_free_len {
-                                let (cc, kk) = fc@[i];
-                                assert(self.reqs@[r as int].tab@[cc]@[kk] == Some(bf));
-                                assert(self.reqs@[r as int].tab@[cc]@[kk] != Some(lb));
-                            } else {
-                                let cc = choose|cc: int| 0 <= cc < lc as int
-                                    && self.reqs@[r as int].live@[cc] == Some(bf);
-                                if bf == lb {
-                                    assert(cc == lc as int);
-                                }
-                            }
-                        };
-                        assert forall|i: int| 0 <= i < to_publish@.len() implies to_publish@[i].0 != lb by {
-                            let (bp, _kp) = to_publish@[i];
-                            let (cc, kk) = pc@[i];
-                            assert(self.reqs@[r as int].tab@[cc]@[kk] == Some(bp));
-                            assert(self.reqs@[r as int].tab@[cc]@[kk] != Some(lb));
-                        };
-                    }
-                    to_free.push(lb);
-                }
-                proof {
-                    Self::lemma_commit_plan_lists_done_live_step(
-                        *self, r as int, m as int, reserved as int, r2@, prev_free, to_free@, to_publish@, lc as int,
-                    );
-                }
-                lc = lc + 1;
-            }
-        }
-
-        proof {
-            reveal(Contexts::priv_unique);
-            assert forall|i: int| 0 <= i < to_free@.len() implies {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < self.blocks@.len()
-                &&& self.blocks@[b].state == BlockState::Private
-                &&& self.spec_holds(r as int, b)
-                &&& (!done ==> (
-                    !self.spec_holds_live(r as int, b)
-                    && forall|cc: int, kk: int|
-                        0 <= cc < self.decls@.len() && 0 <= kk < self.num_indices as int ==>
-                            new_tab@[cc]@[kk] != Some(b as usize)
-                ))
-            } by {
-                let b = to_free@[i] as int;
-                if !done {
-                    let (c0, k0) = fc@[i];
-                    assert(self.reqs@[r as int].tab@[c0]@[k0] == Some(b as usize));
-                    assert(self.spec_holds_tab(r as int, b));
-                    assert(!self.spec_holds_live(r as int, b));
-                    assert forall|cc: int, kk: int|
-                        0 <= cc < self.decls@.len() && 0 <= kk < self.num_indices as int
-                    implies new_tab@[cc]@[kk] != Some(b as usize) by {
-                        if new_tab@[cc]@[kk] == Some(b as usize) {
-                            if self.decls@[cc].kind == Kind::Overwrite {
-                                if take_snaps@[cc] && (kk + 1) * (self.block_size as int) == boundary as int {
-                                    assert(snap_blocks@[cc] == Some(b as usize));
-                                    assert(self.blocks@[b].state == BlockState::Shared);
-                                } else {
-                                    assert(self.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize));
-                                    assert(self.blocks@[b].state == BlockState::Shared);
-                                }
-                            } else {
-                                assert(self.commit_append_cell_post(r as int, cc, kk, m as int, reserved as int, r2@, new_tab@[cc]@[kk]));
-                                assert(self.reqs@[r as int].tab@[cc]@[kk] == Some(b as usize));
-                                assert(cc == c0 && kk == k0);
-                                assert(new_tab@[c0]@[k0] != Some(b as usize));
-                            }
-                        }
-                    };
-                } else {
-                    if self.spec_holds_tab(r as int, b) || self.spec_holds_live(r as int, b) {
-                        assert(self.spec_holds(r as int, b));
-                    } else {
-                        assert(false);
-                    }
-                }
-            };
-            assert forall|i: int| 0 <= i < to_publish@.len() implies {
-                let (b, key) = #[trigger] to_publish@[i];
-                exists|cc: int, kk: int|
-                    0 <= cc < self.decls@.len()
-                    && self.decls@[cc].kind == Kind::Append
-                    && 0 <= kk < self.num_indices as int
-                    && self.reqs@[r as int].tab@[cc]@[kk] == Some(b)
-                    && (kk + 1) * (self.block_size as int) <= m as int
-            } by {
-                let (bp, _kp) = to_publish@[i];
-                let (cc, kk) = pc@[i];
-                assert(0 <= cc < self.decls@.len()
-                    && self.decls@[cc].kind == Kind::Append
-                    && 0 <= kk < self.num_indices as int
-                    && self.reqs@[r as int].tab@[cc]@[kk] == Some(bp)
-                    && (kk + 1) * (self.block_size as int) <= m as int);
-            };
-        }
-        (new_tab, to_free, to_publish)
-    }
-
-    proof fn lemma_commit_running_req_inv(
-        pre: &Self,
-        post: &Self,
-        r: int,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        snap_blocks: Seq<Option<usize>>,
-    )
-        requires
-            pre.wf(),
-            post.config_wf(),
-            post.block_inv(),
-            0 <= r < pre.reqs@.len(),
-            pre.reqs@[r].state == RequestState::Running,
-            pre.reqs@[r].steps@.len() >= 1,
-            pre.reqs@[r].steps@[0].forwarded,
-            m == pre.reqs@[r].steps@[0].committed_pos as int,
-            r2 == pre.reqs@[r].steps@[0].out@,
-            reserved == m + (spec_sum_bounds(
-                pre.reqs@[r].steps@.subrange(1, pre.reqs@[r].steps@.len() as int),
-            ) as int),
-            m < r2.len() < pre.max_len as int,
-            post.decls@ == pre.decls@,
-            post.caps@ == pre.caps@,
-            post.ver == pre.ver,
-            post.ever == pre.ever,
-            post.block_size == pre.block_size,
-            post.max_len == pre.max_len,
-            post.max_bound == pre.max_bound,
-            post.max_in_flight == pre.max_in_flight,
-            post.num_indices == pre.num_indices,
-            post.blocks@ == pre.blocks@,
-            post.reqs@.len() == pre.reqs@.len(),
-            forall|r2_idx: int| 0 <= r2_idx < pre.reqs@.len() && r2_idx != r ==>
-                post.reqs@[r2_idx] == pre.reqs@[r2_idx],
-            post.reqs@[r].state == RequestState::Running,
-            post.reqs@[r].rec@ == r2,
-            post.reqs@[r].n == m as usize,
-            post.reqs@[r].group == pre.reqs@[r].group,
-            post.reqs@[r].live@ == pre.reqs@[r].live@,
-            post.reqs@[r].steps@ =~= pre.reqs@[r].steps@.subrange(1, pre.reqs@[r].steps@.len() as int),
-            take_snaps.len() == pre.decls@.len(),
-            snap_blocks.len() == pre.decls@.len(),
-            forall|c: int| 0 <= c < pre.decls@.len() ==> match #[trigger] snap_blocks[c] {
-                Some(b) => {
-                    &&& take_snaps[c]
-                    &&& pre.decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < pre.blocks@.len()
-                    &&& pre.blocks@[b as int].state == BlockState::Shared
-                    &&& pre.blocks@[b as int].group == Some(pre.reqs@[r].group)
-                }
-                None => !take_snaps[c],
-            },
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Append
-                && 0 <= k < pre.num_indices as int ==>
-                pre.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] post.reqs@[r].tab@[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Overwrite
-                && 0 <= k < pre.num_indices as int ==>
-                (#[trigger] post.reqs@[r].tab@[c]@[k]) == (
-                    if take_snaps[c] && (k + 1) * (pre.block_size as int) == boundary {
-                        snap_blocks[c]
-                    } else {
-                        pre.reqs@[r].tab@[c]@[k]
-                    }
-                ),
-        ensures
-            post.req_inv(),
-    {
-        let bs = pre.block_size as int;
-        let g = pre.reqs@[r].group;
-        let old_req = pre.reqs@[r];
-        let old_steps = old_req.steps@;
-        let rest = old_steps.subrange(1, old_steps.len() as int);
-        reveal(Contexts::step_inv);
-        lemma_sum_bounds_tail(old_steps);
-        assert(old_steps[0].base == old_req.n);
-        assert(old_steps[0].top as int == old_steps[0].base as int + old_steps[0].bound as int);
-        assert((old_req.n as int) < m && m <= old_steps[0].top as int);
-        assert(spec_upper(post.reqs@[r]) == reserved);
-        assert(reserved <= spec_upper(old_req));
-        assert(reserved <= pre.max_len as int);
-        assert forall|rr: int| 0 <= rr < post.reqs@.len() implies {
-            let req = #[trigger] post.reqs@[rr];
-            &&& req.rec@.len() >= 1
-            &&& req.state != RequestState::Done ==> req.rec@.len() < post.max_len as int
-            &&& req.state != RequestState::Running ==> {
-                &&& req.n == 0
-                &&& req.steps@.len() == 0
-                &&& forall|c: int, k: int|
-                    0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int ==>
-                        req.tab@[c]@[k].is_none()
-                &&& forall|c: int|
-                    0 <= c < post.decls@.len() ==> req.live@[c].is_none()
-            }
-            &&& req.state == RequestState::Running ==> {
-                &&& (req.n as int) < req.rec@.len()
-                &&& (req.n as int) < post.max_len as int
-                &&& req.steps@.len() <= post.max_in_flight as nat
-                &&& spec_upper(req) <= post.max_len as int
-                &&& forall|c: int| 0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Append ==> {
-                    &&& req.live@[c].is_none()
-                    &&& forall|k: int| 0 <= k < post.num_indices as int ==>
-                        match #[trigger] req.tab@[c]@[k] {
-                            Some(b) => {
-                                &&& (b as int) < post.blocks@.len()
-                                &&& post.blocks@[b as int].state != BlockState::Free
-                                &&& post.blocks@[b as int].group == Some(req.group)
-                                &&& k * bs < spec_upper(req)
-                                &&& ((k + 1) * bs > req.n as int ==>
-                                    post.blocks@[b as int].state == BlockState::Private)
-                            }
-                            None => true,
-                        }
-                }
-                &&& forall|c: int| 0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Overwrite ==> {
-                    &&& match req.live@[c] {
-                        Some(lb) => {
-                            &&& (lb as int) < post.blocks@.len()
-                            &&& post.blocks@[lb as int].state == BlockState::Private
-                            &&& post.blocks@[lb as int].group == Some(req.group)
-                        }
-                        None => false,
-                    }
-                    &&& forall|k: int| 0 <= k < post.num_indices as int ==>
-                        match #[trigger] req.tab@[c]@[k] {
-                            Some(b) => {
-                                &&& (b as int) < post.blocks@.len()
-                                &&& post.blocks@[b as int].state == BlockState::Shared
-                                &&& post.blocks@[b as int].group == Some(req.group)
-                            }
-                            None => true,
-                        }
-                }
-            }
-        } by {
-            if rr == r {
-                assert forall|c: int| 0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Append implies {
-                    &&& post.reqs@[r].live@[c].is_none()
-                    &&& forall|k: int| 0 <= k < post.num_indices as int ==>
-                        match #[trigger] post.reqs@[r].tab@[c]@[k] {
-                            Some(b) => {
-                                &&& (b as int) < post.blocks@.len()
-                                &&& post.blocks@[b as int].state != BlockState::Free
-                                &&& post.blocks@[b as int].group == Some(g)
-                                &&& k * bs < reserved
-                                &&& ((k + 1) * bs > m ==>
-                                    post.blocks@[b as int].state == BlockState::Private)
-                            }
-                            None => true,
-                        }
-                } by {
-                    assert forall|k: int| 0 <= k < post.num_indices as int implies
-                        match #[trigger] post.reqs@[r].tab@[c]@[k] {
-                            Some(b) => {
-                                &&& (b as int) < post.blocks@.len()
-                                &&& post.blocks@[b as int].state != BlockState::Free
-                                &&& post.blocks@[b as int].group == Some(g)
-                                &&& k * bs < reserved
-                                &&& ((k + 1) * bs > m ==>
-                                    post.blocks@[b as int].state == BlockState::Private)
-                            }
-                            None => true,
-                        }
-                    by {
-                        assert(pre.commit_append_cell_post(r, c, k, m, reserved, r2, post.reqs@[r].tab@[c]@[k]));
-                        if let Some(nb) = post.reqs@[r].tab@[c]@[k] {
-                            let ob = pre.reqs@[r].tab@[c]@[k].unwrap();
-                            assert((k + 1) * bs > k * bs) by (nonlinear_arith) requires bs >= 1;
-                            if k * bs >= reserved {
-                                assert((k + 1) * bs > pre.reqs@[r].n as int);
-                                assert(pre.blocks@[ob as int].state == BlockState::Private);
-                                assert(post.reqs@[r].tab@[c]@[k].is_none());
-                            }
-                            if (k + 1) * bs > m {
-                                assert((k + 1) * bs > pre.reqs@[r].n as int);
-                                assert(pre.blocks@[ob as int].state == BlockState::Private);
-                                assert(nb == ob);
-                            }
-                        }
-                    };
-                };
-                assert forall|c: int| 0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Overwrite implies {
-                    &&& match post.reqs@[r].live@[c] {
-                        Some(lb) => {
-                            &&& (lb as int) < post.blocks@.len()
-                            &&& post.blocks@[lb as int].state == BlockState::Private
-                            &&& post.blocks@[lb as int].group == Some(g)
-                        }
-                        None => false,
-                    }
-                    &&& forall|k: int| 0 <= k < post.num_indices as int ==>
-                        match #[trigger] post.reqs@[r].tab@[c]@[k] {
-                            Some(b) => {
-                                &&& (b as int) < post.blocks@.len()
-                                &&& post.blocks@[b as int].state == BlockState::Shared
-                                &&& post.blocks@[b as int].group == Some(g)
-                            }
-                            None => true,
-                        }
-                } by {
-                    assert forall|k: int| 0 <= k < post.num_indices as int implies
-                        match #[trigger] post.reqs@[r].tab@[c]@[k] {
-                            Some(b) => {
-                                &&& (b as int) < post.blocks@.len()
-                                &&& post.blocks@[b as int].state == BlockState::Shared
-                                &&& post.blocks@[b as int].group == Some(g)
-                            }
-                            None => true,
-                        }
-                    by {
-                        if take_snaps[c] && (k + 1) * bs == boundary {
-                            assert(post.reqs@[r].tab@[c]@[k] == snap_blocks[c]);
-                        }
-                    };
-                };
-            } else {
-                assert(post.reqs@[rr] == pre.reqs@[rr]);
-            }
-        };
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(60)]
-    proof fn lemma_commit_running_step_inv(
-        pre: &Self,
-        post: &Self,
-        r: int,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-    )
-        requires
-            pre.wf(),
-            post.config_wf(),
-            0 <= r < pre.reqs@.len(),
-            pre.reqs@[r].state == RequestState::Running,
-            pre.reqs@[r].steps@.len() >= 1,
-            pre.reqs@[r].steps@[0].forwarded,
-            m == pre.reqs@[r].steps@[0].committed_pos as int,
-            r2 == pre.reqs@[r].steps@[0].out@,
-            reserved == m + (spec_sum_bounds(
-                pre.reqs@[r].steps@.subrange(1, pre.reqs@[r].steps@.len() as int),
-            ) as int),
-            post.decls@ == pre.decls@,
-            post.ver == pre.ver,
-            post.block_size == pre.block_size,
-            post.max_len == pre.max_len,
-            post.max_bound == pre.max_bound,
-            post.max_in_flight == pre.max_in_flight,
-            post.num_indices == pre.num_indices,
-            post.blocks@ == pre.blocks@,
-            post.reqs@.len() == pre.reqs@.len(),
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            post.reqs@[r].state == RequestState::Running,
-            post.reqs@[r].rec@ == r2,
-            post.reqs@[r].n == m as usize,
-            post.reqs@[r].steps@ =~= pre.reqs@[r].steps@.subrange(1, pre.reqs@[r].steps@.len() as int),
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Append
-                && 0 <= k < pre.num_indices as int ==>
-                pre.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] post.reqs@[r].tab@[c]@[k]),
-        ensures
-            post.step_inv(),
-    {
-        reveal(Contexts::step_inv);
-        let bs = pre.block_size as int;
-        let old_req = pre.reqs@[r];
-        let old_steps = old_req.steps@;
-        let post_req = post.reqs@[r];
-        let rest = post_req.steps@;
-        lemma_sum_bounds_tail(old_steps);
-        assert(old_steps[0].base == old_req.n);
-        assert(old_steps[0].top as int == old_steps[0].base as int + old_steps[0].bound as int);
-        assert((old_req.n as int) < m && m <= old_steps[0].top as int);
-        assert(spec_upper(post_req) == reserved);
-        assert(reserved <= spec_upper(old_req));
-
-        assert forall|c: int, k: int|
-            0 <= c < post.decls@.len()
-            && post.decls@[c].kind == Kind::Append
-            && 0 <= k < post.num_indices as int
-            && step_index(k, m, reserved, bs)
-        implies (
-            post_req.tab@[c]@[k] == old_req.tab@[c]@[k]
-            && match #[trigger] post_req.tab@[c]@[k] {
-                Some(b) => (b as int) < post.blocks@.len()
-                    && post.blocks@[b as int].state == BlockState::Private,
-                None => false,
-            }
-        ) by {
-            assert(step_index(k, old_req.n as int, spec_upper(old_req), bs));
-            let b = old_req.tab@[c]@[k].unwrap();
-            assert(pre.blocks@[b as int].state == BlockState::Private);
-            assert(!pre.commit_unheld(c, k, m));
-            assert(pre.commit_append_cell_post(r, c, k, m, reserved, r2, post_req.tab@[c]@[k]));
-            assert(post_req.tab@[c]@[k] == Some(b));
-        };
-
-        assert forall|i: int, j: int|
-            0 <= j < i < rest.len() && rest[i].forwarded
-        implies rest[j].forwarded by {
-            assert(rest[i] == old_steps[i + 1]);
-            assert(rest[j] == old_steps[j + 1]);
-            assert(0 <= j + 1 < i + 1 < old_steps.len());
-        };
-
-        assert forall|j: int| 0 <= j < rest.len() implies {
-            let s = #[trigger] rest[j];
-            let step_top_bound = post_req.n as int + spec_sum_bounds(rest.subrange(0, j + 1)) as int;
-            &&& 1 <= s.bound <= post.max_bound
-            &&& s.blocks@.len() == post.decls@.len()
-            &&& forall|c: int| 0 <= c < post.decls@.len() ==>
-                (#[trigger] s.blocks@[c])@.len() == post.num_indices as int
-            &&& forall|c: int, k: int|
-                0 <= c < post.decls@.len()
-                && post.decls@[c].kind == Kind::Append
-                && 0 <= k < post.num_indices as int
-                && step_index(k, post_req.n as int, step_top_bound, bs) ==>
-                (#[trigger] s.blocks@[c]@[k]) == post_req.tab@[c]@[k]
-            &&& s.forwarded ==> {
-                let prev_n = if j == 0 { post_req.n as int } else { rest[j - 1].committed_pos as int };
-                let prev_rec = if j == 0 { post_req.rec@ } else { rest[j - 1].out@ };
-                &&& s.base as int == prev_n
-                &&& s.top as int == s.base as int + s.bound as int
-                &&& s.base < s.committed_pos
-                &&& s.committed_pos <= s.top
-                &&& s.inputs@.len() == s.top as int
-                &&& s.out@.len() >= prev_rec.len()
-                &&& (s.committed_pos as int) < s.out@.len()
-                &&& s.out@.subrange(0, prev_rec.len() as int) =~= prev_rec
-                &&& s.out@.subrange(0, s.committed_pos as int) =~= s.inputs@.subrange(0, s.committed_pos as int)
-            }
-        } by {
-            let s = rest[j];
-            assert(s == old_steps[j + 1]);
-            let step_top_post = m + spec_sum_bounds(rest.subrange(0, j + 1)) as int;
-            let step_top_pre = old_req.n as int + spec_sum_bounds(old_steps.subrange(0, j + 2)) as int;
-            lemma_sum_bounds_tail_subrange(old_steps, j + 2);
-            assert(old_steps.subrange(1, old_steps.len() as int).subrange(0, j + 1) =~= rest.subrange(0, j + 1));
-            assert(step_top_post <= step_top_pre);
-            lemma_sum_bounds_subrange_mono(rest, j + 1, rest.len() as int);
-            assert(rest.subrange(0, rest.len() as int) =~= rest);
-            assert(step_top_post <= reserved);
-            assert forall|c: int, k: int|
-                0 <= c < post.decls@.len()
-                && post.decls@[c].kind == Kind::Append
-                && 0 <= k < post.num_indices as int
-                && step_index(k, m, step_top_post, bs)
-            implies (#[trigger] s.blocks@[c]@[k]) == post_req.tab@[c]@[k] by {
-                assert(step_index(k, old_req.n as int, step_top_pre, bs));
-                assert(step_index(k, m, reserved, bs));
-                assert(s.blocks@[c]@[k] == old_req.tab@[c]@[k]);
-                assert(post_req.tab@[c]@[k] == old_req.tab@[c]@[k]);
-            };
-            if s.forwarded {
-                if j == 0 {
-                    assert(old_steps[0].committed_pos as int == m);
-                    assert(old_steps[0].out@ == r2);
-                } else {
-                    assert(rest[j - 1] == old_steps[j]);
-                }
-            }
-        };
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(60)]
-    proof fn lemma_commit_running_content_inv(
-        pre: &Self,
-        post: &Self,
-        r: int,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-    )
-        requires
-            pre.wf(),
-            post.config_wf(),
-            post.block_inv(),
-            0 <= r < pre.reqs@.len(),
-            pre.reqs@[r].state == RequestState::Running,
-            pre.reqs@[r].steps@.len() >= 1,
-            pre.reqs@[r].steps@[0].forwarded,
-            m == pre.reqs@[r].steps@[0].committed_pos as int,
-            r2 == pre.reqs@[r].steps@[0].out@,
-            reserved == m + (spec_sum_bounds(
-                pre.reqs@[r].steps@.subrange(1, pre.reqs@[r].steps@.len() as int),
-            ) as int),
-            m < r2.len() < pre.max_len as int,
-            post.decls@ == pre.decls@,
-            post.ver == pre.ver,
-            post.block_size == pre.block_size,
-            post.max_len == pre.max_len,
-            post.max_bound == pre.max_bound,
-            post.max_in_flight == pre.max_in_flight,
-            post.num_indices == pre.num_indices,
-            post.blocks@ == pre.blocks@,
-            post.reqs@.len() == pre.reqs@.len(),
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            post.reqs@[r].state == RequestState::Running,
-            post.reqs@[r].rec@ == r2,
-            post.reqs@[r].n == m as usize,
-            post.reqs@[r].live@ == pre.reqs@[r].live@,
-            post.reqs@[r].steps@ =~= pre.reqs@[r].steps@.subrange(1, pre.reqs@[r].steps@.len() as int),
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Append
-                && 0 <= k < pre.num_indices as int ==>
-                pre.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] post.reqs@[r].tab@[c]@[k]),
-        ensures
-            post.content_inv(),
-            spec_dev_n(post.reqs@[r]) == spec_dev_n(pre.reqs@[r]),
-            spec_dev_rec(post.reqs@[r]) == spec_dev_rec(pre.reqs@[r]),
-    {
-        reveal(Contexts::content_inv);
-        reveal(Contexts::step_inv);
-        let bs = pre.block_size as int;
-        let old_req = pre.reqs@[r];
-        let post_req = post.reqs@[r];
-        let old_steps = old_req.steps@;
-        let rest = post_req.steps@;
-        lemma_ran_count_tail_fwd(old_steps);
-        lemma_ran_count_props(old_steps);
-        lemma_step_chain_bounds(old_req, pre.max_len as int);
-        let rc_old = spec_ran_count(old_steps) as int;
-        assert(rest =~= old_steps.subrange(1, old_steps.len() as int));
-        let rc_new = spec_ran_count(rest) as int;
-        assert(rc_new == rc_old - 1);
-        assert(rc_old <= old_steps.len());
-        if rc_old == 1 {
-            assert(rc_new == 0);
-            assert(spec_dev_n(post_req) == m);
-            assert(spec_dev_n(old_req) == old_steps[0].committed_pos as int);
-            assert(spec_dev_rec(post_req) == r2);
-            assert(spec_dev_rec(old_req) == old_steps[0].out@);
-        } else {
-            assert(2 <= rc_old <= old_steps.len());
-            assert(1 <= rc_new <= rest.len());
-            assert(rest[rc_new - 1] == old_steps[rc_old - 1]);
-            assert(spec_dev_n(post_req) == spec_dev_n(old_req));
-            assert(spec_dev_rec(post_req) == spec_dev_rec(old_req));
-        }
-        let dn = spec_dev_n(post_req);
-        let drec = spec_dev_rec(post_req);
-        assert(r2.len() <= drec.len());
-        assert(drec.subrange(0, r2.len() as int) =~= r2);
-
-        assert forall|c: int, i: int|
-            0 <= c < post.decls@.len()
-            && post.decls@[c].kind == Kind::Append
-            && 0 <= i < dn
-        implies match #[trigger] post_req.tab@[c]@[block_of(i, bs)] {
-            Some(nb) => post.blocks@[nb as int].val@[slot_of(i, bs)]
-                == Some(pos_content(
-                    post.ver as nat,
-                    c as nat,
-                    post.decls@[c].by_content,
-                    drec,
-                    i,
-                )),
-            None => true,
-        } by {
-            lemma_div_mod_bounds(i, bs, post.max_len as int, post.num_indices as int);
-            let k = block_of(i, bs);
-            let j = slot_of(i, bs);
-            assert(pre.commit_append_cell_post(r, c, k, m, reserved, r2, post_req.tab@[c]@[k]));
-            if let Some(nb) = post_req.tab@[c]@[k] {
-                let ob = old_req.tab@[c]@[k].unwrap();
-                let by_c = pre.decls@[c].by_content;
-                if nb != ob {
-                    assert((k + 1) * bs <= m);
-                    assert(i < (k + 1) * bs);
-                    assert(i < m);
-                    let key = block_key_spec(pre.ver as nat, c as nat, by_c, r2, k, bs);
-                    assert(pre.blocks@[nb as int].key.unwrap().spec_view() == key);
-                    assert(pre.blocks@[nb as int].val@ =~= key_content(key, bs as nat));
-                    lemma_block_key_content_match(pre.ver as nat, c as nat, by_c, r2, k, bs);
-                    assert(k * bs + j == i);
-                    if by_c {
-                        assert(drec[i] == drec.subrange(0, r2.len() as int)[i]);
-                        assert(drec[i] == r2[i]);
-                    } else {
-                        assert(drec.subrange(0, i + 1) =~= r2.subrange(0, i + 1));
-                    }
-                }
-            }
-        };
-    }
-
-    proof fn lemma_commit_running_retained_inv(
-        pre: &Self,
-        post: &Self,
-        r: int,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-    )
-        requires
-            pre.wf(),
-            post.config_wf(),
-            0 <= r < pre.reqs@.len(),
-            pre.reqs@[r].state == RequestState::Running,
-            pre.reqs@[r].steps@.len() >= 1,
-            pre.reqs@[r].steps@[0].forwarded,
-            m == pre.reqs@[r].steps@[0].committed_pos as int,
-            r2 == pre.reqs@[r].steps@[0].out@,
-            m <= reserved <= spec_upper(pre.reqs@[r]),
-            m < r2.len() < pre.max_len as int,
-            post.decls@ == pre.decls@,
-            post.block_size == pre.block_size,
-            post.max_len == pre.max_len,
-            post.num_indices == pre.num_indices,
-            post.reqs@.len() == pre.reqs@.len(),
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            post.reqs@[r].state == RequestState::Running,
-            post.reqs@[r].n == m as usize,
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Append
-                && 0 <= k < pre.num_indices as int ==>
-                pre.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] post.reqs@[r].tab@[c]@[k]),
-        ensures
-            post.retained_inv(),
-    {
-        reveal(Contexts::retained_inv);
-        reveal(Contexts::step_inv);
-        let bs = pre.block_size as int;
-        let old_req = pre.reqs@[r];
-        assert(old_req.steps@[0].base == old_req.n);
-        assert((old_req.n as int) < m);
-        assert forall|rr: int|
-            0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running
-        implies {
-            let req = post.reqs@[rr];
-            forall|c: int, i: int|
-                0 <= c < post.decls@.len()
-                && post.decls@[c].kind == Kind::Append
-                && 0 <= i < req.n as int
-                && reads_pos(post.decls@[c].window as nat, req.n as nat, i as nat) ==>
-                (#[trigger] req.tab@[c]@[block_of(i, bs)]).is_some()
-        } by {
-            if rr == r {
-                assert forall|c: int, i: int|
-                    0 <= c < post.decls@.len()
-                    && post.decls@[c].kind == Kind::Append
-                    && 0 <= i < m
-                    && reads_pos(post.decls@[c].window as nat, m as nat, i as nat)
-                implies (#[trigger] post.reqs@[r].tab@[c]@[block_of(i, bs)]).is_some() by {
-                    lemma_div_mod_bounds(i, bs, post.max_len as int, post.num_indices as int);
-                    let k = block_of(i, bs);
-                    assert(k * bs <= i < (k + 1) * bs);
-                    assert(k * bs < m);
-                    assert(k * bs < reserved);
-                    assert(!pre.commit_unheld(c, k, m));
-                    if i >= old_req.n as int {
-                        assert(step_index(k, old_req.n as int, spec_upper(old_req), bs));
-                        assert(old_req.tab@[c]@[k].is_some());
-                    } else {
-                        assert(reads_pos(pre.decls@[c].window as nat, old_req.n as nat, i as nat));
-                        assert(old_req.tab@[c]@[k].is_some());
-                    }
-                    assert(pre.commit_append_cell_post(r, c, k, m, reserved, r2, post.reqs@[r].tab@[c]@[k]));
-                };
-            }
-        };
-    }
-
-    proof fn lemma_commit_running_priv_unique(
-        pre: &Self,
-        post: &Self,
-        r: int,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        snap_blocks: Seq<Option<usize>>,
-    )
-        requires
-            pre.wf(),
-            post.config_wf(),
-            0 <= r < pre.reqs@.len(),
-            pre.reqs@[r].state == RequestState::Running,
-            post.decls@ == pre.decls@,
-            post.block_size == pre.block_size,
-            post.num_indices == pre.num_indices,
-            post.blocks@ == pre.blocks@,
-            post.reqs@.len() == pre.reqs@.len(),
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            post.reqs@[r].live@ == pre.reqs@[r].live@,
-            take_snaps.len() == pre.decls@.len(),
-            snap_blocks.len() == pre.decls@.len(),
-            forall|c: int| 0 <= c < pre.decls@.len() ==> match #[trigger] snap_blocks[c] {
-                Some(b) => {
-                    &&& take_snaps[c]
-                    &&& pre.decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < pre.blocks@.len()
-                    &&& pre.blocks@[b as int].state == BlockState::Shared
-                }
-                None => !take_snaps[c],
-            },
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Append
-                && 0 <= k < pre.num_indices as int ==>
-                pre.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] post.reqs@[r].tab@[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Overwrite
-                && 0 <= k < pre.num_indices as int ==>
-                (#[trigger] post.reqs@[r].tab@[c]@[k]) == (
-                    if take_snaps[c] && (k + 1) * (pre.block_size as int) == boundary {
-                        snap_blocks[c]
-                    } else {
-                        pre.reqs@[r].tab@[c]@[k]
-                    }
-                ),
-        ensures
-            post.priv_unique(),
-    {
-        reveal(Contexts::priv_unique);
-        assert forall|c: int, k: int, b: usize|
-            0 <= c < post.decls@.len()
-            && 0 <= k < post.num_indices as int
-            && post.reqs@[r].tab@[c]@[k] == Some(b)
-            && (b as int) < post.blocks@.len()
-            && post.blocks@[b as int].state == BlockState::Private
-        implies pre.reqs@[r].tab@[c]@[k] == Some(b) by {
-            if pre.decls@[c].kind == Kind::Append {
-                assert(pre.commit_append_cell_post(r, c, k, m, reserved, r2, post.reqs@[r].tab@[c]@[k]));
-            } else {
-                if take_snaps[c] && (k + 1) * (pre.block_size as int) == boundary {
-                    assert(snap_blocks[c] == Some(b));
-                    assert(pre.blocks@[b as int].state == BlockState::Shared);
-                }
-            }
-        };
-        assert forall|r1: int, r2_idx: int, b: int|
-            0 <= r1 < post.reqs@.len()
-            && 0 <= r2_idx < post.reqs@.len()
-            && 0 <= b < post.blocks@.len()
-            && post.blocks@[b].state == BlockState::Private
-            && #[trigger] post.spec_holds(r1, b)
-            && #[trigger] post.spec_holds(r2_idx, b)
-        implies r1 == r2_idx by {
-            if r1 == r {
-                if post.spec_holds_tab(r, b) {
-                    let (c, k) = choose|c: int, k: int|
-                        0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
-                        && post.reqs@[r].tab@[c]@[k] == Some(b as usize);
-                    assert(pre.reqs@[r].tab@[c]@[k] == Some(b as usize));
-                    assert(pre.spec_holds_tab(r, b));
-                }
-                assert(pre.spec_holds(r, b));
-            } else {
-                assert(pre.spec_holds(r1, b));
-            }
-            if r2_idx == r {
-                if post.spec_holds_tab(r, b) {
-                    let (c, k) = choose|c: int, k: int|
-                        0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
-                        && post.reqs@[r].tab@[c]@[k] == Some(b as usize);
-                    assert(pre.reqs@[r].tab@[c]@[k] == Some(b as usize));
-                    assert(pre.spec_holds_tab(r, b));
-                }
-                assert(pre.spec_holds(r, b));
-            } else {
-                assert(pre.spec_holds(r2_idx, b));
-            }
-        };
-        assert forall|rr: int, c1: int, c2: int, k: int|
-            0 <= rr < post.reqs@.len()
-            && 0 <= c1 < post.decls@.len()
-            && 0 <= c2 < post.decls@.len()
-            && 0 <= k < post.num_indices as int
-        implies match #[trigger] post.reqs@[rr].live@[c1] {
-            Some(b) => #[trigger] post.reqs@[rr].tab@[c2]@[k] != Some(b),
-            None => true,
-        } by {
-            if rr == r {
-                if let Some(b) = post.reqs@[r].live@[c1] {
-                    assert(pre.reqs@[r].live@[c1] == Some(b));
-                    assert(pre.decls@[c1].kind == Kind::Overwrite);
-                    assert(pre.blocks@[b as int].state == BlockState::Private);
-                    if post.reqs@[r].tab@[c2]@[k] == Some(b) {
-                        assert(pre.reqs@[r].tab@[c2]@[k] == Some(b));
-                    }
-                }
-            }
-        };
-    }
-
-    fn publish_private_block(&mut self, b: usize, g: usize, key: BlockKey)
-        requires
-            old(self).wf(),
-            (b as int) < old(self).blocks@.len(),
-            (g as int) < old(self).caps@.len(),
-            old(self).blocks@[b as int].state == BlockState::Private,
-            old(self).blocks@[b as int].group == Some(g),
-            old(self).valid_key(key.spec_view()),
-            old(self).blocks@[b as int].val@ =~= key_content(key.spec_view(), old(self).block_size as nat),
-            forall|rr: int| 0 <= rr < old(self).reqs@.len() ==> !old(self).spec_holds_live(rr, b as int),
-            forall|rr: int, c: int, k: int|
-                0 <= rr < old(self).reqs@.len()
-                && 0 <= c < old(self).decls@.len()
-                && 0 <= k < old(self).num_indices as int
-                && old(self).reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                    &&& old(self).decls@[c].kind == Kind::Append
-                    &&& (k + 1) * (old(self).block_size as int) <= old(self).reqs@[rr].n as int
-                },
-        ensures
-            final(self).wf(),
-            final(self).reqs@ == old(self).reqs@,
-            final(self).decls@ == old(self).decls@,
-            final(self).caps@ == old(self).caps@,
-            final(self).used@ == old(self).used@,
-            final(self).free_count == old(self).free_count,
-            final(self).ver == old(self).ver,
-            final(self).ever == old(self).ever,
-            final(self).block_size == old(self).block_size,
-            final(self).max_len == old(self).max_len,
-            final(self).max_bound == old(self).max_bound,
-            final(self).max_in_flight == old(self).max_in_flight,
-            final(self).num_indices == old(self).num_indices,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            final(self).blocks@[b as int].state == BlockState::Shared,
-            final(self).blocks@[b as int].group == Some(g),
-            final(self).blocks@[b as int].key == Some(key),
-            final(self).blocks@[b as int].val@ == old(self).blocks@[b as int].val@,
-            forall|i: int| 0 <= i < old(self).blocks@.len() && i != b as int ==>
-                final(self).blocks@[i] == old(self).blocks@[i],
-    {
-        let ghost val = self.blocks@[b as int].val@;
-        self.blocks.set(b, Block {
-            state: BlockState::Shared,
-            group: Some(g),
-            key: Some(key),
-            val: Ghost(val),
-        });
-        proof {
-            Self::lemma_same_group_nonfree_counts(old(self).blocks@, self.blocks@, b as int, self.caps@.len());
-            assert(self.config_wf());
-            assert(self.block_inv());
-            assert(self.count_inv());
-            assert(self.req_inv()) by {
-                assert forall|rr: int| 0 <= rr < self.reqs@.len() && self.reqs@[rr].state == RequestState::Running implies {
-                    let req = #[trigger] self.reqs@[rr];
-                    &&& forall|c: int| 0 <= c < self.decls@.len() && self.decls@[c].kind == Kind::Append ==>
-                        forall|k: int| 0 <= k < self.num_indices as int ==>
-                            match #[trigger] req.tab@[c]@[k] {
-                                Some(bb) => (bb as int) < self.blocks@.len()
-                                    && self.blocks@[bb as int].state != BlockState::Free
-                                    && self.blocks@[bb as int].group == Some(req.group)
-                                    && k * (self.block_size as int) < spec_upper(req)
-                                    && ((k + 1) * (self.block_size as int) > req.n as int ==>
-                                        self.blocks@[bb as int].state == BlockState::Private),
-                                None => true,
-                            }
-                    &&& forall|c: int| 0 <= c < self.decls@.len() && self.decls@[c].kind == Kind::Overwrite ==>
-                        match req.live@[c] {
-                            Some(lb) => (lb as int) < self.blocks@.len()
-                                && self.blocks@[lb as int].state == BlockState::Private
-                                && self.blocks@[lb as int].group == Some(req.group),
-                            None => false,
-                        }
-                } by {
-                    assert(!old(self).spec_holds_live(rr, b as int));
-                };
-            };
-            assert(self.step_inv()) by {
-                reveal(Contexts::step_inv);
-                let bs = self.block_size as int;
-                assert forall|rr: int, c: int, k: int|
-                    0 <= rr < self.reqs@.len()
-                    && self.reqs@[rr].state == RequestState::Running
-                    && 0 <= c < self.decls@.len()
-                    && self.decls@[c].kind == Kind::Append
-                    && 0 <= k < self.num_indices as int
-                    && step_index(k, self.reqs@[rr].n as int, spec_upper(self.reqs@[rr]), bs)
-                implies match #[trigger] self.reqs@[rr].tab@[c]@[k] {
-                    Some(bb) => (bb as int) < self.blocks@.len()
-                        && self.blocks@[bb as int].state == BlockState::Private,
-                    None => false,
-                } by {
-                    let bb = old(self).reqs@[rr].tab@[c]@[k].unwrap();
-                    if bb == b {
-                        assert((k + 1) * bs <= old(self).reqs@[rr].n as int);
-                    }
-                    assert(bb != b);
-                    assert(self.blocks@[bb as int] == old(self).blocks@[bb as int]);
-                };
-            };
-            assert(self.content_inv()) by {
-                reveal(Contexts::content_inv);
-            };
-            assert(self.retained_inv()) by {
-                reveal(Contexts::retained_inv);
-            };
-            assert forall|rr: int, bb: int| 0 <= rr < self.reqs@.len() && 0 <= bb < self.blocks@.len()
-                implies self.spec_holds(rr, bb) == old(self).spec_holds(rr, bb)
-            by {};
-            assert(self.priv_unique()) by {
-                reveal(Contexts::priv_unique);
-            };
-        }
-    }
-
-    fn commit_publish_list(&mut self, g: usize, to_publish: &Vec<(usize, BlockKey)>)
-        requires
-            old(self).wf(),
-            (g as int) < old(self).caps@.len(),
-            forall|i: int| 0 <= i < to_publish@.len() ==> {
-                let (b, key) = #[trigger] to_publish@[i];
-                &&& (b as int) < old(self).blocks@.len()
-                &&& old(self).blocks@[b as int].state == BlockState::Private
-                &&& old(self).blocks@[b as int].group == Some(g)
-                &&& old(self).valid_key(key.spec_view())
-                &&& old(self).blocks@[b as int].val@ =~= key_content(key.spec_view(), old(self).block_size as nat)
-                &&& forall|rr: int| 0 <= rr < old(self).reqs@.len() ==> !old(self).spec_holds_live(rr, b as int)
-                &&& forall|rr: int, c: int, k: int|
-                    0 <= rr < old(self).reqs@.len()
-                    && 0 <= c < old(self).decls@.len()
-                    && 0 <= k < old(self).num_indices as int
-                    && old(self).reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                        &&& old(self).decls@[c].kind == Kind::Append
-                        &&& (k + 1) * (old(self).block_size as int) <= old(self).reqs@[rr].n as int
-                    }
-            },
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_publish@.len() && i != j ==>
-                    to_publish@[i].0 != to_publish@[j].0,
-        ensures
-            final(self).wf(),
-            final(self).reqs@ == old(self).reqs@,
-            final(self).decls@ == old(self).decls@,
-            final(self).caps@ == old(self).caps@,
-            final(self).used@ == old(self).used@,
-            final(self).free_count == old(self).free_count,
-            final(self).ver == old(self).ver,
-            final(self).ever == old(self).ever,
-            final(self).block_size == old(self).block_size,
-            final(self).max_len == old(self).max_len,
-            final(self).max_bound == old(self).max_bound,
-            final(self).max_in_flight == old(self).max_in_flight,
-            final(self).num_indices == old(self).num_indices,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < old(self).blocks@.len() ==>
-                (forall|i: int| 0 <= i < to_publish@.len() ==> to_publish@[i].0 as int != b) ==>
-                    final(self).blocks@[b] == old(self).blocks@[b],
-            forall|i: int| 0 <= i < to_publish@.len() ==> {
-                let (b, key) = #[trigger] to_publish@[i];
-                &&& final(self).blocks@[b as int].state == BlockState::Shared
-                &&& final(self).blocks@[b as int].group == Some(g)
-                &&& final(self).blocks@[b as int].key.is_some()
-                &&& final(self).blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-                &&& final(self).blocks@[b as int].val@ == old(self).blocks@[b as int].val@
-            },
-    {
-        let len = to_publish.len();
-        let mut i: usize = 0;
-        while i < len
-            invariant
-                self.wf(),
-                0 <= i <= len,
-                len == to_publish@.len(),
-                (g as int) < self.caps@.len(),
-                self.reqs@ == old(self).reqs@,
-                self.decls@ == old(self).decls@,
-                self.caps@ == old(self).caps@,
-                self.used@ == old(self).used@,
-                self.free_count == old(self).free_count,
-                self.ver == old(self).ver,
-                self.ever == old(self).ever,
-                self.block_size == old(self).block_size,
-                self.max_len == old(self).max_len,
-                self.max_bound == old(self).max_bound,
-                self.max_in_flight == old(self).max_in_flight,
-                self.num_indices == old(self).num_indices,
-                self.blocks@.len() == old(self).blocks@.len(),
-                forall|b: int| 0 <= b < old(self).blocks@.len() ==>
-                    (forall|j: int| 0 <= j < i as int ==> to_publish@[j].0 as int != b) ==>
-                        self.blocks@[b] == old(self).blocks@[b],
-                forall|j: int| 0 <= j < i as int ==> {
-                    let (b, key) = #[trigger] to_publish@[j];
-                    &&& (b as int) < self.blocks@.len()
-                    &&& self.blocks@[b as int].state == BlockState::Shared
-                    &&& self.blocks@[b as int].group == Some(g)
-                    &&& self.blocks@[b as int].key.is_some()
-                    &&& self.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-                    &&& self.blocks@[b as int].val@ == old(self).blocks@[b as int].val@
-                },
-                forall|j: int| i as int <= j < len as int ==> {
-                    let (b, key) = #[trigger] to_publish@[j];
-                    &&& (b as int) < self.blocks@.len()
-                    &&& self.blocks@[b as int].state == BlockState::Private
-                    &&& self.blocks@[b as int].group == Some(g)
-                    &&& self.valid_key(key.spec_view())
-                    &&& self.blocks@[b as int].val@ =~= key_content(key.spec_view(), self.block_size as nat)
-                    &&& forall|rr: int| 0 <= rr < self.reqs@.len() ==> !self.spec_holds_live(rr, b as int)
-                    &&& forall|rr: int, c: int, k: int|
-                        0 <= rr < self.reqs@.len()
-                        && 0 <= c < self.decls@.len()
-                        && 0 <= k < self.num_indices as int
-                        && self.reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                            &&& self.decls@[c].kind == Kind::Append
-                            &&& (k + 1) * (self.block_size as int) <= self.reqs@[rr].n as int
-                        }
-                },
-                forall|a: int, b_idx: int|
-                    0 <= a < len as int && 0 <= b_idx < len as int && a != b_idx ==>
-                        to_publish@[a].0 != to_publish@[b_idx].0,
-            decreases len - i,
-        {
-            let b = to_publish[i].0;
-            let key = to_publish[i].1.clone_key();
-            let ghost pre = *self;
-            self.publish_private_block(b, g, key);
-            proof {
-                assert(self.blocks@[b as int].val@ == old(self).blocks@[b as int].val@) by {
-                    assert(pre.blocks@[b as int] == old(self).blocks@[b as int]);
-                };
-                assert forall|j: int| 0 <= j < i as int implies {
-                    let (bb, k2) = #[trigger] to_publish@[j];
-                    &&& self.blocks@[bb as int].state == BlockState::Shared
-                    &&& self.blocks@[bb as int].group == Some(g)
-                    &&& self.blocks@[bb as int].key.is_some()
-                    &&& self.blocks@[bb as int].key.unwrap().spec_view() == k2.spec_view()
-                    &&& self.blocks@[bb as int].val@ == old(self).blocks@[bb as int].val@
-                } by {
-                    let (bb, _k2) = to_publish@[j];
-                    assert(bb != b);
-                    assert(self.blocks@[bb as int] == pre.blocks@[bb as int]);
-                };
-                assert forall|j: int| (i as int) + 1 <= j < len as int implies {
-                    let (bb, k2) = #[trigger] to_publish@[j];
-                    &&& (bb as int) < self.blocks@.len()
-                    &&& self.blocks@[bb as int].state == BlockState::Private
-                    &&& self.blocks@[bb as int].group == Some(g)
-                    &&& self.valid_key(k2.spec_view())
-                    &&& self.blocks@[bb as int].val@ =~= key_content(k2.spec_view(), self.block_size as nat)
-                    &&& forall|rr: int| 0 <= rr < self.reqs@.len() ==> !self.spec_holds_live(rr, bb as int)
-                    &&& forall|rr: int, c: int, k: int|
-                        0 <= rr < self.reqs@.len()
-                        && 0 <= c < self.decls@.len()
-                        && 0 <= k < self.num_indices as int
-                        && self.reqs@[rr].tab@[c]@[k] == Some(bb) ==> {
-                            &&& self.decls@[c].kind == Kind::Append
-                            &&& (k + 1) * (self.block_size as int) <= self.reqs@[rr].n as int
-                        }
-                } by {
-                    let (bb, _k2) = to_publish@[j];
-                    assert(bb != b);
-                    assert(self.blocks@[bb as int] == pre.blocks@[bb as int]);
-                    assert forall|rr: int| 0 <= rr < self.reqs@.len() implies !self.spec_holds_live(rr, bb as int) by {
-                        assert(!pre.spec_holds_live(rr, bb as int));
-                        assert(self.spec_holds_live(rr, bb as int) == pre.spec_holds_live(rr, bb as int));
-                    };
-                };
-            }
-            i = i + 1;
-        }
-    }
-
-    fn commit_clear_tails(&mut self, r: usize, lo: usize, hi: usize)
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-            old(self).reqs@[r as int].state == RequestState::Running,
-            (lo as int) >= spec_dev_n(old(self).reqs@[r as int]),
-        ensures
-            final(self).wf(),
-            final(self).reqs@ == old(self).reqs@,
-            final(self).decls@ == old(self).decls@,
-            final(self).caps@ == old(self).caps@,
-            final(self).used@ == old(self).used@,
-            final(self).free_count == old(self).free_count,
-            final(self).ver == old(self).ver,
-            final(self).ever == old(self).ever,
-            final(self).block_size == old(self).block_size,
-            final(self).max_len == old(self).max_len,
-            final(self).max_bound == old(self).max_bound,
-            final(self).max_in_flight == old(self).max_in_flight,
-            final(self).num_indices == old(self).num_indices,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            Self::spec_tail_clear_prefix(
-                *old(self),
-                *final(self),
-                r as int,
-                lo as int,
-                hi as int,
-                final(self).decls@.len() as int,
-                0,
-            ),
-    {
-        let nc = self.decls.len();
-        let ni = self.num_indices;
-        let mut c: usize = 0;
-        proof {
-            Self::lemma_tail_clear_prefix_init(*old(self), r as int, lo as int, hi as int);
-        }
-        while c < nc
-            invariant
-                self.wf(),
-                old(self).wf(),
-                0 <= c <= nc,
-                nc == self.decls@.len(),
-                ni == self.num_indices,
-                (r as int) < self.reqs@.len(),
-                self.reqs@ == old(self).reqs@,
-                self.decls@ == old(self).decls@,
-                self.caps@ == old(self).caps@,
-                self.used@ == old(self).used@,
-                self.free_count == old(self).free_count,
-                self.ver == old(self).ver,
-                self.ever == old(self).ever,
-                self.block_size == old(self).block_size,
-                self.max_len == old(self).max_len,
-                self.max_bound == old(self).max_bound,
-                self.max_in_flight == old(self).max_in_flight,
-                self.num_indices == old(self).num_indices,
-                self.blocks@.len() == old(self).blocks@.len(),
-                self.reqs@[r as int].state == RequestState::Running,
-                (lo as int) >= spec_dev_n(self.reqs@[r as int]),
-                Self::spec_tail_clear_prefix(*old(self), *self, r as int, lo as int, hi as int, c as int, 0),
-            decreases nc - c,
-        {
-            if matches!(self.decls[c].kind, Kind::Append) {
-                let mut k: usize = 0;
-                while k < ni
-                    invariant
-                        self.wf(),
-                        old(self).wf(),
-                        0 <= c < nc,
-                        0 <= k <= ni,
-                        nc == self.decls@.len(),
-                        ni == self.num_indices,
-                        (r as int) < self.reqs@.len(),
-                        self.reqs@ == old(self).reqs@,
-                        self.decls@ == old(self).decls@,
-                        self.caps@ == old(self).caps@,
-                        self.used@ == old(self).used@,
-                        self.free_count == old(self).free_count,
-                        self.ver == old(self).ver,
-                        self.ever == old(self).ever,
-                        self.block_size == old(self).block_size,
-                        self.max_len == old(self).max_len,
-                        self.max_bound == old(self).max_bound,
-                        self.max_in_flight == old(self).max_in_flight,
-                        self.num_indices == old(self).num_indices,
-                        self.blocks@.len() == old(self).blocks@.len(),
-                        self.reqs@[r as int].state == RequestState::Running,
-                        (lo as int) >= spec_dev_n(self.reqs@[r as int]),
-                        self.decls@[c as int].kind == Kind::Append,
-                        Self::spec_tail_clear_prefix(*old(self), *self, r as int, lo as int, hi as int, c as int, k as int),
-                    decreases ni - k,
-                {
-                    let ghost pre_k = *self;
-                    if let Some(b) = self.reqs[r].tab[c][k] {
-                        proof {
-                            Self::lemma_tail_clear_prefix_same_state(*old(self), pre_k, r as int, lo as int, hi as int, c as int, k as int, b as int);
-                        }
-                        if matches!(self.blocks[b].state, BlockState::Private) {
-                            self.clear_private_block_range(r, c, k, b, lo, hi);
-                        }
-                    }
-                    proof {
-                        Self::lemma_tail_clear_prefix_step(*old(self), pre_k, *self, r as int, lo as int, hi as int, c as int, k as int);
-                    }
-                    k = k + 1;
-                }
-            }
-            proof {
-                Self::lemma_tail_clear_prefix_next_row(*old(self), *self, r as int, lo as int, hi as int, c as int);
-            }
-            c = c + 1;
-        }
-    }
-
-    proof fn lemma_commit_done_lists_unheld(
-        pre: &Self,
-        post: &Self,
-        r: int,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            pre.wf(),
-            post.wf(),
-            0 <= r < pre.reqs@.len(),
-            post.reqs@.len() == pre.reqs@.len(),
-            post.blocks@ == pre.blocks@,
-            post.decls@ == pre.decls@,
-            post.caps@ == pre.caps@,
-            post.ver == pre.ver,
-            post.ever == pre.ever,
-            post.block_size == pre.block_size,
-            post.num_indices == pre.num_indices,
-            post.reqs@[r].state == RequestState::Done,
-            post.reqs@[r].group == pre.reqs@[r].group,
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let b = (#[trigger] to_free[i]) as int;
-                &&& 0 <= b < pre.blocks@.len()
-                &&& pre.blocks@[b].state == BlockState::Private
-                &&& pre.spec_holds(r, b)
-            },
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let (b, key) = #[trigger] to_publish[i];
-                &&& (b as int) < pre.blocks@.len()
-                &&& pre.blocks@[b as int].state == BlockState::Private
-                &&& pre.blocks@[b as int].group == Some(pre.reqs@[r].group)
-                &&& pre.valid_key(key.spec_view())
-                &&& pre.blocks@[b as int].val@ =~= key_content(key.spec_view(), pre.block_size as nat)
-                &&& pre.spec_holds(r, b as int)
-            },
-        ensures
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let b = (#[trigger] to_free[i]) as int;
-                &&& 0 <= b < post.blocks@.len()
-                &&& post.blocks@[b].state == BlockState::Private
-                &&& forall|rr: int| 0 <= rr < post.reqs@.len() ==> !post.spec_holds(rr, b)
-            },
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let (b, key) = #[trigger] to_publish[i];
-                &&& (b as int) < post.blocks@.len()
-                &&& post.blocks@[b as int].state == BlockState::Private
-                &&& post.blocks@[b as int].group == Some(post.reqs@[r].group)
-                &&& post.valid_key(key.spec_view())
-                &&& post.blocks@[b as int].val@ =~= key_content(key.spec_view(), post.block_size as nat)
-                &&& forall|rr: int| 0 <= rr < post.reqs@.len() ==> !post.spec_holds_live(rr, b as int)
-                &&& forall|rr: int, c: int, k: int|
-                    0 <= rr < post.reqs@.len()
-                    && 0 <= c < post.decls@.len()
-                    && 0 <= k < post.num_indices as int
-                    && post.reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                        &&& post.decls@[c].kind == Kind::Append
-                        &&& (k + 1) * (post.block_size as int) <= post.reqs@[rr].n as int
-                    }
-            },
-    {
-        reveal(Contexts::priv_unique);
-        assert forall|i: int| 0 <= i < to_free.len() implies
-            forall|rr: int| 0 <= rr < post.reqs@.len() ==> !post.spec_holds(rr, (#[trigger] to_free[i]) as int)
-        by {
-            let b = to_free[i] as int;
-            assert forall|rr: int| 0 <= rr < post.reqs@.len() implies !post.spec_holds(rr, b) by {
-                if rr == r {
-                    assert(!post.spec_holds(r, b));
-                } else if post.spec_holds(rr, b) {
-                    assert(pre.spec_holds(rr, b));
-                    assert(rr == r);
-                }
-            };
-        };
-        assert forall|i: int| 0 <= i < to_publish.len() implies {
-            let (b, _key) = #[trigger] to_publish[i];
-            &&& forall|rr: int| 0 <= rr < post.reqs@.len() ==> !post.spec_holds_live(rr, b as int)
-            &&& forall|rr: int, c: int, k: int|
-                0 <= rr < post.reqs@.len()
-                && 0 <= c < post.decls@.len()
-                && 0 <= k < post.num_indices as int
-                && post.reqs@[rr].tab@[c]@[k] == Some(b) ==> false
-        } by {
-            let (b, _key) = to_publish[i];
-            assert forall|rr: int| 0 <= rr < post.reqs@.len() implies !post.spec_holds(rr, b as int) by {
-                if rr == r {
-                    assert(!post.spec_holds(r, b as int));
-                } else if post.spec_holds(rr, b as int) {
-                    assert(pre.spec_holds(rr, b as int));
-                    assert(rr == r);
-                }
-            };
-            assert forall|rr: int| 0 <= rr < post.reqs@.len() implies !post.spec_holds_live(rr, b as int) by {
-                assert(!post.spec_holds(rr, b as int));
-            };
-            assert forall|rr: int, c: int, k: int|
-                0 <= rr < post.reqs@.len()
-                && 0 <= c < post.decls@.len()
-                && 0 <= k < post.num_indices as int
-                && post.reqs@[rr].tab@[c]@[k] == Some(b)
-            implies false by {
-                assert(post.spec_holds_tab(rr, b as int));
-                assert(post.spec_holds(rr, b as int));
-            };
-        };
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(60)]
-    fn commit_install_done(
-        &mut self,
-        r: usize,
-        r2: Vec<Token>,
-        to_free: &Vec<usize>,
-        to_publish: &Vec<(usize, BlockKey)>,
-    )
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-            old(self).reqs@[r as int].state == RequestState::Running,
-            r2@.len() >= old(self).max_len as int,
-            forall|i: int| 0 <= i < to_free@.len() ==> {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < old(self).blocks@.len()
-                &&& old(self).blocks@[b].state == BlockState::Private
-                &&& old(self).spec_holds(r as int, b)
-            },
-            forall|i: int| 0 <= i < to_publish@.len() ==> {
-                let (b, key) = #[trigger] to_publish@[i];
-                &&& (b as int) < old(self).blocks@.len()
-                &&& old(self).blocks@[b as int].state == BlockState::Private
-                &&& old(self).blocks@[b as int].group == Some(old(self).reqs@[r as int].group)
-                &&& old(self).valid_key(key.spec_view())
-                &&& old(self).blocks@[b as int].val@ =~= key_content(key.spec_view(), old(self).block_size as nat)
-                &&& old(self).spec_holds(r as int, b as int)
-            },
-        ensures
-            final(self).wf(),
-            final(self).reqs@.len() == old(self).reqs@.len(),
-            final(self).reqs@[r as int].state == RequestState::Done,
-            final(self).reqs@[r as int].n == 0,
-            final(self).reqs@[r as int].rec@ == r2@,
-            final(self).reqs@[r as int].group == old(self).reqs@[r as int].group,
-            final(self).reqs@[r as int].steps@.len() == 0,
-            spec_req_empty_cells(final(self).reqs@[r as int], final(self).decls@.len() as int, final(self).num_indices as int),
-            forall|r2_idx: int| 0 <= r2_idx < old(self).reqs@.len() && r2_idx != r as int ==>
-                final(self).reqs@[r2_idx] == old(self).reqs@[r2_idx],
-            final(self).blocks@ == old(self).blocks@,
-            final(self).decls@ == old(self).decls@,
-            final(self).caps@ == old(self).caps@,
-            final(self).used@ == old(self).used@,
-            final(self).free_count == old(self).free_count,
-            final(self).ver == old(self).ver,
-            final(self).ever == old(self).ever,
-            final(self).block_size == old(self).block_size,
-            final(self).max_len == old(self).max_len,
-            final(self).max_bound == old(self).max_bound,
-            final(self).max_in_flight == old(self).max_in_flight,
-            final(self).num_indices == old(self).num_indices,
-            forall|i: int| 0 <= i < to_free@.len() ==> {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < final(self).blocks@.len()
-                &&& final(self).blocks@[b].state == BlockState::Private
-                &&& forall|rr: int| 0 <= rr < final(self).reqs@.len() ==> !final(self).spec_holds(rr, b)
-            },
-            forall|i: int| 0 <= i < to_publish@.len() ==> {
-                let (b, key) = #[trigger] to_publish@[i];
-                &&& (b as int) < final(self).blocks@.len()
-                &&& final(self).blocks@[b as int].state == BlockState::Private
-                &&& final(self).blocks@[b as int].group == Some(final(self).reqs@[r as int].group)
-                &&& final(self).valid_key(key.spec_view())
-                &&& final(self).blocks@[b as int].val@ =~= key_content(key.spec_view(), final(self).block_size as nat)
-                &&& forall|rr: int| 0 <= rr < final(self).reqs@.len() ==> !final(self).spec_holds_live(rr, b as int)
-                &&& forall|rr: int, c: int, k: int|
-                    0 <= rr < final(self).reqs@.len()
-                    && 0 <= c < final(self).decls@.len()
-                    && 0 <= k < final(self).num_indices as int
-                    && final(self).reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                        &&& final(self).decls@[c].kind == Kind::Append
-                        &&& (k + 1) * (final(self).block_size as int) <= final(self).reqs@[rr].n as int
-                    }
-            },
-    {
-        let g = self.reqs[r].group;
-        let new_req = Request {
-            state: RequestState::Done,
-            rec: r2,
-            n: 0,
-            group: g,
-            tab: Self::empty_tab(self.decls.len(), self.num_indices),
-            live: Self::empty_live(self.decls.len()),
-            steps: Vec::new(),
-        };
-        let ghost pre = *self;
-        self.reqs.set(r, new_req);
-        proof {
-            Self::lemma_release_set_wf(&pre, self, r as int);
-            Self::lemma_commit_done_lists_unheld(&pre, self, r as int, to_free@, to_publish@);
-        }
-    }
-
-    proof fn lemma_commit_running_free_unheld(
-        pre: &Self,
-        post: &Self,
-        r: int,
-        to_free: Seq<usize>,
-    )
-        requires
-            pre.wf(),
-            post.wf(),
-            0 <= r < pre.reqs@.len(),
-            post.decls@ == pre.decls@,
-            post.num_indices == pre.num_indices,
-            post.blocks@ == pre.blocks@,
-            post.reqs@.len() == pre.reqs@.len(),
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            post.reqs@[r].live@ == pre.reqs@[r].live@,
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let b = (#[trigger] to_free[i]) as int;
-                &&& 0 <= b < pre.blocks@.len()
-                &&& pre.blocks@[b].state == BlockState::Private
-                &&& pre.spec_holds(r, b)
-                &&& !pre.spec_holds_live(r, b)
-                &&& forall|cc: int, kk: int|
-                    0 <= cc < pre.decls@.len() && 0 <= kk < pre.num_indices as int ==>
-                        post.reqs@[r].tab@[cc]@[kk] != Some(b as usize)
-            },
-        ensures
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let b = (#[trigger] to_free[i]) as int;
-                &&& 0 <= b < post.blocks@.len()
-                &&& post.blocks@[b].state == BlockState::Private
-                &&& forall|rr: int| 0 <= rr < post.reqs@.len() ==> !post.spec_holds(rr, b)
-            },
-    {
-        reveal(Contexts::priv_unique);
-        assert forall|i: int| 0 <= i < to_free.len() implies {
-            let b = (#[trigger] to_free[i]) as int;
-            &&& 0 <= b < post.blocks@.len()
-            &&& post.blocks@[b].state == BlockState::Private
-            &&& forall|rr: int| 0 <= rr < post.reqs@.len() ==> !post.spec_holds(rr, b)
-        } by {
-            let b = to_free[i] as int;
-            assert forall|rr: int| 0 <= rr < post.reqs@.len() implies !post.spec_holds(rr, b) by {
-                if rr == r {
-                    assert(!post.spec_holds_live(r, b));
-                    assert(!post.spec_holds_tab(r, b));
-                } else if post.spec_holds(rr, b) {
-                    assert(pre.spec_holds(rr, b));
-                    assert(rr == r);
-                }
-            };
-        };
-    }
-
-    proof fn lemma_commit_running_publish_ready(
-        pre: &Self,
-        post: &Self,
-        r: int,
-        m: int,
-        reserved: int,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        snap_blocks: Seq<Option<usize>>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            pre.wf(),
-            post.wf(),
-            0 <= r < pre.reqs@.len(),
-            pre.reqs@[r].state == RequestState::Running,
-            post.decls@ == pre.decls@,
-            post.caps@ == pre.caps@,
-            post.ver == pre.ver,
-            post.ever == pre.ever,
-            post.block_size == pre.block_size,
-            post.num_indices == pre.num_indices,
-            post.blocks@ == pre.blocks@,
-            post.reqs@.len() == pre.reqs@.len(),
-            forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==>
-                post.reqs@[rr] == pre.reqs@[rr],
-            post.reqs@[r].state == RequestState::Running,
-            post.reqs@[r].n as int == m,
-            post.reqs@[r].group == pre.reqs@[r].group,
-            post.reqs@[r].live@ == pre.reqs@[r].live@,
-            take_snaps.len() == pre.decls@.len(),
-            snap_blocks.len() == pre.decls@.len(),
-            forall|c: int| 0 <= c < pre.decls@.len() ==> match #[trigger] snap_blocks[c] {
-                Some(b) => {
-                    &&& take_snaps[c]
-                    &&& pre.decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < pre.blocks@.len()
-                    &&& pre.blocks@[b as int].state == BlockState::Shared
-                }
-                None => !take_snaps[c],
-            },
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Append
-                && 0 <= k < pre.num_indices as int ==>
-                pre.commit_append_cell_post(r, c, k, m, reserved, post.reqs@[r].rec@, #[trigger] post.reqs@[r].tab@[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < pre.decls@.len()
-                && pre.decls@[c].kind == Kind::Overwrite
-                && 0 <= k < pre.num_indices as int ==>
-                (#[trigger] post.reqs@[r].tab@[c]@[k]) == (
-                    if take_snaps[c] && (k + 1) * (pre.block_size as int) == boundary {
-                        snap_blocks[c]
-                    } else {
-                        pre.reqs@[r].tab@[c]@[k]
-                    }
-                ),
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let (b, key) = #[trigger] to_publish[i];
-                &&& (b as int) < pre.blocks@.len()
-                &&& pre.blocks@[b as int].state == BlockState::Private
-                &&& pre.blocks@[b as int].group == Some(pre.reqs@[r].group)
-                &&& pre.valid_key(key.spec_view())
-                &&& pre.blocks@[b as int].val@ =~= key_content(key.spec_view(), pre.block_size as nat)
-                &&& exists|cc: int, kk: int|
-                    0 <= cc < pre.decls@.len()
-                    && pre.decls@[cc].kind == Kind::Append
-                    && 0 <= kk < pre.num_indices as int
-                    && pre.reqs@[r].tab@[cc]@[kk] == Some(b)
-                    && (kk + 1) * (pre.block_size as int) <= m
-            },
-        ensures
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let (b, key) = #[trigger] to_publish[i];
-                &&& (b as int) < post.blocks@.len()
-                &&& post.blocks@[b as int].state == BlockState::Private
-                &&& post.blocks@[b as int].group == Some(post.reqs@[r].group)
-                &&& post.valid_key(key.spec_view())
-                &&& post.blocks@[b as int].val@ =~= key_content(key.spec_view(), post.block_size as nat)
-                &&& forall|rr: int| 0 <= rr < post.reqs@.len() ==> !post.spec_holds_live(rr, b as int)
-                &&& forall|rr: int, c: int, k: int|
-                    0 <= rr < post.reqs@.len()
-                    && 0 <= c < post.decls@.len()
-                    && 0 <= k < post.num_indices as int
-                    && post.reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                        &&& post.decls@[c].kind == Kind::Append
-                        &&& (k + 1) * (post.block_size as int) <= post.reqs@[rr].n as int
-                    }
-            },
-    {
-        reveal(Contexts::priv_unique);
-        let g = post.reqs@[r].group;
-        assert forall|i: int| 0 <= i < to_publish.len() implies {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& (b as int) < post.blocks@.len()
-            &&& post.blocks@[b as int].state == BlockState::Private
-            &&& post.blocks@[b as int].group == Some(g)
-            &&& post.valid_key(key.spec_view())
-            &&& post.blocks@[b as int].val@ =~= key_content(key.spec_view(), post.block_size as nat)
-            &&& forall|rr: int| 0 <= rr < post.reqs@.len() ==> !post.spec_holds_live(rr, b as int)
-            &&& forall|rr: int, c: int, k: int|
-                0 <= rr < post.reqs@.len()
-                && 0 <= c < post.decls@.len()
-                && 0 <= k < post.num_indices as int
-                && post.reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                    &&& post.decls@[c].kind == Kind::Append
-                    &&& (k + 1) * (post.block_size as int) <= post.reqs@[rr].n as int
-                }
-        } by {
-            let (b, _key) = to_publish[i];
-            let (c0, k0) = choose|cc: int, kk: int|
-                0 <= cc < pre.decls@.len()
-                && pre.decls@[cc].kind == Kind::Append
-                && 0 <= kk < pre.num_indices as int
-                && pre.reqs@[r].tab@[cc]@[kk] == Some(b)
-                && (kk + 1) * (pre.block_size as int) <= m;
-            assert(pre.spec_holds_tab(r, b as int));
-            assert(pre.spec_holds(r, b as int));
-            assert(!pre.spec_holds_live(r, b as int));
-            assert forall|rr: int| 0 <= rr < post.reqs@.len() implies !post.spec_holds_live(rr, b as int) by {
-                if post.spec_holds_live(rr, b as int) {
-                    assert(pre.spec_holds_live(rr, b as int));
-                    assert(pre.spec_holds(rr, b as int));
-                    assert(rr == r);
-                }
-            };
-            assert forall|rr: int, c: int, k: int|
-                0 <= rr < post.reqs@.len()
-                && 0 <= c < post.decls@.len()
-                && 0 <= k < post.num_indices as int
-                && post.reqs@[rr].tab@[c]@[k] == Some(b)
-            implies {
-                &&& post.decls@[c].kind == Kind::Append
-                &&& (k + 1) * (post.block_size as int) <= post.reqs@[rr].n as int
-            } by {
-                if rr != r {
-                    assert(pre.spec_holds_tab(rr, b as int));
-                    assert(pre.spec_holds(rr, b as int));
-                    assert(rr == r);
-                } else {
-                    if pre.decls@[c].kind == Kind::Overwrite {
-                        if take_snaps[c] && (k + 1) * (pre.block_size as int) == boundary {
-                            assert(snap_blocks[c] == Some(b));
-                            assert(pre.blocks@[b as int].state == BlockState::Shared);
-                        } else {
-                            assert(pre.reqs@[r].tab@[c]@[k] == Some(b));
-                            assert(pre.blocks@[b as int].state == BlockState::Shared);
-                        }
-                    } else {
-                        assert(pre.commit_append_cell_post(
-                            r, c, k, m, reserved, post.reqs@[r].rec@, post.reqs@[r].tab@[c]@[k],
-                        ));
-                        assert(pre.reqs@[r].tab@[c]@[k] == Some(b));
-                        assert(c == c0 && k == k0);
-                    }
-                }
-            };
-        };
-    }
-
-    #[verifier::opaque]
-    spec fn spec_commit_tail_ready(
-        s: Contexts,
-        r: int,
-        g: usize,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    ) -> bool {
-        &&& forall|i: int| 0 <= i < to_free.len() ==> {
-            let b = (#[trigger] to_free[i]) as int;
-            &&& 0 <= b < s.blocks@.len()
-            &&& s.blocks@[b].state == BlockState::Private
-            &&& forall|rr: int| 0 <= rr < s.reqs@.len() ==> !s.spec_holds(rr, b)
-        }
-        &&& forall|i: int| 0 <= i < to_publish.len() ==> {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& (b as int) < s.blocks@.len()
-            &&& s.blocks@[b as int].state == BlockState::Private
-            &&& s.blocks@[b as int].group == Some(g)
-            &&& s.valid_key(key.spec_view())
-            &&& s.blocks@[b as int].val@ =~= key_content(key.spec_view(), s.block_size as nat)
-            &&& forall|rr: int| 0 <= rr < s.reqs@.len() ==> !s.spec_holds_live(rr, b as int)
-            &&& forall|rr: int, c: int, k: int|
-                0 <= rr < s.reqs@.len()
-                && 0 <= c < s.decls@.len()
-                && 0 <= k < s.num_indices as int
-                && s.reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                    &&& s.decls@[c].kind == Kind::Append
-                    &&& (k + 1) * (s.block_size as int) <= s.reqs@[rr].n as int
-                }
-        }
-    }
-
-    spec fn spec_commit_pub_item_pre(
-        s: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        b: usize,
-        key: BlockKey,
-    ) -> bool {
-        &&& (b as int) < s.blocks@.len()
-        &&& s.blocks@[b as int].state == BlockState::Private
-        &&& s.blocks@[b as int].group == Some(g)
-        &&& s.valid_key(key.spec_view())
-        &&& s.blocks@[b as int].val@ =~= key_content(key.spec_view(), s.block_size as nat)
-        &&& exists|cc: int, kk: int|
-            0 <= cc < s.decls@.len()
-            && s.decls@[cc].kind == Kind::Append
-            && 0 <= kk < s.num_indices as int
-            && (#[trigger] s.reqs@[r].tab@[cc]@[kk]) == Some(b)
-            && (kk + 1) * (s.block_size as int) <= m
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(40)]
-    fn commit_install_running(
-        &mut self,
-        r: usize,
-        m: usize,
-        reserved: usize,
-        r2: Vec<Token>,
-        boundary: usize,
-        take_snaps: &Vec<bool>,
-        snap_blocks: &Vec<Option<usize>>,
-        new_tab: Vec<Vec<Option<usize>>>,
-        to_free: &Vec<usize>,
-        to_publish: &Vec<(usize, BlockKey)>,
-    )
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-            old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].steps@.len() >= 1,
-            old(self).reqs@[r as int].steps@[0].forwarded,
-            m == old(self).reqs@[r as int].steps@[0].committed_pos,
-            r2@ == old(self).reqs@[r as int].steps@[0].out@,
-            (reserved as int) == (m as int) + (spec_sum_bounds(
-                old(self).reqs@[r as int].steps@.subrange(1, old(self).reqs@[r as int].steps@.len() as int),
-            ) as int),
-            (m as int) < r2@.len() < old(self).max_len as int,
-            take_snaps@.len() == old(self).decls@.len(),
-            snap_blocks@.len() == old(self).decls@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() ==> match #[trigger] snap_blocks@[c] {
-                Some(b) => {
-                    &&& take_snaps@[c]
-                    &&& old(self).decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < old(self).blocks@.len()
-                    &&& old(self).blocks@[b as int].state == BlockState::Shared
-                    &&& old(self).blocks@[b as int].group == Some(old(self).reqs@[r as int].group)
-                }
-                None => !take_snaps@[c],
-            },
-            new_tab@.len() == old(self).decls@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() ==>
-                (#[trigger] new_tab@[c])@.len() == old(self).num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old(self).decls@.len()
-                && old(self).decls@[c].kind == Kind::Append
-                && 0 <= k < old(self).num_indices as int ==>
-                old(self).commit_append_cell_post(r as int, c, k, m as int, reserved as int, r2@, #[trigger] new_tab@[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < old(self).decls@.len()
-                && old(self).decls@[c].kind == Kind::Overwrite
-                && 0 <= k < old(self).num_indices as int ==>
-                (#[trigger] new_tab@[c]@[k]) == (
-                    if take_snaps@[c] && (k + 1) * (old(self).block_size as int) == boundary as int {
-                        snap_blocks@[c]
-                    } else {
-                        old(self).reqs@[r as int].tab@[c]@[k]
-                    }
-                ),
-            forall|i: int| 0 <= i < to_free@.len() ==> {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < old(self).blocks@.len()
-                &&& old(self).blocks@[b].state == BlockState::Private
-                &&& old(self).spec_holds(r as int, b)
-                &&& !old(self).spec_holds_live(r as int, b)
-                &&& forall|cc: int, kk: int|
-                    0 <= cc < old(self).decls@.len() && 0 <= kk < old(self).num_indices as int ==>
-                        new_tab@[cc]@[kk] != Some(b as usize)
-            },
-            forall|i: int| 0 <= i < to_publish@.len() ==> {
-                let (b, key) = #[trigger] to_publish@[i];
-                Self::spec_commit_pub_item_pre(*old(self), r as int, old(self).reqs@[r as int].group, m as int, b, key)
-            },
-        ensures
-            final(self).wf(),
-            spec_same_config(*old(self), *final(self)),
-            final(self).reqs@.len() == old(self).reqs@.len(),
-            final(self).reqs@[r as int].state == RequestState::Running,
-            final(self).reqs@[r as int].n == m,
-            final(self).reqs@[r as int].rec@ == r2@,
-            final(self).reqs@[r as int].group == old(self).reqs@[r as int].group,
-            final(self).reqs@[r as int].live@ == old(self).reqs@[r as int].live@,
-            final(self).reqs@[r as int].tab@ == new_tab@,
-            final(self).reqs@[r as int].steps@ =~= old(self).reqs@[r as int].steps@.subrange(
-                1, old(self).reqs@[r as int].steps@.len() as int,
-            ),
-            spec_dev_n(final(self).reqs@[r as int]) == spec_dev_n(old(self).reqs@[r as int]),
-            forall|r2_idx: int| 0 <= r2_idx < old(self).reqs@.len() && r2_idx != r as int ==>
-                final(self).reqs@[r2_idx] == old(self).reqs@[r2_idx],
-            final(self).ver == old(self).ver,
-            final(self).ever == old(self).ever,
-            final(self).blocks@ == old(self).blocks@,
-            Self::spec_commit_tail_ready(*final(self), r as int, old(self).reqs@[r as int].group, to_free@, to_publish@),
-    {
-        let g = self.reqs[r].group;
-        let ghost pre = *self;
-        let mut req_slot = Request {
-            state: RequestState::Done,
-            rec: Vec::new(),
-            n: 0,
-            group: g,
-            tab: Vec::new(),
-            live: Vec::new(),
-            steps: Vec::new(),
-        };
-        self.reqs.set_and_swap(r, &mut req_slot);
-        let _ = req_slot.steps.remove(0);
-        req_slot.rec = r2;
-        req_slot.n = m;
-        req_slot.tab = new_tab;
-        self.reqs.set_and_swap(r, &mut req_slot);
-        proof {
-            assert(self.reqs@[r as int].steps@ =~= pre.reqs@[r as int].steps@.subrange(
-                1, pre.reqs@[r as int].steps@.len() as int,
-            ));
-            assert(self.reqs@[r as int].live@ == pre.reqs@[r as int].live@);
-            assert(self.reqs@[r as int].group == g);
-            assert(self.reqs@[r as int].state == RequestState::Running);
-            assert(self.config_wf());
-            assert(self.block_inv());
-            assert(self.count_inv());
-            Self::lemma_commit_running_req_inv(
-                &pre, self, r as int, m as int, reserved as int, self.reqs@[r as int].rec@,
-                boundary as int, take_snaps@, snap_blocks@,
-            );
-            Self::lemma_commit_running_step_inv(
-                &pre, self, r as int, m as int, reserved as int, self.reqs@[r as int].rec@,
-            );
-            Self::lemma_commit_running_content_inv(
-                &pre, self, r as int, m as int, reserved as int, self.reqs@[r as int].rec@,
-            );
-            reveal(Contexts::step_inv);
-            lemma_sum_bounds_tail(pre.reqs@[r as int].steps@);
-            assert(pre.reqs@[r as int].steps@[0].base == pre.reqs@[r as int].n);
-            assert(pre.reqs@[r as int].steps@[0].top as int
-                == pre.reqs@[r as int].steps@[0].base as int + pre.reqs@[r as int].steps@[0].bound as int);
-            assert((m as int) <= pre.reqs@[r as int].steps@[0].top as int);
-            assert((reserved as int) <= spec_upper(pre.reqs@[r as int]));
-            Self::lemma_commit_running_retained_inv(
-                &pre, self, r as int, m as int, reserved as int, self.reqs@[r as int].rec@,
-            );
-            Self::lemma_commit_running_priv_unique(
-                &pre, self, r as int, m as int, reserved as int, self.reqs@[r as int].rec@,
-                boundary as int, take_snaps@, snap_blocks@,
-            );
-            Self::lemma_commit_running_free_unheld(&pre, self, r as int, to_free@);
-            Self::lemma_commit_running_publish_ready(
-                &pre, self, r as int, m as int, reserved as int, boundary as int,
-                take_snaps@, snap_blocks@, to_publish@,
-            );
-            assert(Self::spec_commit_tail_ready(*self, r as int, g, to_free@, to_publish@)) by {
-                reveal(Contexts::spec_commit_tail_ready);
-            };
-        }
-    }
-
-    fn commit_check_snaps(&self, boundary: usize, take_snaps: &Vec<bool>) -> (ok: bool)
-        requires
-            self.wf(),
-            take_snaps@.len() == self.decls@.len(),
-        ensures
-            ok ==> forall|cc: int| 0 <= cc < self.decls@.len() && take_snaps@[cc] ==>
-                self.decls@[cc].kind == Kind::Overwrite && boundary > 0,
-    {
-        let nc = self.decls.len();
-        let mut c: usize = 0;
-        while c < nc
-            invariant
-                0 <= c <= nc,
-                nc == self.decls@.len(),
-                take_snaps@.len() == nc as int,
-                forall|cc: int| 0 <= cc < c as int && take_snaps@[cc] ==>
-                    self.decls@[cc].kind == Kind::Overwrite && boundary > 0,
-            decreases nc - c,
-        {
-            if take_snaps[c] {
-                if !matches!(self.decls[c].kind, Kind::Overwrite) || boundary == 0 {
-                    return false;
-                }
-            }
-            c = c + 1;
-        }
-        true
-    }
-
-    fn commit_prepare_record(
-        &self,
-        r: usize,
-    ) -> (res: Option<(usize, usize, usize, Vec<Token>, usize, usize)>)
-        requires
-            self.wf(),
-            (r as int) < self.reqs@.len(),
+    /// The overwritten contexts that take a snapshot at `boundary`, one flag per context: `None`
+    /// when `snapshots` lists a context that is not overwritten, or lists any while the step
+    /// crossed no boundary (`Contexts.tla`: `boundary > 0 \/ snaps = {}`, `snaps \subseteq
+    /// Overwritten`).
+    fn snapshot_mask(&self, boundary: usize, snapshots: &Vec<usize>) -> (res: Option<Vec<bool>>)
         ensures
             match res {
-                None => true,
-                Some((m, s_top, boundary, r2, reserved, written)) => {
-                    let req = self.reqs@[r as int];
-                    let rest = req.steps@.subrange(1, req.steps@.len() as int);
-                    &&& req.state == RequestState::Running
-                    &&& req.steps@.len() >= 1
-                    &&& req.steps@[0].forwarded
-                    &&& m == req.steps@[0].committed_pos
-                    &&& s_top == req.steps@[0].top
-                    &&& r2@ == req.steps@[0].out@
-                    &&& reserved as int == (m as int) + (spec_sum_bounds(rest) as int)
-                    &&& written as int == spec_written_max(m as int, rest)
-                    &&& (req.steps@[0].base as int) < (m as int) <= (s_top as int)
-                    &&& (m as int) < r2@.len()
-                    &&& m <= reserved <= self.max_len
-                    &&& m <= written <= self.max_len
-                    &&& written as int >= spec_dev_n(req)
-                    &&& (boundary as int) <= m as int
-                    &&& (boundary > 0 ==> (
-                        boundary >= self.block_size
-                        && (boundary as nat) % (self.block_size as nat) == 0
-                    ))
-                    &&& ({
-                        let qb = ((m as int) / (self.block_size as int)) * (self.block_size as int);
-                        boundary as int == (if qb > req.steps@[0].base as int { qb } else { 0 })
-                    })
-                }
-            },
-    {
-        if !matches!(self.reqs[r].state, RequestState::Running) || self.reqs[r].steps.is_empty() {
-            return None;
-        }
-        if !self.reqs[r].steps[0].forwarded {
-            return None;
-        }
-        proof {
-            reveal(Contexts::step_inv);
-            lemma_step_chain_bounds(self.reqs@[r as int], self.max_len as int);
-        }
-        let base = self.reqs[r].steps[0].base;
-        let s_top = self.reqs[r].steps[0].top;
-        let m = self.reqs[r].steps[0].committed_pos;
-        let r2 = clone_tokens(&self.reqs[r].steps[0].out);
-        let rest_bounds = self.commit_rest_bounds(r);
-        let reserved = m + rest_bounds;
-        let written = self.commit_rest_written(r, m);
-
-        let bs = self.block_size;
-        let q = m / bs;
-        proof {
-            assert((q as int) * (bs as int) <= m as int) by (nonlinear_arith)
-                requires bs >= 1, q == m / bs, m >= 0;
-            lemma_block_slot_roundtrip(q as int, 0, bs as int);
-            assert(((q as int) * (bs as int)) % (bs as int) == 0);
-            if (q as int) * (bs as int) > base as int {
-                assert((q as int) >= 1) by (nonlinear_arith)
-                    requires (q as int) * (bs as int) > base as int, base >= 0, bs >= 1;
-                assert((q as int) * (bs as int) >= bs as int) by (nonlinear_arith)
-                    requires q >= 1, bs >= 1;
-            }
-        }
-        let qb = q * bs;
-        let boundary: usize = if qb > base { qb } else { 0 };
-        Some((m, s_top, boundary, r2, reserved, written))
-    }
-
-    #[verifier::opaque]
-    spec fn spec_commit_finish_done_frame(
-        old_m: Contexts,
-        new_m: Contexts,
-        r: int,
-        g: usize,
-        r2: Seq<Token>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    ) -> bool {
-        let nc = old_m.decls@.len() as int;
-        let ni = old_m.num_indices as int;
-        let bs = old_m.block_size as nat;
-        let nb = old_m.blocks@.len() as int;
-        &&& spec_same_config(old_m, new_m)
-        &&& new_m.ver == old_m.ver
-        &&& new_m.ever == old_m.ever
-        &&& new_m.reqs@.len() == old_m.reqs@.len()
-        &&& forall|rr: int| 0 <= rr < old_m.reqs@.len() && rr != r ==> new_m.reqs@[rr] == old_m.reqs@[rr]
-        &&& new_m.reqs@[r].state == RequestState::Done
-        &&& new_m.reqs@[r].n == 0
-        &&& new_m.reqs@[r].rec@ == r2
-        &&& new_m.reqs@[r].group == g
-        &&& new_m.reqs@[r].steps@.len() == 0
-        &&& spec_req_empty_cells(new_m.reqs@[r], nc, ni)
-        &&& forall|i: int| 0 <= i < to_free.len() ==>
-            spec_block_free(new_m.blocks@[to_free[i] as int], bs)
-        &&& forall|i: int| 0 <= i < to_publish.len() ==> {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& new_m.blocks@[b as int].state == BlockState::Shared
-            &&& new_m.blocks@[b as int].group == Some(g)
-            &&& new_m.blocks@[b as int].key.is_some()
-            &&& new_m.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-            &&& new_m.blocks@[b as int].val@ == old_m.blocks@[b as int].val@
-        }
-        &&& forall|b: int| 0 <= b < nb
-            && (forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b)
-            && (forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b) ==>
-            new_m.blocks@[b] == old_m.blocks@[b]
-    }
-
-    proof fn lemma_commit_finish_done_pack(
-        old_m: Contexts,
-        pre_pub: Contexts,
-        post_pub: Contexts,
-        post_free: Contexts,
-        r: int,
-        g: usize,
-        r2: Seq<Token>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            spec_same_config(old_m, pre_pub),
-            spec_same_config(old_m, post_pub),
-            spec_same_config(old_m, post_free),
-            pre_pub.ver == old_m.ver && post_pub.ver == old_m.ver && post_free.ver == old_m.ver,
-            pre_pub.ever == old_m.ever && post_pub.ever == old_m.ever && post_free.ever == old_m.ever,
-            pre_pub.blocks@ == old_m.blocks@,
-            post_pub.reqs@ == pre_pub.reqs@,
-            post_free.reqs@ == post_pub.reqs@,
-            pre_pub.reqs@.len() == old_m.reqs@.len(),
-            forall|rr: int| 0 <= rr < old_m.reqs@.len() && rr != r ==> pre_pub.reqs@[rr] == old_m.reqs@[rr],
-            pre_pub.reqs@[r].state == RequestState::Done,
-            pre_pub.reqs@[r].n == 0,
-            pre_pub.reqs@[r].rec@ == r2,
-            pre_pub.reqs@[r].group == g,
-            pre_pub.reqs@[r].steps@.len() == 0,
-            spec_req_empty_cells(pre_pub.reqs@[r], old_m.decls@.len() as int, old_m.num_indices as int),
-            forall|i: int, j: int| 0 <= i < to_publish.len() && 0 <= j < to_free.len() ==>
-                to_publish[i].0 != to_free[j],
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let (b, key) = #[trigger] to_publish[i];
-                &&& (b as int) < old_m.blocks@.len()
-                &&& post_pub.blocks@[b as int].state == BlockState::Shared
-                &&& post_pub.blocks@[b as int].group == Some(g)
-                &&& post_pub.blocks@[b as int].key.is_some()
-                &&& post_pub.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-                &&& post_pub.blocks@[b as int].val@ == pre_pub.blocks@[b as int].val@
-            },
-            forall|b: int| 0 <= b < old_m.blocks@.len()
-                && (forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b) ==>
-                post_pub.blocks@[b] == pre_pub.blocks@[b],
-            forall|i: int| 0 <= i < to_free.len() ==>
-                spec_block_free(post_free.blocks@[to_free[i] as int], old_m.block_size as nat),
-            forall|b: int| 0 <= b < old_m.blocks@.len()
-                && (forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b) ==>
-                post_free.blocks@[b] == post_pub.blocks@[b],
-        ensures
-            Self::spec_commit_finish_done_frame(old_m, post_free, r, g, r2, to_free, to_publish),
-    {
-        reveal(Contexts::spec_commit_finish_done_frame);
-        assert forall|i: int| 0 <= i < to_publish.len() implies {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& post_free.blocks@[b as int].state == BlockState::Shared
-            &&& post_free.blocks@[b as int].group == Some(g)
-            &&& post_free.blocks@[b as int].key.is_some()
-            &&& post_free.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-            &&& post_free.blocks@[b as int].val@ == old_m.blocks@[b as int].val@
-        } by {
-            let b = to_publish[i].0 as int;
-            assert(forall|j: int| 0 <= j < to_free.len() ==> to_free[j] as int != b);
-            assert(post_free.blocks@[b] == post_pub.blocks@[b]);
-        };
-    }
-
-    fn commit_finish_done(
-        &mut self,
-        r: usize,
-        g: usize,
-        r2: Vec<Token>,
-        to_free: &Vec<usize>,
-        to_publish: &Vec<(usize, BlockKey)>,
-    )
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-            old(self).reqs@[r as int].state == RequestState::Running,
-            g == old(self).reqs@[r as int].group,
-            r2@.len() >= old(self).max_len as int,
-            forall|i: int| 0 <= i < to_free@.len() ==> {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < old(self).blocks@.len()
-                &&& old(self).blocks@[b].state == BlockState::Private
-                &&& old(self).spec_holds(r as int, b)
-            },
-            forall|i: int, j: int|
-                0 <= i < to_free@.len() && 0 <= j < to_free@.len() && i != j ==>
-                    to_free@[i] != to_free@[j],
-            forall|i: int| 0 <= i < to_publish@.len() ==> {
-                let (b, key) = #[trigger] to_publish@[i];
-                &&& (b as int) < old(self).blocks@.len()
-                &&& old(self).blocks@[b as int].state == BlockState::Private
-                &&& old(self).blocks@[b as int].group == Some(g)
-                &&& old(self).valid_key(key.spec_view())
-                &&& old(self).blocks@[b as int].val@ =~= key_content(key.spec_view(), old(self).block_size as nat)
-                &&& old(self).spec_holds(r as int, b as int)
-            },
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_publish@.len() && i != j ==>
-                    to_publish@[i].0 != to_publish@[j].0,
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_free@.len() ==>
-                    to_publish@[i].0 != to_free@[j],
-        ensures
-            final(self).wf(),
-            spec_same_config(*old(self), *final(self)),
-            Self::spec_commit_finish_done_frame(*old(self), *final(self), r as int, g, r2@, to_free@, to_publish@),
-            final(self).reqs@.len() == old(self).reqs@.len(),
-            final(self).reqs@[r as int].state == RequestState::Done,
-            final(self).reqs@[r as int].n == 0,
-            final(self).reqs@[r as int].rec@ == r2@,
-            final(self).reqs@[r as int].steps@.len() == 0,
-            forall|r2_idx: int| 0 <= r2_idx < old(self).reqs@.len() && r2_idx != r as int ==>
-                final(self).reqs@[r2_idx] == old(self).reqs@[r2_idx],
-    {
-        let ghost r2_spec = r2@;
-        self.commit_install_done(r, r2, to_free, to_publish);
-        let ghost pre_pub = *self;
-        self.commit_publish_list(g, to_publish);
-        let ghost post_pub = *self;
-        proof {
-            assert forall|i: int| 0 <= i < to_free@.len() implies {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < self.blocks@.len()
-                &&& self.blocks@[b].state != BlockState::Free
-                &&& forall|rr: int| 0 <= rr < self.reqs@.len() ==> !self.spec_holds(rr, b)
-            } by {
-                let b = to_free@[i] as int;
-                assert(forall|j: int| 0 <= j < to_publish@.len() ==> to_publish@[j].0 as int != b);
-                assert(self.blocks@[b] == pre_pub.blocks@[b]);
-                assert forall|rr: int| 0 <= rr < self.reqs@.len() implies !self.spec_holds(rr, b) by {
-                    assert(!pre_pub.spec_holds(rr, b));
-                    assert(self.spec_holds(rr, b) == pre_pub.spec_holds(rr, b));
-                };
-            };
-        }
-        self.free_unheld_list(to_free);
-        proof {
-            Self::lemma_commit_finish_done_pack(
-                *old(self), pre_pub, post_pub, *self, r as int, g, r2_spec, to_free@, to_publish@,
-            );
-        }
-    }
-
-    #[verifier::opaque]
-    spec fn spec_commit_finish_running_frame(
-        old_m: Contexts,
-        new_m: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    ) -> bool {
-        let nc = old_m.decls@.len() as int;
-        let ni = old_m.num_indices as int;
-        let bs = old_m.block_size as int;
-        let nb = old_m.blocks@.len() as int;
-        &&& spec_same_config(old_m, new_m)
-        &&& new_m.ver == old_m.ver
-        &&& new_m.ever == old_m.ever
-        &&& new_m.reqs@.len() == old_m.reqs@.len()
-        &&& forall|rr: int| 0 <= rr < old_m.reqs@.len() && rr != r ==> new_m.reqs@[rr] == old_m.reqs@[rr]
-        &&& new_m.reqs@[r].state == RequestState::Running
-        &&& new_m.reqs@[r].n as int == m
-        &&& new_m.reqs@[r].rec@ == r2
-        &&& new_m.reqs@[r].group == g
-        &&& new_m.reqs@[r].tab@ == new_tab
-        &&& new_m.reqs@[r].live@ == old_m.reqs@[r].live@
-        &&& new_m.reqs@[r].steps@ =~= rest
-        &&& forall|i: int| 0 <= i < to_free.len() ==>
-            spec_block_free(new_m.blocks@[to_free[i] as int], bs as nat)
-        &&& forall|i: int| 0 <= i < to_publish.len() ==> {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& new_m.blocks@[b as int].state == BlockState::Shared
-            &&& new_m.blocks@[b as int].group == Some(g)
-            &&& new_m.blocks@[b as int].key.is_some()
-            &&& new_m.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-            &&& new_m.blocks@[b as int].val@ == old_m.blocks@[b as int].val@
-        }
-        &&& forall|b: int| 0 <= b < nb
-            && (forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b)
-            && (forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b) ==> {
-                let ob = old_m.blocks@[b];
-                let pb = #[trigger] new_m.blocks@[b];
-                &&& pb.state == ob.state
-                &&& pb.group == ob.group
-                &&& pb.key == ob.key
-                &&& pb.val@.len() == bs
-                &&& forall|j: int| 0 <= j < bs ==> {
-                    if exists|c: int, k: int|
-                        0 <= c < nc && old_m.decls@[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && new_tab[c]@[k] == Some(b as usize)
-                        && ob.state == BlockState::Private
-                        && written <= k * bs + j
-                        && k * bs + j < s_top
-                    {
-                        pb.val@[j].is_none()
-                    } else {
-                        pb.val@[j] == ob.val@[j]
-                    }
-                }
-            }
-    }
-
-    #[verifier::opaque]
-    spec fn spec_commit_pub_free_frame(
-        old_m: Contexts,
-        new_m: Contexts,
-        g: usize,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    ) -> bool {
-        let bs = old_m.block_size as nat;
-        let nb = old_m.blocks@.len() as int;
-        &&& spec_same_config(old_m, new_m)
-        &&& new_m.ver == old_m.ver
-        &&& new_m.ever == old_m.ever
-        &&& new_m.reqs@ == old_m.reqs@
-        &&& forall|i: int| 0 <= i < to_free.len() ==>
-            spec_block_free(new_m.blocks@[to_free[i] as int], bs)
-        &&& forall|i: int| 0 <= i < to_publish.len() ==> {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& (b as int) < nb
-            &&& new_m.blocks@[b as int].state == BlockState::Shared
-            &&& new_m.blocks@[b as int].group == Some(g)
-            &&& new_m.blocks@[b as int].key.is_some()
-            &&& new_m.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-            &&& new_m.blocks@[b as int].val@ == old_m.blocks@[b as int].val@
-        }
-        &&& forall|b: int| 0 <= b < nb
-            && (forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b)
-            && (forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b) ==>
-            new_m.blocks@[b] == old_m.blocks@[b]
-    }
-
-    proof fn lemma_commit_pub_free_pack(
-        old_m: Contexts,
-        post_pub: Contexts,
-        post_free: Contexts,
-        g: usize,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            spec_same_config(old_m, post_pub),
-            spec_same_config(old_m, post_free),
-            post_pub.ver == old_m.ver && post_free.ver == old_m.ver,
-            post_pub.ever == old_m.ever && post_free.ever == old_m.ever,
-            post_pub.reqs@ == old_m.reqs@ && post_free.reqs@ == post_pub.reqs@,
-            forall|i: int, j: int| 0 <= i < to_publish.len() && 0 <= j < to_free.len() ==>
-                to_publish[i].0 != to_free[j],
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let (b, key) = #[trigger] to_publish[i];
-                &&& (b as int) < old_m.blocks@.len()
-                &&& post_pub.blocks@[b as int].state == BlockState::Shared
-                &&& post_pub.blocks@[b as int].group == Some(g)
-                &&& post_pub.blocks@[b as int].key.is_some()
-                &&& post_pub.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-                &&& post_pub.blocks@[b as int].val@ == old_m.blocks@[b as int].val@
-            },
-            forall|b: int| 0 <= b < old_m.blocks@.len()
-                && (forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b) ==>
-                post_pub.blocks@[b] == old_m.blocks@[b],
-            forall|i: int| 0 <= i < to_free.len() ==>
-                spec_block_free(post_free.blocks@[to_free[i] as int], old_m.block_size as nat),
-            forall|b: int| 0 <= b < old_m.blocks@.len()
-                && (forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b) ==>
-                post_free.blocks@[b] == post_pub.blocks@[b],
-        ensures
-            Self::spec_commit_pub_free_frame(old_m, post_free, g, to_free, to_publish),
-    {
-        reveal(Contexts::spec_commit_pub_free_frame);
-        assert forall|i: int| 0 <= i < to_publish.len() implies {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& (b as int) < old_m.blocks@.len()
-            &&& post_free.blocks@[b as int].state == BlockState::Shared
-            &&& post_free.blocks@[b as int].group == Some(g)
-            &&& post_free.blocks@[b as int].key.is_some()
-            &&& post_free.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-            &&& post_free.blocks@[b as int].val@ == old_m.blocks@[b as int].val@
-        } by {
-            let b = to_publish[i].0 as int;
-            assert(forall|j: int| 0 <= j < to_free.len() ==> to_free[j] as int != b);
-            assert(post_free.blocks@[b] == post_pub.blocks@[b]);
-        };
-    }
-
-    fn commit_publish_and_free(
-        &mut self,
-        g: usize,
-        to_free: &Vec<usize>,
-        to_publish: &Vec<(usize, BlockKey)>,
-    )
-        requires
-            old(self).wf(),
-            (g as int) < old(self).caps@.len(),
-            forall|i: int| 0 <= i < to_free@.len() ==> {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < old(self).blocks@.len()
-                &&& old(self).blocks@[b].state != BlockState::Free
-                &&& forall|rr: int| 0 <= rr < old(self).reqs@.len() ==> !old(self).spec_holds(rr, b)
-            },
-            forall|i: int, j: int|
-                0 <= i < to_free@.len() && 0 <= j < to_free@.len() && i != j ==>
-                    to_free@[i] != to_free@[j],
-            forall|i: int| 0 <= i < to_publish@.len() ==> {
-                let (b, key) = #[trigger] to_publish@[i];
-                &&& (b as int) < old(self).blocks@.len()
-                &&& old(self).blocks@[b as int].state == BlockState::Private
-                &&& old(self).blocks@[b as int].group == Some(g)
-                &&& old(self).valid_key(key.spec_view())
-                &&& old(self).blocks@[b as int].val@ =~= key_content(key.spec_view(), old(self).block_size as nat)
-                &&& forall|rr: int| 0 <= rr < old(self).reqs@.len() ==> !old(self).spec_holds_live(rr, b as int)
-                &&& forall|rr: int, c: int, k: int|
-                    0 <= rr < old(self).reqs@.len()
-                    && 0 <= c < old(self).decls@.len()
-                    && 0 <= k < old(self).num_indices as int
-                    && old(self).reqs@[rr].tab@[c]@[k] == Some(b) ==> {
-                        &&& old(self).decls@[c].kind == Kind::Append
-                        &&& (k + 1) * (old(self).block_size as int) <= old(self).reqs@[rr].n as int
-                    }
-            },
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_publish@.len() && i != j ==>
-                    to_publish@[i].0 != to_publish@[j].0,
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_free@.len() ==>
-                    to_publish@[i].0 != to_free@[j],
-        ensures
-            final(self).wf(),
-            spec_same_config(*old(self), *final(self)),
-            final(self).ver == old(self).ver,
-            final(self).ever == old(self).ever,
-            final(self).reqs@ == old(self).reqs@,
-            Self::spec_commit_pub_free_frame(*old(self), *final(self), g, to_free@, to_publish@),
-    {
-        self.commit_publish_list(g, to_publish);
-        let ghost post_pub = *self;
-        proof {
-            assert forall|i: int| 0 <= i < to_free@.len() implies {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < self.blocks@.len()
-                &&& self.blocks@[b].state != BlockState::Free
-                &&& forall|rr: int| 0 <= rr < self.reqs@.len() ==> !self.spec_holds(rr, b)
-            } by {
-                let b = to_free@[i] as int;
-                assert(forall|j: int| 0 <= j < to_publish@.len() ==> to_publish@[j].0 as int != b);
-                assert(self.blocks@[b] == old(self).blocks@[b]);
-                assert forall|rr: int| 0 <= rr < self.reqs@.len() implies !self.spec_holds(rr, b) by {
-                    assert(!old(self).spec_holds(rr, b));
-                    assert(self.spec_holds(rr, b) == old(self).spec_holds(rr, b));
-                };
-            };
-        }
-        self.free_unheld_list(to_free);
-        proof {
-            Self::lemma_commit_pub_free_pack(*old(self), post_pub, *self, g, to_free@, to_publish@);
-        }
-    }
-
-    #[verifier::opaque]
-    spec fn spec_commit_pub_free_clear_frame(
-        pre_pub: Contexts,
-        post_clear: Contexts,
-        r: int,
-        g: usize,
-        lo: int,
-        hi: int,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    ) -> bool {
-        let nc = pre_pub.decls@.len() as int;
-        let ni = pre_pub.num_indices as int;
-        let bs = pre_pub.block_size as int;
-        let nb = pre_pub.blocks@.len() as int;
-        &&& spec_same_config(pre_pub, post_clear)
-        &&& post_clear.ver == pre_pub.ver
-        &&& post_clear.ever == pre_pub.ever
-        &&& post_clear.reqs@ == pre_pub.reqs@
-        &&& forall|i: int| 0 <= i < to_free.len() ==>
-            spec_block_free(post_clear.blocks@[to_free[i] as int], bs as nat)
-        &&& forall|i: int| 0 <= i < to_publish.len() ==> {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& (b as int) < nb
-            &&& post_clear.blocks@[b as int].state == BlockState::Shared
-            &&& post_clear.blocks@[b as int].group == Some(g)
-            &&& post_clear.blocks@[b as int].key.is_some()
-            &&& post_clear.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-            &&& post_clear.blocks@[b as int].val@ == pre_pub.blocks@[b as int].val@
-        }
-        &&& forall|b: int| 0 <= b < nb
-            && (forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b)
-            && (forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b) ==> {
-                let ob = pre_pub.blocks@[b];
-                let pb = #[trigger] post_clear.blocks@[b];
-                &&& pb.state == ob.state
-                &&& pb.group == ob.group
-                &&& pb.key == ob.key
-                &&& pb.val@.len() == bs
-                &&& forall|j: int| 0 <= j < bs ==> {
-                    if exists|c: int, k: int|
-                        0 <= c < nc && pre_pub.decls@[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && pre_pub.reqs@[r].tab@[c]@[k] == Some(b as usize)
-                        && ob.state == BlockState::Private
-                        && lo <= k * bs + j
-                        && k * bs + j < hi
-                    {
-                        pb.val@[j].is_none()
-                    } else {
-                        pb.val@[j] == ob.val@[j]
-                    }
-                }
-            }
-    }
-
-    proof fn lemma_commit_pub_free_clear_pack(
-        pre_pub: Contexts,
-        post_free: Contexts,
-        post_clear: Contexts,
-        r: int,
-        g: usize,
-        lo: int,
-        hi: int,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            0 <= r < pre_pub.reqs@.len(),
-            pre_pub.block_size >= 1,
-            spec_same_config(pre_pub, post_free),
-            spec_same_config(pre_pub, post_clear),
-            post_free.ver == pre_pub.ver && post_clear.ver == pre_pub.ver,
-            post_free.ever == pre_pub.ever && post_clear.ever == pre_pub.ever,
-            post_free.reqs@ == pre_pub.reqs@ && post_clear.reqs@ == post_free.reqs@,
-            forall|b: int| 0 <= b < pre_pub.blocks@.len() ==>
-                pre_pub.blocks@[b].val@.len() == pre_pub.block_size as int,
-            Self::spec_commit_pub_free_frame(pre_pub, post_free, g, to_free, to_publish),
-            Self::spec_tail_clear_prefix(post_free, post_clear, r, lo, hi, pre_pub.decls@.len() as int, 0),
-            forall|i: int| 0 <= i < to_free.len() ==> (to_free[i] as int) < pre_pub.blocks@.len(),
-            forall|i: int| 0 <= i < to_publish.len() ==> (to_publish[i].0 as int) < pre_pub.blocks@.len(),
-        ensures
-            Self::spec_commit_pub_free_clear_frame(pre_pub, post_clear, r, g, lo, hi, to_free, to_publish),
-    {
-        reveal(Contexts::spec_commit_pub_free_frame);
-        reveal(Contexts::spec_tail_clear_prefix);
-        reveal(Contexts::spec_commit_pub_free_clear_frame);
-        let nc = pre_pub.decls@.len() as int;
-        let ni = pre_pub.num_indices as int;
-        let bs = pre_pub.block_size as int;
-        let nb = pre_pub.blocks@.len() as int;
-        assert forall|i: int| 0 <= i < to_free.len() implies
-            spec_block_free(post_clear.blocks@[to_free[i] as int], bs as nat)
-        by {
-            let b = to_free[i] as int;
-            assert(spec_block_free(post_free.blocks@[b], bs as nat));
-            assert(post_clear.blocks@[b].state == BlockState::Free);
-            assert(post_clear.blocks@[b].group.is_none());
-            assert(post_clear.blocks@[b].key.is_none());
-            assert(post_clear.blocks@[b].val@ =~= blank_val(bs as nat));
-        };
-        assert forall|i: int| 0 <= i < to_publish.len() implies {
-            let (b, key) = #[trigger] to_publish[i];
-            &&& (b as int) < nb
-            &&& post_clear.blocks@[b as int].state == BlockState::Shared
-            &&& post_clear.blocks@[b as int].group == Some(g)
-            &&& post_clear.blocks@[b as int].key.is_some()
-            &&& post_clear.blocks@[b as int].key.unwrap().spec_view() == key.spec_view()
-            &&& post_clear.blocks@[b as int].val@ == pre_pub.blocks@[b as int].val@
-        } by {
-            let b = to_publish[i].0 as int;
-            assert(post_free.blocks@[b].val@.len() == bs);
-            assert(post_clear.blocks@[b].val@ =~= post_free.blocks@[b].val@);
-        };
-        assert forall|b: int| 0 <= b < nb
-            && (forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b)
-            && (forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b)
-        implies {
-            let ob = pre_pub.blocks@[b];
-            let pb = #[trigger] post_clear.blocks@[b];
-            &&& pb.state == ob.state
-            &&& pb.group == ob.group
-            &&& pb.key == ob.key
-            &&& pb.val@.len() == bs
-            &&& forall|j: int| 0 <= j < bs ==> {
-                if exists|c: int, k: int|
-                    0 <= c < nc && pre_pub.decls@[c].kind == Kind::Append
-                    && 0 <= k < ni
-                    && pre_pub.reqs@[r].tab@[c]@[k] == Some(b as usize)
-                    && ob.state == BlockState::Private
-                    && lo <= k * bs + j
-                    && k * bs + j < hi
-                {
-                    pb.val@[j].is_none()
-                } else {
-                    pb.val@[j] == ob.val@[j]
-                }
-            }
-        } by {
-            assert(post_free.blocks@[b] == pre_pub.blocks@[b]);
-        };
-    }
-
-    fn commit_finish_running_tail(
-        &mut self,
-        r: usize,
-        g: usize,
-        written: usize,
-        s_top: usize,
-        to_free: &Vec<usize>,
-        to_publish: &Vec<(usize, BlockKey)>,
-    )
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-            (g as int) < old(self).caps@.len(),
-            old(self).reqs@[r as int].state == RequestState::Running,
-            (written as int) >= spec_dev_n(old(self).reqs@[r as int]),
-            Self::spec_commit_tail_ready(*old(self), r as int, g, to_free@, to_publish@),
-            forall|i: int, j: int|
-                0 <= i < to_free@.len() && 0 <= j < to_free@.len() && i != j ==>
-                    to_free@[i] != to_free@[j],
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_publish@.len() && i != j ==>
-                    to_publish@[i].0 != to_publish@[j].0,
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_free@.len() ==>
-                    to_publish@[i].0 != to_free@[j],
-        ensures
-            final(self).wf(),
-            spec_same_config(*old(self), *final(self)),
-            final(self).ver == old(self).ver,
-            final(self).ever == old(self).ever,
-            final(self).reqs@ == old(self).reqs@,
-            Self::spec_commit_pub_free_clear_frame(
-                *old(self), *final(self), r as int, g, written as int, s_top as int, to_free@, to_publish@,
-            ),
-    {
-        proof {
-            reveal(Contexts::spec_commit_tail_ready);
-        }
-        self.commit_publish_and_free(g, to_free, to_publish);
-        let ghost post_free = *self;
-        self.commit_clear_tails(r, written, s_top);
-        proof {
-            Self::lemma_commit_pub_free_clear_pack(
-                *old(self), post_free, *self, r as int, g, written as int, s_top as int, to_free@, to_publish@,
-            );
-        }
-    }
-
-    proof fn lemma_commit_finish_running_pack(
-        old_m: Contexts,
-        pre_pub: Contexts,
-        post_clear: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            old_m.block_size >= 1,
-            spec_same_config(old_m, pre_pub),
-            spec_same_config(old_m, post_clear),
-            pre_pub.ver == old_m.ver && post_clear.ver == old_m.ver,
-            pre_pub.ever == old_m.ever && post_clear.ever == old_m.ever,
-            pre_pub.blocks@ == old_m.blocks@,
-            post_clear.reqs@ == pre_pub.reqs@,
-            pre_pub.reqs@.len() == old_m.reqs@.len(),
-            forall|rr: int| 0 <= rr < old_m.reqs@.len() && rr != r ==> pre_pub.reqs@[rr] == old_m.reqs@[rr],
-            pre_pub.reqs@[r].state == RequestState::Running,
-            pre_pub.reqs@[r].n as int == m,
-            pre_pub.reqs@[r].rec@ == r2,
-            pre_pub.reqs@[r].group == g,
-            pre_pub.reqs@[r].tab@ == new_tab,
-            pre_pub.reqs@[r].live@ == old_m.reqs@[r].live@,
-            pre_pub.reqs@[r].steps@ =~= rest,
-            Self::spec_commit_pub_free_clear_frame(pre_pub, post_clear, r, g, written, s_top, to_free, to_publish),
-        ensures
-            Self::spec_commit_finish_running_frame(
-                old_m, post_clear, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-    {
-        reveal(Contexts::spec_commit_pub_free_clear_frame);
-        reveal(Contexts::spec_commit_finish_running_frame);
-    }
-
-    fn commit_finish_running_step2(
-        &mut self,
-        old_m: Ghost<Contexts>,
-        r: usize,
-        g: usize,
-        m: usize,
-        written: usize,
-        s_top: usize,
-        r2_spec: Ghost<Seq<Token>>,
-        rest_spec: Ghost<Seq<Step>>,
-        new_tab_spec: Ghost<Seq<Vec<Option<usize>>>>,
-        to_free: &Vec<usize>,
-        to_publish: &Vec<(usize, BlockKey)>,
-    )
-        requires
-            old_m@.wf(),
-            old(self).wf(),
-            (r as int) < old_m@.reqs@.len(),
-            old_m@.reqs@[r as int].state == RequestState::Running,
-            g == old_m@.reqs@[r as int].group,
-            spec_same_config(old_m@, *old(self)),
-            old(self).ver == old_m@.ver,
-            old(self).ever == old_m@.ever,
-            old(self).blocks@ == old_m@.blocks@,
-            old(self).reqs@.len() == old_m@.reqs@.len(),
-            forall|rr: int| 0 <= rr < old_m@.reqs@.len() && rr != r as int ==>
-                old(self).reqs@[rr] == old_m@.reqs@[rr],
-            old(self).reqs@[r as int].state == RequestState::Running,
-            old(self).reqs@[r as int].n == m,
-            old(self).reqs@[r as int].rec@ == r2_spec@,
-            old(self).reqs@[r as int].group == g,
-            old(self).reqs@[r as int].tab@ == new_tab_spec@,
-            old(self).reqs@[r as int].live@ == old_m@.reqs@[r as int].live@,
-            old(self).reqs@[r as int].steps@ =~= rest_spec@,
-            (written as int) >= spec_dev_n(old(self).reqs@[r as int]),
-            Self::spec_commit_tail_ready(*old(self), r as int, g, to_free@, to_publish@),
-            forall|i: int, j: int|
-                0 <= i < to_free@.len() && 0 <= j < to_free@.len() && i != j ==>
-                    to_free@[i] != to_free@[j],
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_publish@.len() && i != j ==>
-                    to_publish@[i].0 != to_publish@[j].0,
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_free@.len() ==>
-                    to_publish@[i].0 != to_free@[j],
-        ensures
-            final(self).wf(),
-            spec_same_config(old_m@, *final(self)),
-            Self::spec_commit_finish_running_frame(
-                old_m@, *final(self), r as int, g, m as int, r2_spec@, rest_spec@,
-                written as int, s_top as int, new_tab_spec@, to_free@, to_publish@,
-            ),
-            final(self).reqs@.len() == old_m@.reqs@.len(),
-            final(self).reqs@[r as int].state == RequestState::Running,
-            final(self).reqs@[r as int].n == m,
-            final(self).reqs@[r as int].rec@ == r2_spec@,
-            final(self).reqs@[r as int].steps@ =~= rest_spec@,
-            forall|r2_idx: int| 0 <= r2_idx < old_m@.reqs@.len() && r2_idx != r as int ==>
-                final(self).reqs@[r2_idx] == old_m@.reqs@[r2_idx],
-    {
-        self.commit_finish_running_tail(r, g, written, s_top, to_free, to_publish);
-        proof {
-            Self::lemma_commit_finish_running_pack(
-                old_m@, *old(self), *self,
-                r as int, g, m as int, r2_spec@, rest_spec@,
-                written as int, s_top as int, new_tab_spec@, to_free@, to_publish@,
-            );
-        }
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(20)]
-    fn commit_finish_running(
-        &mut self,
-        r: usize,
-        g: usize,
-        m: usize,
-        reserved: usize,
-        written: usize,
-        s_top: usize,
-        r2: Vec<Token>,
-        boundary: usize,
-        take_snaps: &Vec<bool>,
-        snap_blocks: &Vec<Option<usize>>,
-        new_tab: Vec<Vec<Option<usize>>>,
-        to_free: &Vec<usize>,
-        to_publish: &Vec<(usize, BlockKey)>,
-    )
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-            old(self).reqs@[r as int].state == RequestState::Running,
-            g == old(self).reqs@[r as int].group,
-            old(self).reqs@[r as int].steps@.len() >= 1,
-            old(self).reqs@[r as int].steps@[0].forwarded,
-            m == old(self).reqs@[r as int].steps@[0].committed_pos,
-            s_top == old(self).reqs@[r as int].steps@[0].top,
-            r2@ == old(self).reqs@[r as int].steps@[0].out@,
-            (reserved as int) == (m as int) + (spec_sum_bounds(
-                old(self).reqs@[r as int].steps@.subrange(1, old(self).reqs@[r as int].steps@.len() as int),
-            ) as int),
-            (written as int) >= spec_dev_n(old(self).reqs@[r as int]),
-            (m as int) < r2@.len() < old(self).max_len as int,
-            take_snaps@.len() == old(self).decls@.len(),
-            snap_blocks@.len() == old(self).decls@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() ==> match #[trigger] snap_blocks@[c] {
-                Some(b) => {
-                    &&& take_snaps@[c]
-                    &&& old(self).decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < old(self).blocks@.len()
-                    &&& old(self).blocks@[b as int].state == BlockState::Shared
-                    &&& old(self).blocks@[b as int].group == Some(g)
-                }
-                None => !take_snaps@[c],
-            },
-            new_tab@.len() == old(self).decls@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() ==>
-                (#[trigger] new_tab@[c])@.len() == old(self).num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old(self).decls@.len()
-                && old(self).decls@[c].kind == Kind::Append
-                && 0 <= k < old(self).num_indices as int ==>
-                old(self).commit_append_cell_post(r as int, c, k, m as int, reserved as int, r2@, #[trigger] new_tab@[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < old(self).decls@.len()
-                && old(self).decls@[c].kind == Kind::Overwrite
-                && 0 <= k < old(self).num_indices as int ==>
-                (#[trigger] new_tab@[c]@[k]) == (
-                    if take_snaps@[c] && (k + 1) * (old(self).block_size as int) == boundary as int {
-                        snap_blocks@[c]
-                    } else {
-                        old(self).reqs@[r as int].tab@[c]@[k]
-                    }
-                ),
-            forall|i: int| 0 <= i < to_free@.len() ==> {
-                let b = (#[trigger] to_free@[i]) as int;
-                &&& 0 <= b < old(self).blocks@.len()
-                &&& old(self).blocks@[b].state == BlockState::Private
-                &&& old(self).spec_holds(r as int, b)
-                &&& !old(self).spec_holds_live(r as int, b)
-                &&& forall|cc: int, kk: int|
-                    0 <= cc < old(self).decls@.len() && 0 <= kk < old(self).num_indices as int ==>
-                        new_tab@[cc]@[kk] != Some(b as usize)
-            },
-            forall|i: int, j: int|
-                0 <= i < to_free@.len() && 0 <= j < to_free@.len() && i != j ==>
-                    to_free@[i] != to_free@[j],
-            forall|i: int| 0 <= i < to_publish@.len() ==> {
-                let (b, key) = #[trigger] to_publish@[i];
-                Self::spec_commit_pub_item_pre(*old(self), r as int, g, m as int, b, key)
-            },
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_publish@.len() && i != j ==>
-                    to_publish@[i].0 != to_publish@[j].0,
-            forall|i: int, j: int|
-                0 <= i < to_publish@.len() && 0 <= j < to_free@.len() ==>
-                    to_publish@[i].0 != to_free@[j],
-        ensures
-            final(self).wf(),
-            spec_same_config(*old(self), *final(self)),
-            Self::spec_commit_finish_running_frame(
-                *old(self), *final(self), r as int, g, m as int, r2@,
-                old(self).reqs@[r as int].steps@.subrange(1, old(self).reqs@[r as int].steps@.len() as int),
-                written as int, s_top as int, new_tab@, to_free@, to_publish@,
-            ),
-            final(self).reqs@.len() == old(self).reqs@.len(),
-            final(self).reqs@[r as int].state == RequestState::Running,
-            final(self).reqs@[r as int].n == m,
-            final(self).reqs@[r as int].rec@ == r2@,
-            final(self).reqs@[r as int].steps@ =~= old(self).reqs@[r as int].steps@.subrange(
-                1, old(self).reqs@[r as int].steps@.len() as int,
-            ),
-            forall|r2_idx: int| 0 <= r2_idx < old(self).reqs@.len() && r2_idx != r as int ==>
-                final(self).reqs@[r2_idx] == old(self).reqs@[r2_idx],
-    {
-        let ghost old_m = *self;
-        let ghost r2_spec = r2@;
-        let ghost rest_spec = old_m.reqs@[r as int].steps@.subrange(
-            1, old_m.reqs@[r as int].steps@.len() as int,
-        );
-        let ghost new_tab_spec = new_tab@;
-        self.commit_install_running(
-            r, m, reserved, r2, boundary, take_snaps, snap_blocks, new_tab, to_free, to_publish,
-        );
-        self.commit_finish_running_step2(
-            Ghost(old_m), r, g, m, written, s_top, Ghost(r2_spec), Ghost(rest_spec),
-            Ghost(new_tab_spec), to_free, to_publish,
-        );
-    }
-
-    fn build_snap_mask(&self, boundary: usize, snapshots: &Vec<usize>) -> (res: Option<Vec<bool>>)
-        requires
-            self.wf(),
-        ensures
-            match res {
-                None => true,
                 Some(mask) => {
                     &&& mask@.len() == self.decls@.len()
-                    &&& forall|cc: int| 0 <= cc < self.decls@.len() && mask@[cc] ==>
-                        self.decls@[cc].kind == Kind::Overwrite && boundary > 0
-                }
+                    &&& forall|c: int| 0 <= c < mask@.len() ==> (#[trigger] mask@[c] <==> (
+                        self.decls@[c].kind == Kind::Overwrite && snapshots@.contains(c as usize) && boundary > 0))
+                },
+                None => true,
             },
     {
-        if !snapshots.is_empty() && boundary == 0 {
+        if snapshots.len() > 0 && boundary == 0 {
             return None;
         }
+
         let nc = self.decls.len();
         let mut mask: Vec<bool> = Vec::new();
         let mut c: usize = 0;
@@ -4803,2529 +810,1455 @@ impl Contexts {
                 0 <= c <= nc,
                 nc == self.decls@.len(),
                 mask@.len() == c as int,
-                forall|cc: int| 0 <= cc < c as int ==> !mask@[cc],
+                forall|cc: int| 0 <= cc < c as int ==> !(#[trigger] mask@[cc]),
             decreases nc - c,
         {
             mask.push(false);
             c = c + 1;
         }
-        let sn = snapshots.len();
+
+        // Each listed context is overwritten; the flags are the contexts listed so far.
+        let len = snapshots.len();
         let mut i: usize = 0;
-        while i < sn
+        while i < len
             invariant
-                0 <= i <= sn,
-                sn == snapshots@.len(),
+                0 <= i <= len,
+                len == snapshots@.len(),
                 nc == self.decls@.len(),
                 mask@.len() == nc as int,
-                sn > 0 ==> boundary > 0,
-                forall|cc: int| 0 <= cc < nc as int && mask@[cc] ==>
-                    self.decls@[cc].kind == Kind::Overwrite && boundary > 0,
-            decreases sn - i,
+                len > 0 ==> boundary > 0,
+                forall|j: int| 0 <= j < i as int ==> {
+                    &&& (#[trigger] snapshots@[j] as int) < nc as int
+                    &&& self.decls@[snapshots@[j] as int].kind == Kind::Overwrite
+                },
+                forall|cc: int| 0 <= cc < nc as int ==>
+                    (#[trigger] mask@[cc] <==> snapshots@.subrange(0, i as int).contains(cc as usize)),
+            decreases len - i,
         {
             let ctx = snapshots[i];
             if ctx >= nc || !matches!(self.decls[ctx].kind, Kind::Overwrite) {
                 return None;
             }
             mask.set(ctx, true);
+            proof {
+                let before = snapshots@.subrange(0, i as int);
+                let after = snapshots@.subrange(0, i as int + 1);
+                assert(after =~= before.push(ctx));
+                assert forall|cc: int| 0 <= cc < nc as int implies
+                    (#[trigger] mask@[cc] <==> after.contains(cc as usize))
+                by {
+                    if after.contains(cc as usize) && cc as usize != ctx {
+                        let j = choose|j: int| 0 <= j < after.len() && after[j] == cc as usize;
+                        assert(before[j] == cc as usize);
+                    }
+                    if before.contains(cc as usize) {
+                        let j = choose|j: int| 0 <= j < before.len() && before[j] == cc as usize;
+                        assert(after[j] == cc as usize);
+                    }
+                    if cc as usize == ctx {
+                        assert(after[i as int] == ctx);
+                    }
+                };
+            }
             i = i + 1;
+        }
+        proof {
+            assert(snapshots@.subrange(0, len as int) =~= snapshots@);
+            assert forall|c: int| 0 <= c < mask@.len() implies (#[trigger] mask@[c] <==> (
+                self.decls@[c].kind == Kind::Overwrite && snapshots@.contains(c as usize) && boundary > 0))
+            by {
+                if snapshots@.contains(c as usize) {
+                    let j = choose|j: int| 0 <= j < snapshots@.len() && snapshots@[j] == c as usize;
+                    assert(snapshots@[j] as int == c);
+                }
+            };
         }
         Some(mask)
     }
 
-    proof fn lemma_commit_snaps_frame_ever_eq(
-        old_m: Contexts,
-        post_ever: Contexts,
-        mid_snaps: Contexts,
-        g: usize,
-        inp: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-    )
+    /// Lands the oldest step of running request `r` (`Contexts.tla` `Commit(r)`): the step
+    /// crossed `boundary` (`commit_boundary`) and `mask` flags the contexts that take a
+    /// snapshot there.
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(80)]
+    fn land(&mut self, r: usize, boundary: usize, mask: &Vec<bool>, snaps: Ghost<Seq<usize>>)
         requires
-            post_ever.blocks@ == old_m.blocks@,
-            post_ever.decls@ == old_m.decls@,
-            post_ever.ver == old_m.ver,
-            post_ever.block_size == old_m.block_size,
-            Self::spec_commit_snaps_frame(post_ever, mid_snaps, g, inp, boundary, take_snaps),
+            old(self).wf(),
+            commit_landing(*old(self), r as int),
+            boundary as int == commit_boundary(*old(self), old(self).reqs@[r as int]),
+            mask@.len() == old(self).decls@.len(),
+            forall|c: int| 0 <= c < mask@.len() ==>
+                (#[trigger] mask@[c] == commit_snap(*old(self), old(self).reqs@[r as int], snaps@, c)),
         ensures
-            Self::spec_commit_snaps_frame(old_m, mid_snaps, g, inp, boundary, take_snaps),
+            final(self).wf(),
+            spec_commit(*old(self), *final(self), r, snaps@),
     {
-        reveal(Contexts::spec_commit_snaps_frame);
-        assert forall|k: SpecKey| old_m.has_shared_key(g, k) == post_ever.has_shared_key(g, k) by {
-            if old_m.has_shared_key(g, k) {
-                let sb = choose|sb: int| 0 <= sb < old_m.blocks@.len()
-                    && old_m.blocks@[sb].state == BlockState::Shared
-                    && old_m.blocks@[sb].group == Some(g)
-                    && old_m.blocks@[sb].key.is_some()
-                    && old_m.blocks@[sb].key.unwrap().spec_view() == k;
-                assert(post_ever.blocks@[sb] == old_m.blocks@[sb]);
-            }
-            if post_ever.has_shared_key(g, k) {
-                let sb = choose|sb: int| 0 <= sb < post_ever.blocks@.len()
-                    && post_ever.blocks@[sb].state == BlockState::Shared
-                    && post_ever.blocks@[sb].group == Some(g)
-                    && post_ever.blocks@[sb].key.is_some()
-                    && post_ever.blocks@[sb].key.unwrap().spec_view() == k;
-                assert(old_m.blocks@[sb] == post_ever.blocks@[sb]);
-            }
-        };
-    }
-
-    proof fn lemma_commit_snaps_preserves_append_keys(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            spec_same_config(old_m, mid_snaps),
-            mid_snaps.ver == old_m.ver,
-            mid_snaps.reqs@ == old_m.reqs@,
-            g == old_m.reqs@[r].group,
-            Self::spec_commit_snaps_frame(old_m, mid_snaps, g, r2, boundary, take_snaps),
-        ensures
-            forall|b: int| 0 <= b < old_m.blocks@.len() ==> (
-                (mid_snaps.blocks@[b].state == BlockState::Private
-                    <==> old_m.blocks@[b].state == BlockState::Private)
-                && (old_m.blocks@[b].state == BlockState::Private ==>
-                    mid_snaps.blocks@[b] == old_m.blocks@[b])
-            ),
-            forall|kv: SpecKey| kv.form != KeyForm::Snapshot ==> (
-                mid_snaps.has_shared_key(g, kv) == old_m.has_shared_key(g, kv)
-            ),
-            forall|sb: usize, kv: SpecKey| kv.form != KeyForm::Snapshot ==> (
-                spec_shared_matches(mid_snaps, g, sb, kv) == spec_shared_matches(old_m, g, sb, kv)
-            ),
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int ==> (
-                    spec_commit_dropped(mid_snaps, r, c, k, m, reserved)
-                        == spec_commit_dropped(old_m, r, c, k, m, reserved)
-                    && spec_commit_full(mid_snaps, r, c, k, m) == spec_commit_full(old_m, r, c, k, m)
-                    && spec_commit_dup(mid_snaps, r, c, k, m, r2) == spec_commit_dup(old_m, r, c, k, m, r2)
-                ),
-    {
-        reveal(Contexts::spec_commit_snaps_frame);
-        let nb = old_m.blocks@.len() as int;
-        assert(old_m.spec_blocks() == old_m.blocks@);
-        assert(mid_snaps.spec_blocks() == mid_snaps.blocks@);
-        assert(old_m.spec_reqs() == old_m.reqs@);
-        assert(mid_snaps.spec_reqs() == mid_snaps.reqs@);
-        assert(old_m.spec_decls() == old_m.decls@);
-        assert(mid_snaps.spec_decls() == mid_snaps.decls@);
-
-        assert forall|b: int| 0 <= b < nb implies (
-            (mid_snaps.blocks@[b].state == BlockState::Private
-                <==> old_m.blocks@[b].state == BlockState::Private)
-            && (old_m.blocks@[b].state == BlockState::Private ==>
-                mid_snaps.blocks@[b] == old_m.blocks@[b])
-        ) by {
-            if old_m.blocks@[b].state != BlockState::Free {
-                assert(mid_snaps.blocks@[b] == old_m.blocks@[b]);
-            } else if mid_snaps.blocks@[b] != old_m.blocks@[b] {
-                assert(mid_snaps.blocks@[b].state == BlockState::Shared);
-            }
-        };
-
-        assert forall|sb: usize, kv: SpecKey| kv.form != KeyForm::Snapshot implies (
-            spec_shared_matches(mid_snaps, g, sb, kv) == spec_shared_matches(old_m, g, sb, kv)
-        ) by {
-            if (sb as int) < nb {
-                if old_m.blocks@[sb as int].state != BlockState::Free {
-                    assert(mid_snaps.blocks@[sb as int] == old_m.blocks@[sb as int]);
-                } else if mid_snaps.blocks@[sb as int] != old_m.blocks@[sb as int] {
-                    let c = choose|c: int|
-                        0 <= c < old_m.decls@.len()
-                        && take_snaps[c]
-                        && !old_m.has_shared_key(g, snap_key_spec(old_m.ver as nat, c as nat, r2, boundary))
-                        && mid_snaps.blocks@[sb as int].state == BlockState::Shared
-                        && mid_snaps.blocks@[sb as int].group == Some(g)
-                        && mid_snaps.blocks@[sb as int].key.is_some()
-                        && mid_snaps.blocks@[sb as int].key.unwrap().spec_view()
-                            == snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)
-                        && mid_snaps.blocks@[sb as int].val@
-                            =~= key_content(snap_key_spec(old_m.ver as nat, c as nat, r2, boundary), old_m.block_size as nat);
-                    assert(mid_snaps.blocks@[sb as int].key.unwrap().spec_view().form == KeyForm::Snapshot);
-                    assert(mid_snaps.blocks@[sb as int].key.unwrap().spec_view() != kv);
-                }
-            }
-        };
-
-        assert forall|kv: SpecKey| kv.form != KeyForm::Snapshot implies (
-            mid_snaps.has_shared_key(g, kv) == old_m.has_shared_key(g, kv)
-        ) by {
-            if old_m.has_shared_key(g, kv) {
-                let sb = choose|sb: int| 0 <= sb < nb
-                    && old_m.blocks@[sb].state == BlockState::Shared
-                    && old_m.blocks@[sb].group == Some(g)
-                    && old_m.blocks@[sb].key.is_some()
-                    && old_m.blocks@[sb].key.unwrap().spec_view() == kv;
-                assert(mid_snaps.blocks@[sb] == old_m.blocks@[sb]);
-                assert(mid_snaps.has_shared_key(g, kv));
-            }
-            if mid_snaps.has_shared_key(g, kv) {
-                let sb = choose|sb: int| 0 <= sb < nb
-                    && mid_snaps.blocks@[sb].state == BlockState::Shared
-                    && mid_snaps.blocks@[sb].group == Some(g)
-                    && mid_snaps.blocks@[sb].key.is_some()
-                    && mid_snaps.blocks@[sb].key.unwrap().spec_view() == kv;
-                if old_m.blocks@[sb].state != BlockState::Free {
-                    assert(mid_snaps.blocks@[sb] == old_m.blocks@[sb]);
-                    assert(old_m.has_shared_key(g, kv));
-                } else {
-                    assert(mid_snaps.blocks@[sb] != old_m.blocks@[sb]);
-                    let c = choose|c: int|
-                        0 <= c < old_m.decls@.len()
-                        && take_snaps[c]
-                        && !old_m.has_shared_key(g, snap_key_spec(old_m.ver as nat, c as nat, r2, boundary))
-                        && mid_snaps.blocks@[sb].state == BlockState::Shared
-                        && mid_snaps.blocks@[sb].group == Some(g)
-                        && mid_snaps.blocks@[sb].key.is_some()
-                        && mid_snaps.blocks@[sb].key.unwrap().spec_view()
-                            == snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)
-                        && mid_snaps.blocks@[sb].val@
-                            =~= key_content(snap_key_spec(old_m.ver as nat, c as nat, r2, boundary), old_m.block_size as nat);
-                    assert(mid_snaps.blocks@[sb].key.unwrap().spec_view().form == KeyForm::Snapshot);
-                    assert(false);
-                }
-            }
-        };
-
-        assert forall|c: int, k: int|
-            0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-        implies (
-            spec_commit_dropped(mid_snaps, r, c, k, m, reserved)
-                == spec_commit_dropped(old_m, r, c, k, m, reserved)
-            && spec_commit_full(mid_snaps, r, c, k, m) == spec_commit_full(old_m, r, c, k, m)
-            && spec_commit_dup(mid_snaps, r, c, k, m, r2) == spec_commit_dup(old_m, r, c, k, m, r2)
-        ) by {
-            let kv = block_key_spec(
-                old_m.ver as nat,
-                c as nat,
-                old_m.decls@[c].by_content,
-                r2,
-                k,
-                old_m.block_size as int,
-            );
-            assert(kv.form != KeyForm::Snapshot);
-            assert(mid_snaps.has_shared_key(g, kv) == old_m.has_shared_key(g, kv));
-        };
-    }
-
-    proof fn lemma_commit_priv_facts(old_m: Contexts, mid_snaps: Contexts, r: int)
-        requires
-            old_m.wf(),
-            mid_snaps.wf(),
-            0 <= r < old_m.reqs@.len(),
-            mid_snaps.reqs@ == old_m.reqs@,
-            mid_snaps.decls@ == old_m.decls@,
-            mid_snaps.num_indices == old_m.num_indices,
-        ensures
-            old_m.reqs@[r].tab@.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==>
-                (#[trigger] old_m.reqs@[r].tab@[c])@.len() == old_m.num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some() ==>
-                (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len(),
-            forall|b: int| 0 <= b < old_m.blocks@.len() ==>
-                old_m.blocks@[b].val@.len() == old_m.block_size as int,
-            forall|b: int| 0 <= b < mid_snaps.blocks@.len() && mid_snaps.spec_holds_live(r, b) ==>
-                mid_snaps.blocks@[b].state == BlockState::Private,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some()
-                && (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r].tab@[c]@[k].unwrap() as int].state == BlockState::Private ==>
-                old_m.decls@[c].kind == Kind::Append,
-            forall|c: int|
-                0 <= c < old_m.decls@.len() && (#[trigger] old_m.reqs@[r].live@[c]).is_some() ==>
-                old_m.decls@[c].kind == Kind::Overwrite,
-            forall|c1: int, k1: int, c2: int, k2: int|
-                0 <= c1 < old_m.decls@.len() && 0 <= k1 < old_m.num_indices as int
-                && 0 <= c2 < old_m.decls@.len() && 0 <= k2 < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c1]@[k1]).is_some()
-                && (#[trigger] old_m.reqs@[r].tab@[c2]@[k2]) == old_m.reqs@[r].tab@[c1]@[k1]
-                && (old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int].state == BlockState::Private ==>
-                c1 == c2 && k1 == k2,
-    {
-        reveal(Contexts::priv_unique);
-        assert forall|c: int, k: int|
-            0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-            && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some()
-        implies (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len() by {
-            old_m.lemma_tab_entry_valid(r, c, k);
-        };
-        assert forall|b: int| 0 <= b < mid_snaps.blocks@.len() && mid_snaps.spec_holds_live(r, b) implies
-            mid_snaps.blocks@[b].state == BlockState::Private
-        by {
-            let c = choose|c: int| 0 <= c < mid_snaps.decls@.len()
-                && mid_snaps.reqs@[r].live@[c] == Some(b as usize);
-            assert(mid_snaps.reqs@[r].live@[c] == Some(b as usize));
-        };
-        assert forall|c1: int, k1: int, c2: int, k2: int|
-            0 <= c1 < old_m.decls@.len() && 0 <= k1 < old_m.num_indices as int
-            && 0 <= c2 < old_m.decls@.len() && 0 <= k2 < old_m.num_indices as int
-            && (#[trigger] old_m.reqs@[r].tab@[c1]@[k1]).is_some()
-            && (#[trigger] old_m.reqs@[r].tab@[c2]@[k2]) == old_m.reqs@[r].tab@[c1]@[k1]
-            && (old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int) < old_m.blocks@.len()
-            && old_m.blocks@[old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int].state == BlockState::Private
-        implies c1 == c2 && k1 == k2 by {
-            let b = old_m.reqs@[r].tab@[c1]@[k1].unwrap();
-            assert(old_m.reqs@[r].tab@[c1]@[k1] == Some(b));
-            assert(old_m.reqs@[r].tab@[c2]@[k2] == Some(b));
-        };
-    }
-
-    proof fn lemma_commit_alloc_subset(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            Self::spec_commit_snaps_frame(old_m, mid_snaps, g, r2, boundary, take_snaps),
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let b = (#[trigger] to_free[i]) as int;
-                0 <= b < mid_snaps.blocks@.len() && mid_snaps.blocks@[b].state == BlockState::Private
-            },
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let b = (#[trigger] to_publish[i]).0 as int;
-                0 <= b < mid_snaps.blocks@.len() && mid_snaps.blocks@[b].state == BlockState::Private
-            },
-        ensures
-            forall|b: int| 0 <= b < old_m.blocks@.len() && old_m.blocks@[b].state != BlockState::Free ==> (
-                mid_snaps.blocks@[b].state != BlockState::Free
-                && mid_snaps.blocks@[b].group == old_m.blocks@[b].group
-            ),
-            forall|b: int| 0 <= b < old_m.blocks@.len()
-                && old_m.blocks@[b].state == BlockState::Free
-                && post.blocks@[b].state != BlockState::Free ==> (
-                mid_snaps.blocks@[b].state != BlockState::Free
-                && mid_snaps.blocks@[b].group == Some(g)
-            ),
-    {
-        reveal(Contexts::spec_commit_snaps_frame);
-        reveal(Contexts::spec_commit_finish_done_frame);
-        reveal(Contexts::spec_commit_finish_running_frame);
-        let nb = old_m.blocks@.len() as int;
-        assert forall|b: int| 0 <= b < nb
-            && old_m.blocks@[b].state == BlockState::Free
-            && post.blocks@[b].state != BlockState::Free
-        implies (
-            mid_snaps.blocks@[b].state != BlockState::Free
-            && mid_snaps.blocks@[b].group == Some(g)
-        ) by {
-            if mid_snaps.blocks@[b].state == BlockState::Free {
-                assert(forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b);
-                assert(forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b);
-                assert(post.blocks@[b].state == BlockState::Free);
-            } else {
-                assert(mid_snaps.blocks@[b] != old_m.blocks@[b]);
-            }
-        };
-    }
-
-    proof fn lemma_commit_block_free(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        b: int,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            0 <= b < old_m.blocks@.len(),
-            old_m.blocks@.len() <= usize::MAX as int,
-            old_m.block_size >= 1,
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.ver == old_m.ver,
-            old_m.blocks@[b].state == BlockState::Free,
-            old_m.blocks@[b].val@.len() == old_m.block_size as int,
-            Self::spec_commit_snaps_frame(old_m, mid_snaps, g, r2, boundary, take_snaps),
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let bb = (#[trigger] to_free[i]) as int;
-                0 <= bb < mid_snaps.blocks@.len() && mid_snaps.blocks@[bb].state == BlockState::Private
-            },
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let bb = (#[trigger] to_publish[i]).0 as int;
-                0 <= bb < mid_snaps.blocks@.len() && mid_snaps.blocks@[bb].state == BlockState::Private
-            },
-            mid_snaps.blocks@[b].state != BlockState::Private,
-        ensures
-            ({
-                let nc = old_m.decls@.len() as int;
-                let bs = old_m.block_size as int;
-                let ob = old_m.spec_blocks()[b];
-                let pb = post.spec_blocks()[b];
-                if pb.spec_state() == BlockState::Free {
-                    pb == ob
-                } else {
-                    exists|c: int|
-                        0 <= c < nc
-                        && take_snaps[c]
-                        && !old_m.has_shared_key(
-                            g,
-                            snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                        )
-                        && spec_shared_matches(
-                            post,
-                            g,
-                            b as usize,
-                            snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                        )
-                        && pb.spec_val() =~= key_content(
-                            snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                            bs as nat,
-                        )
-                }
-            }),
-    {
-        reveal(Contexts::spec_commit_snaps_frame);
-        reveal(Contexts::spec_commit_finish_done_frame);
-        reveal(Contexts::spec_commit_finish_running_frame);
-        let nc = old_m.decls@.len() as int;
-        let bs = old_m.block_size as int;
-        let ob = old_m.blocks@[b];
-        let mb = mid_snaps.blocks@[b];
-        let pb = post.blocks@[b];
-        assert(old_m.spec_blocks()[b] == ob && post.spec_blocks()[b] == pb);
-        assert((b as usize) as int == b);
-        assert(forall|i: int| 0 <= i < to_free.len() ==> to_free[i] as int != b);
-        assert(forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 as int != b);
-        if mb == ob {
-            assert(mb.val@.len() == bs);
-        } else {
-            let c0 = choose|c: int|
-                0 <= c < nc
-                && take_snaps[c]
-                && !old_m.has_shared_key(g, snap_key_spec(old_m.ver as nat, c as nat, r2, boundary))
-                && mb.state == BlockState::Shared
-                && mb.group == Some(g)
-                && mb.key.is_some()
-                && mb.key.unwrap().spec_view() == snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)
-                && mb.val@ =~= key_content(snap_key_spec(old_m.ver as nat, c as nat, r2, boundary), bs as nat);
-            assert(mb.val@.len() == bs);
+        let ghost pre = *self;
+        let ghost p = self.reqs@[r as int];
+        proof {
+            lemma_landing(pre, r as int);
         }
+        let b = self.block_size;
+        let ver = self.ver;
+        let nc = self.decls.len();
+        let ni = self.num_indices;
+
+        // Take the request out of its slot; it goes back once it landed.
+        let mut req = Request {
+            state: RequestState::Free,
+            rec: Vec::new(),
+            n: 0,
+            group: 0,
+            chain: Vec::new(),
+            tab: Vec::new(),
+            live: Vec::new(),
+            steps: Vec::new(),
+            pval: Ghost(Seq::empty()),
+            lval: Ghost(Seq::empty()),
+        };
+        self.reqs.set_and_swap(r, &mut req);
+        proof {
+            assert(req == p);
+        }
+
+        // The step leaves the record `rec ++ out` (`r2`); the chain values extend over it.
+        let mut landed = req.steps.remove(0);
+        let ghost r2 = landed.record@;
+        let kept = landed.committed_pos;
+        let n = req.n;
+        req.rec.append(&mut landed.out);
+        proof {
+            assert(p.steps@.remove(0) =~= commit_rest(p));
+            assert(req.rec@ =~= r2);
+            let bi = b as int;
+            let lq = (p.rec@.len() as int) / bi;
+            lemma_div_is_ordered(p.rec@.len() as int, r2.len() as int, bi);
+            lemma_div_floor(p.rec@.len() as int, bi);
+            assert forall|k: int| 0 <= k < req.chain@.len() implies
+                (#[trigger] req.chain@[k]).0@ == spec_chain(req.rec@, k as nat, b as nat)
+            by {
+                assert(k * bi <= p.rec@.len()) by (nonlinear_arith)
+                    requires 0 <= k, k <= lq, lq * bi <= p.rec@.len(), bi >= 1;
+                assert(((k as nat) * (b as nat)) as int == k * bi);
+                assert(req.rec@.subrange(0, k * bi) =~= p.rec@.subrange(0, k * bi));
+                lemma_chain_prefix(p.rec@, req.rec@, k as nat, b as nat);
+            };
+        }
+        keys::extend_chain(&mut req.chain, req.rec.as_slice(), b);
+
+        // The positions the steps still in flight reserve past the landing one.
+        let rest_bound = Self::sum_bounds(&req.steps, Ghost(pre.max_len as nat));
+        let rest_len = req.steps.len();
+        let upper = n + landed.bound + rest_bound;
+        let done = req.rec.len() >= self.max_len;
+
+        // Take the group's catalogue out of its slot; it goes back once every cell is walked.
+        let g = req.group;
+        let mut map: DenseMap<Key, Shared> = DenseMap::new();
+        self.shared.set_and_swap(g, &mut map);
+        proof {
+            lemma_map_at_start(pre, p, snaps@);
+        }
+
+        let mut published: Vec<(usize, usize, BlockKey)> = Vec::new();
+        let mut mapped: Vec<(usize, usize, Key)> = Vec::new();
+        let mut released: Vec<(usize, usize)> = Vec::new();
+        let ghost mid = *self;
+        let mut c: usize = 0;
+        while c < nc
+            invariant
+                pre.state_wf(),
+                commit_landing(pre, r as int),
+                p == pre.reqs@[r as int],
+                *self == mid,
+                mid.decls@ == pre.decls@,
+                0 <= c <= nc,
+                nc == pre.decls@.len(),
+                ni == pre.num_indices,
+                b == pre.block_size,
+                ver == pre.ver,
+                kept == p.steps@[0].committed_pos,
+                n == p.n,
+                upper as int == spec_upper(p),
+                rest_bound as int == spec_sum_bounds(commit_rest(p)),
+                rest_len as int == commit_rest(p).len(),
+                boundary as int == commit_boundary(pre, p),
+                mask@.len() == nc,
+                forall|cc: int| 0 <= cc < mask@.len() ==> (#[trigger] mask@[cc] == commit_snap(pre, p, snaps@, cc)),
+                r2 == p.steps@[0].record@,
+                req.rec@ == r2,
+                req.chain@.len() == (r2.len() as int) / (b as int) + 1,
+                forall|j: int| 0 <= j < req.chain@.len() ==> (#[trigger] req.chain@[j]).0@ == spec_chain(r2, j as nat, b as nat),
+                req.tab@.len() == nc,
+                forall|cc: int| 0 <= cc < nc ==> (#[trigger] req.tab@[cc])@.len() == ni,
+                forall|cc: int, k: int| 0 <= cc < c && 0 <= k < ni ==>
+                    commit_cell(pre, p, snaps@, cc, k, #[trigger] req.tab@[cc]@[k]),
+                forall|cc: int| c <= cc < nc ==> (#[trigger] req.tab@[cc])@ == p.tab@[cc]@,
+                req.state == p.state,
+                req.n == p.n,
+                req.group == p.group,
+                req.steps@ == commit_rest(p),
+                req.live@ == p.live@,
+                req.pval@ == p.pval@,
+                req.lval@ == p.lval@,
+                g == p.group,
+                map.wf(),
+                commit_map_at(pre, p, snaps@, map.map_view(), c as int, 0),
+            decreases nc - c,
+        {
+            let decl = &self.decls[c];
+            if matches!(decl.kind, Kind::Append) {
+                let mut row: Vec<Cell> = Vec::new();
+                req.tab.set_and_swap(c, &mut row);
+                Self::land_row(
+                    decl,
+                    c,
+                    &mut row,
+                    &mut map,
+                    &req.rec,
+                    &req.chain,
+                    ver,
+                    b,
+                    n,
+                    upper,
+                    kept,
+                    rest_bound,
+                    rest_len,
+                    &mut published,
+                    &mut mapped,
+                    &mut released,
+                    Ghost(pre),
+                    Ghost(r as int),
+                    snaps,
+                );
+                req.tab.set_and_swap(c, &mut row);
+            } else if mask[c] {
+                let mut row: Vec<Cell> = Vec::new();
+                req.tab.set_and_swap(c, &mut row);
+                Self::land_snapshot(
+                    c,
+                    &mut row,
+                    &mut map,
+                    &req.rec,
+                    &req.chain,
+                    ver,
+                    b,
+                    boundary,
+                    &mut published,
+                    &mut mapped,
+                    Ghost(pre),
+                    Ghost(r as int),
+                    snaps,
+                );
+                req.tab.set_and_swap(c, &mut row);
+            } else {
+                // An overwritten context that takes no snapshot keeps its cells.
+                proof {
+                    assert forall|k: int| 0 <= k < ni implies
+                        commit_cell(pre, p, snaps@, c as int, k, #[trigger] req.tab@[c as int]@[k]) by {};
+                    lemma_map_at_advance(pre, p, snaps@, map.map_view(), c as int, 0, c as int + 1, 0);
+                }
+            }
+            proof {
+                assert forall|cc: int, k: int| 0 <= cc < c + 1 && 0 <= k < ni implies
+                    commit_cell(pre, p, snaps@, cc, k, #[trigger] req.tab@[cc]@[k]) by {};
+            }
+            c = c + 1;
+        }
+
+        self.shared.set_and_swap(g, &mut map);
+
         if done {
-            assert(pb == mb);
+            // The request reached its length: it ends, and the steps behind it go.
+            req.state = RequestState::Done;
+            req.n = 0;
+            req.steps = Vec::new();
+            self.reqs.set_and_swap(r, &mut req);
+            let mut gone = self.release_cells(r);
+            released.append(&mut gone);
         } else {
-            assert(pb.state == mb.state && pb.group == mb.group && pb.key == mb.key);
-            assert(pb.val@ =~= mb.val@);
-            assert(pb.val =~= mb.val);
-            assert(pb == mb);
+            req.n = kept;
+            req.pval = Ghost(commit_pval(pre, p, req.tab@));
+            self.reqs.set_and_swap(r, &mut req);
         }
-        if pb.state == BlockState::Free {
-            if mb != ob {
-                assert(mb.state == BlockState::Shared);
-                assert(false);
-            }
-            assert(pb == ob);
-        } else {
-            assert(mb != ob);
-            let c = choose|c: int|
-                0 <= c < nc
-                && take_snaps[c]
-                && !old_m.has_shared_key(g, snap_key_spec(old_m.ver as nat, c as nat, r2, boundary))
-                && mb.state == BlockState::Shared
-                && mb.group == Some(g)
-                && mb.key.is_some()
-                && mb.key.unwrap().spec_view() == snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)
-                && mb.val@ =~= key_content(snap_key_spec(old_m.ver as nat, c as nat, r2, boundary), bs as nat);
-            assert(spec_shared_matches(post, g, b as usize, snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)));
-            assert(pb.val@ =~= key_content(snap_key_spec(old_m.ver as nat, c as nat, r2, boundary), bs as nat));
-        }
-    }
 
-    proof fn lemma_commit_block_freed(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        b: int,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            0 <= b < old_m.blocks@.len(),
-            old_m.blocks@.len() <= usize::MAX as int,
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.reqs@ == old_m.reqs@,
-            Self::spec_commit_plan_lists(
-                mid_snaps, r, m, reserved, r2, done, to_free, to_publish,
-                mid_snaps.decls@.len() as int, 0,
-                if done { mid_snaps.decls@.len() as int } else { 0 },
-            ),
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            mid_snaps.blocks@[b].state == BlockState::Private <==> old_m.blocks@[b].state == BlockState::Private,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some()
-                && (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r].tab@[c]@[k].unwrap() as int].state == BlockState::Private ==>
-                old_m.decls@[c].kind == Kind::Append,
-            forall|c: int|
-                0 <= c < old_m.decls@.len() && (#[trigger] old_m.reqs@[r].live@[c]).is_some() ==>
-                old_m.decls@[c].kind == Kind::Overwrite,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int ==> (
-                    spec_commit_dropped(mid_snaps, r, c, k, m, reserved)
-                        == spec_commit_dropped(old_m, r, c, k, m, reserved)
-                    && spec_commit_full(mid_snaps, r, c, k, m) == spec_commit_full(old_m, r, c, k, m)
-                    && spec_commit_dup(mid_snaps, r, c, k, m, r2) == spec_commit_dup(old_m, r, c, k, m, r2)
-                ),
-            ({
-                let nc = old_m.decls@.len() as int;
-                let ni = old_m.num_indices as int;
-                let is_pub = exists|c: int, k: int|
-                    0 <= c < nc && 0 <= k < ni
-                    && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-                    && spec_commit_full(old_m, r, c, k, m)
-                    && !spec_commit_dup(old_m, r, c, k, m, r2);
-                let is_freed_append = exists|c: int, k: int|
-                    0 <= c < nc && 0 <= k < ni
-                    && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-                    && (spec_commit_dropped(old_m, r, c, k, m, reserved)
-                        || spec_commit_dup(old_m, r, c, k, m, r2));
-                if done {
-                    old_m.blocks@[b].state == BlockState::Private && old_m.spec_holds(r, b) && !is_pub
-                } else {
-                    is_freed_append
-                }
-            }),
-        ensures
-            spec_block_free(post.spec_blocks()[b], old_m.block_size as nat),
-    {
-        reveal(Contexts::spec_commit_plan_complete);
-        reveal(Contexts::spec_commit_finish_done_frame);
-        reveal(Contexts::spec_commit_finish_running_frame);
-        let nc = old_m.decls@.len() as int;
-        let ni = old_m.num_indices as int;
-        assert((b as usize) as int == b);
-        assert(post.spec_blocks()[b] == post.blocks@[b]);
-        if !done {
-            let (c, k) = choose|c: int, k: int|
-                0 <= c < nc && 0 <= k < ni
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-                && (spec_commit_dropped(old_m, r, c, k, m, reserved)
-                    || spec_commit_dup(old_m, r, c, k, m, r2));
-            assert(mid_snaps.reqs@[r].tab@[c]@[k] == Some(b as usize));
-            let i = choose|i: int| 0 <= i < to_free.len() && to_free[i] == b as usize;
-            assert(to_free[i] as int == b);
-        } else if old_m.spec_holds_tab(r, b) {
-            let (cc, kk) = choose|cc: int, kk: int|
-                0 <= cc < nc && 0 <= kk < ni && old_m.reqs@[r].tab@[cc]@[kk] == Some(b as usize);
-            assert(old_m.reqs@[r].tab@[cc]@[kk].is_some());
-            assert(old_m.decls@[cc].kind == Kind::Append);
-            assert(!(spec_commit_full(old_m, r, cc, kk, m) && !spec_commit_dup(old_m, r, cc, kk, m, r2)));
-            assert(mid_snaps.reqs@[r].tab@[cc]@[kk] == Some(b as usize));
-            let i = choose|i: int| 0 <= i < to_free.len() && to_free[i] == b as usize;
-            assert(to_free[i] as int == b);
-        } else {
-            let cc = choose|cc: int| 0 <= cc < nc && old_m.reqs@[r].live@[cc] == Some(b as usize);
-            assert(old_m.reqs@[r].live@[cc].is_some());
-            assert(old_m.decls@[cc].kind == Kind::Overwrite);
-            assert(mid_snaps.reqs@[r].live@[cc] == Some(b as usize));
-            let i = choose|i: int| 0 <= i < to_free.len() && to_free[i] == b as usize;
-            assert(to_free[i] as int == b);
-        }
-    }
+        // The record holds the token after the positions that stood.
+        self.ever = Ghost(add_prefixes(pre.ever@, r2, (kept + 1) as nat));
+        // The pool carries the output in its order: it publishes `published`, maps `mapped`
+        // (releasing the request's own pages there), then releases `released`.
+        self.outputs.push_back(Output::Committed {
+            request: r,
+            committed_pos: kept,
+            done,
+            published,
+            mapped,
+            released,
+        });
 
-    proof fn lemma_commit_block_pub(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        b: int,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            0 <= b < old_m.blocks@.len(),
-            old_m.blocks@.len() <= usize::MAX as int,
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.ver == old_m.ver,
-            mid_snaps.reqs@ == old_m.reqs@,
-            mid_snaps.blocks@[b] == old_m.blocks@[b],
-            Self::spec_commit_plan_lists(
-                mid_snaps, r, m, reserved, r2, done, to_free, to_publish,
-                mid_snaps.decls@.len() as int, 0,
-                if done { mid_snaps.decls@.len() as int } else { 0 },
-            ),
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            forall|c1: int, k1: int, c2: int, k2: int|
-                0 <= c1 < old_m.decls@.len() && 0 <= k1 < old_m.num_indices as int
-                && 0 <= c2 < old_m.decls@.len() && 0 <= k2 < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c1]@[k1]).is_some()
-                && (#[trigger] old_m.reqs@[r].tab@[c2]@[k2]) == old_m.reqs@[r].tab@[c1]@[k1]
-                && (old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int].state == BlockState::Private ==>
-                c1 == c2 && k1 == k2,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int ==> (
-                    spec_commit_full(mid_snaps, r, c, k, m) == spec_commit_full(old_m, r, c, k, m)
-                    && spec_commit_dup(mid_snaps, r, c, k, m, r2) == spec_commit_dup(old_m, r, c, k, m, r2)
-                ),
-            exists|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-                && spec_commit_full(old_m, r, c, k, m)
-                && !spec_commit_dup(old_m, r, c, k, m, r2),
-        ensures
-            ({
-                let nc = old_m.decls@.len() as int;
-                let ni = old_m.num_indices as int;
-                let bs = old_m.block_size as int;
-                let ob = old_m.spec_blocks()[b];
-                let pb = post.spec_blocks()[b];
-                &&& pb.spec_state() == BlockState::Shared
-                &&& pb.spec_group() == Some(g)
-                &&& pb.spec_val() == ob.spec_val()
-                &&& forall|c: int, k: int|
-                    0 <= c < nc && 0 <= k < ni
-                    && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                    && spec_commit_full(old_m, r, c, k, m)
-                    && !spec_commit_dup(old_m, r, c, k, m, r2) ==>
-                    spec_shared_matches(
-                        post,
-                        g,
-                        b as usize,
-                        block_key_spec(
-                            old_m.spec_ver() as nat,
-                            c as nat,
-                            old_m.spec_decls()[c].by_content,
-                            r2,
-                            k,
-                            bs,
-                        ),
-                    )
-            }),
-    {
-        let nc = old_m.decls@.len() as int;
-        let ni = old_m.num_indices as int;
-        let bs = old_m.block_size as int;
-        assert((b as usize) as int == b);
-        assert(old_m.spec_blocks()[b] == old_m.blocks@[b]);
-        assert(post.spec_blocks()[b] == post.blocks@[b]);
-        assert(old_m.spec_reqs()[r] == old_m.reqs@[r]);
-        assert(old_m.spec_decls() == old_m.decls@);
-        let (c0, k0) = choose|c: int, k: int|
-            0 <= c < nc && 0 <= k < ni
-            && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-            && spec_commit_full(old_m, r, c, k, m)
-            && !spec_commit_dup(old_m, r, c, k, m, r2);
-        assert(exists|i: int| 0 <= i < to_publish.len() && to_publish[i].0 == b as usize) by {
-            reveal(Contexts::spec_commit_plan_complete);
-            assert(mid_snaps.reqs@[r].tab@[c0]@[k0] == Some(b as usize));
-        };
-        let i = choose|i: int| 0 <= i < to_publish.len() && to_publish[i].0 == b as usize;
-        let (b_p, key_p) = to_publish[i];
-        assert(b_p == b as usize);
-        assert(exists|cc: int, kk: int|
-            ((0 <= cc < nc && 0 <= kk < ni) || (cc == nc && 0 <= kk < 0))
-            && mid_snaps.decls@[cc].kind == Kind::Append
-            && mid_snaps.reqs@[r].tab@[cc]@[kk] == Some(b as usize)
-            && spec_commit_full(mid_snaps, r, cc, kk, m)
-            && !spec_commit_dup(mid_snaps, r, cc, kk, m, r2)
-            && key_p.spec_view() == block_key_spec(
-                mid_snaps.ver as nat,
-                cc as nat,
-                mid_snaps.decls@[cc].by_content,
-                r2,
-                kk,
-                bs,
-            )) by {
-            reveal(Contexts::spec_commit_plan_sound);
-            assert(to_publish[i] == (b_p, key_p));
-        };
-        let (cc, kk) = choose|cc: int, kk: int|
-            ((0 <= cc < nc && 0 <= kk < ni) || (cc == nc && 0 <= kk < 0))
-            && mid_snaps.decls@[cc].kind == Kind::Append
-            && mid_snaps.reqs@[r].tab@[cc]@[kk] == Some(b as usize)
-            && spec_commit_full(mid_snaps, r, cc, kk, m)
-            && !spec_commit_dup(mid_snaps, r, cc, kk, m, r2)
-            && key_p.spec_view() == block_key_spec(
-                mid_snaps.ver as nat,
-                cc as nat,
-                mid_snaps.decls@[cc].by_content,
-                r2,
-                kk,
-                bs,
-            );
-        assert(
-            post.blocks@[b].state == BlockState::Shared
-            && post.blocks@[b].group == Some(g)
-            && post.blocks@[b].val@ == old_m.blocks@[b].val@
-            && post.blocks@[b].key.is_some()
-            && post.blocks@[b].key.unwrap().spec_view() == key_p.spec_view()
-        ) by {
-            reveal(Contexts::spec_commit_finish_done_frame);
-            reveal(Contexts::spec_commit_finish_running_frame);
-            assert(to_publish[i] == (b_p, key_p));
-        };
-        assert forall|c: int, k: int|
-            0 <= c < nc && 0 <= k < ni
-            && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-            && spec_commit_full(old_m, r, c, k, m)
-            && !spec_commit_dup(old_m, r, c, k, m, r2)
-        implies spec_shared_matches(
-            post,
-            g,
-            b as usize,
-            block_key_spec(old_m.spec_ver() as nat, c as nat, old_m.spec_decls()[c].by_content, r2, k, bs),
-        ) by {
-            assert(old_m.reqs@[r].tab@[cc]@[kk] == Some(b as usize));
-            assert(old_m.reqs@[r].tab@[c]@[k] == Some(b as usize));
-            assert(c == cc && k == kk);
-        };
-    }
-
-    proof fn lemma_commit_block_other(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        b: int,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            0 <= b < old_m.blocks@.len(),
-            old_m.blocks@.len() <= usize::MAX as int,
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.ver == old_m.ver,
-            mid_snaps.reqs@ == old_m.reqs@,
-            mid_snaps.blocks@[b] == old_m.blocks@[b],
-            old_m.blocks@[b].val@.len() == old_m.block_size as int,
-            old_m.reqs@[r].tab@.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] old_m.reqs@[r].tab@[c])@.len() == old_m.num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some() ==>
-                (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len(),
-            Self::spec_commit_plan_lists(
-                mid_snaps, r, m, reserved, r2, done, to_free, to_publish,
-                mid_snaps.decls@.len() as int, 0,
-                if done { mid_snaps.decls@.len() as int } else { 0 },
-            ),
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            !done ==> {
-                &&& new_tab.len() == old_m.decls@.len()
-                &&& forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] new_tab[c])@.len() == old_m.num_indices as int
-                &&& forall|c: int, k: int|
-                    0 <= c < old_m.decls@.len()
-                    && old_m.decls@[c].kind == Kind::Append
-                    && 0 <= k < old_m.num_indices as int ==>
-                    mid_snaps.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] new_tab[c]@[k])
-            },
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let bb = (#[trigger] to_free[i]) as int;
-                0 <= bb < mid_snaps.blocks@.len()
-                && mid_snaps.blocks@[bb].state == BlockState::Private
-                && mid_snaps.spec_holds(r, bb)
-            },
-            forall|c: int|
-                0 <= c < old_m.decls@.len() && (#[trigger] old_m.reqs@[r].live@[c]).is_some() ==>
-                old_m.decls@[c].kind == Kind::Overwrite,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int ==> (
-                    spec_commit_dropped(mid_snaps, r, c, k, m, reserved)
-                        == spec_commit_dropped(old_m, r, c, k, m, reserved)
-                    && spec_commit_full(mid_snaps, r, c, k, m) == spec_commit_full(old_m, r, c, k, m)
-                    && spec_commit_dup(mid_snaps, r, c, k, m, r2) == spec_commit_dup(old_m, r, c, k, m, r2)
-                ),
-            !(exists|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-                && spec_commit_full(old_m, r, c, k, m)
-                && !spec_commit_dup(old_m, r, c, k, m, r2)),
-            !(if done {
-                old_m.blocks@[b].state == BlockState::Private && old_m.spec_holds(r, b)
-            } else {
-                exists|c: int, k: int|
-                    0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                    && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-                    && (spec_commit_dropped(old_m, r, c, k, m, reserved)
-                        || spec_commit_dup(old_m, r, c, k, m, r2))
-            }),
-        ensures
-            ({
-                let nc = old_m.decls@.len() as int;
-                let ni = old_m.num_indices as int;
-                let bs = old_m.block_size as int;
-                let ob = old_m.spec_blocks()[b];
-                let pb = post.spec_blocks()[b];
-                &&& pb.spec_state() == ob.spec_state()
-                &&& pb.spec_group() == ob.spec_group()
-                &&& pb.spec_key() == ob.spec_key()
-                &&& pb.spec_val().len() == bs
-                &&& forall|j: int| 0 <= j < bs ==> {
-                    if !done && exists|c: int, k: int|
-                        0 <= c < nc && old_m.spec_decls()[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && old_m.spec_reqs()[r].tab@[c]@[k] == Some(b as usize)
-                        && ob.spec_state() == BlockState::Private
-                        && written <= k * bs + j
-                        && k * bs + j < s_top
-                    {
-                        pb.spec_val()[j].is_none()
-                    } else {
-                        pb.spec_val()[j] == ob.spec_val()[j]
+        proof {
+            let post = *self;
+            assert(spec_others_same(pre, post, r as int));
+            assert(spec_shared_same_except(pre, post, p.group as int)) by {
+                assert forall|gg: int| 0 <= gg < pre.shared@.len() && gg != p.group as int implies
+                    #[trigger] spec_group_same(pre, post, gg) by {
+                    assert(post.shared@[gg] == pre.shared@[gg]);
+                };
+            };
+            assert(spec_same_config(pre, post)) by {
+                assert forall|gg: int| 0 <= gg < post.shared@.len() implies (#[trigger] post.shared@[gg]).wf() by {
+                    if gg != p.group as int {
+                        assert(post.shared@[gg] == pre.shared@[gg]);
                     }
-                }
-            }),
-    {
-        reveal(Contexts::spec_commit_plan_sound);
-        reveal(Contexts::spec_commit_finish_done_frame);
-        reveal(Contexts::spec_commit_finish_running_frame);
-        let nc = old_m.decls@.len() as int;
-        let ni = old_m.num_indices as int;
-        let bs = old_m.block_size as int;
-        let ob = old_m.blocks@[b];
-        let pb = post.blocks@[b];
-        assert((b as usize) as int == b);
-        assert(old_m.spec_blocks()[b] == ob && post.spec_blocks()[b] == pb);
-        assert(old_m.spec_reqs()[r] == old_m.reqs@[r]);
-        assert(old_m.spec_decls() == old_m.decls@);
+                };
+            };
+            assert(commit_landed(pre, post, r as int, snaps@));
+            lemma_commit_refines(pre, post, r as int, snaps@);
+            lemma_commit_preserves(pre, post, r as int, snaps@);
+        }
+    }
 
-        assert forall|i: int| 0 <= i < to_publish.len() implies to_publish[i].0 as int != b by {
-            if to_publish[i].0 as int == b {
-                let (b_p, kp) = to_publish[i];
-                assert(b_p == b as usize);
-                let (cc, kk) = choose|cc: int, kk: int|
-                    ((0 <= cc < nc && 0 <= kk < ni) || (cc == nc && 0 <= kk < 0))
-                    && mid_snaps.decls@[cc].kind == Kind::Append
-                    && mid_snaps.reqs@[r].tab@[cc]@[kk] == Some(b as usize)
-                    && spec_commit_full(mid_snaps, r, cc, kk, m)
-                    && !spec_commit_dup(mid_snaps, r, cc, kk, m, r2)
-                    && kp.spec_view() == block_key_spec(
-                        mid_snaps.ver as nat,
-                        cc as nat,
-                        mid_snaps.decls@[cc].by_content,
-                        r2,
-                        kk,
-                        bs,
-                    );
-                assert(old_m.reqs@[r].tab@[cc]@[kk] == Some(b as usize));
-                assert(false);
+    /// The sum of the bounds of `steps` (`spec_sum_bounds`), at most `cap`.
+    fn sum_bounds(steps: &Vec<Step>, Ghost(cap): Ghost<nat>) -> (res: usize)
+        requires
+            spec_sum_bounds(steps@) <= cap,
+            cap <= usize::MAX,
+        ensures
+            res as int == spec_sum_bounds(steps@),
+    {
+        let mut sum: usize = 0;
+        let mut i: usize = 0;
+        while i < steps.len()
+            invariant
+                0 <= i <= steps@.len(),
+                spec_sum_bounds(steps@) <= cap,
+                cap <= usize::MAX,
+                sum as int == spec_sum_bounds(steps@.subrange(0, i as int)),
+            decreases steps@.len() - i,
+        {
+            proof {
+                lemma_sum_bounds_subrange_mono(steps@, i as int + 1, steps@.len() as int);
+                assert(steps@.subrange(0, steps@.len() as int) =~= steps@);
+                assert(steps@.subrange(0, i as int + 1).drop_last() =~= steps@.subrange(0, i as int));
             }
-        };
-        assert forall|i: int| 0 <= i < to_free.len() implies to_free[i] as int != b by {
-            if to_free[i] as int == b {
-                if done {
-                    assert(old_m.spec_holds(r, b) == mid_snaps.spec_holds(r, b));
-                    assert(false);
+            sum = sum + steps[i].bound;
+            i = i + 1;
+        }
+        proof {
+            assert(steps@.subrange(0, steps@.len() as int) =~= steps@);
+        }
+        sum
+    }
+
+    /// Walks the cells of appended context `c` the landing can change (`commit_lo ..
+    /// commit_hi`): drops what the window passed or the steps in flight no longer reserve,
+    /// publishes (or maps) the private blocks the kept positions fill, and leaves the others.
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(60)]
+    fn land_row(
+        decl: &ContextDecl,
+        c: usize,
+        row: &mut Vec<Cell>,
+        map: &mut DenseMap<Key, Shared>,
+        rec: &Vec<Token>,
+        chain: &Vec<Key>,
+        ver: usize,
+        b: usize,
+        n: usize,
+        upper: usize,
+        kept: usize,
+        rest_bound: usize,
+        rest_len: usize,
+        published: &mut Vec<(usize, usize, BlockKey)>,
+        mapped: &mut Vec<(usize, usize, Key)>,
+        released: &mut Vec<(usize, usize)>,
+        Ghost(pre): Ghost<Contexts>,
+        Ghost(r): Ghost<int>,
+        Ghost(snaps): Ghost<Seq<usize>>,
+    )
+        requires
+            pre.state_wf(),
+            commit_landing(pre, r),
+            0 <= c < pre.decls@.len(),
+            *decl == pre.decls@[c as int],
+            decl.kind == Kind::Append,
+            ver == pre.ver,
+            b == pre.block_size,
+            n == pre.reqs@[r].n,
+            upper as int == spec_upper(pre.reqs@[r]),
+            kept == pre.reqs@[r].steps@[0].committed_pos,
+            rest_bound as int == spec_sum_bounds(commit_rest(pre.reqs@[r])),
+            rest_len as int == commit_rest(pre.reqs@[r]).len(),
+            old(row)@ == pre.reqs@[r].tab@[c as int]@,
+            rec@ == pre.reqs@[r].steps@[0].record@,
+            chain@.len() == (rec@.len() as int) / (b as int) + 1,
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, j as nat, b as nat),
+            old(map).wf(),
+            commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, 0),
+        ensures
+            final(map).wf(),
+            commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int + 1, 0),
+            final(row)@.len() == pre.num_indices,
+            forall|k: int| 0 <= k < pre.num_indices as int ==>
+                commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
+    {
+        let ghost p = pre.reqs@[r];
+        proof {
+            lemma_landing(pre, r);
+        }
+        let w = decl.window;
+        let ahead = decl.ahead;
+
+        // The cells the landing can change: from the committed positions less the window to
+        // the end of the old reservation (its `ahead` included, a step being in flight).
+        let ghost bi = b as int;
+        let ghost ni = pre.num_indices as int;
+        proof {
+            assert(pre.decl_ok(pre.decls@[c as int]));
+            assert(spec_upper_c(p, ahead as nat) == upper as int + ahead as int);
+            assert(upper as int + ahead as int + bi - 1 <= usize::MAX);
+            let x = upper as int + ahead as int + bi - 1;
+            lemma_div_floor(x, bi);
+            assert(x / bi <= ni) by (nonlinear_arith)
+                requires
+                    bi >= 1,
+                    (x / bi) * bi <= x,
+                    x <= ni * bi + bi - 1;
+        }
+        let lo = (if n >= w { n - w } else { 0 }) / b;
+        let hi = (upper + ahead + b - 1) / b;
+        let reserved = kept + rest_bound + if rest_len > 0 { ahead } else { 0 };
+        proof {
+            assert(reserved as int == commit_reserved(pre, p, c as int));
+            assert(lo as int == commit_lo(pre, p, c as int));
+            assert(hi as int == commit_hi(pre, p, c as int));
+        }
+
+        // The cells below `lo` add nothing to the catalogue.
+        proof {
+            assert forall|k2: int| 0 <= k2 < ni && k2 < lo as int implies !#[trigger] commit_fresh(pre, p, c as int, k2) by {
+                lemma_commit_outside(pre, r, snaps, c as int, k2);
+            };
+            lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, 0, c as int, lo as int);
+        }
+
+        let mut k: usize = lo;
+        while k < hi
+            invariant
+                pre.state_wf(),
+                commit_landing(pre, r),
+                p == pre.reqs@[r],
+                0 <= c < pre.decls@.len(),
+                *decl == pre.decls@[c as int],
+                decl.kind == Kind::Append,
+                w == decl.window,
+                ver == pre.ver,
+                b == pre.block_size,
+                bi == b as int,
+                ni == pre.num_indices as int,
+                kept == p.steps@[0].committed_pos,
+                (kept as int) < rec@.len(),
+                reserved as int == commit_reserved(pre, p, c as int),
+                kept <= reserved,
+                lo as int == commit_lo(pre, p, c as int),
+                hi as int == commit_hi(pre, p, c as int),
+                hi as int <= ni,
+                lo <= k,
+                k <= hi || k == lo,
+                (ni as int) * bi <= usize::MAX,
+                decl.after <= 1,
+                decl.by_content ==> decl.after == 0,
+                rec@ == p.steps@[0].record@,
+                chain@.len() == (rec@.len() as int) / (b as int) + 1,
+                forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, j as nat, b as nat),
+                row@.len() == ni,
+                forall|k2: int| 0 <= k2 < ni ==> if lo as int <= k2 < k as int {
+                    commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
                 } else {
-                    let (cc, kk) = choose|cc: int, kk: int|
-                        ((0 <= cc < nc && 0 <= kk < ni) || (cc == nc && 0 <= kk < 0))
-                        && mid_snaps.decls@[cc].kind == Kind::Append
-                        && mid_snaps.reqs@[r].tab@[cc]@[kk] == Some(b as usize)
-                        && (spec_commit_dropped(mid_snaps, r, cc, kk, m, reserved)
-                            || spec_commit_dup(mid_snaps, r, cc, kk, m, r2));
-                    assert(old_m.reqs@[r].tab@[cc]@[kk] == Some(b as usize));
-                    assert(false);
+                    row@[k2] == p.tab@[c as int]@[k2]
+                },
+                map.wf(),
+                commit_map_at(pre, p, snaps, map.map_view(), c as int, k as int),
+            decreases hi - k,
+        {
+            proof {
+                assert(((k + 1) as int) * bi <= ni * bi) by (nonlinear_arith)
+                    requires (k as int) < ni, bi >= 1;
+                assert((k as int) * bi + bi == ((k + 1) as int) * bi) by (nonlinear_arith);
+            }
+            let ghost m0 = map.map_view();
+            // Whether the window passed block `k` (`commit_passed`), without overflow.
+            let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;
+            proof {
+                assert(passed == commit_passed(pre, p, c as int, k as int));
+            }
+            let cell = row[k];
+            match cell {
+                Cell::Own => {
+                    if k * b >= reserved || passed {
+                        // Dropped: past what the steps in flight reserve, or out of the window.
+                        row.set(k, Cell::Empty);
+                        released.push((c, k));
+                        proof {
+                            assert(!commit_full(pre, p, c as int, k as int));
+                            lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                        }
+                    } else if (k + 1) * b <= kept {
+                        // Filled by the kept positions: published under its key over `r2`, or
+                        // mapped to the group's shared block of that key.
+                        proof {
+                            assert(commit_full(pre, p, c as int, k as int));
+                            assert((k + 1) * b + decl.after <= rec@.len());
+                        }
+                        let d = keys::block_digest(ver, c, decl.by_content, decl.after, rec.as_slice(), chain, k, b);
+                        if map.contains_key(&d) {
+                            mapped.push((c, k, d));
+                            proof {
+                                assert(m0.contains_key(d));
+                                lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                            }
+                        } else {
+                            let ghost key = block_key_spec(
+                                pre.ver as nat,
+                                c as nat,
+                                decl.by_content,
+                                decl.after as nat,
+                                rec@,
+                                k as int,
+                                b as int,
+                            );
+                            let form = if decl.by_content { KeyForm::Content } else { KeyForm::Prefix };
+                            let entry = Shared {
+                                ver,
+                                ctx: c,
+                                form,
+                                id: None,
+                                tokens: Ghost(key.tokens),
+                                val: Ghost(p.pval@[c as int][k as int]),
+                            };
+                            proof {
+                                lemma_map_at_absent(pre, p, snaps, m0, c as int, k as int, d);
+                                assert(commit_fresh(pre, p, c as int, k as int));
+                                assert(commit_fresh_entry(pre, p, c as int, k as int, entry));
+                                lemma_map_at_publish(pre, p, snaps, m0, c as int, k as int, d, entry);
+                            }
+                            let _ = map.insert(d, entry);
+                            let block_key = BlockKey { ver, ctx: c, form, digest: d, tokens: Ghost(key.tokens) };
+                            published.push((c, k, block_key));
+                        }
+                        row.set(k, Cell::Shared(d));
+                        proof {
+                            assert(commit_cell(pre, p, snaps, c as int, k as int, Cell::Shared(d)));
+                        }
+                    } else {
+                        // Still reserved and not filled: it stays private.
+                        proof {
+                            assert(!commit_full(pre, p, c as int, k as int));
+                            lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                        }
+                    }
+                },
+                Cell::Shared(_) => {
+                    if passed {
+                        // Out of the window: the request no longer holds the shared block.
+                        row.set(k, Cell::Empty);
+                        released.push((c, k));
+                    }
+                    proof {
+                        lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                    }
+                },
+                Cell::Empty => {
+                    proof {
+                        lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                    }
+                },
+            }
+            proof {
+                assert(commit_cell(pre, p, snaps, c as int, k as int, row@[k as int]));
+                assert forall|k2: int| 0 <= k2 < ni implies if lo as int <= k2 < k as int + 1 {
+                    commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
+                } else {
+                    row@[k2] == p.tab@[c as int]@[k2]
+                } by {};
+            }
+            k = k + 1;
+        }
+
+        // The cells past the walk (at or past `hi`) add nothing either.
+        proof {
+            assert forall|k2: int| 0 <= k2 < ni implies commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2]) by {
+                if !(lo as int <= k2 < k as int) {
+                    lemma_commit_outside(pre, r, snaps, c as int, k2);
                 }
+            };
+            assert forall|c2: int, k2: int|
+                0 <= c2 < pre.decls@.len() && 0 <= k2 < ni
+                && !commit_before(c2, k2, c as int, k as int) && commit_before(c2, k2, c as int + 1, 0)
+                && #[trigger] commit_fresh(pre, p, c2, k2) implies
+                exists|y: Key| map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
+            by {
+                lemma_commit_outside(pre, r, snaps, c as int, k2);
+            };
+            lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, k as int, c as int + 1, 0);
+        }
+    }
+
+    /// Overwritten context `c` takes its snapshot at `boundary`: the cell of the block ending
+    /// there maps the shared block of the snapshot's key, published when the group lacks it.
+    #[verifier::spinoff_prover]
+    fn land_snapshot(
+        c: usize,
+        row: &mut Vec<Cell>,
+        map: &mut DenseMap<Key, Shared>,
+        rec: &Vec<Token>,
+        chain: &Vec<Key>,
+        ver: usize,
+        b: usize,
+        boundary: usize,
+        published: &mut Vec<(usize, usize, BlockKey)>,
+        mapped: &mut Vec<(usize, usize, Key)>,
+        Ghost(pre): Ghost<Contexts>,
+        Ghost(r): Ghost<int>,
+        Ghost(snaps): Ghost<Seq<usize>>,
+    )
+        requires
+            pre.state_wf(),
+            commit_landing(pre, r),
+            0 <= c < pre.decls@.len(),
+            commit_snap(pre, pre.reqs@[r], snaps, c as int),
+            ver == pre.ver,
+            b == pre.block_size,
+            boundary as int == commit_boundary(pre, pre.reqs@[r]),
+            old(row)@ == pre.reqs@[r].tab@[c as int]@,
+            rec@ == pre.reqs@[r].steps@[0].record@,
+            chain@.len() == (rec@.len() as int) / (b as int) + 1,
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, j as nat, b as nat),
+            old(map).wf(),
+            commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, 0),
+        ensures
+            final(map).wf(),
+            commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int + 1, 0),
+            final(row)@.len() == pre.num_indices,
+            forall|k: int| 0 <= k < pre.num_indices as int ==>
+                commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
+    {
+        let ghost p = pre.reqs@[r];
+        proof {
+            lemma_landing(pre, r);
+        }
+        let ghost bi = b as int;
+        let ghost m = p.steps@[0].committed_pos as int;
+        let ghost ni = pre.num_indices as int;
+        let ghost q = m / bi;
+        proof {
+            // The boundary is a positive multiple `q * b` within the committed positions.
+            lemma_div_floor(m, bi);
+            assert(boundary as int == q * bi);
+            lemma_block_slot_roundtrip(q, 0, bi);
+            assert((boundary as int) / bi == q);
+            assert(q >= 1) by (nonlinear_arith)
+                requires bi >= 1, q * bi > 0, q >= 0;
+            assert(m <= pre.max_len as int);
+            assert(q <= ni) by (nonlinear_arith)
+                requires bi >= 1, q * bi <= m, m <= pre.max_len as int, pre.max_len as int <= ni * bi;
+        }
+        let idx = boundary / b - 1;
+        proof {
+            assert(((idx + 1) as int) * bi == boundary as int);
+        }
+
+        let d = keys::snap_digest(ver, c, rec.as_slice(), chain, boundary, b);
+        let ghost m0 = map.map_view();
+        if map.contains_key(&d) {
+            mapped.push((c, idx, d));
+            proof {
+                assert(m0.contains_key(d));
+                lemma_map_at_advance(pre, p, snaps, m0, c as int, 0, c as int + 1, 0);
             }
-        };
-        if done {
-            assert(pb == ob);
         } else {
-            assert forall|j: int| 0 <= j < bs implies {
-                if exists|c: int, k: int|
-                    0 <= c < nc && old_m.spec_decls()[c].kind == Kind::Append
-                    && 0 <= k < ni
-                    && old_m.spec_reqs()[r].tab@[c]@[k] == Some(b as usize)
-                    && ob.spec_state() == BlockState::Private
-                    && written <= k * bs + j
-                    && k * bs + j < s_top
-                {
-                    pb.spec_val()[j].is_none()
+            let ghost tokens = rec@.subrange(0, boundary as int);
+            let entry = Shared {
+                ver,
+                ctx: c,
+                form: KeyForm::Snapshot,
+                id: None,
+                tokens: Ghost(tokens),
+                val: Ghost(live_val_seq(b as nat, state_at(ver as nat, c as nat, rec@, boundary as int))),
+            };
+            proof {
+                lemma_map_at_absent(pre, p, snaps, m0, c as int, 0, d);
+                assert(commit_new_snap(pre, p, snaps, c as int));
+                assert(commit_snap_entry(pre, p, c as int, entry));
+                lemma_map_at_snapshot(pre, p, snaps, m0, c as int, d, entry);
+            }
+            let _ = map.insert(d, entry);
+            let snap_key = BlockKey { ver, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
+            published.push((c, idx, snap_key));
+        }
+
+        // The cell held there before is not reported released: an overwritten context's cells
+        // are set at the depth the request started from or at a boundary it committed, both
+        // at or below its committed positions, while this boundary lies past them.
+        row.set(idx, Cell::Shared(d));
+        proof {
+            assert forall|k: int| 0 <= k < ni implies commit_cell(pre, p, snaps, c as int, k, #[trigger] row@[k]) by {
+                if k == idx as int {
+                    assert(row@[k] == Cell::Shared(d));
                 } else {
-                    pb.spec_val()[j] == ob.spec_val()[j]
+                    // Only the block ending at the boundary takes the snapshot.
+                    assert((k + 1) * bi != boundary as int) by (nonlinear_arith)
+                        requires k != idx as int, ((idx + 1) as int) * bi == boundary as int, bi >= 1;
+                }
+            };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refinement and preservation
+// ---------------------------------------------------------------------------
+
+/// The facts the commit establishes are `spec_commit`.
+#[verifier::spinoff_prover]
+pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        commit_landing(pre, r),
+        commit_landed(pre, post, r, snaps),
+    ensures
+        spec_commit(pre, post, r as usize, snaps),
+{
+    reveal(spec_commit);
+    reveal(commit_map_at);
+    let p = pre.reqs@[r];
+    let g = p.group as int;
+    lemma_landing(pre, r);
+    assert(post.shared@[g].map_view() == post.shared@[g].map_view());
+    assert forall|x: Key| #[trigger] post.has(g, x) == post.shared@[g].map_view().contains_key(x) by {};
+}
+
+/// The commit of `r` keeps the invariant, and grows the request's record by appending (C11);
+/// the request keeps its group (C7).
+#[verifier::spinoff_prover]
+pub(crate) proof fn lemma_commit_preserves(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    lemma_commit_config(pre, post, r, snaps);
+    lemma_commit_shared_inv(pre, post, r, snaps);
+    lemma_commit_req_inv(pre, post, r, snaps);
+    lemma_commit_step_inv(pre, post, r, snaps);
+    lemma_commit_content_inv(pre, post, r, snaps);
+    lemma_commit_retained_inv(pre, post, r, snaps);
+    reveal(spec_commit);
+    lemma_landing(pre, r);
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
+        && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
+        && post.reqs@[rr].state != RequestState::Free implies {
+        &&& post.reqs@[rr].rec@.len() >= pre.reqs@[rr].rec@.len()
+        &&& post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@
+    } by {
+        if rr == r {
+            let p = pre.reqs@[r];
+            let s = p.steps@[0];
+            assert(post.reqs@[r].rec@ =~= p.rec@ + s.out@);
+        }
+    };
+}
+
+/// The commit keeps the configuration and every request's shape and chain.
+proof fn lemma_commit_config(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+    ensures
+        post.config_wf(),
+{
+    reveal(spec_commit);
+    lemma_landing(pre, r);
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() implies {
+        let req = #[trigger] post.reqs@[rr];
+        &&& (req.group as int) < post.shared@.len()
+        &&& spec_req_shape(req, post.decls@.len() as int, post.num_indices as int, post.block_size as nat)
+        &&& req.state != RequestState::Free ==> {
+            &&& req.rec@.len() >= 1
+            &&& spec_chain_ok(req, post.block_size as nat)
+        }
+    } by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        }
+    };
+}
+
+/// A filled block the commit publishes holds the content its key over `r2` names.
+proof fn lemma_commit_fresh_val(pre: Contexts, r: int, c: int, k: int)
+    requires
+        pre.state_wf(),
+        commit_landing(pre, r),
+        0 <= c < pre.decls@.len(),
+        0 <= k < pre.num_indices as int,
+        commit_full(pre, pre.reqs@[r], c, k),
+    ensures
+        ({
+            let p = pre.reqs@[r];
+            let decl = pre.decls@[c];
+            let r2 = p.steps@[0].record@;
+            let key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, k, pre.block_size as int);
+            &&& p.pval@[c][k] =~= key_content(key, pre.block_size as nat)
+            &&& (key.form == KeyForm::Prefix ==> {
+                &&& 1 <= key.tokens.len() <= p.steps@[0].committed_pos as int + 1
+                &&& key.tokens == p.steps@[0].record@.subrange(0, key.tokens.len() as int)
+            })
+        }),
+{
+    reveal(Contexts::content_inv);
+    let p = pre.reqs@[r];
+    assert(pre.reqs@[r] == p);
+    lemma_landing(pre, r);
+    lemma_commit_dev(pre, r, p);
+    let decl = pre.decls@[c];
+    let s = p.steps@[0];
+    let r2 = s.record@;
+    let m = s.committed_pos as int;
+    let b = pre.block_size as int;
+    let drec = spec_dev_rec(p);
+    assert(pre.decl_ok(decl));
+    assert((k + 1) * b <= m);
+    assert(k * b >= 0 && k * b + b == (k + 1) * b) by (nonlinear_arith)
+        requires k >= 0, b >= 1;
+    lemma_block_key_content_match(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, k, b);
+    let key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, k, b);
+    assert forall|j: int| 0 <= j < b implies p.pval@[c][k][j] == key_content(key, b as nat)[j] by {
+        let i = k * b + j;
+        lemma_block_slot_roundtrip(k, j, b);
+        assert(p.tab@[c]@[block_of(i, b)] == Cell::Own);
+        assert(i < spec_dev_n(p));
+        assert(p.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+            pre.ver as nat, c as nat, decl.by_content, decl.after as nat, drec, i)));
+        // The device's record extends `r2` past the position and the `after` after it.
+        assert(i + 1 + (decl.after as int) <= r2.len());
+        if decl.by_content {
+            assert(drec[i] == drec.subrange(0, r2.len() as int)[i]);
+        } else {
+            let e = i + 1 + decl.after as int;
+            assert(drec.subrange(0, e) =~= r2.subrange(0, e)) by {
+                assert forall|t: int| 0 <= t < i + 1 + decl.after as int implies drec[t] == r2[t] by {
+                    assert(drec.subrange(0, r2.len() as int)[t] == drec[t]);
+                };
+            };
+        }
+        assert(pos_content(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, drec, i)
+            == pos_content(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, i));
+    };
+    assert(p.pval@[c][k].len() == b);
+}
+
+/// A key the commit leaves a cell of the request mapping is in the group's catalogue.
+proof fn lemma_commit_has(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>, c: int, k: int, x: Key)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+        0 <= c < pre.decls@.len(),
+        0 <= k < pre.num_indices as int,
+        (commit_full(pre, pre.reqs@[r], c, k) && x.0@ == commit_pub_bytes(pre, pre.reqs@[r], c, k))
+            || (commit_snap(pre, pre.reqs@[r], snaps, c) && x.0@ == commit_snap_bytes(pre, pre.reqs@[r], c)),
+    ensures
+        post.has(pre.reqs@[r].group as int, x),
+{
+    reveal(spec_commit);
+    let p = pre.reqs@[r];
+    let g = p.group as int;
+    if commit_full(pre, p, c, k) && x.0@ == commit_pub_bytes(pre, p, c, k) {
+        if pre.found(g, x.0@) {
+            let y = choose|y: Key| y.0@ == x.0@ && #[trigger] pre.has(g, y);
+            lemma_key_ext(x, y);
+        } else {
+            assert(commit_fresh(pre, p, c, k));
+        }
+    } else {
+        if pre.found(g, x.0@) {
+            let y = choose|y: Key| y.0@ == x.0@ && #[trigger] pre.has(g, y);
+            lemma_key_ext(x, y);
+        } else {
+            assert(commit_new_snap(pre, p, snaps, c));
+        }
+    }
+}
+
+/// The commit keeps C3, C4, C10 and the uniqueness of the pool's identities.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_shared_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+    ensures
+        post.shared_inv(),
+{
+    reveal(spec_commit);
+    let p = pre.reqs@[r];
+    let g = p.group as int;
+    let s = p.steps@[0];
+    let r2 = s.record@;
+    let m = s.committed_pos as int;
+    let b = pre.block_size as int;
+    lemma_landing(pre, r);
+    lemma_add_prefixes_props(pre.ever@, r2, (m + 1) as nat);
+
+    // An entry the group had keeps what it was; the others are as `pre`.
+    assert forall|gg: int, x: Key| #[trigger] post.has(gg, x) && !(gg == g && !pre.has(g, x)) implies
+        pre.has(gg, x) && post.entry(gg, x) == pre.entry(gg, x)
+    by {
+        if gg != g {
+            assert(spec_group_same(pre, post, gg));
+        }
+    };
+
+    assert forall|gg: int, x: Key| #[trigger] post.has(gg, x) implies {
+        let e = post.entry(gg, x);
+        &&& e.val@.len() == post.block_size as int
+        &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
+        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+    } by {
+        if gg == g && !pre.has(g, x) {
+            let e = post.entry(g, x);
+            if exists|c: int, k: int| 0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int
+                && commit_fresh(pre, p, c, k) && x.0@ == commit_pub_bytes(pre, p, c, k)
+                && commit_fresh_entry(pre, p, c, k, #[trigger] post.entry(g, x))
+            {
+                let (c, k) = choose|c: int, k: int| 0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int
+                    && commit_fresh(pre, p, c, k) && x.0@ == commit_pub_bytes(pre, p, c, k)
+                    && commit_fresh_entry(pre, p, c, k, #[trigger] post.entry(g, x));
+                lemma_commit_fresh_val(pre, r, c, k);
+                let decl = pre.decls@[c];
+                let key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, r2, k, b);
+                assert(e.spec_key() == key);
+                if e.form == KeyForm::Prefix {
+                    assert(post.ever@.contains(r2.subrange(0, key.tokens.len() as int)));
+                }
+            } else {
+                let c = choose|c: int| 0 <= c < pre.decls@.len() && commit_new_snap(pre, p, snaps, c)
+                    && x.0@ == commit_snap_bytes(pre, p, c) && commit_snap_entry(pre, p, c, post.entry(g, x));
+                let d = commit_boundary(pre, p);
+                lemma_div_floor(m, b);
+                assert(d == (m / b) * b);
+                assert(1 <= d <= m);
+                assert(e.val@ =~= key_content(e.spec_key(), b as nat));
+                assert(post.ever@.contains(r2.subrange(0, d)));
+            }
+        } else {
+            assert(pre.has(gg, x));
+            assert(post.ever@.contains(pre.entry(gg, x).tokens@) || !(pre.entry(gg, x).form == KeyForm::Prefix
+                || pre.entry(gg, x).form == KeyForm::Snapshot));
+        }
+    };
+
+    // A new entry has no identity of the pool, so two that share one are entries of `pre`.
+    assert forall|g1: int, d1: Key, g2: int, d2: Key|
+        #[trigger] post.has(g1, d1) && #[trigger] post.has(g2, d2)
+        && post.entry(g1, d1).id.is_some()
+        && post.entry(g1, d1).id == post.entry(g2, d2).id implies g1 == g2 && d1 == d2
+    by {
+        assert(!(g1 == g && !pre.has(g, d1)));
+        assert(!(g2 == g && !pre.has(g, d2)));
+        assert(pre.has(g1, d1) && pre.has(g2, d2));
+    };
+}
+
+/// What the commit leaves in cell `(c, k)` of the request it keeps running.
+proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+        pre.reqs@[r].steps@[0].record@.len() < pre.max_len as int,
+        0 <= c < pre.decls@.len(),
+        0 <= k < pre.num_indices as int,
+    ensures
+        ({
+            let p = pre.reqs@[r];
+            let q = post.reqs@[r];
+            let b = pre.block_size as int;
+            let m = p.steps@[0].committed_pos as int;
+            let w = pre.decls@[c].window as int;
+            let old_cell = p.tab@[c]@[k];
+            let cell = q.tab@[c]@[k];
+            &&& pre.decls@[c].kind == Kind::Append ==> {
+                &&& cell == Cell::Own ==> {
+                    &&& old_cell == Cell::Own
+                    &&& k * b < commit_reserved(pre, p, c)
+                    &&& (k + 1) * b > m
+                }
+                &&& (old_cell == Cell::Own && k * b < commit_reserved(pre, p, c) && (k + 1) * b > m) ==> cell == Cell::Own
+                &&& cell is Shared ==> {
+                    &&& (k + 1) * b <= m
+                    &&& w == 0 || (k + 1) * b + w > m
+                    &&& post.has(p.group as int, cell->0)
+                    &&& (old_cell == cell
+                        || (commit_full(pre, p, c, k) && (cell->0).0@ == commit_pub_bytes(pre, p, c, k)))
+                }
+                &&& (old_cell != Cell::Empty && !commit_passed(pre, p, c, k) && k * b < commit_reserved(pre, p, c))
+                    ==> cell != Cell::Empty
+            }
+            &&& pre.decls@[c].kind == Kind::Overwrite ==> {
+                &&& cell != Cell::Own
+                &&& cell is Shared ==> post.has(p.group as int, cell->0)
+            }
+        }),
+{
+    reveal(spec_commit);
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    assert(pre.reqs@[r] == p);
+    lemma_landing(pre, r);
+    let b = pre.block_size as int;
+    let m = p.steps@[0].committed_pos as int;
+    let old_cell = p.tab@[c]@[k];
+    let cell = q.tab@[c]@[k];
+    assert(commit_cell(pre, p, snaps, c, k, cell));
+    assert(commit_reserved(pre, p, c) >= m);
+    assert(k * b + b == (k + 1) * b) by (nonlinear_arith);
+    if pre.decls@[c].kind == Kind::Append {
+        assert(!commit_snap(pre, p, snaps, c));
+        if let Cell::Shared(x) = cell {
+            if commit_full(pre, p, c, k) {
+                lemma_commit_has(pre, post, r, snaps, c, k, x);
+            } else {
+                assert(old_cell == cell);
+                assert(!commit_passed(pre, p, c, k));
+                assert(pre.has(p.group as int, x));
+            }
+        }
+    } else {
+        if let Cell::Shared(x) = cell {
+            if commit_snap(pre, p, snaps, c) && (k + 1) * b == commit_boundary(pre, p) {
+                lemma_commit_has(pre, post, r, snaps, c, k, x);
+            } else {
+                assert(pre.has(p.group as int, x));
+            }
+        }
+    }
+}
+
+/// The commit keeps `req_inv`, Filled and Windowed included.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+    ensures
+        post.req_inv(),
+{
+    reveal(spec_commit);
+    let p = pre.reqs@[r];
+    let g = p.group as int;
+    lemma_landing(pre, r);
+    assert(pre.reqs@[r] == p);
+
+    // The group's catalogue only grows.
+    assert forall|gg: int, x: Key| #[trigger] pre.has(gg, x) implies post.has(gg, x) by {
+        if gg != g {
+            assert(spec_group_same(pre, post, gg));
+        }
+    };
+
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() implies {
+        let req = #[trigger] post.reqs@[rr];
+        let b = post.block_size as int;
+        &&& (req.state == RequestState::Waiting || req.state == RequestState::Running)
+            ==> req.rec@.len() < post.max_len as int
+        &&& req.state != RequestState::Running ==> {
+            &&& req.n == 0
+            &&& req.steps@.len() == 0
+            &&& spec_cells_released(req, post.block_size as nat)
+        }
+        &&& req.state == RequestState::Running ==> {
+            &&& (req.n as int) < req.rec@.len()
+            &&& (req.n as int) < post.max_len as int
+            &&& req.steps@.len() <= post.max_in_flight as nat
+            &&& spec_upper(req) <= post.max_len as int
+            &&& forall|c: int| 0 <= c < post.decls@.len() ==> {
+                let d = #[trigger] post.decls@[c];
+                &&& d.kind == Kind::Append ==> !req.live@[c] && req.lval@[c].is_none()
+                &&& d.kind == Kind::Overwrite ==> req.live@[c] && req.lval@[c].is_some()
+            }
+            &&& forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int ==>
+                match #[trigger] req.tab@[c]@[k] {
+                    Cell::Empty => true,
+                    Cell::Own => post.decls@[c].kind == Kind::Append
+                        && k * b < spec_upper_c(req, post.decls@[c].ahead as nat)
+                        && (k + 1) * b > req.n as int,
+                    Cell::Shared(d) => post.has(req.group as int, d)
+                        && (post.decls@[c].kind == Kind::Append ==> {
+                            &&& (k + 1) * b <= req.n as int
+                            &&& post.decls@[c].window == 0
+                                || (k + 1) * b + (post.decls@[c].window as int) > req.n as int
+                        }),
+                }
+            &&& forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
+                && #[trigger] req.tab@[c]@[k] != Cell::Own ==> req.pval@[c][k] =~= blank_val(post.block_size as nat)
+        }
+    } by {
+        if rr != r {
+            let req = post.reqs@[rr];
+            assert(req == pre.reqs@[rr]);
+            if req.state == RequestState::Running {
+                assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int implies
+                    match #[trigger] req.tab@[c]@[k] {
+                        Cell::Empty => true,
+                        Cell::Own => post.decls@[c].kind == Kind::Append
+                            && k * (post.block_size as int) < spec_upper_c(req, post.decls@[c].ahead as nat)
+                            && (k + 1) * (post.block_size as int) > req.n as int,
+                        Cell::Shared(d) => post.has(req.group as int, d)
+                            && (post.decls@[c].kind == Kind::Append ==> {
+                                &&& (k + 1) * (post.block_size as int) <= req.n as int
+                                &&& post.decls@[c].window == 0
+                                    || (k + 1) * (post.block_size as int) + (post.decls@[c].window as int) > req.n as int
+                            }),
+                    }
+                by {
+                    if let Cell::Shared(d) = req.tab@[c]@[k] {
+                        assert(pre.has(req.group as int, d));
+                    }
+                };
+            }
+        } else if p.steps@[0].record@.len() < pre.max_len as int {
+            let q = post.reqs@[r];
+            let rest = commit_rest(p);
+            lemma_sum_bounds_tail(p.steps@);
+            assert(spec_upper(q) <= spec_upper(p));
+            assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int implies
+                match #[trigger] q.tab@[c]@[k] {
+                    Cell::Empty => true,
+                    Cell::Own => post.decls@[c].kind == Kind::Append
+                        && k * (post.block_size as int) < spec_upper_c(q, post.decls@[c].ahead as nat)
+                        && (k + 1) * (post.block_size as int) > q.n as int,
+                    Cell::Shared(d) => post.has(q.group as int, d)
+                        && (post.decls@[c].kind == Kind::Append ==> {
+                            &&& (k + 1) * (post.block_size as int) <= q.n as int
+                            &&& post.decls@[c].window == 0
+                                || (k + 1) * (post.block_size as int) + (post.decls@[c].window as int) > q.n as int
+                        }),
+                }
+            by {
+                lemma_commit_cell(pre, post, r, snaps, c, k);
+                assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == commit_reserved(pre, p, c));
+            };
+            assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
+                && #[trigger] q.tab@[c]@[k] != Cell::Own implies q.pval@[c][k] =~= blank_val(post.block_size as nat) by {};
+        }
+    };
+}
+
+/// The commit keeps `step_inv`: C9 and the facts of the steps still in flight.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+    ensures
+        post.step_inv(),
+{
+    reveal(spec_commit);
+    reveal(Contexts::step_inv);
+    let p = pre.reqs@[r];
+    lemma_landing(pre, r);
+    assert(pre.reqs@[r] == p);
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies {
+        let req = post.reqs@[rr];
+        let b = post.block_size as int;
+        &&& forall|c: int, k: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Append
+            && 0 <= k < post.num_indices as int
+            && step_index(k, req.n as int, spec_upper_c(req, post.decls@[c].ahead as nat), b) ==>
+            #[trigger] req.tab@[c]@[k] == Cell::Own
+        &&& forall|i: int, j: int|
+            0 <= j < i < req.steps@.len() && req.steps@[i].forwarded ==> req.steps@[j].forwarded
+        &&& forall|i: int, j: int|
+            0 <= j < i < req.steps@.len() && req.steps@[i].placed ==> req.steps@[j].placed
+        &&& forall|j: int| 0 <= j < req.steps@.len() ==> {
+            let s = #[trigger] req.steps@[j];
+            let prev_rec = spec_prev_record(req, j);
+            &&& 1 <= s.bound <= post.max_bound
+            &&& s.forwarded ==> s.placed
+            &&& !s.forwarded ==> s.out@.len() == 0
+            &&& s.forwarded ==> {
+                &&& s.base as int == spec_prev_n(req, j)
+                &&& s.top as int == s.base as int + s.bound as int
+                &&& s.base < s.committed_pos
+                &&& s.committed_pos <= s.top
+                &&& s.inputs@.len() == s.top as int + 1
+                &&& s.record@ =~= prev_rec + s.out@
+                &&& (s.committed_pos as int) < s.record@.len()
+                &&& s.record@.subrange(0, s.committed_pos as int) =~= s.inputs@.subrange(0, s.committed_pos as int)
+            }
+        }
+    } by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        } else {
+            let q = post.reqs@[r];
+            let rest = commit_rest(p);
+            let b = pre.block_size as int;
+            let m = p.steps@[0].committed_pos as int;
+            lemma_sum_bounds_tail(p.steps@);
+            assert forall|j: int| 0 <= j < rest.len() implies #[trigger] rest[j] == p.steps@[j + 1] by {};
+            assert forall|j: int| 0 <= j < q.steps@.len() implies
+                spec_prev_record(q, j) == spec_prev_record(p, j + 1) && spec_prev_n(q, j) == spec_prev_n(p, j + 1)
+            by {
+                if j > 0 {
+                    assert(q.steps@[j - 1] == p.steps@[j]);
+                }
+            };
+            assert forall|j: int| 0 <= j < q.steps@.len() implies {
+                let s = #[trigger] q.steps@[j];
+                let prev_rec = spec_prev_record(q, j);
+                &&& 1 <= s.bound <= post.max_bound
+                &&& s.forwarded ==> s.placed
+                &&& !s.forwarded ==> s.out@.len() == 0
+                &&& s.forwarded ==> {
+                    &&& s.base as int == spec_prev_n(q, j)
+                    &&& s.top as int == s.base as int + s.bound as int
+                    &&& s.base < s.committed_pos
+                    &&& s.committed_pos <= s.top
+                    &&& s.inputs@.len() == s.top as int + 1
+                    &&& s.record@ =~= prev_rec + s.out@
+                    &&& (s.committed_pos as int) < s.record@.len()
+                    &&& s.record@.subrange(0, s.committed_pos as int) =~= s.inputs@.subrange(0, s.committed_pos as int)
                 }
             } by {
-                if exists|c: int, k: int|
-                    0 <= c < nc && old_m.decls@[c].kind == Kind::Append
-                    && 0 <= k < ni
-                    && old_m.reqs@[r].tab@[c]@[k] == Some(b as usize)
-                    && ob.state == BlockState::Private
-                    && written <= k * bs + j
-                    && k * bs + j < s_top
-                {
-                    let (c, k) = choose|c: int, k: int|
-                        0 <= c < nc && old_m.decls@[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && old_m.reqs@[r].tab@[c]@[k] == Some(b as usize)
-                        && ob.state == BlockState::Private
-                        && written <= k * bs + j
-                        && k * bs + j < s_top;
-                    assert(mid_snaps.commit_append_cell_post(r, c, k, m, reserved, r2, new_tab[c]@[k]));
-                    assert(!spec_commit_dropped(old_m, r, c, k, m, reserved));
-                    assert(!spec_commit_dup(old_m, r, c, k, m, r2));
-                    assert(!mid_snaps.commit_unheld(c, k, m));
-                    assert(new_tab[c]@[k] == Some(b as usize));
-                    assert(pb.val@[j].is_none());
-                } else {
-                    if exists|c: int, k: int|
-                        0 <= c < nc && old_m.decls@[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && new_tab[c]@[k] == Some(b as usize)
-                        && ob.state == BlockState::Private
-                        && written <= k * bs + j
-                        && k * bs + j < s_top
-                    {
-                        let (c, k) = choose|c: int, k: int|
-                            0 <= c < nc && old_m.decls@[c].kind == Kind::Append
-                            && 0 <= k < ni
-                            && new_tab[c]@[k] == Some(b as usize)
-                            && ob.state == BlockState::Private
-                            && written <= k * bs + j
-                            && k * bs + j < s_top;
-                        assert(mid_snaps.commit_append_cell_post(r, c, k, m, reserved, r2, new_tab[c]@[k]));
-                        assert(old_m.reqs@[r].tab@[c]@[k] == Some(b as usize));
-                        assert(false);
-                    }
-                    assert(pb.val@[j] == ob.val@[j]);
-                }
+                assert(q.steps@[j] == p.steps@[j + 1]);
+            };
+            assert forall|i: int, j: int| 0 <= j < i < q.steps@.len() && q.steps@[i].forwarded implies q.steps@[j].forwarded by {
+                assert(q.steps@[i] == p.steps@[i + 1] && q.steps@[j] == p.steps@[j + 1]);
+            };
+            assert forall|i: int, j: int| 0 <= j < i < q.steps@.len() && q.steps@[i].placed implies q.steps@[j].placed by {
+                assert(q.steps@[i] == p.steps@[i + 1] && q.steps@[j] == p.steps@[j + 1]);
+            };
+            // C9: a block the steps still in flight reserve past `m` was reserved past `n` and
+            // stays private.
+            assert forall|c: int, k: int|
+                0 <= c < post.decls@.len()
+                && post.decls@[c].kind == Kind::Append
+                && 0 <= k < post.num_indices as int
+                && step_index(k, q.n as int, spec_upper_c(q, post.decls@[c].ahead as nat), b) implies
+                #[trigger] q.tab@[c]@[k] == Cell::Own
+            by {
+                let ahead = pre.decls@[c].ahead as nat;
+                assert(spec_upper_c(q, ahead) == commit_reserved(pre, p, c));
+                assert(commit_reserved(pre, p, c) <= spec_upper_c(p, ahead));
+                assert(step_index(k, p.n as int, spec_upper_c(p, ahead), b));
+                assert(p.tab@[c]@[k] == Cell::Own);
+                lemma_commit_cell(pre, post, r, snaps, c, k);
             };
         }
-    }
+    };
+}
 
-    proof fn lemma_commit_block_at(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-        b: int,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            0 <= b < old_m.blocks@.len(),
-            old_m.blocks@.len() <= usize::MAX as int,
-            old_m.block_size >= 1,
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.ver == old_m.ver,
-            mid_snaps.reqs@ == old_m.reqs@,
-            g == old_m.reqs@[r].group,
-            take_snaps.len() == old_m.decls@.len(),
-            r2.len() >= m,
-            m >= 0,
-            old_m.blocks@[b].val@.len() == old_m.block_size as int,
-            old_m.reqs@[r].tab@.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] old_m.reqs@[r].tab@[c])@.len() == old_m.num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some() ==>
-                (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len(),
-            Self::spec_commit_snaps_frame(old_m, mid_snaps, g, r2, boundary, take_snaps),
-            Self::spec_commit_plan_lists(
-                mid_snaps, r, m, reserved, r2, done, to_free, to_publish,
-                mid_snaps.decls@.len() as int, 0,
-                if done { mid_snaps.decls@.len() as int } else { 0 },
-            ),
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            !done ==> {
-                &&& new_tab.len() == old_m.decls@.len()
-                &&& forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] new_tab[c])@.len() == old_m.num_indices as int
-                &&& forall|c: int, k: int|
-                    0 <= c < old_m.decls@.len()
-                    && old_m.decls@[c].kind == Kind::Append
-                    && 0 <= k < old_m.num_indices as int ==>
-                    mid_snaps.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] new_tab[c]@[k])
-            },
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let bb = (#[trigger] to_free[i]) as int;
-                0 <= bb < mid_snaps.blocks@.len()
-                && mid_snaps.blocks@[bb].state == BlockState::Private
-                && mid_snaps.spec_holds(r, bb)
-            },
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let bb = (#[trigger] to_publish[i]).0 as int;
-                0 <= bb < mid_snaps.blocks@.len()
-                && mid_snaps.blocks@[bb].state == BlockState::Private
-            },
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some()
-                && (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r].tab@[c]@[k].unwrap() as int].state == BlockState::Private ==>
-                old_m.decls@[c].kind == Kind::Append,
-            forall|c: int|
-                0 <= c < old_m.decls@.len() && (#[trigger] old_m.reqs@[r].live@[c]).is_some() ==>
-                old_m.decls@[c].kind == Kind::Overwrite,
-            forall|c1: int, k1: int, c2: int, k2: int|
-                0 <= c1 < old_m.decls@.len() && 0 <= k1 < old_m.num_indices as int
-                && 0 <= c2 < old_m.decls@.len() && 0 <= k2 < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c1]@[k1]).is_some()
-                && (#[trigger] old_m.reqs@[r].tab@[c2]@[k2]) == old_m.reqs@[r].tab@[c1]@[k1]
-                && (old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int].state == BlockState::Private ==>
-                c1 == c2 && k1 == k2,
-            forall|bb: int| 0 <= bb < old_m.blocks@.len() ==> (
-                (mid_snaps.blocks@[bb].state == BlockState::Private
-                    <==> old_m.blocks@[bb].state == BlockState::Private)
-                && (old_m.blocks@[bb].state == BlockState::Private ==>
-                    mid_snaps.blocks@[bb] == old_m.blocks@[bb])
-            ),
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int ==> (
-                    spec_commit_dropped(mid_snaps, r, c, k, m, reserved)
-                        == spec_commit_dropped(old_m, r, c, k, m, reserved)
-                    && spec_commit_full(mid_snaps, r, c, k, m) == spec_commit_full(old_m, r, c, k, m)
-                    && spec_commit_dup(mid_snaps, r, c, k, m, r2) == spec_commit_dup(old_m, r, c, k, m, r2)
+/// The commit keeps `content_inv`: the request it keeps running has the same device progress,
+/// the positions it clears lie past it, and a block it maps is keyed over `r2`.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
+proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+    ensures
+        post.content_inv(),
+{
+    reveal(spec_commit);
+    reveal(Contexts::content_inv);
+    let p = pre.reqs@[r];
+    lemma_landing(pre, r);
+    assert(pre.reqs@[r] == p);
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies {
+        let req = post.reqs@[rr];
+        let dn = spec_dev_n(req);
+        let drec = spec_dev_rec(req);
+        let b = post.block_size as int;
+        &&& forall|c: int, i: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Append
+            && 0 <= i < dn
+            && #[trigger] req.tab@[c]@[block_of(i, b)] == Cell::Own ==>
+            req.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+                post.ver as nat,
+                c as nat,
+                post.decls@[c].by_content,
+                post.decls@[c].after as nat,
+                drec,
+                i,
+            ))
+        &&& forall|c: int, k: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Append
+            && 0 <= k < post.num_indices as int ==>
+            match #[trigger] req.tab@[c]@[k] {
+                Cell::Shared(d) => d.0@ == spec_block_digest(
+                    post.ver as nat,
+                    c as nat,
+                    post.decls@[c].by_content,
+                    post.decls@[c].after as nat,
+                    req.rec@,
+                    k,
+                    post.block_size as nat,
                 ),
-        ensures
-            ({
-                let nc = old_m.decls@.len() as int;
-                let ni = old_m.num_indices as int;
-                let bs = old_m.block_size as int;
-                let ob = old_m.spec_blocks()[b];
-                let pb = post.spec_blocks()[b];
-                let is_pub = exists|c: int, k: int|
-                    0 <= c < nc && 0 <= k < ni
-                    && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                    && spec_commit_full(old_m, r, c, k, m)
-                    && !spec_commit_dup(old_m, r, c, k, m, r2);
-                let is_freed_append = exists|c: int, k: int|
-                    0 <= c < nc && 0 <= k < ni
-                    && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                    && (spec_commit_dropped(old_m, r, c, k, m, reserved)
-                        || spec_commit_dup(old_m, r, c, k, m, r2));
-                let is_own_freed = if done {
-                    ob.spec_state() == BlockState::Private && old_m.spec_holds(r, b) && !is_pub
-                } else {
-                    is_freed_append
-                };
-                if ob.spec_state() == BlockState::Free {
-                    if pb.spec_state() == BlockState::Free {
-                        pb == ob
-                    } else {
-                        exists|c: int|
-                            0 <= c < nc
-                            && take_snaps[c]
-                            && !old_m.has_shared_key(
-                                g,
-                                snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                            )
-                            && spec_shared_matches(
-                                post,
-                                g,
-                                b as usize,
-                                snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                            )
-                            && pb.spec_val() =~= key_content(
-                                snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                                bs as nat,
-                            )
-                    }
-                } else if is_own_freed {
-                    spec_block_free(pb, bs as nat)
-                } else if is_pub {
-                    &&& pb.spec_state() == BlockState::Shared
-                    &&& pb.spec_group() == Some(g)
-                    &&& pb.spec_val() == ob.spec_val()
-                    &&& forall|c: int, k: int|
-                        0 <= c < nc && 0 <= k < ni
-                        && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                        && spec_commit_full(old_m, r, c, k, m)
-                        && !spec_commit_dup(old_m, r, c, k, m, r2) ==>
-                        spec_shared_matches(
-                            post,
-                            g,
-                            b as usize,
-                            block_key_spec(
-                                old_m.spec_ver() as nat,
-                                c as nat,
-                                old_m.spec_decls()[c].by_content,
-                                r2,
-                                k,
-                                bs,
-                            ),
-                        )
-                } else {
-                    &&& pb.spec_state() == ob.spec_state()
-                    &&& pb.spec_group() == ob.spec_group()
-                    &&& pb.spec_key() == ob.spec_key()
-                    &&& pb.spec_val().len() == bs
-                    &&& forall|j: int| 0 <= j < bs ==> {
-                        if !done && exists|c: int, k: int|
-                            0 <= c < nc && old_m.spec_decls()[c].kind == Kind::Append
-                            && 0 <= k < ni
-                            && old_m.spec_reqs()[r].tab@[c]@[k] == Some(b as usize)
-                            && ob.spec_state() == BlockState::Private
-                            && written <= k * bs + j
-                            && k * bs + j < s_top
-                        {
-                            pb.spec_val()[j].is_none()
-                        } else {
-                            pb.spec_val()[j] == ob.spec_val()[j]
-                        }
-                    }
-                }
-            }),
-    {
-        let nc = old_m.decls@.len() as int;
-        let ni = old_m.num_indices as int;
-        let ob = old_m.blocks@[b];
-        assert(old_m.spec_blocks()[b] == ob);
-        assert(old_m.spec_reqs()[r] == old_m.reqs@[r]);
-        assert(old_m.spec_decls() == old_m.decls@);
-        let is_pub = exists|c: int, k: int|
-            0 <= c < nc && 0 <= k < ni
-            && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-            && spec_commit_full(old_m, r, c, k, m)
-            && !spec_commit_dup(old_m, r, c, k, m, r2);
-        let is_freed_append = exists|c: int, k: int|
-            0 <= c < nc && 0 <= k < ni
-            && (#[trigger] old_m.reqs@[r].tab@[c]@[k]) == Some(b as usize)
-            && (spec_commit_dropped(old_m, r, c, k, m, reserved)
-                || spec_commit_dup(old_m, r, c, k, m, r2));
-        let is_own_freed = if done {
-            ob.state == BlockState::Private && old_m.spec_holds(r, b) && !is_pub
-        } else {
-            is_freed_append
-        };
-        if ob.state == BlockState::Free {
-            Self::lemma_commit_block_free(
-                old_m, mid_snaps, post, r, g, m, r2, rest, written, s_top, boundary, take_snaps,
-                done, new_tab, to_free, to_publish, b,
-            );
-        } else {
-            assert(mid_snaps.blocks@[b] == ob) by {
-                reveal(Contexts::spec_commit_snaps_frame);
-            };
-            if is_own_freed {
-                Self::lemma_commit_block_freed(
-                    old_m, mid_snaps, post, r, g, m, reserved, r2, rest, written, s_top,
-                    done, new_tab, to_free, to_publish, b,
-                );
-            } else if is_pub {
-                Self::lemma_commit_block_pub(
-                    old_m, mid_snaps, post, r, g, m, reserved, r2, rest, written, s_top,
-                    done, new_tab, to_free, to_publish, b,
-                );
-            } else {
-                Self::lemma_commit_block_other(
-                    old_m, mid_snaps, post, r, g, m, reserved, r2, rest, written, s_top,
-                    done, new_tab, to_free, to_publish, b,
-                );
+                _ => true,
             }
-        }
-    }
+        &&& forall|c: int|
+            0 <= c < post.decls@.len() && post.decls@[c].kind == Kind::Overwrite ==>
+            #[trigger] req.lval@[c] == Some(state_at(post.ver as nat, c as nat, drec, dn))
+    } by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        } else {
+            let q = post.reqs@[r];
+            let s = p.steps@[0];
+            let r2 = s.record@;
+            let m = s.committed_pos as int;
+            let b = pre.block_size as int;
+            lemma_commit_dev(pre, r, q);
+            let dn = spec_dev_n(p);
+            let drec = spec_dev_rec(p);
+            assert(spec_dev_n(q) == dn && spec_dev_rec(q) == drec);
 
-    proof fn lemma_commit_blocks(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            old_m.blocks@.len() <= usize::MAX as int,
-            old_m.block_size >= 1,
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.ver == old_m.ver,
-            mid_snaps.reqs@ == old_m.reqs@,
-            g == old_m.reqs@[r].group,
-            take_snaps.len() == old_m.decls@.len(),
-            r2.len() >= m,
-            m >= 0,
-            forall|b: int| 0 <= b < old_m.blocks@.len() ==>
-                old_m.blocks@[b].val@.len() == old_m.block_size as int,
-            old_m.reqs@[r].tab@.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] old_m.reqs@[r].tab@[c])@.len() == old_m.num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some() ==>
-                (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len(),
-            Self::spec_commit_snaps_frame(old_m, mid_snaps, g, r2, boundary, take_snaps),
-            Self::spec_commit_plan_lists(
-                mid_snaps, r, m, reserved, r2, done, to_free, to_publish,
-                mid_snaps.decls@.len() as int, 0,
-                if done { mid_snaps.decls@.len() as int } else { 0 },
-            ),
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            !done ==> {
-                &&& new_tab.len() == old_m.decls@.len()
-                &&& forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] new_tab[c])@.len() == old_m.num_indices as int
-                &&& forall|c: int, k: int|
-                    0 <= c < old_m.decls@.len()
-                    && old_m.decls@[c].kind == Kind::Append
-                    && 0 <= k < old_m.num_indices as int ==>
-                    mid_snaps.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] new_tab[c]@[k])
-            },
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let bb = (#[trigger] to_free[i]) as int;
-                0 <= bb < mid_snaps.blocks@.len()
-                && mid_snaps.blocks@[bb].state == BlockState::Private
-                && mid_snaps.spec_holds(r, bb)
-            },
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let bb = (#[trigger] to_publish[i]).0 as int;
-                0 <= bb < mid_snaps.blocks@.len()
-                && mid_snaps.blocks@[bb].state == BlockState::Private
-            },
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some()
-                && (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r].tab@[c]@[k].unwrap() as int].state == BlockState::Private ==>
-                old_m.decls@[c].kind == Kind::Append,
-            forall|c: int|
-                0 <= c < old_m.decls@.len() && (#[trigger] old_m.reqs@[r].live@[c]).is_some() ==>
-                old_m.decls@[c].kind == Kind::Overwrite,
-            forall|c1: int, k1: int, c2: int, k2: int|
-                0 <= c1 < old_m.decls@.len() && 0 <= k1 < old_m.num_indices as int
-                && 0 <= c2 < old_m.decls@.len() && 0 <= k2 < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c1]@[k1]).is_some()
-                && (#[trigger] old_m.reqs@[r].tab@[c2]@[k2]) == old_m.reqs@[r].tab@[c1]@[k1]
-                && (old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r].tab@[c1]@[k1].unwrap() as int].state == BlockState::Private ==>
-                c1 == c2 && k1 == k2,
-            forall|bb: int| 0 <= bb < old_m.blocks@.len() ==> (
-                (mid_snaps.blocks@[bb].state == BlockState::Private
-                    <==> old_m.blocks@[bb].state == BlockState::Private)
-                && (old_m.blocks@[bb].state == BlockState::Private ==>
-                    mid_snaps.blocks@[bb] == old_m.blocks@[bb])
-            ),
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int ==> (
-                    spec_commit_dropped(mid_snaps, r, c, k, m, reserved)
-                        == spec_commit_dropped(old_m, r, c, k, m, reserved)
-                    && spec_commit_full(mid_snaps, r, c, k, m) == spec_commit_full(old_m, r, c, k, m)
-                    && spec_commit_dup(mid_snaps, r, c, k, m, r2) == spec_commit_dup(old_m, r, c, k, m, r2)
-                ),
-        ensures
-            ({
-                let nc = old_m.decls@.len() as int;
-                let ni = old_m.num_indices as int;
-                let bs = old_m.block_size as int;
-                let nb = old_m.blocks@.len() as int;
-                forall|b: int| 0 <= b < nb ==> {
-                    let ob = old_m.spec_blocks()[b];
-                    let pb = #[trigger] post.spec_blocks()[b];
-                    let is_pub = exists|c: int, k: int|
-                        0 <= c < nc && 0 <= k < ni
-                        && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                        && spec_commit_full(old_m, r, c, k, m)
-                        && !spec_commit_dup(old_m, r, c, k, m, r2);
-                    let is_freed_append = exists|c: int, k: int|
-                        0 <= c < nc && 0 <= k < ni
-                        && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                        && (spec_commit_dropped(old_m, r, c, k, m, reserved)
-                            || spec_commit_dup(old_m, r, c, k, m, r2));
-                    let is_own_freed = if done {
-                        ob.spec_state() == BlockState::Private && old_m.spec_holds(r, b) && !is_pub
-                    } else {
-                        is_freed_append
-                    };
-                    if ob.spec_state() == BlockState::Free {
-                        if pb.spec_state() == BlockState::Free {
-                            pb == ob
-                        } else {
-                            exists|c: int|
-                                0 <= c < nc
-                                && take_snaps[c]
-                                && !old_m.has_shared_key(
-                                    g,
-                                    snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                                )
-                                && spec_shared_matches(
-                                    post,
-                                    g,
-                                    b as usize,
-                                    snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                                )
-                                && pb.spec_val() =~= key_content(
-                                    snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                                    bs as nat,
-                                )
-                        }
-                    } else if is_own_freed {
-                        spec_block_free(pb, bs as nat)
-                    } else if is_pub {
-                        &&& pb.spec_state() == BlockState::Shared
-                        &&& pb.spec_group() == Some(g)
-                        &&& pb.spec_val() == ob.spec_val()
-                        &&& forall|c: int, k: int|
-                            0 <= c < nc && 0 <= k < ni
-                            && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                            && spec_commit_full(old_m, r, c, k, m)
-                            && !spec_commit_dup(old_m, r, c, k, m, r2) ==>
-                            spec_shared_matches(
-                                post,
-                                g,
-                                b as usize,
-                                block_key_spec(
-                                    old_m.spec_ver() as nat,
-                                    c as nat,
-                                    old_m.spec_decls()[c].by_content,
-                                    r2,
-                                    k,
-                                    bs,
-                                ),
-                            )
-                    } else {
-                        &&& pb.spec_state() == ob.spec_state()
-                        &&& pb.spec_group() == ob.spec_group()
-                        &&& pb.spec_key() == ob.spec_key()
-                        &&& pb.spec_val().len() == bs
-                        &&& forall|j: int| 0 <= j < bs ==> {
-                            if !done && exists|c: int, k: int|
-                                0 <= c < nc && old_m.spec_decls()[c].kind == Kind::Append
-                                && 0 <= k < ni
-                                && old_m.spec_reqs()[r].tab@[c]@[k] == Some(b as usize)
-                                && ob.spec_state() == BlockState::Private
-                                && written <= k * bs + j
-                                && k * bs + j < s_top
-                            {
-                                pb.spec_val()[j].is_none()
-                            } else {
-                                pb.spec_val()[j] == ob.spec_val()[j]
-                            }
-                        }
-                    }
-                }
-            }),
-    {
-        assert forall|b: int| 0 <= b < old_m.blocks@.len() implies ({
-            let nc = old_m.decls@.len() as int;
-            let ni = old_m.num_indices as int;
-            let bs = old_m.block_size as int;
-            let ob = old_m.spec_blocks()[b];
-            let pb = #[trigger] post.spec_blocks()[b];
-            let is_pub = exists|c: int, k: int|
-                0 <= c < nc && 0 <= k < ni
-                && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                && spec_commit_full(old_m, r, c, k, m)
-                && !spec_commit_dup(old_m, r, c, k, m, r2);
-            let is_freed_append = exists|c: int, k: int|
-                0 <= c < nc && 0 <= k < ni
-                && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                && (spec_commit_dropped(old_m, r, c, k, m, reserved)
-                    || spec_commit_dup(old_m, r, c, k, m, r2));
-            let is_own_freed = if done {
-                ob.spec_state() == BlockState::Private && old_m.spec_holds(r, b) && !is_pub
-            } else {
-                is_freed_append
+            assert forall|c: int, i: int|
+                0 <= c < post.decls@.len()
+                && post.decls@[c].kind == Kind::Append
+                && 0 <= i < dn
+                && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
+                q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+                    pre.ver as nat,
+                    c as nat,
+                    pre.decls@[c].by_content,
+                    pre.decls@[c].after as nat,
+                    drec,
+                    i,
+                ))
+            by {
+                let k = block_of(i, b);
+                let j = slot_of(i, b);
+                assert(i < pre.max_len as int);
+                lemma_div_mod_bounds(i, b, pre.max_len as int, ((pre.max_len as int) + b - 1) / b);
+                assert(k < pre.num_indices as int) by (nonlinear_arith)
+                    requires k * b <= i, i < pre.max_len as int, pre.max_len as int <= pre.num_indices as int * b, b >= 1;
+                lemma_commit_cell(pre, post, r, snaps, c, k);
+                assert(p.tab@[c]@[k] == Cell::Own);
+                let ahead = pre.decls@[c].ahead as nat;
+                assert(spec_written_max(m, commit_rest(p), ahead) >= dn);
+                assert(!commit_clear(pre, p, c, k, j));
+                assert(q.pval@[c][k][j] == p.pval@[c][k][j]);
             };
-            if ob.spec_state() == BlockState::Free {
-                if pb.spec_state() == BlockState::Free {
-                    pb == ob
-                } else {
-                    exists|c: int|
-                        0 <= c < nc
-                        && take_snaps[c]
-                        && !old_m.has_shared_key(
-                            g,
-                            snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                        )
-                        && spec_shared_matches(
-                            post,
-                            g,
-                            b as usize,
-                            snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                        )
-                        && pb.spec_val() =~= key_content(
-                            snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                            bs as nat,
-                        )
-                }
-            } else if is_own_freed {
-                spec_block_free(pb, bs as nat)
-            } else if is_pub {
-                &&& pb.spec_state() == BlockState::Shared
-                &&& pb.spec_group() == Some(g)
-                &&& pb.spec_val() == ob.spec_val()
-                &&& forall|c: int, k: int|
-                    0 <= c < nc && 0 <= k < ni
-                    && (#[trigger] old_m.spec_reqs()[r].tab@[c]@[k]) == Some(b as usize)
-                    && spec_commit_full(old_m, r, c, k, m)
-                    && !spec_commit_dup(old_m, r, c, k, m, r2) ==>
-                    spec_shared_matches(
-                        post,
-                        g,
-                        b as usize,
-                        block_key_spec(
-                            old_m.spec_ver() as nat,
-                            c as nat,
-                            old_m.spec_decls()[c].by_content,
-                            r2,
-                            k,
-                            bs,
-                        ),
-                    )
-            } else {
-                &&& pb.spec_state() == ob.spec_state()
-                &&& pb.spec_group() == ob.spec_group()
-                &&& pb.spec_key() == ob.spec_key()
-                &&& pb.spec_val().len() == bs
-                &&& forall|j: int| 0 <= j < bs ==> {
-                    if !done && exists|c: int, k: int|
-                        0 <= c < nc && old_m.spec_decls()[c].kind == Kind::Append
-                        && 0 <= k < ni
-                        && old_m.spec_reqs()[r].tab@[c]@[k] == Some(b as usize)
-                        && ob.spec_state() == BlockState::Private
-                        && written <= k * bs + j
-                        && k * bs + j < s_top
-                    {
-                        pb.spec_val()[j].is_none()
-                    } else {
-                        pb.spec_val()[j] == ob.spec_val()[j]
-                    }
-                }
-            }
-        }) by {
-            Self::lemma_commit_block_at(
-                old_m, mid_snaps, post, r, g, m, reserved, r2, rest, written, s_top,
-                boundary, take_snaps, done, new_tab, to_free, to_publish, b,
-            );
-        };
-    }
-
-    proof fn lemma_commit_cells(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        reserved: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        boundary: int,
-        take_snaps: Seq<bool>,
-        snap_blocks: Seq<Option<usize>>,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.ver == old_m.ver,
-            mid_snaps.reqs@ == old_m.reqs@,
-            g == old_m.reqs@[r].group,
-            take_snaps.len() == old_m.decls@.len(),
-            snap_blocks.len() == old_m.decls@.len(),
-            new_tab.len() == old_m.decls@.len(),
-            old_m.reqs@[r].tab@.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] old_m.reqs@[r].tab@[c])@.len() == old_m.num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r].tab@[c]@[k]).is_some() ==>
-                (old_m.reqs@[r].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] new_tab[c])@.len() == old_m.num_indices as int,
-            Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==> match #[trigger] snap_blocks[c] {
-                Some(b) => {
-                    &&& take_snaps[c]
-                    &&& old_m.decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < mid_snaps.blocks@.len()
-                    &&& mid_snaps.blocks@[b as int].state == BlockState::Shared
-                    &&& mid_snaps.blocks@[b as int].group == Some(g)
-                    &&& mid_snaps.blocks@[b as int].key.is_some()
-                    &&& mid_snaps.blocks@[b as int].key.unwrap().spec_view()
-                        == snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)
-                }
-                None => !take_snaps[c],
-            },
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len()
-                && old_m.decls@[c].kind == Kind::Append
-                && 0 <= k < old_m.num_indices as int ==>
-                mid_snaps.commit_append_cell_post(r, c, k, m, reserved, r2, #[trigger] new_tab[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len()
-                && old_m.decls@[c].kind == Kind::Overwrite
-                && 0 <= k < old_m.num_indices as int ==>
-                (#[trigger] new_tab[c]@[k]) == (
-                    if take_snaps[c] && (k + 1) * (old_m.block_size as int) == boundary {
-                        snap_blocks[c]
-                    } else {
-                        mid_snaps.reqs@[r].tab@[c]@[k]
-                    }
-                ),
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let bb = (#[trigger] to_free[i]) as int;
-                0 <= bb < mid_snaps.blocks@.len() && mid_snaps.blocks@[bb].state == BlockState::Private
-            },
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let bb = (#[trigger] to_publish[i]).0 as int;
-                0 <= bb < mid_snaps.blocks@.len() && mid_snaps.blocks@[bb].state == BlockState::Private
-            },
-            forall|bb: int| 0 <= bb < old_m.blocks@.len() ==> (
-                (mid_snaps.blocks@[bb].state == BlockState::Private
-                    <==> old_m.blocks@[bb].state == BlockState::Private)
-                && (old_m.blocks@[bb].state == BlockState::Private ==>
-                    mid_snaps.blocks@[bb] == old_m.blocks@[bb])
-            ),
-            forall|kv: SpecKey| kv.form != KeyForm::Snapshot ==> (
-                mid_snaps.has_shared_key(g, kv) == old_m.has_shared_key(g, kv)
-            ),
-            forall|sb: usize, kv: SpecKey| kv.form != KeyForm::Snapshot ==> (
-                spec_shared_matches(mid_snaps, g, sb, kv) == spec_shared_matches(old_m, g, sb, kv)
-            ),
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int ==> (
-                    spec_commit_dropped(mid_snaps, r, c, k, m, reserved)
-                        == spec_commit_dropped(old_m, r, c, k, m, reserved)
-                    && spec_commit_full(mid_snaps, r, c, k, m) == spec_commit_full(old_m, r, c, k, m)
-                    && spec_commit_dup(mid_snaps, r, c, k, m, r2) == spec_commit_dup(old_m, r, c, k, m, r2)
-                ),
-        ensures
-            post.spec_reqs()[r].tab@.len() == old_m.spec_decls().len(),
-            forall|c: int| 0 <= c < old_m.spec_decls().len() ==>
-                (#[trigger] post.spec_reqs()[r].tab@[c])@.len() == old_m.spec_num_indices() as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.spec_decls().len()
-                && old_m.spec_decls()[c].kind == Kind::Append
-                && 0 <= k < old_m.spec_num_indices() as int ==> {
-                let cell = #[trigger] post.spec_reqs()[r].tab@[c]@[k];
-                if spec_commit_dropped(old_m, r, c, k, m, reserved) || old_m.commit_unheld(c, k, m) {
-                    cell.is_none()
-                } else if spec_commit_dup(old_m, r, c, k, m, r2) {
-                    match cell {
-                        Some(sb) => spec_shared_matches(
-                            old_m,
-                            g,
-                            sb,
-                            block_key_spec(
-                                old_m.spec_ver() as nat,
-                                c as nat,
-                                old_m.spec_decls()[c].by_content,
-                                r2,
-                                k,
-                                old_m.spec_block_size() as int,
-                            ),
-                        ),
-                        None => false,
-                    }
-                } else {
-                    cell == old_m.spec_reqs()[r].tab@[c]@[k]
-                }
-            },
-            forall|c: int, k: int|
-                0 <= c < old_m.spec_decls().len()
-                && old_m.spec_decls()[c].kind == Kind::Overwrite
-                && 0 <= k < old_m.spec_num_indices() as int ==> {
-                let cell = #[trigger] post.spec_reqs()[r].tab@[c]@[k];
-                if take_snaps[c] && (k + 1) * (old_m.spec_block_size() as int) == boundary {
-                    match cell {
-                        Some(sb) => spec_shared_matches(
-                            post,
-                            g,
-                            sb,
-                            snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                        ),
-                        None => false,
-                    }
-                } else {
-                    cell == old_m.spec_reqs()[r].tab@[c]@[k]
-                }
-            },
-    {
-        reveal(Contexts::spec_commit_finish_running_frame);
-        let nc = old_m.decls@.len() as int;
-        let ni = old_m.num_indices as int;
-        let bs = old_m.block_size as int;
-        assert(old_m.spec_reqs()[r] == old_m.reqs@[r]);
-        assert(post.spec_reqs()[r] == post.reqs@[r]);
-        assert(old_m.spec_decls() == old_m.decls@);
-        assert(post.spec_blocks() == post.blocks@);
-        assert(old_m.spec_blocks() == old_m.blocks@);
-
-        assert forall|c: int, k: int|
-            0 <= c < nc && old_m.decls@[c].kind == Kind::Append && 0 <= k < ni
-        implies {
-            let cell = #[trigger] post.reqs@[r].tab@[c]@[k];
-            if spec_commit_dropped(old_m, r, c, k, m, reserved) || old_m.commit_unheld(c, k, m) {
-                cell.is_none()
-            } else if spec_commit_dup(old_m, r, c, k, m, r2) {
-                match cell {
-                    Some(sb) => spec_shared_matches(
-                        old_m,
-                        g,
-                        sb,
-                        block_key_spec(old_m.ver as nat, c as nat, old_m.decls@[c].by_content, r2, k, bs),
+            assert forall|c: int, k: int|
+                0 <= c < post.decls@.len()
+                && post.decls@[c].kind == Kind::Append
+                && 0 <= k < post.num_indices as int implies
+                match #[trigger] q.tab@[c]@[k] {
+                    Cell::Shared(d) => d.0@ == spec_block_digest(
+                        pre.ver as nat,
+                        c as nat,
+                        pre.decls@[c].by_content,
+                        pre.decls@[c].after as nat,
+                        r2,
+                        k,
+                        pre.block_size as nat,
                     ),
-                    None => false,
+                    _ => true,
                 }
-            } else {
-                cell == old_m.reqs@[r].tab@[c]@[k]
-            }
-        } by {
-            assert(post.reqs@[r].tab@[c]@[k] == new_tab[c]@[k]);
-            assert(mid_snaps.commit_append_cell_post(r, c, k, m, reserved, r2, new_tab[c]@[k]));
-            let kv = block_key_spec(old_m.ver as nat, c as nat, old_m.decls@[c].by_content, r2, k, bs);
-            assert(kv.form != KeyForm::Snapshot);
-            assert(mid_snaps.has_shared_key(g, kv) == old_m.has_shared_key(g, kv));
-            if let Some(sb) = new_tab[c]@[k] {
-                assert(spec_shared_matches(mid_snaps, g, sb, kv) == spec_shared_matches(old_m, g, sb, kv));
-            }
-        };
-
-        assert forall|c: int, k: int|
-            0 <= c < nc && old_m.decls@[c].kind == Kind::Overwrite && 0 <= k < ni
-        implies {
-            let cell = #[trigger] post.reqs@[r].tab@[c]@[k];
-            if take_snaps[c] && (k + 1) * bs == boundary {
-                match cell {
-                    Some(sb) => spec_shared_matches(
-                        post,
-                        g,
-                        sb,
-                        snap_key_spec(old_m.ver as nat, c as nat, r2, boundary),
-                    ),
-                    None => false,
-                }
-            } else {
-                cell == old_m.reqs@[r].tab@[c]@[k]
-            }
-        } by {
-            assert(post.reqs@[r].tab@[c]@[k] == new_tab[c]@[k]);
-            if take_snaps[c] && (k + 1) * bs == boundary {
-                assert(snap_blocks[c].is_some());
-                let sb = snap_blocks[c].unwrap();
-                assert(mid_snaps.blocks@[sb as int].state == BlockState::Shared);
-                assert(forall|i: int| 0 <= i < to_free.len() ==> to_free[i] != sb);
-                assert(forall|i: int| 0 <= i < to_publish.len() ==> to_publish[i].0 != sb);
-                assert(post.blocks@[sb as int].state == BlockState::Shared);
-                assert(post.blocks@[sb as int].group == Some(g));
-                assert(post.blocks@[sb as int].key == mid_snaps.blocks@[sb as int].key);
-                assert(spec_shared_matches(post, g, sb, snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)));
-            }
-        };
-    }
-
-    proof fn lemma_commit_assemble_spec(
-        old_m: Contexts,
-        post: Contexts,
-        r: usize,
-        take_snaps: Seq<bool>,
-        g: usize,
-        m: int,
-        reserved: int,
-        written: int,
-        s_top: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        boundary: int,
-        done: bool,
-    )
-        requires
-            spec_same_config(old_m, post),
-            post.ver == old_m.ver,
-            spec_counters_match(post),
-            (r as int) < old_m.reqs@.len(),
-            post.reqs@.len() == old_m.reqs@.len(),
-            old_m.reqs@[r as int].state == RequestState::Running,
-            old_m.reqs@[r as int].steps@.len() >= 1,
-            old_m.reqs@[r as int].steps@[0].forwarded,
-            g == old_m.reqs@[r as int].group,
-            m == old_m.reqs@[r as int].steps@[0].committed_pos as int,
-            s_top == old_m.reqs@[r as int].steps@[0].top as int,
-            r2 == old_m.reqs@[r as int].steps@[0].out@,
-            rest == old_m.reqs@[r as int].steps@.subrange(1, old_m.reqs@[r as int].steps@.len() as int),
-            reserved == m + (spec_sum_bounds(rest) as int),
-            written == spec_written_max(m, rest),
-            ({
-                let bs = old_m.block_size as int;
-                let qb = (m / bs) * bs;
-                boundary == (if qb > old_m.reqs@[r as int].steps@[0].base as int { qb } else { 0 })
-            }),
-            done == (r2.len() >= old_m.max_len as int),
-            take_snaps.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() && take_snaps[c] ==>
-                old_m.decls@[c].kind == Kind::Overwrite && boundary > 0,
-            spec_room(old_m, g as int, old_m.count_new_snaps_from(g, r2, boundary, take_snaps, 0)),
-            spec_room(old_m, g as int, spec_alloc_set(old_m, post).len()),
-            post.ever@ =~= add_prefixes(old_m.ever@, r2, m as nat),
-            forall|rr: int| 0 <= rr < old_m.reqs@.len() && rr != r as int ==>
-                (#[trigger] post.reqs@[rr]) == old_m.reqs@[rr],
-            post.reqs@[r as int].rec@ == r2,
-            post.reqs@[r as int].group == g,
-            done ==> {
-                &&& post.reqs@[r as int].state == RequestState::Done
-                &&& post.reqs@[r as int].n == 0
-                &&& post.reqs@[r as int].steps@.len() == 0
-                &&& spec_req_empty_cells(post.reqs@[r as int], old_m.decls@.len() as int, old_m.num_indices as int)
-            },
-            !done ==> {
-                &&& post.reqs@[r as int].state == RequestState::Running
-                &&& post.reqs@[r as int].n as int == m
-                &&& post.reqs@[r as int].steps@ =~= rest
-                &&& post.reqs@[r as int].live@ == old_m.reqs@[r as int].live@
-                &&& post.reqs@[r as int].tab@.len() == old_m.decls@.len()
-                &&& forall|c: int| 0 <= c < old_m.decls@.len() ==>
-                    (#[trigger] post.reqs@[r as int].tab@[c])@.len() == old_m.num_indices as int
-                &&& forall|c: int, k: int|
-                    0 <= c < old_m.decls@.len()
-                    && old_m.decls@[c].kind == Kind::Append
-                    && 0 <= k < old_m.num_indices as int ==> {
-                    let cell = #[trigger] post.reqs@[r as int].tab@[c]@[k];
-                    if spec_commit_dropped(old_m, r as int, c, k, m, reserved) || old_m.commit_unheld(c, k, m) {
-                        cell.is_none()
-                    } else if spec_commit_dup(old_m, r as int, c, k, m, r2) {
-                        match cell {
-                            Some(sb) => spec_shared_matches(
-                                old_m,
-                                g,
-                                sb,
-                                block_key_spec(
-                                    old_m.ver as nat,
-                                    c as nat,
-                                    old_m.decls@[c].by_content,
-                                    r2,
-                                    k,
-                                    old_m.block_size as int,
-                                ),
-                            ),
-                            None => false,
-                        }
-                    } else {
-                        cell == old_m.reqs@[r as int].tab@[c]@[k]
+            by {
+                lemma_commit_cell(pre, post, r, snaps, c, k);
+                if let Cell::Shared(d) = q.tab@[c]@[k] {
+                    if p.tab@[c]@[k] == q.tab@[c]@[k] {
+                        // A block it held: keyed over the old record, which `r2` extends past it.
+                        let decl = pre.decls@[c];
+                        assert(pre.decl_ok(decl));
+                        assert((k + 1) * b <= p.n as int);
+                        assert(k >= 0);
+                        lemma_block_digest_prefix(
+                            pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.rec@, r2, k, b as nat);
+                        assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
                     }
                 }
-                &&& forall|c: int, k: int|
-                    0 <= c < old_m.decls@.len()
-                    && old_m.decls@[c].kind == Kind::Overwrite
-                    && 0 <= k < old_m.num_indices as int ==> {
-                    let cell = #[trigger] post.reqs@[r as int].tab@[c]@[k];
-                    if take_snaps[c] && (k + 1) * (old_m.block_size as int) == boundary {
-                        match cell {
-                            Some(sb) => spec_shared_matches(
-                                post,
-                                g,
-                                sb,
-                                snap_key_spec(old_m.ver as nat, c as nat, r2, boundary),
-                            ),
-                            None => false,
-                        }
-                    } else {
-                        cell == old_m.reqs@[r as int].tab@[c]@[k]
-                    }
-                }
-            },
-            ({
-                let nc = old_m.decls@.len() as int;
-                let ni = old_m.num_indices as int;
-                let bs = old_m.block_size as int;
-                let nb = old_m.blocks@.len() as int;
-                forall|b: int| 0 <= b < nb ==> {
-                    let ob = old_m.spec_blocks()[b];
-                    let pb = #[trigger] post.spec_blocks()[b];
-                    let is_pub = exists|c: int, k: int|
-                        0 <= c < nc && 0 <= k < ni
-                        && (#[trigger] old_m.spec_reqs()[r as int].tab@[c]@[k]) == Some(b as usize)
-                        && spec_commit_full(old_m, r as int, c, k, m)
-                        && !spec_commit_dup(old_m, r as int, c, k, m, r2);
-                    let is_freed_append = exists|c: int, k: int|
-                        0 <= c < nc && 0 <= k < ni
-                        && (#[trigger] old_m.spec_reqs()[r as int].tab@[c]@[k]) == Some(b as usize)
-                        && (spec_commit_dropped(old_m, r as int, c, k, m, reserved)
-                            || spec_commit_dup(old_m, r as int, c, k, m, r2));
-                    let is_own_freed = if done {
-                        ob.spec_state() == BlockState::Private && old_m.spec_holds(r as int, b) && !is_pub
-                    } else {
-                        is_freed_append
-                    };
-                    if ob.spec_state() == BlockState::Free {
-                        if pb.spec_state() == BlockState::Free {
-                            pb == ob
-                        } else {
-                            exists|c: int|
-                                0 <= c < nc
-                                && take_snaps[c]
-                                && !old_m.has_shared_key(
-                                    g,
-                                    snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                                )
-                                && spec_shared_matches(
-                                    post,
-                                    g,
-                                    b as usize,
-                                    snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                                )
-                                && pb.spec_val() =~= key_content(
-                                    snap_key_spec(old_m.spec_ver() as nat, c as nat, r2, boundary),
-                                    bs as nat,
-                                )
-                        }
-                    } else if is_own_freed {
-                        spec_block_free(pb, bs as nat)
-                    } else if is_pub {
-                        &&& pb.spec_state() == BlockState::Shared
-                        &&& pb.spec_group() == Some(g)
-                        &&& pb.spec_val() == ob.spec_val()
-                        &&& forall|c: int, k: int|
-                            0 <= c < nc && 0 <= k < ni
-                            && (#[trigger] old_m.spec_reqs()[r as int].tab@[c]@[k]) == Some(b as usize)
-                            && spec_commit_full(old_m, r as int, c, k, m)
-                            && !spec_commit_dup(old_m, r as int, c, k, m, r2) ==>
-                            spec_shared_matches(
-                                post,
-                                g,
-                                b as usize,
-                                block_key_spec(
-                                    old_m.spec_ver() as nat,
-                                    c as nat,
-                                    old_m.spec_decls()[c].by_content,
-                                    r2,
-                                    k,
-                                    bs,
-                                ),
-                            )
-                    } else {
-                        &&& pb.spec_state() == ob.spec_state()
-                        &&& pb.spec_group() == ob.spec_group()
-                        &&& pb.spec_key() == ob.spec_key()
-                        &&& pb.spec_val().len() == bs
-                        &&& forall|j: int| 0 <= j < bs ==> {
-                            if !done && exists|c: int, k: int|
-                                0 <= c < nc && old_m.spec_decls()[c].kind == Kind::Append
-                                && 0 <= k < ni
-                                && old_m.spec_reqs()[r as int].tab@[c]@[k] == Some(b as usize)
-                                && ob.spec_state() == BlockState::Private
-                                && written <= k * bs + j
-                                && k * bs + j < s_top
-                            {
-                                pb.spec_val()[j].is_none()
-                            } else {
-                                pb.spec_val()[j] == ob.spec_val()[j]
-                            }
-                        }
-                    }
-                }
-            }),
-        ensures
-            spec_commit(old_m, post, r, take_snaps),
-    {
-        reveal(spec_commit);
-    }
+            };
+        }
+    };
+}
 
-    proof fn lemma_commit_finish_req_fields(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: int,
-        g: usize,
-        m: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        written: int,
-        s_top: int,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            0 <= r < old_m.reqs@.len(),
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.ver == old_m.ver,
-            mid_snaps.ever@ =~= add_prefixes(old_m.ever@, r2, m as nat),
-            mid_snaps.reqs@ == old_m.reqs@,
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-        ensures
-            post.ver == old_m.ver,
-            post.ever@ =~= add_prefixes(old_m.ever@, r2, m as nat),
-            post.reqs@.len() == old_m.reqs@.len(),
-            forall|rr: int| 0 <= rr < old_m.reqs@.len() && rr != r ==>
-                (#[trigger] post.reqs@[rr]) == old_m.reqs@[rr],
-            post.reqs@[r].rec@ == r2,
-            post.reqs@[r].group == g,
-            done ==> {
-                &&& post.reqs@[r].state == RequestState::Done
-                &&& post.reqs@[r].n == 0
-                &&& post.reqs@[r].steps@.len() == 0
-                &&& spec_req_empty_cells(post.reqs@[r], old_m.decls@.len() as int, old_m.num_indices as int)
-            },
-            !done ==> {
-                &&& post.reqs@[r].state == RequestState::Running
-                &&& post.reqs@[r].n as int == m
-                &&& post.reqs@[r].steps@ =~= rest
-                &&& post.reqs@[r].live@ == old_m.reqs@[r].live@
-            },
-    {
-        if done {
-            reveal(Contexts::spec_commit_finish_done_frame);
+/// The commit keeps `retained_inv` (C2): what the window reads at `m` was held at `n`, or
+/// reserved past it.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_retained_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+    ensures
+        post.retained_inv(),
+{
+    reveal(spec_commit);
+    reveal(Contexts::retained_inv);
+    reveal(Contexts::step_inv);
+    let p = pre.reqs@[r];
+    lemma_landing(pre, r);
+    assert(pre.reqs@[r] == p);
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies {
+        let req = post.reqs@[rr];
+        forall|c: int, i: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Append
+            && 0 <= i < req.n as int
+            && reads_pos(post.decls@[c].window as nat, req.n as nat, i as nat) ==>
+            #[trigger] req.tab@[c]@[block_of(i, post.block_size as int)] != Cell::Empty
+    } by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
         } else {
-            reveal(Contexts::spec_commit_finish_running_frame);
-        }
-    }
-
-    proof fn lemma_commit_room_and_counters(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        g: usize,
-        r2: Seq<Token>,
-        boundary: int,
-        take_snaps: Seq<bool>,
-    )
-        requires
-            old_m.wf(),
-            mid_snaps.wf(),
-            post.wf(),
-            (g as int) < old_m.caps@.len(),
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            old_m.count_new_snaps_from(g, r2, boundary, take_snaps, 0)
-                <= (old_m.caps@[g as int] - old_m.used@[g as int]) as nat,
-            old_m.count_new_snaps_from(g, r2, boundary, take_snaps, 0)
-                <= old_m.free_count as nat,
-            forall|b: int| 0 <= b < old_m.blocks@.len() && old_m.blocks@[b].state != BlockState::Free ==> (
-                mid_snaps.blocks@[b].state != BlockState::Free
-                && mid_snaps.blocks@[b].group == old_m.blocks@[b].group
-            ),
-            forall|b: int| 0 <= b < old_m.blocks@.len()
-                && old_m.blocks@[b].state == BlockState::Free
-                && post.blocks@[b].state != BlockState::Free ==> (
-                mid_snaps.blocks@[b].state != BlockState::Free
-                && mid_snaps.blocks@[b].group == Some(g)
-            ),
-        ensures
-            spec_counters_match(post),
-            spec_room(old_m, g as int, old_m.count_new_snaps_from(g, r2, boundary, take_snaps, 0)),
-            spec_room(old_m, g as int, spec_alloc_set(old_m, post).len()),
-    {
-        lemma_alloc_phase_implies_room(old_m, mid_snaps, post, g as int);
-    }
-
-    proof fn lemma_commit_proves_spec_core(
-        old_m: Contexts,
-        mid_snaps: Contexts,
-        post: Contexts,
-        r: usize,
-        take_snaps: Seq<bool>,
-        snap_blocks: Seq<Option<usize>>,
-        g: usize,
-        m: int,
-        reserved: int,
-        written: int,
-        s_top: int,
-        r2: Seq<Token>,
-        rest: Seq<Step>,
-        boundary: int,
-        done: bool,
-        new_tab: Seq<Vec<Option<usize>>>,
-        to_free: Seq<usize>,
-        to_publish: Seq<(usize, BlockKey)>,
-    )
-        requires
-            old_m.blocks@.len() <= usize::MAX as int,
-            old_m.block_size >= 1,
-            (r as int) < old_m.reqs@.len(),
-            old_m.reqs@[r as int].state == RequestState::Running,
-            old_m.reqs@[r as int].steps@.len() >= 1,
-            old_m.reqs@[r as int].steps@[0].forwarded,
-            g == old_m.reqs@[r as int].group,
-            m == old_m.reqs@[r as int].steps@[0].committed_pos as int,
-            s_top == old_m.reqs@[r as int].steps@[0].top as int,
-            r2 == old_m.reqs@[r as int].steps@[0].out@,
-            rest == old_m.reqs@[r as int].steps@.subrange(1, old_m.reqs@[r as int].steps@.len() as int),
-            reserved == m + (spec_sum_bounds(rest) as int),
-            written == spec_written_max(m, rest),
-            0 <= m <= r2.len(),
-            ({
-                let bs = old_m.block_size as int;
-                let qb = (m / bs) * bs;
-                boundary == (if qb > old_m.reqs@[r as int].steps@[0].base as int { qb } else { 0 })
-            }),
-            done == (r2.len() >= old_m.max_len as int),
-            take_snaps.len() == old_m.decls@.len(),
-            snap_blocks.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() && take_snaps[c] ==>
-                old_m.decls@[c].kind == Kind::Overwrite && boundary > 0,
-            spec_counters_match(post),
-            spec_room(old_m, g as int, old_m.count_new_snaps_from(g, r2, boundary, take_snaps, 0)),
-            spec_room(old_m, g as int, spec_alloc_set(old_m, post).len()),
-            spec_same_config(old_m, mid_snaps),
-            spec_same_config(mid_snaps, post),
-            mid_snaps.ver == old_m.ver,
-            mid_snaps.ever@ =~= add_prefixes(old_m.ever@, r2, m as nat),
-            mid_snaps.reqs@ == old_m.reqs@,
-            Self::spec_commit_snaps_frame(old_m, mid_snaps, g, r2, boundary, take_snaps),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==> match #[trigger] snap_blocks[c] {
-                Some(b) => {
-                    &&& take_snaps[c]
-                    &&& old_m.decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < mid_snaps.blocks@.len()
-                    &&& mid_snaps.blocks@[b as int].state == BlockState::Shared
-                    &&& mid_snaps.blocks@[b as int].group == Some(g)
-                    &&& mid_snaps.blocks@[b as int].key.is_some()
-                    &&& mid_snaps.blocks@[b as int].key.unwrap().spec_view()
-                        == snap_key_spec(old_m.ver as nat, c as nat, r2, boundary)
+            let q = post.reqs@[r];
+            let b = pre.block_size as int;
+            let m = p.steps@[0].committed_pos as int;
+            assert forall|c: int, i: int|
+                0 <= c < post.decls@.len()
+                && post.decls@[c].kind == Kind::Append
+                && 0 <= i < q.n as int
+                && reads_pos(post.decls@[c].window as nat, q.n as nat, i as nat) implies
+                #[trigger] q.tab@[c]@[block_of(i, b)] != Cell::Empty
+            by {
+                let k = block_of(i, b);
+                let w = pre.decls@[c].window as int;
+                let ahead = pre.decls@[c].ahead as nat;
+                lemma_div_mod_bounds(i, b, pre.max_len as int, ((pre.max_len as int) + b - 1) / b);
+                assert(k * b <= i < (k + 1) * b);
+                assert(pre.max_len as int <= pre.num_indices as int * b);
+                assert(k < pre.num_indices as int) by (nonlinear_arith)
+                    requires k * b <= i, i < pre.max_len as int, pre.max_len as int <= pre.num_indices as int * b, b >= 1;
+                lemma_commit_cell(pre, post, r, snaps, c, k);
+                assert(!commit_passed(pre, p, c, k));
+                assert(commit_reserved(pre, p, c) >= m);
+                if i < p.n as int {
+                    assert(reads_pos(w as nat, p.n as nat, i as nat));
+                    assert(p.tab@[c]@[block_of(i, b)] != Cell::Empty);
+                } else {
+                    assert(spec_upper_c(p, ahead) >= spec_upper(p));
+                    assert(step_index(k, p.n as int, spec_upper_c(p, ahead), b));
+                    assert(p.tab@[c]@[k] == Cell::Own);
                 }
-                None => !take_snaps[c],
-            },
-            Self::spec_commit_plan_lists(
-                mid_snaps, r as int, m, reserved, r2, done, to_free, to_publish,
-                mid_snaps.decls@.len() as int, 0,
-                if done { mid_snaps.decls@.len() as int } else { 0 },
-            ),
-            done ==> Self::spec_commit_finish_done_frame(mid_snaps, post, r as int, g, r2, to_free, to_publish),
-            !done ==> Self::spec_commit_finish_running_frame(
-                mid_snaps, post, r as int, g, m, r2, rest, written, s_top, new_tab, to_free, to_publish,
-            ),
-            new_tab.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==> (#[trigger] new_tab[c])@.len() == old_m.num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len()
-                && old_m.decls@[c].kind == Kind::Append
-                && 0 <= k < old_m.num_indices as int ==>
-                mid_snaps.commit_append_cell_post(r as int, c, k, m, reserved, r2, #[trigger] new_tab[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len()
-                && old_m.decls@[c].kind == Kind::Overwrite
-                && 0 <= k < old_m.num_indices as int ==>
-                (#[trigger] new_tab[c]@[k]) == (
-                    if take_snaps[c] && (k + 1) * (old_m.block_size as int) == boundary {
-                        snap_blocks[c]
-                    } else {
-                        mid_snaps.reqs@[r as int].tab@[c]@[k]
-                    }
-                ),
-            forall|i: int| 0 <= i < to_free.len() ==> {
-                let bb = (#[trigger] to_free[i]) as int;
-                0 <= bb < mid_snaps.blocks@.len()
-                && mid_snaps.blocks@[bb].state == BlockState::Private
-                && mid_snaps.spec_holds(r as int, bb)
-            },
-            forall|i: int| 0 <= i < to_publish.len() ==> {
-                let bb = (#[trigger] to_publish[i]).0 as int;
-                0 <= bb < mid_snaps.blocks@.len()
-                && mid_snaps.blocks@[bb].state == BlockState::Private
-            },
-            old_m.reqs@[r as int].tab@.len() == old_m.decls@.len(),
-            forall|c: int| 0 <= c < old_m.decls@.len() ==>
-                (#[trigger] old_m.reqs@[r as int].tab@[c])@.len() == old_m.num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r as int].tab@[c]@[k]).is_some() ==>
-                (old_m.reqs@[r as int].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len(),
-            forall|b: int| 0 <= b < old_m.blocks@.len() ==>
-                old_m.blocks@[b].val@.len() == old_m.block_size as int,
-            forall|c: int, k: int|
-                0 <= c < old_m.decls@.len() && 0 <= k < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r as int].tab@[c]@[k]).is_some()
-                && (old_m.reqs@[r as int].tab@[c]@[k].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r as int].tab@[c]@[k].unwrap() as int].state == BlockState::Private ==>
-                old_m.decls@[c].kind == Kind::Append,
-            forall|c: int|
-                0 <= c < old_m.decls@.len() && (#[trigger] old_m.reqs@[r as int].live@[c]).is_some() ==>
-                old_m.decls@[c].kind == Kind::Overwrite,
-            forall|c1: int, k1: int, c2: int, k2: int|
-                0 <= c1 < old_m.decls@.len() && 0 <= k1 < old_m.num_indices as int
-                && 0 <= c2 < old_m.decls@.len() && 0 <= k2 < old_m.num_indices as int
-                && (#[trigger] old_m.reqs@[r as int].tab@[c1]@[k1]).is_some()
-                && (#[trigger] old_m.reqs@[r as int].tab@[c2]@[k2]) == old_m.reqs@[r as int].tab@[c1]@[k1]
-                && (old_m.reqs@[r as int].tab@[c1]@[k1].unwrap() as int) < old_m.blocks@.len()
-                && old_m.blocks@[old_m.reqs@[r as int].tab@[c1]@[k1].unwrap() as int].state == BlockState::Private ==>
-                c1 == c2 && k1 == k2,
-        ensures
-            spec_commit(old_m, post, r, take_snaps),
-    {
-        Self::lemma_commit_snaps_preserves_append_keys(
-            old_m, mid_snaps, r as int, g, m, reserved, r2, boundary, take_snaps,
-        );
-        Self::lemma_commit_blocks(
-            old_m, mid_snaps, post, r as int, g, m, reserved, r2, rest, written, s_top,
-            boundary, take_snaps, done, new_tab, to_free, to_publish,
-        );
-        if !done {
-            Self::lemma_commit_cells(
-                old_m, mid_snaps, post, r as int, g, m, reserved, r2, rest, written, s_top,
-                boundary, take_snaps, snap_blocks, new_tab, to_free, to_publish,
-            );
+            };
         }
-        Self::lemma_commit_finish_req_fields(
-            old_m, mid_snaps, post, r as int, g, m, r2, rest, written, s_top,
-            done, new_tab, to_free, to_publish,
-        );
-        Self::lemma_commit_assemble_spec(
-            old_m, post, r, take_snaps,
-            g, m, reserved, written, s_top, r2, rest, boundary, done,
-        );
-    }
-
-    fn commit_ever_and_snaps(
-        &mut self,
-        g: usize,
-        m: usize,
-        r2: &Vec<Token>,
-        boundary: usize,
-        take_snaps: &Vec<bool>,
-    ) -> (res: (Vec<Option<usize>>, Vec<(usize, BlockKey)>, Vec<usize>))
-        requires
-            old(self).wf(),
-            (g as int) < old(self).caps@.len(),
-            (m as int) <= r2@.len(),
-            (boundary as int) <= m as int,
-            take_snaps@.len() == old(self).decls@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() && take_snaps@[c] ==>
-                old(self).decls@[c].kind == Kind::Overwrite && boundary > 0,
-            boundary > 0 ==> (
-                boundary >= old(self).block_size
-                && (boundary as nat) % (old(self).block_size as nat) == 0
-            ),
-            old(self).count_new_snaps_from(g, r2@, boundary as int, take_snaps@, 0)
-                <= (old(self).caps@[g as int] - old(self).used@[g as int]) as nat,
-            old(self).count_new_snaps_from(g, r2@, boundary as int, take_snaps@, 0)
-                <= old(self).free_count as nat,
-        ensures
-            final(self).wf(),
-            spec_same_config(*old(self), *final(self)),
-            final(self).ver == old(self).ver,
-            final(self).reqs@ == old(self).reqs@,
-            final(self).ever@ =~= add_prefixes(old(self).ever@, r2@, m as nat),
-            forall|d: int| 1 <= d <= m as int ==> final(self).ever@.contains(r2@.subrange(0, d)),
-            Self::spec_commit_snaps_frame(*old(self), *final(self), g, r2@, boundary as int, take_snaps@),
-            res.0@.len() == final(self).decls@.len(),
-            forall|c: int| 0 <= c < final(self).decls@.len() ==> match #[trigger] res.0@[c] {
-                Some(b) => {
-                    &&& take_snaps@[c]
-                    &&& final(self).decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < final(self).blocks@.len()
-                    &&& final(self).blocks@[b as int].state == BlockState::Shared
-                    &&& final(self).blocks@[b as int].group == Some(g)
-                    &&& final(self).blocks@[b as int].key.is_some()
-                    &&& final(self).blocks@[b as int].key.unwrap().spec_view()
-                        == snap_key_spec(final(self).ver as nat, c as nat, r2@, boundary as int)
-                }
-                None => !take_snaps@[c],
-            },
-    {
-        let was_free = snapshot_free_flags(&self.blocks);
-        let ghost pre_ever = *self;
-        self.commit_extend_ever(r2, m);
-        let ghost post_ever = *self;
-        proof {
-            pre_ever.lemma_count_new_snaps_same_state(
-                self, g, r2@, boundary as int, take_snaps@, 0,
-            );
-            if boundary > 0 {
-                assert(self.ever@.contains(r2@.subrange(0, boundary as int)));
-            }
-        }
-        let snap_blocks = self.commit_alloc_snaps(g, r2, boundary, take_snaps);
-        let mut published: Vec<(usize, BlockKey)> = Vec::new();
-        let mut protect_read_only: Vec<usize> = Vec::new();
-        collect_new_snap_publications(&snap_blocks, &self.blocks, &was_free, &mut published, &mut protect_read_only);
-        proof {
-            Self::lemma_commit_snaps_frame_ever_eq(
-                *old(self), post_ever, *self, g, r2@, boundary as int, take_snaps@,
-            );
-        }
-        (snap_blocks, published, protect_read_only)
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(50)]
-    fn commit_finish_branch(
-        &mut self,
-        r: usize,
-        g: usize,
-        m: usize,
-        reserved: usize,
-        written: usize,
-        s_top: usize,
-        r2: Vec<Token>,
-        boundary: usize,
-        take_snaps: &Vec<bool>,
-        snap_blocks: &Vec<Option<usize>>,
-        done: bool,
-        published: &mut Vec<(usize, BlockKey)>,
-        protect_read_only: &mut Vec<usize>,
-    ) -> (res: (Vec<usize>, Ghost<Seq<Vec<Option<usize>>>>, Ghost<Seq<(usize, BlockKey)>>))
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-            old(self).reqs@[r as int].state == RequestState::Running,
-            g == old(self).reqs@[r as int].group,
-            old(self).reqs@[r as int].steps@.len() >= 1,
-            old(self).reqs@[r as int].steps@[0].forwarded,
-            m == old(self).reqs@[r as int].steps@[0].committed_pos,
-            s_top == old(self).reqs@[r as int].steps@[0].top,
-            r2@ == old(self).reqs@[r as int].steps@[0].out@,
-            (reserved as int) == (m as int) + (spec_sum_bounds(
-                old(self).reqs@[r as int].steps@.subrange(1, old(self).reqs@[r as int].steps@.len() as int),
-            ) as int),
-            (written as int) == spec_written_max(
-                m as int,
-                old(self).reqs@[r as int].steps@.subrange(1, old(self).reqs@[r as int].steps@.len() as int),
-            ),
-            (written as int) >= spec_dev_n(old(self).reqs@[r as int]),
-            m <= reserved,
-            (m as int) < r2@.len(),
-            done == (r2@.len() >= old(self).max_len as int),
-            forall|d: int| 1 <= d <= m as int ==> old(self).ever@.contains(r2@.subrange(0, d)),
-            take_snaps@.len() == old(self).decls@.len(),
-            snap_blocks@.len() == old(self).decls@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() ==> match #[trigger] snap_blocks@[c] {
-                Some(b) => {
-                    &&& take_snaps@[c]
-                    &&& old(self).decls@[c].kind == Kind::Overwrite
-                    &&& (b as int) < old(self).blocks@.len()
-                    &&& old(self).blocks@[b as int].state == BlockState::Shared
-                    &&& old(self).blocks@[b as int].group == Some(g)
-                }
-                None => !take_snaps@[c],
-            },
-        ensures
-            final(self).wf(),
-            spec_same_config(*old(self), *final(self)),
-            final(self).reqs@.len() == old(self).reqs@.len(),
-            final(self).reqs@[r as int].state == RequestState::Done
-                || final(self).reqs@[r as int].state == RequestState::Running,
-            forall|rr: int| 0 <= rr < old(self).reqs@.len() && rr != r as int ==>
-                final(self).reqs@[rr] == old(self).reqs@[rr],
-            Self::spec_commit_plan_lists(
-                *old(self), r as int, m as int, reserved as int, r2@, done, res.0@, res.2@,
-                old(self).decls@.len() as int, 0,
-                if done { old(self).decls@.len() as int } else { 0 },
-            ),
-            done ==> Self::spec_commit_finish_done_frame(*old(self), *final(self), r as int, g, r2@, res.0@, res.2@),
-            !done ==> Self::spec_commit_finish_running_frame(
-                *old(self), *final(self), r as int, g, m as int, r2@,
-                old(self).reqs@[r as int].steps@.subrange(1, old(self).reqs@[r as int].steps@.len() as int),
-                written as int, s_top as int, res.1@, res.0@, res.2@,
-            ),
-            res.1@.len() == old(self).decls@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() ==>
-                (#[trigger] res.1@[c])@.len() == old(self).num_indices as int,
-            forall|c: int, k: int|
-                0 <= c < old(self).decls@.len()
-                && old(self).decls@[c].kind == Kind::Append
-                && 0 <= k < old(self).num_indices as int ==>
-                old(self).commit_append_cell_post(r as int, c, k, m as int, reserved as int, r2@, #[trigger] res.1@[c]@[k]),
-            forall|c: int, k: int|
-                0 <= c < old(self).decls@.len()
-                && old(self).decls@[c].kind == Kind::Overwrite
-                && 0 <= k < old(self).num_indices as int ==>
-                (#[trigger] res.1@[c]@[k]) == (
-                    if take_snaps@[c] && (k + 1) * (old(self).block_size as int) == boundary as int {
-                        snap_blocks@[c]
-                    } else {
-                        old(self).reqs@[r as int].tab@[c]@[k]
-                    }
-                ),
-            forall|i: int| 0 <= i < res.0@.len() ==> {
-                let bb = (#[trigger] res.0@[i]) as int;
-                0 <= bb < old(self).blocks@.len()
-                && old(self).blocks@[bb].state == BlockState::Private
-                && old(self).spec_holds(r as int, bb)
-            },
-            forall|i: int| 0 <= i < res.2@.len() ==> {
-                let bb = (#[trigger] res.2@[i]).0 as int;
-                0 <= bb < old(self).blocks@.len()
-                && old(self).blocks@[bb].state == BlockState::Private
-            },
-    {
-        let (new_tab, to_free, to_publish) = self.commit_plan(
-            r, m, reserved, &r2, done, boundary, take_snaps, snap_blocks,
-        );
-        let ghost new_tab_spec = new_tab@;
-        let ghost to_publish_spec = to_publish@;
-
-        append_publish_pairs(&to_publish, published, protect_read_only);
-
-        if done {
-            proof {
-                assert forall|i: int| 0 <= i < to_publish@.len() implies
-                    self.spec_holds(r as int, (#[trigger] to_publish@[i]).0 as int)
-                by {
-                    let (b, _key) = to_publish@[i];
-                    let (cc, kk) = choose|cc: int, kk: int|
-                        0 <= cc < self.decls@.len()
-                        && self.decls@[cc].kind == Kind::Append
-                        && 0 <= kk < self.num_indices as int
-                        && self.reqs@[r as int].tab@[cc]@[kk] == Some(b)
-                        && (kk + 1) * (self.block_size as int) <= m as int;
-                    assert(self.spec_holds_tab(r as int, b as int));
-                };
-            }
-            self.commit_finish_done(r, g, r2, &to_free, &to_publish);
-        } else {
-            self.commit_finish_running(
-                r, g, m, reserved, written, s_top, r2, boundary, take_snaps, snap_blocks,
-                new_tab, &to_free, &to_publish,
-            );
-        }
-        (to_free, Ghost(new_tab_spec), Ghost(to_publish_spec))
-    }
-
-    #[verifier::spinoff_prover]
-    #[verifier::rlimit(50)]
-    fn commit_execute(
-        &mut self,
-        r: usize,
-        g: usize,
-        m: usize,
-        reserved: usize,
-        written: usize,
-        s_top: usize,
-        r2: Vec<Token>,
-        boundary: usize,
-        take_snaps: Vec<bool>,
-    ) -> (res: (usize, bool, Vec<(usize, BlockKey)>, Vec<usize>, Vec<usize>))
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-            old(self).reqs@[r as int].state == RequestState::Running,
-            g == old(self).reqs@[r as int].group,
-            old(self).reqs@[r as int].steps@.len() >= 1,
-            old(self).reqs@[r as int].steps@[0].forwarded,
-            m == old(self).reqs@[r as int].steps@[0].committed_pos,
-            s_top == old(self).reqs@[r as int].steps@[0].top,
-            r2@ == old(self).reqs@[r as int].steps@[0].out@,
-            (reserved as int) == (m as int) + (spec_sum_bounds(
-                old(self).reqs@[r as int].steps@.subrange(1, old(self).reqs@[r as int].steps@.len() as int),
-            ) as int),
-            (written as int) == spec_written_max(
-                m as int,
-                old(self).reqs@[r as int].steps@.subrange(1, old(self).reqs@[r as int].steps@.len() as int),
-            ),
-            (written as int) >= spec_dev_n(old(self).reqs@[r as int]),
-            m <= reserved,
-            (m as int) < r2@.len(),
-            (boundary as int) <= m as int,
-            boundary > 0 ==> (
-                boundary >= old(self).block_size
-                && (boundary as nat) % (old(self).block_size as nat) == 0
-            ),
-            ({
-                let bs = old(self).block_size as int;
-                let qb = ((m as int) / bs) * bs;
-                boundary as int == (if qb > old(self).reqs@[r as int].steps@[0].base as int { qb } else { 0 })
-            }),
-            take_snaps@.len() == old(self).decls@.len(),
-            forall|c: int| 0 <= c < old(self).decls@.len() && take_snaps@[c] ==>
-                old(self).decls@[c].kind == Kind::Overwrite && boundary > 0,
-            old(self).count_new_snaps_from(g, r2@, boundary as int, take_snaps@, 0)
-                <= (old(self).caps@[g as int] - old(self).used@[g as int]) as nat,
-            old(self).count_new_snaps_from(g, r2@, boundary as int, take_snaps@, 0)
-                <= old(self).free_count as nat,
-        ensures
-            final(self).wf(),
-            spec_commit(*old(self), *final(self), r, take_snaps@),
-            final(self).reqs@.len() == old(self).reqs@.len(),
-            final(self).reqs@[r as int].state == RequestState::Done
-                || final(self).reqs@[r as int].state == RequestState::Running,
-            forall|rr: int| 0 <= rr < old(self).reqs@.len() && rr != r as int ==>
-                final(self).reqs@[rr] == old(self).reqs@[rr],
-    {
-        let ghost rest = old(self).reqs@[r as int].steps@.subrange(
-            1, old(self).reqs@[r as int].steps@.len() as int,
-        );
-        let (snap_blocks, mut published, mut protect_read_only) =
-            self.commit_ever_and_snaps(g, m, &r2, boundary, &take_snaps);
-        let ghost mid_snaps = *self;
-        let done = r2.len() >= self.max_len;
-        let ghost r2_spec = r2@;
-        let (to_free, new_tab_spec, to_publish_spec) = self.commit_finish_branch(
-            r, g, m, reserved, written, s_top, r2, boundary, &take_snaps, &snap_blocks, done,
-            &mut published, &mut protect_read_only,
-        );
-        proof {
-            Self::lemma_commit_priv_facts(*old(self), mid_snaps, r as int);
-            Self::lemma_commit_alloc_subset(
-                *old(self), mid_snaps, *self, r as int, g, m as int, r2_spec, rest,
-                written as int, s_top as int, boundary as int,
-                take_snaps@, done, new_tab_spec@, to_free@, to_publish_spec@,
-            );
-            Self::lemma_commit_room_and_counters(
-                *old(self), mid_snaps, *self, g, r2_spec, boundary as int, take_snaps@,
-            );
-            Self::lemma_commit_proves_spec_core(
-                *old(self), mid_snaps, *self,
-                r, take_snaps@, snap_blocks@,
-                g, m as int, reserved as int, written as int, s_top as int, r2_spec, rest,
-                boundary as int, done,
-                new_tab_spec@, to_free@, to_publish_spec@,
-            );
-        }
-        let committed_pos = if done { 0 } else { m };
-        (committed_pos, done, published, to_free, protect_read_only)
-    }
-
-    pub(super) fn commit_inner(
-        &mut self,
-        r: usize,
-        snapshots: &Vec<usize>,
-    ) -> (res: Option<(usize, bool, Vec<(usize, BlockKey)>, Vec<usize>, Vec<usize>)>)
-        requires
-            old(self).wf(),
-            (r as int) < old(self).reqs@.len(),
-        ensures
-            final(self).wf(),
-            res.is_some() ==> exists|take_snaps: Seq<bool>|
-                spec_commit(*old(self), *final(self), r, take_snaps),
-            res.is_none() ==> spec_stutter(*old(self), *final(self)),
-            final(self).reqs@.len() == old(self).reqs@.len(),
-            res.is_some() ==> {
-                &&& old(self).reqs@[r as int].state == RequestState::Running
-                &&& old(self).reqs@[r as int].steps@.len() >= 1
-                &&& old(self).reqs@[r as int].steps@[0].forwarded
-                &&& (final(self).reqs@[r as int].state == RequestState::Done
-                    || final(self).reqs@[r as int].state == RequestState::Running)
-                &&& forall|r2: int| 0 <= r2 < old(self).reqs@.len() && r2 != r as int ==>
-                    final(self).reqs@[r2] == old(self).reqs@[r2]
-            },
-    {
-        let (m, s_top, boundary, r2, reserved, written) = match self.commit_prepare_record(r) {
-            Some(v) => v,
-            None => return None,
-        };
-        let take_snaps = match self.build_snap_mask(boundary, snapshots) {
-            Some(mask) => mask,
-            None => return None,
-        };
-        if !self.commit_check_snaps(boundary, &take_snaps) {
-            return None;
-        }
-        let g = self.reqs[r].group;
-        let new_snaps_cnt = self.commit_count_new_snaps(g, &r2, boundary, &take_snaps);
-        if new_snaps_cnt > self.caps[g] - self.used[g] || new_snaps_cnt > self.free_count {
-            return None;
-        }
-        let ghost take_snaps_spec = take_snaps@;
-        let out = self.commit_execute(
-            r, g, m, reserved, written, s_top, r2, boundary, take_snaps,
-        );
-        proof {
-            assert(spec_commit(*old(self), *self, r, take_snaps_spec));
-        }
-        Some(out)
-    }
-
+    };
 }
 
 } // verus!

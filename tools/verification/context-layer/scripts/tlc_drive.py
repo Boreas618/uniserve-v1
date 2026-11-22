@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Bidirectional TLC -> Rust cross-check driver for `Contexts`.
+"""TLC -> Rust replay of the context layer's design model.
 
-Generates genuine TLA+ behaviours from `Contexts.tla` via `tla2tools.jar
--simulate` across all 6 design configurations (`MC_Text`, `MC_Hybrid`,
-`MC_Window`, `MC_Content`, `MC_Handoff`, `MC_Groups`), compiles a Rust replay
-driver directly against the shipped Verus-verified `core/src/contexts/`
-(using an isolated minimal `evoserve_core` crate containing ONLY `collections`,
-`machine`, and `contexts`), feeds every TLC action step-by-step into `Contexts`
-via `Machine::take` / `drain(&mut m)`, and asserts at EVERY step:
+Generates behaviours of `model/Contexts.tla` with `tla2tools.jar -simulate` for
+every design configuration (`configs/MC_*.cfg`), compiles a replay driver
+against the shipped `core/src/contexts/` (an isolated `evoserve_core` crate of
+`collections`, `machine`, `key`, `sha256` and `contexts`), and drives the Rust
+machine through `Machine::take` / `drain` one TLA action at a time. At every
+step the driver asserts:
 
-  1. Item-for-item identical `Vec<Output>` (`Admitted`, `Picked`, `Forwarded`,
-     `Committed`, `Discarded`, `Preempted`, `Reclaimed`, `FaultRecovered`,
-     `Replaced`, `MovedGroup`);
-  2. Full post-state agreement across every `Contexts` field — `version`,
-     `committed_prefixes` (`ever`), `free_blocks`, per-group `group_used`,
-     every request's `state`, `rec`, `n`, `group`, `tab`, `live`, `steps`
-     (`bound`, `forwarded`, `base`, `top`, `committed_pos`, `out`, `blocks`),
-     and every block's `state`, `group`, `key`, and exact slot-by-slot content
-     `bval` under the live block-ID bijection (accounting for
-     `Permutations(Blocks)` symmetry);
-  3. `Contexts::check().is_ok()` and all 12 `ContextSafety.tla` properties
-     C1-C12 (`Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`,
-     `Bounded`, `HandoffKeeps`, `FaultKeeps`, `Reserved`, `Published`,
-     `Recorded`, `Released`), with 0 mismatches.
+  1. the outputs the Rust machine gives equal the ones the TLA step implies
+     (the cells it maps, reserves, publishes and releases, the digests and the
+     buffer pool's identities it names);
+  2. the executable post-state equals the TLA post-state: every request's
+     phase, record, committed positions, group, cell kinds (each TLA key
+     mapped to the SHA-256 chain digest of the key it names), live flags and
+     steps (bound, placed, forwarded, base, top, committed positions, the
+     record each leaves), the declaration version, and the catalogue's
+     `(group, digest)` set with the identities bound to it;
+  3. `Contexts::check()` holds.
+
+The layer speaks positions only, so a TLA action maps to Rust inputs as
+follows. TLA requests start waiting: the driver adds them first. `Placed(r)`
+places the oldest unplaced reservation through the `top` of its `Picked`
+output. `Learned(g, key)` names a fresh block identity with the `BlockKey` the
+Rust machine published under that key. `Reclaim(g, key)` reclaims the block by
+its identity; an entry the pool never named is first bound to one by a
+`Learned` input, a TLA stutter. `Commit(r)` lists the snapshots the TLA step
+took. `AddRequest(r)` after `Forget(r)` reuses the lowest free Rust slot, and
+the driver follows the request to it.
 
 Usage:
     tlc_drive.py [CFG ...] [--num N] [--depth D] [--seed S] [--deps-dir DIR]
@@ -33,17 +38,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import glob
 import importlib.util
 import json
 import os
-import sys as _tp_sys
-import pathlib as _tp_pathlib
-_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
-if _tp_dir not in _tp_sys.path:
-    _tp_sys.path.insert(0, _tp_dir)
-import tool_paths as _tool_paths
-
+import re
 import subprocess
 import sys
 import tempfile
@@ -69,12 +67,20 @@ def _load_module(name: str, path: Path) -> Any:
     return mod
 
 
+# The shared helpers import `tool_paths` by name from their own directory.
 sys.path.insert(0, str(VERIF_ROOT))
-shared_hazards = _load_module("_ctx_shared_rust_hazards", VERIF_ROOT / "rust_hazards.py")
-shared_drive = _load_module("_ctx_shared_tlc_drive", VERIF_ROOT / "tlc_drive.py")
+tool_paths = _load_module("_ctx_tool_paths", VERIF_ROOT / "tool_paths.py")
+shared_hazards = _load_module(
+    "_ctx_shared_rust_hazards", VERIF_ROOT / "rust_hazards.py"
+)
+shared_drive = _load_module(
+    "_ctx_shared_tlc_drive", VERIF_ROOT / "tlc_drive.py"
+)
 tlc_sim = _load_module("_ctx_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
 
-CORE_MODULES = ("collections", "machine")
+# The core modules the contexts module depends on (`key` names the SHA-256
+# chain digests; `sha256` computes them).
+CORE_MODULES = ("collections", "machine", "key", "sha256")
 
 ALL_CONFIGS: tuple[str, ...] = (
     "MC_Text",
@@ -83,125 +89,245 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Content",
     "MC_Handoff",
     "MC_Groups",
+    "MC_Mtp",
 )
 
-# Static configuration metadata mirroring `configs/MC_*.{tla,cfg}`.
-CONFIG_META: dict[str, dict[str, Any]] = {
+# The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
+# (`Prompt`, `Home` and the per-context declarations). The scalar constants
+# (`B`, `MaxLen`, `MaxBound`, `MaxInFlight`, `Groups`, `Requests`) are read
+# from the `.cfg` itself; the driver checks the prompts and homes against the
+# TLA initial state.
+_KV = {"kind": "append", "window": 0, "content": False, "ahead": 0, "after": 0}
+_GDN = {
+    "kind": "overwrite",
+    "window": 0,
+    "content": False,
+    "ahead": 0,
+    "after": 0,
+}
+_ENC = {"kind": "append", "window": 0, "content": True, "ahead": 0, "after": 0}
+CONFIG_DECLS: dict[str, dict[str, Any]] = {
     "MC_Text": {
-        "b": 2,
-        "max_len": 5,
-        "max_bound": 2,
-        "max_in_flight": 2,
-        "vocab": ["a", "b"],
-        "groups": ["g1"],
-        "caps": [5],
-        "total_blocks": 5,
-        "contexts": [
-            {"name": "kv", "kind": "append", "window": 0, "by_content": False},
-        ],
-        "requests": [
-            {"name": "r1", "home": "g1", "prompt": ["a", "b", "a"]},
-            {"name": "r2", "home": "g1", "prompt": ["a", "b", "b"]},
-        ],
+        "contexts": [("kv", _KV)],
+        "prompts": {"r1": "aba", "r2": "abb"},
+        "homes": {"r1": "g1", "r2": "g1"},
     },
     "MC_Hybrid": {
-        "b": 2,
-        "max_len": 5,
-        "max_bound": 2,
-        "max_in_flight": 2,
-        "vocab": ["a", "b"],
-        "groups": ["g1"],
-        "caps": [6],
-        "total_blocks": 6,
-        "contexts": [
-            {"name": "kv", "kind": "append", "window": 0, "by_content": False},
-            {"name": "gdn", "kind": "overwrite", "window": 0, "by_content": False},
-        ],
-        "requests": [
-            {"name": "r1", "home": "g1", "prompt": ["a", "b", "a"]},
-            {"name": "r2", "home": "g1", "prompt": ["a", "b", "b"]},
-        ],
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "abb"},
+        "homes": {"r1": "g1", "r2": "g1"},
     },
     "MC_Window": {
-        "b": 2,
-        "max_len": 5,
-        "max_bound": 1,
-        "max_in_flight": 2,
-        "vocab": ["a", "b"],
-        "groups": ["g1"],
-        "caps": [6],
-        "total_blocks": 6,
-        "contexts": [
-            {"name": "swa", "kind": "append", "window": 2, "by_content": False},
-            {"name": "enc", "kind": "append", "window": 0, "by_content": True},
-        ],
-        "requests": [
-            {"name": "r1", "home": "g1", "prompt": ["a", "b", "a"]},
-            {"name": "r2", "home": "g1", "prompt": ["b", "a", "b"]},
-        ],
+        "contexts": [("swa", {**_KV, "window": 1}), ("enc", _ENC)],
+        "prompts": {"r1": "aba", "r2": "bab"},
+        "homes": {"r1": "g1", "r2": "g1"},
     },
     "MC_Content": {
-        "b": 2,
-        "max_len": 5,
-        "max_bound": 1,
-        "max_in_flight": 2,
-        "vocab": ["a", "b"],
-        "groups": ["g1"],
-        "caps": [4],
-        "total_blocks": 4,
-        "contexts": [
-            {"name": "enc", "kind": "append", "window": 0, "by_content": True},
-        ],
-        "requests": [
-            {"name": "r1", "home": "g1", "prompt": ["b", "b", "a", "b"]},
-            {"name": "r2", "home": "g1", "prompt": ["a", "b", "a"]},
-        ],
+        "contexts": [("enc", _ENC)],
+        "prompts": {"r1": "bbab", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g1"},
     },
     "MC_Handoff": {
-        "b": 2,
-        "max_len": 5,
-        "max_bound": 2,
-        "max_in_flight": 2,
-        "vocab": ["a", "b"],
-        "groups": ["g1", "g2"],
-        "caps": [5, 5],
-        "total_blocks": 5,
-        "contexts": [
-            {"name": "kv", "kind": "append", "window": 0, "by_content": False},
-            {"name": "gdn", "kind": "overwrite", "window": 0, "by_content": False},
-        ],
-        "requests": [
-            {"name": "r1", "home": "g1", "prompt": ["a", "b", "a"]},
-        ],
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba"},
+        "homes": {"r1": "g1"},
     },
     "MC_Groups": {
-        "b": 2,
-        "max_len": 5,
-        "max_bound": 2,
-        "max_in_flight": 2,
-        "vocab": ["a", "b"],
-        "groups": ["g1", "g2"],
-        "caps": [5, 5],
-        "total_blocks": 8,
-        "contexts": [
-            {"name": "kv", "kind": "append", "window": 0, "by_content": False},
-            {"name": "gdn", "kind": "overwrite", "window": 0, "by_content": False},
-        ],
-        "requests": [
-            {"name": "r1", "home": "g1", "prompt": ["a", "b", "a"]},
-            {"name": "r2", "home": "g2", "prompt": ["a", "b", "b"]},
-        ],
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "abb"},
+        "homes": {"r1": "g1", "r2": "g2"},
+    },
+    "MC_Mtp": {
+        "contexts": [("mtp", {**_KV, "ahead": 1, "after": 1})],
+        "prompts": {"r1": "aba", "r2": "abb"},
+        "homes": {"r1": "g1", "r2": "g1"},
     },
 }
 
+# The tokens of every configuration (`Vocab`), numbered from 1.
+VOCAB = ("a", "b")
 
-def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict[str, Any]]]:
-    """Run TLC `-simulate` on `configs/<cfg>.tla` with `SYMMETRY` stripped.
 
-    Stripping `SYMMETRY Symmetry` avoids materializing `8! = 40,320` block
-    permutations at startup in `-simulate` mode (which does not use symmetry
-    deduplication), while preserving `SPECIFICATION Spec`, every constant, every
-    state invariant, and both action properties (`HandoffKeeps`, `FaultKeeps`).
+def read_cfg(cfg: str) -> dict[str, str]:
+    """The `NAME = value` constants of `configs/<cfg>.cfg`."""
+    consts: dict[str, str] = {}
+    for line in (CONFIGS_DIR / f"{cfg}.cfg").read_text().splitlines():
+        m = re.match(r"^\s*([A-Za-z]\w*)\s*=\s*(.+?)\s*$", line)
+        if m:
+            consts[m.group(1)] = m.group(2)
+    return consts
+
+
+def tla_names(text: str) -> list[str]:
+    """The sorted members of a TLA set of strings such as `{"r1", "r2"}`."""
+    return sorted(re.findall(r'"([^"]+)"', text))
+
+
+def config_meta(cfg: str) -> dict[str, Any]:
+    """The configuration's constants in the driver's numbering.
+
+    Requests, groups and tokens are numbered in sorted order; contexts in the
+    order `CONFIG_DECLS` lists them (the Rust declaration order, which the
+    digests carry as the context index).
+    """
+    consts = read_cfg(cfg)
+    decls = CONFIG_DECLS[cfg]
+    requests = tla_names(consts["Requests"])
+    groups = tla_names(consts["Groups"])
+    assert sorted(decls["prompts"]) == requests, cfg
+    tok = {t: i + 1 for i, t in enumerate(VOCAB)}
+    return {
+        "b": int(consts["B"]),
+        "max_len": int(consts["MaxLen"]),
+        "max_bound": int(consts["MaxBound"]),
+        "max_in_flight": int(consts["MaxInFlight"]),
+        "requests": requests,
+        "groups": groups,
+        "contexts": [
+            {
+                "name": name,
+                "kind": d["kind"],
+                "window": d["window"],
+                "by_content": d["content"],
+                "ahead": d["ahead"],
+                "after": d["after"],
+            }
+            for name, d in decls["contexts"]
+        ],
+        "prompts": [[tok[t] for t in decls["prompts"][r]] for r in requests],
+        "homes": [groups.index(decls["homes"][r]) for r in requests],
+    }
+
+
+def fn_get(value: Any, key: str) -> Any:
+    """`value[key]` of a TLA function printed as a record or `(k :> v)`."""
+    if isinstance(value, dict) and "$fn" in value:
+        for k, v in value["$fn"]:
+            if k == key:
+                return v
+        raise KeyError(key)
+    return value[key]
+
+
+class Normalizer:
+    """Turns TLC's values into the driver's numbered JSON form.
+
+    A key becomes `[ver, context, form, tokens]`; a cell `[]` (`None`),
+    `["own"]` (`Own`) or the key it refers to (`Ref(key)`).
+    """
+
+    def __init__(self, meta: dict[str, Any]):
+        self.meta = meta
+        self.ctx = [c["name"] for c in meta["contexts"]]
+        self.tok = {t: i + 1 for i, t in enumerate(VOCAB)}
+
+    def tokens(self, seq: list[str]) -> list[int]:
+        return [self.tok[t] for t in seq]
+
+    def key(self, key: list[Any]) -> list[Any]:
+        ver, ctx, form, toks = key
+        return [ver, self.ctx.index(ctx), form, self.tokens(toks)]
+
+    def cell(self, cell: list[Any]) -> list[Any]:
+        if cell == ["none"]:
+            return []
+        if cell == ["own"]:
+            return ["own"]
+        assert cell[0] == "ref", cell
+        return self.key(cell[1])
+
+    def state(self, st: dict[str, Any]) -> dict[str, Any]:
+        reqs = self.meta["requests"]
+        groups = self.meta["groups"]
+
+        def per_request(var: str) -> list[Any]:
+            return [fn_get(st[var], r) for r in reqs]
+
+        # The TLA configuration declares exactly the contexts listed here.
+        for row in per_request("tab"):
+            assert sorted(row) == sorted(self.ctx), (row.keys(), self.ctx)
+
+        return {
+            "phase": per_request("phase"),
+            "rec": [self.tokens(x) for x in per_request("rec")],
+            "n": per_request("n"),
+            "grp": [groups.index(g) for g in per_request("grp")],
+            "tab": [
+                [[self.cell(x) for x in fn_get(row, c)] for c in self.ctx]
+                for row in per_request("tab")
+            ],
+            "live": [
+                [fn_get(row, c) for c in self.ctx]
+                for row in per_request("live")
+            ],
+            "steps": [
+                [
+                    {
+                        "bound": s["bound"],
+                        "placed": s["placed"],
+                        "fwd": s["fwd"],
+                        "base": s["base"],
+                        "top": s["top"],
+                        "m": s["m"],
+                        "out": self.tokens(s["out"]),
+                        "inputs": self.tokens(s["inputs"]),
+                    }
+                    for s in seq
+                ]
+                for seq in per_request("steps")
+            ],
+            "shared": [
+                [groups.index(s[0]), self.key(s[1])]
+                for s in st["shared"]["$set"]
+            ],
+            "ver": st["ver"],
+        }
+
+    def trace(self, trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Each step of a TLA behaviour: its action, names and state.
+
+        A step names the request, group and key its action takes. TLC names the disjuncts of `Next` that quantify over the shared blocks
+        (`Reclaim(s[1], s[2])`) and over the published keys (`Learned(g,
+        key)`) by `Next` alone: the step that drops one shared block is
+        `Reclaim` of it, the one that adds one is `Learned` of it.
+        """
+        out: list[dict[str, Any]] = []
+        prev: dict[str, Any] | None = None
+        for step in trace:
+            act = step["action"]
+            args = step["args"]
+            st = self.state(step["state"])
+            norm: dict[str, Any] = {"act": act, "s": st}
+            if act == "Next":
+                assert prev is not None
+                before = {json.dumps(e) for e in prev["shared"]}
+                after = {json.dumps(e) for e in st["shared"]}
+                if len(after) == len(before) - 1 and after < before:
+                    norm["act"] = "Reclaim"
+                    (entry,) = before - after
+                elif len(after) == len(before) + 1 and before < after:
+                    norm["act"] = "Learned"
+                    (entry,) = after - before
+                else:
+                    raise ValueError(f"unidentified Next step: {step}")
+                norm["g"], norm["key"] = json.loads(entry)
+            elif act == "Move":
+                norm["r"] = self.meta["requests"].index(args[0])
+                norm["g"] = self.meta["groups"].index(args[1])
+            elif args:
+                norm["r"] = self.meta["requests"].index(args[0])
+            out.append(norm)
+            prev = st
+        return out
+
+
+def simulate_config(
+    cfg: str, num: int, depth: int, seed: int
+) -> list[list[dict[str, Any]]]:
+    """Runs TLC `-simulate` on `configs/<cfg>.tla` and parses its behaviours.
+
+    The configuration's invariants and action properties are checked by TLC
+    on every state it generates.
     """
     tla2tools = tlc_sim.TLA_TOOLS / "tla2tools.jar"
     if not tla2tools.is_file():
@@ -210,25 +336,15 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
 
     with tempfile.TemporaryDirectory(prefix=f"tlc-ctx-{cfg}-") as tmp:
         tmp_path = Path(tmp)
-        orig_lines = (CONFIGS_DIR / f"{cfg}.cfg").read_text().splitlines()
-        cfg_lines = [ln for ln in orig_lines if not ln.strip().startswith("SYMMETRY")]
-        cfg_file = tmp_path / f"{cfg}.cfg"
-        cfg_file.write_text("\n".join(cfg_lines) + "\n")
-
         trace_prefix = tmp_path / "trace"
-        meta_dir = tmp_path / "meta"
-        lib_dirs = [
-            str(d)
-            for d in (CONFIGS_DIR, MODEL_DIR, PROPERTIES_DIR, PROOF_DIR)
-            if d.is_dir()
-        ]
-        tla_lib = ":".join(lib_dirs)
-        env = dict(os.environ, TLA_LIBRARY=tla_lib)
+        lib = ":".join(
+            str(d) for d in (CONFIGS_DIR, MODEL_DIR, PROPERTIES_DIR, PROOF_DIR)
+        )
         cmd = [
             java,
             "-XX:+UseParallelGC",
             "-Xmx2g",
-            f"-DTLA-Library={tla_lib}",
+            f"-DTLA-Library={lib}",
             "-cp",
             str(tla2tools),
             "tlc2.TLC",
@@ -236,7 +352,7 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
             "-workers",
             "1",
             "-metadir",
-            str(meta_dir),
+            str(tmp_path / "meta"),
             "-seed",
             str(seed),
             "-depth",
@@ -244,140 +360,174 @@ def simulate_config(cfg: str, num: int, depth: int, seed: int) -> list[list[dict
             "-simulate",
             f"num={num},file={trace_prefix}",
             "-config",
-            str(cfg_file),
+            str(CONFIGS_DIR / f"{cfg}.cfg"),
             str(CONFIGS_DIR / f"{cfg}.tla"),
         ]
-        res = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
+        res = subprocess.run(
+            cmd,
+            cwd=tmp_path,
+            env=dict(os.environ, TLA_LIBRARY=lib),
+            capture_output=True,
+            text=True,
+        )
         if res.returncode != 0:
             raise RuntimeError(
                 f"TLC simulate failed for {cfg} (rc={res.returncode}):\n"
                 f"{res.stdout[-2000:]}\n{res.stderr[-2000:]}"
             )
-        files = sorted(Path(p) for p in glob.glob(f"{trace_prefix}*"))
+        files = sorted(tmp_path.glob("trace*"))
         if not files:
-            raise RuntimeError(
-                f"TLC produced no trace files for {cfg}:\n"
-                f"{res.stdout[-2000:]}\n{res.stderr[-2000:]}"
-            )
+            raise RuntimeError(f"TLC produced no traces for {cfg}")
         return [tlc_sim.parse_trace_file(f) for f in files]
 
 
+# The block and snapshot digests of `core/src/contexts/keys.rs`
+# (`spec_block_digest`, `spec_snap_digest`), recomputed from the public SHA-256
+# chain primitives of `evoserve_core::key`: what a key names, independent of the
+# contexts module's own composition of them. Needs `Digest`, `Key`, `page_key`,
+# `KeyForm` and `Token` in scope.
+KEY_DIGEST_RS = r"""
+/// The chain value of the first `blocks` blocks of `toks` (`spec_chain`).
+fn chain(toks: &[Token], blocks: usize, b: usize) -> Key {
+    let mut key = Digest::new(b"evoserve-context-chain").key();
+    for j in 0..blocks {
+        key = page_key(&key, 0, 0, &toks[j * b..(j + 1) * b]);
+    }
+    key
+}
+
+/// `spec_final`: a key's digest from its version, context, form, chain value and tail.
+fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, tail: &[Token]) -> Key {
+    let x = page_key(chain, 0, 1, tail);
+    let tag: u64 = match form {
+        KeyForm::Content => 0,
+        KeyForm::Prefix => 1,
+        KeyForm::Snapshot => 2,
+    };
+    let mut digest = Digest::new(b"evoserve-context-key");
+    digest.number(ver as u64);
+    digest.number(ctx as u64);
+    digest.number(tag);
+    digest.bytes(&x.0);
+    digest.key()
+}
+
+/// `spec_block_digest`: the digest of block `k` (0-based) of an appended context over the
+/// tokens `s`: with `content` its own tokens alone, else the chain through it and the
+/// `after` tokens past it.
+fn block_digest(ver: usize, c: usize, by_content: bool, after: usize, s: &[Token], k: usize, b: usize) -> Key {
+    if by_content {
+        final_digest(ver, c, KeyForm::Content, &chain(&s[k * b..(k + 1) * b], 1, b), &[])
+    } else {
+        final_digest(ver, c, KeyForm::Prefix, &chain(s, k + 1, b), &s[(k + 1) * b..(k + 1) * b + after])
+    }
+}
+
+/// `spec_snap_digest`: the digest of the snapshot at block-aligned depth `d` over `s`.
+fn snap_digest(ver: usize, c: usize, s: &[Token], d: usize, b: usize) -> Key {
+    final_digest(ver, c, KeyForm::Snapshot, &chain(s, d / b, b), &[])
+}
+"""
+
 CONTEXTS_DRIVER_RS = (
     shared_drive.RUST_JSON_PARSER
+    + KEY_DIGEST_RS
     + r"""
 use std::collections::{BTreeMap, BTreeSet};
+
 use evoserve_core::contexts::{
-    Block, BlockKey, BlockState, ContextDecl, Contexts, Input, KeyForm, Kind, Output, Request,
-    RequestState, Step, Token,
+    BlockKey, Cell, ContextDecl, Contexts, Input, KeyForm, Kind, Output, RequestState, Token,
 };
+use evoserve_core::key::{Digest, Key, page_key};
 use evoserve_core::machine::{Machine, drain};
 
-fn ran_count(steps: &[Step]) -> usize {
-    steps.iter().take_while(|s| s.forwarded).count()
-}
+// ---------------------------------------------------------------------------
+// The TLA state in the driver's numbering (requests, groups, contexts and
+// tokens by index; block indices 0-based: TLA index `k` is Rust index `k - 1`).
+// ---------------------------------------------------------------------------
 
-fn sum_bounds(steps: &[Step]) -> usize {
-    steps.iter().map(|s| s.bound).sum()
-}
-
-fn dev_n(req: &Request) -> usize {
-    let rc = ran_count(&req.steps);
-    if rc == 0 {
-        req.n
-    } else {
-        req.steps[rc - 1].committed_pos
-    }
-}
-
-fn dev_rec(req: &Request) -> &[Token] {
-    let rc = ran_count(&req.steps);
-    if rc == 0 {
-        &req.rec
-    } else {
-        &req.steps[rc - 1].out
-    }
-}
-
-fn written_max(kept: usize, rest: &[Step]) -> usize {
-    rest.iter()
-        .filter(|s| s.forwarded)
-        .map(|s| s.top)
-        .fold(kept, usize::max)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ContentVal {
+/// A TLA key `<<ver, context, form, tokens>>`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TKey {
     ver: usize,
     ctx: usize,
-    tokens: Vec<Token>,
+    form: KeyForm,
+    toks: Vec<Token>,
 }
 
-fn mc_next_token(seq: &[Token]) -> Token {
-    // MCNext(s) == IF Len(s) % 2 = 1 THEN "b" ELSE "a", with "a" -> 1, "b" -> 2.
-    if seq.len() % 2 == 1 { 2 } else { 1 }
+/// A TLA cell: `None`, `Own` or `Ref(key)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TCell {
+    None,
+    Own,
+    Ref(TKey),
 }
 
-fn pos_content(ver: usize, ctx: usize, by_content: bool, seq: &[Token], i: usize) -> ContentVal {
-    let tokens = if by_content {
-        vec![seq[i]]
-    } else {
-        seq[..=i].to_vec()
-    };
-    ContentVal { ver, ctx, tokens }
+/// A TLA step record; `out` is the whole record the step leaves.
+#[derive(Clone, Debug)]
+struct TStep {
+    bound: usize,
+    placed: bool,
+    fwd: bool,
+    base: usize,
+    top: usize,
+    m: usize,
+    out: Vec<Token>,
+    inputs: Vec<Token>,
 }
 
-fn state_at(ver: usize, ctx: usize, seq: &[Token], d: usize) -> ContentVal {
-    ContentVal {
-        ver,
-        ctx,
-        tokens: seq[..d].to_vec(),
+#[derive(Clone, Debug)]
+struct TState {
+    phase: Vec<RequestState>,
+    rec: Vec<Vec<Token>>,
+    n: Vec<usize>,
+    grp: Vec<usize>,
+    tab: Vec<Vec<Vec<TCell>>>,
+    live: Vec<Vec<bool>>,
+    steps: Vec<Vec<TStep>>,
+    shared: BTreeSet<(usize, TKey)>,
+    ver: usize,
+}
+
+impl TState {
+    fn has(&self, g: usize, key: &TKey) -> bool {
+        self.shared.contains(&(g, key.clone()))
     }
 }
 
-fn key_content(key: &BlockKey, block_size: usize) -> Vec<Option<ContentVal>> {
-    match key.form {
-        KeyForm::Content => (0..block_size)
-            .map(|j| {
-                Some(ContentVal {
-                    ver: key.ver,
-                    ctx: key.ctx,
-                    tokens: vec![key.tokens[j]],
-                })
-            })
-            .collect(),
-        KeyForm::Prefix => {
-            let base = key.tokens.len() - block_size;
-            (0..block_size)
-                .map(|j| {
-                    Some(ContentVal {
-                        ver: key.ver,
-                        ctx: key.ctx,
-                        tokens: key.tokens[..base + j + 1].to_vec(),
-                    })
-                })
-                .collect()
+fn parse_tokens(v: &JVal) -> Vec<Token> {
+    v.as_arr().iter().map(|x| x.as_usize() as Token).collect()
+}
+
+fn parse_form(s: &str) -> KeyForm {
+    match s {
+        "content" => KeyForm::Content,
+        "prefix" => KeyForm::Prefix,
+        "snapshot" => KeyForm::Snapshot,
+        other => panic!("unknown key form {other:?}"),
+    }
+}
+
+fn parse_key(v: &JVal) -> TKey {
+    let a = v.as_arr();
+    assert_eq!(a.len(), 4, "key {v:?}");
+    TKey {
+        ver: a[0].as_usize(),
+        ctx: a[1].as_usize(),
+        form: parse_form(a[2].as_str()),
+        toks: parse_tokens(&a[3]),
+    }
+}
+
+fn parse_cell(v: &JVal) -> TCell {
+    match v.as_arr().len() {
+        0 => TCell::None,
+        1 => {
+            assert_eq!(v.as_arr()[0].as_str(), "own");
+            TCell::Own
         }
-        KeyForm::Snapshot => (0..block_size)
-            .map(|j| {
-                if j == 0 {
-                    Some(ContentVal {
-                        ver: key.ver,
-                        ctx: key.ctx,
-                        tokens: key.tokens.clone(),
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect(),
+        _ => TCell::Ref(parse_key(v)),
     }
-}
-
-fn parse_tokens(v: &JVal, tok_ids: &BTreeMap<String, Token>) -> Vec<Token> {
-    v.as_arr()
-        .iter()
-        .map(|x| *tok_ids.get(x.as_str()).unwrap_or_else(|| panic!("unknown token {x:?}")))
-        .collect()
 }
 
 fn parse_phase(s: &str) -> RequestState {
@@ -385,520 +535,697 @@ fn parse_phase(s: &str) -> RequestState {
         "waiting" => RequestState::Waiting,
         "running" => RequestState::Running,
         "done" => RequestState::Done,
+        "free" => RequestState::Free,
         other => panic!("unknown phase {other:?}"),
     }
 }
 
-fn parse_bstate(s: &str) -> BlockState {
-    match s {
-        "free" => BlockState::Free,
-        "private" => BlockState::Private,
-        "shared" => BlockState::Shared,
-        other => panic!("unknown bstate {other:?}"),
+fn parse_state(v: &JVal) -> TState {
+    TState {
+        phase: v.get("phase").as_arr().iter().map(|p| parse_phase(p.as_str())).collect(),
+        rec: v.get("rec").as_arr().iter().map(parse_tokens).collect(),
+        n: v.get("n").as_arr().iter().map(|x| x.as_usize()).collect(),
+        grp: v.get("grp").as_arr().iter().map(|x| x.as_usize()).collect(),
+        tab: v
+            .get("tab")
+            .as_arr()
+            .iter()
+            .map(|rows| {
+                rows.as_arr()
+                    .iter()
+                    .map(|row| row.as_arr().iter().map(parse_cell).collect())
+                    .collect()
+            })
+            .collect(),
+        live: v
+            .get("live")
+            .as_arr()
+            .iter()
+            .map(|row| row.as_arr().iter().map(|x| x.as_bool()).collect())
+            .collect(),
+        steps: v
+            .get("steps")
+            .as_arr()
+            .iter()
+            .map(|seq| {
+                seq.as_arr()
+                    .iter()
+                    .map(|s| TStep {
+                        bound: s.get("bound").as_usize(),
+                        placed: s.get("placed").as_bool(),
+                        fwd: s.get("fwd").as_bool(),
+                        base: s.get("base").as_usize(),
+                        top: s.get("top").as_usize(),
+                        m: s.get("m").as_usize(),
+                        out: parse_tokens(s.get("out")),
+                        inputs: parse_tokens(s.get("inputs")),
+                    })
+                    .collect()
+            })
+            .collect(),
+        shared: v
+            .get("shared")
+            .as_arr()
+            .iter()
+            .map(|e| {
+                let a = e.as_arr();
+                (a[0].as_usize(), parse_key(&a[1]))
+            })
+            .collect(),
+        ver: v.get("ver").as_usize(),
     }
 }
 
-fn parse_bkey(
-    v: &JVal,
-    ctx_ids: &BTreeMap<String, usize>,
-    tok_ids: &BTreeMap<String, Token>,
-) -> Option<BlockKey> {
-    let arr = v.as_arr();
-    if arr.is_empty() {
-        return None;
-    }
-    assert_eq!(arr.len(), 4, "expected 4-tuple bkey, got {arr:?}");
-    let ver = arr[0].as_usize();
-    let ctx = *ctx_ids.get(arr[1].as_str()).expect("bkey ctx");
-    let form = match arr[2].as_str() {
-        "content" => KeyForm::Content,
-        "prefix" => KeyForm::Prefix,
-        "snapshot" => KeyForm::Snapshot,
-        other => panic!("unknown key form {other:?}"),
-    };
-    let tokens = parse_tokens(&arr[3], tok_ids);
-    Some(BlockKey { ver, ctx, form, tokens })
+/// Steps that ran: a prefix of the steps in flight (`LastRan`).
+fn ran(steps: &[TStep]) -> usize {
+    steps.iter().take_while(|s| s.fwd).count()
 }
 
-fn parse_bval(
-    v: &JVal,
-    ctx_ids: &BTreeMap<String, usize>,
-    tok_ids: &BTreeMap<String, Token>,
-) -> Vec<Option<ContentVal>> {
-    v.as_arr()
-        .iter()
-        .map(|slot| {
-            let arr = slot.as_arr();
-            if arr.is_empty() {
-                None
-            } else {
-                assert_eq!(arr.len(), 3, "expected 3-tuple slot content, got {arr:?}");
-                let ver = arr[0].as_usize();
-                let ctx = *ctx_ids.get(arr[1].as_str()).expect("bval ctx");
-                let tokens = parse_tokens(&arr[2], tok_ids);
-                Some(ContentVal { ver, ctx, tokens })
-            }
-        })
-        .collect()
+fn sum_bounds(steps: &[TStep]) -> usize {
+    steps.iter().map(|s| s.bound).sum()
 }
 
-fn collect_priv_blocks_of(decls: &[ContextDecl], blocks: &[Block], req: &Request) -> Vec<usize> {
-    let mut out = Vec::new();
-    for &cell in &req.live {
-        if let Some(lb) = cell {
-            out.push(lb);
-        }
-    }
-    for (c, decl) in decls.iter().enumerate() {
-        if decl.kind == Kind::Append {
-            for &cell in &req.tab[c] {
-                if let Some(b) = cell {
-                    if blocks[b].state == BlockState::Private {
-                        out.push(b);
-                    }
-                }
-            }
-        }
-    }
-    out
+/// `DevRec(r)`: the record the steps that ran leave.
+fn dev_rec(st: &TState, r: usize) -> Vec<Token> {
+    let k = ran(&st.steps[r]);
+    if k == 0 { st.rec[r].clone() } else { st.steps[r][k - 1].out.clone() }
 }
 
-fn make_block_key_local(ver: usize, decls: &[ContextDecl], bs: usize, c: usize, rec: &[Token], k: usize) -> BlockKey {
-    let end = (k + 1) * bs;
-    if decls[c].by_content {
-        BlockKey {
-            ver,
-            ctx: c,
-            form: KeyForm::Content,
-            tokens: rec[k * bs..end].to_vec(),
+// ---------------------------------------------------------------------------
+// The digest a TLA key names (`spec_block_digest`, `spec_snap_digest`).
+// ---------------------------------------------------------------------------
+
+/// The digest of a TLA key: a content key is the block's own tokens; a prefix key the
+/// tokens through its block and the context's `after` tokens past it; a snapshot key its
+/// whole (block-aligned) prefix.
+fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
+    let after = decls[key.ctx].after;
+    match key.form {
+        KeyForm::Content => block_digest(key.ver, key.ctx, true, 0, &key.toks, 0, b),
+        KeyForm::Prefix => {
+            let blocks = (key.toks.len() - after) / b;
+            assert_eq!(blocks * b + after, key.toks.len(), "prefix key off a block boundary");
+            block_digest(key.ver, key.ctx, false, after, &key.toks, blocks - 1, b)
         }
-    } else {
-        BlockKey {
-            ver,
-            ctx: c,
-            form: KeyForm::Prefix,
-            tokens: rec[..end].to_vec(),
-        }
-    }
-}
-
-fn lookup_shared_local(blocks: &[Block], g: usize, key: &BlockKey) -> Option<usize> {
-    blocks
-        .iter()
-        .enumerate()
-        .find(|(_, blk)| blk.state == BlockState::Shared && blk.group == Some(g) && blk.key.as_ref() == Some(key))
-        .map(|(i, _)| i)
-}
-
-fn next_free_indices(blocks: &[Block], count: usize) -> Vec<usize> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(count);
-    for (i, blk) in blocks.iter().enumerate() {
-        if blk.state == BlockState::Free {
-            out.push(i);
-            if out.len() == count {
-                break;
-            }
-        }
-    }
-    assert_eq!(out.len(), count, "expected {count} free blocks, found {}", out.len());
-    out
-}
-
-fn pair_block(
-    tla_to_rs: &mut BTreeMap<String, usize>,
-    rs_to_tla: &mut BTreeMap<usize, String>,
-    b_tla: &str,
-    b_rs: usize,
-    ctx: &str,
-) {
-    assert_ne!(b_tla, "none", "{ctx}: cannot pair 'none' with Rust block {b_rs}");
-    if let Some(&existing) = tla_to_rs.get(b_tla) {
-        assert_eq!(existing, b_rs, "{ctx}: conflicting mapping for TLA block {b_tla}");
-        return;
-    }
-    if let Some(existing) = rs_to_tla.get(&b_rs) {
-        assert_eq!(existing, b_tla, "{ctx}: conflicting reverse mapping for Rust block {b_rs}");
-        return;
-    }
-    tla_to_rs.insert(b_tla.to_owned(), b_rs);
-    rs_to_tla.insert(b_rs, b_tla.to_owned());
-}
-
-fn unpair_tla_freed(
-    prev_st: &JVal,
-    post_st: &JVal,
-    tla_to_rs: &mut BTreeMap<String, usize>,
-    rs_to_tla: &mut BTreeMap<usize, String>,
-    expected_rs_freed: &[usize],
-    ctx: &str,
-) {
-    let mut tla_freed_rs: BTreeSet<usize> = BTreeSet::new();
-    for (b_tla, post_v) in post_st.get("bstate").as_tla_fn() {
-        let prev_bs = prev_st.get("bstate").tla_fn_get(&b_tla).as_str();
-        if prev_bs != "free" && post_v.as_str() == "free" {
-            let b_rs = tla_to_rs
-                .remove(&b_tla)
-                .unwrap_or_else(|| panic!("{ctx}: freed TLA block {b_tla} missing from bijection"));
-            let rev = rs_to_tla.remove(&b_rs);
-            assert_eq!(rev.as_deref(), Some(b_tla.as_str()), "{ctx}: reverse bijection mismatch");
-            tla_freed_rs.insert(b_rs);
-        }
-    }
-    let exp_set: BTreeSet<usize> = expected_rs_freed.iter().copied().collect();
-    assert_eq!(
-        tla_freed_rs, exp_set,
-        "{ctx}: freed block set mismatch (TLA bijection vs Rust Output.freed)"
-    );
-}
-
-#[derive(Clone, Debug)]
-struct PreReqSnap {
-    state: RequestState,
-    n: usize,
-    group: usize,
-    rec: Vec<Token>,
-    ran_count: usize,
-}
-
-fn assert_c1_to_c12(
-    m: &Contexts,
-    bval: &[Vec<Option<ContentVal>>],
-    pre_reqs: Option<&[PreReqSnap]>,
-    action: &str,
-    ctx: &str,
-) {
-    let bs = m.block_size();
-    let decls = m.decls();
-    let blocks = m.blocks();
-    let reqs = m.requests();
-    let ver = m.version();
-    let has_ow = decls.iter().any(|d| d.kind == Kind::Overwrite);
-
-    // Runtime structural check (`Contexts::check`).
-    m.check()
-        .unwrap_or_else(|e| panic!("{ctx}: Contexts::check failed: {e}"));
-
-    // C1 Coherent & C2 Retained
-    for (r, req) in reqs.iter().enumerate() {
-        if req.state != RequestState::Running {
-            continue;
-        }
-        let dn = dev_n(req);
-        let drec = dev_rec(req);
-        assert_eq!(m.dev_n(r), dn, "{ctx}: dev_n getter mismatch for req {r}");
-        assert_eq!(m.dev_rec(r), Some(drec), "{ctx}: dev_rec getter mismatch for req {r}");
-        assert!(drec.len() >= req.rec.len(), "{ctx}: C1 DevRec shorter than rec");
-        assert_eq!(&drec[..req.rec.len()], req.rec.as_slice(), "{ctx}: C1 DevRec prefix mismatch");
-        assert!(req.n <= dn, "{ctx}: C1 n > DevN");
-
-        for (c, decl) in decls.iter().enumerate() {
-            match decl.kind {
-                Kind::Append => {
-                    for i in 0..req.n {
-                        let reads = decl.window == 0 || i + decl.window >= req.n;
-                        if reads {
-                            let b = req.tab[c][i / bs].unwrap_or_else(|| {
-                                panic!("{ctx}: C2 Retained violated for req {r} ctx {c} pos {i}")
-                            });
-                            assert_ne!(blocks[b].state, BlockState::Free, "{ctx}: C2 Retained free block");
-                            assert!(
-                                bval[b][i % bs].is_some(),
-                                "{ctx}: C2 Retained empty slot for req {r} ctx {c} pos {i}"
-                            );
-                        }
-                    }
-                    for i in 0..dn {
-                        let reads = decl.window == 0 || i + decl.window >= req.n;
-                        if reads {
-                            if let Some(b) = req.tab[c][i / bs] {
-                                let slot = bval[b][i % bs].as_ref().unwrap_or_else(|| {
-                                    panic!("{ctx}: C1 Coherent empty slot for req {r} ctx {c} pos {i}")
-                                });
-                                assert!(i < drec.len(), "{ctx}: C1 Coherent i >= drec.len()");
-                                let exp = pos_content(ver, c, decl.by_content, drec, i);
-                                assert_eq!(slot, &exp, "{ctx}: C1 Coherent append mismatch req {r} ctx {c} pos {i}");
-                            }
-                        }
-                    }
-                }
-                Kind::Overwrite => {
-                    let lb = req.live[c].unwrap_or_else(|| {
-                        panic!("{ctx}: C1 Coherent missing live block for req {r} ctx {c}")
-                    });
-                    let got = bval[lb][0].as_ref().unwrap_or_else(|| {
-                        panic!("{ctx}: C1 Coherent empty live block for req {r} ctx {c}")
-                    });
-                    assert!(dn <= drec.len(), "{ctx}: C1 Coherent DevN > DevRec.len()");
-                    let exp = state_at(ver, c, drec, dn);
-                    assert_eq!(got, &exp, "{ctx}: C1 Coherent live mismatch req {r} ctx {c}");
-                }
-            }
-        }
-    }
-
-    // C3 Keyed, C4 Snapshotted, C10 Published
-    for (b, blk) in blocks.iter().enumerate() {
-        if blk.state == BlockState::Shared {
-            let key = blk.key.as_ref().expect("shared key");
-            let exp_val = key_content(key, bs);
-            assert_eq!(bval[b], exp_val, "{ctx}: C3 Keyed violated on block {b}");
-            if key.form == KeyForm::Snapshot {
-                assert!(
-                    m.committed_prefixes().contains(&key.tokens),
-                    "{ctx}: C4 Snapshotted violated on block {b} key {key:?}"
-                );
-            }
-            if matches!(key.form, KeyForm::Prefix | KeyForm::Snapshot) {
-                assert!(
-                    m.committed_prefixes().contains(&key.tokens),
-                    "{ctx}: C10 Published violated on block {b} key {key:?}"
-                );
-            }
-        }
-    }
-
-    // C9 Reserved & C5 Isolated
-    for (b, blk) in blocks.iter().enumerate() {
-        if blk.state == BlockState::Private {
-            let holders: Vec<usize> = (0..reqs.len()).filter(|&r| m.holds(r, b)).collect();
-            assert!(holders.len() <= 1, "{ctx}: C5 Isolated private block {b} holders={holders:?}");
-        }
-    }
-    for (r, req) in reqs.iter().enumerate() {
-        for b in 0..blocks.len() {
-            if m.holds(r, b) {
-                assert_ne!(blocks[b].state, BlockState::Free, "{ctx}: C5 Isolated held free block");
-                assert_eq!(blocks[b].group, Some(req.group), "{ctx}: C5 Isolated wrong group");
-            }
-        }
-        if req.state == RequestState::Running {
-            let upper = req.n + sum_bounds(&req.steps);
-            assert_eq!(m.upper(r), upper, "{ctx}: upper getter mismatch");
-            for (c, decl) in decls.iter().enumerate() {
-                if decl.kind == Kind::Append {
-                    for k in 0..req.tab[c].len() {
-                        if k * bs < upper && (k + 1) * bs > req.n {
-                            let b = req.tab[c][k].unwrap_or_else(|| {
-                                panic!("{ctx}: C9 Reserved missing block req {r} ctx {c} k {k}")
-                            });
-                            assert_eq!(blocks[b].state, BlockState::Private, "{ctx}: C9 Reserved not private");
-                            let holders: Vec<usize> = (0..reqs.len()).filter(|&rr| m.holds(rr, b)).collect();
-                            assert_eq!(holders, vec![r], "{ctx}: C9 Reserved wrong holders");
-                        }
-                    }
-                }
-            }
-        }
-        for (j, s) in req.steps.iter().enumerate() {
-            let step_upper = req.n + sum_bounds(&req.steps[..=j]);
-            for (c, decl) in decls.iter().enumerate() {
-                if decl.kind == Kind::Append {
-                    for k in 0..s.blocks[c].len() {
-                        if k * bs < step_upper && (k + 1) * bs > req.n {
-                            if let Some(b) = s.blocks[c][k] {
-                                assert_eq!(blocks[b].state, BlockState::Private, "{ctx}: C5 step block not private");
-                                let holders: Vec<usize> = (0..reqs.len()).filter(|&rr| m.holds(rr, b)).collect();
-                                assert_eq!(holders, vec![r], "{ctx}: C5 step block wrong holders");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // C12 Released
-        if req.state != RequestState::Running {
-            assert!(req.steps.is_empty(), "{ctx}: C12 Released non-running request keeps steps");
-            for row in &req.tab {
-                for &cell in row {
-                    if let Some(b) = cell {
-                        assert_eq!(
-                            blocks[b].state,
-                            BlockState::Shared,
-                            "{ctx}: C12 Released non-running request holds private block {b}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // C6 Bounded (already checked inside `m.check()`, double-checked against free_blocks).
-    let non_free = blocks.iter().filter(|b| b.state != BlockState::Free).count();
-    assert_eq!(blocks.len() - non_free, m.free_blocks(), "{ctx}: C6 free_blocks mismatch");
-
-    // C7 HandoffKeeps, C8 FaultKeeps, C11 Recorded
-    if let Some(prev) = pre_reqs {
-        for (r, p) in prev.iter().enumerate() {
-            let cur = &reqs[r];
-            if cur.group != p.group && p.state == RequestState::Running {
-                assert_eq!(cur.state, RequestState::Running, "{ctx}: C7 HandoffKeeps state");
-                assert_eq!(cur.n, p.n, "{ctx}: C7 HandoffKeeps n");
-            }
-            if action == "Fault" && p.state == RequestState::Running && (p.ran_count == 0 || !has_ow) {
-                assert_eq!(cur.state, RequestState::Running, "{ctx}: C8 FaultKeeps state");
-                assert_eq!(cur.n, p.n, "{ctx}: C8 FaultKeeps n");
-            }
-            assert!(cur.rec.len() >= p.rec.len(), "{ctx}: C11 Recorded truncated rec for req {r}");
-            assert_eq!(&cur.rec[..p.rec.len()], p.rec.as_slice(), "{ctx}: C11 Recorded mutated prefix for req {r}");
-            for i in p.rec.len()..cur.rec.len() {
-                assert_eq!(
-                    cur.rec[i],
-                    mc_next_token(&cur.rec[..i]),
-                    "{ctx}: C11 Recorded non-sampled token at pos {i} for req {r}"
-                );
-            }
+        KeyForm::Snapshot => {
+            assert_eq!(key.toks.len() % b, 0, "snapshot key off a block boundary");
+            snap_digest(key.ver, key.ctx, &key.toks, key.toks.len(), b)
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assert_state_matches_tla(
-    m: &Contexts,
-    bval: &[Vec<Option<ContentVal>>],
-    st: &JVal,
-    req_names: &[String],
-    ctx_names: &[String],
-    grp_ids: &BTreeMap<String, usize>,
-    ctx_ids: &BTreeMap<String, usize>,
-    tok_ids: &BTreeMap<String, Token>,
-    tla_to_rs: &BTreeMap<String, usize>,
-    rs_to_tla: &BTreeMap<usize, String>,
-    ctx: &str,
-) {
-    assert_eq!(m.version(), st.get("ver").as_usize(), "{ctx}: ver mismatch");
+/// An output with its list fields in a canonical order: the outputs state sets, not
+/// sequences, of cells, digests and requests.
+fn canon(o: Output) -> Output {
+    match o {
+        Output::Admitted { request, group, prefix, mut mapped, mut live } => {
+            mapped.sort();
+            live.sort();
+            Output::Admitted { request, group, prefix, mapped, live }
+        }
+        Output::Committed { request, committed_pos, done, mut published, mut mapped, mut released } => {
+            published.sort_by_key(|(c, k, _)| (*c, *k));
+            mapped.sort();
+            released.sort();
+            Output::Committed { request, committed_pos, done, published, mapped, released }
+        }
+        Output::Withdrawn { request, steps, mut released } => {
+            released.sort();
+            Output::Withdrawn { request, steps, released }
+        }
+        Output::Discarded { request, mut released } => {
+            released.sort();
+            Output::Discarded { request, released }
+        }
+        Output::Preempted { request, mut released } => {
+            released.sort();
+            Output::Preempted { request, released }
+        }
+        Output::FaultRecovered { mut reset, mut kept, mut released } => {
+            reset.sort();
+            kept.sort();
+            released.sort();
+            Output::FaultRecovered { reset, kept, released }
+        }
+        Output::Replaced { ver, mut reset } => {
+            reset.sort();
+            Output::Replaced { ver, reset }
+        }
+        Output::MovedGroup { request, from, to, mut copied } => {
+            copied.sort();
+            Output::MovedGroup { request, from, to, copied }
+        }
+        other => other,
+    }
+}
 
-    // Committed prefixes (`ever`)
-    let exp_ever: BTreeSet<Vec<Token>> = st
-        .get("ever")
-        .as_tla_set()
-        .iter()
-        .map(|seq| parse_tokens(seq, tok_ids))
-        .collect();
-    let got_ever: BTreeSet<Vec<Token>> = m.committed_prefixes().iter().cloned().collect();
-    assert_eq!(got_ever, exp_ever, "{ctx}: ever mismatch");
+// ---------------------------------------------------------------------------
+// The replay of one behaviour
+// ---------------------------------------------------------------------------
 
-    // Blocks & bijection
-    let bstate_entries = st.get("bstate").as_tla_fn();
-    assert_eq!(bstate_entries.len(), m.blocks().len(), "{ctx}: block count mismatch");
+struct Driver {
+    m: Contexts,
+    decls: Vec<ContextDecl>,
+    b: usize,
+    max_len: usize,
+    groups: usize,
+    homes: Vec<usize>,
+    prompts: Vec<Vec<Token>>,
+    /// TLA request -> Rust slot.
+    slot: Vec<usize>,
+    /// Per TLA request, the `top` of the `Picked` output of each step in flight (`asked`).
+    asked: Vec<Vec<usize>>,
+    /// The identities the driver named for the pool's blocks, by `(group, digest)`.
+    ids: BTreeMap<(usize, Key), usize>,
+    next_id: usize,
+    /// The `BlockKey` the Rust machine published under each TLA key.
+    published: BTreeMap<TKey, BlockKey>,
+    /// How often the replay reached each behaviour of note (its coverage).
+    cover: BTreeMap<&'static str, usize>,
+}
 
-    let mut exp_free = 0usize;
-    let mut exp_used = vec![0usize; grp_ids.len()];
-    let mut non_free_tla = 0usize;
-
-    for (b_tla, bs_v) in &bstate_entries {
-        let exp_bs = parse_bstate(bs_v.as_str());
-        let exp_grp_v = st.get("bgrp").tla_fn_get(b_tla).as_str();
-        let exp_key = parse_bkey(st.get("bkey").tla_fn_get(b_tla), ctx_ids, tok_ids);
-        let exp_val = parse_bval(st.get("bval").tla_fn_get(b_tla), ctx_ids, tok_ids);
-
-        if exp_bs == BlockState::Free {
-            exp_free += 1;
-            assert!(
-                !tla_to_rs.contains_key(b_tla),
-                "{ctx}: free TLA block {b_tla} still mapped in bijection"
-            );
-            assert_eq!(exp_grp_v, "none");
-            assert!(exp_key.is_none());
-            assert!(exp_val.iter().all(|s| s.is_none()));
-        } else {
-            non_free_tla += 1;
-            let &b_rs = tla_to_rs.get(b_tla).unwrap_or_else(|| {
-                panic!("{ctx}: non-free TLA block {b_tla} missing from bijection")
-            });
-            assert_eq!(rs_to_tla.get(&b_rs).map(String::as_str), Some(b_tla.as_str()));
-            let blk = &m.blocks()[b_rs];
-            let exp_g = *grp_ids.get(exp_grp_v).expect("bgrp");
-            exp_used[exp_g] += 1;
-            assert_eq!(blk.state, exp_bs, "{ctx}: bstate[{b_tla} -> {b_rs}]");
-            assert_eq!(blk.group, Some(exp_g), "{ctx}: bgrp[{b_tla} -> {b_rs}]");
-            assert_eq!(blk.key, exp_key, "{ctx}: bkey[{b_tla} -> {b_rs}]");
-            assert_eq!(bval[b_rs], exp_val, "{ctx}: bval[{b_tla} -> {b_rs}]");
+impl Driver {
+    fn new(meta: &JVal, decls: &[ContextDecl]) -> Self {
+        let b = meta.get("b").as_usize();
+        let max_len = meta.get("max_len").as_usize();
+        let groups = meta.get("groups").as_arr().len();
+        let m = Contexts::new(
+            b,
+            max_len,
+            meta.get("max_bound").as_usize(),
+            meta.get("max_in_flight").as_usize(),
+            decls.to_vec(),
+            groups,
+        );
+        let homes: Vec<usize> = meta.get("homes").as_arr().iter().map(|x| x.as_usize()).collect();
+        let prompts: Vec<Vec<Token>> = meta.get("prompts").as_arr().iter().map(parse_tokens).collect();
+        let n = homes.len();
+        Self {
+            m,
+            decls: decls.to_vec(),
+            b,
+            max_len,
+            groups,
+            homes,
+            prompts,
+            slot: (0..n).collect(),
+            asked: vec![Vec::new(); n],
+            ids: BTreeMap::new(),
+            next_id: 0,
+            published: BTreeMap::new(),
+            cover: BTreeMap::new(),
         }
     }
-    assert_eq!(tla_to_rs.len(), non_free_tla, "{ctx}: tla_to_rs size");
-    assert_eq!(rs_to_tla.len(), non_free_tla, "{ctx}: rs_to_tla size");
-    assert_eq!(m.free_blocks(), exp_free, "{ctx}: free_blocks");
-    for (g, &u) in exp_used.iter().enumerate() {
-        assert_eq!(m.group_used(g), u, "{ctx}: group_used({g})");
-    }
-    for (b_rs, blk) in m.blocks().iter().enumerate() {
-        if blk.state == BlockState::Free {
-            assert!(!rs_to_tla.contains_key(&b_rs), "{ctx}: free Rust block {b_rs} still in rs_to_tla");
-            assert!(blk.group.is_none());
-            assert!(blk.key.is_none());
-            assert!(bval[b_rs].iter().all(|s| s.is_none()), "{ctx}: free Rust block {b_rs} has non-empty bval");
+
+    fn note(&mut self, what: &'static str, reached: bool) {
+        if reached {
+            *self.cover.entry(what).or_default() += 1;
         }
     }
 
-    // Requests
-    assert_eq!(m.requests().len(), req_names.len());
-    let map_cell = |cell: Option<usize>| -> String {
+    fn digest(&self, key: &TKey) -> Key {
+        digest(key, &self.decls, self.b)
+    }
+
+    fn ni(&self) -> usize {
+        self.m.num_indices()
+    }
+
+    fn rust_cell(&self, cell: &TCell) -> Cell {
         match cell {
-            None => "none".to_owned(),
-            Some(b_rs) => rs_to_tla
-                .get(&b_rs)
-                .unwrap_or_else(|| panic!("{ctx}: held Rust block {b_rs} missing from rs_to_tla"))
-                .clone(),
+            TCell::None => Cell::Empty,
+            TCell::Own => Cell::Own,
+            TCell::Ref(key) => Cell::Shared(self.digest(key)),
         }
-    };
-    for (r, r_name) in req_names.iter().enumerate() {
-        let req = &m.requests()[r];
-        let exp_phase = parse_phase(st.get("phase").tla_fn_get(r_name).as_str());
-        let exp_rec = parse_tokens(st.get("rec").tla_fn_get(r_name), tok_ids);
-        let exp_n = st.get("n").tla_fn_get(r_name).as_usize();
-        let exp_g = *grp_ids.get(st.get("grp").tla_fn_get(r_name).as_str()).unwrap();
-        assert_eq!(req.state, exp_phase, "{ctx}: phase[{r_name}]");
-        assert_eq!(req.rec, exp_rec, "{ctx}: rec[{r_name}]");
-        assert_eq!(req.n, exp_n, "{ctx}: n[{r_name}]");
-        assert_eq!(req.group, exp_g, "{ctx}: grp[{r_name}]");
+    }
 
-        let tab_r = st.get("tab").tla_fn_get(r_name);
-        let live_r = st.get("live").tla_fn_get(r_name);
-        for (c, c_name) in ctx_names.iter().enumerate() {
-            let exp_row: Vec<&str> = tab_r.tla_fn_get(c_name).as_arr().iter().map(|v| v.as_str()).collect();
-            let got_row: Vec<String> = req.tab[c].iter().map(|&cell| map_cell(cell)).collect();
-            assert_eq!(got_row.len(), exp_row.len(), "{ctx}: tab[{r_name}][{c_name}] len");
-            for (k, (g_s, e_s)) in got_row.iter().zip(exp_row.iter()).enumerate() {
-                assert_eq!(g_s.as_str(), *e_s, "{ctx}: tab[{r_name}][{c_name}][{k}]");
+    /// The `BlockKey` the pool states for a TLA key: the one the Rust machine published, or
+    /// (for a key published before by another group's request and never stated here) its
+    /// executable identity alone.
+    fn block_key(&self, key: &TKey) -> BlockKey {
+        match self.published.get(key) {
+            Some(k) => k.clone(),
+            None => BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key)),
+        }
+    }
+
+    /// Takes `input`, drains every output, and asserts they equal `want` (as sets of cells,
+    /// digests and requests).
+    fn expect(&mut self, input: Input, want: Vec<Output>, ctx: &str) -> Vec<Output> {
+        let shown = format!("{input:?}");
+        self.m.take(input);
+        let got = drain(&mut self.m);
+        let gc: Vec<Output> = got.iter().cloned().map(canon).collect();
+        let wc: Vec<Output> = want.into_iter().map(canon).collect();
+        assert_eq!(gc, wc, "{ctx}: outputs of {shown}");
+        got
+    }
+
+    /// The non-empty cells of TLA request `r` in `st` (`(context, index)`).
+    fn held(&self, st: &TState, r: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (c, row) in st.tab[r].iter().enumerate() {
+            for (k, cell) in row.iter().enumerate() {
+                if *cell != TCell::None {
+                    out.push((c, k));
+                }
             }
-            let exp_live = live_r.tla_fn_get(c_name).as_str();
-            let got_live = map_cell(req.live[c]);
-            assert_eq!(got_live.as_str(), exp_live, "{ctx}: live[{r_name}][{c_name}]");
+        }
+        out
+    }
+
+    /// The cells of TLA request `r` private in `pre` and empty in `post`.
+    fn dropped(&self, pre: &TState, post: &TState, r: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (c, row) in pre.tab[r].iter().enumerate() {
+            for (k, cell) in row.iter().enumerate() {
+                if *cell == TCell::Own && post.tab[r][c][k] == TCell::None {
+                    out.push((c, k));
+                }
+            }
+        }
+        out
+    }
+
+    /// Asserts the executable post-state of the Rust machine is the TLA state `st`, and that
+    /// `Contexts::check` holds.
+    fn compare(&self, st: &TState, ctx: &str) {
+        let m = &self.m;
+        assert_eq!(m.version(), st.ver, "{ctx}: ver");
+        assert_eq!(m.requests().len(), st.phase.len(), "{ctx}: request slots");
+
+        for r in 0..st.phase.len() {
+            let s = self.slot[r];
+            let q = &m.requests()[s];
+            assert_eq!(q.state, st.phase[r], "{ctx}: phase of r{r} (slot {s})");
+            // A forgotten slot's record goes in Rust; the TLA slot keeps the ended one.
+            if st.phase[r] != RequestState::Free {
+                assert_eq!(q.rec, st.rec[r], "{ctx}: rec of r{r}");
+            }
+            assert_eq!(q.n, st.n[r], "{ctx}: n of r{r}");
+            assert_eq!(q.group, st.grp[r], "{ctx}: grp of r{r}");
+
+            for (c, row) in st.tab[r].iter().enumerate() {
+                assert_eq!(q.tab[c].len(), row.len(), "{ctx}: indices of r{r} context {c}");
+                for (k, cell) in row.iter().enumerate() {
+                    assert_eq!(q.tab[c][k], self.rust_cell(cell), "{ctx}: tab of r{r} ({c}, {k}) = {cell:?}");
+                }
+                assert_eq!(q.live[c], st.live[r][c], "{ctx}: live of r{r} context {c}");
+            }
+
+            let steps = &st.steps[r];
+            assert_eq!(q.steps.len(), steps.len(), "{ctx}: steps of r{r}");
+            assert_eq!(self.asked[r].len(), steps.len(), "{ctx}: asked of r{r}");
+            for (j, (t, s)) in steps.iter().zip(q.steps.iter()).enumerate() {
+                let at = format!("{ctx}: step {j} of r{r}");
+                assert_eq!(s.bound, t.bound, "{at}: bound");
+                assert_eq!(s.placed, t.placed, "{at}: placed");
+                assert_eq!(s.forwarded, t.fwd, "{at}: forwarded");
+                assert_eq!(s.base, t.base, "{at}: base");
+                assert_eq!(s.top, t.top, "{at}: top");
+                assert_eq!(s.committed_pos, t.m, "{at}: committed");
+                assert_eq!(s.asked, self.asked[r][j], "{at}: asked");
+                // Rust keeps the tokens a step adds to the record before it.
+                let prev = if j == 0 { &st.rec[r] } else { &steps[j - 1].out };
+                if t.fwd {
+                    let mut record = prev.clone();
+                    record.extend_from_slice(&s.out);
+                    assert_eq!(record, t.out, "{at}: out");
+                } else {
+                    assert!(s.out.is_empty() && t.out.is_empty(), "{at}: out before it ran");
+                }
+            }
         }
 
-        let steps_r = st.get("steps").tla_fn_get(r_name).as_arr();
-        assert_eq!(req.steps.len(), steps_r.len(), "{ctx}: steps[{r_name}] len");
-        for (si, step_tla) in steps_r.iter().enumerate() {
-            let s = &req.steps[si];
-            assert_eq!(s.bound, step_tla.get("bound").as_usize(), "{ctx}: steps[{r_name}][{si}].bound");
-            assert_eq!(s.forwarded, step_tla.get("fwd").as_bool(), "{ctx}: steps[{r_name}][{si}].fwd");
-            assert_eq!(s.base, step_tla.get("base").as_usize(), "{ctx}: steps[{r_name}][{si}].base");
-            assert_eq!(s.top, step_tla.get("top").as_usize(), "{ctx}: steps[{r_name}][{si}].top");
-            assert_eq!(s.committed_pos, step_tla.get("m").as_usize(), "{ctx}: steps[{r_name}][{si}].m");
-            assert_eq!(s.out, parse_tokens(step_tla.get("out"), tok_ids), "{ctx}: steps[{r_name}][{si}].out");
-            let step_upper = req.n + sum_bounds(&req.steps[..=si]);
-            let blk_fn = step_tla.get("blk");
-            for (c, c_name) in ctx_names.iter().enumerate() {
-                if m.decls()[c].kind == Kind::Append {
-                    let exp_row: Vec<&str> = blk_fn.tla_fn_get(c_name).as_arr().iter().map(|v| v.as_str()).collect();
-                    assert_eq!(s.blocks[c].len(), exp_row.len(), "{ctx}: steps[{r_name}][{si}].blk[{c_name}] len");
-                    for (k, (&cell, &e_s)) in s.blocks[c].iter().zip(exp_row.iter()).enumerate() {
-                        if k * m.block_size() < step_upper && (k + 1) * m.block_size() > req.n {
-                            let g_s = map_cell(cell);
-                            assert_eq!(g_s.as_str(), e_s, "{ctx}: steps[{r_name}][{si}].blk[{c_name}][{k}]");
-                        } else {
-                            assert_eq!(
-                                cell.is_some(),
-                                e_s != "none",
-                                "{ctx}: steps[{r_name}][{si}].blk[{c_name}][{k}] presence mismatch"
-                            );
+        // The catalogue: every group's (digest, key) under the TLA keys, with the identities
+        // the driver named.
+        let want: BTreeMap<(usize, Key), &TKey> =
+            st.shared.iter().map(|(g, key)| ((*g, self.digest(key)), key)).collect();
+        assert_eq!(want.len(), st.shared.len(), "{ctx}: two TLA keys under one digest");
+        let mut got: BTreeSet<(usize, Key)> = BTreeSet::new();
+        for g in 0..self.groups {
+            for (d, e) in m.shared_blocks(g) {
+                let Some(key) = want.get(&(g, d)) else {
+                    panic!("{ctx}: Rust group {g} knows {} the TLA state lacks", d.hex());
+                };
+                assert_eq!((e.ver, e.ctx, e.form), (key.ver, key.ctx, key.form), "{ctx}: entry {key:?}");
+                assert_eq!(e.id, self.ids.get(&(g, d)).copied(), "{ctx}: identity of {key:?}");
+                got.insert((g, d));
+            }
+        }
+        let want_set: BTreeSet<(usize, Key)> = want.keys().copied().collect();
+        assert_eq!(got, want_set, "{ctx}: catalogue");
+
+        if let Err(e) = m.check() {
+            panic!("{ctx}: Contexts::check failed: {e}");
+        }
+    }
+
+    /// The expected outcome of TLA `Commit(r)`: the snapshots the TLA step took, the
+    /// `Committed` output, the keys of the cells it publishes, and whether a window dropped a
+    /// cell. Recomputes TLA's `Commit` over the pre-state and checks the table it gives against
+    /// the post-state's.
+    fn commit(&self, pre: &TState, post: &TState, r: usize, ctx: &str) -> (Vec<usize>, Output, Vec<(usize, usize, TKey)>, bool) {
+        let b = self.b as i64;
+        let nc = self.decls.len();
+        let ni = self.ni();
+        let steps = &pre.steps[r];
+        let s = &steps[0];
+        let rest = &steps[1..];
+        let g = pre.grp[r];
+        let ver = pre.ver;
+        let r2 = &s.out;
+        let kept = s.m as i64;
+        let done = r2.len() >= self.max_len;
+
+        let reserved = |c: usize| -> i64 {
+            kept + sum_bounds(rest) as i64 + if rest.is_empty() { 0 } else { self.decls[c].ahead as i64 }
+        };
+        // TLA index `k + 1` left the window.
+        let passed = |c: usize, k: usize| -> bool {
+            let w = self.decls[c].window as i64;
+            w > 0 && (k as i64 + 1) * b <= kept - w
+        };
+        let append = |c: usize| self.decls[c].kind == Kind::Append;
+        let cell = |c: usize, k: usize| &pre.tab[r][c][k];
+        let dropped = |c: usize, k: usize| {
+            append(c) && *cell(c, k) == TCell::Own && ((k as i64) * b >= reserved(c) || passed(c, k))
+        };
+        let unheld = |c: usize, k: usize| append(c) && matches!(cell(c, k), TCell::Ref(_)) && passed(c, k);
+        let full = |c: usize, k: usize| {
+            append(c) && *cell(c, k) == TCell::Own && (k as i64 + 1) * b <= kept && !passed(c, k)
+        };
+        let pub_key = |c: usize, k: usize| -> TKey {
+            let bu = self.b;
+            if self.decls[c].by_content {
+                TKey { ver, ctx: c, form: KeyForm::Content, toks: r2[k * bu..(k + 1) * bu].to_vec() }
+            } else {
+                TKey { ver, ctx: c, form: KeyForm::Prefix, toks: r2[..(k + 1) * bu + self.decls[c].after].to_vec() }
+            }
+        };
+
+        // The deepest block boundary the step crossed and committed.
+        let crossed = (s.m / self.b) * self.b;
+        let boundary = if crossed > s.base { crossed } else { 0 };
+        let snap_key = |c: usize| -> TKey {
+            assert_eq!(s.inputs[..boundary], r2[..boundary], "{ctx}: inputs and record differ below the boundary");
+            TKey { ver, ctx: c, form: KeyForm::Snapshot, toks: s.inputs[..boundary].to_vec() }
+        };
+
+        // The snapshots TLA took: a snapshot cell at the boundary, or (the request ending) a
+        // snapshot entry the step added. A snapshot the group knew already leaves no trace in
+        // the post-state of a request that ends, and the driver does not list it.
+        let mut snaps: Vec<usize> = Vec::new();
+        if boundary > 0 {
+            for c in (0..nc).filter(|&c| !append(c)) {
+                let key = snap_key(c);
+                let took = if done {
+                    post.has(g, &key) && !pre.has(g, &key)
+                } else {
+                    post.tab[r][c][boundary / self.b - 1] == TCell::Ref(key)
+                };
+                if took {
+                    snaps.push(c);
+                }
+            }
+        }
+
+        // The cells TLA gives the request when it does not end.
+        let mut table: Vec<Vec<TCell>> = pre.tab[r].clone();
+        for c in 0..nc {
+            for k in 0..ni {
+                table[c][k] = if snaps.contains(&c) && (k + 1) * self.b == boundary {
+                    TCell::Ref(snap_key(c))
+                } else if append(c) && (dropped(c, k) || unheld(c, k)) {
+                    TCell::None
+                } else if full(c, k) {
+                    TCell::Ref(pub_key(c, k))
+                } else {
+                    cell(c, k).clone()
+                };
+            }
+        }
+        if !done {
+            assert_eq!(table, post.tab[r], "{ctx}: the driver's Commit disagrees with TLC's table");
+        }
+
+        // Published, mapped and released cells. A filled block whose key the group knows (or
+        // a block of this commit published under the same key) is mapped.
+        let mut published: Vec<(usize, usize, TKey)> = Vec::new();
+        let mut mapped: Vec<(usize, usize, Key)> = Vec::new();
+        let mut released: Vec<(usize, usize)> = Vec::new();
+        let mut fresh: BTreeSet<TKey> = BTreeSet::new();
+        let mut window = false;
+        for c in 0..nc {
+            for k in 0..ni {
+                window |= *cell(c, k) != TCell::None && append(c) && passed(c, k);
+                if full(c, k) {
+                    let key = pub_key(c, k);
+                    if pre.has(g, &key) || fresh.contains(&key) {
+                        mapped.push((c, k, self.digest(&key)));
+                    } else {
+                        fresh.insert(key.clone());
+                        published.push((c, k, key));
+                    }
+                }
+                if dropped(c, k) || unheld(c, k) {
+                    released.push((c, k));
+                } else if done && table[c][k] != TCell::None {
+                    released.push((c, k));
+                }
+            }
+            if snaps.contains(&c) {
+                let key = snap_key(c);
+                let idx = boundary / self.b - 1;
+                if pre.has(g, &key) {
+                    mapped.push((c, idx, self.digest(&key)));
+                } else {
+                    published.push((c, idx, key));
+                }
+            }
+        }
+
+        // The group gains exactly the keys published.
+        let mut gained = pre.shared.clone();
+        for (_, _, key) in &published {
+            gained.insert((g, key.clone()));
+        }
+        assert_eq!(gained, post.shared, "{ctx}: the driver's Commit disagrees with TLC's catalogue");
+
+        let out = Output::Committed {
+            request: self.slot[r],
+            committed_pos: s.m,
+            done,
+            published: published
+                .iter()
+                .map(|(c, k, key)| (*c, *k, BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key))))
+                .collect(),
+            mapped,
+            released,
+        };
+        (snaps, out, published, window)
+    }
+
+    /// Replays one TLA step from `pre` to `post`.
+    fn step(&mut self, act: &str, v: &JVal, pre: &TState, post: &TState, ctx: &str) {
+        let r = v.try_get("r").map(|x| x.as_usize());
+        let s = r.map(|r| self.slot[r]);
+        match act {
+            "Admit" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let mut mapped = Vec::new();
+                for (c, row) in post.tab[r].iter().enumerate() {
+                    for (k, cell) in row.iter().enumerate() {
+                        if let TCell::Ref(key) = cell {
+                            mapped.push((c, k, self.digest(key)));
                         }
                     }
                 }
+                let live = (0..self.decls.len()).filter(|&c| self.decls[c].kind == Kind::Overwrite).collect();
+                let want = Output::Admitted { request: s, group: pre.grp[r], prefix: post.n[r], mapped, live };
+                self.expect(Input::Admit { request: s }, vec![want], ctx);
+                self.note("hit", post.n[r] > 0);
             }
+            "Pick" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let bound = post.steps[r].last().expect("a picked step").bound;
+                let base = pre.n[r] + sum_bounds(&pre.steps[r]);
+                let top = base + bound;
+                let reserve = (0..self.decls.len())
+                    .filter(|&c| self.decls[c].kind == Kind::Append)
+                    .map(|c| (c, top + self.decls[c].ahead))
+                    .collect();
+                let got = self.expect(Input::Pick { request: s, bound }, vec![Output::Picked { request: s, base, top, reserve }], ctx);
+                let Output::Picked { top, .. } = got[0] else { unreachable!() };
+                self.asked[r].push(top);
+            }
+            "Placed" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let i = pre.steps[r].iter().position(|t| !t.placed).expect("an unplaced step");
+                let through = self.asked[r][i];
+                self.expect(Input::Placed { request: s, through }, vec![Output::Placed { request: s, through }], ctx);
+            }
+            "Forward" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let i = ran(&pre.steps[r]);
+                let t = &post.steps[r][i];
+                let dev = dev_rec(pre, r);
+                // The tokens the step's record holds past the device's: none when that reaches
+                // past the bound.
+                let tokens = if t.top < dev.len() {
+                    assert_eq!(t.out, dev, "{ctx}: a step behind the record changed it");
+                    Vec::new()
+                } else {
+                    assert_eq!(t.out[..dev.len()], dev[..], "{ctx}: the step's record extends the device's");
+                    t.out[dev.len()..].to_vec()
+                };
+                self.expect(Input::Forward { request: s, tokens }, vec![Output::Forwarded { request: s }], ctx);
+            }
+            "Commit" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let (snapshots, want, keys, window) = self.commit(pre, post, r, ctx);
+                let snapped = !snapshots.is_empty();
+                let s0 = &pre.steps[r][0];
+                self.note("rejected", s0.top > pre.rec[r].len() && s0.m < s0.top);
+                self.note("window", window);
+                let got = self.expect(Input::Commit { request: s, snapshots }, vec![want], ctx);
+                let Output::Committed { published, mapped, released, done, .. } = &got[0] else { unreachable!() };
+                self.note("published", !published.is_empty());
+                self.note("deduplicated", !mapped.is_empty());
+                self.note("snapshot", snapped);
+                self.note("released", !released.is_empty());
+                self.note("ended", *done);
+                for (c, k, bk) in published {
+                    let (_, _, key) = keys.iter().find(|(c2, k2, _)| c2 == c && k2 == k).expect("published cell");
+                    self.published.insert(key.clone(), bk.clone());
+                }
+                if *done {
+                    self.asked[r].clear();
+                } else {
+                    self.asked[r].remove(0);
+                }
+            }
+            "Discard" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let released = self.held(pre, r);
+                self.expect(Input::Discard { request: s }, vec![Output::Discarded { request: s, released }], ctx);
+                self.asked[r].clear();
+            }
+            "Withdraw" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let released = self.dropped(pre, post, r);
+                self.expect(Input::Withdraw { request: s }, vec![Output::Withdrawn { request: s, steps: 1, released }], ctx);
+                self.asked[r].pop();
+            }
+            "Short" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let keep = pre.steps[r].iter().position(|t| !t.placed).expect("an unplaced step");
+                let steps = pre.steps[r].len() - keep;
+                let released = self.dropped(pre, post, r);
+                self.expect(Input::Short { request: s }, vec![Output::Withdrawn { request: s, steps, released }], ctx);
+                self.asked[r].truncate(keep);
+            }
+            "Preempt" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let released = self.held(pre, r);
+                self.expect(Input::Preempt { request: s }, vec![Output::Preempted { request: s, released }], ctx);
+            }
+            "Forget" => {
+                let s = s.unwrap();
+                self.expect(Input::Forget { request: s }, vec![Output::Forgotten { request: s }], ctx);
+            }
+            "AddRequest" => {
+                let r = r.unwrap();
+                let home = self.homes[r];
+                let prompt = self.prompts[r].clone();
+                // Rust reuses its lowest free slot: the driver follows TLA request `r` there,
+                // and the forgotten TLA request that held it to `r`'s former slot.
+                let s2 = (0..self.m.requests().len())
+                    .find(|&i| self.m.requests()[i].state == RequestState::Free)
+                    .unwrap_or_else(|| panic!("{ctx}: no free Rust slot"));
+                self.expect(Input::AddRequest { home, prompt }, vec![Output::Added { request: s2 }], ctx);
+                let r2 = self.slot.iter().position(|&x| x == s2).expect("slot owner");
+                assert_eq!(pre.phase[r2], RequestState::Free, "{ctx}: the reused slot's TLA request");
+                self.slot.swap(r, r2);
+            }
+            "Learned" => {
+                let g = v.get("g").as_usize();
+                let key = parse_key(v.get("key"));
+                let d = self.digest(&key);
+                let block = self.next_id;
+                self.next_id += 1;
+                let bk = self.block_key(&key);
+                self.expect(Input::Learned { group: g, block, key: bk }, vec![Output::Learned { group: g, block, digest: d }], ctx);
+                self.ids.insert((g, d), block);
+            }
+            "Reclaim" => {
+                let g = v.get("g").as_usize();
+                let key = parse_key(v.get("key"));
+                let d = self.digest(&key);
+                let block = match self.ids.get(&(g, d)) {
+                    Some(&id) => id,
+                    None => {
+                        // The pool names the block before it can name it a victim: a TLA
+                        // stutter that binds an identity to the entry the layer knows.
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        let bk = self.block_key(&key);
+                        self.expect(Input::Learned { group: g, block: id, key: bk }, vec![Output::Learned { group: g, block: id, digest: d }], ctx);
+                        self.ids.insert((g, d), id);
+                        self.compare(pre, &format!("{ctx} (binding)"));
+                        id
+                    }
+                };
+                self.expect(Input::Reclaim { block }, vec![Output::Reclaimed { group: g, block, digest: d }], ctx);
+                self.ids.remove(&(g, d));
+            }
+            "Fault" => {
+                let has_ow = self.decls.iter().any(|d| d.kind == Kind::Overwrite);
+                let (mut reset, mut kept, mut released) = (Vec::new(), Vec::new(), Vec::new());
+                for r in 0..pre.phase.len() {
+                    let lost = pre.phase[r] == RequestState::Running && !pre.steps[r].is_empty();
+                    if !lost {
+                        continue;
+                    }
+                    let s = self.slot[r];
+                    if ran(&pre.steps[r]) > 0 && has_ow {
+                        reset.push(s);
+                        released.extend(self.held(pre, r).into_iter().map(|(c, k)| (s, c, k)));
+                    } else {
+                        kept.push(s);
+                        released.extend(self.dropped(pre, post, r).into_iter().map(|(c, k)| (s, c, k)));
+                    }
+                    self.asked[r].clear();
+                }
+                self.expect(Input::Fault, vec![Output::FaultRecovered { reset, kept, released }], ctx);
+            }
+            "Replace" => {
+                let reset = (0..pre.phase.len())
+                    .filter(|&r| pre.phase[r] == RequestState::Running)
+                    .map(|r| self.slot[r])
+                    .collect();
+                self.expect(Input::Replace { decls: None }, vec![Output::Replaced { ver: pre.ver + 1, reset }], ctx);
+            }
+            "Move" => {
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let g2 = v.get("g").as_usize();
+                let mut copied: BTreeSet<Key> = BTreeSet::new();
+                if pre.phase[r] == RequestState::Running {
+                    for row in &pre.tab[r] {
+                        for cell in row {
+                            if let TCell::Ref(key) = cell {
+                                if !pre.has(g2, key) {
+                                    copied.insert(self.digest(key));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.note("copied", !copied.is_empty());
+                let want = Output::MovedGroup { request: s, from: pre.grp[r], to: g2, copied: copied.into_iter().collect() };
+                self.expect(Input::MoveGroup { request: s, group: g2 }, vec![want], ctx);
+            }
+            other => panic!("{ctx}: unhandled Contexts.tla action {other:?}"),
         }
     }
 }
@@ -907,723 +1234,139 @@ fn main() {
     let path = std::env::args().nth(1).expect("JSON path");
     let raw = std::fs::read_to_string(&path).expect("read JSON");
     let root = JParser::new(&raw).parse();
-    let cfg_name = root.get("config").as_str();
+    let cfg = root.get("config").as_str().to_owned();
     let meta = root.get("meta");
     let traces = root.get("traces").as_arr();
 
-    let bs = meta.get("b").as_usize();
-    let max_len = meta.get("max_len").as_usize();
-    let max_bound = meta.get("max_bound").as_usize();
-    let max_in_flight = meta.get("max_in_flight").as_usize();
-    let total_blocks = meta.get("total_blocks").as_usize();
-    let ni = (max_len + bs - 1) / bs;
-
-    let tok_ids: BTreeMap<String, Token> = meta
-        .get("vocab")
+    let decls: Vec<ContextDecl> = meta
+        .get("contexts")
         .as_arr()
         .iter()
-        .enumerate()
-        .map(|(i, v)| (v.as_str().to_owned(), (i + 1) as Token))
+        .map(|c| {
+            let kind = match c.get("kind").as_str() {
+                "append" => Kind::Append,
+                "overwrite" => Kind::Overwrite,
+                other => panic!("unknown kind {other:?}"),
+            };
+            ContextDecl::new(c.get("name").as_str(), kind, c.get("window").as_usize(), c.get("by_content").as_bool())
+                .ahead(c.get("ahead").as_usize())
+                .after(c.get("after").as_usize())
+        })
         .collect();
 
-    let grp_ids: BTreeMap<String, usize> = meta
-        .get("groups")
-        .as_arr()
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (v.as_str().to_owned(), i))
-        .collect();
-
-    let caps: Vec<usize> = meta.get("caps").as_arr().iter().map(|v| v.as_usize()).collect();
-
-    let mut decls: Vec<ContextDecl> = Vec::new();
-    let mut ctx_names: Vec<String> = Vec::new();
-    let mut ctx_ids: BTreeMap<String, usize> = BTreeMap::new();
-    for (ci, cv) in meta.get("contexts").as_arr().iter().enumerate() {
-        let name = cv.get("name").as_str().to_owned();
-        let kind = match cv.get("kind").as_str() {
-            "append" => Kind::Append,
-            "overwrite" => Kind::Overwrite,
-            other => panic!("unknown kind {other:?}"),
-        };
-        let window = cv.get("window").as_usize();
-        let by_content = cv.get("by_content").as_bool();
-        decls.push(ContextDecl::new(name.clone(), kind, window, by_content));
-        ctx_ids.insert(name.clone(), ci);
-        ctx_names.push(name);
-    }
-
-    let mut req_names: Vec<String> = Vec::new();
-    let mut req_ids: BTreeMap<String, usize> = BTreeMap::new();
-    let mut req_inits: Vec<(usize, Vec<Token>)> = Vec::new();
-    for (ri, rv) in meta.get("requests").as_arr().iter().enumerate() {
-        let name = rv.get("name").as_str().to_owned();
-        let home = *grp_ids.get(rv.get("home").as_str()).unwrap();
-        let prompt = parse_tokens(rv.get("prompt"), &tok_ids);
-        req_ids.insert(name.clone(), ri);
-        req_names.push(name);
-        req_inits.push((home, prompt));
-    }
-
-    let mut total_steps = 0usize;
-    let mut actions_seen: BTreeSet<String> = BTreeSet::new();
-
+    let mut steps_total = 0usize;
+    let mut actions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cover: BTreeMap<&'static str, usize> = BTreeMap::new();
     for (ti, tr) in traces.iter().enumerate() {
         let steps = tr.as_arr();
-        let init_st = steps[0].get("state");
+        let mut d = Driver::new(meta, &decls);
 
-        let mut m = Contexts::new(
-            bs,
-            max_len,
-            max_bound,
-            max_in_flight,
-            decls.clone(),
-            caps.clone(),
-            total_blocks,
-        );
-        for (ri, (home, prompt)) in req_inits.iter().enumerate() {
-            m.take(Input::AddRequest {
-                home: *home,
-                prompt: prompt.clone(),
-            });
-            assert_eq!(drain(&mut m), vec![Output::Added { request: ri }]);
+        // TLA requests start waiting: they arrive in Rust first, in slots `0 ..`.
+        let init = parse_state(steps[0].get("s"));
+        let ctx0 = format!("{cfg} trace#{ti} Init");
+        for r in 0..init.phase.len() {
+            assert_eq!(init.rec[r], d.prompts[r], "{ctx0}: prompt of r{r}");
+            assert_eq!(init.grp[r], d.homes[r], "{ctx0}: home of r{r}");
+            let (home, prompt) = (d.homes[r], d.prompts[r].clone());
+            d.expect(Input::AddRequest { home, prompt }, vec![Output::Added { request: r }], &ctx0);
         }
+        d.compare(&init, &ctx0);
 
-        let mut tla_to_rs: BTreeMap<String, usize> = BTreeMap::new();
-        let mut rs_to_tla: BTreeMap<usize, String> = BTreeMap::new();
-        let mut bval: Vec<Vec<Option<ContentVal>>> = vec![vec![None; bs]; total_blocks];
-
-        let init_ctx = format!("{cfg_name} trace#{ti} Init");
-        assert_state_matches_tla(
-            &m, &bval, init_st, &req_names, &ctx_names, &grp_ids, &ctx_ids, &tok_ids, &tla_to_rs,
-            &rs_to_tla, &init_ctx,
-        );
-        assert_c1_to_c12(&m, &bval, None, "Init", &init_ctx);
-
-        for si in 1..steps.len() {
-            let step = &steps[si];
-            let prev_st = steps[si - 1].get("state");
-            let post_st = step.get("state");
-            let act = step.get("action").as_str();
-            let args = step.get("args").as_arr();
-            let ctx = format!("{cfg_name} trace#{ti} step#{si} {act}");
-            actions_seen.insert(act.to_owned());
-            total_steps += 1;
-
-            let pre_blocks = m.blocks().to_vec();
-            let pre_reqs_full = m.requests().to_vec();
-            let pre_ver = m.version();
-            let pre_snaps: Vec<PreReqSnap> = pre_reqs_full
-                .iter()
-                .map(|r| PreReqSnap {
-                    state: r.state,
-                    n: r.n,
-                    group: r.group,
-                    rec: r.rec.clone(),
-                    ran_count: ran_count(&r.steps),
-                })
-                .collect();
-
-            match act {
-                "Admit" => {
-                    let r_name = args[0].as_str();
-                    let r = *req_ids.get(r_name).unwrap();
-                    let ow_ctxs: Vec<usize> = decls
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, d)| d.kind == Kind::Overwrite)
-                        .map(|(c, _)| c)
-                        .collect();
-                    let free_bs = next_free_indices(&pre_blocks, ow_ctxs.len());
-                    let exp_live: Vec<(usize, usize)> = ow_ctxs.into_iter().zip(free_bs).collect();
-                    let exp_prefix = post_st.get("n").tla_fn_get(r_name).as_usize();
-                    let exp_group = pre_reqs_full[r].group;
-
-                    m.take(Input::Admit { request: r });
-                    let outs = drain(&mut m);
-                    assert_eq!(
-                        outs,
-                        vec![Output::Admitted {
-                            request: r,
-                            group: exp_group,
-                            prefix: exp_prefix,
-                            live_blocks: exp_live.clone(),
-                        }],
-                        "{ctx}: Output::Admitted mismatch"
-                    );
-
-                    let post_live_r = post_st.get("live").tla_fn_get(r_name);
-                    for (c, b_rs) in exp_live {
-                        let b_tla = post_live_r.tla_fn_get(&ctx_names[c]).as_str();
-                        pair_block(&mut tla_to_rs, &mut rs_to_tla, b_tla, b_rs, &ctx);
-                        bval[b_rs] = vec![None; bs];
-                        bval[b_rs][0] = Some(state_at(pre_ver, c, &pre_reqs_full[r].rec, exp_prefix));
-                    }
-                }
-                "Pick" => {
-                    let r_name = args[0].as_str();
-                    let r = *req_ids.get(r_name).unwrap();
-                    let from = pre_reqs_full[r].n + sum_bounds(&pre_reqs_full[r].steps);
-                    let post_steps = post_st.get("steps").tla_fn_get(r_name).as_arr();
-                    let last_step = post_steps.last().expect("post step after Pick");
-                    let bound = last_step.get("bound").as_usize();
-                    let top = from + bound;
-
-                    let mut need_slots: Vec<(usize, usize)> = Vec::new();
-                    for (c, d) in decls.iter().enumerate() {
-                        if d.kind == Kind::Append {
-                            for k in 0..ni {
-                                if k * bs < top && (k + 1) * bs > from && pre_reqs_full[r].tab[c][k].is_none() {
-                                    need_slots.push((c, k));
-                                }
-                            }
-                        }
-                    }
-                    let free_bs = next_free_indices(&pre_blocks, need_slots.len());
-                    let exp_alloc: Vec<(usize, usize, usize)> = need_slots
-                        .into_iter()
-                        .zip(free_bs)
-                        .map(|((c, k), b)| (c, k, b))
-                        .collect();
-
-                    m.take(Input::Pick { request: r, bound });
-                    let outs = drain(&mut m);
-                    assert_eq!(
-                        outs,
-                        vec![Output::Picked {
-                            request: r,
-                            base: from,
-                            top,
-                            allocated: exp_alloc.clone(),
-                        }],
-                        "{ctx}: Output::Picked mismatch"
-                    );
-
-                    let post_tab_r = post_st.get("tab").tla_fn_get(r_name);
-                    for (c, k, b_rs) in exp_alloc {
-                        let b_tla = post_tab_r.tla_fn_get(&ctx_names[c]).as_arr()[k].as_str();
-                        pair_block(&mut tla_to_rs, &mut rs_to_tla, b_tla, b_rs, &ctx);
-                    }
-                }
-                "Forward" => {
-                    let r_name = args[0].as_str();
-                    let r = *req_ids.get(r_name).unwrap();
-                    let rc = ran_count(&pre_reqs_full[r].steps);
-                    let s_pre = &pre_reqs_full[r].steps[rc];
-                    let post_step = &post_st.get("steps").tla_fn_get(r_name).as_arr()[rc];
-                    let base = dev_n(&pre_reqs_full[r]);
-                    let top = base + s_pre.bound;
-                    let drec = dev_rec(&pre_reqs_full[r]);
-                    let l = drec.len();
-                    let post_inputs = parse_tokens(post_step.get("inputs"), &tok_ids);
-                    let post_m = post_step.get("m").as_usize();
-                    let post_out = parse_tokens(post_step.get("out"), &tok_ids);
-
-                    let tokens = if top < l {
-                        assert_eq!(post_m, top, "{ctx}: prefill forward m mismatch");
-                        assert_eq!(post_out.as_slice(), drec, "{ctx}: prefill forward out mismatch");
-                        Vec::new()
-                    } else {
-                        let mut expected_acc = 0usize;
-                        while l + expected_acc < top
-                            && post_inputs[l + expected_acc] == mc_next_token(&post_inputs[..l + expected_acc])
-                        {
-                            expected_acc += 1;
-                        }
-                        assert_eq!(post_m, l + expected_acc, "{ctx}: accepted draft count mismatch");
-                        let mut exp_out = post_inputs[..post_m].to_vec();
-                        exp_out.push(mc_next_token(&post_inputs[..post_m]));
-                        assert_eq!(post_out, exp_out, "{ctx}: forward out mismatch");
-                        post_out[l..].to_vec()
-                    };
-
-                    m.take(Input::Forward { request: r, tokens });
-                    let outs = drain(&mut m);
-                    assert_eq!(outs, vec![Output::Forwarded { request: r }], "{ctx}: Output::Forwarded");
-
-                    for (c, decl) in decls.iter().enumerate() {
-                        match decl.kind {
-                            Kind::Append => {
-                                for i in base..top {
-                                    let b = s_pre.blocks[c][i / bs].expect("forward append block");
-                                    bval[b][i % bs] = Some(pos_content(pre_ver, c, decl.by_content, &post_inputs, i));
-                                }
-                            }
-                            Kind::Overwrite => {
-                                if let Some(lb) = pre_reqs_full[r].live[c] {
-                                    bval[lb] = vec![None; bs];
-                                    bval[lb][0] = Some(state_at(pre_ver, c, &post_inputs, post_m));
-                                }
-                            }
-                        }
-                    }
-                }
-                "Commit" => {
-                    let r_name = args[0].as_str();
-                    let r = *req_ids.get(r_name).unwrap();
-                    let g = pre_reqs_full[r].group;
-                    let s = &pre_reqs_full[r].steps[0];
-                    let rest = &pre_reqs_full[r].steps[1..];
-                    let m_pos = s.committed_pos;
-                    let post_rec = parse_tokens(post_st.get("rec").tla_fn_get(r_name), &tok_ids);
-                    assert_eq!(post_rec, s.out, "{ctx}: post rec != s.out");
-
-                    let reserved = m_pos + sum_bounds(rest);
-                    let written = written_max(m_pos, rest);
-                    let qb = (m_pos / bs) * bs;
-                    let boundary = if qb > s.base { qb } else { 0 };
-                    let done = post_rec.len() >= max_len;
-
-                    // Determine which overwritten contexts TLC snapshotted.
-                    let mut snapshots: Vec<usize> = Vec::new();
-                    let mut new_snap_tla: BTreeMap<usize, String> = BTreeMap::new();
-                    if boundary > 0 {
-                        let snap_k = (boundary / bs) - 1;
-                        for (c, decl) in decls.iter().enumerate() {
-                            if decl.kind != Kind::Overwrite {
-                                continue;
-                            }
-                            let snap_key = BlockKey {
-                                ver: pre_ver,
-                                ctx: c,
-                                form: KeyForm::Snapshot,
-                                tokens: post_rec[..boundary].to_vec(),
-                            };
-                            // Check if TLC allocated a fresh shared block for this snapshot key.
-                            let mut found_new_tla: Option<String> = None;
-                            for (b_tla, post_bs_v) in post_st.get("bstate").as_tla_fn() {
-                                if prev_st.get("bstate").tla_fn_get(&b_tla).as_str() == "free"
-                                    && post_bs_v.as_str() == "shared"
-                                {
-                                    let bk = parse_bkey(post_st.get("bkey").tla_fn_get(&b_tla), &ctx_ids, &tok_ids);
-                                    if bk.as_ref() == Some(&snap_key) {
-                                        found_new_tla = Some(b_tla);
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(bt) = found_new_tla {
-                                snapshots.push(c);
-                                new_snap_tla.insert(c, bt);
-                            } else if !done {
-                                let cell = post_st.get("tab").tla_fn_get(r_name).tla_fn_get(&ctx_names[c]).as_arr()[snap_k].as_str();
-                                if cell != "none" {
-                                    snapshots.push(c);
-                                }
-                            }
-                        }
-                    }
-
-                    // Predict exact `Output::Committed` fields before stepping.
-                    let mut sim_blocks = pre_blocks.clone();
-                    let mut exp_published: Vec<(usize, BlockKey)> = Vec::new();
-                    let mut exp_protect_ro: Vec<usize> = Vec::new();
-                    let mut exp_new_snap_rs: BTreeMap<usize, usize> = BTreeMap::new();
-                    for &c in &snapshots {
-                        let snap_key = BlockKey {
-                            ver: pre_ver,
-                            ctx: c,
-                            form: KeyForm::Snapshot,
-                            tokens: post_rec[..boundary].to_vec(),
-                        };
-                        if lookup_shared_local(&sim_blocks, g, &snap_key).is_none() {
-                            let b_rs = next_free_indices(&sim_blocks, 1)[0];
-                            sim_blocks[b_rs].state = BlockState::Shared;
-                            sim_blocks[b_rs].group = Some(g);
-                            sim_blocks[b_rs].key = Some(snap_key.clone());
-                            exp_published.push((b_rs, snap_key));
-                            exp_protect_ro.push(b_rs);
-                            exp_new_snap_rs.insert(c, b_rs);
-                        }
-                    }
-
-                    let mut exp_freed: Vec<usize> = Vec::new();
-                    for (c, decl) in decls.iter().enumerate() {
-                        if decl.kind != Kind::Append {
-                            continue;
-                        }
-                        let win = decl.window;
-                        for k in 0..ni {
-                            let Some(b) = pre_reqs_full[r].tab[c][k] else {
-                                continue;
-                            };
-                            let start = k * bs;
-                            let end = (k + 1) * bs;
-                            let is_priv = sim_blocks[b].state == BlockState::Private;
-                            let unheld = win > 0 && win <= m_pos && end <= m_pos - win;
-                            let dropped = is_priv && (start >= reserved || unheld);
-                            let full = is_priv && end <= m_pos && !unheld;
-                            if dropped || unheld {
-                                if dropped {
-                                    exp_freed.push(b);
-                                }
-                            } else if full {
-                                let key = make_block_key_local(pre_ver, &decls, bs, c, &post_rec, k);
-                                if lookup_shared_local(&sim_blocks, g, &key).is_some() {
-                                    exp_freed.push(b);
-                                } else {
-                                    exp_published.push((b, key));
-                                    exp_protect_ro.push(b);
-                                }
-                            } else if done && is_priv {
-                                exp_freed.push(b);
-                            }
-                        }
-                    }
-                    if done {
-                        for (c, decl) in decls.iter().enumerate() {
-                            if decl.kind == Kind::Overwrite {
-                                exp_freed.push(pre_reqs_full[r].live[c].expect("done live block"));
-                            }
-                        }
-                    }
-
-                    let exp_out = Output::Committed {
-                        request: r,
-                        committed_pos: if done { 0 } else { m_pos },
-                        done,
-                        published: exp_published,
-                        freed: exp_freed.clone(),
-                        protect_read_only: exp_protect_ro,
-                    };
-
-                    m.take(Input::Commit {
-                        request: r,
-                        snapshots: snapshots.clone(),
-                    });
-                    let outs = drain(&mut m);
-                    assert_eq!(outs, vec![exp_out], "{ctx}: Output::Committed mismatch");
-
-                    // Update bijection: unpair freed blocks, pair new snapshot blocks.
-                    unpair_tla_freed(prev_st, post_st, &mut tla_to_rs, &mut rs_to_tla, &exp_freed, &ctx);
-                    assert_eq!(exp_new_snap_rs.len(), new_snap_tla.len(), "{ctx}: new snap count");
-                    for (c, b_rs) in &exp_new_snap_rs {
-                        let b_tla = new_snap_tla.get(c).expect("matching new TLA snap block");
-                        pair_block(&mut tla_to_rs, &mut rs_to_tla, b_tla, *b_rs, &ctx);
-                        bval[*b_rs] = vec![None; bs];
-                        bval[*b_rs][0] = Some(state_at(pre_ver, *c, &post_rec, boundary));
-                    }
-
-                    // Update shadow `bval`: clear freed blocks and uncommitted slots > written.
-                    for &b_rs in &exp_freed {
-                        bval[b_rs] = vec![None; bs];
-                    }
-                    if !done {
-                        for (c, decl) in decls.iter().enumerate() {
-                            if decl.kind == Kind::Append {
-                                for k in 0..ni {
-                                    if let Some(b_rs) = m.requests()[r].tab[c][k] {
-                                        if m.blocks()[b_rs].state == BlockState::Private {
-                                            for j in 0..bs {
-                                                let pos = k * bs + j;
-                                                if pos >= written && pos < s.top {
-                                                    bval[b_rs][j] = None;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                "Discard" => {
-                    let r_name = args[0].as_str();
-                    let r = *req_ids.get(r_name).unwrap();
-                    let exp_freed = collect_priv_blocks_of(&decls, &pre_blocks, &pre_reqs_full[r]);
-
-                    m.take(Input::Discard { request: r });
-                    let outs = drain(&mut m);
-                    assert_eq!(
-                        outs,
-                        vec![Output::Discarded {
-                            request: r,
-                            freed: exp_freed.clone(),
-                        }],
-                        "{ctx}: Output::Discarded mismatch"
-                    );
-                    unpair_tla_freed(prev_st, post_st, &mut tla_to_rs, &mut rs_to_tla, &exp_freed, &ctx);
-                    for &b_rs in &exp_freed {
-                        bval[b_rs] = vec![None; bs];
-                    }
-                }
-                "Preempt" => {
-                    let r_name = args[0].as_str();
-                    let r = *req_ids.get(r_name).unwrap();
-                    let exp_freed = collect_priv_blocks_of(&decls, &pre_blocks, &pre_reqs_full[r]);
-
-                    m.take(Input::Preempt { request: r });
-                    let outs = drain(&mut m);
-                    assert_eq!(
-                        outs,
-                        vec![Output::Preempted {
-                            request: r,
-                            freed: exp_freed.clone(),
-                        }],
-                        "{ctx}: Output::Preempted mismatch"
-                    );
-                    unpair_tla_freed(prev_st, post_st, &mut tla_to_rs, &mut rs_to_tla, &exp_freed, &ctx);
-                    for &b_rs in &exp_freed {
-                        bval[b_rs] = vec![None; bs];
-                    }
-                }
-                "Reclaim" => {
-                    let b_tla = args[0].as_str();
-                    let b_rs = *tla_to_rs.get(b_tla).expect("reclaim block mapped");
-
-                    m.take(Input::Reclaim { block: b_rs });
-                    let outs = drain(&mut m);
-                    assert_eq!(outs, vec![Output::Reclaimed { block: b_rs }], "{ctx}: Output::Reclaimed");
-                    unpair_tla_freed(prev_st, post_st, &mut tla_to_rs, &mut rs_to_tla, &[b_rs], &ctx);
-                    bval[b_rs] = vec![None; bs];
-                }
-                "Fault" => {
-                    let has_ow = decls.iter().any(|d| d.kind == Kind::Overwrite);
-                    let mut exp_reset = Vec::new();
-                    let mut exp_kept = Vec::new();
-                    let mut exp_freed = Vec::new();
-                    for (r, req) in pre_reqs_full.iter().enumerate() {
-                        if req.state == RequestState::Running && !req.steps.is_empty() {
-                            let is_fwd = req.steps[0].forwarded;
-                            if is_fwd && has_ow {
-                                exp_freed.extend(collect_priv_blocks_of(&decls, &pre_blocks, req));
-                                exp_reset.push(r);
-                            } else {
-                                let base = req.n;
-                                for (c, decl) in decls.iter().enumerate() {
-                                    if decl.kind == Kind::Append {
-                                        for k in 0..ni {
-                                            if k * bs >= base {
-                                                if let Some(b) = req.tab[c][k] {
-                                                    exp_freed.push(b);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                exp_kept.push(r);
-                            }
-                        }
-                    }
-
-                    m.take(Input::Fault);
-                    let outs = drain(&mut m);
-                    assert_eq!(
-                        outs,
-                        vec![Output::FaultRecovered {
-                            reset: exp_reset,
-                            kept: exp_kept.clone(),
-                            freed: exp_freed.clone(),
-                        }],
-                        "{ctx}: Output::FaultRecovered mismatch"
-                    );
-                    unpair_tla_freed(prev_st, post_st, &mut tla_to_rs, &mut rs_to_tla, &exp_freed, &ctx);
-                    for &b_rs in &exp_freed {
-                        bval[b_rs] = vec![None; bs];
-                    }
-                    for &r in &exp_kept {
-                        let base = pre_reqs_full[r].n;
-                        for (c, decl) in decls.iter().enumerate() {
-                            if decl.kind == Kind::Append {
-                                for k in 0..ni {
-                                    if let Some(b_rs) = m.requests()[r].tab[c][k] {
-                                        if m.blocks()[b_rs].state == BlockState::Private {
-                                            for j in 0..bs {
-                                                if k * bs + j >= base {
-                                                    bval[b_rs][j] = None;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                "Replace" => {
-                    let mut exp_freed = Vec::new();
-                    for req in &pre_reqs_full {
-                        if req.state == RequestState::Running {
-                            exp_freed.extend(collect_priv_blocks_of(&decls, &pre_blocks, req));
-                        }
-                    }
-                    let exp_ver = pre_ver + 1;
-
-                    m.take(Input::Replace { decls: None });
-                    let outs = drain(&mut m);
-                    assert_eq!(
-                        outs,
-                        vec![Output::Replaced {
-                            ver: exp_ver,
-                            freed: exp_freed.clone(),
-                        }],
-                        "{ctx}: Output::Replaced mismatch"
-                    );
-                    unpair_tla_freed(prev_st, post_st, &mut tla_to_rs, &mut rs_to_tla, &exp_freed, &ctx);
-                    for &b_rs in &exp_freed {
-                        bval[b_rs] = vec![None; bs];
-                    }
-                }
-                "Move" => {
-                    let r_name = args[0].as_str();
-                    let g2_name = args[1].as_str();
-                    let r = *req_ids.get(r_name).unwrap();
-                    let from = pre_reqs_full[r].group;
-                    let to = *grp_ids.get(g2_name).unwrap();
-
-                    m.take(Input::MoveGroup { request: r, group: to });
-                    let outs = drain(&mut m);
-                    assert_eq!(outs.len(), 1, "{ctx}: expected 1 Output::MovedGroup");
-
-                    if pre_reqs_full[r].state == RequestState::Waiting {
-                        assert_eq!(
-                            outs[0],
-                            Output::MovedGroup {
-                                request: r,
-                                from,
-                                to,
-                                copies: Vec::new(),
-                                freed: Vec::new(),
-                            },
-                            "{ctx}: waiting Move output mismatch"
-                        );
-                    } else {
-                        let exp_freed = collect_priv_blocks_of(&decls, &pre_blocks, &pre_reqs_full[r]);
-                        let post_req = &m.requests()[r];
-                        let mut exp_copies: Vec<(usize, usize)> = Vec::new();
-                        let mut seen_src: BTreeSet<usize> = BTreeSet::new();
-                        for c in 0..decls.len() {
-                            for k in 0..ni {
-                                if let (Some(src), Some(dst)) = (pre_reqs_full[r].tab[c][k], post_req.tab[c][k]) {
-                                    if pre_blocks[dst].state == BlockState::Free && seen_src.insert(src) {
-                                        exp_copies.push((src, dst));
-                                    }
-                                }
-                            }
-                        }
-                        for c in 0..decls.len() {
-                            if let (Some(src), Some(dst)) = (pre_reqs_full[r].live[c], post_req.live[c]) {
-                                if pre_blocks[dst].state == BlockState::Free && seen_src.insert(src) {
-                                    exp_copies.push((src, dst));
-                                }
-                            }
-                        }
-                        assert_eq!(
-                            outs[0],
-                            Output::MovedGroup {
-                                request: r,
-                                from,
-                                to,
-                                copies: exp_copies.clone(),
-                                freed: exp_freed.clone(),
-                            },
-                            "{ctx}: running Move output mismatch"
-                        );
-
-                        // Update shadow `bval` (copy first, then clear freed).
-                        let pre_bval = bval.clone();
-                        for &(src, dst) in &exp_copies {
-                            bval[dst] = pre_bval[src].clone();
-                        }
-                        for &b_rs in &exp_freed {
-                            bval[b_rs] = vec![None; bs];
-                        }
-
-                        // Update bijection: unpair freed private blocks, pair newly allocated blocks in `to`.
-                        unpair_tla_freed(prev_st, post_st, &mut tla_to_rs, &mut rs_to_tla, &exp_freed, &ctx);
-                        let post_tab_r = post_st.get("tab").tla_fn_get(r_name);
-                        let post_live_r = post_st.get("live").tla_fn_get(r_name);
-                        for (c, c_name) in ctx_names.iter().enumerate() {
-                            let row_tla = post_tab_r.tla_fn_get(c_name).as_arr();
-                            for k in 0..ni {
-                                let bt = row_tla[k].as_str();
-                                if bt != "none" && prev_st.get("bstate").tla_fn_get(bt).as_str() == "free" {
-                                    let b_rs = post_req.tab[c][k].expect("post move tab cell");
-                                    pair_block(&mut tla_to_rs, &mut rs_to_tla, bt, b_rs, &ctx);
-                                }
-                            }
-                            let lt = post_live_r.tla_fn_get(c_name).as_str();
-                            if lt != "none" && prev_st.get("bstate").tla_fn_get(lt).as_str() == "free" {
-                                let b_rs = post_req.live[c].expect("post move live cell");
-                                pair_block(&mut tla_to_rs, &mut rs_to_tla, lt, b_rs, &ctx);
-                            }
-                        }
-                    }
-                }
-                other => panic!("{ctx}: unhandled Contexts.tla action {other:?}"),
-            }
-
-            assert_state_matches_tla(
-                &m, &bval, post_st, &req_names, &ctx_names, &grp_ids, &ctx_ids, &tok_ids,
-                &tla_to_rs, &rs_to_tla, &ctx,
-            );
-            assert_c1_to_c12(&m, &bval, Some(&pre_snaps), act, &ctx);
+        let mut pre = init;
+        for (si, v) in steps.iter().enumerate().skip(1) {
+            let act = v.get("act").as_str();
+            let post = parse_state(v.get("s"));
+            let ctx = format!("{cfg} trace#{ti} step#{si} {act}");
+            d.step(act, v, &pre, &post, &ctx);
+            d.compare(&post, &ctx);
+            *actions.entry(act.to_owned()).or_default() += 1;
+            steps_total += 1;
+            pre = post;
+        }
+        for (what, n) in &d.cover {
+            *cover.entry(what).or_default() += n;
         }
     }
 
+    let shown: Vec<String> = actions.iter().map(|(a, n)| format!("{a}:{n}")).collect();
+    let reached: Vec<String> = cover.iter().map(|(a, n)| format!("{a}:{n}")).collect();
     println!(
-        "ok    tlc->rust context-layer {cfg_name}: {} traces, {} steps, {} actions ({}), 0 mismatches",
+        "ok    tlc->rust context-layer {cfg}: {} traces, {} steps, {} actions ({}), 0 mismatches; reached {}",
         traces.len(),
-        total_steps,
-        actions_seen.len(),
-        actions_seen.into_iter().collect::<Vec<_>>().join(",")
+        steps_total,
+        actions.len(),
+        shown.join(" "),
+        reached.join(" "),
     );
 }
 """
 )
 
 
-def compile_driver(tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]) -> Path:
-    """Compile isolated `evoserve_core` (`collections`, `machine`, `contexts`) + driver binary."""
+def rustc_lib(
+    src: Path, out: Path, deps_tuple: tuple[Path, Path, Path, Path]
+) -> list[str]:
+    """The `rustc` command compiling the isolated `evoserve_core` crate."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = _tool_paths.find_rustc()
+    return [
+        tool_paths.find_rustc(),
+        "--edition=2024",
+        "-C",
+        "panic=abort",
+        "--crate-type=rlib",
+        "--crate-name=evoserve_core",
+        "-Awarnings",
+        "-L",
+        f"dependency={deps}",
+        "--extern",
+        f"vstd={vstd_rlib}",
+        "--extern",
+        f"verus_builtin={builtin_rlib}",
+        "--extern",
+        f"verus_builtin_macros={macros_so}",
+        str(src),
+        "-o",
+        str(out),
+    ]
+
+
+def compile_driver(
+    tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]
+) -> Path:
+    """Compiles the isolated `evoserve_core` crate and the replay driver."""
+    deps = deps_tuple[0]
     src_dir = tmp_path / "src"
-    model_stub = shared_hazards.ModelSpec(
-        name="context-layer",
-        core_modules=CORE_MODULES,
-        core_dirs=("contexts",),
-        harness_rs="",
-        hazards=(),
+    shared_hazards.copy_core_subset(
+        shared_hazards.ModelSpec(
+            name="context-layer",
+            core_modules=CORE_MODULES,
+            core_dirs=("contexts",),
+            harness_rs="",
+            hazards=(),
+        ),
+        src_dir,
     )
-    shared_hazards.copy_core_subset(model_stub, src_dir)
 
     core_rlib = tmp_path / "libevoserve_core.rlib"
-    res_lib = subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "--crate-type=rlib",
-            "--crate-name=evoserve_core",
-            "-Awarnings",
-            "-L",
-            f"dependency={deps}",
-            "--extern",
-            f"vstd={vstd_rlib}",
-            "--extern",
-            f"verus_builtin={builtin_rlib}",
-            "--extern",
-            f"verus_builtin_macros={macros_so}",
-            str(src_dir / "lib.rs"),
-            "-o",
-            str(core_rlib),
-        ],
+    res = subprocess.run(
+        rustc_lib(src_dir / "lib.rs", core_rlib, deps_tuple),
         capture_output=True,
         text=True,
     )
-    if res_lib.returncode != 0:
-        raise RuntimeError(f"Failed compiling isolated evoserve_core:\n{res_lib.stderr}")
+    if res.returncode != 0:
+        raise RuntimeError(f"compiling evoserve_core failed:\n{res.stderr}")
 
     drv_src = tmp_path / "driver.rs"
     drv_src.write_text(CONTEXTS_DRIVER_RS)
     drv_bin = tmp_path / "driver"
-    res_bin = subprocess.run(
+    res = subprocess.run(
         [
-            rustc,
+            tool_paths.find_rustc(),
             "--edition=2024",
             "-C",
             "panic=abort",
+            "-C",
+            "opt-level=1",
             "--crate-type=bin",
             "-Awarnings",
             "-L",
@@ -1639,8 +1382,8 @@ def compile_driver(tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]) ->
         capture_output=True,
         text=True,
     )
-    if res_bin.returncode != 0:
-        raise RuntimeError(f"Failed compiling Contexts replay driver:\n{res_bin.stderr}")
+    if res.returncode != 0:
+        raise RuntimeError(f"compiling the replay driver failed:\n{res.stderr}")
     return drv_bin
 
 
@@ -1652,48 +1395,53 @@ def run_config(
     depth: int,
     seed: int,
 ) -> tuple[bool, str]:
+    """Simulates `cfg` with TLC and replays every behaviour on the driver."""
     try:
-        traces = simulate_config(cfg, num=num, depth=depth, seed=seed)
-        payload = {
-            "config": cfg,
-            "meta": CONFIG_META[cfg],
-            "traces": traces,
-        }
+        meta = config_meta(cfg)
+        norm = Normalizer(meta)
+        traces = [
+            norm.trace(trace)
+            for trace in simulate_config(cfg, num=num, depth=depth, seed=seed)
+        ]
         json_path = tmp_path / f"{cfg}.json"
-        json_path.write_text(json.dumps(payload))
+        json_path.write_text(
+            json.dumps({"config": cfg, "meta": meta, "traces": traces})
+        )
         res = subprocess.run(
             [str(drv_bin), str(json_path)],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=600,
         )
-        if res.returncode == 0:
-            return True, res.stdout.strip()
-        return (
-            False,
-            f"FAIL  tlc->rust context-layer {cfg}: rc={res.returncode}\n"
-            f"{res.stdout[-1200:]}\n{res.stderr[-1200:]}",
-        )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported as the config's failure
         return False, f"FAIL  tlc->rust context-layer {cfg}: {exc}"
+    if res.returncode == 0:
+        return True, res.stdout.strip()
+    return (
+        False,
+        f"FAIL  tlc->rust context-layer {cfg}: rc={res.returncode}\n"
+        f"{res.stdout[-1500:]}\n{res.stderr[-3000:]}",
+    )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Bidirectional TLC -> Rust cross-check for Contexts across all 6 configs."
+        description="TLC -> Rust replay of Contexts across every design config."
     )
-    ap.add_argument("configs", nargs="*", help="Configs to check (default: all 6)")
-    ap.add_argument("--num", type=int, default=30, help="Simulated traces per config")
-    ap.add_argument("--depth", type=int, default=35, help="Max step depth per trace")
-    ap.add_argument("--seed", type=int, default=12345, help="Base TLC simulation seed")
+    ap.add_argument("configs", nargs="*", help="configs (default: all)")
+    ap.add_argument(
+        "--num", type=int, default=2000, help="behaviours per config"
+    )
+    ap.add_argument("--depth", type=int, default=60, help="steps per behaviour")
+    ap.add_argument("--seed", type=int, default=12345, help="base TLC seed")
     ap.add_argument("--deps-dir", type=Path, default=None)
-    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--workers", type=int, default=len(ALL_CONFIGS))
     args = ap.parse_args()
 
     cfgs = tuple(args.configs) if args.configs else ALL_CONFIGS
     for c in cfgs:
-        if c not in CONFIG_META:
-            raise SystemExit(f"Unknown config {c!r}; valid: {', '.join(ALL_CONFIGS)}")
+        if c not in CONFIG_DECLS:
+            raise SystemExit(f"unknown config {c!r}; valid: {ALL_CONFIGS}")
 
     deps_tuple = shared_hazards.find_compatible_verus_deps(args.deps_dir)
 
@@ -1702,7 +1450,8 @@ def main() -> int:
         drv_bin = compile_driver(tmp_path, deps_tuple)
 
         all_ok = True
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, len(cfgs))) as pool:
+        workers = max(1, min(args.workers, len(cfgs)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [
                 pool.submit(
                     run_config,
@@ -1711,16 +1460,14 @@ def main() -> int:
                     tmp_path,
                     args.num,
                     args.depth,
-                    args.seed + idx,
+                    args.seed + ALL_CONFIGS.index(cfg),
                 )
-                for idx, cfg in enumerate(cfgs)
+                for cfg in cfgs
             ]
             for fut in futs:
                 ok, msg = fut.result()
-                print(msg)
-                if not ok:
-                    all_ok = False
-
+                print(msg, flush=True)
+                all_ok &= ok
     return 0 if all_ok else 1
 
 
