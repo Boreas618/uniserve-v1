@@ -455,6 +455,26 @@ mod tests {
 
     use super::*;
 
+    /// The instant the tests' base clock reads, nanoseconds since the UNIX epoch.
+    const NOW: u64 = 1_800_000_000_000_000_000;
+
+    /// Runs `call` with a base whose clock reads [`NOW`], as the endpoint runs in its module.
+    fn on_clock<R>(call: impl FnOnce() -> R) -> R {
+        let mut base = evoserve_testing::Base::default();
+        base.at(NOW);
+        base.run(call)
+    }
+
+    /// `sql` over `snapshot` as the endpoint executes it, `now()` reading the base's clock.
+    fn execute(sql: &str, snapshot: &Snapshot) -> Result<Vec<Value>, String> {
+        on_clock(|| super::execute(sql, snapshot))
+    }
+
+    /// A subscription's response to `snapshot`, its statement's `now()` reading the base's clock.
+    fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Response {
+        on_clock(|| super::notify(request, snapshot))
+    }
+
     fn sample_snapshot() -> Snapshot {
         Snapshot {
             stats: vec![
@@ -715,7 +735,7 @@ mod tests {
             vec![],
             vec![],
         );
-        let resp = SqlQuery.handle_http(&req, &snap);
+        let resp = on_clock(|| SqlQuery.handle_http(&req, &snap));
         assert_eq!(resp.status(), 200);
         assert_eq!(
             serde_json::from_slice::<Value>(resp.bytes()).unwrap(),
@@ -731,10 +751,10 @@ mod tests {
             )],
             b"q=SELECT+CAST%28now%28%29+AS+BIGINT%29+AS+now".to_vec(),
         );
-        let form_resp = SqlQuery.handle_http(&form_req, &snap);
+        let form_resp = on_clock(|| SqlQuery.handle_http(&form_req, &snap));
         assert_eq!(form_resp.status(), 200);
         let parsed: Value = serde_json::from_slice(form_resp.bytes()).unwrap();
-        assert!(parsed[0]["now"].as_i64().unwrap() > 1_000_000_000_000_000_000);
+        assert_eq!(parsed[0]["now"], json!(NOW));
     }
 
     #[test]
@@ -746,9 +766,9 @@ mod tests {
         let now_rows = execute_at("SELECT CAST(now() AS BIGINT) AS now", &snap, exact_now).unwrap();
         assert_eq!(now_rows, vec![json!({"now": exact_now})]);
 
+        // Unpinned, `now()` is the base's clock.
         let live_now = execute("SELECT CAST(now() AS BIGINT) AS now", &snap).unwrap();
-        assert_eq!(live_now.len(), 1);
-        assert!(live_now[0]["now"].as_i64().unwrap() > 1_000_000_000_000_000_000);
+        assert_eq!(live_now, vec![json!({"now": NOW})]);
 
         let trunc = execute_at(
             "SELECT \
@@ -1050,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_subquery_pre_evaluates_once_in_linear_time_over_2000_rows() {
+    fn scalar_subqueries_over_2000_rows_select_the_latest_rows() {
         let base_ns: i64 = 1_795_600_000_000_000_000;
         let mut stats = Vec::with_capacity(2_000);
         for i in 0..2_000i64 {
@@ -1073,7 +1093,6 @@ mod tests {
             events: Vec::new(),
         };
 
-        let start = std::time::Instant::now();
         let rows = execute(
             "SELECT CAST(time AS BIGINT) AS time, value, \
                     (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_held') AS latest \
@@ -1084,7 +1103,6 @@ mod tests {
             &snap,
         )
         .unwrap();
-        let elapsed = start.elapsed();
 
         let expected_max = base_ns + 499 * 1_000_000_000;
         assert_eq!(
@@ -1094,12 +1112,8 @@ mod tests {
                 json!({"time": expected_max, "value": 1998.0, "latest": expected_max}),
             ]
         );
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "scalar subquery took {elapsed:?}, expected linear pre-evaluation"
-        );
 
-        // Nested scalar subquery (second-latest timestamp) also resolves cleanly in linear time.
+        // Nested scalar subquery (second-latest timestamp) also resolves cleanly.
         let nested = execute(
             "SELECT value FROM stats \
              WHERE name = 'evoserve_requests_held' \

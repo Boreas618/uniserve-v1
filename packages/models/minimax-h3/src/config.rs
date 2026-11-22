@@ -360,14 +360,6 @@ impl ScheduleConfig {
         (self.video_sigmas[step], self.audio_sigmas[step])
     }
 
-    /// The video trajectory's `(index, sigma, sigma_next)` steps in schedule order.
-    pub(crate) fn video_steps(&self) -> impl Iterator<Item = (u32, f32, f32)> + '_ {
-        self.video_sigmas
-            .windows(2)
-            .zip(0u32..)
-            .map(|(pair, index)| (index, pair[0], pair[1]))
-    }
-
     /// The interval count of a parallel-decoding schedule, or `None` for a single-head schedule.
     pub(crate) fn parallel_intervals(&self) -> Option<u32> {
         self.nodes.last().copied()

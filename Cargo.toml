@@ -464,14 +464,6 @@ reason = "reads the compile cache's files and the clock (`dispatch.rs`, `context
 crates = ["tensor"]
 reason = "starts the threads of its CPU executor (`cpu_backend/executor.rs`)"
 
-[[workspace.metadata.rules.pending.disallowed]]
-crates = ["openai", "sql-query"]
-reason = "reads the system clock in its native build, which serves its tests (`openai/src/response.rs`, `sql-query/src/engine.rs`; the tests of `sql-query` also time a query, `lib.rs`)"
-
-[[workspace.metadata.rules.pending.disallowed]]
-crates = ["accept", "builtin-kernels"]
-reason = "its tests read its source files (`accept/src/lib.rs`, `builtin-kernels/src/lib.rs`)"
-
 [profile.dev]
 panic = "abort"
 

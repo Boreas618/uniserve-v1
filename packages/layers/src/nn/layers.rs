@@ -221,18 +221,22 @@ impl Linear {
         modules: &[(Weights<'_>, &[Range<usize>])],
     ) -> Result<Self> {
         let mut parts = Vec::new();
-        let mut dense: Vec<(Weights<'_>, [(usize, &[Range<usize>]); 1])> = Vec::new();
+        // The pending dense parts: each module's weight and the runs of its rows it gives.
+        let mut dense: Vec<(Weights<'_>, &[Range<usize>])> = Vec::new();
         let mut dense_rows = 0;
-        let join = |dense: &mut Vec<(Weights<'_>, [(usize, &[Range<usize>]); 1])>,
+        let join = |dense: &mut Vec<(Weights<'_>, &[Range<usize>])>,
                     rows: &mut usize,
                     parts: &mut Vec<Weight>|
          -> Result<()> {
             if dense.is_empty() {
                 return Ok(());
             }
+            // Each part selects its runs along dimension 0, the rows.
+            let selections: Vec<_> = dense.iter().map(|&(_, runs)| [(0, runs)]).collect();
             let selected: Vec<(Weights<'_>, Selection<'_>)> = dense
                 .iter()
-                .map(|(weights, selection)| (weights.clone(), &selection[..]))
+                .zip(&selections)
+                .map(|((weights, _), selection)| (weights.clone(), &selection[..]))
                 .collect();
             parts.push(Weight::Dense(Weights::concat(&[*rows, input], &selected)?));
             dense.clear();
@@ -244,7 +248,7 @@ impl Linear {
             match quantization.scheme(module)? {
                 Scheme::Dense => {
                     dense_rows += rows.iter().map(ExactSizeIterator::len).sum::<usize>();
-                    dense.push((module.at("weight"), [(0, *rows)]));
+                    dense.push((module.at("weight"), *rows));
                 }
                 _ => {
                     join(&mut dense, &mut dense_rows, &mut parts)?;

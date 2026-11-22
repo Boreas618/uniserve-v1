@@ -191,7 +191,7 @@ impl Kernel<Accept> for Agreed {
             || a.parents.len() != tokens
             || a.commit.len() != tokens
             || a.committed.len() != tokens
-            || a.offsets.len() < 1
+            || a.offsets.is_empty()
         {
             return Err(Error::new(format!(
                 "mock accept expects [T] chosen/ids/parents/commit/committed and [R+1] offsets, \

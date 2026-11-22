@@ -10,7 +10,6 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use evoserve::handler::{Failure, Output, Stop, Usage, http};
 use evoserve::request::Request;
-#[cfg(target_arch = "wasm32")]
 use evoserve::time::Instant;
 
 use crate::error::{document, failure, refusal};
@@ -19,20 +18,9 @@ use crate::error::{document, failure, refusal};
 /// stay unique even when multiple requests arrive within the same nanosecond.
 static RESPONSE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Nanoseconds since the UNIX epoch.
+/// The base's clock now: nanoseconds since the UNIX epoch.
 pub(crate) fn now_nanos() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        Instant::now().as_nanos()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-            })
-    }
+    Instant::now().as_nanos()
 }
 
 /// The response identifier `<prefix>-<id>`: `id` is the first non-empty of `stated` (the

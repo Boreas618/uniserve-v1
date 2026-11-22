@@ -239,7 +239,7 @@ pub(super) mod tests {
             self.texts
                 .get(text)
                 .cloned()
-                .ok_or_else(|| VocabularyError(format!("no recorded tokens for {text:?}").into()))
+                .ok_or_else(|| VocabularyError(format!("no recorded tokens for {text:?}")))
         }
 
         fn token_id(&self, token: &str) -> Option<u32> {

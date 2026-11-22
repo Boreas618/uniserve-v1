@@ -135,22 +135,10 @@ impl EventRow {
     }
 }
 
-/// Returns the current Unix epoch timestamp in nanoseconds as exact `i64`.
-///
-/// Inside `wasm32`, reads the base's `Clock` service (`evoserve::time::Instant::now`).
-/// On native targets (such as unit tests outside wasm32), reads `SystemTime::now()`,
-/// matching `registry::objects::SystemClock`.
+/// The base's clock now (`evoserve::time::Instant::now`), nanoseconds since the UNIX epoch as an
+/// exact `i64`: the instant a query's `now()` reads.
 fn now_nanos() -> i64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        i64::try_from(evoserve::time::Instant::now().as_nanos()).unwrap_or(i64::MAX)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| i64::try_from(since.as_nanos()).unwrap_or(i64::MAX))
-    }
+    i64::try_from(evoserve::time::Instant::now().as_nanos()).unwrap_or(i64::MAX)
 }
 
 /// Executes a read-only SQL query over `snapshot` and returns JSON row objects.
