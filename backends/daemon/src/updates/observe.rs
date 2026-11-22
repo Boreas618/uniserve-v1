@@ -304,6 +304,80 @@ pub(crate) fn controller_options(
     }
 }
 
+/// The configuration a controller's answer submits: `config`, the serving revision's, with each
+/// option the controller changed — those whose value in `proposed` differs from `read`, the
+/// options it was called with ([`controller_options`]) — at the value it returned, and every
+/// other option at `config`'s. So controllers that change different options do not undo one
+/// another, nor the revisions applied since they read the options.
+///
+/// A count of `0` states no value of an option that may be unset (`max_model_len`,
+/// `max_num_batched_tokens`), and a chunk of `u32::MAX` no chunk; `model` empty states none.
+///
+/// # Errors
+///
+/// An answer the configuration cannot state, naming the option: a count of `0` of an option
+/// that must be stated (`max_running_requests`, the parallel sizes), or a change of an extra
+/// option other than `worker_config.compare_tolerance`, which reads the rollback thresholds
+/// and the trial's side.
+pub(crate) fn tuned_config(
+    config: &crate::config::Config,
+    read: &evoserve::options::Options,
+    proposed: &evoserve::options::Options,
+) -> Result<crate::config::Config, String> {
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    let stated = |name: &str, value: u32| {
+        NonZeroUsize::new(value as usize)
+            .ok_or_else(|| format!("`{name}` of 0: the option must be stated"))
+    };
+    let mut next = config.clone();
+
+    if proposed.model != read.model {
+        next.model = (!proposed.model.is_empty()).then(|| proposed.model.clone());
+    }
+    if proposed.max_model_len != read.max_model_len {
+        next.max_model_len = NonZeroU32::new(proposed.max_model_len);
+    }
+    if proposed.max_num_batched_tokens != read.max_num_batched_tokens {
+        next.max_num_batched_tokens = NonZeroUsize::new(proposed.max_num_batched_tokens as usize);
+    }
+    if proposed.max_running_requests != read.max_running_requests {
+        next.max_running_requests = stated("max_running_requests", proposed.max_running_requests)?;
+    }
+    if proposed.chunked_prefill_size != read.chunked_prefill_size {
+        next.scheduler_config.chunked_prefill_size = match proposed.chunked_prefill_size {
+            u32::MAX => None,
+            size => Some(stated("chunked_prefill_size", size)?),
+        };
+    }
+    if proposed.tensor_parallel_size != read.tensor_parallel_size {
+        next.tensor_parallel_size = stated("tensor_parallel_size", proposed.tensor_parallel_size)?;
+    }
+    if proposed.data_parallel_size != read.data_parallel_size {
+        next.data_parallel_size = stated("data_parallel_size", proposed.data_parallel_size)?;
+    }
+
+    // The extra options are read-only views of the configuration but for the comparison
+    // tolerance, which the configuration states.
+    let keys: std::collections::BTreeSet<&String> =
+        read.extra.keys().chain(proposed.extra.keys()).collect();
+    for key in keys {
+        let value = proposed.extra.get(key);
+        if value == read.extra.get(key) {
+            continue;
+        }
+        match (key.as_str(), value) {
+            ("worker_config.compare_tolerance", Some(value)) => {
+                next.worker_config.compare_tolerance = value
+                    .parse()
+                    .map_err(|error| format!("`{key}` of `{value}`: {error}"))?;
+            }
+            _ => return Err(format!("`{key}` is not an option a controller sets")),
+        }
+    }
+    Ok(next)
+}
+
 /// Neutral observation state of an active update trial: records baselines and builds
 /// [`TrialSample`] snapshots for the `trial` controller and [`TrialReport`] status views.
 pub(crate) struct Trial {
@@ -540,5 +614,59 @@ mod tests {
         first.record(1, 0, &stats(1_000, 1, 1));
         next_record(&mut records).await;
         assert_eq!(*records[0].borrow_and_update(), 1);
+    }
+
+    /// A controller's answer submits the serving configuration with the options the controller
+    /// changed from those it read at their new values, and every other option at the serving
+    /// configuration's, also one a revision applied since the controller read it.
+    #[test]
+    fn a_controllers_answer_changes_only_the_options_it_changed() {
+        let read_config = crate::config::Config::default();
+        let rollback = RollbackConfig::default();
+        let read = controller_options(&read_config, &rollback, None);
+
+        // A revision applied since the controller read the options changed the running bound.
+        let mut serving = read_config.clone();
+        serving.max_running_requests = std::num::NonZeroUsize::new(64).unwrap();
+
+        let mut proposed = read.clone();
+        proposed.chunked_prefill_size = 512;
+        proposed.max_num_batched_tokens = 4096;
+        proposed.extra.insert(
+            "worker_config.compare_tolerance".to_owned(),
+            "0.03".to_owned(),
+        );
+        let next = tuned_config(&serving, &read, &proposed).unwrap();
+
+        assert_eq!(
+            next.scheduler_config.chunked_prefill_size,
+            std::num::NonZeroUsize::new(512)
+        );
+        assert_eq!(next.max_num_batched_tokens, std::num::NonZeroUsize::new(4096));
+        assert!((next.worker_config.compare_tolerance - 0.03).abs() < f32::EPSILON);
+        assert_eq!(next.max_running_requests.get(), 64);
+        assert_eq!(next.tensor_parallel_size, serving.tensor_parallel_size);
+        assert_eq!(next.model, serving.model);
+
+        // The answer that changes nothing submits the serving configuration as it is.
+        assert_eq!(tuned_config(&serving, &read, &read).unwrap(), serving);
+    }
+
+    /// An answer the configuration cannot state is refused, naming the option: a required count
+    /// of 0, or a change of a read-only extra option.
+    #[test]
+    fn a_controllers_answer_the_configuration_cannot_state_is_refused() {
+        let config = crate::config::Config::default();
+        let read = controller_options(&config, &RollbackConfig::default(), None);
+
+        let mut none_running = read.clone();
+        none_running.max_running_requests = 0;
+        let refusal = tuned_config(&config, &read, &none_running).unwrap_err();
+        assert!(refusal.contains("max_running_requests"), "{refusal}");
+
+        let mut side = read.clone();
+        side.extra.insert("trial.side".to_owned(), "kept".to_owned());
+        let refusal = tuned_config(&config, &read, &side).unwrap_err();
+        assert!(refusal.contains("trial.side"), "{refusal}");
     }
 }

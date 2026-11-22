@@ -2386,11 +2386,9 @@ impl MainProcess {
                         now_ns: 1_000_000_000,
                         series,
                     };
-                    if let Some((name, proposed)) = host
-                        .tune(&target_opts, ctx)
-                        .map_err(anyhow::Error::msg)?
-                        && proposed == kept_opts
-                    {
+                    // Any controller that answers the kept side's options abandons it.
+                    let tuned = host.tune(&target_opts, ctx, controllers::Asked::Every);
+                    if let Some(name) = tuned.keeping(&kept_opts) {
                         let max_diff = diffs
                             .iter()
                             .copied()
@@ -2602,6 +2600,7 @@ impl MainProcess {
     /// optional `req.trial`, and `req.series`, responding with `ControllerDecision`.
     fn tune_controllers(&mut self, front: usize, req: wire::TuneControllers) {
         let id = req.id;
+        let agreed = self.agreed;
         let builtins = self.options.builtins.clone();
         let package = self.options.package.clone();
         let slot = Arc::clone(&self.controller);
@@ -2650,23 +2649,45 @@ impl MainProcess {
                 let host = guard
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))?;
-                let decision = host
-                    .tune(&options, ctx)
-                    .map_err(anyhow::Error::msg)?;
-                let (controller, proposed) = match decision {
-                    Some((name, next)) => {
-                        let bytes = evoserve::abi::encode(&next)
-                            .map_err(|error| anyhow::anyhow!("encoding controller options: {error}"))?;
-                        (name, Some(bytes))
-                    }
-                    None => (String::new(), None),
+                // An update's judgment asks every controller; a periodic call those due. A
+                // daemon of a version before `CONTROLLER_ANSWERS` asks every controller every
+                // call and reads the first options one returned.
+                let answering = agreed.0 >= proto::CONTROLLER_ANSWERS;
+                let asked = match ctx.trial {
+                    None if answering => controllers::Asked::Due(req.now_ns),
+                    _ => controllers::Asked::Every,
                 };
-                Ok(Some(wire::operated::Reports::ControllerDecision(
-                    wire::ControllerDecision {
-                        controller,
+                let tuned = host.tune(&options, ctx, asked);
+                let mut answers = Vec::with_capacity(tuned.answers.len());
+                for answer in tuned.answers {
+                    let proposed = answer
+                        .proposed
+                        .map(|options| evoserve::abi::encode(&options))
+                        .transpose()
+                        .map_err(|error| anyhow::anyhow!("encoding controller options: {error}"))?;
+                    answers.push(wire::ControllerAnswer {
+                        controller: answer.controller,
                         proposed,
-                    },
-                )))
+                    });
+                }
+                let decision = if answering {
+                    wire::ControllerDecision {
+                        answers,
+                        next_ns: tuned.next_ns,
+                        ..Default::default()
+                    }
+                } else {
+                    let first = answers.into_iter().find(|answer| answer.proposed.is_some());
+                    wire::ControllerDecision {
+                        controller: first
+                            .as_ref()
+                            .map(|answer| answer.controller.clone())
+                            .unwrap_or_default(),
+                        proposed: first.and_then(|answer| answer.proposed),
+                        ..Default::default()
+                    }
+                };
+                Ok(Some(wire::operated::Reports::ControllerDecision(decision)))
             })();
             Completed::Operated { front, id, result }
         }));

@@ -789,14 +789,18 @@ message Operated {
 }
 
 // Evaluate registered wasm `Controller` packages with current options, optional
-// active update trial context, and time-series snapshot.
+// active update trial context, and time-series snapshot. With `trial`, every
+// controller is asked (an update's judgment); without, from version
+// `CONTROLLER_ANSWERS` on, the controllers whose period has elapsed at
+// `now_ns`, each due again one period later.
 message TuneControllers {
   uint64 id = 1;
   // Postcard-encoded `evoserve::options::Options`.
   bytes options = 2;
   // Optional postcard-encoded `evoserve::controller::Trial`.
   optional bytes trial = 3;
-  // Monotonic base instant (nanoseconds) matching `trial.since`.
+  // The base's instant (nanoseconds since the UNIX epoch), the clock of
+  // `trial.since` and of the controllers' periods.
   uint64 now_ns = 4;
   // Time-series readings visible via `stats(name).window(...)`.
   repeated SeriesSnapshot series = 5;
@@ -813,11 +817,27 @@ message SeriesSnapshot {
   uint64 count = 7;
 }
 
-// Decision returned by `TuneControllers`.
+// What the controllers a `TuneControllers` asked answered.
 message ControllerDecision {
-  // Key of the controller that proposed options; empty if none proposed a change.
+  // What an engine of a version before `CONTROLLER_ANSWERS` answers: the key
+  // of the first controller, in key order, that returned options (empty if
+  // none did), and those postcard-encoded `evoserve::options::Options`.
   string controller = 1;
-  // Postcard-encoded `evoserve::options::Options` proposed by the controller.
+  optional bytes proposed = 2;
+  // Each asked controller's answer, in key order; a controller whose call
+  // failed answers nothing and is left out.
+  repeated ControllerAnswer answers = 3;
+  // When the next controller is due, on the clock of `TuneControllers.now_ns`;
+  // absent when no controller is registered.
+  optional uint64 next_ns = 4;
+}
+
+// One controller's answer to `Controller::tune`.
+message ControllerAnswer {
+  // The key the controller is registered under.
+  string controller = 1;
+  // Postcard-encoded `evoserve::options::Options` it returned; absent for
+  // `None` (change nothing).
   optional bytes proposed = 2;
 }
 

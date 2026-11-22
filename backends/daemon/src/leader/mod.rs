@@ -174,7 +174,6 @@ impl Leader {
     }
 
     /// Whether an update is currently in flight.
-    #[cfg(test)]
     pub(crate) fn update_in_flight(&self) -> bool {
         self.updates.in_flight().is_some()
     }

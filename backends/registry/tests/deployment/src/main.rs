@@ -12,12 +12,17 @@
 //!   a gauge, and each call's duration as a histogram labelled by the function.
 //! - `Faulty`: a probe that attaches to nothing and traps when asked about the function
 //!   `registry_deployment::faults`.
+//! - `Stepping`: a controller that asks for one more running request every call, and traps
+//!   when the options it reads state `registry_deployment.traps`.
 
 use std::num::NonZeroU32;
 
 use layers::ops::{Add, AddArgs, Cat, CatArgs};
 use layers::prelude::*;
 use evoserve::compute::Arg;
+use evoserve::controller::Controller;
+use evoserve::options::Options;
+use evoserve::time::{Duration, secs};
 use evoserve::decision::{Candidates, Pick};
 use evoserve::request::Request;
 use evoserve::schedule::{self, Block, Budget, Group, Schedule, Shortage, Victim};
@@ -268,6 +273,28 @@ impl Probe for Faulty {
     fn on_close(&mut self, _span: &Span) {}
 }
 
+/// The entry of `Options::extra` whose presence makes [`Stepping`] trap.
+const TRAPS: &str = "registry_deployment.traps";
+
+/// A controller that answers every call with the options it read and one more running request,
+/// and traps when the options state [`TRAPS`].
+struct Stepping;
+
+impl Controller for Stepping {
+    fn period(&self) -> Duration {
+        secs(1)
+    }
+
+    fn tune(&mut self, options: &Options) -> Option<Options> {
+        if options.extra(TRAPS).is_some() {
+            panic!("the controller traps on purpose");
+        }
+        let mut next = options.clone();
+        next.max_running_requests += 1;
+        Some(next)
+    }
+}
+
 fn main() {
     register::model::<Toy>("ToyForCausalLM");
     register::kernel::<Double>("", Adding);
@@ -275,4 +302,5 @@ fn main() {
     register::schedule(Fifo);
     register::probe("picks", Picks);
     register::probe("faulty", Faulty);
+    register::controller("stepping", Stepping);
 }

@@ -1565,21 +1565,25 @@ impl Replica {
                         })
                         .await
                     {
-                        Ok(EngineReply::ControllerDecision {
-                            controller,
-                            proposed: Some(proposed),
-                        }) if proposed == sample.kept => {
-                            if let Some(failure) = updater.controller_rollback(
-                                number,
-                                &controller,
-                                "trial threshold breached".to_owned(),
-                            ) {
+                        // Any controller that answers the kept side's options rolls the update
+                        // back, whatever the controllers before it answered.
+                        Ok(EngineReply::ControllerDecision { answers, .. }) => {
+                            let keeping = answers.iter().find(|(_, proposed)| {
+                                proposed.as_deref() == Some(sample.kept.as_slice())
+                            });
+                            if let Some((controller, _)) = keeping
+                                && let Some(failure) = updater.controller_rollback(
+                                    number,
+                                    controller,
+                                    "trial threshold breached".to_owned(),
+                                )
+                            {
                                 warn!(
                                     number,
                                     controller,
                                     kind = %failure.kind,
                                     reason = %failure.reason,
-                                    "the trial controller selected the kept options; rolling back"
+                                    "a controller selected the kept options; rolling back"
                                 );
                             }
                         }
