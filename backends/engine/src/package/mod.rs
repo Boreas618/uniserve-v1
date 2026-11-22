@@ -36,15 +36,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use nn::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
-use nn::{ExpertExchange, TokenBatch, WeightLoader};
-use registry::{Access, Argument, Budget, Handle, Handles, Module, ObjectEntry, Objects, Registry};
-use service::lock;
-use tensor::{DType, Tensor};
 use evoserve::context::Context;
 use evoserve::mesh::{DeviceMesh, Split};
 use evoserve::model::Outputs;
+use evoserve::objects::CheckpointObject;
 use evoserve::request::Request;
+use nn::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
+use nn::{ExpertExchange, TokenBatch, WeightLoader};
+use registry::{
+    Access, Argument, Budget, Extent, Handle, Handles, Koid, Module, ObjectEntry, Objects,
+    Registry, Term, koid,
+};
+use service::lock;
+use tensor::{DType, Tensor};
 
 use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, StateField};
 use crate::memory::pool::Blocks;
@@ -57,10 +61,22 @@ const MODEL: &str = "Model";
 /// The methods of the interface `Model` in their declaration order (`evoserve::register`).
 const OPEN: u32 = 0;
 
-/// The checkpoint a model opens from: the ambient `Checkpoint` of the rank's store (handle 0),
-/// which every module instance of the store reads, the model's and the kernels' it calls (a
-/// `load` kernel of the other module reads the same checkpoint).
-const CHECKPOINT: Handle = 0;
+/// Lends the instance of the model registered for `architecture` the rank's checkpoint (the
+/// store's `Checkpoint` object) for the call that opens the model, which lends it on to the
+/// `load` kernels of the other module it calls; it ends with that call's lending
+/// (`Handles::end_call`).
+fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> nn::Result<Handle> {
+    registry
+        .objects_for(MODEL, architecture)
+        .lend_payload(
+            <dyn CheckpointObject as evoserve::interface::Interface>::NAME,
+            (),
+            Extent::whole(),
+            Access::Read,
+            Term::Call,
+        )
+        .map_err(refused)
+}
 const STATE: u32 = 1;
 const NEXT: u32 = 2;
 const FORWARD: u32 = 3;
@@ -126,7 +142,14 @@ impl Replaced for Loaded {
             loaded.registry.objects_for("Kernel", key).handles_mut(),
         )?;
         *launched += 1;
-        lock(&host).lend_reference(step, &lent);
+        // The present halves the step names are kept by identity; the callee's copy of each
+        // bridged tensor is another object, whose identity stands for the caller's.
+        let callee = loaded.registry.objects_for("Kernel", key).handles();
+        let renamed: Vec<(Koid, Koid)> = lent
+            .iter()
+            .filter_map(|&(caller, there, _)| Some((koid(tensors, caller)?, koid(callee, there)?)))
+            .collect();
+        lock(&host).lend_reference(step, &renamed);
         let made = loaded
             .registry
             .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &listed)
@@ -208,8 +231,9 @@ impl Next {
             return Ok(None);
         }
 
+        let checkpoint = lend_checkpoint(&mut registry, &architecture)?;
         let model = registry
-            .call::<_, u64>(MODEL, &architecture, OPEN, &(CHECKPOINT, WHOLE))
+            .call::<_, u64>(MODEL, &architecture, OPEN, &(checkpoint, WHOLE))
             .map_err(refused)?;
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
         let view = Request::new(evoserve::request::RequestId(0), None);
@@ -473,7 +497,8 @@ pub(crate) fn load_with_format(
     });
     let _fallback_guard = fallback_ctx.as_ref().map(ops::Context::enter);
     let entered = ops::packages::enter(Arc::clone(&kernels) as Arc<dyn ops::Packages>);
-    let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(CHECKPOINT, mesh));
+    let checkpoint = lend_checkpoint(&mut registry, architecture)?;
+    let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(checkpoint, mesh));
     drop(entered);
     drop(_fallback_guard);
     let open_keys: crate::modules::kernels::Keys = fallback_ctx
@@ -599,8 +624,9 @@ fn forward_one_token(
     architecture: &str,
     mesh: DeviceMesh,
 ) -> nn::Result<Vec<(String, Context)>> {
+    let checkpoint = lend_checkpoint(registry, architecture)?;
     let model: u64 = registry
-        .call(MODEL, architecture, OPEN, &(CHECKPOINT, mesh))
+        .call(MODEL, architecture, OPEN, &(checkpoint, mesh))
         .map_err(refused)?;
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
     let contexts: Vec<(String, Context)> = registry
@@ -1001,8 +1027,9 @@ impl PackageModel {
         open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(self.packages());
+        let checkpoint = lend_checkpoint(&mut registry, &self.architecture)?;
         let model = registry
-            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(CHECKPOINT, self.mesh))
+            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
             .map_err(refused);
         drop(entered);
         drop(open_guard);
@@ -1045,8 +1072,9 @@ impl PackageModel {
         open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(self.packages());
+        let checkpoint = lend_checkpoint(&mut registry, &self.architecture)?;
         let model = registry
-            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(CHECKPOINT, self.mesh))
+            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
             .map_err(refused);
         drop(entered);
         drop(open_guard);
@@ -1136,8 +1164,11 @@ impl PackageModel {
                     let lent = match &batch.content {
                         Some(content) => {
                             let present = host.lend(handles, content.marks.clone(), Access::Write);
+                            let identity = koid(handles, present).ok_or_else(|| {
+                                refused(format!("its content context `{name}` names no tensor"))
+                            })?;
                             host.lend_content(
-                                present,
+                                identity,
                                 content
                                     .fields
                                     .iter()
@@ -1161,7 +1192,10 @@ impl PackageModel {
                     page_index += 1;
                     let past = host.lend(handles, batch.seq_lens.clone(), Access::Read);
                     let present = host.lend(handles, marker()?, Access::Write);
-                    appended.push((present, blocks, field_names(&ctx.fields)));
+                    let identity = koid(handles, present).ok_or_else(|| {
+                        refused(format!("the present half of `{name}` names no tensor"))
+                    })?;
+                    appended.push((identity, blocks, field_names(&ctx.fields)));
                     contexts.push((name.clone(), past, present));
                     continue;
                 } else if ctx.is_overwrite() {
@@ -1176,8 +1210,11 @@ impl PackageModel {
                                 )));
                             }
                             let present = host.lend(handles, marker()?, Access::Write);
+                            let identity = koid(handles, present).ok_or_else(|| {
+                                refused(format!("the present half of `{name}` names no tensor"))
+                            })?;
                             overwritten.push(Overwritten {
-                                present,
+                                present: identity,
                                 first: layer,
                                 fields: field_names(layers),
                                 elements: field_elements(layers),
@@ -1196,7 +1233,7 @@ impl PackageModel {
                 };
                 let present = host.lend(handles, present, Access::Write);
                 if ctx.ephemeral {
-                    kept = Some(present);
+                    kept = koid(handles, present);
                 }
                 contexts.push((
                     name.clone(),

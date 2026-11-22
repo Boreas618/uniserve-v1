@@ -221,6 +221,7 @@ pub(crate) fn listed(arguments: &[Arg<'_>]) -> Vec<Argument> {
             Arg::Integer(value) => Argument::Integer(*value),
             Arg::Output(_) => Argument::Output,
             Arg::Text(text) => Argument::Text((*text).to_owned()),
+            Arg::Borrow(handle) => Argument::Borrow(*handle),
         })
         .collect()
 }

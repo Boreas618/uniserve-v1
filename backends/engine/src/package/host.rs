@@ -17,7 +17,7 @@ use std::sync::{Arc, Weak};
 
 use nn::family::ExpertOrder;
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
-use registry::{Access, Argument, Handle, Handles, ObjectEntry, Objects};
+use registry::{Access, Argument, Extent, Handle, Handles, Koid, ObjectEntry, Objects, Term, koid};
 use tensor::{DType, Shape, Tensor};
 use evoserve::abi;
 use evoserve::mesh::{Axis, DeviceMesh, Split};
@@ -38,33 +38,102 @@ pub(super) fn slot_ref(handles: &Handles<ObjectEntry>, handle: Handle) -> Option
         .and_then(ObjectEntry::downcast_ref::<Slot>)
 }
 
-/// Adopts a [`Slot`] payload into `handles` under `"Tensor"` with `access`.
+/// The bytes of its storage a tensor of `dtype` laid out from element `start` with `dims` and
+/// `strides` reaches: from its first element to past its last, none for a tensor of no element.
+/// A view of a tensor reaches no byte its source does not.
+pub(super) fn extent(start: usize, dims: &[usize], strides: &[usize], dtype: DType) -> Extent {
+    // The farthest element from the first, in elements.
+    let last = dims
+        .iter()
+        .zip(strides)
+        .map(|(&extent, &stride)| extent.saturating_sub(1).saturating_mul(stride))
+        .fold(start, usize::saturating_add);
+    // A byte holds two `F4` elements: the first element's byte is the one it starts in.
+    let first = match dtype.size_in_bytes() {
+        Some(size) => start.saturating_mul(size),
+        None => start / 2,
+    };
+    let end = if dims.contains(&0) {
+        first
+    } else {
+        dtype
+            .storage_bytes(last.saturating_add(1))
+            .unwrap_or(usize::MAX)
+    };
+    Extent {
+        offset: first as u64,
+        length: end.saturating_sub(first) as u64,
+    }
+}
+
+/// The bytes of its storage a slot's tensor reaches ([`extent`]); a declared tensor reaches the
+/// bytes of its shape, which its storage will hold.
+pub(super) fn slot_extent(slot: &Slot) -> Extent {
+    match slot {
+        Slot::Declared { shape, dtype } => extent(0, shape, &contiguous_strides(shape), *dtype),
+        Slot::Bound(tensor) => extent(
+            tensor.layout().start_offset(),
+            tensor.dims(),
+            tensor.stride(),
+            tensor.dtype(),
+        ),
+    }
+}
+
+/// Lends the instance whose table `handles` is a [`Slot`] payload under `"Tensor"`, its bytes
+/// ([`slot_extent`]) with `access`, until `term` ends. A full table lends nothing: the handle `0`,
+/// which names nothing, and every use of which is refused.
+fn lend_tensor(
+    handles: &mut Handles<ObjectEntry>,
+    slot: Slot,
+    access: Access,
+    term: Term,
+) -> Handle {
+    let extent = slot_extent(&slot);
+    handles
+        .lend(
+            Objects::TENSOR_INTERFACE,
+            ObjectEntry::Payload(Box::new(slot)),
+            extent,
+            access,
+            term,
+        )
+        .unwrap_or(0)
+}
+
+/// Lends the instance a [`Slot`] payload under `"Tensor"` with `access` until it ends: a tensor
+/// it made, or one the base keeps for it.
 pub(super) fn adopt_slot(handles: &mut Handles<ObjectEntry>, slot: Slot, access: Access) -> Handle {
-    handles.adopt(
-        Objects::TENSOR_INTERFACE,
-        ObjectEntry::Payload(Box::new(slot)),
-        access,
-    )
+    lend_tensor(handles, slot, access, Term::Mount)
 }
 
-/// Lends a [`Slot`] payload into `handles` under `"Tensor"` with `access`.
+/// Lends the instance a [`Slot`] payload under `"Tensor"` with `access` for the call in progress.
 pub(super) fn lend_slot(handles: &mut Handles<ObjectEntry>, slot: Slot, access: Access) -> Handle {
-    handles.lend(
-        Objects::TENSOR_INTERFACE,
-        ObjectEntry::Payload(Box::new(slot)),
-        access,
-    )
+    lend_tensor(handles, slot, access, Term::Call)
 }
 
-/// Derives a new [`Slot`] view handle from `source`, inheriting its interface, access, and hold.
+/// Names a view of `source`'s tensor for the instance: of its storage, within the bytes `source`
+/// names, with its access and term (`Handles::derive`). A tensor of storage of its own (a reshape
+/// of a strided source, which copies) is no view: it is lent as a tensor of its own, with the
+/// source's access and term.
 pub(super) fn derive_slot(
     handles: &mut Handles<ObjectEntry>,
     source: Handle,
     slot: Slot,
 ) -> Result<Handle, String> {
-    handles
-        .derive(source, ObjectEntry::Payload(Box::new(slot)))
-        .map_err(|fault| fault.to_string())
+    let info = handles.info(source).map_err(|fault| fault.to_string())?;
+    let shared = match (slot_ref(handles, source), &slot) {
+        (Some(Slot::Bound(of)), Slot::Bound(view)) => of.same_storage(view),
+        _ => false,
+    };
+    let extent = slot_extent(&slot);
+    let payload = ObjectEntry::Payload(Box::new(slot));
+    let named = if shared {
+        handles.derive(source, payload, extent, info.access)
+    } else {
+        handles.lend(info.interface, payload, extent, info.access, info.term)
+    };
+    named.map_err(|fault| fault.to_string())
 }
 
 /// Replaces the [`Slot`] payload at a writable handle `handle`.
@@ -129,7 +198,7 @@ pub(crate) trait Replaced: Send + Sync {
 #[derive(Clone, Default)]
 pub(crate) struct LentStep {
     batch: Option<*const TokenBatch>,
-    pages: Vec<(u32, *const Blocks, Vec<String>)>,
+    pages: Vec<(Koid, *const Blocks, Vec<String>)>,
     exchange: Option<*const ExpertExchange>,
     state: Option<*const StateViews>,
     overwritten: Vec<Overwritten>,
@@ -383,7 +452,8 @@ pub(crate) type Paged = BTreeSet<String>;
 /// Where one overwritten context lies in the buffers lent to a forward.
 #[derive(Clone, Debug)]
 pub(crate) struct Overwritten {
-    pub(crate) present: u32,
+    /// The identity of the context's present half, which every instance's handle of it shares.
+    pub(crate) present: Koid,
     pub(crate) first: usize,
     pub(crate) fields: Vec<String>,
     pub(crate) elements: Vec<usize>,
@@ -445,25 +515,31 @@ pub(crate) struct TensorHost {
     open_tensor_handles: HashMap<u32, String>,
     launched: u64,
     batch: Option<*const TokenBatch>,
-    /// Each appended context lent to the step in progress: its present handle, its lent cache
-    /// blocks, and the field names declared by the model in declaration order.
-    pages: Vec<(u32, *const Blocks, Vec<String>)>,
-    /// Each content-keyed context lent for the step in progress: its present handle and the
-    /// `(field_name, tensor, access)` entries returned by `TensorObject::context_content`.
-    content: Vec<(u32, Vec<(String, Tensor, Access)>)>,
+    /// Each appended context lent to the step in progress: the identity of its present half
+    /// (the same in every instance whose handle names it), its lent cache blocks, and the field
+    /// names declared by the model in declaration order.
+    pages: Vec<(Koid, *const Blocks, Vec<String>)>,
+    /// Each content-keyed context lent for the step in progress: the identity of its present
+    /// half and the `(field_name, tensor, access)` entries returned by
+    /// `TensorObject::context_content`.
+    content: Vec<(Koid, Vec<(String, Tensor, Access)>)>,
     /// The sampling record the step in progress lends the `sample` operator's kernel.
     sampling: Option<*const Sampling>,
     requests: Vec<Record>,
     state: Option<*const StateViews>,
     overwritten: Vec<Overwritten>,
-    /// The handle each module instance (by its holder) holds of each compiled module, by key.
-    module_handles: HashMap<(registry::Holder, String), Handle>,
+    /// The handles of each compiled module, by key: one in the table of each module instance
+    /// that compiled it.
+    module_handles: HashMap<String, Vec<Handle>>,
     lent: Vec<(u32, Tensor)>,
     saved: Vec<(Tensor, Vec<u32>, Tensor)>,
-    index_planes: HashMap<u32, (Tensor, usize)>,
+    /// The slots of each index-key field lent to the step in progress, by the field's identity.
+    index_planes: HashMap<Koid, (Tensor, usize)>,
     saved_planes: Vec<PlaneSnapshot>,
     replaced: Option<Weak<dyn Replaced>>,
-    rows: Option<(u32, Option<u32>)>,
+    /// The identity of the present half of the context whose rows the step keeps, and the
+    /// handle of the tensor the model copied into it.
+    rows: Option<(Koid, Option<u32>)>,
     bracketed: Vec<String>,
     entered: Vec<(u32, ops::profiler::Range)>,
     mesh: DeviceMesh,
@@ -646,7 +722,7 @@ impl TensorHost {
     pub(crate) unsafe fn lend_step(
         &mut self,
         batch: &TokenBatch,
-        (pages, exchange): (Vec<(u32, &Blocks, Vec<String>)>, Option<&ExpertExchange>),
+        (pages, exchange): (Vec<(Koid, &Blocks, Vec<String>)>, Option<&ExpertExchange>),
         (state, overwritten): (Option<&StateViews>, Vec<Overwritten>),
         sampling: Option<&Sampling>,
     ) {
@@ -676,14 +752,14 @@ impl TensorHost {
     }
 
     /// Lends `step`, which another instance's forward was lent, for one reference call: each
-    /// present half the caller named is renamed through `renamed` (`(caller, callee, written)`
-    /// for every bridged handle) to this instance's handle.
-    pub(crate) fn lend_reference(&mut self, step: &LentStep, renamed: &[(u32, u32, bool)]) {
-        let rename = |handle: u32| {
+    /// present half the caller named is renamed through `renamed` (the identities of the
+    /// caller's and the callee's tensor of every bridged handle) to the callee's.
+    pub(crate) fn lend_reference(&mut self, step: &LentStep, renamed: &[(Koid, Koid)]) {
+        let rename = |present: Koid| {
             renamed
                 .iter()
-                .find(|(caller, _, _)| *caller == handle)
-                .map_or(handle, |(_, callee, _)| *callee)
+                .find(|(caller, _)| *caller == present)
+                .map_or(present, |(_, callee)| *callee)
         };
         self.batch = step.batch;
         self.pages = step
@@ -757,9 +833,14 @@ impl TensorHost {
         }
     }
 
-    pub(super) fn pages(&self, present: u32) -> Result<(&TokenBatch, &Blocks, &[String]), String> {
+    pub(super) fn pages(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        present: u32,
+    ) -> Result<(&TokenBatch, &Blocks, &[String]), String> {
         let batch = self.step()?;
-        match self.pages.iter().find(|(lent, ..)| *lent == present) {
+        let identity = koid(handles, present);
+        match self.pages.iter().find(|(lent, ..)| Some(*lent) == identity) {
             // SAFETY: set by `lend_step` for the duration of the forward in progress.
             Some((_, pages, fields)) => Ok((batch, unsafe { &**pages }, fields.as_slice())),
             None if self.pages.is_empty() => {
@@ -780,11 +861,7 @@ impl TensorHost {
             })
     }
 
-    pub(crate) fn lend_content(
-        &mut self,
-        present: u32,
-        fields: Vec<(String, Tensor, Access)>,
-    ) {
+    pub(crate) fn lend_content(&mut self, present: Koid, fields: Vec<(String, Tensor, Access)>) {
         self.content.push((present, fields));
     }
 
@@ -793,7 +870,12 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         present: u32,
     ) -> Result<Vec<(String, u32)>, String> {
-        let Some((_, fields)) = self.content.iter().find(|(h, _)| *h == present) else {
+        let identity = koid(handles, present);
+        let Some((_, fields)) = self
+            .content
+            .iter()
+            .find(|(lent, _)| Some(*lent) == identity)
+        else {
             return Ok(Vec::new());
         };
         let fields = fields.clone();
@@ -803,7 +885,7 @@ impl TensorHost {
             .collect())
     }
 
-    pub(crate) fn lend_rows(&mut self, present: Option<u32>) {
+    pub(crate) fn lend_rows(&mut self, present: Option<Koid>) {
         self.rows = present.map(|present| (present, None));
     }
 
@@ -813,6 +895,7 @@ impl TensorHost {
 
     pub(super) fn recurrent(
         &self,
+        handles: &Handles<ObjectEntry>,
         present: u32,
         layer: u64,
         field: &str,
@@ -823,10 +906,11 @@ impl TensorHost {
             .state
             .map(|views| unsafe { &*views })
             .ok_or_else(|| "a forward lent no overwritten context".to_owned())?;
+        let identity = koid(handles, present);
         let context = self
             .overwritten
             .iter()
-            .find(|context| context.present == present)
+            .find(|context| Some(context.present) == identity)
             .ok_or_else(|| format!("tensor {present} is the half of no overwritten context"))?;
         let index = context
             .fields
@@ -1030,16 +1114,20 @@ impl TensorHost {
     /// The tensors among `written` a compared call writes as outputs: every one but the
     /// present halves of the step's contexts, which hold no bytes and name the fields the
     /// call's kernels write in place ([`TensorHost::present`]).
-    pub(super) fn outputs(&self, written: &[u32]) -> Vec<u32> {
+    pub(super) fn outputs(&self, handles: &Handles<ObjectEntry>, written: &[u32]) -> Vec<u32> {
         written
             .iter()
             .copied()
             .filter(|handle| {
+                let identity = koid(handles, *handle);
                 let overwritten = self
                     .overwritten
                     .iter()
-                    .any(|context| context.present == *handle);
-                let appended = self.pages.iter().any(|(present, ..)| present == handle);
+                    .any(|context| Some(context.present) == identity);
+                let appended = self
+                    .pages
+                    .iter()
+                    .any(|(present, ..)| Some(*present) == identity);
                 !overwritten && !appended
             })
             .collect()
@@ -1147,9 +1235,9 @@ impl TensorHost {
                         .first()
                         .map(|(_, t)| self.lend(handles, t.clone(), Access::Write))
                         .unwrap_or(0);
-                    if present != 0 {
+                    if let Some(identity) = koid(handles, present) {
                         self.lend_content(
-                            present,
+                            identity,
                             fields
                                 .iter()
                                 .map(|(name, t)| (name.clone(), t.clone(), Access::Write))
@@ -1422,7 +1510,12 @@ mod tests {
         registry::Objects,
         std::sync::Arc<std::sync::Mutex<TensorHost>>,
     ) {
-        TensorHost::new(Files::at(PathBuf::from("/nonexistent"))).into_objects()
+        let (mut objects, host) =
+            TensorHost::new(Files::at(PathBuf::from("/nonexistent"))).into_objects();
+        // The calls run in an instance of their own, lent the rank's services when it started.
+        let instance = objects.instantiate().unwrap();
+        objects.enter(instance);
+        (objects, host)
     }
 
     /// Calls `method` of `interface` on `handle` as a package does: a boundary fault, or the
@@ -1451,9 +1544,9 @@ mod tests {
     fn a_view_as_another_element_type_reaches_only_the_bytes_of_its_source() {
         let (mut objects, _host) = rank_objects();
         let buffer = ops::retained(0x4000, 4usize, DType::U8, &ops::meta()).unwrap();
-        let lent = objects.handles_mut().lend(
-            TENSOR,
-            registry::ObjectEntry::Payload(Box::new(super::Slot::Bound(buffer))),
+        let lent = super::lend_slot(
+            objects.handles_mut(),
+            super::Slot::Bound(buffer),
             registry::Access::Write,
         );
 
@@ -1488,7 +1581,49 @@ mod tests {
         objects.end_call();
         let ended: Result<Result<Vec<u64>, String>, _> =
             call(&mut objects, (words, TENSOR), 0, &());
-        assert_eq!(ended.unwrap_err(), registry::Fault::NoHandle(words));
+        assert_eq!(ended.unwrap_err(), registry::Fault::Stale(words));
+    }
+
+    /// A view names the bytes of its source's storage it reaches, within the bytes its source
+    /// names and with no more access: a view of a lent head of a buffer that reaches the rest of
+    /// the buffer is refused, and a view of a tensor lent to read only reads.
+    #[test]
+    fn a_view_outside_its_source_or_writing_what_it_reads_is_refused() {
+        let (mut objects, _host) = rank_objects();
+        let buffer = ops::retained(0x6000, 16usize, DType::U8, &ops::meta()).unwrap();
+        let head = buffer.narrow(0, 0, 4).unwrap();
+        let lent = super::lend_slot(
+            objects.handles_mut(),
+            super::Slot::Bound(head),
+            registry::Access::Write,
+        );
+
+        let whole = super::derive_slot(
+            objects.handles_mut(),
+            lent,
+            super::Slot::Bound(buffer.clone()),
+        );
+        assert_eq!(whole, Err(registry::Fault::OutOfRange(lent).to_string()));
+        let rows: u32 = call(&mut objects, (lent, TENSOR), 3, &(0u32, 1u64, 2u64))
+            .unwrap()
+            .unwrap();
+        assert!(
+            call::<u64>(&mut objects, (rows, TENSOR), 14, &())
+                .unwrap()
+                .is_ok()
+        );
+
+        let read = super::lend_slot(
+            objects.handles_mut(),
+            super::Slot::Bound(buffer.narrow(0, 8, 8).unwrap()),
+            registry::Access::Read,
+        );
+        let narrowed: u32 = call(&mut objects, (read, TENSOR), 3, &(0u32, 0u64, 4u64))
+            .unwrap()
+            .unwrap();
+        let written: Result<Result<(), String>, _> =
+            call(&mut objects, (narrowed, TENSOR), 5, &(rows,));
+        assert_eq!(written.unwrap_err(), registry::Fault::ReadOnly(narrowed));
     }
 
     /// Copying into a declared tensor copies into storage of its own, of its declared shape:
@@ -1503,13 +1638,14 @@ mod tests {
 
         let (mut objects, host) = rank_objects();
         let source = ops::retained(0x5000, 4usize, DType::U8, &ops::meta()).unwrap();
-        let source = objects.handles_mut().lend(
-            TENSOR,
-            registry::ObjectEntry::Payload(Box::new(super::Slot::Bound(source))),
+        let source = super::lend_slot(
+            objects.handles_mut(),
+            super::Slot::Bound(source),
             registry::Access::Read,
         );
         let u8 = code(DType::U8).unwrap();
-        let declared: u32 = call(&mut objects, (0, "Device"), 0, &(vec![4u64], u8))
+        let device = objects.startup("Device").unwrap();
+        let declared: u32 = call(&mut objects, (device, "Device"), 0, &(vec![4u64], u8))
             .unwrap()
             .unwrap();
 
@@ -1532,7 +1668,7 @@ mod tests {
             call(&mut objects, (source, TENSOR), 5, &(declared,));
         assert_eq!(refused.unwrap_err(), registry::Fault::ReadOnly(source));
 
-        let short: u32 = call(&mut objects, (0, "Device"), 0, &(vec![2u64], u8))
+        let short: u32 = call(&mut objects, (device, "Device"), 0, &(vec![2u64], u8))
             .unwrap()
             .unwrap();
         let mismatched: Result<(), String> =
@@ -1595,13 +1731,14 @@ mod tests {
             let mut host = service::lock(&host);
             let marker = TensorHost::present(&ops::meta()).unwrap();
             let present = host.lend(objects.handles_mut(), marker, registry::Access::Write);
+            let identity = registry::koid(objects.handles(), present).unwrap();
             let fields = vec!["keys".to_owned(), "values".to_owned()];
             // SAFETY: the batch and the blocks outlive every call below, and the lending ends
             // with the test's objects.
             unsafe {
                 host.lend_step(
                     &batch,
-                    (vec![(present, &blocks, fields)], None),
+                    (vec![(identity, &blocks, fields)], None),
                     (None, Vec::new()),
                     None,
                 )

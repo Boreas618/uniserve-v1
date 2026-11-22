@@ -1523,7 +1523,7 @@ impl Tensor {
 
     /// Check if two tensors share the same underlying allocation.
     #[inline]
-    pub(crate) fn same_storage(&self, rhs: &Self) -> bool {
+    pub fn same_storage(&self, rhs: &Self) -> bool {
         self.storage_key() == rhs.storage_key()
     }
 

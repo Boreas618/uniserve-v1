@@ -343,6 +343,16 @@ impl Dispatcher for SharedBase {
             ))),
         }
     }
+
+    fn startup(&mut self, interface: &str) -> Result<u32> {
+        // Every service the test base serves is named by one handle, which no series has.
+        match interface {
+            "Queue" | "RequestStore" | "AllocatorHost" | "Stats" | "Clock" | "ControllerHost" => {
+                Ok(u32::MAX)
+            }
+            other => Err(Error::new(format!("test base lends no `{other}`"))),
+        }
+    }
 }
 
 struct SeriesReader(Option<f64>);

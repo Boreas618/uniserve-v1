@@ -30,6 +30,9 @@ pub enum Arg<'a> {
     Output(&'a mut Tensor),
     /// A UTF-8 string parameter (for example a block name or shape specification).
     Text(&'a str),
+    /// The handle of an object of another interface than a tensor's that the kernel reads, such
+    /// as the checkpoint a `load` kernel reads ([`crate::abi::Argument::Borrow`]).
+    Borrow(u32),
 }
 
 impl<'a> From<&'a Tensor> for Arg<'a> {
@@ -177,6 +180,14 @@ impl<'a> Arg<'a> {
             other => Err(expected_arg("a text", &other)),
         }
     }
+
+    /// The handle of an [`Arg::Borrow`].
+    pub fn borrow(self) -> Result<u32> {
+        match self {
+            Self::Borrow(handle) => Ok(handle),
+            other => Err(expected_arg("an object read", &other)),
+        }
+    }
 }
 
 fn expected_arg(expected: &str, argument: &Arg<'_>) -> crate::Error {
@@ -206,6 +217,7 @@ pub fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
         let (kind, value): (ArgKind, u128) = match argument {
             Arg::Read(tensor) => (ArgKind::Read, u128::from(tensor.id)),
             Arg::Write(tensor) => (ArgKind::Write, u128::from(tensor.id)),
+            Arg::Borrow(handle) => (ArgKind::Borrow, u128::from(*handle)),
             Arg::Float(value) => (ArgKind::Float, u128::from(value.to_bits())),
             Arg::Integer(value) => (ArgKind::Integer, *value as u128),
             // The base writes the created handle directly into the unbound tensor's handle slot.
@@ -344,7 +356,9 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
                 Some(ManuallyDrop::new(Tensor::from_handle(*handle)))
             }
             Argument::Output => Some(ManuallyDrop::new(Tensor::unbound())),
-            Argument::Float(_) | Argument::Integer(_) | Argument::Text(_) => None,
+            Argument::Float(_) | Argument::Integer(_) | Argument::Text(_) | Argument::Borrow(_) => {
+                None
+            }
         })
         .collect();
 
@@ -356,6 +370,7 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
                 Argument::Float(value) => Arg::Float(*value),
                 Argument::Integer(value) => Arg::Integer(*value),
                 Argument::Text(text) => Arg::Text(text),
+                Argument::Borrow(handle) => Arg::Borrow(*handle),
                 tensor => {
                     let held = held
                         .next()

@@ -155,11 +155,16 @@ impl registry::InterfaceBackend for RouteStats {
         match method {
             0 => {
                 let (name,): (String,) = evoserve::abi::decode(input)?;
-                let handle = handles.adopt(
-                    <dyn evoserve::objects::SeriesObject as evoserve::interface::Interface>::NAME,
-                    registry::ObjectEntry::Payload(Box::new(name)),
-                    registry::Access::Read,
-                );
+                // The series is the instance's until it ends.
+                let handle = handles
+                    .lend(
+                        <dyn evoserve::objects::SeriesObject as evoserve::interface::Interface>::NAME,
+                        registry::ObjectEntry::Payload(Box::new(name)),
+                        registry::Extent::whole(),
+                        registry::Access::Read,
+                        registry::Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 registry::ok_reply(&handle)
             }
             1 => {

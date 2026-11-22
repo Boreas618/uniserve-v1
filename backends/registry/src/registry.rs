@@ -1,6 +1,6 @@
 //! A thread's registry: the precompiled `evoserve-builtins` module and the deployment's module,
-//! executing through one unified wasm path over one `evoserve_core::Registry` and one
-//! `evoserve_core::Handles` table, in which each module's instance holds handles of its own.
+//! executing through one unified wasm path over one `evoserve_core::Registry`, each module's
+//! instance naming base objects only by the handles of its own `evoserve_core::Handles` table.
 
 use std::time::Instant as Clock;
 
@@ -24,10 +24,11 @@ const KERNEL: &str = "Kernel";
 /// The unified package registry of one host thread: `evoserve-builtins` layered underneath an
 /// optional deployment module in a single wasmtime `Store`.
 ///
-/// - Both modules' instances keep their handles in one [`Objects`] handle table
-///   (`evoserve_core::Handles`), each under a holder of its own: an instance reaches only the
-///   handles the base lent it, the ones it made, and the arguments another instance passed it for
-///   a call; the ambient services are every instance's.
+/// - Each module's instance has a handle table of its own in [`Objects`]
+///   (`evoserve_core::Handles`): it reaches only what the base lent it (the services, lent when it
+///   started, until it ends; what a call lends it, for the call), what it made, and the
+///   arguments another instance's call lends on to it for that call; a number means nothing
+///   outside the table of the instance that holds it.
 /// - Both modules register into one `evoserve_core::Registry<Entry>`, sealed immediately after
 ///   their `main` functions return (`Fault::Sealed`).
 /// - On a post-commit fault, [`Self::unregister`] removes the faulted registration so the key
@@ -107,21 +108,22 @@ impl Registry {
         &self.store.data().table
     }
 
-    /// The base objects and the handle table of both modules' instances.
+    /// The base objects and the handle tables of both modules' instances, as the module
+    /// instance whose code ran last.
     pub fn objects(&self) -> &Objects {
         &self.store.data().objects
     }
 
-    /// Mutable access to the base objects and the handle table, as the module instance whose
+    /// Mutable access to the base objects and the handle tables, as the module instance whose
     /// code ran last: the one a call returned from, whose outputs the base takes.
     pub fn objects_mut(&mut self) -> &mut Objects {
         &mut self.store.data_mut().objects
     }
 
-    /// Mutable access to the base objects and the handle table, as the module instance whose
-    /// implementation of `interface` covers `key`: what the base lends or adopts from here on is
-    /// that instance's, for the call of it the base makes next. Where nothing covers `key`, as
-    /// the instance whose code ran last (the call fails unresolved).
+    /// Mutable access to the base objects and the handle tables, as the module instance whose
+    /// implementation of `interface` covers `key`: what the base lends from here on is lent to
+    /// that instance, for the call of it the base makes next. Where nothing covers `key`, as the
+    /// instance whose code ran last (the call fails unresolved).
     pub fn objects_for(&mut self, interface: &str, key: &str) -> &mut Objects {
         let state = self.store.data_mut();
         if let Some(origin) = state
@@ -386,12 +388,12 @@ impl Registry {
         })
     }
 
-    /// Ends every handle lent for the completed call.
+    /// Ends every handle lent for the completed call, whichever instance it was lent to.
     pub fn end_call(&mut self) {
         self.store.data_mut().objects.end_call();
     }
 
-    /// Downgrades every owned handle of `interface` to `Access::Read`.
+    /// Ends every instance's right to write each handle of `interface` it holds until it ends.
     pub fn downgrade_owned(&mut self, interface: &'static str) {
         self.store.data_mut().objects.downgrade_owned(interface);
     }

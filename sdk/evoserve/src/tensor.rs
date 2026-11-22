@@ -468,6 +468,12 @@ mod tests {
                 other => Err(crate::Error::new(format!("unexpected call {other:?}"))),
             }
         }
+
+        fn startup(&mut self, interface: &str) -> Result<u32> {
+            // The device, the one service the tests reach, under a number no tensor has.
+            assert_eq!(interface, "Device");
+            Ok(u32::MAX)
+        }
     }
 
     #[test]
@@ -537,6 +543,11 @@ mod tests {
                     ("Device", 0) => output(&99u32),
                     other => Err(crate::Error::new(format!("unexpected call {other:?}"))),
                 }
+            }
+
+            fn startup(&mut self, interface: &str) -> Result<u32> {
+                assert_eq!(interface, "Device");
+                Ok(u32::MAX)
             }
         }
 

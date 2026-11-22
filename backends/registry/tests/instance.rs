@@ -15,11 +15,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use registry::{
-    Access, Argument, Budget, Error, Fault, Handle, Handles, Instance, InterfaceBackend, Module,
-    ObjectEntry, Objects, Registry, Span, module_extra_borrows, ok_reply, tensor_extra_borrows,
-};
-use serde::Deserialize;
 use evoserve::abi::{dtype_code, dtype_of};
 use evoserve::context::Context;
 use evoserve::interface::Interface;
@@ -36,6 +31,12 @@ use evoserve::schedule::{Budget as StepBudget, Group, Queue, Schedule as _};
 use evoserve::tensor::DType;
 use evoserve::tier::Key;
 use evoserve::time::Instant;
+use registry::{
+    Access, Argument, Budget, Error, Extent, Fault, Handle, Handles, Instance, InterfaceBackend,
+    Module, ObjectEntry, Objects, Registry, Span, Term, module_extra_borrows, ok_reply,
+    tensor_extra_borrows,
+};
+use serde::Deserialize;
 
 fn build_package_wasm(manifest_path: Option<&str>, package: &str, bin_name: &str) -> Vec<u8> {
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
@@ -203,14 +204,18 @@ impl InterfaceBackend for TestCheckpoint {
             2 => {
                 let (_name, _axis, _split): (String, u32, Split) = evoserve::abi::decode(input)?;
                 // Weights are adopted READ-ONLY and match Toy's declared shape `[8]` Bf16!
-                let handle = handles.adopt(
-                    Objects::TENSOR_INTERFACE,
-                    ObjectEntry::Payload(Box::new(Shaped::contiguous(
-                        vec![8u64],
-                        dtype_code(DType::Bf16),
-                    ))),
-                    Access::Read,
-                );
+                let handle = handles
+                    .lend(
+                        Objects::TENSOR_INTERFACE,
+                        ObjectEntry::Payload(Box::new(Shaped::contiguous(
+                            vec![8u64],
+                            dtype_code(DType::Bf16),
+                        ))),
+                        Extent::whole(),
+                        Access::Read,
+                        Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             // shape(&self, name: &str) -> Option<Vec<u64>>
@@ -274,7 +279,15 @@ impl InterfaceBackend for TestTensor {
                 t.offset = old.offset;
                 t.bytes = old.bytes;
                 let derived = handles
-                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .info(handle)
+                    .and_then(|info| {
+                        handles.derive(
+                            handle,
+                            ObjectEntry::Payload(Box::new(t)),
+                            info.extent,
+                            info.access,
+                        )
+                    })
                     .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
@@ -288,7 +301,15 @@ impl InterfaceBackend for TestTensor {
                     .saturating_add(start.saturating_mul(t.strides[axis]));
                 t.shape[axis] = len;
                 let derived = handles
-                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .info(handle)
+                    .and_then(|info| {
+                        handles.derive(
+                            handle,
+                            ObjectEntry::Payload(Box::new(t)),
+                            info.extent,
+                            info.access,
+                        )
+                    })
                     .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
@@ -326,7 +347,15 @@ impl InterfaceBackend for TestTensor {
                 t.shape.swap(d0 as usize, d1 as usize);
                 t.strides.swap(d0 as usize, d1 as usize);
                 let derived = handles
-                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .info(handle)
+                    .and_then(|info| {
+                        handles.derive(
+                            handle,
+                            ObjectEntry::Payload(Box::new(t)),
+                            info.extent,
+                            info.access,
+                        )
+                    })
                     .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
@@ -344,7 +373,15 @@ impl InterfaceBackend for TestTensor {
                     bytes: old.bytes,
                 };
                 let derived = handles
-                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .info(handle)
+                    .and_then(|info| {
+                        handles.derive(
+                            handle,
+                            ObjectEntry::Payload(Box::new(t)),
+                            info.extent,
+                            info.access,
+                        )
+                    })
                     .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
@@ -367,7 +404,15 @@ impl InterfaceBackend for TestTensor {
                     bytes: old.bytes,
                 };
                 let derived = handles
-                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .info(handle)
+                    .and_then(|info| {
+                        handles.derive(
+                            handle,
+                            ObjectEntry::Payload(Box::new(t)),
+                            info.extent,
+                            info.access,
+                        )
+                    })
                     .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
@@ -377,7 +422,15 @@ impl InterfaceBackend for TestTensor {
                 let mut t = get(handles, handle)?;
                 t.dtype = new_dtype;
                 let derived = handles
-                    .derive(handle, ObjectEntry::Payload(Box::new(t)))
+                    .info(handle)
+                    .and_then(|info| {
+                        handles.derive(
+                            handle,
+                            ObjectEntry::Payload(Box::new(t)),
+                            info.extent,
+                            info.access,
+                        )
+                    })
                     .map_err(|f| evoserve::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
             }
@@ -412,11 +465,15 @@ impl InterfaceBackend for TestDevice {
             // tensor_temporary / tensor_new
             0 | 1 => {
                 let (shape, dtype): (Vec<u64>, u32) = evoserve::abi::decode(input)?;
-                let handle = handles.adopt(
-                    Objects::TENSOR_INTERFACE,
-                    ObjectEntry::Payload(Box::new(Shaped::contiguous(shape, dtype))),
-                    Access::Write,
-                );
+                let handle = handles
+                    .lend(
+                        Objects::TENSOR_INTERFACE,
+                        ObjectEntry::Payload(Box::new(Shaped::contiguous(shape, dtype))),
+                        Extent::whole(),
+                        Access::Write,
+                        Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             // tensor_host(shape, dtype, bytes)
@@ -425,11 +482,15 @@ impl InterfaceBackend for TestDevice {
                     evoserve::abi::decode(input)?;
                 let mut t = Shaped::contiguous(shape, dtype_val);
                 t.bytes = bytes;
-                let handle = handles.adopt(
-                    Objects::TENSOR_INTERFACE,
-                    ObjectEntry::Payload(Box::new(t)),
-                    Access::Write,
-                );
+                let handle = handles
+                    .lend(
+                        Objects::TENSOR_INTERFACE,
+                        ObjectEntry::Payload(Box::new(t)),
+                        Extent::whole(),
+                        Access::Write,
+                        Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             // compile_module(source: &[u8]) -> Result<u32>
@@ -443,11 +504,15 @@ impl InterfaceBackend for TestDevice {
                         module
                     }
                 };
-                let compiled = handles.adopt(
-                    <dyn ModuleObject as Interface>::NAME,
-                    ObjectEntry::Payload(Box::new(label)),
-                    Access::Read,
-                );
+                let compiled = handles
+                    .lend(
+                        <dyn ModuleObject as Interface>::NAME,
+                        ObjectEntry::Payload(Box::new(label)),
+                        Extent::whole(),
+                        Access::Read,
+                        Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 ok_reply(&compiled)
             }
             // expert_order
@@ -557,27 +622,40 @@ impl QueueObject for TestQueue {
     }
 }
 
-/// The checkpoint a model opens from: the store's ambient `Checkpoint` (handle 0), which every
-/// module instance of the store reads.
-const CHECKPOINT: Handle = 0;
-
-fn model_objects(launched: Arc<Mutex<Vec<String>>>) -> (Objects, Handle) {
+fn model_objects(launched: Arc<Mutex<Vec<String>>>) -> Objects {
     model_objects_with(launched, TestCheckpoint::default())
 }
 
+/// The objects of a model's store: the checkpoint, lent to the model for the call that opens it
+/// ([`lend_checkpoint`]); tensors and modules; the device and the request records, which every
+/// instance is lent when it starts.
 fn model_objects_with(
     launched: Arc<Mutex<Vec<String>>>,
     checkpoint_backend: TestCheckpoint,
-) -> (Objects, Handle) {
+) -> Objects {
     let mut objects = Objects::new();
-    objects.register_backend_service(checkpoint_backend, Access::Read);
+    objects.register_backend(checkpoint_backend);
     objects.register_backend(TestTensor {
         launched: Arc::clone(&launched),
     });
     objects.register_backend_service(TestDevice::default(), Access::Write);
     objects.register_backend(TestModule { launched });
     objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
-    (objects, CHECKPOINT)
+    objects
+}
+
+/// Lends the toy model's instance the checkpoint for the call that opens it.
+fn lend_checkpoint(registry: &mut Registry) -> Handle {
+    registry
+        .objects_for("Model", "ToyForCausalLM")
+        .lend_payload(
+            <dyn CheckpointObject as Interface>::NAME,
+            (),
+            Extent::whole(),
+            Access::Read,
+            Term::Call,
+        )
+        .expect("the model's table has room")
 }
 
 /// A failed call of a schedule through its stub: the registry's error, or the stub's refusal of
@@ -654,7 +732,8 @@ const BUDGET: Budget = Budget {
 
 const WHOLE: DeviceMesh = DeviceMesh::WHOLE;
 
-fn open(registry: &mut Registry, checkpoint: Handle) -> u64 {
+fn open(registry: &mut Registry) -> u64 {
+    let checkpoint = lend_checkpoint(registry);
     let model = registry
         .call("Model", "ToyForCausalLM", 0, &(checkpoint, WHOLE))
         .expect("the model opens");
@@ -682,8 +761,11 @@ fn forward(
                 .lend_payload(
                     Objects::TENSOR_INTERFACE,
                     Shaped::contiguous(vec![4u64, 8], f32),
+                    Extent::whole(),
                     Access::Read,
-                ),
+                    Term::Call,
+                )
+                .expect("the instance's table has room"),
         );
     }
     let present = registry
@@ -691,8 +773,11 @@ fn forward(
         .lend_payload(
             Objects::TENSOR_INTERFACE,
             Shaped::contiguous(vec![4u64, 8], f32),
+            Extent::whole(),
             Access::Write,
-        );
+            Term::Call,
+        )
+        .expect("the instance's table has room");
     launched.lock().expect("the log").clear();
 
     type Output = (
@@ -729,7 +814,7 @@ fn forward(
 
 #[test]
 fn main_registers_every_implementation_at_its_key() {
-    let (objects, _) = model_objects(Arc::default());
+    let objects = model_objects(Arc::default());
     let instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
     let table = instance.table();
 
@@ -752,7 +837,7 @@ fn main_registers_every_implementation_at_its_key() {
 
 #[test]
 fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
-    let (objects, checkpoint) = model_objects(Arc::default());
+    let objects = model_objects(Arc::default());
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&module()),
@@ -760,7 +845,7 @@ fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
         BUDGET,
     )
     .expect("instantiates");
-    let model = open(&mut registry, checkpoint);
+    let model = open(&mut registry);
 
     let contexts: Vec<(String, Context)> = registry
         .call("Model", "ToyForCausalLM", 1, &model)
@@ -784,7 +869,7 @@ fn a_model_opens_declares_its_contexts_and_says_what_runs_next() {
 #[test]
 fn an_operator_call_resolves_its_kernel_by_the_longest_prefix_without_host_operator_dispatch() {
     let launched = Arc::default();
-    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&module()),
@@ -792,7 +877,7 @@ fn an_operator_call_resolves_its_kernel_by_the_longest_prefix_without_host_opera
         BUDGET,
     )
     .expect("instantiates");
-    let model = open(&mut registry, checkpoint);
+    let model = open(&mut registry);
 
     // `Double` is defined strictly inside `registry-deployment` (zero lines in `crates/`),
     // and `Add`, `Cat`, `Sample`, and `Load` all execute via `evoserve-builtins` wasm kernels!
@@ -819,7 +904,7 @@ fn an_operator_call_resolves_its_kernel_by_the_longest_prefix_without_host_opera
 #[test]
 fn a_kernel_computes_a_call_from_its_argument_list() {
     let launched = Arc::default();
-    let (objects, _) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&module()),
@@ -840,16 +925,26 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
         ("double/fast", &["copy_from", "copy_from"][..]),
     ] {
         launched.lock().expect("the log").clear();
-        let x = registry.objects_for("Kernel", key).lend_payload(
-            Objects::TENSOR_INTERFACE,
-            Shaped::contiguous(vec![4u64, 8], f32),
-            Access::Read,
-        );
-        let out = registry.objects_for("Kernel", key).lend_payload(
-            Objects::TENSOR_INTERFACE,
-            Shaped::contiguous(vec![4u64, 8], f32),
-            Access::Write,
-        );
+        let x = registry
+            .objects_for("Kernel", key)
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(vec![4u64, 8], f32),
+                Extent::whole(),
+                Access::Read,
+                Term::Call,
+            )
+            .expect("the instance's table has room");
+        let out = registry
+            .objects_for("Kernel", key)
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(vec![4u64, 8], f32),
+                Extent::whole(),
+                Access::Write,
+                Term::Call,
+            )
+            .expect("the instance's table has room");
 
         let made: Vec<u32> = registry
             .call(
@@ -866,14 +961,15 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
     }
 }
 
-/// Each module instance has handles of its own. Lent to the deployment's model, a forward's
-/// tensors compute it, the built-in packages' kernel its `double` calls included, over the
-/// arguments passed to it; lent to the built-in packages' instance instead, the same tensors
-/// name nothing for the model, which faults reaching them.
+/// Each module instance has a handle table of its own. Lent to the deployment's model, a
+/// forward's tensors compute it, the built-in packages' kernel its `double` calls included, over
+/// the arguments passed to it; lent to the built-in packages' instance instead, under numbers
+/// the model's table does not name, the same tensors are nothing the model reaches, and its
+/// forward faults naming them.
 #[test]
-fn a_handle_lent_to_another_module_instance_is_no_handle() {
+fn a_handle_lent_to_another_module_instance_names_nothing_for_this_one() {
     let launched = Arc::default();
-    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&module()),
@@ -881,7 +977,7 @@ fn a_handle_lent_to_another_module_instance_is_no_handle() {
         BUDGET,
     )
     .expect("instantiates");
-    let model = open(&mut registry, checkpoint);
+    let model = open(&mut registry);
 
     let computed = forward(&mut registry, &launched, model, "forward")
         .expect("the tensors lent to the model's instance compute its forward");
@@ -894,14 +990,34 @@ fn a_handle_lent_to_another_module_instance_is_no_handle() {
 
     let f32 = dtype_code(DType::F32);
     let mut lend = |access| {
-        registry.objects_for("Kernel", "scaled_add").lend_payload(
-            Objects::TENSOR_INTERFACE,
-            Shaped::contiguous(vec![4u64, 8], f32),
-            access,
-        )
+        registry
+            .objects_for("Kernel", "scaled_add")
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(vec![4u64, 8], f32),
+                Extent::whole(),
+                access,
+                Term::Call,
+            )
+            .expect("the instance's table has room")
     };
-    let elsewhere: Vec<Handle> = (0..9).map(|_| lend(Access::Read)).collect();
-    let present = lend(Access::Write);
+    let reads: Vec<Handle> = (0..64).map(|_| lend(Access::Read)).collect();
+    let writes: Vec<Handle> = (0..64).map(|_| lend(Access::Write)).collect();
+
+    // A number means what the table of the instance that uses it names, so the same number may
+    // name an object of the model's own; the case passes the model numbers its table does not
+    // name, which past the model's own handles every number is.
+    let model_table = registry.objects_for("Model", "ToyForCausalLM").handles();
+    let unnamed = |handles: &[Handle]| -> Vec<Handle> {
+        handles
+            .iter()
+            .copied()
+            .filter(|handle| model_table.info(*handle).is_err())
+            .collect()
+    };
+    let elsewhere = unnamed(&reads);
+    let present = unnamed(&writes)[0];
+    assert!(elsewhere.len() >= 9, "{elsewhere:?}");
     type Output = (
         Option<u32>,
         Option<u32>,
@@ -933,10 +1049,10 @@ fn a_handle_lent_to_another_module_instance_is_no_handle() {
     );
     registry.objects_mut().end_call();
     match refused {
-        Err(Error::Fault(Fault::NoHandle(handle))) => {
+        Err(Error::Fault(Fault::NoHandle(handle) | Fault::Stale(handle))) => {
             assert!(elsewhere.contains(&handle) || handle == present, "{handle}");
         }
-        other => panic!("expected Fault::NoHandle, got {other:?}"),
+        other => panic!("expected Fault::NoHandle or Fault::Stale, got {other:?}"),
     }
 }
 
@@ -944,7 +1060,7 @@ fn a_handle_lent_to_another_module_instance_is_no_handle() {
 fn writing_a_weight_or_past_produces_fault_read_only() {
     for fn_name in ["write_weight", "write_past"] {
         let launched = Arc::default();
-        let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+        let objects = model_objects(Arc::clone(&launched));
         let mut registry = Registry::with_builtins(
             registry::tree_builtins().expect("the built-in packages build"),
             Some(&module()),
@@ -952,7 +1068,7 @@ fn writing_a_weight_or_past_produces_fault_read_only() {
             BUDGET,
         )
         .expect("instantiates");
-        let model = open(&mut registry, checkpoint);
+        let model = open(&mut registry);
 
         let err = forward(&mut registry, &launched, model, fn_name)
             .expect_err("read-only write must fault");
@@ -966,7 +1082,7 @@ fn writing_a_weight_or_past_produces_fault_read_only() {
 #[test]
 fn registering_after_main_produces_fault_sealed() {
     let launched = Arc::default();
-    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&module()),
@@ -974,7 +1090,7 @@ fn registering_after_main_produces_fault_sealed() {
         BUDGET,
     )
     .expect("instantiates");
-    let model = open(&mut registry, checkpoint);
+    let model = open(&mut registry);
 
     let err = forward(&mut registry, &launched, model, "register_late")
         .expect_err("late register must fault");
@@ -1022,7 +1138,7 @@ fn launch_inside_schedule_pick_faults_with_wrong_interface_or_no_handle() {
 #[test]
 fn a_trap_ends_the_instance_with_the_packages_panic() {
     let launched = Arc::default();
-    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&module()),
@@ -1030,13 +1146,14 @@ fn a_trap_ends_the_instance_with_the_packages_panic() {
         BUDGET,
     )
     .expect("instantiates");
-    let model = open(&mut registry, checkpoint);
+    let model = open(&mut registry);
 
     let error = forward(&mut registry, &launched, model, "trap").expect_err("the forward traps");
     let Error::Ended(reason) = &error else {
         panic!("a trap ends the instance: {error}");
     };
     assert!(reason.contains("traps on purpose"), "{reason}");
+    let checkpoint = lend_checkpoint(&mut registry);
     assert!(matches!(
         registry.call::<_, u64>("Model", "ToyForCausalLM", 0, &(checkpoint, WHOLE)),
         Err(Error::Ended(_))
@@ -1046,7 +1163,7 @@ fn a_trap_ends_the_instance_with_the_packages_panic() {
 #[test]
 fn a_call_past_its_fuel_faults_with_out_of_fuel() {
     let launched = Arc::default();
-    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&module()),
@@ -1054,7 +1171,7 @@ fn a_call_past_its_fuel_faults_with_out_of_fuel() {
         BUDGET,
     )
     .expect("instantiates");
-    let model = open(&mut registry, checkpoint);
+    let model = open(&mut registry);
 
     let error = forward(&mut registry, &launched, model, "spin").expect_err("spins past fuel");
     assert_eq!(error, Error::Fault(Fault::OutOfFuel));
@@ -1081,7 +1198,7 @@ fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
 
     // 2. Wall-clock epoch deadline triggers even when fuel is huge (W1)
     let launched = Arc::default();
-    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let epoch_budget = Budget {
         fuel: u64::MAX / 2,
         memory: 128 << 20,
@@ -1094,7 +1211,7 @@ fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
         epoch_budget,
     )
     .expect("instantiates");
-    let model = open(&mut registry, checkpoint);
+    let model = open(&mut registry);
     let started = std::time::Instant::now();
     let error = forward(&mut registry, &launched, model, "spin").expect_err("epoch timeout");
     let elapsed = started.elapsed();
@@ -1150,7 +1267,7 @@ fn deployment_covers_evoserve_builtins_and_unregister_restores_arrival() {
 #[test]
 fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     let launched = Arc::default();
-    let (objects, _checkpoint) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&mock_module()),
@@ -1166,17 +1283,22 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
         .expect("Tier::host holds");
     assert!(!holds_host_before);
 
-    let block_in = registry.objects_for("Tier", "host").lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped {
-            shape: vec![4],
-            strides: vec![1],
-            offset: 0,
-            dtype: dtype_code(DType::U8),
-            bytes: vec![1, 2, 3, 4],
-        },
-        Access::Read,
-    );
+    let block_in = registry
+        .objects_for("Tier", "host")
+        .lend_payload(
+            Objects::TENSOR_INTERFACE,
+            Shaped {
+                shape: vec![4],
+                strides: vec![1],
+                offset: 0,
+                dtype: dtype_code(DType::U8),
+                bytes: vec![1, 2, 3, 4],
+            },
+            Extent::whole(),
+            Access::Read,
+            Term::Call,
+        )
+        .expect("the instance's table has room");
     let (): () = registry
         .call("Tier", "host", 2, &(key, block_in))
         .expect("Tier::host put");
@@ -1185,11 +1307,16 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
         .expect("Tier::host holds after put");
     assert!(holds_host_after);
 
-    let block_out = registry.objects_for("Tier", "host").lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![4], dtype_code(DType::U8)),
-        Access::Write,
-    );
+    let block_out = registry
+        .objects_for("Tier", "host")
+        .lend_payload(
+            Objects::TENSOR_INTERFACE,
+            Shaped::contiguous(vec![4], dtype_code(DType::U8)),
+            Extent::whole(),
+            Access::Write,
+            Term::Call,
+        )
+        .expect("the instance's table has room");
     let (): () = registry
         .call("Tier", "host", 1, &(key, block_out))
         .expect("Tier::host get");
@@ -1201,11 +1328,16 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
         .expect("Tier::mock holds");
     assert!(holds_mock);
     launched.lock().expect("log").clear();
-    let mock_block = registry.objects_for("Tier", "mock").lend_payload(
-        Objects::TENSOR_INTERFACE,
-        Shaped::contiguous(vec![4], dtype_code(DType::F32)),
-        Access::Write,
-    );
+    let mock_block = registry
+        .objects_for("Tier", "mock")
+        .lend_payload(
+            Objects::TENSOR_INTERFACE,
+            Shaped::contiguous(vec![4], dtype_code(DType::F32)),
+            Extent::whole(),
+            Access::Write,
+            Term::Call,
+        )
+        .expect("the instance's table has room");
     let (): () = registry
         .call("Tier", "mock", 1, &(Key([0xCD; 32]), mock_block))
         .expect("Tier::mock get");
@@ -1221,21 +1353,33 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     // The base lends a call's tensors to the module instance whose kernel serves it.
     let sample_arguments = |registry: &mut Registry| {
         let objects = registry.objects_for("Kernel", "sample");
-        let logits = objects.lend_payload(
-            Objects::TENSOR_INTERFACE,
-            Shaped::contiguous(vec![2, 16], dtype_code(DType::F32)),
-            Access::Read,
-        );
-        let params = objects.lend_payload(
-            Objects::TENSOR_INTERFACE,
-            Shaped::contiguous(vec![2, 8], dtype_code(DType::F32)),
-            Access::Read,
-        );
-        let tokens_out = objects.lend_payload(
-            Objects::TENSOR_INTERFACE,
-            Shaped::contiguous(vec![2], dtype_code(DType::U32)),
-            Access::Write,
-        );
+        let logits = objects
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(vec![2, 16], dtype_code(DType::F32)),
+                Extent::whole(),
+                Access::Read,
+                Term::Call,
+            )
+            .expect("the instance's table has room");
+        let params = objects
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(vec![2, 8], dtype_code(DType::F32)),
+                Extent::whole(),
+                Access::Read,
+                Term::Call,
+            )
+            .expect("the instance's table has room");
+        let tokens_out = objects
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(vec![2], dtype_code(DType::U32)),
+                Extent::whole(),
+                Access::Write,
+                Term::Call,
+            )
+            .expect("the instance's table has room");
         vec![
             Argument::Read(logits),
             Argument::Read(params),
@@ -1251,12 +1395,16 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     registry.objects_mut().end_call();
 
     // The key resolves to the built-in kernel now: the deployment's instance was lent the
-    // tensors of the call before, which the built-in packages' instance does not reach.
+    // tensors of the call before, for that call, and the built-in packages' instance reaches
+    // nothing by their numbers.
     assert!(registry.unregister("Kernel", "sample"));
     launched.lock().expect("log").clear();
     let refused = registry.call::<_, Vec<u32>>("Kernel", "sample", 1, &arguments);
     assert!(
-        matches!(refused, Err(Error::Fault(Fault::NoHandle(_)))),
+        matches!(
+            refused,
+            Err(Error::Fault(Fault::NoHandle(_) | Fault::Stale(_)))
+        ),
         "{refused:?}"
     );
     registry.objects_mut().end_call();
@@ -1276,11 +1424,15 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
     let accept_arguments = |registry: &mut Registry| {
         let objects = registry.objects_for("Kernel", "accept");
         let mut lend = |shape: Vec<u64>, dtype: DType, access: Access| {
-            objects.lend_payload(
-                Objects::TENSOR_INTERFACE,
-                Shaped::contiguous(shape, dtype_code(dtype)),
-                access,
-            )
+            objects
+                .lend_payload(
+                    Objects::TENSOR_INTERFACE,
+                    Shaped::contiguous(shape, dtype_code(dtype)),
+                    Extent::whole(),
+                    access,
+                    Term::Call,
+                )
+                .expect("the instance's table has room")
         };
         vec![
             Argument::Read(lend(vec![8], DType::U32, Access::Read)),
@@ -1329,7 +1481,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
 #[test]
 fn every_call_through_the_core_closes_a_span() {
     let launched = Arc::default();
-    let (objects, checkpoint) = model_objects(Arc::clone(&launched));
+    let objects = model_objects(Arc::clone(&launched));
     let mut registry = Registry::with_builtins(
         registry::tree_builtins().expect("the built-in packages build"),
         Some(&module()),
@@ -1341,7 +1493,7 @@ fn every_call_through_the_core_closes_a_span() {
     let observed = Arc::clone(&spans);
     registry.observe(move |span| observed.lock().expect("spans").push(span.clone()));
 
-    let model = open(&mut registry, checkpoint);
+    let model = open(&mut registry);
     forward(&mut registry, &launched, model, "fast").expect("the forward runs");
 
     let spans = spans.lock().expect("spans");

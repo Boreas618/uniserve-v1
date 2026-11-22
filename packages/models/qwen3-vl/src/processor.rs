@@ -833,6 +833,11 @@ mod tests {
             let mut probe: Box<dyn evoserve::objects::MediaObject> = Box::new(Probe);
             <dyn evoserve::objects::MediaObject as Interface>::dispatch(&mut *probe, method, input)
         }
+
+        fn startup(&mut self, interface: &str) -> SdkResult<u32> {
+            assert_eq!(interface, "Media");
+            Ok(1)
+        }
     }
 
     /// A ChatML template writing Qwen's image markup for an image part.

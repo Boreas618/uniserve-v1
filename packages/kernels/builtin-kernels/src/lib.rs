@@ -685,6 +685,14 @@ mod tests {
                     other => Err(Error::new(format!("unexpected interface {other}"))),
                 }
             }
+
+            fn startup(&mut self, interface: &str) -> Result<u32> {
+                // The device is the one service the kernels reach; tensors are numbered from 1.
+                match interface {
+                    "Device" => Ok(u32::MAX),
+                    other => Err(Error::new(format!("unexpected service {other}"))),
+                }
+            }
         }
 
         let log = Arc::new(Mutex::new(Log::default()));

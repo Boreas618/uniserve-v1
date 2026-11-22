@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use nn::family::{ExpertOrder, ExpertShape};
 use registry::{
-    Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
-    check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply, reply,
+    Access, Argument, Extent, Fault, Handle, Handles, InterfaceBackend, Koid, ObjectEntry, Objects,
+    Term, check_operator_arguments, decode_borrowed, koid, module_extra_borrows, ok_reply, reply,
     tensor_extra_borrows,
 };
 use service::lock;
@@ -227,29 +227,84 @@ fn meta_ref(handles: &Handles<ObjectEntry>, handle: Handle) -> Result<&MetaTenso
         .ok_or_else(|| format!("no tensor is named {handle}"))
 }
 
+/// The bytes of the storage a meta tensor would view that it reaches.
+fn meta_extent(tensor: &MetaTensor) -> Extent {
+    super::extent(tensor.offset, &tensor.shape, &tensor.strides, tensor.dtype)
+}
+
+/// Lends the instance a meta tensor with `access` until `term` ends; a full table lends nothing
+/// (the handle `0`, which names nothing).
+fn lend_meta_tensor(
+    handles: &mut Handles<ObjectEntry>,
+    tensor: MetaTensor,
+    access: Access,
+    term: Term,
+) -> Handle {
+    let extent = meta_extent(&tensor);
+    handles
+        .lend(
+            Objects::TENSOR_INTERFACE,
+            ObjectEntry::Payload(Box::new(tensor)),
+            extent,
+            access,
+            term,
+        )
+        .unwrap_or(0)
+}
+
 fn adopt_meta(handles: &mut Handles<ObjectEntry>, tensor: MetaTensor, access: Access) -> Handle {
-    handles.adopt(
-        Objects::TENSOR_INTERFACE,
-        ObjectEntry::Payload(Box::new(tensor)),
-        access,
-    )
+    lend_meta_tensor(handles, tensor, access, Term::Mount)
 }
 
 fn lend_meta(handles: &mut Handles<ObjectEntry>, tensor: MetaTensor, access: Access) -> Handle {
-    handles.lend(
-        Objects::TENSOR_INTERFACE,
-        ObjectEntry::Payload(Box::new(tensor)),
-        access,
-    )
+    lend_meta_tensor(handles, tensor, access, Term::Call)
 }
 
+/// Names a view of `source`'s meta tensor: within the bytes `source` names, with its access and
+/// term (`Handles::derive`).
 fn derive_meta(
     handles: &mut Handles<ObjectEntry>,
     source: Handle,
     tensor: MetaTensor,
 ) -> Result<Handle, String> {
+    let access = handles
+        .info(source)
+        .map_err(|fault| fault.to_string())?
+        .access;
+    let extent = meta_extent(&tensor);
     handles
-        .derive(source, ObjectEntry::Payload(Box::new(tensor)))
+        .derive(
+            source,
+            ObjectEntry::Payload(Box::new(tensor)),
+            extent,
+            access,
+        )
+        .map_err(|fault| fault.to_string())
+}
+
+/// Names `source`'s meta tensor reshaped: a view of a contiguous source ([`derive_meta`]), and a
+/// tensor of its own for a strided one, which a device copies to reshape, with the source's
+/// access and term.
+fn reshape_meta(
+    handles: &mut Handles<ObjectEntry>,
+    source: Handle,
+    tensor: MetaTensor,
+) -> Result<Handle, String> {
+    let contiguous =
+        meta_ref(handles, source)?.strides == contiguous_strides(&meta_ref(handles, source)?.shape);
+    if contiguous {
+        return derive_meta(handles, source, tensor);
+    }
+    let info = handles.info(source).map_err(|fault| fault.to_string())?;
+    let extent = meta_extent(&tensor);
+    handles
+        .lend(
+            info.interface,
+            ObjectEntry::Payload(Box::new(tensor)),
+            extent,
+            info.access,
+            info.term,
+        )
         .map_err(|fault| fault.to_string())
 }
 
@@ -286,9 +341,10 @@ pub(crate) struct ShapeHost {
     opening: bool,
     open_tensors: u32,
     order: ExpertOrder,
-    /// The present half of each context lent to the call in progress, its name, and the fields
-    /// each of its layers keeps when the model declared the context overwritten.
-    contexts: Vec<(u32, String, Vec<StateField>)>,
+    /// The identity of the present half of each context lent to the call in progress (the same
+    /// in every instance whose handle names it), its name, and the fields each of its layers
+    /// keeps when the model declared the context overwritten.
+    contexts: Vec<(Koid, String, Vec<StateField>)>,
     record: Option<Record>,
 }
 
@@ -347,12 +403,14 @@ impl ShapeHost {
     /// and `RequestStore` backends into [`Objects`]. Zero `OperatorBackend` is installed: every
     /// operator executes through registered wasm kernels.
     ///
-    /// The checkpoint is an ambient service (handle 0) of every module instance of the store, as
-    /// it is on the rank ([`super::TensorHost::into_objects`]).
+    /// The device is a service every module instance of the store is lent when it starts; the
+    /// checkpoint is lent to a model for the call that opens it, as it is on the rank
+    /// ([`super::TensorHost::into_objects`]).
     pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
         let host = Arc::new(Mutex::new(self));
         let mut objects = Objects::new();
-        objects.register_backend_service(ShapeCheckpointBackend(Arc::clone(&host)), Access::Read);
+        // The checkpoint is lent to a model for the call that opens it.
+        objects.register_backend(ShapeCheckpointBackend(Arc::clone(&host)));
         objects.register_backend(ShapeTensorBackend(Arc::clone(&host)));
         objects.register_backend_service(ShapeDeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ShapeModuleBackend);
@@ -528,15 +586,20 @@ impl ShapeHost {
             MetaTensor::contiguous(vec![0], DType::U8),
             Access::Write,
         );
-        self.contexts.push((present, name.to_owned(), fields));
+        if let Some(identity) = koid(handles, present) {
+            self.contexts.push((identity, name.to_owned(), fields));
+        }
         (past, present)
     }
 
-    fn context(&self, present: u32) -> Option<String> {
-        self.contexts
-            .iter()
-            .find(|(handle, ..)| *handle == present)
-            .map(|(_, name, _)| name.clone())
+    /// The context lent to the call in progress whose present half `present` names.
+    fn context_of(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        present: u32,
+    ) -> Option<&(Koid, String, Vec<StateField>)> {
+        let identity = koid(handles, present)?;
+        self.contexts.iter().find(|(lent, ..)| *lent == identity)
     }
 
     /// Field `name` of the overwritten context whose present half is `present`, lent for the
@@ -549,9 +612,7 @@ impl ShapeHost {
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
         let (_, context, fields) = self
-            .contexts
-            .iter()
-            .find(|(handle, ..)| *handle == present)
+            .context_of(handles, present)
             .ok_or_else(|| format!("tensor {present} is the half of no context"))?;
         let field = fields
             .iter()
@@ -586,9 +647,7 @@ impl ShapeHost {
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
         let (_, context, fields) = self
-            .contexts
-            .iter()
-            .find(|(handle, ..)| *handle == present)
+            .context_of(handles, present)
             .ok_or_else(|| format!("tensor {present} is the half of no context"))?;
         let field = fields
             .iter()
@@ -705,8 +764,8 @@ impl ShapeHost {
         from: u32,
     ) -> Result<(), String> {
         let src = meta_ref(handles, from)?.clone();
-        if let Some(context) = self.context(to) {
-            self.rows.insert(context, (src.shape, src.dtype));
+        if let Some((_, context, _)) = self.context_of(handles, to) {
+            self.rows.insert(context.clone(), (src.shape, src.dtype));
             return Ok(());
         }
         // Regular tensor copy (used by `ToDevice`, `InvFreq`, `Cat`, `Concat`, `SliceSet`): the
@@ -752,7 +811,7 @@ impl ShapeHost {
         let shape: Vec<usize> = shape.iter().map(|&extent| extent as usize).collect();
         let viewed = meta_ref(handles, tensor)?.reshape(shape)?;
         let key = self.sources.get(&tensor).cloned();
-        let handle = derive_meta(handles, tensor, viewed)?;
+        let handle = reshape_meta(handles, tensor, viewed)?;
         if let Some(key) = key {
             self.sources.insert(handle, key);
         }
@@ -1124,11 +1183,15 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 }))
             }
             3 => {
-                let handle = handles.adopt(
-                    Objects::MODULE_INTERFACE,
-                    ObjectEntry::Payload(Box::new(())),
-                    Access::Read,
-                );
+                let handle = handles
+                    .lend(
+                        Objects::MODULE_INTERFACE,
+                        ObjectEntry::Payload(Box::new(())),
+                        Extent::whole(),
+                        Access::Read,
+                        Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             4 => {
