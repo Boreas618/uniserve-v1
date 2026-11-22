@@ -4,8 +4,8 @@
 # c64-whole c64-split c256-whole c256-split).
 #
 # Every point serves Qwen3.6-35B-A3B over an expert union of two members through `evoserve serve`
-# of its package (packages/whole runs every step whole, packages/split is the built-in runner as it
-# ships) and drives the profile's fixed load with `evoserve-eval`, one server and one harness at a
+# of its package (packages/whole runs every step whole, packages/split cuts each decode of 32 rows
+# or more in two) and drives the profile's fixed load with `evoserve-eval`, one server and one harness at a
 # time. The script builds both executables from this tree first, writes the prompts, resolves every
 # point's plan into the run's directory before the first point starts, then runs the points
 # serially into artifacts/microbatches/runs/<UTC time>/<point>/; each point's server is stopped
