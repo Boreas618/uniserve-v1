@@ -72,6 +72,45 @@ use std::time::Duration;
 /// What a thread that finds a lock poisoned states as it panics too.
 const POISONED: &str = "a thread panicked while it held the lock";
 
+/// The threads [`fork_join`] runs at most: enough to keep a network file system's round trips
+/// overlapped, few enough to leave the host's cores to serving.
+pub const FORK_JOIN_THREADS: usize = 16;
+
+/// `work` applied to every item of `items`, on at most [`FORK_JOIN_THREADS`] scoped threads
+/// that each take the next item not yet taken (fork-join), the results in the items' order. A
+/// small batch runs on the calling thread alone. What a caller reads or writes many files with,
+/// each a round trip a network file system serves at its own latency.
+pub fn fork_join<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = FORK_JOIN_THREADS.min(items.len() / 4);
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    *lock(&results[index]) = Some(work(item));
+                }
+            });
+        }
+    });
+    // A panic of `work` ended the scope above with it, so every item was worked.
+    #[expect(
+        clippy::expect_used,
+        reason = "the scope propagates a worker's panic, so every slot holds its result"
+    )]
+    results
+        .into_iter()
+        .map(|slot| lock(&slot).take().expect("every item was worked"))
+        .collect()
+}
+
 /// Locks `mutex`.
 ///
 /// Every build profile sets `panic = "abort"`, so a holder's panic ends the

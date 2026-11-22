@@ -6,7 +6,7 @@
 //! sources. A module's source and its digest hold none of them, so a file nothing builds from
 //! neither enlarges the copy every node builds in nor changes the module.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -37,7 +37,25 @@ struct Rules {
 }
 
 /// The files of the package whose manifest lies in `root`, by their paths relative to it, with
-/// their contents: the files cargo packages of it (`cargo package --list`).
+/// their contents ([`package_paths`]).
+///
+/// # Errors
+///
+/// As [`package_paths`], or a file that cannot be read.
+pub(super) fn package_files(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    package_paths(root)?
+        .into_iter()
+        .map(|path| {
+            let file = root.join(&path);
+            let contents =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            Ok((path, contents))
+        })
+        .collect()
+}
+
+/// The files of the package whose manifest lies in `root`, by their paths relative to it: the
+/// files cargo packages of it (`cargo package --list`).
 ///
 /// - The package's `Cargo.toml` and `Cargo.lock` are always its source.
 /// - A directory beneath it that holds a manifest of its own is another package's, and a
@@ -57,9 +75,9 @@ struct Rules {
 ///
 /// # Errors
 ///
-/// Fails when a directory, a file, the manifest or an ignore file cannot be read, or a pattern
-/// is not a valid glob.
-pub(super) fn package_files(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> {
+/// Fails when a directory, the manifest or an ignore file cannot be read, or a pattern is not a
+/// valid glob.
+pub(super) fn package_paths(root: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
     let manifest = root.join(MANIFEST);
     let text = std::fs::read_to_string(&manifest)
         .with_context(|| format!("reading {}", manifest.display()))?;
@@ -83,7 +101,7 @@ pub(super) fn package_files(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec
         exclude,
     };
     let mut stack = above.unwrap_or_default();
-    let mut files = BTreeMap::new();
+    let mut files = BTreeSet::new();
     walk(&rules, root, &mut stack, &mut files)?;
     Ok(files)
 }
@@ -226,13 +244,13 @@ fn ignored(rules: &[Gitignore], path: &Path, is_dir: bool) -> bool {
     false
 }
 
-/// Adds the source files beneath `directory` to `files`, with `stack` the ignore files of the
+/// Adds the paths of the source files beneath `directory` to `files`, with `stack` the ignore files of the
 /// directories above it, shallowest first.
 fn walk(
     rules: &Rules,
     directory: &Path,
     stack: &mut Vec<Gitignore>,
-    files: &mut BTreeMap<PathBuf, Vec<u8>>,
+    files: &mut BTreeSet<PathBuf>,
 ) -> anyhow::Result<()> {
     let own = match rules.ignore_files {
         true => ignore_file(directory)?,
@@ -248,12 +266,12 @@ fn walk(
     walked
 }
 
-/// The body of [`walk`]: each entry of `directory`, a file read or a directory walked.
+/// The body of [`walk`]: each entry of `directory`, a file named or a directory walked.
 fn walk_entries(
     rules: &Rules,
     directory: &Path,
     stack: &mut Vec<Gitignore>,
-    files: &mut BTreeMap<PathBuf, Vec<u8>>,
+    files: &mut BTreeSet<PathBuf>,
 ) -> anyhow::Result<()> {
     let entries = std::fs::read_dir(directory)
         .with_context(|| format!("reading the package's {}", directory.display()))?;
@@ -282,9 +300,7 @@ fn walk_entries(
             walk(rules, &path, stack, files)?;
             continue;
         }
-        let contents =
-            std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        files.insert(relative.to_owned(), contents);
+        files.insert(relative.to_owned());
     }
     Ok(())
 }

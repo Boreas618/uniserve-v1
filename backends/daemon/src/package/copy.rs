@@ -25,7 +25,7 @@
 //! copy no daemon wrote, or one changed since, is never built from. A copy that does not verify
 //! when a daemon writes it again is replaced whole.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -49,7 +49,7 @@ const STAGING_PREFIX: &str = ".evoserve-tmp-";
 /// Fails when the copy cannot be written.
 pub(super) fn keep_source(
     package: &Package,
-    files: BTreeMap<PathBuf, Vec<u8>>,
+    files: BTreeMap<PathBuf, super::Content>,
 ) -> anyhow::Result<()> {
     let Some(module) = &package.config.package else {
         return Ok(());
@@ -57,11 +57,7 @@ pub(super) fn keep_source(
     if held(&module.digest, &package.source.directory)? {
         return Ok(());
     }
-    let files = files
-        .into_iter()
-        .map(|(path, contents)| (path.to_string_lossy().into_owned(), contents))
-        .collect();
-    write(&module.digest, &files)
+    write(&module.digest, &super::contents(files)?)
 }
 
 /// Keeps the leader's copy of the source `package`'s module is built from, when the package
@@ -168,18 +164,34 @@ pub(crate) fn keep_copy(copy: &proto::process::CopySource) -> anyhow::Result<()>
     Ok(())
 }
 
+/// The copies this process verified, each by its digest and the directory placed in it: a copy
+/// is never removed, and once sealed never changes but by a writer that seals it again, so a
+/// copy verified once is not read again to decide whether to write it. Every engine verifies a
+/// copy again before it builds from it.
+static VERIFIED: std::sync::OnceLock<std::sync::Mutex<HashSet<(String, PathBuf)>>> =
+    std::sync::OnceLock::new();
+
 /// Whether this node holds the copy of the source of digest `digest` placed at `directory`.
 ///
 /// # Errors
 ///
 /// The cache directory is not stated, or `directory` is not an absolute path.
 pub(crate) fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
+    let key = (digest.to_owned(), directory.to_owned());
+    let verified = VERIFIED.get_or_init(Default::default);
+    if service::lock(verified).contains(&key) {
+        return Ok(true);
+    }
     let copy = service::source_copy(digest).context("finding the user's cache directory")?;
     let placed = copy.join(relative(&directory.to_string_lossy())?);
     let _held =
         seal::hold_tree(&copy, false).with_context(|| format!("holding {}", copy.display()))?;
-    Ok(placed.join(super::MANIFEST).is_file()
-        && seal::verify_tree(&copy, &seal::source_copy(digest), Trust::Host).is_ok())
+    let holds = placed.join(super::MANIFEST).is_file()
+        && seal::verify_tree(&copy, &seal::source_copy(digest), Trust::Host).is_ok();
+    if holds {
+        service::lock(verified).insert(key);
+    }
+    Ok(holds)
 }
 
 /// Writes this node's copy of the source of digest `digest`, whose `files` are named by their
@@ -236,14 +248,27 @@ fn write_at(copy: &Path, context: &str, files: &BTreeMap<String, Vec<u8>>) -> an
         let name = copy.file_name().context("the copy has no name")?;
         let writing = parent.join(format!(".{}.{}", name.to_string_lossy(), writer()));
         let _ = std::fs::remove_dir_all(&writing);
-        let written = entries.iter().try_for_each(|(rel, contents)| {
-            let file = writing.join(rel);
-            if let Some(directory) = file.parent() {
+        // Every directory first, then the files on a few threads: each write is a round trip on
+        // a network file system, which the threads overlap.
+        let directories: BTreeSet<PathBuf> = entries
+            .iter()
+            .filter_map(|(rel, _)| writing.join(rel).parent().map(Path::to_path_buf))
+            .collect();
+        let written = directories
+            .iter()
+            .try_for_each(|directory| {
                 std::fs::create_dir_all(directory)
-                    .with_context(|| format!("creating {}", directory.display()))?;
-            }
-            std::fs::write(&file, contents).with_context(|| format!("writing {}", file.display()))
-        });
+                    .with_context(|| format!("creating {}", directory.display()))
+            })
+            .and_then(|()| {
+                service::fork_join(&entries, |(rel, contents)| {
+                    let file = writing.join(rel);
+                    std::fs::write(&file, contents)
+                        .with_context(|| format!("writing {}", file.display()))
+                })
+                .into_iter()
+                .collect::<anyhow::Result<()>>()
+            });
         let sealed = written.and_then(|()| {
             seal::seal_tree(&writing, context)
                 .with_context(|| format!("sealing {}", writing.display()))
