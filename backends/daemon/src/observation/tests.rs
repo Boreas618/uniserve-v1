@@ -211,6 +211,13 @@ fn event_views_select_by_kind_and_writer() {
     );
     assert_eq!(revisions.window(Duration::from_secs(2)).len(), 1);
     assert!(store.events().kind(Kind::Process).last().is_none());
+
+    // A snapshot of one kind counts its bound over that kind alone: the older events of another
+    // kind do not crowd out the newer ones it reads.
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&store.events_snapshot_json(&["log".to_owned()], 0, 1)).unwrap();
+    assert_eq!(snapshot.as_array().unwrap().len(), 1);
+    assert_eq!(snapshot[0]["kind"], "log");
 }
 
 #[test]

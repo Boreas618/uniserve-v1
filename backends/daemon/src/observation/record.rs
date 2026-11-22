@@ -6,10 +6,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use proto::admin::ManagedProcess;
 use proto::report::{DomainSchedulerStats, ForwardStats, Sample, SchedulerStats};
 use proto::request::wire::DeviceMemory;
+use proto::request::{Event, FinishReason};
 use tracing::warn;
 
 use super::log::StatsLog;
@@ -606,6 +608,193 @@ impl Recorder {
         self.inner
             .store
             .append(Kind::Process, labels, fields, self.revision());
+    }
+}
+
+/// The `finish_reason` a request that ended for `reason` is recorded under
+/// (`docs/admin.md`, Observation): `stop`, `length`, `repetition`, `cache_capacity`, `abort` or
+/// `error`.
+fn finish_reason(reason: &FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Completed | FinishReason::Eos | FinishReason::Stop => "stop",
+        FinishReason::MaxTokens => "length",
+        FinishReason::Cancelled | FinishReason::Aborted => "abort",
+        FinishReason::Repetition => "repetition",
+        FinishReason::CacheCapacity => "cache_capacity",
+        FinishReason::Error => "error",
+    }
+}
+
+/// Seconds since the Unix epoch at `time`.
+fn epoch_seconds(time: SystemTime) -> f64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs_f64()
+}
+
+/// Seconds from `from` to `to`, zero when the wall clock stepped back between them.
+fn seconds_between(from: SystemTime, to: SystemTime) -> f64 {
+    to.duration_since(from)
+        .unwrap_or(Duration::ZERO)
+        .as_secs_f64()
+}
+
+/// One engine request of a compute response (a choice of it), recorded once when it ends: its
+/// `request` event and its count in `evoserve_requests_total` under its finish reason
+/// (`docs/admin.md`, Observation). The daemon reads every event of the request as its response is
+/// formatted ([`Request::observe`]); what it measures is on its own wall clock, from the
+/// response's arrival.
+///
+/// A request is recorded under its finish reason when it finished, as `error` when it failed or
+/// its stream ended without a terminal event, and as `abort` when its response stopped reading
+/// it first (a client that disconnected): a record dropped unrecorded records an abort. A
+/// rejected request, which the engine never computed, and one handed to the daemon's next image
+/// across an exec ([`Request::hand_over`]), which that image records, are not recorded here.
+pub(crate) struct Request {
+    recorder: Recorder,
+    /// Where it was served: its replica, and its scheduler when the engine named one.
+    replica: u32,
+    scheduler: Option<u32>,
+    /// When its response arrived at the daemon.
+    arrived: SystemTime,
+    /// Its time in the engine's waiting queue at its first admission, in seconds.
+    queue: Option<f64>,
+    /// The prompt tokens its last admission found cached.
+    cached_tokens: Option<usize>,
+    /// When the daemon received its first output (a token or an artifact).
+    first_output: Option<SystemTime>,
+    recorded: bool,
+}
+
+impl Request {
+    /// The record of a request served by `scheduler` of replica `replica`, whose response arrived
+    /// at `arrived`.
+    pub(crate) fn new(
+        recorder: Recorder,
+        (replica, scheduler): (u32, Option<u32>),
+        arrived: SystemTime,
+    ) -> Self {
+        Self {
+            recorder,
+            replica,
+            scheduler,
+            arrived,
+            queue: None,
+            cached_tokens: None,
+            first_output: None,
+            recorded: false,
+        }
+    }
+
+    /// Reads one event of the request as its response receives it, recording the request at its
+    /// terminal event.
+    pub(crate) fn observe(&mut self, event: &Event) {
+        match event {
+            Event::Scheduled {
+                queued_at,
+                scheduled_at,
+                cached_tokens,
+            } => {
+                // The queue time is the first admission's; a request preempted and admitted
+                // again states its final prefix hit at its last admission.
+                self.queue
+                    .get_or_insert((scheduled_at - queued_at).max(0.0));
+                self.cached_tokens = Some(*cached_tokens);
+            }
+            Event::TextToken { .. } | Event::Artifact(_) => {
+                self.first_output.get_or_insert_with(SystemTime::now);
+            }
+            Event::Finished {
+                reason,
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => self.record(
+                finish_reason(reason),
+                Some((*prompt_tokens, *completion_tokens)),
+            ),
+            Event::Error { .. } => self.record("error", None),
+            Event::Rejected { .. } => self.recorded = true,
+            _ => {}
+        }
+    }
+
+    /// Records the request as ended for `reason` (a `finish_reason`), unless it was recorded
+    /// already: its stream ended without a terminal event (`error`), or its response finished it
+    /// before the engine did (`stop` for a stop condition the response's handler met, `error` for
+    /// a response that failed).
+    pub(crate) fn end(&mut self, reason: &'static str) {
+        self.record(reason, None);
+    }
+
+    /// The request goes on in the daemon's next image, which records it.
+    pub(crate) fn hand_over(&mut self) {
+        self.recorded = true;
+    }
+
+    /// Writes the request's `request` event and counts it in `evoserve_requests_total`, once;
+    /// `usage` is a finished request's prompt and output tokens.
+    fn record(&mut self, reason: &'static str, usage: Option<(usize, usize)>) {
+        if std::mem::replace(&mut self.recorded, true) {
+            return;
+        }
+        let ended = SystemTime::now();
+        let recorder = &self.recorder;
+        let revision = recorder.revision();
+        let mut labels: Labels = [("replica".to_owned(), self.replica.to_string())].into();
+        if let Some(scheduler) = self.scheduler {
+            labels.insert("scheduler".to_owned(), scheduler.to_string());
+        }
+        recorder.add(
+            "evoserve_requests_total",
+            &with(&labels, "finish_reason", reason),
+            revision,
+            1.0,
+        );
+
+        let mut fields = Fields::new();
+        fields.insert("arrival".to_owned(), epoch_seconds(self.arrived).into());
+        fields.insert("finish_reason".to_owned(), reason.into());
+        fields.insert(
+            "latency".to_owned(),
+            seconds_between(self.arrived, ended).into(),
+        );
+        if let Some((prompt_tokens, output_tokens)) = usage {
+            fields.insert("prompt_tokens".to_owned(), prompt_tokens.into());
+            fields.insert(
+                "cached_tokens".to_owned(),
+                self.cached_tokens.unwrap_or(0).into(),
+            );
+            fields.insert("output_tokens".to_owned(), output_tokens.into());
+            if let Some(queue) = self.queue {
+                fields.insert("queue".to_owned(), queue.into());
+            }
+            if let Some(first) = self.first_output {
+                fields.insert(
+                    "ttft".to_owned(),
+                    seconds_between(self.arrived, first).into(),
+                );
+                // The time per output token after the first, for a request of more than one.
+                if output_tokens > 1 {
+                    let rest = seconds_between(first, ended);
+                    fields.insert(
+                        "tpot".to_owned(),
+                        (rest / (output_tokens - 1) as f64).into(),
+                    );
+                }
+            }
+        }
+        recorder
+            .inner
+            .store
+            .append(Kind::Request, labels, fields, revision);
+    }
+}
+
+impl Drop for Request {
+    /// Records a request whose response stopped reading it before its terminal event as aborted.
+    fn drop(&mut self) {
+        self.record("abort", None);
     }
 }
 

@@ -6,7 +6,9 @@
 //! stream still open, takes the first event any of them holds (starting after the choice it took
 //! from last, so no choice's events wait behind another's), and carries out a migration on the
 //! stream it met it on. A stop string, an acknowledgement or a cancellation concerns the choice
-//! whose events it formatted; an exec hands each open stream over ([`Choices::hand_over`]).
+//! whose events it formatted; an exec hands each open stream over ([`Choices::hand_over`]). Each
+//! choice's engine request is recorded in the observation store once it ends
+//! ([`record::Request`]): every event a choice delivers passes through its record.
 
 use std::task::{Context, Poll};
 
@@ -14,6 +16,7 @@ use proto::request::Event;
 use serde::{Deserialize, Serialize};
 
 use crate::leader::migration::{RequestEvents, Step};
+use crate::observation::record;
 
 /// The engine streams of one response, in choice order.
 pub(crate) struct Choices {
@@ -23,11 +26,14 @@ pub(crate) struct Choices {
     next: usize,
 }
 
-/// One choice's engine stream, and the replica it was routed to.
+/// One choice's engine stream, the replica it was routed to, and the record of its request.
 struct Choice {
     /// The stream's events; `None` once its terminal event was received or it ended.
     events: Option<RequestEvents>,
     replica: usize,
+    /// What the observation store records of the choice's request when it ends; `None` for a
+    /// choice recorded elsewhere (one that ended before an exec handed the response over).
+    request: Option<record::Request>,
 }
 
 /// One choice of a response handed across the daemon's exec: where its engine stream goes on,
@@ -42,13 +48,19 @@ pub(crate) struct ChoiceHandoff {
 }
 
 impl Choices {
-    /// The response's `streams`, each with the replica it was routed to, in choice order; a
-    /// `None` stream is a choice that ended.
-    pub(crate) fn new(streams: Vec<(Option<RequestEvents>, usize)>) -> Self {
+    /// The response's `streams`, each with the replica it was routed to and the record of its
+    /// request, in choice order; a `None` stream is a choice that ended.
+    pub(crate) fn new(
+        streams: Vec<(Option<RequestEvents>, usize, Option<record::Request>)>,
+    ) -> Self {
         Self {
             choices: streams
                 .into_iter()
-                .map(|(events, replica)| Choice { events, replica })
+                .map(|(events, replica, request)| Choice {
+                    events,
+                    replica,
+                    request,
+                })
                 .collect(),
             next: 0,
         }
@@ -73,7 +85,7 @@ impl Choices {
             };
             match event {
                 Some(event) => return Some(self.deliver(index, event)),
-                None => self.choices[index].events = None,
+                None => self.ended(index),
             }
         }
     }
@@ -85,7 +97,7 @@ impl Choices {
         match event {
             Some(event) => Some(self.deliver(index, event).1),
             None => {
-                self.choices[index].events = None;
+                self.ended(index);
                 None
             }
         }
@@ -98,11 +110,21 @@ impl Choices {
         Some(self.deliver(index, event).1)
     }
 
-    /// Cancels every open choice: the client is gone or the response ended.
+    /// Cancels every open choice, whose request is recorded as aborted: the client is gone.
     pub(crate) fn cancel(&mut self) {
+        self.finish("abort");
+    }
+
+    /// Cancels every open choice because its response ended first, recording its request as
+    /// ended for `reason` (a `finish_reason`): `stop` for a stop condition the response's handler
+    /// met, `error` for a response that failed.
+    pub(crate) fn finish(&mut self, reason: &'static str) {
         for choice in &mut self.choices {
             if let Some(mut events) = choice.events.take() {
                 events.cancel();
+                if let Some(request) = &mut choice.request {
+                    request.end(reason);
+                }
             }
         }
     }
@@ -131,6 +153,9 @@ impl Choices {
                     };
                 };
                 open = true;
+                if let Some(request) = &mut choice.request {
+                    request.hand_over();
+                }
                 let (consumed, _) = events.progress();
                 let handoff = ChoiceHandoff {
                     replica: choice.replica,
@@ -148,10 +173,23 @@ impl Choices {
 
     /// `event` of choice `index` as the response reads it, the choice ended by a terminal one.
     fn deliver(&mut self, index: usize, event: Event) -> (u32, Event) {
+        let choice = &mut self.choices[index];
+        if let Some(request) = &mut choice.request {
+            request.observe(&event);
+        }
         if event.is_terminal() {
-            self.choices[index].events = None;
+            choice.events = None;
         }
         (u32::try_from(index).unwrap_or(u32::MAX), event)
+    }
+
+    /// Choice `index`'s stream ended without a terminal event: its request failed.
+    fn ended(&mut self, index: usize) {
+        let choice = &mut self.choices[index];
+        choice.events = None;
+        if let Some(request) = &mut choice.request {
+            request.end("error");
+        }
     }
 
     /// Polls every open choice's stream, from the one after the choice the last event came from.
@@ -266,7 +304,7 @@ mod tests {
         let mut streams = Vec::new();
         for tokens in [3, 5, 1] {
             let (events, _) = migrator.submit(request(tokens), None, None).await.unwrap();
-            streams.push((Some(events), 0));
+            streams.push((Some(events), 0, None));
         }
         let mut choices = Choices::new(streams);
 
@@ -278,6 +316,110 @@ mod tests {
             "{ends:?}"
         );
         assert!(choices.hand_over().is_none(), "no choice is left to hand over");
+    }
+
+    /// Each choice's engine request is recorded once when it ends, as `docs/admin.md` states the
+    /// `request` event and `evoserve_requests_total`: a request that finished under its finish
+    /// reason with its usage and timings, and one whose response stopped reading it first (its
+    /// client gone) as aborted.
+    #[tokio::test]
+    async fn each_choice_s_request_is_recorded_once_when_it_ends() {
+        use crate::observation::record::Recorder;
+        use crate::observation::{Kind, Retention, Store, System};
+
+        let hold = Arc::new(RequestHold::new());
+        hold.set_target(HoldTarget::Engine(generating()));
+        let migrator = Migrator::new(Arc::clone(&hold), 0);
+        let recorder = Recorder::new(
+            Store::new(Arc::new(System), Retention::default()).unwrap(),
+            4,
+        );
+        let arrived = std::time::SystemTime::now();
+        let response = |tokens: Vec<usize>| {
+            let migrator = &migrator;
+            let recorder = recorder.clone();
+            async move {
+                let mut streams = Vec::new();
+                for (scheduler, tokens) in tokens.into_iter().enumerate() {
+                    let (events, _) = migrator.submit(request(tokens), None, None).await.unwrap();
+                    let at = (1, Some(u32::try_from(scheduler).unwrap()));
+                    let record = record::Request::new(recorder.clone(), at, arrived);
+                    streams.push((Some(events), 1, Some(record)));
+                }
+                Choices::new(streams)
+            }
+        };
+
+        let mut finished = response(vec![3, 1]).await;
+        read(&mut finished, 2).await;
+        drop(finished);
+        let mut abandoned = response(vec![2]).await;
+        abandoned.cancel();
+        drop(abandoned);
+
+        let events = recorder
+            .store()
+            .events()
+            .kind(Kind::Request)
+            .window(std::time::Duration::from_secs(60));
+        let mut ended: Vec<_> = events
+            .iter()
+            .map(|event| {
+                let field = |name: &str| event.fields.get(name).cloned();
+                (
+                    event.labels.get("scheduler").cloned(),
+                    field("finish_reason"),
+                    field("prompt_tokens"),
+                    field("output_tokens"),
+                )
+            })
+            .collect();
+        ended.sort_by_key(|end| format!("{end:?}"));
+        let scheduler = |index: &str| Some(index.to_owned());
+        let field = |value: serde_json::Value| Some(value);
+        assert_eq!(
+            ended,
+            [
+                (scheduler("0"), field("abort".into()), None, None),
+                (
+                    scheduler("0"),
+                    field("length".into()),
+                    field(3.into()),
+                    field(3.into())
+                ),
+                (
+                    scheduler("1"),
+                    field("length".into()),
+                    field(3.into()),
+                    field(1.into())
+                ),
+            ]
+        );
+        for event in &events {
+            assert_eq!(event.labels.get("replica").map(String::as_str), Some("1"));
+            assert_eq!(event.revision, 4);
+            let arrival = event.fields["arrival"].as_f64().unwrap();
+            let since = arrived.duration_since(std::time::UNIX_EPOCH).unwrap();
+            assert!((arrival - since.as_secs_f64()).abs() < 1e-3, "{arrival}");
+            assert!(event.fields["latency"].as_f64().unwrap() >= 0.0);
+            if event.fields["finish_reason"] == "length" {
+                // The engine's admission stated a second in its queue and no cached prefix.
+                assert_eq!(event.fields["queue"].as_f64(), Some(1.0));
+                assert_eq!(event.fields["cached_tokens"].as_u64(), Some(0));
+                assert!(event.fields["ttft"].as_f64().unwrap() >= 0.0);
+            }
+        }
+        let requests = recorder.store().stats();
+        let span = std::time::Duration::from_secs(60);
+        let counted = |reason: &str| {
+            requests
+                .series("evoserve_requests_total")
+                .label("finish_reason", reason)
+                .window(span)
+                .sum()
+        };
+        assert_eq!(counted("length"), Some(2.0));
+        assert_eq!(counted("abort"), Some(1.0));
     }
 
     /// A choice whose engine drains goes on on the engine that serves next while the response's
@@ -325,7 +467,7 @@ mod tests {
         let (staying, _) = migrator.submit(request(2), None, None).await.unwrap();
         hold.set_target(HoldTarget::Engine(generating()));
 
-        let mut choices = Choices::new(vec![(Some(migrating), 0), (Some(staying), 0)]);
+        let mut choices = Choices::new(vec![(Some(migrating), 0, None), (Some(staying), 0, None)]);
         let (tokens, ends) = read(&mut choices, 2).await;
         assert_eq!(tokens, [vec![0, 1, 2, 3], vec![0, 1]]);
         assert!(ends.iter().all(Option::is_some), "{ends:?}");

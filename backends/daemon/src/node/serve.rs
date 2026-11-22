@@ -28,7 +28,7 @@ use crate::connections::{ByteDecision, ConnectionManager, Consumer};
 use crate::leader::{DeploymentSpans, Leader};
 use crate::observation::Kind;
 use crate::observation::format;
-use crate::observation::record::Recorder;
+use crate::observation::record::{self, Recorder};
 use crate::package::Package;
 use crate::package::revision::{KEPT, Record, Revisions, Status};
 use crate::package::trace::Trace;
@@ -1178,6 +1178,9 @@ impl Node {
                     let bridge_streams = Arc::clone(&bridge_streams);
                     let bridge_in_flight = Arc::clone(&bridge_in_flight);
                     Box::pin(async move {
+                        // When the request arrived, as the `request` events of the engine
+                        // requests it lowers to state it (`record::Request`).
+                        let arrived = std::time::SystemTime::now();
                         // No engine serves now (between two epochs, or while a crashed engine
                         // is replaced): the node answers by itself.
                         let Some(client) = bridge_leader
@@ -1531,6 +1534,7 @@ impl Node {
                                                     routes,
                                                     permit,
                                                     request_timeout,
+                                                    arrived,
                                                 )
                                             },
                                         );
@@ -2824,10 +2828,11 @@ type ChoiceRoute = (Option<(u32, u32)>, Option<(u32, u32)>);
 ///
 /// Each choice of the response (`ComputeTask::request`, then `ComputeTask::choices`) is an
 /// engine request of its own, submitted in index order on its route (`routes`); a choice that is
-/// refused refuses the response.
+/// refused refuses the response. Each choice's request is recorded when it ends, from `arrived`,
+/// when the response's request arrived.
 #[expect(
     clippy::too_many_arguments,
-    reason = "carries connection, leader, recorder, streams registry, task, routes, concurrency permit, and timeout"
+    reason = "carries connection, leader, recorder, streams registry, task, routes, concurrency permit, timeout, and arrival"
 )]
 async fn drive_compute_request(
     conn_id: evoserve_core::connections::ConnId,
@@ -2840,6 +2845,7 @@ async fn drive_compute_request(
     routes: Vec<ChoiceRoute>,
     _permit: InFlightGuard,
     request_timeout: Option<Duration>,
+    arrived: std::time::SystemTime,
 ) {
     use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
 
@@ -2924,9 +2930,10 @@ async fn drive_compute_request(
             None => submit.await,
         };
         match submitted {
-            Ok((events, _served)) => {
+            Ok((events, served)) => {
                 let replica = prefill_target.map_or(0, |(r, _)| r as usize);
-                streams.push((Some(events), replica));
+                let request = record::Request::new(recorder.clone(), served, arrived);
+                streams.push((Some(events), replica, Some(request)));
             }
             Err(error) => {
                 // The choices submitted before it are cancelled as their streams drop.
@@ -2948,6 +2955,7 @@ async fn drive_compute_request(
         Vec::new(),
         head_deadline,
         pause_rx,
+        arrived,
     )
     .await;
 }
@@ -2972,6 +2980,7 @@ async fn resume_compute_request(
     use proto::request::{Request as EngineRequest, RequestId, wire};
 
     let conn_id = stream.conn_id;
+    let arrived = std::time::UNIX_EPOCH + Duration::from_nanos(stream.arrival);
 
     // A response of one choice states its stream in the handoff's own fields.
     let handoffs = if stream.choices.is_empty() {
@@ -2988,7 +2997,7 @@ async fn resume_compute_request(
     let mut streams = Vec::with_capacity(handoffs.len());
     for handoff in handoffs {
         if handoff.ended {
-            streams.push((None, handoff.replica));
+            streams.push((None, handoff.replica, None));
             continue;
         }
         let record = handoff.record.as_deref().and_then(|bytes| {
@@ -3001,7 +3010,12 @@ async fn resume_compute_request(
             handoff.consumed,
             record,
         ) {
-            Ok(events) => streams.push((Some(events), handoff.replica)),
+            Ok(events) => {
+                // The previous image handed the request over unrecorded; this one records it.
+                let at = (u32::try_from(handoff.replica).unwrap_or(u32::MAX), None);
+                let request = record::Request::new(recorder.clone(), at, arrived);
+                streams.push((Some(events), handoff.replica, Some(request)));
+            }
             Err(error) => {
                 warn!(
                     conn_id,
@@ -3037,13 +3051,15 @@ async fn resume_compute_request(
         buffered,
         head_deadline,
         pause_rx,
+        arrived,
     )
     .await;
 }
 
 /// Formats a compute response's `choices`' events onto `conn_id` until the response ends: each
 /// batch of events of one choice as it comes when the response streams, every choice's events at
-/// once otherwise; and hands the response over at an exec's pause.
+/// once otherwise; and hands the response over at an exec's pause, with `arrived`, when its
+/// request arrived.
 #[expect(
     clippy::too_many_arguments,
     reason = "drives both fresh and resumed compute event loops with exec-pause handoff support"
@@ -3062,6 +3078,7 @@ async fn run_compute_loop(
     mut pause_rx: tokio::sync::oneshot::Receiver<
         tokio::sync::oneshot::Sender<Option<StreamHandoff>>,
     >,
+    arrived: std::time::SystemTime,
 ) {
     use proto::request::{Event, RequestId, wire};
 
@@ -3099,6 +3116,11 @@ async fn run_compute_loop(
         };
         Some(StreamHandoff {
             conn_id,
+            arrival: arrived
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+                }),
             replica: first.replica,
             engine_request: first.engine_request,
             consumed: first.consumed,
@@ -3218,7 +3240,7 @@ async fn run_compute_loop(
             if formatted.finished {
                 // End every open choice when the handler finishes the response (whether normally,
                 // early on a protocol stop condition, or on failure).
-                choices.cancel();
+                choices.finish(if formatted.failed { "error" } else { "stop" });
                 crate::observation::record::REQUESTS.record_completed(formatted.failed);
                 if formatted.live {
                     conns.drive_if_pending(conn_id);
@@ -3281,7 +3303,8 @@ async fn run_compute_loop(
             );
             collected.push(timed(choice, now_unix_ns(), ev));
             if failed {
-                choices.cancel();
+                // The response fails with its choice: the others end with it.
+                choices.finish("error");
                 break;
             }
         }
@@ -3318,6 +3341,7 @@ mod tests {
     fn handoff(conn_id: evoserve_core::connections::ConnId) -> StreamHandoff {
         StreamHandoff {
             conn_id,
+            arrival: 0,
             replica: 0,
             engine_request: 7,
             consumed: 3,
