@@ -135,6 +135,12 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             DType::U32,
             &[Some(rows), Some(state_pages)],
         )?;
+        operand(
+            "the staged following tokens",
+            args.staged_following,
+            DType::U32,
+            &[Some(rows)],
+        )?;
         operand("the ids", args.ids, DType::U32, &[Some(tokens)])?;
         operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
         operand("the positions", args.positions, DType::I32, &[Some(tokens)])?;
@@ -164,6 +170,18 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             &[Some(rows)],
         )?;
         operand("the refusals", args.refused, DType::U32, &[Some(rows)])?;
+        operand(
+            "the following tokens",
+            args.following,
+            DType::U32,
+            &[Some(tokens)],
+        )?;
+        operand(
+            "the draw positions",
+            args.drawn,
+            DType::I32,
+            &[Some(tokens)],
+        )?;
         if rows == 0 {
             return Ok(());
         }
@@ -188,6 +206,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("writable", pointer(DType::U32)),
                 ("seeds", pointer(DType::U32)),
                 ("state_tables", pointer(DType::U32)),
+                ("staged_following", pointer(DType::U32)),
                 ("ids", pointer(DType::U32)),
                 ("parents", pointer(DType::I32)),
                 ("positions", pointer(DType::I32)),
@@ -197,6 +216,8 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("checkpoints", pointer(DType::U32)),
                 ("checkpoint_blocks", pointer(DType::U32)),
                 ("refused", pointer(DType::U32)),
+                ("following", pointer(DType::U32)),
+                ("drawn", pointer(DType::I32)),
                 ("tokens", integer.clone()),
                 ("pages", integer.clone()),
                 ("state_pages", integer.clone()),
@@ -224,6 +245,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Read(args.writable),
                 Arg::Read(args.seeds),
                 Arg::Read(args.state_tables),
+                Arg::Read(args.staged_following),
                 Arg::Write(args.ids),
                 Arg::Write(args.parents),
                 Arg::Write(args.positions),
@@ -233,6 +255,8 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::Write(args.checkpoints),
                 Arg::Write(args.checkpoint_blocks),
                 Arg::Write(args.refused),
+                Arg::Write(args.following),
+                Arg::Write(args.drawn),
                 Arg::from(tokens),
                 Arg::from(pages),
                 Arg::from(state_pages),

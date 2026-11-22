@@ -26,8 +26,17 @@ step:
   Philox4x32-10 at the counter ``[position, 0, stage, 0]`` under the request's
   key, its first word's high 24 bits as a uniform in ``[0, 1)``: the base's
   ``philox`` addressing, so a draw does not depend on the batch or the step;
+- every token states the token after it (``following``, which a context
+  whose entry at a position embeds the next token reads): for a staged token
+  the next staged token of its row, for a staged row's last token the prompt
+  token after the chunk (``staged_following[row]``), and ``NONE`` for a token
+  whose following token this step chooses (every token of a row on the
+  device, and the prompt's last token); and the position its draws are taken
+  at (``drawn``), which ``commit`` continues the slot's sampling position
+  from;
 - a row's tokens past its count, up to its extent in the step's layout, are
-  padding: id 0, no parent, position 0, no cache slot, draws 0.
+  padding: id 0, no parent, position 0, no cache slot, draws 0, no following
+  token, draw position 0.
 
 ``rows[r] = (slot, first, count, extent, draw, start)``: the row's slot (its
 row of the slot tables), its first token in the step, its tokens, the tokens it
@@ -78,6 +87,7 @@ def prepare_inputs(
     writable,  # *u32 [rows, pages]
     seeds,  # *u32 [rows, 2]
     state_tables,  # *u32 [rows, state_pages]
+    staged_following,  # *u32 [rows]
     ids,  # *u32 [tokens]
     parents,  # *i32 [tokens]
     positions,  # *i32 [tokens]
@@ -87,10 +97,12 @@ def prepare_inputs(
     checkpoints,  # *u32 [rows]
     checkpoint_blocks,  # *u32 [rows]
     refused,  # *u32 [rows]
+    following,  # *u32 [tokens]
+    drawn,  # *i32 [tokens]
     tokens,  # the step's tokens: the stride between two stages of `draws`
     pages,  # columns per row of `tables`
     state_pages,  # columns per row of `state_tables`
-    state_page,  # tokens per state checkpoint page (0 disables device checkpoints)
+    state_page,  # tokens per state checkpoint page (0: no device checkpoints)
     width: tl.constexpr,
     page_tokens: tl.constexpr,
     block: tl.constexpr,
@@ -117,11 +129,15 @@ def prepare_inputs(
     future_row = slot * width
     table = tables + row.to(tl.int64) * pages
     allowed_row = writable + row.to(tl.int64) * pages
+    # The prompt token after a staged row's last, `NONE` for a row that ends
+    # the prompt or continues from the device.
+    chunk_following = tl.load(staged_following + row)
 
     end_pos = length + count
     tl.store(seq_lens + row, end_pos.to(tl.uint32))
 
-    # Recurrent-state checkpoint calculation directly on the device from `length` and `state_tables`.
+    # Recurrent-state checkpoint calculation directly on the device from
+    # `length` and `state_tables`.
     has_state_page = state_page > 0
     state_page_i32 = state_page.to(tl.int32)
     safe_state_page = tl.where(has_state_page, state_page_i32, 1)
@@ -131,11 +147,16 @@ def prepare_inputs(
     safe_interval = tl.where(state_interval > 0, state_interval, 1)
     interval_hit = (state_interval == 0) | ((boundary % safe_interval) == 0)
     cp = tl.where(
-        has_state_page & (count > 0) & (boundary > length) & (keep_every | interval_hit),
+        has_state_page
+        & (count > 0)
+        & (boundary > length)
+        & (keep_every | interval_hit),
         boundary,
         0,
     )
-    cp = tl.where(has_state_page & (count > 0) & (cp == 0) & keep_exact, end_pos, cp)
+    cp = tl.where(
+        has_state_page & (count > 0) & (cp == 0) & keep_exact, end_pos, cp
+    )
     safe_cp = tl.maximum(cp, 1)
     state_idx = ((safe_cp - 1) // safe_state_page).to(tl.int64)
     state_table = state_tables + row.to(tl.int64) * state_pages
@@ -230,6 +251,15 @@ def prepare_inputs(
         denied = real & (held == NONE) & (~writes)
         denied_any = tl.maximum(denied_any, denied.to(tl.int32))
 
+        # The token after each token: a staged token's next staged token
+        # within the row, the row's last the prompt token after the chunk; a
+        # token on the device precedes the token this step chooses.
+        next_staged = tl.load(
+            staged + at + 1, mask=real & (t + 1 < count), other=NONE
+        )
+        after = tl.where(t + 1 < count, next_staged, chunk_following)
+        after = tl.where(is_staged, after, NONE)
+
         sample = _uniform(key0, key1, drawn_at, 0)
         accept = _uniform(key0, key1, drawn_at, 1)
 
@@ -245,5 +275,13 @@ def prepare_inputs(
         )
         tl.store(draws + at, tl.where(real, sample, 0.0), mask=inside)
         tl.store(draws + tokens + at, tl.where(real, accept, 0.0), mask=inside)
+        tl.store(
+            following + at,
+            tl.where(real, after, NONE).to(tl.uint32),
+            mask=inside,
+        )
+        tl.store(
+            drawn + at, tl.where(real, drawn_at, 0).to(tl.int32), mask=inside
+        )
 
     tl.store(refused + row, tl.max(denied_any, axis=0).to(tl.uint32))

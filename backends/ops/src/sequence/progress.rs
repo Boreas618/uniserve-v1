@@ -78,6 +78,17 @@ pub struct PrepareArgs {
     pub page: u64,
     /// The tokens per state checkpoint block of `state_tables`; `0` disables checkpoints.
     pub state_page: u64,
+    /// `[rows]` u32: for a staged row, the prompt token after its last staged token; `u32::MAX`
+    /// when the row ends the prompt or continues from the device.
+    pub staged_following: Operand,
+    /// `[tokens]` u32: receives the token after each token: the next staged token, for a staged
+    /// row's last its `staged_following`; `u32::MAX` for a token whose following token the step
+    /// chooses.
+    #[written]
+    pub following: Operand,
+    /// `[tokens]` i32: receives each token's draw position.
+    #[written]
+    pub drawn: Operand,
 }
 
 /// Prepare a step's inputs from the requests' progress.
