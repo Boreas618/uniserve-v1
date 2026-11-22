@@ -1777,7 +1777,14 @@ impl Replica {
     }
 
     /// Watches the engine `client` names while the hold serves it, and promotes a standby or
-    /// launches another in its place when it is lost.
+    /// launches another in its place once it is lost.
+    ///
+    /// An engine is lost only once its end is proven: a state of `Failed` or `Stopped` says that
+    /// it serves no more, read from its request link, which may have ended while its process
+    /// still computes. The engine is therefore terminated ([`EngineClient::terminate`]), and only
+    /// its own report that it stopped or its process's reaping lets a replacement take its
+    /// place. An engine whose end is not proven is replaced by nothing: the hold closes with why,
+    /// since a replacement could compute beside it on the same devices.
     pub(super) async fn watch_engine(self: Arc<Self>, mut client: std::sync::Weak<EngineClient>) {
         loop {
             let Some(states) = client.upgrade().map(|client| client.states()) else {
@@ -1795,9 +1802,19 @@ impl Replica {
             {
                 return;
             }
-            drop(lost_client);
             if self.following.load(Ordering::SeqCst) {
                 tracing::info!(%reason, "the engine ended under an epoch update, which owns it");
+                return;
+            }
+            let ended = lost_client.terminate().await;
+            drop(lost_client);
+            if let Err(unproven) = ended {
+                let reason = format!(
+                    "the engine was lost ({reason}) and its end is not proven, so nothing replaces \
+                     it: {unproven}"
+                );
+                tracing::error!(%reason, "no engine serves requests");
+                self.hold.set_target(HoldTarget::Closed(reason));
                 return;
             }
             // The failure domain's rules decide the replacement of an epoch that serves; an epoch
