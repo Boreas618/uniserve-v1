@@ -22,7 +22,7 @@ THEOREM StepRetain ==
                         ELSE [ten[id] EXCEPT !.ret = @ \ {r}]]
   <1>1. /\ Connected(p) /\ Held(p)
         /\ Settle(tens)
-        /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
     BY DEF Retain
   <1>2. r \in Deployments \X Scopes \X Epochs /\ r[1] = Dep(p)
     BY <1>0, <1>1, RetainerType DEF Connected
@@ -34,7 +34,7 @@ THEOREM StepRetain ==
               /\ \A s \in StoragesOf(d0, g)' : sto'[s].size = sto[s].size
     <2>1. ten' = [id \in Ids |-> ten'[id]]
       BY <1>1 DEF Settle
-    <2>2. sto' = [s \in Storages |-> IF \E id \in Ids : ten'[id].on /\ ten'[id].sto = s THEN sto[s] ELSE NoStorage]
+    <2>2. sto' = [s \in Storages |-> IF sto[s].on /\ (sto[s].st # "retained" \/ \E id \in Ids : ten'[id].on /\ ten'[id].sto = s) THEN sto[s] ELSE NoStorage]
       BY <1>1 DEF Settle
     <2>3. \A id \in Ids :
             \/ ten'[id] = NoTensor
@@ -79,7 +79,7 @@ THEOREM StepRetain ==
       BY <1>0, <1>1, <2>1, <2>2, <2>3, SettleSameDep DEF TypeInv
   <1>4. TypeInv'
     BY <1>0, <1>1, <1>3 DEF TypeInv, DepType, HconnType, ProcType, ShotType,
-       LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
+       LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>5. QuotaBound'
     <2>1. \A d0 \in Deployments, g \in Gpus :
             Usage(d0, g)' <= Usage(d0, g) /\ Stated(d0, g, limits') \subseteq Stated(d0, g, limits)
@@ -125,14 +125,14 @@ THEOREM StepGetWait ==
     BY DEF IndInv
   <1> DEFINE found == Visible(p, K)
   <1>1. /\ shot' = [q \in Procs |-> IF q \in WriteVictims(p, found) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
-        /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
     BY DEF GetWait
   <1>2. TypeInv'
     <2>1. ShotType'
       BY <1>0, <1>1 DEF TypeInv, ShotType
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>3. ProcInv'
     <2> SUFFICES ASSUME NEW q \in Procs
                  PROVE  /\ proc[q].st = "idle" => ~proc[q].alive /\ shot'[q] = "none"
@@ -167,11 +167,29 @@ THEOREM StepGet ==
                             !.ret = @ \cup {r},
                             !.writer = IF mode = "write" /\ ten[id].acc = "x" THEN p ELSE @,
                             !.wrote = IF mode = "write" /\ ten[id].acc = "x" THEN @ \cup {p} ELSE @,
-                            !.standby = IF mode = "standby" /\ ten[id].acc = "x" THEN @ \cup {p} ELSE @]]
-        /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
+                            !.standby = IF mode = "standby" /\ ten[id].acc = "x" /\ ten[id].writer # p
+                                        THEN @ \cup {p}
+                                        ELSE IF mode = "write" /\ ten[id].acc = "x" THEN @ \ {p} ELSE @]]
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
     BY DesignOff, HeldIffHolds, TensorAdmittedIff DEF Get
   <1>2. proc[p].st # "idle" /\ r \in Deployments \X Scopes \X Epochs /\ r[1] = Dep(p)
     BY <1>0, <1>1, RetainerType DEF Connected
+  (* Each copy keeps every field but its retainers, writer, standbys and past writers. *)
+  <1>7. \A id \in Ids :
+          /\ ten'[id].on = ten[id].on
+          /\ ten[id].on => /\ ten'[id].sto = ten[id].sto /\ ten'[id].pub = ten[id].pub
+                           /\ ten'[id].acc = ten[id].acc /\ ten'[id].off = ten[id].off
+                           /\ ten'[id].len = ten[id].len
+    <2> SUFFICES ASSUME NEW id \in Ids
+                 PROVE  /\ ten'[id].on = ten[id].on
+                        /\ ten[id].on => /\ ten'[id].sto = ten[id].sto /\ ten'[id].pub = ten[id].pub
+                                         /\ ten'[id].acc = ten[id].acc /\ ten'[id].off = ten[id].off
+                                         /\ ten'[id].len = ten[id].len
+      OBVIOUS
+    <2>1. ten[id] \in TenRec
+      BY <1>0 DEF TypeInv, TenType
+    <2> QED
+      BY <1>1, <2>1 DEF TenRec
   <1>3. TypeInv'
     <2>1. TenType'
       <3> SUFFICES ASSUME NEW id \in Ids PROVE ten'[id] \in TenRec
@@ -182,17 +200,26 @@ THEOREM StepGet ==
         BY <1>1, <1>2, <3>1 DEF TenRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>4. TensorInv'
+    <2>0. /\ \A id \in Ids : ten'[id].on =>
+               /\ ten'[id].pub[1] \in Deployments
+               /\ ten'[id].sto \in Storages /\ sto'[ten'[id].sto].on
+               /\ sto'[ten'[id].sto].st = "retained" /\ sto'[ten'[id].sto].loc = id[2]
+               /\ sto'[ten'[id].sto].dep = ten'[id].pub[1]
+               /\ ten'[id].off + ten'[id].len <= sto'[ten'[id].sto].size
+               /\ ten'[id].acc = "x" => \A other \in Ids : (ten'[other].on /\ other # id) => ten'[other].sto # ten'[id].sto
+          /\ \A s \in Storages : sto'[s].on =>
+               /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs /\ sto'[s].st # "none"
+               /\ sto'[s].st = "retained" => \E id \in Ids : ten'[id].on /\ ten'[id].sto = s
+      BY <1>0, <1>1, <1>7, LayoutKept
     <2> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
                  PROVE  /\ ten'[id].ret # {}
-                        /\ ten'[id].pub[1] \in Deployments
                         /\ \A r0 \in ten'[id].ret : r0[1] = ten'[id].pub[1]
-                        /\ ten'[id].sto \in Storages /\ sto[ten'[id].sto].on
-                        /\ ten'[id].writer # None => proc[ten'[id].writer].st # "idle"
-                        /\ \A q \in ten'[id].standby : proc[q].st # "idle"
-                        /\ \A q \in ten'[id].wrote : proc[q].st # "idle" /\ (proc[q].alive => ten'[id].writer = q)
-      BY <1>1 DEF TensorInv
+                        /\ ten'[id].writer # None => proc'[ten'[id].writer].st # "idle"
+                        /\ \A q \in ten'[id].standby : proc'[q].st # "idle"
+                        /\ \A q \in ten'[id].wrote : proc'[q].st # "idle" /\ (proc'[q].alive => ten'[id].writer = q)
+      BY <2>0 DEF TensorInv
     <2>1. CASE id \notin found
       BY <1>0, <1>1, <2>1 DEF TensorInv
     <2>2. CASE id \in found
@@ -200,10 +227,9 @@ THEOREM StepGet ==
         BY <2>2, SeesIffReads DEF Visible, Exists, Reads
       <3>2. /\ ten'[id].ret = ten[id].ret \cup {r}
             /\ ten'[id].pub = ten[id].pub
-            /\ ten'[id].sto = ten[id].sto
             /\ ten'[id].writer = IF mode = "write" /\ ten[id].acc = "x" THEN p ELSE ten[id].writer
             /\ ten'[id].wrote = IF mode = "write" /\ ten[id].acc = "x" THEN ten[id].wrote \cup {p} ELSE ten[id].wrote
-            /\ ten'[id].standby = IF mode = "standby" /\ ten[id].acc = "x" THEN ten[id].standby \cup {p} ELSE ten[id].standby
+            /\ ten'[id].standby \subseteq ten[id].standby \cup {p}
         <4>1. ten[id] \in TenRec
           BY <1>0 DEF TypeInv, TenType
         <4> QED
@@ -232,410 +258,438 @@ THEOREM StepGet ==
         <4> QED
           BY <4>1, <4>2
       <3> QED
-        BY <1>0, <1>2, <3>1, <3>2, <3>3 DEF TensorInv
+        BY <1>0, <1>1, <1>2, <3>1, <3>2, <3>3 DEF TensorInv
     <2> QED
       BY <2>1, <2>2
-  <1>5. QuotaBound'
-    <2>1. \A d \in Deployments, g \in Gpus : StoragesOf(d, g)' = StoragesOf(d, g)
-      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus, NEW s \in Storages
-                   PROVE  s \in StoragesOf(d, g)' <=> s \in StoragesOf(d, g)
-        BY DEF StoragesOf
-      <3>1. \A id \in Ids :
-              (ten'[id].on /\ ten'[id].sto = s /\ \E r0 \in ten'[id].ret : r0[1] = d)
-              <=> (ten[id].on /\ ten[id].sto = s /\ \E r0 \in ten[id].ret : r0[1] = d)
-        <4> SUFFICES ASSUME NEW id \in Ids PROVE
-              (ten'[id].on /\ ten'[id].sto = s /\ \E r0 \in ten'[id].ret : r0[1] = d)
-              <=> (ten[id].on /\ ten[id].sto = s /\ \E r0 \in ten[id].ret : r0[1] = d)
-          OBVIOUS
-        <4>1. CASE id \notin found
-          BY <1>1, <4>1
-        <4>2. CASE id \in found
-          <5>1. ten[id].on /\ ten'[id].on /\ ten'[id].sto = ten[id].sto
-                /\ ten'[id].ret = ten[id].ret \cup {r}
-            <6>1. ten[id] \in TenRec
-              BY <1>0 DEF TypeInv, TenType
-            <6> QED
-              BY <1>1, <4>2, <6>1 DEF Visible, Exists, TenRec
-          <5>2. r[1] = ten[id].pub[1]
-            BY <1>2, <4>2, SeesIffReads DEF Visible, Reads
-          <5>3. ten[id].ret # {} /\ \A r0 \in ten[id].ret : r0[1] = ten[id].pub[1]
-            BY <1>0, <5>1 DEF TensorInv
-          <5> QED
-            BY <5>1, <5>2, <5>3
-        <4> QED
-          BY <4>1, <4>2
-      <3> QED
-        BY <1>1, <3>1 DEF StoragesOf
-    <2>2. \A d \in Deployments, g \in Gpus :
-            Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
-      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
-                   PROVE  Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
-        OBVIOUS
-      <3>1. \A s \in StoragesOf(d, g) : sto'[s].size = sto[s].size
-        BY <1>1
-      <3>2. \A s \in Scopes, e0 \in Epochs, i \in Items :
-              WorkerRes(d, s, e0, <<g, i>>, res, lost)' = WorkerRes(d, s, e0, <<g, i>>, res, lost)
-        BY <1>1 DEF WorkerRes, Connected
-      <3>3. \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
-        BY <1>1
-      <3>4. Usage(d, g)' = Usage(d, g)
-        BY <1>0, <1>3, <2>1, <3>1, <3>2, <3>3, UsageEq
-      <3> QED
-        BY <1>1, <3>4 DEF HasLimit, Stated, Limit
-    <2> QED
-      BY <1>0, <2>2 DEF QuotaBound, Fits
-  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>3, <1>4, <1>6 DEF IndInv
 
 -----------------------------------------------------------------------------
 THEOREM StepPut ==
-  ASSUME IndInv, NEW p \in Procs, NEW k \in Keys, NEW l \in Locs, NEW size \in Sizes,
-         \E s \in Storages : ~sto[s].on,
-         Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
+  ASSUME IndInv, NEW p \in Procs, NEW puts \in SUBSET (Keys \X Locs \X Storages \X Nat \X Nat), Put(p, puts)
   PROVE  IndInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
     BY DEF IndInv
-  <1> DEFINE s0 == FreeStorage
-             d == Dep(p)
+  <1> DEFINE d == Dep(p)
              r == Retainer(p)
-             id0 == <<k, l>>
-             puts == {<<k, s0>>}
-             news == {<<s0, l, size>>}
-             creating == ~Exists(id0)
-             replacing == Exists(id0) /\ ~Sees(p, ten[id0])
-             reusing == Exists(id0) /\ Sees(p, ten[id0])
+             idOf(pt) == <<pt[1], pt[2]>>
+             replacing(pt) == Exists(idOf(pt)) /\ ~Sees(p, ten[idOf(pt)])
+             creating(pt) == ~Exists(idOf(pt))
+             fits(pt) ==
+                 /\ sto[pt[3]].on /\ sto[pt[3]].st = "allocated" /\ sto[pt[3]].holder = p
+                 /\ sto[pt[3]].dep = d /\ sto[pt[3]].loc = pt[2]
+                 /\ pt[4] + pt[5] <= sto[pt[3]].size
              tens1 == [id \in Ids |->
-                        IF id = id0 THEN
-                          IF creating
-                          THEN [on |-> TRUE, acc |-> KeyAccess[k], ret |-> {r}, pub |-> <<d, proc[p].e>>,
-                                writer |-> IF KeyAccess[k] = "x" THEN p ELSE None, standby |-> {},
-                                sto |-> s0, wrote |-> IF KeyAccess[k] = "x" THEN {p} ELSE {}]
-                          ELSE IF replacing
-                          THEN [ten[id] EXCEPT !.ret = @ \cup {r}, !.pub = <<d, proc[p].e>>, !.sto = s0]
-                          ELSE [ten[id] EXCEPT !.ret = @ \cup {r}]
+                        IF \E pt \in puts : idOf(pt) = id
+                        THEN LET pt == CHOOSE q \in puts : idOf(q) = id IN
+                             IF creating(pt)
+                             THEN [on |-> TRUE, acc |-> KeyAccess[pt[1]], ret |-> {r}, pub |-> <<d, proc[p].e>>,
+                                   writer |-> IF KeyAccess[pt[1]] = "x" THEN p ELSE None, standby |-> {},
+                                   sto |-> pt[3], wrote |-> IF KeyAccess[pt[1]] = "x" THEN {p} ELSE {},
+                                   off |-> pt[4], len |-> pt[5]]
+                             ELSE IF replacing(pt)
+                             THEN [ten[id] EXCEPT !.ret = @ \cup {r}, !.pub = <<d, proc[p].e>>, !.sto = pt[3],
+                                                  !.off = pt[4], !.len = pt[5]]
+                             ELSE [ten[id] EXCEPT !.ret = @ \cup {r}]
                         ELSE ten[id]]
-             sto1 == [s \in Storages |-> IF s = s0 THEN [on |-> TRUE, size |-> size, loc |-> l] ELSE sto[s]]
-  <1>1. s0 \in Storages /\ ~sto[s0].on /\ id0 \in Ids /\ size \in Nat /\ d \in Deployments
-        /\ proc[p].st # "idle" /\ proc[p].e \in Epochs /\ r \in Deployments \X Scopes \X Epochs /\ r[1] = d
-    <2>1. s0 \in Storages /\ ~sto[s0].on
-      BY DEF FreeStorage
-    <2>2. Connected(p)
-      BY DEF Put
-    <2>3. proc[p].st # "idle"
-      BY <2>2 DEF Connected
-    <2>4. id0 \in Ids /\ size \in Nat /\ d \in Deployments
-      BY ProcOfTypes DEF Ids
-    <2> QED
-      BY <1>0, <2>1, <2>3, <2>4, RetainerType
-  <1>2. /\ Connected(p) /\ Held(p)
-        /\ Exists(id0) => (ten[id0].acc = "ro" /\ KeyAccess[k] = "ro" /\ ten[id0].pub[1] = d)
+             named(s) == \E pt \in puts : pt[3] = s
+             lies(s) == \E id \in Ids : tens1[id].on /\ tens1[id].sto = s
+  <1>1. /\ Connected(p) /\ Holds(p)
+        /\ \A pt \in puts : fits(pt)
+        /\ \A pt, q \in puts : idOf(pt) = idOf(q) => pt = q
+        /\ \A pt \in puts : Exists(idOf(pt)) => (ten[idOf(pt)].acc = "ro" /\ KeyAccess[pt[1]] = "ro")
+        /\ \A pt \in puts : Exists(idOf(pt)) => ten[idOf(pt)].pub[1] = d
+        /\ \A pt, q \in puts : (pt # q /\ KeyAccess[pt[1]] = "x") => q[3] # pt[3]
         /\ ten' = tens1
-        /\ sto' = [s \in Storages |-> IF \E id \in Ids : tens1[id].on /\ tens1[id].sto = s THEN sto1[s] ELSE NoStorage]
-        /\ (creating \/ replacing) =>
-              \A g \in Gpus : (HasLimit(d, g) /\ g = l /\ size > 0) => Usage(d, g) + size <= Limit(d, g)
-        /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
-    <2> DEFINE new(s) == CHOOSE n \in news : n[1] = s
-               idOf(pt) == <<pt[1], new(pt[2])[2]>>
-               creatingP(pt) == ~Exists(idOf(pt))
-               replacingP(pt) == Exists(idOf(pt)) /\ ~Sees(p, ten[idOf(pt)])
-               counted == {pt[2] : pt \in {q \in puts : creatingP(q) \/ (replacingP(q) /\ ~UnadmittedReplace)}}
-               added(g) == SumOf({s \in counted : new(s)[2] = g},
-                                 [s \in Storages |-> IF s \in counted THEN new(s)[3] ELSE 0])
-    <2>1. new(s0) = <<s0, l, size>> /\ idOf(<<k, s0>>) = id0
+        /\ sto' = [s \in Storages |->
+                    IF named(s) /\ lies(s)
+                    THEN IF sto[s].on
+                         THEN [sto[s] EXCEPT !.st = "retained", !.holder = None]
+                         ELSE LET pt == CHOOSE q \in puts : q[3] = s IN
+                              [on |-> TRUE, size |-> pt[4] + pt[5], loc |-> pt[2], dep |-> d,
+                               st |-> "retained", holder |-> None, origin |-> None]
+                    ELSE IF ~named(s) /\ sto[s].on /\ (sto[s].st # "retained" \/ lies(s))
+                    THEN sto[s]
+                    ELSE NoStorage]
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
+    BY DesignOff, HeldIffHolds DEF Put
+  <1>2. /\ proc[p].st # "idle" /\ proc[p].e \in Epochs
+        /\ r \in Deployments \X Scopes \X Epochs /\ r[1] = d /\ d \in Deployments
+    BY <1>0, <1>1, RetainerType, ProcOfTypes DEF Connected
+  (* The storages a put names are pending allocations of d, so no tensor lies in one. *)
+  <1>3. \A s \in Storages : named(s) =>
+          /\ sto[s].on /\ sto[s].st = "allocated" /\ sto[s].dep = d /\ sto[s].loc \in Locs
+          /\ \A id \in Ids : ten[id].on => ten[id].sto # s
+    BY <1>0, <1>1 DEF TensorInv
+  (* Each copy a put names, with the put that names it. *)
+  <1>4. \A id \in Ids : (\E pt \in puts : idOf(pt) = id) =>
+          LET pt == CHOOSE q \in puts : idOf(q) = id IN
+          /\ pt \in puts /\ idOf(pt) = id /\ fits(pt) /\ named(pt[3])
+          /\ pt[1] = id[1] /\ pt[2] = id[2] /\ pt[3] \in Storages /\ pt[4] \in Nat /\ pt[5] \in Nat
+    BY <1>1
+  <1>5. \A id \in Ids :
+          /\ tens1[id].on = (ten[id].on \/ \E pt \in puts : idOf(pt) = id)
+          /\ (~\E pt \in puts : idOf(pt) = id) => tens1[id] = ten[id]
+    <2> SUFFICES ASSUME NEW id \in Ids
+                 PROVE  /\ tens1[id].on = (ten[id].on \/ \E pt \in puts : idOf(pt) = id)
+                        /\ (~\E pt \in puts : idOf(pt) = id) => tens1[id] = ten[id]
       OBVIOUS
-    <2>2. creatingP(<<k, s0>>) = creating /\ replacingP(<<k, s0>>) = replacing
-      BY <2>1
-    <2>3. ten' = tens1 /\ sto' = [s \in Storages |-> IF \E id \in Ids : tens1[id].on /\ tens1[id].sto = s
-                                                     THEN sto1[s] ELSE NoStorage]
-      <3>1. \A id \in Ids : (\E pt \in puts : idOf(pt) = id) <=> id = id0
-        BY <2>1
-      <3>2. \A id \in Ids : (id = id0) => (CHOOSE q \in puts : idOf(q) = id) = <<k, s0>>
-        BY <2>1
-      <3>3. \A s \in Storages : (\E n \in news : n[1] = s) <=> s = s0
-        OBVIOUS
-      <3>4. [s \in Storages |-> IF \E n \in news : n[1] = s
-                                THEN [on |-> TRUE, size |-> new(s)[3], loc |-> new(s)[2]] ELSE sto[s]] = sto1
-        BY <2>1, <3>3
-      <3> QED
-        BY <2>1, <2>2, <3>1, <3>2, <3>4 DEF Put
-    <2>4. ASSUME creating \/ replacing, NEW g \in Gpus, HasLimit(d, g), g = l, size > 0
-          PROVE  Usage(d, g) + size <= Limit(d, g)
-      <3>1. counted = {s0}
-        BY <2>2, <2>4, DesignOff
-      <3>2. {s \in counted : new(s)[2] = g} = {s0}
-        BY <2>1, <2>4, <3>1
-      <3>3. added(g) = size
-        <4> DEFINE f == [s \in Storages |-> IF s \in counted THEN new(s)[3] ELSE 0]
-        <4>1. {s0} = {} \cup {s0} /\ s0 \notin {} /\ f[s0] = size
-          BY <1>1, <2>1, <3>1
-        <4>2. SumOf({s0}, f) = f[s0] + SumOf({}, f)
-          BY <1>1, <4>1, FS_EmptySet, SumOfAdd
+    <2>1. ten[id] \in TenRec
+      BY <1>0 DEF TypeInv, TenType
+    <2>2. CASE \E pt \in puts : idOf(pt) = id
+      <3> DEFINE pt == CHOOSE q \in puts : idOf(q) = id
+      <3>1. pt \in puts /\ idOf(pt) = id
+        BY <2>2
+      <3>2. CASE creating(pt)
+        BY <2>2, <3>1, <3>2
+      <3>3. CASE ~creating(pt)
+        <4>1. ten[id].on
+          BY <3>1, <3>3 DEF Exists
         <4> QED
-          BY <1>1, <3>2, <4>1, <4>2, SumOfEmpty
-      <3>4. Usage(d, g) + added(g) <= Limit(d, g)
-        BY <2>4, <3>3, DesignOff DEF Put
+          BY <2>1, <2>2, <3>1, <3>3, <4>1 DEF TenRec
       <3> QED
-        BY <3>3, <3>4
+        BY <3>2, <3>3
+    <2>3. CASE ~\E pt \in puts : idOf(pt) = id
+      <3>1. tens1[id] = ten[id]
+        BY <2>3
+      (* The equation between booleans needs the field to be one. *)
+      <3>2. ten[id].on \in BOOLEAN
+        BY <2>1 DEF TenRec
+      <3> QED
+        BY <2>3, <3>1, <3>2
     <2> QED
-      BY <2>1, <2>3, <2>4, DesignOff DEF Put
-  <1>3. TypeInv'
-    <2>1. TenType'
-      <3> SUFFICES ASSUME NEW id \in Ids PROVE ten'[id] \in TenRec
-        BY <1>2 DEF TenType
-      <3>1. ten[id] \in TenRec
-        BY <1>0 DEF TypeInv, TenType
-      <3> QED
-        BY <1>1, <1>2, <3>1 DEF TenRec
-    <2>2. sto1 \in [Storages -> StoRec]
-      BY <1>0, <1>1 DEF TypeInv, StoType, StoRec
-    <2>3. StoType'
-      BY <1>2, <2>2, NoStorageType DEF StoType
+      BY <2>2, <2>3
+  (* The storage records the step keeps and the ones it retains. *)
+  <1>14. \A s \in Storages :
+           /\ (~named(s) /\ sto[s].on /\ (sto[s].st # "retained" \/ lies(s))) => sto'[s] = sto[s]
+           /\ (named(s) /\ lies(s) /\ sto[s].on) => sto'[s] = [sto[s] EXCEPT !.st = "retained", !.holder = None]
+           /\ (named(s) /\ ~lies(s)) => sto'[s] = NoStorage
+    BY <1>1
+  (* A tensor no put names keeps its storage, which the put does not name. *)
+  <1>6. \A id \in Ids : (ten[id].on /\ ~\E pt \in puts : idOf(pt) = id) =>
+          /\ tens1[id] = ten[id] /\ ~named(ten[id].sto) /\ sto'[ten[id].sto] = sto[ten[id].sto]
+    <2> SUFFICES ASSUME NEW id \in Ids, ten[id].on, ~\E pt \in puts : idOf(pt) = id
+                 PROVE  tens1[id] = ten[id] /\ ~named(ten[id].sto) /\ sto'[ten[id].sto] = sto[ten[id].sto]
+      OBVIOUS
+    <2>1. tens1[id] = ten[id] /\ ten[id].sto \in Storages /\ sto[ten[id].sto].on
+          /\ sto[ten[id].sto].st = "retained"
+      BY <1>0, <1>5 DEF TensorInv
+    <2>2. ~named(ten[id].sto)
+      BY <1>3, <2>1
+    <2>3. lies(ten[id].sto)
+      BY <2>1
     <2> QED
-      BY <1>0, <1>2, <2>1, <2>3 DEF TypeInv, DepType, HconnType, ProcType, ShotType,
-         LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
-  <1>4. TensorInv'
-    <2> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
-                 PROVE  /\ ten'[id].ret # {}
-                        /\ ten'[id].pub[1] \in Deployments
-                        /\ \A r0 \in ten'[id].ret : r0[1] = ten'[id].pub[1]
-                        /\ ten'[id].sto \in Storages /\ sto'[ten'[id].sto].on
-                        /\ ten'[id].writer # None => proc[ten'[id].writer].st # "idle"
-                        /\ \A q \in ten'[id].standby : proc[q].st # "idle"
-                        /\ \A q \in ten'[id].wrote : proc[q].st # "idle" /\ (proc[q].alive => ten'[id].writer = q)
-      BY <1>2 DEF TensorInv
-    <2>1. CASE id # id0
-      <3>1. ten'[id] = ten[id] /\ ten[id].sto \in Storages /\ sto[ten[id].sto].on
-        BY <1>0, <1>2, <2>1 DEF TensorInv
-      <3>2. ten[id].sto # s0
-        BY <1>1, <3>1
-      <3>3. sto'[ten'[id].sto] = sto[ten[id].sto]
-        BY <1>2, <3>1, <3>2
-      <3> QED
-        BY <1>0, <3>1, <3>3 DEF TensorInv
-    <2>2. CASE id = id0 /\ creating
-      <3>1. sto'[s0] = [on |-> TRUE, size |-> size, loc |-> l]
-        BY <1>1, <1>2, <2>2
-      <3> QED
-        BY <1>1, <1>2, <2>2, <3>1
-    <2>3. CASE id = id0 /\ replacing
-      <3>1. ten[id0].on /\ ten[id0].pub[1] = d /\ ten[id0] \in TenRec
-        BY <1>0, <1>2, <2>3 DEF Exists, TypeInv, TenType
-      <3>2. /\ ten'[id0].ret = ten[id0].ret \cup {r}
-            /\ ten'[id0].pub = <<d, proc[p].e>>
-            /\ ten'[id0].sto = s0
-            /\ ten'[id0].writer = ten[id0].writer
-            /\ ten'[id0].standby = ten[id0].standby
-            /\ ten'[id0].wrote = ten[id0].wrote
-        BY <1>1, <1>2, <2>3, <3>1 DEF TenRec
-      <3>3. sto'[s0] = [on |-> TRUE, size |-> size, loc |-> l]
-        BY <1>1, <1>2, <2>3, <3>2
-      <3> QED
-        BY <1>0, <1>1, <2>3, <3>1, <3>2, <3>3 DEF TensorInv
-    <2>4. CASE id = id0 /\ reusing
-      <3>1. ten[id0].on /\ ten[id0].pub[1] = d /\ ten[id0] \in TenRec
-        BY <1>0, <1>2, <2>4 DEF Exists, TypeInv, TenType
-      <3>2. ten[id0].sto \in Storages /\ sto[ten[id0].sto].on /\ ten[id0].sto # s0
-        BY <1>0, <1>1, <3>1 DEF TensorInv
-      <3>3. /\ ten'[id0].ret = ten[id0].ret \cup {r}
-            /\ ten'[id0].pub = ten[id0].pub
-            /\ ten'[id0].sto = ten[id0].sto
-            /\ ten'[id0].writer = ten[id0].writer
-            /\ ten'[id0].standby = ten[id0].standby
-            /\ ten'[id0].wrote = ten[id0].wrote
-        BY <1>1, <1>2, <2>4, <3>1 DEF TenRec
-      <3>4. sto'[ten'[id0].sto] = sto[ten[id0].sto]
-        BY <1>1, <1>2, <2>4, <3>2, <3>3
-      <3> QED
-        BY <1>0, <1>1, <2>4, <3>1, <3>2, <3>3, <3>4 DEF TensorInv
-    <2> QED
-      BY <2>1, <2>2, <2>3, <2>4
-  <1>5. QuotaBound'
-    <2> SUFFICES ASSUME NEW d0 \in Deployments, NEW g \in Gpus, HasLimit(d0, g)'
-                 PROVE  Usage(d0, g)' <= Limit(d0, g)'
-      BY DEF QuotaBound, Fits
-    <2>1. HasLimit(d0, g) /\ Limit(d0, g)' = Limit(d0, g) /\ Limit(d0, g) \in Nat
-          /\ Usage(d0, g) \in Nat /\ Usage(d0, g) <= Limit(d0, g)
-      BY <1>0, <1>2, LimitNat, UsageNat DEF TypeInv, HasLimit, Stated, Limit, QuotaBound, Fits
-    <2>2. \A s \in Storages : s # s0 /\ sto'[s].on => sto'[s] = sto[s]
-      BY <1>2 DEF NoStorage
-    <2>3. \A s \in StoragesOf(d0, g)' : s # s0 => s \in StoragesOf(d0, g) /\ sto'[s].size = sto[s].size
-      <3> SUFFICES ASSUME NEW s \in StoragesOf(d0, g)', s # s0
-                   PROVE  s \in StoragesOf(d0, g) /\ sto'[s].size = sto[s].size
-        OBVIOUS
-      <3>1. s \in Storages /\ sto'[s].on /\ sto'[s].loc = g /\ sto'[s] = sto[s]
-        BY <2>2 DEF StoragesOf
-      <3>2. PICK id \in Ids : ten'[id].on /\ ten'[id].sto = s /\ \E r0 \in ten'[id].ret : r0[1] = d0
-        BY DEF StoragesOf
-      <3>3. ten[id].on /\ ten[id].sto = s /\ \E r0 \in ten[id].ret : r0[1] = d0
-        <4>1. CASE id # id0
-          BY <1>2, <3>2, <4>1
-        <4>2. CASE id = id0
-          <5>0. ten[id0] \in TenRec
-            BY <1>0, <1>1 DEF TypeInv, TenType
-          <5>1. reusing
-            BY <1>1, <1>2, <3>2, <4>2, <5>0 DEF TenRec
-          <5>2. ten[id0].on /\ ten[id0].sto = s /\ ten[id0].pub[1] = d
-            BY <1>1, <1>2, <3>2, <4>2, <5>0, <5>1 DEF Exists, TenRec
-          <5>3. ten[id0].ret # {} /\ \A r0 \in ten[id0].ret : r0[1] = d
-            BY <1>0, <1>1, <5>2 DEF TensorInv
-          <5>4. ten'[id0].ret = ten[id0].ret \cup {r}
-            BY <1>1, <1>2, <5>0, <5>1 DEF TenRec
-          <5>5. d0 = d
-            BY <1>1, <3>2, <4>2, <5>3, <5>4
+      BY <1>1, <2>1, <2>2, <2>3
+  (* A copy a put names lies in the put's storage, or keeps its own when it reads its copy. *)
+  <1>7. \A id \in Ids : (\E pt \in puts : idOf(pt) = id) =>
+          LET pt == CHOOSE q \in puts : idOf(q) = id IN
+          /\ tens1[id].on
+          /\ tens1[id].sto = IF creating(pt) \/ replacing(pt) THEN pt[3] ELSE ten[id].sto
+          /\ sto'[tens1[id].sto].on /\ sto'[tens1[id].sto].st = "retained"
+          /\ sto'[tens1[id].sto].loc = id[2] /\ sto'[tens1[id].sto].dep = tens1[id].pub[1]
+          /\ tens1[id].off + tens1[id].len <= sto'[tens1[id].sto].size
+          /\ tens1[id].pub[1] = d
+    <2> SUFFICES ASSUME NEW id \in Ids, NEW pt0 \in puts, idOf(pt0) = id
+                 PROVE  LET pt == CHOOSE q \in puts : idOf(q) = id IN
+                        /\ tens1[id].on
+                        /\ tens1[id].sto = IF creating(pt) \/ replacing(pt) THEN pt[3] ELSE ten[id].sto
+                        /\ sto'[tens1[id].sto].on /\ sto'[tens1[id].sto].st = "retained"
+                        /\ sto'[tens1[id].sto].loc = id[2] /\ sto'[tens1[id].sto].dep = tens1[id].pub[1]
+                        /\ tens1[id].off + tens1[id].len <= sto'[tens1[id].sto].size
+                        /\ tens1[id].pub[1] = d
+      OBVIOUS
+    <2> DEFINE pt == CHOOSE q \in puts : idOf(q) = id
+    <2>1. pt \in puts /\ idOf(pt) = id /\ fits(pt) /\ named(pt[3]) /\ pt[3] \in Storages
+          /\ pt[4] \in Nat /\ pt[5] \in Nat /\ pt[2] = id[2]
+      BY <1>4
+    <2>2. ten[id] \in TenRec
+      BY <1>0 DEF TypeInv, TenType
+    <2>3. CASE creating(pt) \/ replacing(pt)
+      <3>1. tens1[id].on /\ tens1[id].sto = pt[3] /\ tens1[id].off = pt[4] /\ tens1[id].len = pt[5]
+            /\ tens1[id].pub = <<d, proc[p].e>>
+        <4>0. \E q \in puts : idOf(q) = id
+          BY <2>1
+        <4>1. CASE creating(pt)
+          BY <4>0, <4>1
+        <4>2. CASE ~creating(pt) /\ replacing(pt)
+          <5>1. tens1[id] = [ten[id] EXCEPT !.ret = @ \cup {r}, !.pub = <<d, proc[p].e>>, !.sto = pt[3],
+                                            !.off = pt[4], !.len = pt[5]]
+            BY <4>0, <4>2
+          <5>2. ten[id].on
+            BY <4>2 DEF Exists
           <5> QED
-            BY <4>2, <5>2, <5>3, <5>5
+            BY <2>2, <5>1, <5>2 DEF TenRec
+        <4> QED
+          BY <2>3, <4>1, <4>2
+      <3>2. lies(pt[3])
+        BY <3>1
+      <3>3. sto'[pt[3]] = [sto[pt[3]] EXCEPT !.st = "retained", !.holder = None]
+        BY <1>14, <2>1, <3>2
+      <3>4. sto[pt[3]] \in StoRec
+        BY <1>0, <2>1 DEF TypeInv, StoType
+      <3> QED
+        BY <2>1, <2>3, <3>1, <3>3, <3>4 DEF StoRec
+    <2>4. CASE ~(creating(pt) \/ replacing(pt))
+      <3>1. ten[id].on /\ Sees(p, ten[id])
+        BY <2>1, <2>4 DEF Exists
+      <3>2. tens1[id] = [ten[id] EXCEPT !.ret = @ \cup {r}]
+        BY <2>1, <2>4
+      <3>3. tens1[id].on /\ tens1[id].sto = ten[id].sto /\ tens1[id].pub = ten[id].pub
+            /\ tens1[id].off = ten[id].off /\ tens1[id].len = ten[id].len
+        BY <2>2, <3>1, <3>2 DEF TenRec
+      <3>4. ten[id].sto \in Storages /\ sto[ten[id].sto].on /\ sto[ten[id].sto].st = "retained"
+            /\ sto[ten[id].sto].loc = id[2] /\ sto[ten[id].sto].dep = ten[id].pub[1]
+            /\ ten[id].off + ten[id].len <= sto[ten[id].sto].size
+        BY <1>0, <3>1 DEF TensorInv
+      <3>5. ~named(ten[id].sto) /\ lies(ten[id].sto)
+        BY <1>3, <3>3, <3>4
+      <3>6. sto'[ten[id].sto] = sto[ten[id].sto]
+        BY <1>14, <3>4, <3>5
+      <3>7. ten[id].pub[1] = d
+        <4>1. Exists(idOf(pt))
+          BY <2>1, <3>1 DEF Exists
+        <4> QED
+          BY <1>1, <2>1, <4>1
+      <3> QED
+        BY <2>4, <3>3, <3>4, <3>6, <3>7
+    <2> QED
+      BY <2>3, <2>4
+  <1>8. TenType'
+    <2> SUFFICES ASSUME NEW id \in Ids PROVE tens1[id] \in TenRec
+      BY <1>1 DEF TenType
+    <2>1. ten[id] \in TenRec
+      BY <1>0 DEF TypeInv, TenType
+    <2>2. KeyAccess[id[1]] \in {"ro", "x"} /\ proc[p].e \in Epochs /\ p \in Procs
+      BY <1>2, Assumptions DEF WellFormed, Ids
+    <2> QED
+      BY <1>2, <1>4, <2>1, <2>2 DEF TenRec
+  <1>9. StoType'
+    <2> SUFFICES ASSUME NEW s \in Storages PROVE sto'[s] \in StoRec
+      BY <1>1 DEF StoType
+    <2>1. sto[s] \in StoRec
+      BY <1>0 DEF TypeInv, StoType
+    <2>2. named(s) => sto[s].on
+      BY <1>3
+    <2> QED
+      BY <1>1, <2>1, <2>2, NoStorageType DEF StoRec
+  <1>10. TypeInv'
+    BY <1>0, <1>1, <1>8, <1>9 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
+       LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
+  <1>11. TensorInv'
+    <2>1. ASSUME NEW id \in Ids, tens1[id].on
+          PROVE  /\ tens1[id].ret # {}
+                 /\ tens1[id].pub[1] \in Deployments
+                 /\ \A r0 \in tens1[id].ret : r0[1] = tens1[id].pub[1]
+                 /\ tens1[id].sto \in Storages /\ sto'[tens1[id].sto].on
+                 /\ sto'[tens1[id].sto].st = "retained" /\ sto'[tens1[id].sto].loc = id[2]
+                 /\ sto'[tens1[id].sto].dep = tens1[id].pub[1]
+                 /\ tens1[id].off + tens1[id].len <= sto'[tens1[id].sto].size
+                 /\ tens1[id].acc = "x" => \A other \in Ids : (tens1[other].on /\ other # id) => tens1[other].sto # tens1[id].sto
+                 /\ tens1[id].writer # None => proc'[tens1[id].writer].st # "idle"
+                 /\ \A q \in tens1[id].standby : proc'[q].st # "idle"
+                 /\ \A q \in tens1[id].wrote : proc'[q].st # "idle" /\ (proc'[q].alive => tens1[id].writer = q)
+      <3>1. CASE ~\E pt \in puts : idOf(pt) = id
+        <4>0. tens1[id] = ten[id]
+          BY <1>5, <3>1
+        <4>1. ten[id].on /\ tens1[id] = ten[id] /\ sto'[ten[id].sto] = sto[ten[id].sto]
+              /\ ~named(ten[id].sto)
+          <5>1. ten[id].on
+            BY <2>1, <4>0
+          <5> QED
+            BY <1>6, <3>1, <4>0, <5>1
+        <4>2. tens1[id].acc = "x" => \A other \in Ids : (tens1[other].on /\ other # id) => tens1[other].sto # tens1[id].sto
+          <5> SUFFICES ASSUME tens1[id].acc = "x", NEW other \in Ids, tens1[other].on, other # id
+                       PROVE  tens1[other].sto # tens1[id].sto
+            OBVIOUS
+          <5>1. CASE ~\E pt \in puts : idOf(pt) = other
+            BY <1>0, <1>5, <1>6, <4>1, <5>1 DEF TensorInv
+          <5>2. CASE \E pt \in puts : idOf(pt) = other
+            (* The other copy lies in its put's storage, or keeps its own live one. *)
+            <6> DEFINE qt == CHOOSE q \in puts : idOf(q) = other
+            <6>0. qt \in puts /\ idOf(qt) = other /\ named(qt[3])
+              BY <1>4, <5>2
+            <6>1. tens1[other].sto = IF creating(qt) \/ replacing(qt) THEN qt[3] ELSE ten[other].sto
+              BY <1>7, <5>2
+            <6>2. CASE creating(qt) \/ replacing(qt)
+              <7>1. named(tens1[other].sto)
+                BY <6>0, <6>1, <6>2
+              <7> QED
+                BY <4>1, <7>1
+            <6>3. CASE ~(creating(qt) \/ replacing(qt))
+              <7>1. ten[other].on /\ tens1[other].sto = ten[other].sto
+                BY <6>0, <6>1, <6>3 DEF Exists
+              <7> QED
+                BY <1>0, <4>1, <7>1 DEF TensorInv
+            <6> QED
+              BY <6>2, <6>3
+          <5> QED
+            BY <5>1, <5>2
+        <4> QED
+          BY <1>0, <1>1, <4>1, <4>2 DEF TensorInv
+      <3>2. CASE \E pt \in puts : idOf(pt) = id
+        <4> DEFINE pt == CHOOSE q \in puts : idOf(q) = id
+        <4>1. pt \in puts /\ idOf(pt) = id /\ fits(pt) /\ pt[1] = id[1] /\ pt[3] \in Storages
+          BY <1>4, <3>2
+        <4>2. ten[id] \in TenRec
+          BY <1>0 DEF TypeInv, TenType
+        <4>3. /\ sto'[tens1[id].sto].on /\ sto'[tens1[id].sto].st = "retained"
+              /\ sto'[tens1[id].sto].loc = id[2] /\ sto'[tens1[id].sto].dep = tens1[id].pub[1]
+              /\ tens1[id].off + tens1[id].len <= sto'[tens1[id].sto].size
+              /\ tens1[id].pub[1] = d
+              /\ tens1[id].sto = IF creating(pt) \/ replacing(pt) THEN pt[3] ELSE ten[id].sto
+          BY <1>7, <3>2
+        <4>4. tens1[id].sto \in Storages
+          BY <1>0, <4>1, <4>3 DEF TensorInv, Exists
+        (* The references: a new tensor's are p's, an existing one's are its own. *)
+        <4>5. /\ tens1[id].ret # {} /\ \A r0 \in tens1[id].ret : r0[1] = d
+              /\ tens1[id].writer # None => proc[tens1[id].writer].st # "idle"
+              /\ \A q \in tens1[id].standby : proc[q].st # "idle"
+              /\ \A q \in tens1[id].wrote : proc[q].st # "idle" /\ (proc[q].alive => tens1[id].writer = q)
+              /\ tens1[id].acc = IF creating(pt) THEN KeyAccess[id[1]] ELSE "ro"
+          <5>1. CASE creating(pt)
+            BY <1>2, <4>1, <5>1
+          <5>2. CASE ~creating(pt)
+            <6>1. ten[id].on /\ ten[id].acc = "ro" /\ ten[id].pub[1] = d
+              BY <1>1, <4>1, <5>2 DEF Exists
+            <6>2. /\ tens1[id].ret = ten[id].ret \cup {r} /\ tens1[id].writer = ten[id].writer
+                  /\ tens1[id].standby = ten[id].standby /\ tens1[id].wrote = ten[id].wrote
+                  /\ tens1[id].acc = ten[id].acc
+              BY <4>1, <4>2, <5>2 DEF TenRec
+            <6>3. tens1[id].ret # {} /\ \A r0 \in tens1[id].ret : r0[1] = d
+              <7>1. \A r0 \in ten[id].ret : r0[1] = d
+                BY <1>0, <6>1 DEF TensorInv
+              <7> QED
+                BY <1>2, <6>2, <7>1
+            <6>4. /\ tens1[id].writer # None => proc[tens1[id].writer].st # "idle"
+                  /\ \A q \in tens1[id].standby : proc[q].st # "idle"
+                  /\ \A q \in tens1[id].wrote : proc[q].st # "idle" /\ (proc[q].alive => tens1[id].writer = q)
+              BY <1>0, <6>1, <6>2 DEF TensorInv
+            <6>5. tens1[id].acc = IF creating(pt) THEN KeyAccess[id[1]] ELSE "ro"
+              BY <5>2, <6>1, <6>2
+            <6> QED
+              BY <6>3, <6>4, <6>5
+          <5> QED
+            BY <5>1, <5>2
+        (* An exclusive tensor is a new one in a storage no other tensor takes. *)
+        <4>6. tens1[id].acc = "x" => \A other \in Ids : (tens1[other].on /\ other # id) => tens1[other].sto # tens1[id].sto
+          <5> SUFFICES ASSUME tens1[id].acc = "x", NEW other \in Ids, tens1[other].on, other # id
+                       PROVE  tens1[other].sto # tens1[id].sto
+            OBVIOUS
+          <5>1. creating(pt) /\ KeyAccess[pt[1]] = "x" /\ tens1[id].sto = pt[3]
+            BY <4>1, <4>5, <4>3
+          <5>2. CASE ~\E q \in puts : idOf(q) = other
+            BY <1>3, <1>5, <1>6, <4>1, <5>1, <5>2
+          <5>3. CASE \E q \in puts : idOf(q) = other
+            <6> DEFINE qt == CHOOSE q \in puts : idOf(q) = other
+            <6>1. qt \in puts /\ idOf(qt) = other /\ qt # pt
+              BY <1>4, <4>1, <5>3
+            <6>2. qt[3] # pt[3]
+              BY <1>1, <4>1, <5>1, <6>1
+            <6>3. tens1[other].sto = qt[3] \/ (tens1[other].sto = ten[other].sto /\ ten[other].on)
+              <7>0. tens1[other].sto = IF creating(qt) \/ replacing(qt) THEN qt[3] ELSE ten[other].sto
+                BY <1>7, <5>3
+              <7>1. CASE creating(qt) \/ replacing(qt)
+                BY <7>0, <7>1
+              <7>2. CASE ~(creating(qt) \/ replacing(qt))
+                BY <6>1, <7>0, <7>2 DEF Exists
+              <7> QED
+                BY <7>1, <7>2
+            <6> QED
+              BY <1>3, <4>1, <5>1, <6>2, <6>3
+          <5> QED
+            BY <5>2, <5>3
+        <4> QED
+          BY <1>1, <1>2, <4>3, <4>4, <4>5, <4>6
+      <3> QED
+        BY <3>1, <3>2
+    <2>2. ASSUME NEW s \in Storages, sto'[s].on
+          PROVE  /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs /\ sto'[s].st # "none"
+                 /\ sto'[s].st = "retained" => \E id \in Ids : tens1[id].on /\ tens1[id].sto = s
+      <3>1. CASE named(s) /\ lies(s)
+        <4>1. sto[s].on /\ sto[s] \in StoRec /\ sto[s].dep \in Deployments /\ sto[s].loc \in Locs
+          BY <1>0, <1>3, <3>1 DEF TypeInv, StoType, TensorInv
+        <4> QED
+          BY <1>1, <3>1, <4>1 DEF StoRec
+      <3>2. CASE ~(named(s) /\ lies(s))
+        <4>1. ~named(s) /\ sto[s].on /\ (sto[s].st # "retained" \/ lies(s)) /\ sto'[s] = sto[s]
+          BY <1>1, <2>2, <3>2 DEF NoStorage
+        <4> QED
+          BY <1>0, <4>1 DEF TensorInv
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <1>1, <2>1, <2>2 DEF TensorInv
+  <1>12. QuotaBound'
+    <2>1. \A d0 \in Deployments, g \in Gpus :
+            /\ StoragesOf(d0, g)' \subseteq StoragesOf(d0, g)
+            /\ \A s \in StoragesOf(d0, g)' : sto'[s].size <= sto[s].size
+      <3> SUFFICES ASSUME NEW d0 \in Deployments, NEW g \in Gpus, NEW s \in StoragesOf(d0, g)'
+                   PROVE  s \in StoragesOf(d0, g) /\ sto'[s].size <= sto[s].size
+        OBVIOUS
+      <3>1. s \in Storages /\ sto'[s].on /\ sto'[s].loc = g /\ sto'[s].dep = d0
+        BY DEF StoragesOf
+      <3>2. sto[s].on /\ sto[s] \in StoRec /\ sto'[s].loc = sto[s].loc /\ sto'[s].dep = sto[s].dep
+            /\ sto'[s].size = sto[s].size
+        <4>1. CASE named(s) /\ lies(s)
+          BY <1>0, <1>1, <1>3, <3>1, <4>1 DEF TypeInv, StoType, StoRec
+        <4>2. CASE ~(named(s) /\ lies(s))
+          BY <1>0, <1>1, <3>1, <4>2 DEF TypeInv, StoType, NoStorage
         <4> QED
           BY <4>1, <4>2
       <3> QED
-        BY <3>1, <3>3 DEF StoragesOf
-    <2>4. s0 \in StoragesOf(d0, g)' => (d0 = d /\ g = l /\ (creating \/ replacing) /\ sto'[s0].size = size)
-      <3> SUFFICES ASSUME s0 \in StoragesOf(d0, g)'
-                   PROVE  d0 = d /\ g = l /\ (creating \/ replacing) /\ sto'[s0].size = size
+        BY <3>1, <3>2 DEF StoragesOf, StoRec
+    <2>2. \A d0 \in Deployments, g \in Gpus :
+            Usage(d0, g)' <= Usage(d0, g) /\ Stated(d0, g, limits') \subseteq Stated(d0, g, limits)
+      <3> SUFFICES ASSUME NEW d0 \in Deployments, NEW g \in Gpus
+                   PROVE  Usage(d0, g)' <= Usage(d0, g) /\ Stated(d0, g, limits') \subseteq Stated(d0, g, limits)
         OBVIOUS
-      <3>1. sto'[s0].on /\ sto'[s0].loc = g
-            /\ \E id \in Ids : ten'[id].on /\ ten'[id].sto = s0 /\ \E r0 \in ten'[id].ret : r0[1] = d0
-        BY DEF StoragesOf
-      <3>2. PICK id \in Ids : ten'[id].on /\ ten'[id].sto = s0 /\ \E r0 \in ten'[id].ret : r0[1] = d0
-        BY <3>1
-      <3>3. id = id0 /\ (creating \/ replacing)
-        <4>1. \A id1 \in Ids : ten[id1].on => ten[id1].sto # s0
-          BY <1>0, <1>1 DEF TensorInv
-        <4>2. ten[id0] \in TenRec
-          BY <1>0, <1>1 DEF TypeInv, TenType
-        <4> QED
-          BY <1>1, <1>2, <3>2, <4>1, <4>2 DEF Exists, TenRec
-      <3>4. sto'[s0] = [on |-> TRUE, size |-> size, loc |-> l]
-        BY <1>1, <1>2, <3>2
-      <3>5. d0 = d
-        <4>1. ten[id0] \in TenRec
-          BY <1>0, <1>1 DEF TypeInv, TenType
-        <4>2. \A r0 \in ten'[id0].ret : r0[1] = d
-          BY <1>0, <1>1, <1>2, <3>3, <4>1 DEF TensorInv, Exists, TenRec
-        <4> QED
-          BY <3>2, <3>3, <4>2
-      <3> QED
-        BY <3>1, <3>3, <3>4, <3>5
-    <2>5. CASE s0 \notin StoragesOf(d0, g)'
-      <3>1. StoragesOf(d0, g)' \subseteq StoragesOf(d0, g)
-            /\ \A s \in StoragesOf(d0, g)' : sto'[s].size <= sto[s].size
-        BY <1>0, <2>3, <2>5 DEF TypeInv, StoType, StoRec, StoragesOf
-      <3>2. \A s \in Scopes, e0 \in Epochs, i \in Items :
+      <3>1. \A s \in Scopes, e0 \in Epochs, i \in Items :
               WorkerRes(d0, s, e0, <<g, i>>, res, lost)' <= WorkerRes(d0, s, e0, <<g, i>>, res, lost)
         <4> SUFFICES ASSUME NEW s \in Scopes, NEW e0 \in Epochs, NEW i \in Items
                      PROVE  WorkerRes(d0, s, e0, <<g, i>>, res, lost)' <= WorkerRes(d0, s, e0, <<g, i>>, res, lost)
           OBVIOUS
         <4>1. WorkerRes(d0, s, e0, <<g, i>>, res, lost)' = WorkerRes(d0, s, e0, <<g, i>>, res, lost)
-          BY <1>2 DEF WorkerRes, Connected
+          BY <1>1 DEF WorkerRes, Connected
         <4>2. WorkerRes(d0, s, e0, <<g, i>>, res, lost) \in Nat
           BY <1>0, WorkerResSetProps DEF TypeInv, ResType, LostType, Slots
         <4> QED
           BY <4>1, <4>2
-      <3>3. \A i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
-        BY <1>0, <1>2 DEF TypeInv, TsType, TsRec, Slots
-      <3>4. Usage(d0, g)' <= Usage(d0, g)
-        BY <1>0, <1>3, <3>1, <3>2, <3>3, UsageLe
-      <3>5. Usage(d0, g)' \in Nat
-        BY <1>3, UsageNatP
+      <3>2. \A i \in Items : ts'.res[<<g, i>>] <= ts.res[<<g, i>>]
+        BY <1>0, <1>1 DEF TypeInv, TsType, TsRec, Slots
       <3> QED
-        BY <2>1, <3>4, <3>5
-    <2>6. CASE s0 \in StoragesOf(d0, g)'
-      <3>1. d0 = d /\ g = l /\ (creating \/ replacing) /\ sto'[s0].size = size
-        BY <2>4, <2>6
-      <3>2. s0 \notin StoragesOf(d0, g)
-        BY <1>1 DEF StoragesOf
-      <3> DEFINE fSto == [s \in Storages |-> sto[s].size]
-                 fStoP == [s \in Storages |-> sto'[s].size]
-                 fComb == [s \in Storages |-> IF s = s0 THEN size ELSE sto[s].size]
-      <3>3. StoragesOf(d0, g)' \subseteq StoragesOf(d0, g) \cup {s0}
-        BY <2>3
-      <3>4. IsFiniteSet(StoragesOf(d0, g)) /\ IsFiniteSet(StoragesOf(d0, g)')
-            /\ IsFiniteSet(StoragesOf(d0, g) \cup {s0})
-        BY QuotaFiniteness, QuotaFinitenessP, FS_AddElement
-      <3>5. SumOf(StoragesOf(d0, g)', fStoP) = SumOf(StoragesOf(d0, g)', fComb)
-        <4>1. \A s \in StoragesOf(d0, g)' : fStoP[s] \in Nat /\ fStoP[s] = fComb[s]
-          BY <1>1, <1>3, <2>3, <3>1 DEF TypeInv, StoType, StoRec, StoragesOf
-        <4> QED
-          BY <3>4, <4>1, SumOfEq
-      <3>6. SumOf(StoragesOf(d0, g)', fComb) <= SumOf(StoragesOf(d0, g) \cup {s0}, fComb)
-        <4>1. \A s \in StoragesOf(d0, g) \cup {s0} : fComb[s] \in Nat
-          BY <1>0, <1>1 DEF TypeInv, StoType, StoRec, StoragesOf
-        <4> QED
-          BY <3>3, <3>4, <4>1, SumOfSubset
-      <3>7. SumOf(StoragesOf(d0, g) \cup {s0}, fComb) = size + SumOf(StoragesOf(d0, g), fSto)
-        <4>1. \A s \in StoragesOf(d0, g) \cup {s0} : fComb[s] \in Nat
-          BY <1>0, <1>1 DEF TypeInv, StoType, StoRec, StoragesOf
-        <4>2. SumOf(StoragesOf(d0, g) \cup {s0}, fComb) = fComb[s0] + SumOf(StoragesOf(d0, g), fComb)
-          BY <3>2, <3>4, <4>1, SumOfAdd
-        <4>3. SumOf(StoragesOf(d0, g), fComb) = SumOf(StoragesOf(d0, g), fSto)
-          <5>1. \A s \in StoragesOf(d0, g) : fComb[s] \in Nat /\ fComb[s] = fSto[s]
-            BY <1>0, <3>2 DEF TypeInv, StoType, StoRec, StoragesOf
-          <5> QED
-            BY <3>4, <5>1, SumOfEq
-        <4>4. fComb[s0] = size
-          BY <1>1
-        <4> QED
-          BY <4>2, <4>3, <4>4
-      <3>8. Usage(d0, g)' <= Usage(d0, g) + size
-        <4>1. SumOf(StoragesOf(d0, g)', fStoP) \in Nat /\ SumOf(StoragesOf(d0, g), fSto) \in Nat
-              /\ SumOf(Scopes \X Epochs \X Items,
-                       [y \in Scopes \X Epochs \X Items |-> WorkerRes(d0, y[1], y[2], <<g, y[3]>>, res, lost)]) \in Nat
-              /\ SumOf(Items, [i \in Items |-> ts.res[<<g, i>>]]) \in Nat
-          BY <1>0, <1>3, UsageOfNat, UsageNatP DEF TypeInv, ResType, LostType, TsType, TsRec
-        <4>2. \A y \in Scopes \X Epochs \X Items :
-                WorkerRes(d0, y[1], y[2], <<g, y[3]>>, res, lost)' = WorkerRes(d0, y[1], y[2], <<g, y[3]>>, res, lost)
-          BY <1>2 DEF WorkerRes, Connected
-        <4>3. SumOf(Scopes \X Epochs \X Items,
-                    [y \in Scopes \X Epochs \X Items |-> WorkerRes(d0, y[1], y[2], <<g, y[3]>>, res, lost)'])
-              = SumOf(Scopes \X Epochs \X Items,
-                      [y \in Scopes \X Epochs \X Items |-> WorkerRes(d0, y[1], y[2], <<g, y[3]>>, res, lost)])
-          BY <4>2
-        <4>4. SumOf(Items, [i \in Items |-> ts'.res[<<g, i>>]]) = SumOf(Items, [i \in Items |-> ts.res[<<g, i>>]])
-          BY <1>2
-        <4> QED
-          BY <1>1, <3>5, <3>6, <3>7, <4>1, <4>3, <4>4 DEF Usage, UsageOf
-      <3>9. Usage(d0, g) + size <= Limit(d0, g)
-        <4>1. CASE size = 0
-          BY <2>1, <4>1
-        <4>2. CASE size > 0
-          BY <1>2, <2>1, <3>1, <4>2
-        <4> QED
-          BY <1>1, <4>1, <4>2
-      <3>10. Usage(d0, g)' \in Nat
-        BY <1>3, UsageNatP
-      <3> QED
-        BY <1>1, <2>1, <3>8, <3>9, <3>10
+        BY <1>0, <1>10, <1>1, <2>1, <3>1, <3>2, UsageLe
     <2> QED
-      BY <2>5, <2>6
-  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>2, ProcKept, TaskKept, ReservedKept DEF IndInv
+      BY <1>0, <1>10, <2>2, QuotaMonotone
+  <1>13. ProcInv' /\ TaskInv' /\ ReservedLive'
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>1, <1>10, <1>11, <1>12, <1>13 DEF IndInv
 
 -----------------------------------------------------------------------------
 THEOREM StepPromoteWait ==
-  ASSUME IndInv, NEW p \in Procs, NEW id \in Ids, PromoteWait(p, id)
+  ASSUME IndInv, NEW p \in Procs, NEW I \in SUBSET Ids, PromoteWait(p, I)
   PROVE  IndInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv
     BY DEF IndInv
-  <1>1. /\ Exists(id)
-        /\ shot' = [q \in Procs |-> IF q \in PromoteVictims(p, id) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
-        /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
-    BY DEF PromoteWait
+  <1>1. /\ \A id \in I : Exists(id)
+        /\ shot' = [q \in Procs |-> IF q \in PromoteVictims(p, I) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
+        /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    BY DEF PromoteWait, Promotable
   <1>2. TypeInv'
     <2>1. ShotType'
       BY <1>0, <1>1 DEF TypeInv, ShotType
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>3. ProcInv'
     <2> SUFFICES ASSUME NEW q \in Procs
                  PROVE  /\ proc[q].st = "idle" => ~proc[q].alive /\ shot'[q] = "none"
                         /\ proc[q].st # "idle" => proc[q].e \in Epochs
                         /\ shot'[q] = "done" => proc[q].st # "idle" /\ ~proc[q].alive
       BY <1>1 DEF ProcInv
-    <2>1. proc[q].st = "idle" => q \notin PromoteVictims(p, id)
+    <2>1. proc[q].st = "idle" => q \notin PromoteVictims(p, I)
       BY <1>0, <1>1 DEF PromoteVictims, TensorInv, Exists
     <2>2. shot'[q] = "done" => shot[q] = "done"
       BY <1>1
@@ -648,59 +702,85 @@ THEOREM StepPromoteWait ==
 
 -----------------------------------------------------------------------------
 THEOREM StepPromote ==
-  ASSUME IndInv, NEW p \in Procs, NEW id \in Ids, Promote(p, id)
+  ASSUME IndInv, NEW p \in Procs, NEW I \in SUBSET Ids, Promote(p, I)
   PROVE  IndInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
     BY DEF IndInv
-  <1>1. /\ Connected(p) /\ Exists(id) /\ PromoteVictims(p, id) = {}
-        /\ ten' = [ten EXCEPT ![id].writer = p, ![id].standby = @ \ {p}, ![id].wrote = @ \cup {p}]
-        /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
-    BY DesignOff DEF Promote
+  <1>1. /\ Connected(p) /\ (\A id \in I : Exists(id)) /\ PromoteVictims(p, I) = {}
+        /\ ten' = [id \in Ids |-> IF id \in I
+                                  THEN [ten[id] EXCEPT !.writer = p, !.standby = @ \ {p}, !.wrote = @ \cup {p}]
+                                  ELSE ten[id]]
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
+    BY DesignOff DEF Promote, Promotable
   <1>2. proc[p].st # "idle"
     BY <1>1 DEF Connected
+  <1>7. \A id \in Ids :
+          /\ ten'[id].on = ten[id].on
+          /\ ten[id].on => /\ ten'[id].sto = ten[id].sto /\ ten'[id].pub = ten[id].pub
+                           /\ ten'[id].acc = ten[id].acc /\ ten'[id].off = ten[id].off
+                           /\ ten'[id].len = ten[id].len /\ ten'[id].ret = ten[id].ret
+    <2> SUFFICES ASSUME NEW id \in Ids
+                 PROVE  /\ ten'[id].on = ten[id].on
+                        /\ ten[id].on => /\ ten'[id].sto = ten[id].sto /\ ten'[id].pub = ten[id].pub
+                                         /\ ten'[id].acc = ten[id].acc /\ ten'[id].off = ten[id].off
+                                         /\ ten'[id].len = ten[id].len /\ ten'[id].ret = ten[id].ret
+      OBVIOUS
+    <2>1. ten[id] \in TenRec
+      BY <1>0 DEF TypeInv, TenType
+    <2> QED
+      BY <1>1, <2>1 DEF TenRec
   <1>3. TypeInv'
     <2>1. TenType'
+      <3> SUFFICES ASSUME NEW id \in Ids PROVE ten'[id] \in TenRec
+        BY <1>1 DEF TenType
       <3>1. ten[id] \in TenRec
         BY <1>0 DEF TypeInv, TenType
-      <3>2. [ten[id] EXCEPT !.writer = p, !.standby = @ \ {p}, !.wrote = @ \cup {p}] \in TenRec
-        BY <3>1 DEF TenRec
       <3> QED
-        BY <1>0, <1>1, <3>2 DEF TypeInv, TenType
+        BY <1>1, <3>1 DEF TenRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>4. TensorInv'
+    <2>0. /\ \A id \in Ids : ten'[id].on =>
+               /\ ten'[id].pub[1] \in Deployments
+               /\ ten'[id].sto \in Storages /\ sto'[ten'[id].sto].on
+               /\ sto'[ten'[id].sto].st = "retained" /\ sto'[ten'[id].sto].loc = id[2]
+               /\ sto'[ten'[id].sto].dep = ten'[id].pub[1]
+               /\ ten'[id].off + ten'[id].len <= sto'[ten'[id].sto].size
+               /\ ten'[id].acc = "x" => \A other \in Ids : (ten'[other].on /\ other # id) => ten'[other].sto # ten'[id].sto
+          /\ \A s \in Storages : sto'[s].on =>
+               /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs /\ sto'[s].st # "none"
+               /\ sto'[s].st = "retained" => \E id \in Ids : ten'[id].on /\ ten'[id].sto = s
+      BY <1>0, <1>1, <1>7, LayoutKept
     <2> SUFFICES ASSUME NEW id0 \in Ids, ten'[id0].on
                  PROVE  /\ ten'[id0].ret # {}
-                        /\ ten'[id0].pub[1] \in Deployments
                         /\ \A r0 \in ten'[id0].ret : r0[1] = ten'[id0].pub[1]
-                        /\ ten'[id0].sto \in Storages /\ sto[ten'[id0].sto].on
-                        /\ ten'[id0].writer # None => proc[ten'[id0].writer].st # "idle"
-                        /\ \A q \in ten'[id0].standby : proc[q].st # "idle"
-                        /\ \A q \in ten'[id0].wrote : proc[q].st # "idle" /\ (proc[q].alive => ten'[id0].writer = q)
-      BY <1>1 DEF TensorInv
-    <2>1. CASE id0 # id
-      BY <1>0, <1>1, <2>1 DEF TensorInv, TypeInv, TenType
-    <2>2. CASE id0 = id
-      <3>1. /\ ten'[id].ret = ten[id].ret /\ ten'[id].pub = ten[id].pub /\ ten'[id].sto = ten[id].sto
-            /\ ten'[id].writer = p /\ ten'[id].standby = ten[id].standby \ {p}
-            /\ ten'[id].wrote = ten[id].wrote \cup {p}
-        <4>1. ten[id] \in TenRec
+                        /\ ten'[id0].writer # None => proc'[ten'[id0].writer].st # "idle"
+                        /\ \A q \in ten'[id0].standby : proc'[q].st # "idle"
+                        /\ \A q \in ten'[id0].wrote : proc'[q].st # "idle" /\ (proc'[q].alive => ten'[id0].writer = q)
+      BY <2>0 DEF TensorInv
+    <2>1. CASE id0 \notin I
+      BY <1>0, <1>1, <2>1 DEF TensorInv
+    <2>2. CASE id0 \in I
+      <3>1. /\ ten'[id0].ret = ten[id0].ret /\ ten'[id0].pub = ten[id0].pub
+            /\ ten'[id0].writer = p /\ ten'[id0].standby = ten[id0].standby \ {p}
+            /\ ten'[id0].wrote = ten[id0].wrote \cup {p}
+        <4>1. ten[id0] \in TenRec
           BY <1>0 DEF TypeInv, TenType
         <4> QED
-          BY <1>0, <1>1, <4>1 DEF TypeInv, TenType, TenRec
-      <3>2. \A q \in ten'[id].wrote : proc[q].alive => ten'[id].writer = q
-        <4> SUFFICES ASSUME NEW q \in ten'[id].wrote, proc[q].alive PROVE ten'[id].writer = q
+          BY <1>1, <2>2, <4>1 DEF TenRec
+      <3>2. \A q \in ten'[id0].wrote : proc[q].alive => ten'[id0].writer = q
+        <4> SUFFICES ASSUME NEW q \in ten'[id0].wrote, proc[q].alive PROVE ten'[id0].writer = q
           OBVIOUS
         <4>1. CASE q = p
           BY <3>1, <4>1
         <4>2. CASE q # p
-          <5>1. q \in ten[id].wrote /\ ten[id].writer = q
-            BY <1>0, <1>1, <3>1, <4>2 DEF TensorInv, Exists
+          <5>1. q \in ten[id0].wrote /\ ten[id0].writer = q
+            BY <1>0, <1>1, <2>2, <3>1, <4>2 DEF TensorInv, Exists
           <5>2. q \in Procs /\ q # None
             BY <1>0, <5>1 DEF TypeInv, TenType, TenRec
           <5>3. shot[q] = "done"
-            BY <1>1, <4>2, <5>1, <5>2 DEF PromoteVictims
+            BY <1>1, <2>2, <4>2, <5>1, <5>2 DEF PromoteVictims
           <5>4. ~proc[q].alive
             BY <1>0, <5>2, <5>3 DEF ProcInv
           <5> QED
@@ -711,39 +791,10 @@ THEOREM StepPromote ==
         BY <1>0, <1>1, <1>2, <2>2, <3>1, <3>2 DEF TensorInv, Exists
     <2> QED
       BY <2>1, <2>2
-  <1>5. QuotaBound'
-    <2>1. \A id0 \in Ids : ten'[id0].on = ten[id0].on /\ ten'[id0].sto = ten[id0].sto /\ ten'[id0].ret = ten[id0].ret
-      <3> SUFFICES ASSUME NEW id0 \in Ids PROVE
-            ten'[id0].on = ten[id0].on /\ ten'[id0].sto = ten[id0].sto /\ ten'[id0].ret = ten[id0].ret
-        OBVIOUS
-      <3>1. ten[id0] \in TenRec
-        BY <1>0 DEF TypeInv, TenType
-      <3> QED
-        BY <1>0, <1>1, <3>1 DEF TypeInv, TenType, TenRec
-    <2>2. \A d \in Deployments, g \in Gpus : StoragesOf(d, g)' = StoragesOf(d, g)
-      BY <1>1, <2>1 DEF StoragesOf
-    <2>3. \A d \in Deployments, g \in Gpus :
-            Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
-      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
-                   PROVE  Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
-        OBVIOUS
-      <3>1. \A s \in StoragesOf(d, g) : sto'[s].size = sto[s].size
-        BY <1>1
-      <3>2. \A s \in Scopes, e0 \in Epochs, i \in Items :
-              WorkerRes(d, s, e0, <<g, i>>, res, lost)' = WorkerRes(d, s, e0, <<g, i>>, res, lost)
-        BY <1>1 DEF WorkerRes, Connected
-      <3>3. \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
-        BY <1>1
-      <3>4. Usage(d, g)' = Usage(d, g)
-        BY <1>0, <1>3, <2>2, <3>1, <3>2, <3>3, UsageEq
-      <3> QED
-        BY <1>1, <3>4 DEF HasLimit, Stated, Limit
-    <2> QED
-      BY <1>0, <2>3 DEF QuotaBound, Fits
-  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+  <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>3, <1>4, <1>6 DEF IndInv
 
 -----------------------------------------------------------------------------
 THEOREM StepReleaseWrite ==
@@ -753,8 +804,25 @@ THEOREM StepReleaseWrite ==
     BY DEF IndInv
   <1>1. /\ ten' = [id \in Ids |-> IF id[1] \in C /\ Exists(id) /\ ten[id].writer = p
                                   THEN [ten[id] EXCEPT !.writer = None, !.wrote = @ \ {p}] ELSE ten[id]]
-        /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
     BY DEF ReleaseWrite
+  <1>5. \A id \in Ids :
+          /\ ten'[id].on = ten[id].on
+          /\ ten[id].on => /\ ten'[id].sto = ten[id].sto /\ ten'[id].pub = ten[id].pub
+                           /\ ten'[id].acc = ten[id].acc /\ ten'[id].off = ten[id].off
+                           /\ ten'[id].len = ten[id].len /\ ten'[id].ret = ten[id].ret
+                           /\ ten'[id].standby = ten[id].standby
+    <2> SUFFICES ASSUME NEW id \in Ids
+                 PROVE  /\ ten'[id].on = ten[id].on
+                        /\ ten[id].on => /\ ten'[id].sto = ten[id].sto /\ ten'[id].pub = ten[id].pub
+                                         /\ ten'[id].acc = ten[id].acc /\ ten'[id].off = ten[id].off
+                                         /\ ten'[id].len = ten[id].len /\ ten'[id].ret = ten[id].ret
+                                         /\ ten'[id].standby = ten[id].standby
+      OBVIOUS
+    <2>1. ten[id] \in TenRec
+      BY <1>0 DEF TypeInv, TenType
+    <2> QED
+      BY <1>1, <2>1 DEF TenRec
   <1>2. TypeInv'
     <2>1. TenType'
       <3> SUFFICES ASSUME NEW id \in Ids PROVE ten'[id] \in TenRec
@@ -765,20 +833,28 @@ THEOREM StepReleaseWrite ==
         BY <1>1, <3>1 DEF TenRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>3. TensorInv'
+    <2>0. /\ \A id \in Ids : ten'[id].on =>
+               /\ ten'[id].pub[1] \in Deployments
+               /\ ten'[id].sto \in Storages /\ sto'[ten'[id].sto].on
+               /\ sto'[ten'[id].sto].st = "retained" /\ sto'[ten'[id].sto].loc = id[2]
+               /\ sto'[ten'[id].sto].dep = ten'[id].pub[1]
+               /\ ten'[id].off + ten'[id].len <= sto'[ten'[id].sto].size
+               /\ ten'[id].acc = "x" => \A other \in Ids : (ten'[other].on /\ other # id) => ten'[other].sto # ten'[id].sto
+          /\ \A s \in Storages : sto'[s].on =>
+               /\ sto'[s].dep \in Deployments /\ sto'[s].loc \in Locs /\ sto'[s].st # "none"
+               /\ sto'[s].st = "retained" => \E id \in Ids : ten'[id].on /\ ten'[id].sto = s
+      BY <1>0, <1>1, <1>5, LayoutKept
     <2> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
                  PROVE  /\ ten'[id].ret # {}
-                        /\ ten'[id].pub[1] \in Deployments
                         /\ \A r0 \in ten'[id].ret : r0[1] = ten'[id].pub[1]
-                        /\ ten'[id].sto \in Storages /\ sto[ten'[id].sto].on
-                        /\ ten'[id].writer # None => proc[ten'[id].writer].st # "idle"
-                        /\ \A q \in ten'[id].standby : proc[q].st # "idle"
-                        /\ \A q \in ten'[id].wrote : proc[q].st # "idle" /\ (proc[q].alive => ten'[id].writer = q)
-      BY <1>1 DEF TensorInv
+                        /\ ten'[id].writer # None => proc'[ten'[id].writer].st # "idle"
+                        /\ \A q \in ten'[id].standby : proc'[q].st # "idle"
+                        /\ \A q \in ten'[id].wrote : proc'[q].st # "idle" /\ (proc'[q].alive => ten'[id].writer = q)
+      BY <2>0 DEF TensorInv
     <2>1. CASE id[1] \in C /\ Exists(id) /\ ten[id].writer = p
-      <3>1. /\ ten'[id].ret = ten[id].ret /\ ten'[id].pub = ten[id].pub /\ ten'[id].sto = ten[id].sto
-            /\ ten'[id].standby = ten[id].standby /\ ten'[id].writer = None
+      <3>1. /\ ten'[id].writer = None
             /\ ten'[id].wrote = ten[id].wrote \ {p}
         <4>1. ten[id] \in TenRec
           BY <1>0 DEF TypeInv, TenType
@@ -787,44 +863,15 @@ THEOREM StepReleaseWrite ==
       <3>2. \A q \in ten'[id].wrote : ~proc[q].alive
         BY <1>0, <2>1, <3>1 DEF TensorInv, Exists
       <3> QED
-        BY <1>0, <2>1, <3>1, <3>2 DEF TensorInv, Exists
+        BY <1>0, <1>1, <1>5, <2>1, <3>1, <3>2 DEF TensorInv, Exists
     <2>2. CASE ~(id[1] \in C /\ Exists(id) /\ ten[id].writer = p)
       BY <1>0, <1>1, <2>2 DEF TensorInv
     <2> QED
       BY <2>1, <2>2
-  <1>4. QuotaBound'
-    <2>1. \A id \in Ids : ten'[id].on = ten[id].on /\ ten'[id].sto = ten[id].sto /\ ten'[id].ret = ten[id].ret
-      <3> SUFFICES ASSUME NEW id \in Ids PROVE
-            ten'[id].on = ten[id].on /\ ten'[id].sto = ten[id].sto /\ ten'[id].ret = ten[id].ret
-        OBVIOUS
-      <3>1. ten[id] \in TenRec
-        BY <1>0 DEF TypeInv, TenType
-      <3> QED
-        BY <1>1, <3>1 DEF TenRec
-    <2>2. \A d \in Deployments, g \in Gpus : StoragesOf(d, g)' = StoragesOf(d, g)
-      BY <1>1, <2>1 DEF StoragesOf
-    <2>3. \A d \in Deployments, g \in Gpus :
-            Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
-      <3> SUFFICES ASSUME NEW d \in Deployments, NEW g \in Gpus
-                   PROVE  Usage(d, g)' = Usage(d, g) /\ HasLimit(d, g)' = HasLimit(d, g) /\ Limit(d, g)' = Limit(d, g)
-        OBVIOUS
-      <3>1. \A s \in StoragesOf(d, g) : sto'[s].size = sto[s].size
-        BY <1>1
-      <3>2. \A s \in Scopes, e0 \in Epochs, i \in Items :
-              WorkerRes(d, s, e0, <<g, i>>, res, lost)' = WorkerRes(d, s, e0, <<g, i>>, res, lost)
-        BY <1>1 DEF WorkerRes, Connected
-      <3>3. \A i \in Items : ts'.res[<<g, i>>] = ts.res[<<g, i>>]
-        BY <1>1
-      <3>4. Usage(d, g)' = Usage(d, g)
-        BY <1>0, <1>2, <2>2, <3>1, <3>2, <3>3, UsageEq
-      <3> QED
-        BY <1>1, <3>4 DEF HasLimit, Stated, Limit
-    <2> QED
-      BY <1>0, <2>3 DEF QuotaBound, Fits
-  <1>5. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+  <1>4. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv
 
 -----------------------------------------------------------------------------
 THEOREM StepReserve ==
@@ -844,7 +891,7 @@ THEOREM StepReserve ==
         /\ stated1 # {} => ~(UsageOf(d, g, res1, lost1, ts.res) > Min(stated1))
         /\ limits' = limits1 /\ res' = res1 /\ lost' = lost1
         /\ wonly' = IF \E y \in R : y[2] > 0 THEN wonly \ {<<d, proc[p].e>>} ELSE wonly
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, ts, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, ts, task, rs>>
     BY AdmittedIff, OverrunIff DEF Reserve
   <1>2. d \in Deployments /\ proc[p].e \in Epochs /\ key \in Deployments \X Scopes \X Epochs
         /\ lim \in Nat /\ b \in Nat
@@ -872,7 +919,7 @@ THEOREM StepReserve ==
       BY <1>0, <1>1 DEF TypeInv, WonlyType
     <2> QED
       BY <1>0, <1>1, <2>1, <2>3, <2>4, <2>5 DEF TypeInv, DepType, HconnType, ProcType,
-         ShotType, TenType, StoType, TsType, TaskType, RsType
+         ShotType, TenType, StoType, SessType, TsType, TaskType, RsType
   <1>4. ReservedLive'
     BY <1>0, <1>1 DEF ReservedLive, Connected, TypeInv, ResType
   <1>5. QuotaBound'

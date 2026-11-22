@@ -4,34 +4,86 @@
 (* every action of Next and for a stutter, then                            *)
 (*     Spec => []IndInv                                                    *)
 (*     Spec => [](TypeOK /\ Safety)   (S1 QuotaBound, S2 OneWriter,        *)
-(*                                     S3 ReservedLive, S4 TaskEnd)        *)
-(*     Spec => Scoped                 (S2)                                 *)
-(*     Spec => HandsOver              (S3)                                 *)
-(*     Spec => Retired                (S5)                                 *)
-(*     Spec => PriorityOrder          (S6)                                 *)
+(*                                     S3 ReservedLive, S4 TaskEnd,        *)
+(*                                     S8 Layout)                          *)
+(* The step properties (Scoped, SessionScoped, HandsOver, Retired,         *)
+(* PriorityOrder) are StorageAction's.                                     *)
 (***************************************************************************)
-EXTENDS StorageStep1, StorageStep2, StorageStep3, StorageStep4, StorageAction
+EXTENDS StorageStep1, StorageStep2, StorageStep3, StorageStep4, StorageStep5
 
 USE Assumptions DEF Design, WellFormed
 
 LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
-  <1>1. UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+  <1>1. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
     BY DEF vars
   <1> QED
     BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
 
+(* FreeStorage is a storage number when one is free.                        *)
+LEMMA FreeStorageIn ==
+  ASSUME \E s \in Storages : ~sto[s].on
+  PROVE  FreeStorage \in Storages /\ ~sto[FreeStorage].on
+  BY DEF FreeStorage
+
+LOCAL LEMMA StepHead ==
+  ASSUME IndInv, NEW h \in Heads,
+         \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+         \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+               e \notin R /\ Claim(h, cl, S, e, R)
+         \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+         \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+         \/ \E src \in Storages, l \in Locs :
+               (\E s \in Storages : ~sto[s].on)
+               /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+         \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+         \/ \E k \in Sessions : CloseSession(h, k)
+  PROVE  IndInv'
+  <1>1. CASE \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+             \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                   e \notin R /\ Claim(h, cl, S, e, R)
+             \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+             \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+    BY <1>1, StepHeadConnect, StepHeadDisconnect, StepClaimWait, StepClaim,
+       StepUnclaim, StepPublish, StepKeepWeights
+  <1>2. CASE \E src \in Storages, l \in Locs :
+               (\E s \in Storages : ~sto[s].on)
+               /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+    <2>1. PICK src \in Storages, l \in Locs :
+               (\E s \in Storages : ~sto[s].on)
+               /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+      BY <1>2
+    <2>2. FreeStorage \in Storages
+      BY <2>1, FreeStorageIn
+    <2>3. (IF l \in Gpus THEN None ELSE sto[src].loc) \in Locs \cup {None}
+      BY DEF IndInv, TypeInv, StoType, StoRec
+    <2> QED
+      BY <2>1, <2>2, <2>3, StepMoveBegin
+  <1>3. CASE \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+             \/ \E k \in Sessions : CloseSession(h, k)
+    <2>1. dep[HeadOf[h]].claim \in Nat
+      BY DEF IndInv, TypeInv, DepType, DepRec
+    <2> QED
+      BY <1>3, <2>1, StepSessions
+  <1> QED
+    BY <1>1, <1>2, <1>3
+
 LOCAL LEMMA StepProc ==
   ASSUME IndInv, NEW p \in Procs,
          \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-         \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+         \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+         \/ "fail" \in Env /\ ShootFail(p)
+         \/ "prune" \in Env /\ Prune({p}, {})
+         \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
          \/ \E K \in SUBSET Ids :
                \/ Retain(p, K) \/ GetWait(p, K)
                \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
-         \/ \E k \in Keys, l \in Locs, size \in Sizes :
-               (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-         \/ \E id \in Ids : PromoteWait(p, id) \/ Promote(p, id)
+         \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+         \/ \E s \in Storages, C \in SUBSET Keys :
+               C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+         \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+               ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
          \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
          \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                Reserve(p, g, lim, {<<i, b>>})
@@ -40,26 +92,42 @@ LOCAL LEMMA StepProc ==
                \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
   PROVE  IndInv'
   <1>1. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
-             \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
-    BY <1>1, StepLaunch, StepConnect, StepDie, StepDisconnect, StepShootDone, StepKill
-  <1>2. CASE (\E K \in SUBSET Ids :
+             \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+             \/ ("fail" \in Env /\ ShootFail(p)) \/ ("prune" \in Env /\ Prune({p}, {}))
+    BY <1>1, StepLaunch, StepConnect, StepDie, StepDisconnect, StepShootDone, StepKill, StepFenced,
+       StepShootFail, StepPrune
+  <1>2. CASE \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+    BY <1>2, FreeStorageIn, StepAllocate
+  <1>3. CASE (\E K \in SUBSET Ids :
                 \/ Retain(p, K) \/ GetWait(p, K)
                 \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode))
-             \/ (\E k \in Keys, l \in Locs, size \in Sizes :
-                   (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>}))
-             \/ (\E id \in Ids : PromoteWait(p, id) \/ Promote(p, id))
+             \/ (\E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I)))
              \/ (\E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k}))
              \/ (\E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                    Reserve(p, g, lim, {<<i, b>>}))
-    BY <1>2, StepRetain, StepGetWait, StepGet, StepPut, StepPromoteWait, StepPromote,
+    BY <1>3, StepRetain, StepGetWait, StepGet, StepPromoteWait, StepPromote,
        StepReleaseWrite, StepReserve
-  <1>3. CASE \E t \in Tasks :
+  <1>4. CASE \E s \in Storages, C \in SUBSET Keys :
+               C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+    <2>1. PICK s \in Storages, C \in SUBSET Keys :
+               C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+      BY <1>4
+    <2>2. sto[s].loc \in Locs
+      BY <2>1 DEF IndInv, TensorInv
+    <2>3. {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C} \in SUBSET (Keys \X Locs \X Storages \X Nat \X Nat)
+      BY <2>2
+    <2> QED
+      BY <2>1, <2>3, StepPut
+  <1>5. CASE UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+               ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+    BY <1>5, DesignOff
+  <1>6. CASE \E t \in Tasks :
                \/ Cancel(p, t)
                \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
     <2>1. PICK t \in Tasks :
                \/ Cancel(p, t)
                \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-      BY <1>3
+      BY <1>6
     <2>2. CASE Cancel(p, t)
       BY <2>2, StepCancel
     <2>3. CASE \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
@@ -73,7 +141,7 @@ LOCAL LEMMA StepProc ==
     <2> QED
       BY <2>1, <2>2, <2>3
   <1> QED
-    BY <1>1, <1>2, <1>3
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6
 
 THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE IndInv'
@@ -84,17 +152,26 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
                \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
-    BY <1>1, StepHeadConnect, StepHeadDisconnect, StepClaimWait, StepClaim,
-       StepUnclaim, StepPublish, StepKeepWeights
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+    BY <1>1, StepHead
   <1>2. CASE \E p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
-               \/ \E k \in Keys, l \in Locs, size \in Sizes :
-                     (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-               \/ \E id \in Ids : PromoteWait(p, id) \/ Promote(p, id)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -102,18 +179,26 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
     BY <1>2, StepProc
-  <1>3. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
-    BY <1>3, StepTsStart, StepTsDie, StepTsClose, StepTsReap, StepTsSettle
-  <1>4. CASE \E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>})
-    BY <1>4, StepTsReserve
-  <1>5. CASE \E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t)
-    BY <1>5, StepStartChunk, StepEndChunk, StepTsReport, StepExpire
-  <1>6. CASE BeginRestart \/ Agree \/ GiveUp \/ Handover
-    BY <1>6, StepRestartControl, StepHandover
-  <1>7. CASE UNCHANGED vars
-    BY <1>7, Stutter
+  <1>3. CASE \E s \in Storages :
+               \/ "unallocate" \in Env /\ Unallocate(s)
+               \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+    BY <1>3, StepUnallocate, StepAllocated
+  <1>4. CASE \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
+    BY <1>4, StepRelocate
+  <1>5. CASE \E k \in Sessions : SessionEnd(k)
+    BY <1>5, StepSessions
+  <1>6. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
+    BY <1>6, StepTsStart, StepTsDie, StepTsClose, StepTsReap, StepTsSettle
+  <1>7. CASE \E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>})
+    BY <1>7, StepTsReserve
+  <1>8. CASE \E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t)
+    BY <1>8, StepStartChunk, StepEndChunk, StepTsReport, StepExpire
+  <1>9. CASE BeginRestart \/ Agree \/ GiveUp \/ Handover
+    BY <1>9, StepRestartControl, StepHandover
+  <1>10. CASE UNCHANGED vars
+    BY <1>10, Stutter
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Next
 
 -----------------------------------------------------------------------------
 THEOREM Invariant == Spec => []IndInv
@@ -154,27 +239,9 @@ THEOREM SafeTaskEnd == Spec => []TaskEnd
   <1> QED
     BY <1>1, Safe, PTL
 
-THEOREM SafeScoped == Spec => Scoped
-  <1>1. IndInv /\ [Next]_vars => [ScopedStep]_vars
-    BY StepScoped
+THEOREM SafeLayout == Spec => []Layout
+  <1>1. (TypeOK /\ Safety) => Layout
+    BY DEF Safety
   <1> QED
-    BY <1>1, Invariant, PTL DEF Spec, Scoped
-
-THEOREM SafeHandsOver == Spec => HandsOver
-  <1>1. [Next]_vars => [Handover => UNCHANGED carried]_vars
-    BY StepHandsOver
-  <1> QED
-    BY <1>1, PTL DEF Spec, HandsOver
-
-THEOREM SafeRetired == Spec => Retired
-  <1>1. IndInv /\ [Next]_vars => [RetiredStep]_vars
-    BY StepRetired
-  <1> QED
-    BY <1>1, Invariant, PTL DEF Spec, Retired
-
-THEOREM SafePriority == Spec => PriorityOrder
-  <1>1. IndInv /\ [Next]_vars => [PriorityStep]_vars
-    BY StepPriority
-  <1> QED
-    BY <1>1, Invariant, PTL DEF Spec, PriorityOrder
+    BY <1>1, Safe, PTL
 =============================================================================

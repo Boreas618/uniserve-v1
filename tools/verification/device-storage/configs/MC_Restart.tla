@@ -9,4 +9,5 @@ CONSTANTS d1, h1, p1, s1, c1, w, x, g1, t1
 MCHeadOf == h1 :> d1
 MCProcOf == p1 :> [d |-> d1, s |-> s1, gen |-> 1]
 MCKeyAccess == x :> "x"
+MCKeyOffset == [k \in DOMAIN MCKeyAccess |-> 0]
 =============================================================================

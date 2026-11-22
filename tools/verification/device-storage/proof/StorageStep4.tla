@@ -17,14 +17,14 @@ THEOREM StepTsStart ==
     BY DEF IndInv
   <1>1. /\ ts.st = "down" /\ ~ts.conn
         /\ ts' = [st |-> "up", conn |-> TRUE, alive |-> TRUE, res |-> [x \in Slots |-> 0], starts |-> ts.starts + 1]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
     BY DEF TsStart
   <1>2. TypeInv'
     <2>1. TsType'
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TaskType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TaskType, RsType
   <1>3. TaskInv'
     BY <1>0, <1>1 DEF TaskInv
   <1>4. ReservedLive'
@@ -66,7 +66,7 @@ THEOREM StepTsReserve ==
   <1>1. /\ ts.conn
         /\ \A d \in Deployments : HasLimit(d, g) => ~(UsageOf(d, g, res, lost, res1) > Limit(d, g))
         /\ ts' = [ts EXCEPT !.res = res1]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
     BY OverrunIff DEF TsReserve
   <1>2. res1 \in [Slots -> Nat]
     <2> SUFFICES ASSUME NEW x \in Slots PROVE res1[x] \in Nat
@@ -85,7 +85,7 @@ THEOREM StepTsReserve ==
       BY <1>0, <1>1, <1>2 DEF TypeInv, TsType, TsRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TaskType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TaskType, RsType
   <1>4. TaskInv'
     <2>1. ts'.st = ts.st /\ ts'.alive = ts.alive
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
@@ -141,7 +141,7 @@ THEOREM StepTsDie ==
     BY DEF IndInv
   <1>1. /\ ts' = [ts EXCEPT !.alive = FALSE]
         /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.inflight = FALSE]]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
     BY DEF TsDie
   <1>2. TypeInv'
     <2>1. TsType'
@@ -155,7 +155,7 @@ THEOREM StepTsDie ==
         BY <1>1, <3>1 DEF TaskRec
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, RsType
   <1>3. TaskInv'
     <2>1. ~ts'.alive
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
@@ -210,7 +210,7 @@ THEOREM StepTsClose ==
         /\ task' = [t \in Tasks |-> IF task[t].st = "run"
                                     THEN [task[t] EXCEPT !.st = "lost", !.reaped = ts.st = "down"]
                                     ELSE task[t]]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
     BY DesignOff DEF TsClose
   <1>2. TypeInv'
     <2>1. TsType'
@@ -224,7 +224,7 @@ THEOREM StepTsClose ==
         BY <1>1, <3>1 DEF TaskRec
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, RsType
   <1>3. TaskInv'
     <2>1. ts'.st = ts.st /\ ts'.alive = ts.alive
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
@@ -309,7 +309,7 @@ THEOREM StepTsReap ==
   <1>1. /\ ts.st = "up" /\ ~ts.alive
         /\ ts' = [ts EXCEPT !.st = "down"]
         /\ task' = [t \in Tasks |-> IF task[t].st = "lost" THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
     BY DEF TsReap
   <1>2. TypeInv'
     <2>1. TsType'
@@ -323,7 +323,7 @@ THEOREM StepTsReap ==
         BY <1>1, <3>1 DEF TaskRec
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, RsType
   <1>3. TaskInv'
     <2>1. ~ts'.alive
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
@@ -379,7 +379,7 @@ THEOREM StepTsSettle ==
     BY DEF IndInv
   <1>1. /\ task' = [t \in Tasks |-> IF task[t].st = "lost" /\ task[t].reaped
                                     THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF TsSettle
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -391,7 +391,7 @@ THEOREM StepTsSettle ==
         BY <1>1, <3>1 DEF TaskRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, RsType
   <1>3. TaskInv'
     <2>1. \A t \in Tasks :
             /\ task'[t].inflight = task[t].inflight /\ task'[t].left = task[t].left
@@ -425,14 +425,14 @@ THEOREM StepSubmit ==
   <1>1. /\ task' = [task EXCEPT ![t] = [st |-> "run", owner |-> c, prio |-> prio, regions |-> srcs \cup dsts,
                                         cancel |-> FALSE, deadline |-> dl, left |-> Chunks, inflight |-> FALSE,
                                         reaped |-> FALSE]]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF Submit
   <1>2. TypeInv'
     <2>1. TaskType'
       BY <1>0, <1>1 DEF TypeInv, TaskType, TaskRec
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, RsType
   <1>3. TaskInv'
     <2>1. task'[t].st = "run" /\ ~task'[t].reaped /\ ~task'[t].inflight
           /\ \A u \in Tasks : u # t => task'[u] = task[u]
@@ -451,7 +451,7 @@ THEOREM StepCancel ==
   <1>0. TypeInv /\ TaskInv
     BY DEF IndInv
   <1>1. /\ task' = [task EXCEPT ![t].cancel = TRUE]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF Cancel
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -463,7 +463,7 @@ THEOREM StepCancel ==
         BY <1>0, <1>1, <3>2 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, RsType
   <1>3. TaskInv'
     <2>1. task'[t].st = task[t].st /\ task'[t].reaped = task[t].reaped
           /\ task'[t].inflight = task[t].inflight /\ task'[t].left = task[t].left
@@ -489,7 +489,7 @@ THEOREM StepExpire ==
   <1>0. TypeInv /\ TaskInv
     BY DEF IndInv
   <1>1. /\ task' = [task EXCEPT ![t].cancel = TRUE]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF Expire
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -501,7 +501,7 @@ THEOREM StepExpire ==
         BY <1>0, <1>1, <3>2 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, RsType
   <1>3. TaskInv'
     <2>1. task'[t].st = task[t].st /\ task'[t].reaped = task[t].reaped
           /\ task'[t].inflight = task[t].inflight /\ task'[t].left = task[t].left
@@ -528,7 +528,7 @@ THEOREM StepStartChunk ==
     BY DEF IndInv
   <1>1. /\ ts.alive /\ Queued(t)
         /\ task' = [task EXCEPT ![t].inflight = TRUE]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF StartChunk
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -540,7 +540,7 @@ THEOREM StepStartChunk ==
         BY <1>0, <1>1, <3>2 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, RsType
   <1>3. TaskInv'
     <2>1. (task[t].st = "run" \/ (task[t].st = "lost" /\ ~task[t].reaped)) /\ task[t].left > 0
       BY <1>1 DEF Queued, Copying
@@ -570,7 +570,7 @@ THEOREM StepEndChunk ==
     BY DEF IndInv
   <1>1. /\ task[t].inflight
         /\ task' = [task EXCEPT ![t].inflight = FALSE, ![t].left = @ - 1]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF EndChunk
   <1>2. task[t].left \in Nat /\ task[t].left > 0 /\ task[t].left - 1 \in Nat
     BY <1>0, <1>1 DEF TypeInv, TaskType, TaskRec, TaskInv
@@ -584,7 +584,7 @@ THEOREM StepEndChunk ==
         BY <1>0, <1>1, <3>2 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, RsType
   <1>4. TaskInv'
     <2>1. ~task'[t].inflight /\ task'[t].st = task[t].st /\ task'[t].reaped = task[t].reaped
       <3>1. task[t] \in TaskRec
@@ -610,7 +610,7 @@ THEOREM StepTsReport ==
     BY DEF IndInv
   <1>1. /\ ~task[t].inflight
         /\ task' = [task EXCEPT ![t].st = "done"]
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF TsReport
   <1>2. TypeInv'
     <2>1. TaskType'
@@ -622,7 +622,7 @@ THEOREM StepTsReport ==
         BY <1>0, <1>1, <3>2 DEF TypeInv, TaskType
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-         LimitsType, ResType, LostType, WonlyType, TsType, RsType
+         LimitsType, ResType, LostType, WonlyType, SessType, TsType, RsType
   <1>3. TaskInv'
     <2>1. task'[t].st = "done" /\ ~task'[t].inflight
       <3>1. task[t] \in TaskRec
@@ -647,11 +647,11 @@ THEOREM StepRestartControl ==
   <1>0. TypeInv
     BY DEF IndInv
   <1>1. /\ RsType'
-        /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
+        /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
     BY <1>0 DEF BeginRestart, Agree, GiveUp, TypeInv, RsType, RsRec
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
-       LimitsType, ResType, LostType, WonlyType, TsType, TaskType
+       LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType
   <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
     BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
   <1> QED
@@ -669,7 +669,7 @@ THEOREM StepHandover ==
         /\ rs' = [st |-> "none", n |-> rs.n + 1, handed |-> rs.handed + 1]
         /\ UNCHANGED carried
     BY DesignOff DEF Handover
-  <1>2. UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly>>
+  <1>2. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly>>
     BY <1>1 DEF carried
   <1>3. TypeInv'
     <2>1. TsType'
@@ -685,7 +685,7 @@ THEOREM StepHandover ==
       BY <1>0, <1>1 DEF TypeInv, RsType, RsRec
     <2> QED
       BY <1>0, <1>2, <2>1, <2>2, <2>3 DEF TypeInv, DepType, HconnType, ProcType, ShotType,
-         TenType, StoType, LimitsType, ResType, LostType, WonlyType
+         TenType, StoType, LimitsType, ResType, LostType, WonlyType, SessType
   <1>4. TaskInv'
     <2>1. ~ts'.alive
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec

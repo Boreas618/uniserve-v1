@@ -1,26 +1,32 @@
 ---------------------------- MODULE DeviceStorage ----------------------------
 (***************************************************************************)
 (* The design model of the Storage Server's device storage and of its      *)
-(* Transfer Server (`specs/storage.md`, `crates/storage-server`): claims    *)
-(* of a deployment by its heads, the scopes and epochs that retain         *)
-(* tensors, the epochs a head claims, publishes and retires, read-only and *)
-(* exclusive tensors in their storages with their writer and standbys, the *)
+(* Transfer Server (`specs/storage.md`, `backends/storage-server`, the     *)
+(* machine `core/src/device_storage/`): claims of a deployment by its      *)
+(* heads, the scopes and epochs that retain tensors, the epochs a head     *)
+(* claims, publishes and retires, the storages the server allocates for a  *)
+(* worker at the size its allocator observed, read-only and exclusive      *)
+(* tensors packed in those storages with their writer and standbys, the    *)
 (* shoot-down of the processes a claim or a writer supersedes, the GPUs'   *)
 (* quotas with what the processes reserve and what a lost process leaves   *)
-(* for its relaunch, the Transfer Server's tasks with their priorities,    *)
-(* cancellations and deadlines, the Transfer Server's loss, and the        *)
-(* restart in place that hands everything to a successor.                  *)
+(* for its relaunch, a head's weight moves that relocate tensors between   *)
+(* storages, the engines' buffer pool sessions opened under the claim, the *)
+(* processes and heads the server forgets, the Transfer Server's tasks     *)
+(* with their priorities, cancellations and deadlines, the Transfer        *)
+(* Server's loss, and the restart in place that hands everything to a      *)
+(* successor.                                                              *)
 (*                                                                         *)
-(* The server's state is what `Server` holds (`crates/storage-server/src/  *)
-(* lib.rs`): `dep` its `deployments`, `ten` its `tensors`, `sto` its        *)
-(* `storages`, `shot` its `shootdowns`, `limits`, `res`, `lost` and `wonly` *)
-(* its `quotas`, `ts` its Transfer Server, `task` its `transfers.tasks`,    *)
-(* `rs` its `restart`. The environment is the heads and the worker          *)
+(* The server's state is what `DeviceStorage` holds: `dep` its             *)
+(* deployments, `ten` its tensors, `sto` its storages, `shot` its          *)
+(* processes' shoot-downs, `limits`, `res`, `lost` and `wonly` its quotas, *)
+(* `sess` its sessions; `ts` is the server's Transfer Server, `task` its   *)
+(* tasks, `rs` its restart. The environment is the heads and the worker    *)
 (* processes (`hconn`, `proc`), which connect, end, die and send requests  *)
-(* in any order, and the Transfer Server's process, which copies chunks of *)
-(* its tasks by priority and may die or lose its connection at any step.   *)
-(* A worker process is one connection of a worker: the server knows a      *)
-(* process by the pidfd of its connection.                                 *)
+(* in any order, the allocator that reports an allocation's observed size, *)
+(* and the Transfer Server's process, which copies chunks of its tasks by  *)
+(* priority and may die or lose its connection at any step. A worker       *)
+(* process is one connection of a worker: the server knows a process by    *)
+(* the pidfd of its connection.                                            *)
 (*                                                                         *)
 (* Bytes are small numbers: the arithmetic of a quota is sums, maxima and  *)
 (* one comparison. Each hazard is behaviour switched on by its name in     *)
@@ -32,7 +38,7 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Deployments,  \* the deployments the server holds storage of
-    Heads,        \* the heads (a daemon's connection) that may claim a deployment
+    Heads,        \* the heads (a daemon's connection, an engine's main process) of a deployment
     HeadOf,       \* [Heads -> Deployments]
     Procs,        \* worker processes, each connected once
     ProcOf,       \* [Procs -> [d: Deployments, s: Scopes, gen: Nat]]: a process's identity
@@ -41,32 +47,42 @@ CONSTANTS
     Claimants,    \* who claims on an epoch's behalf: the engine's heads, the updater
     Keys,         \* tensor keys
     KeyAccess,    \* [Keys -> {"ro", "x"}]: read-only or exclusive
+    KeyOffset,    \* [Keys -> Nat]: where a key lies in an allocation it is packed in, one byte long
     Locs,         \* the locations a storage may lie at
     Gpus,         \* the locations that are GPUs, whose storage the quotas count
     Storages,     \* storage numbers
-    Sizes,        \* the bytes a put's storage may have
+    Sizes,        \* the bytes an allocation may be asked for, and observed at
     Items,        \* what a process reserves: a graph pool, process storage, staging, a context
     WorkerItems,  \* the items a worker reserves
     TransferItems, \* the items the Transfer Server reserves
     Limits,       \* the limits a worker may state for its epoch on a GPU
     Bytes,        \* the bytes a process may reserve of an item on a GPU
+    Gens,         \* the launch generations of the engines whose sessions the server opens
     Tasks,        \* the Transfer Server's task numbers
     Priorities,   \* task priorities as numbers, a larger one copied first
     Chunks,       \* the chunks each task copies
     MaxClaims,    \* the claims a deployment's heads may make anew (a bound)
     MaxRestarts,  \* the restarts in place (a bound)
     MaxTsStarts,  \* the Transfer Server processes the server starts (a bound)
+    Env,          \* the environment's optional behaviours a configuration searches: a fence
+                  \* that fails ("fail"), an allocation freed before it is put ("unallocate"),
+                  \* the server forgetting a process ("prune")
     Hazards       \* the hazards switched on
 
 None == "none"
 Ids == Keys \X Locs
 Slots == Gpus \X Items
+Sessions == Deployments \X Epochs \X Gens
 
 (* The entry of a key at a location that holds no tensor, of a storage      *)
-(* number that holds no storage, and of a task number not in use.           *)
+(* number that holds no storage, of a session not open, and of a task       *)
+(* number not in use. A field holds values of one kind in every state (the  *)
+(* storage numbers are positive, 0 is none), so that TLC compares states.   *)
 NoTensor == [on |-> FALSE, acc |-> "ro", ret |-> {}, pub |-> <<None, 0>>, writer |-> None,
-             standby |-> {}, sto |-> None, wrote |-> {}]
-NoStorage == [on |-> FALSE, size |-> 0, loc |-> None]
+             standby |-> {}, sto |-> 0, wrote |-> {}, off |-> 0, len |-> 0]
+NoStorage == [on |-> FALSE, size |-> 0, loc |-> None, dep |-> None, st |-> "none", holder |-> None,
+              origin |-> None]
+NoSession == [on |-> FALSE, opener |-> None, closing |-> FALSE, c |-> 0]
 NoTask == [st |-> "free", owner |-> None, prio |-> 0, regions |-> {}, cancel |-> FALSE,
            deadline |-> FALSE, left |-> 0, inflight |-> FALSE, reaped |-> FALSE]
 
@@ -82,7 +98,8 @@ H(name) == name \in Hazards
 EarlyEnd == H("EarlyEnd")
 \* A worker may state a limit below its quota's usage, which then exceeds it.
 ShrinkingLimit == H("ShrinkingLimit")
-\* A put that takes the place of a tensor its caller does not see is not admitted.
+\* A put that takes the place of a tensor its caller does not see brings storage of its own,
+\* of the size it states, which no allocation counted.
 UnadmittedReplace == H("UnadmittedReplace")
 \* A process of a previous claim reads tensors, reserves and submits tasks.
 StaleAccess == H("StaleAccess")
@@ -94,7 +111,7 @@ KeptChildReservation == H("KeptChildReservation")
 UnheldEpoch == H("UnheldEpoch")
 \* A promotion takes a standby's tensor whether or not the standby still sees it.
 BlindPromote == H("BlindPromote")
-\* A new device storage is retained without admission against the quota.
+\* An allocation is made without admission against the quota.
 NoAdmission == H("NoAdmission")
 \* A write takes over an exclusive tensor without shooting its writer down.
 UnfencedWriter == H("UnfencedWriter")
@@ -104,27 +121,34 @@ PriorityBlind == H("PriorityBlind")
 TrialVisible == H("TrialVisible")
 \* A restart in place hands over while a task runs, which no one then ends.
 BusyHandover == H("BusyHandover")
+\* An allocation's observed size is taken without admission: the quota trusts the size asked.
+StatedAdmission == H("StatedAdmission")
+\* A relocation merges a moved copy into another deployment's copy of its key.
+ForeignMerge == H("ForeignMerge")
+\* A session opens without the deployment's current claim, of an epoch it may not hold.
+UnclaimedSession == H("UnclaimedSession")
 
 VARIABLES
     dep,     \* [Deployments -> [claim, head, epochs, pub, disc, named]]
     hconn,   \* [Heads -> BOOLEAN]: the head's connection is open
     proc,    \* [Procs -> [st, e, c, alive]]: a worker process
-    shot,    \* [Procs -> {"none", "killing", "done"}]: the server's shoot-down of it
+    shot,    \* [Procs -> {"none", "killing", "done", "failed"}]: the server's shoot-down of it
     ten,     \* [Ids -> tensor record]: `NoTensor` where none lies
     sto,     \* [Storages -> storage record]: `NoStorage` where none is held
     limits,  \* [Deployments \X Gpus \X Epochs -> Nat]: a stated limit, 0 for none
     res,     \* [Procs -> [Slots -> Nat]]: what a connected process reserves
     lost,    \* [Deployments \X Scopes \X Epochs -> [Slots -> Nat]]: kept for a relaunch
     wonly,   \* SUBSET (Deployments \X Epochs): epochs kept as their weights alone
+    sess,    \* [Sessions -> session record]: `NoSession` for an engine with none open
     ts,      \* the Transfer Server: [st, conn, alive, res, starts]
     task,    \* [Tasks -> task record]: `NoTask` for a number not in use
     rs       \* the restart in place: [st, n, handed]
 
-vars == <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+vars == <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* What a restart in place hands over: the server's state, and the clients' *)
 (* connections, which it passes on.                                         *)
-carried == <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly>>
+carried == <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess>>
 
 Dep(p) == ProcOf[p].d
 Scope(p) == ProcOf[p].s
@@ -145,7 +169,7 @@ Min(S) == CHOOSE m \in S : \A n \in S : m <= n
 Connected(p) == proc[p].st = "connected"
 Current(p) == proc[p].c = dep[Dep(p)].claim /\ proc[p].c > 0
 (* A process of the current claim, of an epoch its deployment holds: only   *)
-(* such a process reaches the deployment's tensors (`current` in the code). *)
+(* such a process reaches the deployment's tensors (`is_held`).             *)
 Held(p) == Current(p) /\ (proc[p].e \in dep[Dep(p)].epochs \/ UnheldEpoch)
 Private(d) == (dep[d].epochs \ dep[d].pub) \cup dep[d].disc
 Named(e, named) == UNION {named[e][c] : c \in Claimants}
@@ -161,14 +185,16 @@ Sees(p, t) ==
 
 Exists(id) == ten[id].on
 RetainedBy(id, d) == Exists(id) /\ \E r \in ten[id].ret : r[1] = d
+(* A tensor names p as its writer, a standby or a process that wrote it.    *)
+Refers(t, p) == t.writer = p \/ p \in t.standby \/ p \in t.wrote
+(* An allocation no tensor lies in yet.                                     *)
+Pending(s) == sto[s].st \in {"allocating", "allocated"}
 
-(* A quota: per deployment and GPU, each storage a tensor of the deployment *)
-(* lies in once, each scope and epoch's largest reservation of each item    *)
-(* (its processes' and what a lost one left), and the Transfer Server's     *)
-(* reservations.                                                            *)
-StoragesOf(d, g) ==
-    {s \in Storages : sto[s].on /\ sto[s].loc = g /\
-        \E id \in Ids : ten[id].on /\ ten[id].sto = s /\ \E r \in ten[id].ret : r[1] = d}
+(* A quota: per deployment and GPU, each storage the deployment owns there *)
+(* (a pending allocation too: the GPU holds it), each scope and epoch's    *)
+(* largest reservation of each item (its processes' and what a lost one    *)
+(* left), and the Transfer Server's reservations.                          *)
+StoragesOf(d, g) == {s \in Storages : sto[s].on /\ sto[s].loc = g /\ sto[s].dep = d}
 WorkerRes(d, s, e, x, res1, lost1) ==
     Max({res1[q][x] : q \in {y \in Procs : Connected(y) /\ Dep(y) = d /\ Scope(y) = s /\ proc[y].e = e}}
         \cup {lost1[<<d, s, e>>][x]})
@@ -182,6 +208,10 @@ Stated(d, g, lims) == {lims[<<d, g, e>>] : e \in Epochs} \ {0}
 HasLimit(d, g) == Stated(d, g, limits) # {}
 Limit(d, g) == Min(Stated(d, g, limits))
 Fits(d, g) == HasLimit(d, g) => Usage(d, g) <= Limit(d, g)
+(* Whether `d`'s quota on `l` holds `bytes` more than it holds now, beyond   *)
+(* `freed` bytes it holds already and gives back (`spec_fits_at`).          *)
+Admits(d, l, bytes, freed) ==
+    (l \in Gpus /\ HasLimit(d, l)) => Usage(d, l) + bytes <= Limit(d, l) + freed
 
 (* Whether a quota after a change exceeds its limit: the design refuses any *)
 (* quota past its limit; the code as built refused only one that grew past  *)
@@ -204,13 +234,15 @@ Init ==
     /\ res = [p \in Procs |-> [x \in Slots |-> 0]]
     /\ lost = [x \in Deployments \X Scopes \X Epochs |-> [y \in Slots |-> 0]]
     /\ wonly = {}
+    /\ sess = [k \in Sessions |-> NoSession]
     /\ ts = [st |-> "down", conn |-> FALSE, alive |-> FALSE, res |-> [x \in Slots |-> 0], starts |-> 0]
     /\ task = [t \in Tasks |-> NoTask]
     /\ rs = [st |-> "none", n |-> 0, handed |-> 0]
 
 (***************************************************************************)
 (* Retention: the tensors left with no retainer are released, and with     *)
-(* them the storages no tensor lies in.                                    *)
+(* them the retained storages no tensor lies in; a pending allocation      *)
+(* stays.                                                                  *)
 (***************************************************************************)
 (* `ten` once every retainer `Gone(id, r)` names leaves its tensor.        *)
 Drop(Gone(_, _)) ==
@@ -219,11 +251,13 @@ Drop(Gone(_, _)) ==
         ELSE LET kept == {r \in ten[id].ret : ~Gone(id, r)}
              IN IF kept = {} THEN NoTensor ELSE [ten[id] EXCEPT !.ret = kept]]
 
-(* The tensors become `tens`, and the storages none of them lies in are     *)
-(* released.                                                                *)
+(* The tensors become `tens`, and the retained storages none of them lies   *)
+(* in are released (`spec_settled`).                                        *)
 Settle(tens) ==
     /\ ten' = tens
-    /\ sto' = [s \in Storages |-> IF \E id \in Ids : tens[id].on /\ tens[id].sto = s THEN sto[s] ELSE NoStorage]
+    /\ sto' = [s \in Storages |->
+                IF sto[s].on /\ (sto[s].st # "retained" \/ \E id \in Ids : tens[id].on /\ tens[id].sto = s)
+                THEN sto[s] ELSE NoStorage]
 
 (***************************************************************************)
 (* The heads: connect, claim, unclaim, publish, keep weights, disconnect.  *)
@@ -231,20 +265,24 @@ Settle(tens) ==
 HeadConnect(h) ==
     /\ ~hconn[h]
     /\ hconn' = [hconn EXCEPT ![h] = TRUE]
-    /\ UNCHANGED <<dep, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<dep, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* The head's connection closes: the deployment keeps its claim, with no   *)
-(* head, until another head claims it; the head's tasks are cancelled.      *)
+(* head, until another head claims it; the head's tasks are cancelled, and  *)
+(* the sessions it opened close once the engine's processes are out.        *)
 HeadDisconnect(h) ==
     /\ hconn[h]
     /\ hconn' = [hconn EXCEPT ![h] = FALSE]
     /\ dep' = [dep EXCEPT ![HeadOf[h]].head = IF @ = h THEN None ELSE @]
+    /\ sess' = [k \in Sessions |-> IF sess[k].on /\ sess[k].opener = h THEN [sess[k] EXCEPT !.closing = TRUE] ELSE sess[k]]
     /\ task' = [t \in Tasks |-> IF task[t].owner = h /\ task[t].st \in {"run", "lost"}
                                 THEN [task[t] EXCEPT !.cancel = TRUE] ELSE task[t]]
     /\ UNCHANGED <<proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
 
+(* The processes that hold access to a deployment's tensors: their writer, *)
+(* a standby, or a process that wrote one and whose fence did not end.      *)
 Holders(d) ==
-    {p \in Procs : Dep(p) = d /\ \E id \in Ids : Exists(id) /\ (ten[id].writer = p \/ p \in ten[id].standby)}
+    {p \in Procs : Dep(p) = d /\ \E id \in Ids : Exists(id) /\ Refers(ten[id], p)}
 
 (* The processes that must be out before a head that does not hold the      *)
 (* claim claims: every connected worker of the deployment, and every holder *)
@@ -267,7 +305,7 @@ ClaimWait(h) ==
     /\ dep[d].head # h
     /\ ClaimVictims(d) # {}
     /\ shot' = [p \in Procs |-> IF p \in ClaimVictims(d) /\ shot[p] = "none" THEN "killing" ELSE shot[p]]
-    /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* `claim`: head h claims for claimant `cl` the scopes S of epoch e and     *)
 (* retires the epochs R.                                                    *)
@@ -296,7 +334,7 @@ Claim(h, cl, S, e, R) ==
     /\ lost' = [x \in DOMAIN lost |-> IF x[1] = d /\ (~held \/ x[3] \in retired)
                                       THEN [y \in Slots |-> 0] ELSE lost[x]]
     /\ wonly' = {x \in wonly : x[1] # d \/ (held /\ x[2] \notin retired)}
-    /\ UNCHANGED <<hconn, proc, shot, res, ts, task, rs>>
+    /\ UNCHANGED <<hconn, proc, shot, res, sess, ts, task, rs>>
 
 IsHead(h) == hconn[h] /\ dep[HeadOf[h]].head = h
 
@@ -307,7 +345,7 @@ Unclaim(h, e, S) ==
     /\ IsHead(h)
     /\ dep' = [dep EXCEPT ![d].named[e] = IF e \in dep[d].epochs THEN [c \in Claimants |-> @[c] \ S] ELSE @]
     /\ Settle(Drop(LAMBDA id, r : r[1] = d /\ r[3] = e /\ r[2] \in S))
-    /\ UNCHANGED <<hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<hconn, proc, shot, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* `publish`: the committed epochs E become readable by every epoch.        *)
 Publish(h, E) ==
@@ -315,7 +353,7 @@ Publish(h, E) ==
     /\ IsHead(h)
     /\ E \subseteq dep[d].epochs
     /\ dep' = [dep EXCEPT ![d].pub = @ \cup E]
-    /\ UNCHANGED <<hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* `keep_weights`: the epochs E keep their read-only tensors and the        *)
 (* exclusive ones of the keys C alone; what their stopped processes         *)
@@ -326,7 +364,7 @@ KeepWeights(h, E, C) ==
     /\ Settle(Drop(LAMBDA id, r : r[1] = d /\ r[3] \in E /\ ten[id].acc = "x" /\ id[1] \notin C))
     /\ lost' = [x \in DOMAIN lost |-> IF x[1] = d /\ x[3] \in E THEN [y \in Slots |-> 0] ELSE lost[x]]
     /\ wonly' = wonly \cup ({d} \X E)
-    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, sess, ts, task, rs>>
 
 (***************************************************************************)
 (* Worker processes: start, connect, die, and the server's view of a       *)
@@ -340,23 +378,23 @@ Launch(p, e, c) ==
     /\ proc[p].st = "idle"
     /\ c <= dep[Dep(p)].claim
     /\ proc' = [proc EXCEPT ![p] = [st |-> "launched", e |-> e, c |-> c, alive |-> TRUE]]
-    /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 Connect(p) ==
     /\ proc[p].st = "launched" /\ proc[p].alive
     /\ proc' = [proc EXCEPT ![p].st = "connected"]
-    /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 Die(p) ==
     /\ proc[p].alive
     /\ proc' = [proc EXCEPT ![p].alive = FALSE]
-    /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* The server sees p's connection close (`disconnect`): what p reserved and *)
 (* no other process of its scope and epoch reserves is kept for its        *)
 (* relaunch while its epoch is claimed and not kept as its weights; the     *)
-(* tasks it submitted are cancelled. A process that ends in order reserves  *)
-(* nothing first.                                                           *)
+(* tasks it submitted are cancelled; the allocations it was granted and did *)
+(* not put are freed. A process that ends in order reserves nothing first.  *)
 Disconnect(p) ==
     LET d == Dep(p)
         key == Retainer(p)
@@ -370,33 +408,87 @@ Disconnect(p) ==
                THEN [lost EXCEPT ![key] = [x \in Slots |->
                         IF \E q \in others : res[q][x] > 0 THEN @[x] ELSE Max({@[x], res[p][x]})]]
                ELSE lost
+    /\ sto' = [s \in Storages |-> IF sto[s].on /\ sto[s].st = "allocated" /\ sto[s].holder = p
+                                  THEN NoStorage ELSE sto[s]]
     /\ task' = [t \in Tasks |-> IF task[t].owner = p /\ task[t].st \in {"run", "lost"}
                                 THEN [task[t] EXCEPT !.cancel = TRUE] ELSE task[t]]
-    /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, wonly, ts, rs>>
+    /\ UNCHANGED <<dep, hconn, shot, ten, limits, wonly, sess, ts, rs>>
+
+(* `ten` once process p is out: it writes, stands by for and wrote nothing. *)
+Out(p) ==
+    [id \in Ids |->
+        IF ~Exists(id) THEN NoTensor
+        ELSE [ten[id] EXCEPT !.writer = IF @ = p THEN None ELSE @, !.standby = @ \ {p}, !.wrote = @ \ {p}]]
 
 (* A shoot-down finishes once its process left every GPU.                   *)
 ShootDone(p) ==
     /\ shot[p] = "killing"
     /\ ~proc[p].alive
     /\ shot' = [shot EXCEPT ![p] = "done"]
-    /\ ten' = [id \in Ids |->
-                IF ~Exists(id) THEN NoTensor
-                ELSE [ten[id] EXCEPT !.writer = IF @ = p THEN None ELSE @, !.standby = @ \ {p}]]
-    /\ UNCHANGED <<dep, hconn, proc, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ ten' = Out(p)
+    /\ UNCHANGED <<dep, hconn, proc, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* SIGKILL: a process being shot down dies.                                 *)
 Kill(p) ==
     /\ shot[p] = "killing" /\ proc[p].alive
     /\ Die(p)
 
+(* A fence's report that its process exited and left every GPU: it died and *)
+(* its shoot-down finished, in one step (`Die(p)` then `ShootDone(p)`).     *)
+Fenced(p) ==
+    /\ shot[p] = "killing"
+    /\ proc' = [proc EXCEPT ![p].alive = FALSE]
+    /\ shot' = [shot EXCEPT ![p] = "done"]
+    /\ ten' = Out(p)
+    /\ UNCHANGED <<dep, hconn, sto, limits, res, lost, wonly, sess, ts, task, rs>>
+
+(* A fence's report that its process did not leave its GPUs by the          *)
+(* deadline: it keeps its access, and whatever waits for it is refused.     *)
+ShootFail(p) ==
+    /\ shot[p] = "killing"
+    /\ shot' = [shot EXCEPT ![p] = "failed"]
+    /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
+
 (***************************************************************************)
-(* Worker requests on retained tensors.                                    *)
+(* Allocations: the server has its allocator create storage for a worker,  *)
+(* counted on the quota at once, and counts the size the allocator         *)
+(* observed from then on.                                                  *)
 (***************************************************************************)
 (* What a request of p may reach: a reservation or a task under its         *)
 (* deployment's current claim, a tensor for an epoch the deployment holds.  *)
 Admitted(p) == Connected(p) /\ (Current(p) \/ StaleAccess)
 TensorAdmitted(p) == Connected(p) /\ (Held(p) \/ StaleAccess)
 
+(* `allocate`: p asks for `bytes` at l; storage s is created for it,        *)
+(* refused past its deployment's quota on l.                                *)
+Allocate(p, s, l, bytes) ==
+    LET d == Dep(p) IN
+    /\ Connected(p) /\ Held(p)
+    /\ ~sto[s].on
+    /\ NoAdmission \/ Admits(d, l, bytes, 0)
+    /\ sto' = [sto EXCEPT ![s] = [on |-> TRUE, size |-> bytes, loc |-> l, dep |-> d, st |-> "allocating",
+                                  holder |-> p, origin |-> None]]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs>>
+
+(* The allocator created s, `observed` bytes long, for a process still      *)
+(* connected: its quota counts the observed size, refused past the quota.   *)
+Allocated(s, observed) ==
+    /\ sto[s].on /\ sto[s].st = "allocating" /\ sto[s].holder \in Procs
+    /\ Connected(sto[s].holder)
+    /\ StatedAdmission \/ Admits(sto[s].dep, sto[s].loc, observed, sto[s].size)
+    /\ sto' = [sto EXCEPT ![s].st = "allocated", ![s].size = observed]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs>>
+
+(* A pending allocation is freed: its allocator failed, its holder left, a *)
+(* quota refused its observed size, or its move failed.                     *)
+Unallocate(s) ==
+    /\ sto[s].on /\ Pending(s)
+    /\ sto' = [sto EXCEPT ![s] = NoStorage]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs>>
+
+(***************************************************************************)
+(* Worker requests on retained tensors.                                    *)
+(***************************************************************************)
 Visible(p, K) == {id \in K : Exists(id) /\ Sees(p, ten[id])}
 
 (* `retain`: p's epoch retains the tensors of K it sees, for p's scope, and *)
@@ -411,7 +503,7 @@ Retain(p, K) ==
                 ELSE IF id \in listed THEN [ten[id] EXCEPT !.ret = @ \cup {r}]
                 ELSE IF ten[id].ret = {r} THEN NoTensor
                 ELSE [ten[id] EXCEPT !.ret = @ \ {r}]])
-    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* A writer that may be shot down for p: it is of a previous claim, its     *)
 (* connection closed, or it is an earlier generation of p's scope.          *)
@@ -436,13 +528,12 @@ GetWait(p, K) ==
     /\ ~WriteBlocked(p, found)
     /\ WriteVictims(p, found) # {}
     /\ shot' = [q \in Procs |-> IF q \in WriteVictims(p, found) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
-    /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* `get` in `mode`: the tensors of K that p sees, mapped and retained for   *)
 (* p's scope in its epoch. An exclusive one is refused to a read, taken by  *)
-(* a write once its writer is out, mapped beside its writer by a standby,   *)
-(* and mapped writable by a buffer pool region's every session (`region`),  *)
-(* which records no writer.                                                 *)
+(* a write once its writer is out, and mapped beside its writer by a        *)
+(* standby.                                                                 *)
 Get(p, K, mode) ==
     LET found == Visible(p, K)
         r == Retainer(p)
@@ -456,90 +547,225 @@ Get(p, K, mode) ==
                         !.ret = @ \cup {r},
                         !.writer = IF mode = "write" /\ ten[id].acc = "x" THEN p ELSE @,
                         !.wrote = IF mode = "write" /\ ten[id].acc = "x" THEN @ \cup {p} ELSE @,
-                        !.standby = IF mode = "standby" /\ ten[id].acc = "x" THEN @ \cup {p} ELSE @]]
-    /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
+                        !.standby = IF mode = "standby" /\ ten[id].acc = "x" /\ ten[id].writer # p
+                                    THEN @ \cup {p}
+                                    ELSE IF mode = "write" /\ ten[id].acc = "x" THEN @ \ {p} ELSE @]]
+    /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
-(* `put`: p retains the tensors `puts`, pairs of a key and a storage of     *)
-(* `news`, each a triple of a storage number, a location and bytes. A       *)
-(* read-only key already at the storage's location adds p's retainer and    *)
-(* creates no storage, unless p does not see the copy there, which then     *)
-(* takes p's storage; an exclusive one, or one of another deployment, is    *)
-(* refused. The new storages a       *)
-(* created or replacing tensor lies in are admitted against p's             *)
-(* deployment's quota on each GPU; a new storage no tensor lies in is not   *)
-(* kept.                                                                    *)
-Put(p, puts, news) ==
+(* `put`: p retains the tensors `puts`, tuples of a key, a location, a      *)
+(* storage, an offset and a length, each in an allocation p was granted at  *)
+(* that location and has not put yet, within its observed size; the quota  *)
+(* counted each allocation when it was made, so a put adds nothing to it.   *)
+(* A read-only key already at the location adds p's retainer and keeps its *)
+(* copy, unless p does not see the copy there, which then takes p's storage; *)
+(* an exclusive one, or one of another deployment, is refused. An exclusive *)
+(* tensor lies alone in its storage. An allocation the put names and no     *)
+(* tensor lies in afterwards is freed.                                      *)
+Put(p, puts) ==
     LET d == Dep(p)
         r == Retainer(p)
-        new(s) == CHOOSE n \in news : n[1] = s
-        idOf(pt) == <<pt[1], new(pt[2])[2]>>
+        idOf(pt) == <<pt[1], pt[2]>>
         replacing(pt) == Exists(idOf(pt)) /\ ~Sees(p, ten[idOf(pt)])
         creating(pt) == ~Exists(idOf(pt))
-        \* The storages `admit_storages` counts as new: those a created tensor
-        \* lies in, and, in the design, those a replacing one lies in.
-        counted == {pt[2] : pt \in {q \in puts : creating(q) \/ (replacing(q) /\ ~UnadmittedReplace)}}
-        added(g) == SumOf({s \in counted : new(s)[2] = g}, [s \in Storages |-> IF s \in counted THEN new(s)[3] ELSE 0])
-        admitted == NoAdmission \/ \A g \in Gpus :
-                        (HasLimit(d, g) /\ added(g) > 0) => Usage(d, g) + added(g) <= Limit(d, g)
+        fits(pt) ==
+            /\ sto[pt[3]].on /\ sto[pt[3]].st = "allocated" /\ sto[pt[3]].holder = p
+            /\ sto[pt[3]].dep = d /\ sto[pt[3]].loc = pt[2]
+            /\ pt[4] + pt[5] <= sto[pt[3]].size
+        \* The code as built: a replacing put brings storage of its own, of the size it states.
+        brought(pt) == UnadmittedReplace /\ replacing(pt) /\ ~sto[pt[3]].on
         tens1 == [id \in Ids |->
                     IF \E pt \in puts : idOf(pt) = id
                     THEN LET pt == CHOOSE q \in puts : idOf(q) = id IN
                          IF creating(pt)
                          THEN [on |-> TRUE, acc |-> KeyAccess[pt[1]], ret |-> {r}, pub |-> <<d, proc[p].e>>,
                                writer |-> IF KeyAccess[pt[1]] = "x" THEN p ELSE None, standby |-> {},
-                               sto |-> pt[2], wrote |-> IF KeyAccess[pt[1]] = "x" THEN {p} ELSE {}]
+                               sto |-> pt[3], wrote |-> IF KeyAccess[pt[1]] = "x" THEN {p} ELSE {},
+                               off |-> pt[4], len |-> pt[5]]
                          ELSE IF replacing(pt)
-                         THEN [ten[id] EXCEPT !.ret = @ \cup {r}, !.pub = <<d, proc[p].e>>, !.sto = pt[2]]
+                         THEN [ten[id] EXCEPT !.ret = @ \cup {r}, !.pub = <<d, proc[p].e>>, !.sto = pt[3],
+                                              !.off = pt[4], !.len = pt[5]]
                          ELSE [ten[id] EXCEPT !.ret = @ \cup {r}]
                     ELSE ten[id]]
-        sto1 == [s \in Storages |-> IF \E n \in news : n[1] = s
-                                     THEN [on |-> TRUE, size |-> new(s)[3], loc |-> new(s)[2]] ELSE sto[s]]
+        named(s) == \E pt \in puts : pt[3] = s
+        lies(s) == \E id \in Ids : tens1[id].on /\ tens1[id].sto = s
     IN
     /\ Connected(p) /\ Held(p)
-    /\ \A n \in news : ~sto[n[1]].on
-    /\ \A pt \in puts : \E n \in news : n[1] = pt[2]
+    /\ \A pt \in puts : fits(pt) \/ brought(pt)
     /\ \A pt, q \in puts : idOf(pt) = idOf(q) => pt = q
     /\ \A pt \in puts : Exists(idOf(pt)) => (ten[idOf(pt)].acc = "ro" /\ KeyAccess[pt[1]] = "ro")
     \* A deployment's storage is its own: a key another deployment retains at the
     \* location is neither shared with p nor replaced by it.
     /\ \A pt \in puts : Exists(idOf(pt)) => (ten[idOf(pt)].pub[1] = d \/ ForeignRead)
-    /\ admitted
+    /\ \A pt, q \in puts : (pt # q /\ KeyAccess[pt[1]] = "x") => q[3] # pt[3]
     /\ ten' = tens1
-    /\ sto' = [s \in Storages |-> IF \E id \in Ids : tens1[id].on /\ tens1[id].sto = s THEN sto1[s] ELSE NoStorage]
-    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, ts, task, rs>>
+    \* The storages the put names are retained from then on, and every retained storage no
+    \* tensor lies in is released.
+    /\ sto' = [s \in Storages |->
+                IF named(s) /\ lies(s)
+                THEN IF sto[s].on
+                     THEN [sto[s] EXCEPT !.st = "retained", !.holder = None]
+                     ELSE LET pt == CHOOSE q \in puts : q[3] = s IN
+                          [on |-> TRUE, size |-> pt[4] + pt[5], loc |-> pt[2], dep |-> d,
+                           st |-> "retained", holder |-> None, origin |-> None]
+                ELSE IF ~named(s) /\ sto[s].on /\ (sto[s].st # "retained" \/ lies(s))
+                THEN sto[s]
+                ELSE NoStorage]
+    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, sess, ts, task, rs>>
 
-(* `promote`: a standby of an exclusive tensor it still sees becomes its    *)
-(* writer once its writer is out; a live writer of the current claim of    *)
-(* another scope keeps it.                                                  *)
-PromoteVictims(p, id) ==
-    LET w == ten[id].writer IN
-    IF w = None \/ w = p \/ shot[w] = "done" THEN {} ELSE {w}
-PromoteBlocked(p, id) ==
-    LET w == ten[id].writer IN
-    PromoteVictims(p, id) # {} /\ Held(w) /\ Connected(w) /\ Scope(w) # Scope(p)
+(* `promote`: a standby of the exclusive tensors I it still sees becomes    *)
+(* their writer once their writers are out; a live writer of the current    *)
+(* claim of another scope keeps one.                                        *)
+Promotable(p, I) == \A id \in I : Exists(id) /\ p \in ten[id].standby /\ (Sees(p, ten[id]) \/ BlindPromote)
+PromoteVictims(p, I) ==
+    {w \in {ten[id].writer : id \in I} : w # None /\ w # p /\ shot[w] # "done"}
+PromoteBlocked(p, I) ==
+    \E w \in PromoteVictims(p, I) : Held(w) /\ Connected(w) /\ Scope(w) # Scope(p)
 
-PromoteWait(p, id) ==
+PromoteWait(p, I) ==
     /\ Connected(p) /\ Held(p)
-    /\ Exists(id) /\ p \in ten[id].standby /\ (Sees(p, ten[id]) \/ BlindPromote)
+    /\ Promotable(p, I)
     /\ ~UnfencedWriter
-    /\ ~PromoteBlocked(p, id)
-    /\ PromoteVictims(p, id) # {}
-    /\ shot' = [q \in Procs |-> IF q \in PromoteVictims(p, id) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
-    /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ ~PromoteBlocked(p, I)
+    /\ PromoteVictims(p, I) # {}
+    /\ shot' = [q \in Procs |-> IF q \in PromoteVictims(p, I) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
+    /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
-Promote(p, id) ==
+Promote(p, I) ==
     /\ Connected(p) /\ Held(p)
-    /\ Exists(id) /\ p \in ten[id].standby /\ (Sees(p, ten[id]) \/ BlindPromote)
-    /\ UnfencedWriter \/ PromoteVictims(p, id) = {}
-    /\ ten' = [ten EXCEPT ![id].writer = p, ![id].standby = @ \ {p}, ![id].wrote = @ \cup {p}]
-    /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ Promotable(p, I)
+    /\ UnfencedWriter \/ PromoteVictims(p, I) = {}
+    /\ ten' = [id \in Ids |-> IF id \in I
+                              THEN [ten[id] EXCEPT !.writer = p, !.standby = @ \ {p}, !.wrote = @ \cup {p}]
+                              ELSE ten[id]]
+    /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* `release`: p gives up write access to the copies of the keys C.          *)
 ReleaseWrite(p, C) ==
     /\ Connected(p)
     /\ ten' = [id \in Ids |-> IF id[1] \in C /\ Exists(id) /\ ten[id].writer = p
                               THEN [ten[id] EXCEPT !.writer = None, !.wrote = @ \ {p}] ELSE ten[id]]
-    /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, sto, limits, res, lost, wonly, sess, ts, task, rs>>
+
+(***************************************************************************)
+(* Weight moves: a head's offload or restore copies storages of read-only  *)
+(* tensors its deployment owns into storages created for the move, and the *)
+(* copies lie there once a copy ended.                                     *)
+(***************************************************************************)
+(* Whether storage s of d holds read-only tensors alone: what a move copies. *)
+Movable(d, s) ==
+    /\ sto[s].on /\ sto[s].st = "retained" /\ sto[s].dep = d
+    /\ \A id \in Ids : (Exists(id) /\ ten[id].sto = s) => ten[id].acc = "ro"
+
+(* `offload` and `restore` of head h: each target of `targets`, tuples of a *)
+(* fresh storage, its source, its location and the GPU a host copy came     *)
+(* from, is created the size of its source, counted on the quotas at once;  *)
+(* a move past a quota is refused.                                          *)
+MoveBegin(h, targets) ==
+    LET d == HeadOf[h]
+        added(g) == SumOf({x \in targets : x[3] = g}, [x \in targets |-> sto[x[2]].size])
+    IN
+    /\ IsHead(h)
+    /\ \A x \in targets : ~sto[x[1]].on /\ Movable(d, x[2]) /\ sto[x[2]].loc # x[3]
+    /\ \A x, y \in targets : x[1] = y[1] => x = y
+    /\ \A g \in Gpus : Admits(d, g, added(g), 0)
+    /\ sto' = [s \in Storages |->
+                IF \E x \in targets : x[1] = s
+                THEN LET x == CHOOSE y \in targets : y[1] = s IN
+                     [on |-> TRUE, size |-> sto[x[2]].size, loc |-> x[3], dep |-> d, st |-> "allocating",
+                      holder |-> "move", origin |-> x[4]]
+                ELSE sto[s]]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs>>
+
+(* A move's copy of `src` into `tgt`, `observed` bytes long, ended: each    *)
+(* copy in `src` is keyed anew by `tgt`'s location and lies in `tgt`; a key *)
+(* that has a copy there keeps that copy, which takes over this one's       *)
+(* retainers. `src` is freed, and `tgt` is retained at its observed size,   *)
+(* or freed when no copy moved into it.                                     *)
+Relocate(src, tgt, observed) ==
+    LET d == sto[tgt].dep
+        l == sto[tgt].loc
+        from == sto[src].loc
+        moved(id) == Exists(id) /\ ten[id].sto = src
+        there(id) == <<id[1], l>>
+        tens1 == [id \in Ids |->
+                    IF moved(id) THEN NoTensor
+                    ELSE IF id[2] = l /\ moved(<<id[1], from>>)
+                         THEN IF Exists(id) THEN [ten[id] EXCEPT !.ret = @ \cup ten[<<id[1], from>>].ret]
+                              ELSE [ten[<<id[1], from>>] EXCEPT !.sto = tgt]
+                    ELSE ten[id]]
+        kept == \E id \in Ids : tens1[id].on /\ tens1[id].sto = tgt
+    IN
+    /\ sto[tgt].on /\ sto[tgt].st = "allocating" /\ sto[tgt].holder = "move"
+    /\ src # tgt
+    /\ Movable(d, src)
+    /\ from # l
+    /\ sto[src].size <= observed
+    /\ \A id \in Ids : (moved(id) /\ Exists(there(id))) =>
+          ((ten[there(id)].pub[1] = d \/ ForeignMerge) /\ ten[there(id)].acc = "ro")
+    /\ Admits(d, l, IF kept THEN observed ELSE 0, sto[tgt].size)
+    /\ ten' = tens1
+    /\ sto' = [s \in Storages |->
+                IF s = src THEN NoStorage
+                ELSE IF s = tgt
+                     THEN IF kept THEN [sto[tgt] EXCEPT !.size = observed, !.st = "retained", !.holder = None]
+                          ELSE NoStorage
+                ELSE sto[s]]
+    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, sess, ts, task, rs>>
+
+(***************************************************************************)
+(* Sessions: an engine's main process opens its session with its           *)
+(* deployment's buffer pool under the claim; its opener closes it, or it   *)
+(* closes once the opener's connection closed and the engine's processes   *)
+(* are out.                                                                 *)
+(***************************************************************************)
+(* `open`: head h opens the session of its engine of epoch e and launch     *)
+(* generation g, stating the claim token c.                                 *)
+OpenSession(h, e, g, c) ==
+    LET d == HeadOf[h]
+        k == <<d, e, g>>
+    IN
+    /\ hconn[h]
+    /\ UnclaimedSession \/ (c > 0 /\ c = dep[d].claim /\ e \in dep[d].epochs)
+    /\ ~sess[k].on
+    /\ sess' = [sess EXCEPT ![k] = [on |-> TRUE, opener |-> h, closing |-> FALSE, c |-> c]]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+
+(* `close` by the session's opener.                                         *)
+CloseSession(h, k) ==
+    /\ sess[k].on /\ sess[k].opener = h /\ ~sess[k].closing
+    /\ sess' = [sess EXCEPT ![k].closing = TRUE]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+
+(* A session closed, or its buffer pool refused to open it.                 *)
+SessionEnd(k) ==
+    /\ sess[k].on
+    /\ sess' = [sess EXCEPT ![k] = NoSession]
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
+
+(***************************************************************************)
+(* Pruning: the server forgets processes and heads nothing refers to any   *)
+(* more, so what it holds stays bounded by what serves. A forgotten         *)
+(* process never starts again: its connection's number is not reused.      *)
+(***************************************************************************)
+ForgettableProc(p) ==
+    /\ proc[p].st = "closed"
+    /\ shot[p] # "killing"
+    /\ \A id \in Ids : Exists(id) => ~Refers(ten[id], p)
+    /\ \A t \in Tasks : task[t].owner # p
+
+ForgettableHead(h) ==
+    /\ ~hconn[h]
+    /\ \A d \in Deployments : dep[d].head # h
+    /\ \A k \in Sessions : ~(sess[k].on /\ sess[k].opener = h)
+    /\ \A t \in Tasks : task[t].owner # h
+
+(* The heads forgotten leave no state of the model: a head is its           *)
+(* connection, closed already.                                              *)
+Prune(P, Hs) ==
+    /\ \A p \in P : ForgettableProc(p)
+    /\ \A h \in Hs : ForgettableHead(h)
+    /\ proc' = [q \in Procs |-> IF q \in P THEN [proc[q] EXCEPT !.st = "gone"] ELSE proc[q]]
+    /\ UNCHANGED <<dep, hconn, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (***************************************************************************)
 (* Reservations.                                                           *)
@@ -568,7 +794,7 @@ Reserve(p, g, lim, R) ==
     /\ res' = res1
     /\ lost' = lost1
     /\ wonly' = IF \E y \in R : y[2] > 0 THEN wonly \ {<<d, proc[p].e>>} ELSE wonly
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, ts, task, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, sess, ts, task, rs>>
 
 (***************************************************************************)
 (* The Transfer Server: its process, its reservations and its tasks.       *)
@@ -578,7 +804,7 @@ TsStart ==
     /\ ts.st = "down" /\ ~ts.conn
     /\ ts.starts < MaxTsStarts
     /\ ts' = [st |-> "up", conn |-> TRUE, alive |-> TRUE, res |-> [x \in Slots |-> 0], starts |-> ts.starts + 1]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, task, rs>>
 
 (* The Transfer Server reserves on g the bytes R names, in every quota of g. *)
 TsReserve(g, R) ==
@@ -587,14 +813,14 @@ TsReserve(g, R) ==
     /\ \A y \in R : y[1] \in TransferItems
     /\ \A d \in Deployments : HasLimit(d, g) => ~Overrun(Usage(d, g), UsageOf(d, g, res, lost, res1), Limit(d, g))
     /\ ts' = [ts EXCEPT !.res = res1]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, task, rs>>
 
 (* The Transfer Server's process ends: its copies stop.                    *)
 TsDie ==
     /\ ts.alive
     /\ ts' = [ts EXCEPT !.alive = FALSE]
     /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.inflight = FALSE]]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, rs>>
 
 (* The server sees the Transfer Server's connection close: its             *)
 (* reservations end, the server ends its process, and every task it ran    *)
@@ -607,20 +833,20 @@ TsClose ==
                                 THEN [task[t] EXCEPT !.st = IF EarlyEnd THEN "done" ELSE "lost",
                                                      !.reaped = ts.st = "down"]
                                 ELSE task[t]]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, rs>>
 
 (* The server reaps the Transfer Server's process, and its lost tasks end.  *)
 TsReap ==
     /\ ts.st = "up" /\ ~ts.alive
     /\ ts' = [ts EXCEPT !.st = "down"]
     /\ task' = [t \in Tasks |-> IF task[t].st = "lost" THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, rs>>
 
 (* The tasks a connection's close found after its process was reaped end.  *)
 TsSettle ==
     /\ \E t \in Tasks : task[t].st = "lost" /\ task[t].reaped
     /\ task' = [t \in Tasks |-> IF task[t].st = "lost" /\ task[t].reaped THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 (* The deployment of a client: a worker's, or the one a head serves.         *)
 DepOf(c) == IF c \in Procs THEN Dep(c) ELSE HeadOf[c]
@@ -641,7 +867,7 @@ Submit(c, t, srcs, dsts, prio, dl) ==
     /\ task' = [task EXCEPT ![t] = [st |-> "run", owner |-> c, prio |-> prio, regions |-> srcs \cup dsts,
                                     cancel |-> FALSE, deadline |-> dl, left |-> Chunks, inflight |-> FALSE,
                                     reaped |-> FALSE]]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 (* `cancel` of t by a client of its owner's deployment, and a deadline that *)
 (* falls due.                                                               *)
@@ -650,12 +876,12 @@ Cancel(c, t) ==
     /\ task[t].st \in {"run", "lost"} /\ ~task[t].cancel
     /\ DepOf(task[t].owner) = DepOf(c)
     /\ task' = [task EXCEPT ![t].cancel = TRUE]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 Expire(t) ==
     /\ task[t].st = "run" /\ task[t].deadline /\ ~task[t].cancel
     /\ task' = [task EXCEPT ![t].cancel = TRUE]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 (* A task the running Transfer Server process holds: one it runs, or one    *)
 (* whose connection closed while that process, not yet reaped, may copy.   *)
@@ -670,14 +896,14 @@ StartChunk(t) ==
     /\ Queued(t) /\ ~task[t].inflight
     /\ PriorityBlind \/ \A u \in Tasks : Queued(u) => task[u].prio <= task[t].prio
     /\ task' = [task EXCEPT ![t].inflight = TRUE]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 (* The host sees the chunk complete.                                        *)
 EndChunk(t) ==
     /\ ts.alive
     /\ task[t].inflight
     /\ task' = [task EXCEPT ![t].inflight = FALSE, ![t].left = @ - 1]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 (* The Transfer Server reports t's end once no chunk of it is in flight:    *)
 (* complete when every chunk was copied, else cancelled or failed; the      *)
@@ -686,7 +912,7 @@ TsReport(t) ==
     /\ ts.conn /\ ts.alive
     /\ task[t].st = "run" /\ ~task[t].inflight
     /\ task' = [task EXCEPT ![t].st = "done"]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 (***************************************************************************)
 (* Restart in place.                                                       *)
@@ -694,18 +920,18 @@ TsReport(t) ==
 BeginRestart ==
     /\ rs.st = "none" /\ rs.n < MaxRestarts
     /\ rs' = [rs EXCEPT !.st = "pending"]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task>>
 
 (* The successor speaks the versions in use.                                *)
 Agree ==
     /\ rs.st = "pending"
     /\ rs' = [rs EXCEPT !.st = "agreed"]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task>>
 
 GiveUp ==
     /\ rs.st \in {"pending", "agreed"}
     /\ rs' = [rs EXCEPT !.st = "none", !.n = @ + 1]
-    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
+    /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task>>
 
 (* Nothing in flight: no shoot-down runs and the Transfer Server runs no    *)
 (* task.                                                                    *)
@@ -714,7 +940,8 @@ Quiet ==
     /\ BusyHandover \/ \A t \in Tasks : task[t].st \in {"free", "done"}
 
 (* The handover: the server stops its Transfer Server and passes            *)
-(* everything else to its successor, which starts its own.                  *)
+(* everything else to its successor (`DeviceStorage::image`, `restore`),    *)
+(* which starts its own.                                                    *)
 Handover ==
     /\ rs.st = "agreed"
     /\ Quiet
@@ -727,10 +954,11 @@ Handover ==
     /\ UNCHANGED carried
 
 (***************************************************************************)
-(* The specification. The configurations take one tensor per put, in a    *)
-(* storage of its own, the first free number, and one item per            *)
-(* reservation; the trace checker (`StorageTrace`) takes each action with  *)
-(* the arguments the server recorded.                                      *)
+(* The specification. The configurations take one storage per allocation, *)
+(* the first free number, puts of the keys of a set into one allocation    *)
+(* (each at its `KeyOffset`, one byte long), moves of one storage, and one *)
+(* item per reservation; the trace checker (`StorageTrace`) takes each     *)
+(* action with the arguments the server recorded.                          *)
 (***************************************************************************)
 FreeStorage == CHOOSE s \in Storages : ~sto[s].on
 
@@ -741,21 +969,37 @@ Next ==
               e \notin R /\ Claim(h, cl, S, e, R)
         \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
         \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+        \/ \E src \in Storages, l \in Locs :
+              (\E s \in Storages : ~sto[s].on)
+              /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+        \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+        \/ \E k \in Sessions : CloseSession(h, k)
     \/ \E p \in Procs :
         \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-        \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+        \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+        \/ "fail" \in Env /\ ShootFail(p)
+        \/ "prune" \in Env /\ Prune({p}, {})
+        \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
         \/ \E K \in SUBSET Ids :
               \/ Retain(p, K) \/ GetWait(p, K)
               \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
-        \/ \E k \in Keys, l \in Locs, size \in Sizes :
-              (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-        \/ \E id \in Ids : PromoteWait(p, id) \/ Promote(p, id)
+        \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+        \/ \E s \in Storages, C \in SUBSET Keys :
+              C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+        \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+              ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
         \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
         \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
               Reserve(p, g, lim, {<<i, b>>})
         \/ \E t \in Tasks :
               \/ Cancel(p, t)
               \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+    \* An allocator makes an allocation at least the size asked.
+    \/ \E s \in Storages :
+          \/ "unallocate" \in Env /\ Unallocate(s)
+          \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+    \/ \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
+    \/ \E k \in Sessions : SessionEnd(k)
     \/ TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
     \/ \E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>})
     \/ \E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t)

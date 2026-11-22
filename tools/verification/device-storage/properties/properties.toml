@@ -1,28 +1,30 @@
 # The property list of the Storage Server's device storage and its Transfer Server
-# (specs/storage.md, tools/verification/device-storage).
+# (specs/storage.md, core/src/device_storage/, tools/verification/device-storage).
 #
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the hazards that violate it, the neighbours it is a guarantee to,
-# and its status: proved (TLAPS, under the assumptions `assumes` names, `proof/StorageStep.tla`,
-# `log.md` entry 9) or checked (TLC on the configurations named, every one searched completely,
-# `log.md` entries 6 to 8).
+# and its status: proved (TLAPS, under the assumptions `assumes` names, the module `proof`
+# names, `log.md` entry 12), checked (TLC on the configurations named, every one searched
+# completely, `log.md` entry 12), or open. `proved_formulas` names the formulas of a property
+# that is proved in part; `not_proved` says what is missing.
 
 [[property]]
 id = "S1"
 file = "StorageSafety.tla"
 name = "Quota"
 kind = "safety"
-statement = """Usage never exceeds a quota: per deployment and GPU, the storages its tensors lie in \
-(each once), the largest reservation of each item of each scope and epoch (its processes' and \
-what a lost one left) and the Transfer Server's reservations add up to at most the smallest \
-limit its epochs stated."""
+statement = """Usage never exceeds a quota: per deployment and GPU, the storages the deployment \
+owns there (each once; an allocation counted at the size asked while its allocator creates it and \
+at the size the allocator observed from then on), the largest reservation of each item of each \
+scope and epoch (its processes' and what a lost one left) and the Transfer Server's reservations \
+add up to at most the smallest limit its epochs stated."""
 formulas = ["QuotaBound"]
-violated_by = ["ShrinkingLimit", "UnadmittedReplace", "NoAdmission"]
+violated_by = ["ShrinkingLimit", "UnadmittedReplace", "NoAdmission", "StatedAdmission"]
 guarantee_to = []
 status = "proved"
 assumes = ["Design", "WellFormed"]
 proof = "proof/StorageStep.tla"
-configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Quota"]
+configurations = ["MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Moves", "MC_Sessions"]
 
 [[property]]
 id = "S2"
@@ -32,14 +34,21 @@ kind = "safety"
 statement = """A claim's storage is reached only through its claim: every tensor a request maps, \
 retains or puts, every region of a task and every reservation is granted to a process of its \
 deployment's current claim, every tensor to a process of the deployment that published it, and \
-one an epoch keeps private to that epoch alone; one live process writes an exclusive tensor."""
-formulas = ["Scoped", "OneWriter"]
-violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter"]
+one an epoch keeps private to that epoch alone; a retainer a relocation carries goes with the copy \
+that takes its place; a session opens only for a connected head of the deployment stating its \
+current claim, of an epoch the claim holds; one live process writes an exclusive tensor."""
+formulas = ["Scoped", "SessionScoped", "OneWriter"]
+violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter", "UnclaimedSession"]
 guarantee_to = []
-status = "proved"
+status = "checked"
+proved_formulas = ["OneWriter"]
 assumes = ["Design", "WellFormed"]
 proof = "proof/StorageStep.tla"
-configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Quota"]
+configurations = ["MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Moves", "MC_Sessions"]
+not_proved = """`OneWriter` is proved (`SafeOneWriter`). `Scoped` and `SessionScoped` are \
+properties of steps whose proof (`proof/StorageAction.tla`) takes the cases of `Next` one by one; \
+its cases are not restated for `Allocate`, `Allocated`, `Unallocate`, `Fenced`, `ShootFail`, \
+`MoveBegin`, `Relocate`, the sessions' actions, `Prune` and the restated `Put` and `Promote`."""
 
 [[property]]
 id = "S3"
@@ -48,15 +57,18 @@ name = "Handover"
 kind = "safety"
 statement = """A restart in place hands over everything: the handover changes nothing the \
 server holds (claims, epochs, tensors, storages, writers and standbys, shoot-downs, limits, \
-reservations and what lost processes left) and the successor holds no reservation of a process \
-that ended (the Transfer Server's end with it)."""
+reservations, what lost processes left, sessions) and the successor holds no reservation of a \
+process that ended (the Transfer Server's end with it)."""
 formulas = ["HandsOver", "ReservedLive"]
 violated_by = ["KeptChildReservation"]
 guarantee_to = []
-status = "proved"
+status = "checked"
+proved_formulas = ["ReservedLive"]
 assumes = ["Design", "WellFormed"]
 proof = "proof/StorageStep.tla"
-configurations = ["MC_Restart", "MC_Claims", "MC_Tasks", "MC_Foreign"]
+configurations = ["MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Moves", "MC_Sessions"]
+not_proved = """`ReservedLive` is proved (`SafeReservedLive`); `HandsOver`'s proof \
+(`proof/StorageAction.tla`, `StepHandsOver`) is not run against the current model."""
 
 [[property]]
 id = "S4"
@@ -72,7 +84,7 @@ guarantee_to = ["buffer-pool A5"]
 status = "proved"
 assumes = ["Design", "WellFormed"]
 proof = "proof/StorageStep.tla"
-configurations = ["MC_Tasks", "MC_Restart", "MC_Finality"]
+configurations = ["MC_Tasks", "MC_Restart"]
 
 [[property]]
 id = "S5"
@@ -83,10 +95,10 @@ statement = "An epoch's retirement releases its storage: after a claim retires e
 formulas = ["Retired"]
 violated_by = []
 guarantee_to = []
-status = "proved"
-assumes = ["Design", "WellFormed"]
-proof = "proof/StorageStep.tla"
-configurations = ["MC_Claims", "MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Quota"]
+status = "checked"
+configurations = ["MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Moves", "MC_Sessions"]
+not_proved = """A property of steps; its proof (`proof/StorageAction.tla`, `StepRetired`) is not \
+restated for the current `Next`."""
 
 [[property]]
 id = "S6"
@@ -97,10 +109,10 @@ statement = "The Transfer Server copies a chunk of a task of the highest priorit
 formulas = ["PriorityOrder"]
 violated_by = ["PriorityBlind"]
 guarantee_to = []
-status = "proved"
-assumes = ["Design", "WellFormed"]
-proof = "proof/StorageStep.tla"
-configurations = ["MC_Tasks", "MC_Restart", "MC_Finality"]
+status = "checked"
+configurations = ["MC_Tasks", "MC_Restart"]
+not_proved = """A property of steps; its proof (`proof/StorageAction.tla`, `StepPriority`) is not \
+restated for the current `Next`."""
 
 [[property]]
 id = "S7"
@@ -115,11 +127,25 @@ whose connection closed."""
 formulas = ["TaskFinality"]
 violated_by = ["BusyHandover"]
 guarantee_to = ["buffer-pool A5 (liveness)", "buffer-pool P4"]
-status = "checked"
-configurations = ["MC_Finality", "MC_Tasks", "MC_Restart"]
-not_proved = """Checked in every configuration with a task (`MC_Tasks` and `MC_Restart` under \
-`FairSpec` on their own constants, `MC_Finality` with a restart in place among two tasks), with no \
-symmetry (log.md entries 7 and 8); `MC_Claims`, `MC_Quota` and `MC_Foreign` have no task. Not proved: \
-S1 to S6 are proved in TLAPS (`proof/StorageStep.tla`); a proof of S7 ranks each task's chunks \
-through the Transfer Server's steps, its loss and the server's reaping with ENABLED over the whole \
-model."""
+status = "open"
+configurations = []
+not_proved = """Not searched on the current model: `MC_Finality`'s liveness check (`suite.sh \
+finality`) was not run on it; `BusyHandover` violates it there (`log.md` entry 11). A proof of \
+S7 ranks each task's chunks through the Transfer Server's steps, its loss and the server's \
+reaping with ENABLED over the whole model."""
+
+[[property]]
+id = "S8"
+file = "StorageSafety.tla"
+name = "Layout"
+kind = "safety"
+statement = """What a storage holds: a tensor lies within its storage, a retained storage of its \
+deployment at its location, and every retainer of it is of that deployment; an exclusive tensor \
+lies alone in its storage; a retained storage holds a tensor and a pending allocation none."""
+formulas = ["WithinStorage", "OwnStorage", "ExclusiveAlone", "StorageHeld"]
+violated_by = ["ForeignMerge"]
+guarantee_to = []
+status = "proved"
+assumes = ["Design", "WellFormed"]
+proof = "proof/StorageStep.tla"
+configurations = ["MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Moves", "MC_Sessions"]
