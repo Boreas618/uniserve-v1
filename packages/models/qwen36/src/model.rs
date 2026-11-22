@@ -8,7 +8,6 @@ use layers::ops::{Accept, AcceptArgs, DEFAULT_SPAN};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 use qwen3_vl::{ImageRules, VisionConfig, VisionTower};
-use evoserve::compute;
 
 use crate::attention::{AttentionCoords, GatedAttention};
 use crate::config::{Config, LayerType, TextConfig};
@@ -453,7 +452,6 @@ impl Model for Qwen36 {
 
         if is_verify {
             let tokens = ids.len();
-            let rates = compute::accept_rates()?;
             let mut commit = Tensor::temporary(&[tokens], DType::U32);
             let mut committed = Tensor::temporary(&[tokens], DType::U32);
             call::<Accept>(AcceptArgs {
@@ -461,12 +459,12 @@ impl Model for Qwen36 {
                 ids,
                 parents,
                 offsets,
-                rates: &rates,
+                rates: mtp.rates(),
                 draws,
                 commit: &mut commit,
                 committed: &mut committed,
             })?;
-            drop((chosen, rates));
+            drop(chosen);
 
             let proposal = mtp.propose(
                 self,

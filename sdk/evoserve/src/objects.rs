@@ -38,6 +38,9 @@ pub trait CheckpointObject: Send {
     fn quantization(&self) -> crate::options::Quantization;
     /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
     fn drafts(&self) -> u32;
+    /// The conditional acceptance rate of each draft depth under synthetic rejection sampling
+    /// (`speculative_config`), empty under the standard method.
+    fn acceptance(&self) -> Vec<f32>;
 }
 
 /// A tensor handle in the instance's handle table.

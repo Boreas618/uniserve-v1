@@ -478,6 +478,12 @@ pub fn checkpoint_drafts(checkpoint: u32) -> u32 {
     Proxy::<dyn CheckpointObject>::new(checkpoint).drafts()
 }
 
+/// The deployment's conditional acceptance rate of each draft depth under synthetic rejection
+/// sampling, empty under the standard method.
+pub fn checkpoint_acceptance(checkpoint: u32) -> Vec<f32> {
+    Proxy::<dyn CheckpointObject>::new(checkpoint).acceptance()
+}
+
 /// The properties of the rank's GPU (`compute::properties`).
 pub fn properties() -> Result<crate::compute::Properties> {
     Proxy::<dyn DeviceObject>::startup()?.properties()

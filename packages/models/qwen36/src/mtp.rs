@@ -45,6 +45,9 @@ pub struct Mtp {
     kv: (usize, usize, DType),
     vocab_size: usize,
     drafts: usize,
+    /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
+    /// (`Checkpoint::acceptance`), read when the drafter opens.
+    rates: Tensor,
 }
 
 impl Mtp {
@@ -66,6 +69,10 @@ impl Mtp {
         let mtp = checkpoint.weights(dtype).at("mtp");
         let eps = text.rms_norm_eps;
         let kv_heads = text.kv_heads(mesh);
+
+        let norm = RmsNorm::centred(mtp.at("norm"), text.hidden_size, eps)?;
+        let acceptance = checkpoint.acceptance();
+        let rates = Tensor::host(&acceptance, &[acceptance.len()])?.to_device(norm.weight())?;
 
         Ok(Self {
             pre_fc_norm_embedding: RmsNorm::centred(
@@ -94,10 +101,11 @@ impl Mtp {
                 0,
                 String::new(),
             )?,
-            norm: RmsNorm::centred(mtp.at("norm"), text.hidden_size, eps)?,
+            norm,
             kv: (kv_heads, text.head_dim, dtype),
             vocab_size: text.vocab_size,
             drafts,
+            rates,
         })
     }
 
@@ -118,6 +126,12 @@ impl Mtp {
     /// Number of speculative draft tokens proposed per step.
     pub fn drafts(&self) -> usize {
         self.drafts
+    }
+
+    /// The rates a verification accepts this drafter's proposals by, one a draft depth
+    /// (`AcceptArgs::rates`).
+    pub fn rates(&self) -> &Tensor {
+        &self.rates
     }
 
     /// One MTP layer pass: `norm(layer(fc(cat(norm_e(embed(ids)), norm_h(hidden)))))`.
