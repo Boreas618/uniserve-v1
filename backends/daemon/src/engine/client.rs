@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use proto::report::SchedulerStats;
 use proto::request::wire::{self, from_engine, to_engine};
-use proto::request::{ArtifactMedia as _, Event, GenerationLimits, Request, RequestId};
+use proto::request::{
+    ArtifactMedia as _, Event, GenerationLimits, RejectionKind, Request, RequestId,
+};
 use proto::{MappedMedia, MediaReceiver};
 use service::{Connection, lock};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -465,7 +467,7 @@ impl Shared {
     }
 
     /// Submits `request` with the media of its conditions, waiting until the
-    /// socket took all of it; a closed connection is the reader's to report.
+    /// socket took all of it, and says whether it was taken.
     ///
     /// An engine on this host maps each medium's memory file, whose
     /// descriptors ride the `Submit` frame itself in condition order. An
@@ -473,7 +475,13 @@ impl Shared {
     /// frame, each part written whole before the next is encoded, so a medium
     /// is never held twice. `scheduler` is the engine's scheduler the request
     /// names, the one the leader's routing program chose.
-    fn submit(&self, request: &Request, scheduler: Option<u32>) {
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when the connection refused the frame whole and goes on carrying the next
+    /// one (a frame longer than a message of the interface takes, `Connection::send`); any other
+    /// error is the connection's failure, which its reader reports to every request in flight.
+    fn submit(&self, request: &Request, scheduler: Option<u32>) -> std::io::Result<()> {
         let media: &[Arc<proto::MappedMedia>] = &[];
         let frame = wire::ToEngine {
             kind: Some(to_engine::Kind::Submit(wire::Submit {
@@ -507,9 +515,7 @@ impl Shared {
                 })
                 .and_then(|()| writer.send(&frame))
         };
-        if let Err(error) = sent.and_then(|()| writer.flush()) {
-            tracing::debug!(%error, "the engine's connection refused a submission");
-        }
+        sent.and_then(|()| writer.flush())
     }
 
     /// Sends a command for one request.
@@ -709,8 +715,10 @@ impl EngineClient {
     /// scheduler `scheduler` (the one the leader's routing program chose; the
     /// engine's least loaded when `None` or when it has no such scheduler),
     /// and returns its events and the scheduler serving it; the scheduler is
-    /// `None` when the engine ended the request at submission, whose terminal
-    /// event the stream holds.
+    /// `None` when the request ended at submission, whose terminal event the
+    /// stream holds: the engine ended it, or the connection refused its frame
+    /// (a request longer than a message of the interface takes), which ends it
+    /// at once as `Rejected` (`Invalid`) with the refusal.
     ///
     /// # Errors
     ///
@@ -744,7 +752,25 @@ impl EngineClient {
             reported: 0,
             open: true,
         };
-        self.shared.submit(&request, scheduler);
+        match self.shared.submit(&request, scheduler) {
+            Ok(()) => {}
+            // The connection refused the frame whole and goes on: the engine never receives the
+            // request, so nothing would ever accept or end it. It ends here, at its submission,
+            // with the refusal, which also answers its acceptance with none.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => file(
+                &self.shared,
+                id,
+                Event::Rejected {
+                    kind: RejectionKind::Invalid,
+                    message: format!("the engine's connection refused the request: {error}"),
+                },
+            ),
+            // A failed connection is its reader's to report: it ends every request in flight,
+            // this one included, as the link's end decides (`end_link`).
+            Err(error) => {
+                tracing::debug!(%error, "the engine's connection failed during a submission");
+            }
+        }
         // A closed connection drops the acceptance with the request, whose
         // stream then holds the connection's error event.
         let admission = match acceptance.await {
@@ -2162,6 +2188,57 @@ mod tests {
             positions(&engine),
             [REPORT_EVERY, 2 * REPORT_EVERY, tokens as u64 + 1]
         );
+    }
+
+    /// A request whose frame is longer than a message of the request interface takes never
+    /// reaches the engine, so nothing would accept or end it: its submission returns at once,
+    /// its stream ending as `Rejected` (`Invalid`) with the refusal, which names the bound, while
+    /// the link goes on and the engine serves the next request whole.
+    #[tokio::test]
+    async fn a_request_longer_than_a_message_ends_at_its_submission_and_the_link_serves_the_next() {
+        let (client, engine) = generating();
+        let bound = <wire::ToEngine as service::Message>::MAX_BYTES;
+        // Each token of `u32::MAX` takes five bytes of the frame's varints.
+        let mut oversized = request(1);
+        let Request::Generation(generation) = &mut oversized;
+        generation.prompt_token_ids = vec![u32::MAX; bound / 5 + 1];
+        let within = std::time::Duration::from_secs(10);
+
+        let (mut refused, scheduler) = tokio::time::timeout(within, client.submit(oversized, None))
+            .await
+            .expect("a refused request ends at its submission")
+            .expect("the engine serves requests");
+        assert_eq!(scheduler, None);
+        let events = until_end(&mut refused).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Rejected { kind: RejectionKind::Invalid, message }]
+                    if message.contains(&bound.to_string())
+            ),
+            "{events:?}"
+        );
+
+        let (mut served, scheduler) = tokio::time::timeout(within, client.submit(request(2), None))
+            .await
+            .expect("the engine accepts the next request")
+            .expect("the engine serves requests");
+        assert_eq!(scheduler, Some(0));
+        let events = until_end(&mut served).await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(Event::Finished {
+                    completion_tokens: 2,
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
+        // The engine received the second request alone.
+        let Request::Generation(received) = engine.submitted.recv_timeout(within).unwrap();
+        assert_eq!(received.prompt_token_ids, [1, 2, 3, 4]);
+        assert!(engine.submitted.try_recv().is_err());
     }
 
     /// A cancelled request's stream goes on reporting the positions its consumer reaches: the
