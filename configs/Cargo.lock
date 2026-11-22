@@ -95,6 +95,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
 
 [[package]]
+name = "block-buffer"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
 name = "borrow-or-share"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -153,6 +162,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
+name = "chat"
+version = "2.0.0"
+dependencies = [
+ "actson",
+ "base64",
+ "evoserve",
+ "indexmap 2.14.0",
+ "jsonschema",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde-json-fmt",
+ "serde_json",
+ "serde_with",
+ "thiserror",
+ "thiserror-ext",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -193,10 +221,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "cpufeatures"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+
+[[package]]
+name = "crypto-common"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
+dependencies = [
+ "generic-array",
+ "typenum",
+]
 
 [[package]]
 name = "darling"
@@ -249,6 +296,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "digest"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
+dependencies = [
+ "block-buffer",
+ "crypto-common",
+]
+
+[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -286,6 +343,39 @@ name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+
+[[package]]
+name = "evoserve"
+version = "2.0.0"
+dependencies = [
+ "evoserve-core",
+ "evoserve-macros",
+ "float8",
+ "getrandom",
+ "half",
+ "postcard",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "evoserve-core"
+version = "2.0.0"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "vstd",
+]
+
+[[package]]
+name = "evoserve-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
 
 [[package]]
 name = "fancy-regex"
@@ -362,6 +452,16 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "generic-array"
+version = "0.14.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+dependencies = [
+ "typenum",
+ "version_check",
 ]
 
 [[package]]
@@ -556,9 +656,9 @@ dependencies = [
 name = "layers"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "serde",
  "serde_json",
- "evoserve",
 ]
 
 [[package]]
@@ -626,108 +726,109 @@ dependencies = [
 name = "minimax-h3"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "layers",
- "processing",
+ "prost",
  "qwen3-vl",
  "serde",
  "serde_json",
- "evoserve",
+ "thiserror",
 ]
 
 [[package]]
 name = "minimax-h3-fasth3-dp8-text-tp4x2"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-fasth3-dp8-text-tp8"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-fasth3-dp8-text-tp8-host-weights"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-fasth3-ulysses4x2"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-fasth3-ulysses4x2-two-host"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-gather8"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-ulysses4"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-ulysses4-reference"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-ulysses8"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-ulysses8-reference"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-ulysses8-reference-two-host"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "minimax-h3-ulysses8-two-host"
 version = "0.1.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
@@ -889,25 +990,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "processing"
-version = "2.0.0"
-dependencies = [
- "actson",
- "indexmap 2.14.0",
- "jsonschema",
- "minijinja",
- "minijinja-contrib",
- "prost",
- "serde",
- "serde-json-fmt",
- "serde_json",
- "serde_with",
- "thiserror",
- "thiserror-ext",
- "evoserve",
-]
-
-[[package]]
 name = "prost"
 version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -951,9 +1033,12 @@ dependencies = [
 name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
- "layers",
- "serde_json",
+ "chat",
  "evoserve",
+ "layers",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1161,6 +1246,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1333,6 +1429,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
+name = "typenum"
+version = "1.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
 name = "unicode-general-category"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1343,37 +1445,6 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
-
-[[package]]
-name = "evoserve"
-version = "2.0.0"
-dependencies = [
- "float8",
- "half",
- "postcard",
- "serde",
- "serde_json",
- "evoserve-core",
- "evoserve-macros",
-]
-
-[[package]]
-name = "evoserve-core"
-version = "2.0.0"
-dependencies = [
- "verus_builtin",
- "verus_builtin_macros",
- "vstd",
-]
-
-[[package]]
-name = "evoserve-macros"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
 
 [[package]]
 name = "uuid-simd"
