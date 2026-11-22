@@ -1,0 +1,375 @@
+//! Read-only queries of the ledger: what the Storage Server reports and maps from. None decides
+//! anything; every decision is a step of the machine ([`DeviceStorage::take`]).
+
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use crate::machine::Machine;
+
+#[cfg(verus_keep_ghost)]
+use super::actions::*;
+#[cfg(verus_keep_ghost)]
+use super::ledger::*;
+#[cfg(verus_keep_ghost)]
+use super::ops::*;
+#[cfg(verus_keep_ghost)]
+use super::spec::*;
+use super::types::*;
+
+verus! {
+
+broadcast use {
+    vstd::set_lib::group_set_lib_default,
+    vstd::seq_lib::group_seq_properties,
+};
+
+/// The quota of a deployment at a location, as the ledger counts it: the parts of its usage and
+/// its strictest stated limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quota {
+    /// The strictest positive limit stated for it, if any.
+    pub limit: Option<u64>,
+    /// The bytes of the storages it owns there, each at the size its allocator observed.
+    pub storages: u64,
+    /// Its processes' reservations there and what its lost processes left (the largest of each
+    /// scope, epoch and item); `None` past `u64::MAX`.
+    pub reservations: Option<u64>,
+    /// The Transfer Server's reservations there; `None` past `u64::MAX`.
+    pub transfer: Option<u64>,
+}
+
+impl Quota {
+    /// The usage the limit holds: storages, reservations and the Transfer Server's reservations;
+    /// `None` past `u64::MAX`.
+    pub fn usage(&self) -> (res: Option<u64>)
+        ensures
+            match (res, self.reservations, self.transfer) {
+                (Some(u), Some(r), Some(t)) => u as nat == self.storages as nat + r as nat + t as nat,
+                (Some(_), _, _) => false,
+                _ => true,
+            },
+    {
+        let r = match self.reservations {
+            Some(r) => r,
+            None => return None,
+        };
+        let t = match self.transfer {
+            Some(t) => t,
+            None => return None,
+        };
+        match self.storages.checked_add(r) {
+            Some(sr) => sr.checked_add(t),
+            None => None,
+        }
+    }
+}
+
+impl DeviceStorage {
+    /// Storage `s`, if the ledger holds it.
+    pub fn storage(&self, s: StorageId) -> (res: Option<StorageImage>)
+        requires
+            self.inv(),
+        ensures
+            res.is_some() == self.abstract_state().storages.contains_key(s),
+            match res {
+                Some(r) => self.abstract_state().storages[s] == (SpecStorage {
+                    location: r.location,
+                    size: r.size as nat,
+                    owner: r.owner,
+                    state: r.state,
+                    origin: r.origin,
+                }),
+                None => true,
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+            assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
+        }
+        match self.storages.get(&s) {
+            Some(rec) => Some(StorageImage {
+                location: rec.location,
+                size: rec.size,
+                owner: rec.owner,
+                state: rec.state,
+                origin: rec.origin,
+            }),
+            None => None,
+        }
+    }
+
+    /// The copy of `key` at `location`, if the ledger holds one.
+    pub fn tensor(&self, key: TensorKey, location: LocationId) -> (res: Option<&TensorRecord>)
+        requires
+            self.inv(),
+        ensures
+            res.is_some() == self.abstract_state().tensors.contains_key((key, location)),
+            match res {
+                Some(t) => {
+                    let st = self.abstract_state().tensors[(key, location)];
+                    &&& st.access == t.access
+                    &&& st.publisher == t.publisher
+                    &&& st.writer == t.writer
+                    &&& st.storage == t.storage
+                    &&& st.offset == t.offset as nat
+                    &&& st.len == t.len as nat
+                },
+                None => true,
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+            assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
+        }
+        self.tensors.get(&(key, location))
+    }
+
+    /// The locations of the copies of `key`, each once.
+    pub fn copies(&self, key: TensorKey) -> (res: Vec<LocationId>)
+        requires
+            self.inv(),
+        ensures
+            forall|g: LocationId| #[trigger] res@.contains(g) <==> self.abstract_state().tensors.contains_key((key, g)),
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        let ghost sv = self.spec_view();
+        let mut out: Vec<LocationId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.locations.len()
+            invariant
+                self.wf_struct(),
+                sv == self.spec_view(),
+                0 <= i <= self.locations@.len(),
+                forall|g: LocationId| #[trigger] out@.contains(g) <==> (
+                    sv.tensors.contains_key((key, g)) && exists|j: int| 0 <= j < i && self.locations@[j] == g),
+            decreases self.locations@.len() - i,
+        {
+            let g = self.locations[i];
+            proof {
+                assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
+            }
+            let ghost out0 = out@;
+            if self.tensors.contains_key(&(key, g)) {
+                out.push(g);
+            }
+            proof {
+                assert forall|h: LocationId| #[trigger] out@.contains(h) <==> (
+                    sv.tensors.contains_key((key, h)) && exists|j: int| 0 <= j < i + 1 && self.locations@[j] == h) by {
+                    if out@.contains(h) && h != g {
+                        let m = choose|m: int| 0 <= m < out@.len() && out@[m] == h;
+                        assert(out0[m] == h);
+                    }
+                    if out0.contains(h) {
+                        let m = choose|m: int| 0 <= m < out0.len() && out0[m] == h;
+                        assert(out@[m] == h);
+                    }
+                    if h == g && sv.tensors.contains_key((key, h)) {
+                        assert(out@[out@.len() - 1] == h);
+                    }
+                    if exists|j: int| 0 <= j < i + 1 && self.locations@[j] == h {
+                        let j = choose|j: int| 0 <= j < i + 1 && self.locations@[j] == h;
+                        if j < i {
+                            assert(exists|j: int| 0 <= j < i && self.locations@[j] == h);
+                        }
+                    }
+                };
+            }
+            i += 1;
+        }
+        proof {
+            // Every copy lies at a location the ledger lists (`ledger_ok`).
+            assert forall|g: LocationId| #[trigger] out@.contains(g) <==> sv.tensors.contains_key((key, g)) by {
+                if sv.tensors.contains_key((key, g)) {
+                    assert(tensors_view(self.tensors).contains_key((key, g)));
+                    assert(self.locations@.contains(g));
+                    let j = choose|j: int| 0 <= j < self.locations@.len() && self.locations@[j] == g;
+                }
+            };
+        }
+        out
+    }
+
+    /// The quota of `deployment` at `location`: its parts and its limit.
+    pub fn quota(&self, deployment: DeploymentId, location: LocationId) -> (res: Quota)
+        requires
+            self.inv(),
+        ensures
+            res.storages as nat == self.abstract_state().storage_bytes(deployment, location),
+            match res.reservations {
+                Some(b) => b as nat == self.abstract_state().worker_bytes(deployment, location),
+                None => self.abstract_state().worker_bytes(deployment, location) > u64::MAX as nat,
+            },
+            match res.transfer {
+                Some(b) => b as nat == self.abstract_state().ts_bytes(location),
+                None => self.abstract_state().ts_bytes(location) > u64::MAX as nat,
+            },
+            match res.limit {
+                Some(m) => {
+                    &&& m > 0
+                    &&& exists|e: EpochId| self.abstract_state().limits.contains_key((deployment, location, e))
+                        && self.abstract_state().limits[(deployment, location, e)] == m as nat
+                    &&& forall|e: EpochId| self.abstract_state().limits.contains_key((deployment, location, e))
+                        ==> m as nat <= self.abstract_state().limits[(deployment, location, e)]
+                }
+                None => forall|e: EpochId| !self.abstract_state().limits.contains_key((deployment, location, e)),
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        Quota {
+            limit: self.limit(deployment, location),
+            storages: self.storage_bytes_of(deployment, location),
+            reservations: Self::worker_bytes_checked(&self.procs, &self.lost, Ghost(self.spec_view()), deployment, location),
+            transfer: Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), location),
+        }
+    }
+
+    /// The bytes of the storages each deployment owns at each location, for each pair that owns
+    /// any.
+    pub fn storage_bytes(&self) -> (res: Vec<((DeploymentId, LocationId), u64)>)
+        requires
+            self.inv(),
+        ensures
+            forall|j: int| 0 <= j < res@.len() ==>
+                (#[trigger] res@[j]).1 as nat == self.abstract_state().storage_bytes(res@[j].0.0, res@[j].0.1),
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        let mut out: Vec<((DeploymentId, LocationId), u64)> = Vec::new();
+        let mut i: usize = 0;
+        proof {
+            self.bytes.lemma_wf_facts();
+        }
+        while i < self.bytes.len()
+            invariant
+                self.wf_struct(),
+                0 <= i <= self.bytes.keys_spec().len(),
+                forall|j: int| 0 <= j < out@.len() ==>
+                    (#[trigger] out@[j]).1 as nat == self.spec_view().storage_bytes(out@[j].0.0, out@[j].0.1),
+            decreases self.bytes.keys_spec().len() - i,
+        {
+            let key = *self.bytes.key_at(i);
+            let b = *self.bytes.val_at(i);
+            proof {
+                self.bytes.lemma_map_view_at(i as int);
+                assert(count_of(self.bytes.map_view(), key) == b as nat);
+                assert(self.spec_view().storages_of(key.0, key.1) =~= owned(storages_view(self.storages), key.0, key.1));
+                assert(count_of(self.bytes.map_view(), (key.0, key.1)) == owned_bytes(storages_view(self.storages), key.0, key.1));
+            }
+            out.push((key, b));
+            i += 1;
+        }
+        out
+    }
+
+    /// The session `key`: the head that opened it and whether it closes.
+    pub fn session(&self, key: SessionId) -> (res: Option<(HeadId, bool)>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(v) => self.abstract_state().sessions.contains_key(key) && self.abstract_state().sessions[key] == v,
+                None => !self.abstract_state().sessions.contains_key(key),
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        match self.find_session(key) {
+            Some(i) => Some(self.sessions[i].1),
+            None => None,
+        }
+    }
+
+    /// Process `p`'s record, if the ledger knows it.
+    pub fn proc(&self, p: ProcId) -> (res: Option<&ProcState>)
+        requires
+            self.inv(),
+        ensures
+            res.is_some() == self.abstract_state().procs.contains_key(p),
+            match res {
+                Some(st) => {
+                    let sp = self.abstract_state().procs[p];
+                    &&& sp.identity == st.identity
+                    &&& sp.lifecycle == st.lifecycle
+                    &&& sp.epoch == st.epoch
+                    &&& sp.claim == st.claim as nat
+                    &&& sp.alive == st.alive
+                    &&& sp.shoot == st.shoot
+                },
+                None => true,
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        match self.find_proc(p) {
+            Some(i) => Some(&self.procs[i].1),
+            None => None,
+        }
+    }
+
+    /// Deployment `d`'s record, if the ledger knows it.
+    pub fn deployment(&self, d: DeploymentId) -> (res: Option<&DeploymentState>)
+        requires
+            self.inv(),
+        ensures
+            res.is_some() == self.abstract_state().deployments.contains_key(d),
+            match res {
+                Some(st) => {
+                    let sd = self.abstract_state().deployments[d];
+                    &&& sd.claim == st.claim as nat
+                    &&& sd.head == st.head
+                },
+                None => true,
+            },
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        match self.find_dep(d) {
+            Some(i) => Some(&self.deployments[i].1),
+            None => None,
+        }
+    }
+
+    /// The GPUs the quotas hold on.
+    pub fn gpus(&self) -> (res: &Vec<LocationId>)
+        requires
+            self.inv(),
+        ensures
+            res@.to_set() == self.abstract_state().gpu_locations,
+    {
+        proof {
+            self.lemma_inv();
+            self.lemma_abstract_state();
+        }
+        &self.gpu_locations
+    }
+}
+
+} // verus!
+
+impl DeviceStorage {
+    /// Every tensor the ledger holds, with its record, in no particular order.
+    pub fn list_tensors(&self) -> impl Iterator<Item = (&TensorId, &TensorRecord)> {
+        self.tensors.iter()
+    }
+
+    /// Every storage the ledger holds, with its record, in no particular order.
+    pub fn list_storages(&self) -> impl Iterator<Item = (&StorageId, &StorageRecord)> {
+        self.storages.iter()
+    }
+}

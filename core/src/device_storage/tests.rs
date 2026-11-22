@@ -1,99 +1,902 @@
-use std::collections::{BTreeMap, BTreeSet};
+//! Behavior of the device storage at the machine's boundary: the inputs a Storage Server feeds
+//! it and the outputs it gives back.
 
-use crate::machine::Machine;
+use std::time::{Duration, Instant};
+
 use super::*;
-use crate::harness;
+use crate::key::Key;
+use crate::machine::{self, Machine};
 
-#[test]
-fn claim_quota_fencing_and_enumeration_preserve_all_invariants() {
-    let mut init = DeviceStorage::new([0]);
-    init.take(Input::HeadConnect {
-        head: 1,
-        deployment: 1,
-    });
-    init.take(Input::Claim {
-        head: 1,
-        claimant: 0,
-        scopes: BTreeSet::from([1]),
-        epoch: 1,
-        retire: BTreeSet::new(),
-    });
-    init.take(Input::LaunchProc {
-        proc_id: 10,
+/// The token of deployment 1's claim.
+const SECRET: u128 = 0x5ec7e7;
+/// A host location the GPUs' weights are offloaded to.
+const HOST: LocationId = 1000;
+
+fn key(i: u64) -> TensorKey {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&i.to_le_bytes());
+    Key(bytes)
+}
+
+fn outputs(m: &mut DeviceStorage) -> Vec<Output> {
+    machine::drain(m)
+}
+
+/// Process `proc_id` of deployment 1, scope 1, launched under the claim's token and connected.
+fn launch(m: &mut DeviceStorage, proc_id: ProcId, generation: u64) {
+    m.take(Input::LaunchProc {
+        proc_id,
         identity: ProcIdentity {
             deployment: 1,
             scope: 1,
-            generation: 1,
+            generation,
         },
         epoch: 1,
-        claim: 1,
+        token: Some(SECRET),
     });
-    init.take(Input::ConnectProc { proc_id: 10 });
-    init.take(Input::Reserve {
+    m.take(Input::ConnectProc { proc_id });
+    assert_eq!(outputs(m), vec![]);
+}
+
+/// A machine over GPUs 0 and 1 where head 1 claimed deployment 1 for epoch 1 (scope 1), and
+/// process 10 (generation 1) connected under the claim.
+fn claimed() -> DeviceStorage {
+    let mut m = DeviceStorage::new(vec![0, 1]);
+    m.take(Input::HeadConnect {
+        head: 1,
+        deployment: 1,
+    });
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 1,
+        retire: vec![],
+        secret: SECRET,
+    });
+    assert!(matches!(
+        outputs(&mut m)[..],
+        [Output::Done(Done::Claimed {
+            deployment: 1,
+            secret: SECRET,
+            ..
+        })]
+    ));
+    launch(&mut m, 10, 1);
+    m
+}
+
+/// Sets process 10's limit on GPU 0 to `limit` bytes, with a 20-byte reservation.
+fn limit(m: &mut DeviceStorage, limit: u64) {
+    m.take(Input::Reserve {
         proc_id: 10,
         gpu: 0,
-        limit: Some(100),
-        items: BTreeMap::from([(1, 20)]),
+        limit: Some(limit),
+        items: vec![(1, 20)],
     });
-    while init.next().is_some() {}
+    assert_eq!(
+        outputs(m),
+        vec![Output::Done(Done::Reserved {
+            gpu: 0,
+            deployment: Some(1)
+        })]
+    );
+}
 
-    let report = harness::enumerate(
-        init,
-        4,
-        |st| st.clone(),
-        |st, _| st.clone(),
-        |st| format!("{st:?}"),
-        |st| {
-            let mut actions = vec![
-                Input::Put {
-                    proc_id: 10,
-                    key: 1,
-                    access: TensorAccess::Shared,
-                    storage: 1,
-                    location: 0,
-                    size: 50,
-                },
-                Input::Put {
-                    proc_id: 10,
-                    key: 2,
-                    access: TensorAccess::Private,
-                    storage: 2,
-                    location: 0,
-                    size: 50,
-                },
-                Input::Reserve {
-                    proc_id: 10,
-                    gpu: 0,
-                    limit: Some(60),
-                    items: BTreeMap::from([(1, 10)]),
-                },
-                Input::Publish {
-                    head: 1,
-                    epochs: BTreeSet::from([1]),
-                },
-                Input::KeepWeights {
-                    head: 1,
-                    epochs: BTreeSet::from([1]),
-                    keep_exclusive: BTreeSet::new(),
-                },
-                Input::TransferServerReserve {
-                    gpu: 0,
-                    items: BTreeMap::from([(2, 30)]),
-                },
-                Input::TransferServerReset,
-            ];
-            if st.tensor(2, 0).is_some() {
-                actions.push(Input::ReleaseWrite {
-                    proc_id: 10,
-                    keys: BTreeSet::from([2]),
-                });
-            }
-            actions
+/// Asks for `bytes` at `location` for `proc_id` and answers the allocation with `observed`
+/// bytes: the storage granted, or the outputs of the refusal.
+fn allocate(
+    m: &mut DeviceStorage,
+    proc_id: ProcId,
+    location: LocationId,
+    bytes: u64,
+    observed: u64,
+) -> Result<StorageId, Vec<Output>> {
+    m.take(Input::Allocate {
+        proc_id,
+        location,
+        bytes,
+        tag: 9,
+    });
+    let mut out = outputs(m);
+    let allocate = match (out.pop(), out.is_empty()) {
+        (Some(Output::Allocate(a)), true) => a,
+        (last, _) => {
+            out.extend(last);
+            return Err(out);
+        }
+    };
+    assert_eq!(
+        (allocate.location(), allocate.bytes(), allocate.tag()),
+        (location, bytes, 9)
+    );
+    let storage = allocate.storage();
+    m.take(allocate.done(observed));
+    let out = outputs(m);
+    match &out[..] {
+        [Output::Granting(g)] if g.storage() == storage && g.bytes() == observed => Ok(storage),
+        _ => Err(out),
+    }
+}
+
+fn put(key: TensorKey, access: TensorAccess, storage: StorageId, offset: u64, len: u64) -> Put {
+    Put {
+        key,
+        access,
+        storage,
+        offset,
+        len,
+        meta: vec![7; 4],
+    }
+}
+
+/// Puts one read-only tensor per key, each in a storage of its own of `size` bytes on GPU 0.
+fn put_shared(m: &mut DeviceStorage, keys: std::ops::Range<u64>, size: u64) -> Vec<StorageId> {
+    keys.map(|i| {
+        let s = allocate(m, 10, 0, size, size).expect("granted");
+        m.take(Input::Put {
+            proc_id: 10,
+            tensors: vec![put(key(i), TensorAccess::Shared, s, 0, size)],
+        });
+        assert_eq!(outputs(m), vec![Output::Done(Done::Put)]);
+        s
+    })
+    .collect()
+}
+
+#[test]
+fn quota_counts_the_size_the_allocator_observed() {
+    let mut m = claimed();
+    limit(&mut m, 100);
+
+    // Asking for 10 bytes and observing 90 is past the quota (20 reserved): refused, and the
+    // storage the allocator made is released.
+    m.take(Input::Allocate {
+        proc_id: 10,
+        location: 0,
+        bytes: 10,
+        tag: 1,
+    });
+    let Some(Output::Allocate(a)) = outputs(&mut m).pop() else {
+        panic!("an allocation")
+    };
+    let s = a.storage();
+    m.take(a.done(90));
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Refused {
+                reason: Refusal::QuotaExceeded
+            },
+            Output::Release(Release { storages: vec![s] }),
+        ]
+    );
+    assert_eq!(m.storage(s), None);
+    assert_eq!(m.quota(1, 0).storages, 0);
+
+    // An allocation smaller than asked is no allocation.
+    assert_eq!(
+        allocate(&mut m, 10, 0, 50, 40),
+        Err(vec![
+            Output::Refused {
+                reason: Refusal::NotAllocated
+            },
+            Output::Release(Release {
+                storages: vec![s + 1]
+            }),
+        ])
+    );
+
+    // Asking for 10 bytes gains nothing over the 70 the allocator observed: the quota counts 70.
+    let s = allocate(&mut m, 10, 0, 10, 70).expect("granted");
+    let quota = m.quota(1, 0);
+    assert_eq!(
+        quota,
+        Quota {
+            limit: Some(100),
+            storages: 70,
+            reservations: Some(20),
+            transfer: Some(0)
+        }
+    );
+    assert_eq!(quota.usage(), Some(90));
+    assert_eq!(m.storage(s).map(|st| st.size), Some(70));
+
+    // A put of a 10-byte tensor in it still counts the whole storage.
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(1), TensorAccess::Shared, s, 0, 10)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    assert_eq!(m.quota(1, 0).storages, 70);
+    // Only 10 bytes are left.
+    m.take(Input::Allocate {
+        proc_id: 10,
+        location: 0,
+        bytes: 11,
+        tag: 2,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::QuotaExceeded
+        }]
+    );
+}
+
+#[test]
+fn a_refused_input_changes_nothing() {
+    let mut m = claimed();
+    limit(&mut m, 1000);
+    let s = allocate(&mut m, 10, 0, 100, 100).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(1), TensorAccess::Private, s, 0, 100)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    let before = m.image();
+
+    let refused = [
+        (
+            Input::Allocate {
+                proc_id: 99,
+                location: 0,
+                bytes: 1,
+                tag: 0,
+            },
+            Refusal::UnknownProcess,
+        ),
+        (
+            Input::Allocate {
+                proc_id: 10,
+                location: 0,
+                bytes: 2000,
+                tag: 0,
+            },
+            Refusal::QuotaExceeded,
+        ),
+        (
+            Input::Get {
+                proc_id: 10,
+                keys: vec![key(1)],
+                at: vec![],
+                mode: GetMode::Read,
+            },
+            Refusal::ExclusiveReadForbidden,
+        ),
+        (
+            Input::Put {
+                proc_id: 10,
+                tensors: vec![put(key(2), TensorAccess::Shared, s, 0, 10)],
+            },
+            Refusal::NotAllocated,
+        ),
+        (
+            Input::Offload {
+                head: 2,
+                epoch: 1,
+                host: HOST,
+                tag: 0,
+            },
+            Refusal::NotHead,
+        ),
+        (
+            Input::Allocated(Allocated::forge(12345, Some(1))),
+            Refusal::Unanswered,
+        ),
+        (
+            Input::Moved(Moved::forge(s, 12345, Some(1), 0)),
+            Refusal::Unanswered,
+        ),
+        (Input::Fenced(Fenced::forge(10, true)), Refusal::Unanswered),
+        (
+            Input::Reserve {
+                proc_id: 10,
+                gpu: 0,
+                limit: Some(10),
+                items: vec![(1, 20)],
+            },
+            Refusal::QuotaExceeded,
+        ),
+    ];
+    for (input, reason) in refused {
+        m.take(input);
+        assert_eq!(outputs(&mut m), vec![Output::Refused { reason }]);
+        assert_eq!(m.image(), before);
+    }
+}
+
+#[test]
+fn a_writer_is_admitted_only_after_the_previous_writers_fence() {
+    let mut m = claimed();
+    let s = allocate(&mut m, 10, 0, 64, 64).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(1), TensorAccess::Private, s, 0, 64)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    assert_eq!(m.tensor(key(1), 0).map(|t| t.writer), Some(Some(10)));
+
+    // The relaunched process (a later generation of the scope) asks to write: the previous
+    // writer is fenced first.
+    launch(&mut m, 11, 2);
+    let write = || Input::Get {
+        proc_id: 11,
+        keys: vec![key(1)],
+        at: vec![],
+        mode: GetMode::Write,
+    };
+    m.take(write());
+    let mut out = outputs(&mut m);
+    assert_eq!(out.pop(), Some(Output::Wait));
+    let Some(Output::Kill(kill)) = out.pop() else {
+        panic!("a fence")
+    };
+    assert!(out.is_empty());
+    assert_eq!(kill.proc_id(), 10);
+
+    // Until the fence ends, the writer stays and the request waits.
+    m.take(write());
+    assert_eq!(outputs(&mut m), vec![Output::Wait]);
+    assert_eq!(m.tensor(key(1), 0).map(|t| t.writer), Some(Some(10)));
+
+    // Once the process exited, the new writer is admitted.
+    m.take(kill.exited());
+    assert!(
+        outputs(&mut m)
+            .iter()
+            .all(|o| !matches!(o, Output::Refused { .. }))
+    );
+    m.take(write());
+    let out = outputs(&mut m);
+    let [Output::Grant(grant)] = &out[..] else {
+        panic!("a grant, got {out:?}")
+    };
+    assert_eq!(grant.tensors().len(), 1);
+    assert_eq!(grant.tensors()[0].storage, s);
+    assert_eq!(m.tensor(key(1), 0).map(|t| t.writer), Some(Some(11)));
+}
+
+#[test]
+fn a_failed_fence_refuses_the_writer() {
+    let mut m = claimed();
+    let s = allocate(&mut m, 10, 0, 64, 64).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(1), TensorAccess::Private, s, 0, 64)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    launch(&mut m, 11, 2);
+    let write = || Input::Get {
+        proc_id: 11,
+        keys: vec![key(1)],
+        at: vec![],
+        mode: GetMode::Write,
+    };
+    m.take(write());
+    let Some(Output::Kill(kill)) = outputs(&mut m).into_iter().next() else {
+        panic!("a fence")
+    };
+    m.take(kill.failed());
+    m.take(write());
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::ShootDownFailed
+        }]
+    );
+}
+
+#[test]
+fn storage_survives_a_head_handover() {
+    let mut m = claimed();
+    let storages = put_shared(&mut m, 0..3, 32);
+    let before: Vec<_> = (0..3)
+        .map(|i| m.tensor(key(i), 0).map(|t| t.storage))
+        .collect();
+
+    // The head's connection closes; a new head claims the deployment: its processes are fenced
+    // first.
+    m.take(Input::HeadDisconnect { head: 1 });
+    assert_eq!(outputs(&mut m), vec![]);
+    m.take(Input::HeadConnect {
+        head: 2,
+        deployment: 1,
+    });
+    let claim = || Input::Claim {
+        head: 2,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 1,
+        retire: vec![],
+        secret: SECRET + 1,
+    };
+    m.take(claim());
+    let mut out = outputs(&mut m);
+    assert_eq!(out.pop(), Some(Output::Wait));
+    let Some(Output::Kill(kill)) = out.pop() else {
+        panic!("a fence")
+    };
+    assert_eq!(kill.proc_id(), 10);
+    m.take(kill.exited());
+    let _ = outputs(&mut m);
+    m.take(claim());
+    assert!(matches!(
+        outputs(&mut m)[..],
+        [Output::Done(Done::Claimed { deployment: 1, secret, .. })] if secret == SECRET + 1
+    ));
+
+    // The epoch's tensors and their storages stay.
+    let after: Vec<_> = (0..3)
+        .map(|i| m.tensor(key(i), 0).map(|t| t.storage))
+        .collect();
+    assert_eq!(after, before);
+    assert!(storages.iter().all(|&s| m.storage(s).is_some()));
+    assert_eq!(m.quota(1, 0).storages, 96);
+
+    // The old token no longer reaches the deployment; the new one does.
+    m.take(Input::LaunchProc {
+        proc_id: 20,
+        identity: ProcIdentity {
+            deployment: 1,
+            scope: 1,
+            generation: 2,
         },
-        |st| st.check().map_err(str::to_owned),
-        |_| {},
-    )
-    .expect("all enumerated DeviceStorage states satisfy D1-D4");
-    assert!(report.states > 10);
-    assert!(report.transitions > 30);
+        epoch: 1,
+        token: Some(SECRET),
+    });
+    m.take(Input::ConnectProc { proc_id: 20 });
+    m.take(Input::Get {
+        proc_id: 20,
+        keys: vec![key(0)],
+        at: vec![],
+        mode: GetMode::Read,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::UnheldEpoch
+        }]
+    );
+    m.take(Input::LaunchProc {
+        proc_id: 21,
+        identity: ProcIdentity {
+            deployment: 1,
+            scope: 1,
+            generation: 3,
+        },
+        epoch: 1,
+        token: Some(SECRET + 1),
+    });
+    m.take(Input::ConnectProc { proc_id: 21 });
+    m.take(Input::Get {
+        proc_id: 21,
+        keys: vec![key(0)],
+        at: vec![],
+        mode: GetMode::Read,
+    });
+    assert!(matches!(outputs(&mut m)[..], [Output::Grant(_)]));
+}
+
+#[test]
+fn image_restores_the_machine() {
+    let mut m = claimed();
+    limit(&mut m, 10_000);
+    put_shared(&mut m, 0..4, 16);
+    let s = allocate(&mut m, 10, 1, 64, 64).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(9), TensorAccess::Private, s, 0, 64)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    // A pending allocation, a session and the Transfer Server's reservation are carried too.
+    let _ = allocate(&mut m, 10, 0, 8, 8).expect("granted");
+    m.take(Input::OpenSession {
+        head: 1,
+        epoch: 1,
+        generation: 1,
+        token: Some(SECRET),
+    });
+    m.take(Input::TransferServerReserve {
+        gpu: 1,
+        items: vec![(3, 5)],
+    });
+    let _ = outputs(&mut m);
+
+    let image = m.image();
+    let restored = DeviceStorage::restore(m.image()).expect("a valid image");
+    assert_eq!(restored.image(), image);
+    assert_eq!(restored.tensor(key(9), 1).map(|t| t.writer), Some(Some(10)));
+    assert_eq!(restored.quota(1, 0), m.quota(1, 0));
+    assert_eq!(restored.session((1, 1, 1)), Some((1, false)));
+
+    // The restored machine takes the next input as the original does.
+    let mut a = m.duplicate();
+    let mut b = restored;
+    for input in [
+        Input::Get {
+            proc_id: 10,
+            keys: vec![key(0), key(1)],
+            at: vec![],
+            mode: GetMode::Read,
+        },
+        Input::Allocate {
+            proc_id: 10,
+            location: 0,
+            bytes: 32,
+            tag: 4,
+        },
+        Input::Prune,
+    ] {
+        let again = match &input {
+            Input::Get {
+                proc_id,
+                keys,
+                at,
+                mode,
+            } => Input::Get {
+                proc_id: *proc_id,
+                keys: keys.clone(),
+                at: at.clone(),
+                mode: *mode,
+            },
+            Input::Allocate {
+                proc_id,
+                location,
+                bytes,
+                tag,
+            } => Input::Allocate {
+                proc_id: *proc_id,
+                location: *location,
+                bytes: *bytes,
+                tag: *tag,
+            },
+            _ => Input::Prune,
+        };
+        a.take(input);
+        b.take(again);
+        assert_eq!(outputs(&mut a), outputs(&mut b));
+        assert_eq!(a.image(), b.image());
+    }
+}
+
+#[test]
+fn restore_refuses_an_image_that_breaks_the_invariant() {
+    let mut m = claimed();
+    limit(&mut m, 1000);
+    let s = put_shared(&mut m, 0..2, 100)[0];
+
+    // A tensor in a storage the image does not hold.
+    let mut image = m.image();
+    image.storages.retain(|(id, _)| *id != s);
+    assert!(DeviceStorage::restore(image).is_none());
+
+    // Storages past the quota.
+    let mut image = m.image();
+    for (_, st) in image.storages.iter_mut() {
+        st.size = 600;
+    }
+    assert!(DeviceStorage::restore(image).is_none());
+
+    // A tensor past the end of its storage.
+    let mut image = m.image();
+    image.tensors[0].1.len = 101;
+    assert!(DeviceStorage::restore(image).is_none());
+
+    // A storage numbered past the next number.
+    let mut image = m.image();
+    image.next_storage = 0;
+    assert!(DeviceStorage::restore(image).is_none());
+
+    // The image as taken restores.
+    assert!(DeviceStorage::restore(m.image()).is_some());
+}
+
+#[test]
+fn pruning_forgets_what_nothing_refers_to() {
+    let mut m = claimed();
+    for p in 100..140 {
+        launch(&mut m, p, 1);
+        m.take(Input::DisconnectProc { proc_id: p });
+        assert_eq!(outputs(&mut m), vec![Output::Done(Done::Released)]);
+    }
+    // A process that wrote a tensor and was never fenced stays referred to.
+    let s = allocate(&mut m, 10, 0, 8, 8).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(1), TensorAccess::Private, s, 0, 8)],
+    });
+    m.take(Input::DisconnectProc { proc_id: 10 });
+    let _ = outputs(&mut m);
+    assert_eq!(m.image().procs.len(), 41);
+
+    m.take(Input::Prune);
+    assert_eq!(outputs(&mut m), vec![]);
+    let procs: Vec<ProcId> = m.image().procs.iter().map(|(p, _)| *p).collect();
+    assert_eq!(procs, vec![10]);
+    assert!(m.proc(100).is_none());
+    assert!(m.tensor(key(1), 0).is_some());
+
+    // A head is forgotten once it closed and heads nothing.
+    m.take(Input::HeadDisconnect { head: 1 });
+    m.take(Input::HeadConnect {
+        head: 2,
+        deployment: 1,
+    });
+    m.take(Input::Claim {
+        head: 2,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 1,
+        retire: vec![],
+        secret: 5,
+    });
+    let _ = outputs(&mut m);
+    m.take(Input::Prune);
+    let heads: Vec<HeadId> = m.image().heads.iter().map(|(h, _)| *h).collect();
+    assert_eq!(heads, vec![2]);
+}
+
+#[test]
+fn packed_puts_lie_at_their_offsets_and_an_exclusive_tensor_lies_alone() {
+    let mut m = claimed();
+    let s = allocate(&mut m, 10, 0, 100, 100).expect("granted");
+
+    // An exclusive tensor beside another in one allocation is refused, as is a range past the
+    // end; the allocation stays the caller's.
+    for tensors in [
+        vec![
+            put(key(1), TensorAccess::Private, s, 0, 50),
+            put(key(2), TensorAccess::Shared, s, 50, 50),
+        ],
+        vec![put(key(1), TensorAccess::Shared, s, 60, 50)],
+        vec![
+            put(key(1), TensorAccess::Shared, s, 0, 10),
+            put(key(1), TensorAccess::Shared, s, 10, 10),
+        ],
+    ] {
+        let before = m.image();
+        m.take(Input::Put {
+            proc_id: 10,
+            tensors,
+        });
+        assert!(matches!(outputs(&mut m)[..], [Output::Refused { .. }]));
+        assert_eq!(m.image(), before);
+    }
+
+    // Read-only tensors pack one allocation at their offsets.
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![
+            put(key(1), TensorAccess::Shared, s, 0, 40),
+            put(key(2), TensorAccess::Shared, s, 40, 60),
+        ],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    m.take(Input::Get {
+        proc_id: 10,
+        keys: vec![key(1), key(2), key(3)],
+        at: vec![],
+        mode: GetMode::Read,
+    });
+    let out = outputs(&mut m);
+    let [Output::Grant(grant)] = &out[..] else {
+        panic!("a grant, got {out:?}")
+    };
+    let mut ranges: Vec<_> = grant
+        .tensors()
+        .iter()
+        .map(|t| (t.key, t.storage, t.offset, t.len))
+        .collect();
+    ranges.sort_by_key(|r| r.2);
+    assert_eq!(ranges, vec![(key(1), s, 0, 40), (key(2), s, 40, 60)]);
+    assert_eq!(grant.storages(), &vec![(s, 0, 100)]);
+    assert_eq!(grant.missing(), &vec![key(3)]);
+
+    // An exclusive tensor alone in its allocation is accepted.
+    let x = allocate(&mut m, 10, 0, 100, 100).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(4), TensorAccess::Private, x, 0, 100)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    assert_eq!(
+        m.tensor(key(4), 0).map(|t| (t.storage, t.offset, t.len)),
+        Some((x, 0, 100))
+    );
+}
+
+#[test]
+fn weights_move_to_host_and_back() {
+    let mut m = claimed();
+    limit(&mut m, 1000);
+    let storages = put_shared(&mut m, 0..2, 100);
+    assert_eq!(m.quota(1, 0).storages, 200);
+
+    // Offload: one copy per storage the epoch alone retains, created at once.
+    m.take(Input::Offload {
+        head: 1,
+        epoch: 1,
+        host: HOST,
+        tag: 5,
+    });
+    let moves: Vec<Move> = outputs(&mut m)
+        .into_iter()
+        .map(|o| match o {
+            Output::Move(mv) => mv,
+            other => panic!("a copy, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(moves.len(), 2);
+    for mv in moves {
+        assert_eq!((mv.location(), mv.bytes(), mv.tag()), (HOST, 100, 5));
+        let (source, target) = (mv.source(), mv.target());
+        m.take(mv.done(100));
+        assert_eq!(
+            outputs(&mut m),
+            vec![
+                Output::Done(Done::Moved { tag: 5 }),
+                Output::Release(Release {
+                    storages: vec![source]
+                }),
+            ]
+        );
+        assert_eq!(
+            m.storage(target).map(|st| (st.location, st.origin)),
+            Some((HOST, Some(0)))
+        );
+    }
+    assert!(storages.iter().all(|&s| m.storage(s).is_none()));
+    assert_eq!(m.copies(key(0)), vec![HOST]);
+    assert_eq!(m.quota(1, 0).storages, 0);
+
+    // A restore past the quota is refused whole, and changes nothing.
+    limit(&mut m, 150);
+    let before = m.image();
+    m.take(Input::Restore {
+        head: 1,
+        epoch: 1,
+        tag: 6,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::QuotaExceeded
+        }]
+    );
+    assert_eq!(m.image(), before);
+
+    // Within the quota, the copies return to the GPU they came from.
+    limit(&mut m, 1000);
+    m.take(Input::Restore {
+        head: 1,
+        epoch: 1,
+        tag: 6,
+    });
+    let out = outputs(&mut m);
+    assert_eq!(out.len(), 2);
+    for o in out {
+        let Output::Move(mv) = o else {
+            panic!("a copy")
+        };
+        assert_eq!(mv.location(), 0);
+        m.take(mv.done(128));
+        assert!(matches!(
+            outputs(&mut m)[..],
+            [Output::Done(Done::Moved { tag: 6 }), Output::Release(_)]
+        ));
+    }
+    assert_eq!(m.copies(key(1)), vec![0]);
+    // The quota counts the size the copies' allocator observed.
+    assert_eq!(m.quota(1, 0).storages, 256);
+
+    // Nothing left to move.
+    m.take(Input::Restore {
+        head: 1,
+        epoch: 1,
+        tag: 7,
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Moved { tag: 7 })]);
+}
+
+#[test]
+fn a_failed_copy_frees_its_target() {
+    let mut m = claimed();
+    put_shared(&mut m, 0..1, 100);
+    m.take(Input::Offload {
+        head: 1,
+        epoch: 1,
+        host: HOST,
+        tag: 1,
+    });
+    let Some(Output::Move(mv)) = outputs(&mut m).pop() else {
+        panic!("a copy")
+    };
+    let target = mv.target();
+    let before = m.copies(key(0));
+    m.take(mv.failed());
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Refused {
+                reason: Refusal::NotAllocated
+            },
+            Output::Release(Release {
+                storages: vec![target]
+            }),
+        ]
+    );
+    assert_eq!(m.storage(target), None);
+    assert_eq!(m.copies(key(0)), before);
+}
+
+/// Allocates, puts and gets `n` tensors, one per storage, and returns the time it took.
+fn run_tensors(n: u64) -> Duration {
+    let mut m = claimed();
+    let start = Instant::now();
+    for i in 0..n {
+        m.take(Input::Allocate {
+            proc_id: 10,
+            location: (i % 2) as LocationId,
+            bytes: 4096,
+            tag: i,
+        });
+        let Some(Output::Allocate(a)) = m.next() else {
+            panic!("an allocation")
+        };
+        let s = a.storage();
+        m.take(a.done(4096));
+        let Some(Output::Granting(_)) = m.next() else {
+            panic!("a grant")
+        };
+        m.take(Input::Put {
+            proc_id: 10,
+            tensors: vec![Put {
+                key: key(i),
+                access: TensorAccess::Shared,
+                storage: s,
+                offset: 0,
+                len: 4096,
+                meta: Vec::new(),
+            }],
+        });
+        let Some(Output::Done(Done::Put)) = m.next() else {
+            panic!("a put")
+        };
+        m.take(Input::Get {
+            proc_id: 10,
+            keys: vec![key(i)],
+            at: vec![],
+            mode: GetMode::Read,
+        });
+        let Some(Output::Grant(_)) = m.next() else {
+            panic!("a mapping")
+        };
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(m.quota(1, 0).storages + m.quota(1, 1).storages, n * 4096);
+    elapsed
+}
+
+#[test]
+fn perf_allocations_puts_and_gets_scale_linearly() {
+    let sizes: &[u64] = if cfg!(debug_assertions) {
+        &[1_000, 10_000]
+    } else {
+        &[1_000, 10_000, 100_000]
+    };
+    for &n in sizes {
+        let elapsed = run_tensors(n);
+        println!(
+            "perf: {n} tensors allocated, put and mapped in {:.3} s ({:.2} us per tensor)",
+            elapsed.as_secs_f64(),
+            elapsed.as_secs_f64() * 1e6 / n as f64
+        );
+        if n == 10_000 && !cfg!(debug_assertions) {
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "10^4 tensors took {elapsed:?}"
+            );
+        }
+    }
 }

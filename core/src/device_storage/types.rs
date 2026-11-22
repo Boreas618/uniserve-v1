@@ -1,34 +1,38 @@
-use std::collections::{BTreeMap, BTreeSet};
-
 use vstd::prelude::*;
 
-use crate::collections::FifoQueue;
+use crate::collections::{DenseMap, FifoQueue};
+use crate::key::Key;
 
 verus! {
 
 /// Identifier of a deployment managed by the Storage Server.
 pub type DeploymentId = u32;
-/// Identifier of a connected head (daemon).
-pub type HeadId = u32;
-/// Identifier of a worker process.
-pub type ProcId = u32;
+/// Identifier of a connected head (a daemon's claiming connection or an engine's main process).
+pub type HeadId = u64;
+/// Identifier of a worker process: the server's number of its connection, never reused.
+pub type ProcId = u64;
 /// Scope name identifier inside a deployment.
 pub type ScopeId = u32;
 /// Engine epoch number.
 pub type EpochId = u64;
 /// Claimant role within an epoch (e.g., head vs updater).
 pub type ClaimantId = u8;
-/// Opaque tensor key identifier.
-pub type TensorKey = u64;
+/// Content address of a tensor's bytes.
+pub type TensorKey = Key;
 /// Physical location identifier (GPU id or host id).
 pub type LocationId = u32;
-/// Opaque backing storage identifier.
+/// Backing storage identifier, assigned by the machine.
 pub type StorageId = u64;
 /// Reservation item identifier (graph pool, staging, workspace, ...).
 pub type ItemId = u8;
+/// A tensor's identity: its key and the location of its copy.
+pub type TensorId = (TensorKey, LocationId);
+/// An engine's session with its deployment's buffer pool: its epoch and launch generation.
+pub type SessionId = (DeploymentId, EpochId, u64);
 
 /// Tensor access class matching `storage::Sharing` (`Shared` = `"ro"`, `Private` = `"x"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub enum TensorAccess {
     Shared,
     Private,
@@ -42,16 +46,20 @@ pub enum GetMode {
     Standby,
 }
 
-/// Shoot-down lifecycle of a worker process.
+/// Shoot-down lifecycle of a worker process: `Failed` is a fence whose process did not leave its
+/// GPUs in time, which keeps its access and refuses every request that waits for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub enum ShootState {
     None,
     Killing,
     Done,
+    Failed,
 }
 
 /// Connection lifecycle of a worker process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub enum ProcLifecycle {
     Idle,
     Launched,
@@ -61,6 +69,7 @@ pub enum ProcLifecycle {
 
 /// Static identity of a worker process (`ProcOf[p]` in `DeviceStorage.tla`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct ProcIdentity {
     pub deployment: DeploymentId,
     pub scope: ScopeId,
@@ -69,6 +78,7 @@ pub struct ProcIdentity {
 
 /// Dynamic state of a worker process.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct ProcState {
     pub identity: ProcIdentity,
     pub lifecycle: ProcLifecycle,
@@ -82,10 +92,14 @@ pub struct ProcState {
 /// Retainer tuple `(deployment, scope, epoch)`.
 pub type Retainer = (DeploymentId, ScopeId, EpochId);
 
-/// State of one deployment (`dep[d]` in `DeviceStorage.tla`).
+/// State of one deployment (`dep[d]` in `DeviceStorage.tla`). `secret` is the token of the
+/// current claim, drawn by the backend from the kernel's random source: a process reaches the
+/// deployment's storage only by stating it, and the machine resolves it to `claim`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct DeploymentState {
     pub claim: u64,
+    pub secret: u128,
     pub head: Option<HeadId>,
     pub epochs: Vec<EpochId>,
     pub published: Vec<EpochId>,
@@ -93,8 +107,30 @@ pub struct DeploymentState {
     pub named: Vec<(EpochId, Vec<(ClaimantId, Vec<ScopeId>)>)>,
 }
 
-/// State of one retained tensor `(key, location)`.
+/// Who a pending allocation is for: the worker that asked for it, which puts tensors in it, or a
+/// weight move, whose copy fills it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub enum StorageHolder {
+    Proc(ProcId),
+    Move,
+}
+
+/// Lifecycle of a storage: its allocator creates it, then it waits empty for its holder, then
+/// it holds tensors until its last tensor goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub enum StorageState {
+    Allocating(StorageHolder),
+    Allocated(StorageHolder),
+    Retained,
+}
+
+/// State of one retained tensor `(key, location)`: the ledger's facts, and `meta`, the bytes
+/// of its DLPack record (name, dtype, shape, strides), which the machine carries and never
+/// reads.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct TensorRecord {
     pub access: TensorAccess,
     pub retainers: Vec<Retainer>,
@@ -103,17 +139,74 @@ pub struct TensorRecord {
     pub standby: Vec<ProcId>,
     pub storage: StorageId,
     pub wrote: Vec<ProcId>,
+    /// Byte offset of the tensor's first byte in its storage.
+    pub offset: u64,
+    /// Byte length of the tensor in its storage.
+    pub len: u64,
+    pub meta: Vec<u8>,
 }
 
-/// State of one backing storage allocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// State of one backing storage allocation. `size` is the allocation's size as its allocator
+/// observed it (the Transfer Server's VMM allocation, the server's memfd), or the size asked for
+/// while it is being created. `members` indexes the tensors that lie in it.
+#[derive(Debug)]
 pub struct StorageRecord {
     pub location: LocationId,
     pub size: u64,
+    pub owner: DeploymentId,
+    pub state: StorageState,
+    /// The GPU a weight move's host copy came from, which a restore returns it to.
+    pub origin: Option<LocationId>,
+    pub(crate) members: DenseMap<(TensorKey, LocationId), ()>,
 }
 
-/// Inputs to [`DeviceStorage`].
+/// A storage as an image states it: [`StorageRecord`] without its index of tensors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub struct StorageImage {
+    pub location: LocationId,
+    pub size: u64,
+    pub owner: DeploymentId,
+    pub state: StorageState,
+    pub origin: Option<LocationId>,
+}
+
+/// Everything a [`DeviceStorage`] holds, as plain data: what crosses an exec of the Storage
+/// Server's process ([`DeviceStorage::image`], [`DeviceStorage::restore`]). Outputs not yet
+/// taken are not part of it: an image is taken once every output was carried out.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub struct Image {
+    pub heads: Vec<(HeadId, (DeploymentId, bool))>,
+    pub deployments: Vec<(DeploymentId, DeploymentState)>,
+    pub procs: Vec<(ProcId, ProcState)>,
+    pub tensors: Vec<((TensorKey, LocationId), TensorRecord)>,
+    pub storages: Vec<(StorageId, StorageImage)>,
+    pub limits: Vec<((DeploymentId, LocationId, EpochId), u64)>,
+    pub lost: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+    pub weights_only: Vec<(DeploymentId, EpochId)>,
+    pub ts_reservations: Vec<((LocationId, ItemId), u64)>,
+    pub gpu_locations: Vec<LocationId>,
+    pub locations: Vec<LocationId>,
+    pub sessions: Vec<(SessionId, (HeadId, bool))>,
+    pub next_storage: u64,
+}
+
+/// One tensor of a worker's `Put`: it lies at `offset`, `len` bytes long, in storage `storage`,
+/// an allocation the worker was granted and has not put yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Put {
+    pub key: TensorKey,
+    pub access: TensorAccess,
+    pub storage: StorageId,
+    pub offset: u64,
+    pub len: u64,
+    pub meta: Vec<u8>,
+}
+
+/// Inputs to [`DeviceStorage`]. Those that report how an output ended (`Allocated`, `Fenced`,
+/// ...) hold a value only consuming that output constructs.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Input {
     HeadConnect {
         head: HeadId,
@@ -122,32 +215,36 @@ pub enum Input {
     HeadDisconnect {
         head: HeadId,
     },
+    /// `secret`: a fresh token from the kernel's random source, which becomes the claim's token
+    /// when the head claims the deployment anew.
     Claim {
         head: HeadId,
         claimant: ClaimantId,
-        scopes: BTreeSet<ScopeId>,
+        scopes: Vec<ScopeId>,
         epoch: EpochId,
-        retire: BTreeSet<EpochId>,
+        retire: Vec<EpochId>,
+        secret: u128,
     },
     Unclaim {
         head: HeadId,
         epoch: EpochId,
-        scopes: BTreeSet<ScopeId>,
+        scopes: Vec<ScopeId>,
     },
     Publish {
         head: HeadId,
-        epochs: BTreeSet<EpochId>,
+        epochs: Vec<EpochId>,
     },
     KeepWeights {
         head: HeadId,
-        epochs: BTreeSet<EpochId>,
-        keep_exclusive: BTreeSet<TensorKey>,
+        epochs: Vec<EpochId>,
+        keep_exclusive: Vec<TensorKey>,
     },
+    /// A worker's hello: `token` is the claim token it states, `None` when it states none.
     LaunchProc {
         proc_id: ProcId,
         identity: ProcIdentity,
         epoch: EpochId,
-        claim: u64,
+        token: Option<u128>,
     },
     ConnectProc {
         proc_id: ProcId,
@@ -158,61 +255,404 @@ pub enum Input {
     ProcDied {
         proc_id: ProcId,
     },
-    ShootDone {
+    /// A fence ended: [`Kill::exited`] or [`Kill::failed`].
+    Fenced(Fenced),
+    /// A worker asks for `bytes` of storage at `location`; `tag` names its request for the
+    /// response.
+    Allocate {
         proc_id: ProcId,
+        location: LocationId,
+        bytes: u64,
+        tag: u64,
     },
+    /// An allocation ended: [`Allocate::done`] or [`Allocate::failed`].
+    Allocated(Allocated),
     Put {
         proc_id: ProcId,
-        key: TensorKey,
-        access: TensorAccess,
-        storage: StorageId,
-        location: LocationId,
-        size: u64,
+        tensors: Vec<Put>,
     },
+    /// The copies of `keys` at the locations `at` lists (every location when empty).
     Get {
         proc_id: ProcId,
-        keys: Vec<(TensorKey, LocationId)>,
+        keys: Vec<TensorKey>,
+        at: Vec<LocationId>,
         mode: GetMode,
+    },
+    /// Retain the copies of `keys` at `at` (every location when empty) for the caller's scope in
+    /// its epoch, and release every other tensor the scope retains in the epoch.
+    Retain {
+        proc_id: ProcId,
+        keys: Vec<TensorKey>,
+        at: Vec<LocationId>,
     },
     Promote {
         proc_id: ProcId,
-        key: TensorKey,
-        location: LocationId,
+        keys: Vec<TensorKey>,
     },
     ReleaseWrite {
         proc_id: ProcId,
-        keys: BTreeSet<TensorKey>,
+        keys: Vec<TensorKey>,
     },
     Reserve {
         proc_id: ProcId,
         gpu: LocationId,
         limit: Option<u64>,
-        items: BTreeMap<ItemId, u64>,
+        items: Vec<(ItemId, u64)>,
     },
     TransferServerReserve {
         gpu: LocationId,
-        items: BTreeMap<ItemId, u64>,
+        items: Vec<(ItemId, u64)>,
     },
     TransferServerReset,
+    /// A head moves `epoch`'s weights it alone retains on GPUs to host storage at `host`.
+    Offload {
+        head: HeadId,
+        epoch: EpochId,
+        host: LocationId,
+        tag: u64,
+    },
+    /// A head moves `epoch`'s weights an offload left in host storage back to their GPUs.
+    Restore {
+        head: HeadId,
+        epoch: EpochId,
+        tag: u64,
+    },
+    /// A move's copy ended: [`Move::done`] or [`Move::failed`].
+    Moved(Moved),
+    /// An engine's main process opens its session under the claim token it states.
+    OpenSession {
+        head: HeadId,
+        epoch: EpochId,
+        generation: u64,
+        token: Option<u128>,
+    },
+    CloseSession {
+        head: HeadId,
+        epoch: EpochId,
+        generation: u64,
+    },
+    /// A session's open or close ended: [`Open::refused`] or [`Close::closed`].
+    Session(SessionEnd),
+    /// Forget every process and head nothing refers to any more.
+    Prune,
 }
 
-/// Outputs emitted by [`DeviceStorage`].
+/// How a fence ended. Only [`Kill::exited`] and [`Kill::failed`] construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Fenced {
+    pub(crate) proc_id: ProcId,
+    pub(crate) exited: bool,
+}
+
+/// How an allocation ended. Only [`Allocate::done`] and [`Allocate::failed`] construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Allocated {
+    pub(crate) storage: StorageId,
+    pub(crate) bytes: Option<u64>,
+}
+
+/// How a move's copy ended. Only [`Move::done`] and [`Move::failed`] construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Moved {
+    pub(crate) source: StorageId,
+    pub(crate) target: StorageId,
+    pub(crate) bytes: Option<u64>,
+    pub(crate) tag: u64,
+}
+
+/// How a session's open or close ended. Only [`Open::refused`] and [`Close::closed`] construct
+/// one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub(crate) session: SessionId,
+    pub(crate) closed: bool,
+}
+
+/// End the process `proc_id` (and its process group) and report once it exited and no GPU lists
+/// it, or once it failed to leave by the deadline: its access passes on only then.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Kill {
+    pub(crate) proc_id: ProcId,
+}
+
+impl Kill {
+    pub fn proc_id(&self) -> ProcId {
+        self.proc_id
+    }
+
+    /// The process exited and left every GPU.
+    pub fn exited(self) -> Input {
+        Input::Fenced(Fenced { proc_id: self.proc_id, exited: true })
+    }
+
+    /// The process did not leave a GPU by the deadline, or its leaving could not be told.
+    pub fn failed(self) -> Input {
+        Input::Fenced(Fenced { proc_id: self.proc_id, exited: false })
+    }
+}
+
+/// Create storage `storage` of at least `bytes` at `location` and report the size the allocator
+/// made it: the quota counts that size, never one a client states.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Allocate {
+    pub(crate) storage: StorageId,
+    pub(crate) location: LocationId,
+    pub(crate) bytes: u64,
+    pub(crate) tag: u64,
+}
+
+impl Allocate {
+    pub fn storage(&self) -> StorageId {
+        self.storage
+    }
+
+    pub fn location(&self) -> LocationId {
+        self.location
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The request the allocation answers, as its input named it.
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    /// The allocator created the storage, `observed` bytes long.
+    pub fn done(self, observed: u64) -> Input {
+        Input::Allocated(Allocated { storage: self.storage, bytes: Some(observed) })
+    }
+
+    /// The allocator created nothing.
+    pub fn failed(self) -> Input {
+        Input::Allocated(Allocated { storage: self.storage, bytes: None })
+    }
+}
+
+/// Create storage `target` of at least `bytes` at `location`, copy the whole of storage
+/// `source` into it, and report the size the allocator made it once the copy ended.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Move {
+    pub(crate) source: StorageId,
+    pub(crate) target: StorageId,
+    pub(crate) location: LocationId,
+    pub(crate) bytes: u64,
+    pub(crate) tag: u64,
+}
+
+impl Move {
+    pub fn source(&self) -> StorageId {
+        self.source
+    }
+
+    pub fn target(&self) -> StorageId {
+        self.target
+    }
+
+    pub fn location(&self) -> LocationId {
+        self.location
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    /// The target exists, `observed` bytes long, and holds the source's bytes.
+    pub fn done(self, observed: u64) -> Input {
+        Input::Moved(Moved { source: self.source, target: self.target, bytes: Some(observed), tag: self.tag })
+    }
+
+    /// The target was not created or the copy did not complete.
+    pub fn failed(self) -> Input {
+        Input::Moved(Moved { source: self.source, target: self.target, bytes: None, tag: self.tag })
+    }
+}
+
+/// Open session `session` for the head `head`; report a buffer pool's refusal of it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Open {
+    pub(crate) head: HeadId,
+    pub(crate) session: SessionId,
+}
+
+impl Open {
+    pub fn head(&self) -> HeadId {
+        self.head
+    }
+
+    pub fn session(&self) -> SessionId {
+        self.session
+    }
+
+    /// The buffer pool refused the session's layout: no session opened.
+    pub fn refused(self) -> Input {
+        Input::Session(SessionEnd { session: self.session, closed: false })
+    }
+}
+
+/// Close session `session`: at once (`follow` false: its opener closed it), or once the engine's
+/// processes `procs` and its opener are out of every GPU of `locations` (`follow` true: its
+/// opener's connection closed). Report once it closed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Close {
+    pub(crate) head: HeadId,
+    pub(crate) session: SessionId,
+    pub(crate) follow: bool,
+    pub(crate) procs: Vec<ProcId>,
+    pub(crate) locations: Vec<LocationId>,
+}
+
+impl Close {
+    pub fn head(&self) -> HeadId {
+        self.head
+    }
+
+    pub fn session(&self) -> SessionId {
+        self.session
+    }
+
+    pub fn follow(&self) -> bool {
+        self.follow
+    }
+
+    pub fn procs(&self) -> &Vec<ProcId> {
+        &self.procs
+    }
+
+    pub fn locations(&self) -> &Vec<LocationId> {
+        &self.locations
+    }
+
+    /// The session closed.
+    pub fn closed(self) -> Input {
+        Input::Session(SessionEnd { session: self.session, closed: true })
+    }
+}
+
+/// Free storages the ledger no longer holds: their descriptors close.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Release {
+    pub(crate) storages: Vec<StorageId>,
+}
+
+impl Release {
+    pub fn storages(&self) -> &Vec<StorageId> {
+        &self.storages
+    }
+}
+
+/// One tensor a grant maps, with its record.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Granted {
+    pub key: TensorKey,
+    pub location: LocationId,
+    pub storage: StorageId,
+    pub offset: u64,
+    pub len: u64,
+    pub access: TensorAccess,
+    pub meta: Vec<u8>,
+}
+
+/// Map the tensors `tensors` of the storages `storages` (each with its location and size) for the
+/// caller: their descriptors travel with the response. `missing` lists the keys with no copy the
+/// caller sees.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub(crate) tensors: Vec<Granted>,
+    pub(crate) storages: Vec<(StorageId, LocationId, u64)>,
+    pub(crate) missing: Vec<TensorKey>,
+}
+
+impl Grant {
+    pub fn tensors(&self) -> &Vec<Granted> {
+        &self.tensors
+    }
+
+    pub fn storages(&self) -> &Vec<(StorageId, LocationId, u64)> {
+        &self.storages
+    }
+
+    pub fn missing(&self) -> &Vec<TensorKey> {
+        &self.missing
+    }
+}
+
+/// Give the worker the storage an allocation created: its descriptor travels with the response.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Granting {
+    pub(crate) storage: StorageId,
+    pub(crate) location: LocationId,
+    pub(crate) bytes: u64,
+}
+
+impl Granting {
+    pub fn storage(&self) -> StorageId {
+        self.storage
+    }
+
+    pub fn location(&self) -> LocationId {
+        self.location
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// What an accepted request came to, for its response.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Output {
+pub enum Done {
+    /// A claim stands: its number, its token, and the epochs on trial it rolled back.
     Claimed {
         deployment: DeploymentId,
         claim: u64,
+        secret: u128,
+        rolled_back: Vec<EpochId>,
     },
-    ShootDown {
-        victims: Vec<ProcId>,
+    /// A retention ended for `released` tensors (unclaim, keep weights, retain).
+    Retained {
+        released: u64,
     },
-    ReleasedStorages {
-        storages: Vec<StorageId>,
+    /// Epochs published; `newly` were not published before.
+    Published {
+        newly: Vec<EpochId>,
     },
-    Admitted,
+    Put,
+    Promoted,
+    Released,
+    /// A reservation stands on `gpu` for the caller's deployment (none for the Transfer Server).
+    Reserved {
+        gpu: LocationId,
+        deployment: Option<DeploymentId>,
+    },
+    /// A move's copy ended and its copies lie in its target, or the move had nothing to move.
+    Moved {
+        tag: u64,
+    },
+}
+
+/// Outputs emitted by [`DeviceStorage`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Output {
+    Done(Done),
     Refused {
         reason: Refusal,
     },
+    /// The request waits until the fences it started (or that run already) end.
+    Wait,
+    Kill(Kill),
+    Allocate(Allocate),
+    Granting(Granting),
+    Grant(Grant),
+    Release(Release),
+    Move(Move),
+    Open(Open),
+    Close(Close),
 }
 
 /// Reasons a [`DeviceStorage`] input is refused without mutating state.
@@ -229,62 +669,84 @@ pub enum Refusal {
     QuotaExceeded,
     NotStandby,
     UnknownProcess,
+    /// A put names a storage that is not an allocation the caller holds, at the wrong location,
+    /// or a range past its end, or puts an exclusive tensor beside another.
+    NotAllocated,
+    /// A fence the request waits for failed: the process kept its GPU.
+    ShootDownFailed,
+    /// A response to an output that is not outstanding.
+    Unanswered,
+    SessionOpen,
+    NotOpener,
+    /// A counter would overflow.
+    Overflow,
+    /// An input names one item twice.
+    Repeated,
 }
 
-
-/// Pure Storage Server claim/retention/quota/fencing machine.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// Pure Storage Server claim/retention/quota/fencing machine: the only ledger of the GPU storage
+/// the Storage Server holds.
 pub struct DeviceStorage {
-    pub(super) heads: Vec<(HeadId, (DeploymentId, bool))>,
-    pub(super) deployments: Vec<(DeploymentId, DeploymentState)>,
-    pub(super) procs: Vec<(ProcId, ProcState)>,
-    pub(super) tensors: Vec<((TensorKey, LocationId), TensorRecord)>,
-    pub(super) storages: Vec<(StorageId, StorageRecord)>,
-    pub(super) limits: Vec<((DeploymentId, LocationId, EpochId), u64)>,
-    pub(super) lost: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
-    pub(super) weights_only: Vec<(DeploymentId, EpochId)>,
-    pub(super) ts_reservations: Vec<((LocationId, ItemId), u64)>,
-    pub(super) gpu_locations: Vec<LocationId>,
-    pub(super) outputs: FifoQueue<Output>,
+    pub(crate) heads: Vec<(HeadId, (DeploymentId, bool))>,
+    pub(crate) deployments: Vec<(DeploymentId, DeploymentState)>,
+    pub(crate) procs: Vec<(ProcId, ProcState)>,
+    pub(crate) tensors: DenseMap<(TensorKey, LocationId), TensorRecord>,
+    pub(crate) storages: DenseMap<StorageId, StorageRecord>,
+    /// The tensors each retainer retains, by access (0 read-only, 1 exclusive).
+    pub(crate) retained: DenseMap<(Retainer, u8), DenseMap<(TensorKey, LocationId), ()>>,
+    /// The tensors each process is the writer, a standby or a past writer of.
+    pub(crate) refs: DenseMap<ProcId, DenseMap<(TensorKey, LocationId), ()>>,
+    /// The bytes of the storages each deployment owns at each location.
+    pub(crate) bytes: DenseMap<(DeploymentId, LocationId), u64>,
+    /// The allocations no tensor lies in yet (allocating or allocated).
+    pub(crate) pending: DenseMap<StorageId, ()>,
+    pub(crate) limits: Vec<((DeploymentId, LocationId, EpochId), u64)>,
+    pub(crate) lost: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+    pub(crate) weights_only: Vec<(DeploymentId, EpochId)>,
+    pub(crate) ts_reservations: Vec<((LocationId, ItemId), u64)>,
+    pub(crate) gpu_locations: Vec<LocationId>,
+    /// Every location a storage was asked for at (and every GPU): the copies of a key lie at
+    /// these.
+    pub(crate) locations: Vec<LocationId>,
+    pub(crate) sessions: Vec<(SessionId, (HeadId, bool))>,
+    pub(crate) next_storage: u64,
+    pub(crate) outputs: FifoQueue<Output>,
 }
 
 } // verus!
 
-impl Clone for TensorRecord {
-    fn clone(&self) -> Self {
+/// Inputs a recorded trace states, built without the outputs they answer: a replay of a trace
+/// (`tools/verification/device-storage`) feeds the machine what a serving run fed it. Only
+/// verification builds have them.
+#[cfg(any(test, feature = "verification"))]
+impl Fenced {
+    pub fn forge(proc_id: ProcId, exited: bool) -> Self {
+        Self { proc_id, exited }
+    }
+}
+
+#[cfg(any(test, feature = "verification"))]
+impl Allocated {
+    pub fn forge(storage: StorageId, bytes: Option<u64>) -> Self {
+        Self { storage, bytes }
+    }
+}
+
+#[cfg(any(test, feature = "verification"))]
+impl Moved {
+    pub fn forge(source: StorageId, target: StorageId, bytes: Option<u64>, tag: u64) -> Self {
         Self {
-            access: self.access,
-            retainers: self.retainers.clone(),
-            publisher: self.publisher,
-            writer: self.writer,
-            standby: self.standby.clone(),
-            storage: self.storage,
-            wrote: self.wrote.clone(),
+            source,
+            target,
+            bytes,
+            tag,
         }
     }
 }
 
-impl Clone for DeviceStorage {
-    fn clone(&self) -> Self {
-        Self {
-            heads: self.heads.clone(),
-            deployments: self.deployments.clone(),
-            procs: self.procs.clone(),
-            tensors: self.tensors.clone(),
-            storages: self.storages.clone(),
-            limits: self.limits.clone(),
-            lost: self.lost.clone(),
-            weights_only: self.weights_only.clone(),
-            ts_reservations: self.ts_reservations.clone(),
-            gpu_locations: self.gpu_locations.clone(),
-            outputs: self.outputs.clone(),
-        }
-    }
-}
-
-impl DeviceStorage {
-    /// Creates an empty device-storage machine tracking quotas for `gpu_locations`.
-    pub fn new(gpu_locations: impl IntoIterator<Item = LocationId>) -> Self {
-        Self::from_gpus(gpu_locations.into_iter().collect())
+#[cfg(any(test, feature = "verification"))]
+impl SessionEnd {
+    pub fn forge(session: SessionId, closed: bool) -> Self {
+        Self { session, closed }
     }
 }
