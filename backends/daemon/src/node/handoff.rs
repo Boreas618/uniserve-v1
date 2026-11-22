@@ -1052,7 +1052,7 @@ async fn restore(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let conn_count = conn_fds.len();
-    let connections = ConnectionManager::resume(connections, conn_fds, None, shutdown.clone())?;
+    let connections = ConnectionManager::resume(connections, conn_fds, shutdown.clone())?;
     info!(
         pid = std::process::id(),
         build = proto::BUILD,
@@ -1197,8 +1197,8 @@ mod tests {
 
         let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
         let shutdown = CancellationToken::new();
+        // No consumer is set, so the payload stays unread for the handover.
         let manager = ConnectionManager::new(128 * 1024);
-        manager.lose_engine();
         manager
             .accept_stream(Either::Right(server_sock), shutdown.clone())
             .unwrap();
@@ -1225,7 +1225,7 @@ mod tests {
         );
         let decoded: ConnectionsHandoff = service::msgpack::decode(&encoded).unwrap();
         let next_shutdown = CancellationToken::new();
-        let resumed = ConnectionManager::resume(decoded, fds, None, next_shutdown.clone()).unwrap();
+        let resumed = ConnectionManager::resume(decoded, fds, next_shutdown.clone()).unwrap();
         assert_eq!(resumed.open_count(), 1);
         next_shutdown.cancel();
     }

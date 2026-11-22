@@ -21,10 +21,10 @@ use super::choices::{ChoiceHandoff, Choices};
 use super::handoff::{self, Change, ExecContext, Next, Resumed, StreamHandoff, Submitted};
 use super::status::{self, NodeState};
 use crate::config::{AdminConfig, Config, ServerConfig, Stated};
-use crate::connections::ConnectionManager;
 use crate::connections::command::{self, CommandService};
 use crate::connections::listener::{Listener, ListenerHandoff};
 use crate::connections::ready::{Ready, create_instance};
+use crate::connections::{ByteDecision, ConnectionManager, Consumer};
 use crate::leader::{DeploymentSpans, Leader};
 use crate::observation::Kind;
 use crate::observation::format;
@@ -615,6 +615,14 @@ pub(crate) async fn run_with_admin(
         applying: tokio::sync::Mutex::new(()),
         trace: std::sync::OnceLock::new(),
     });
+    // Until a deployment's engines serve (`Node::serve`), the node answers by itself.
+    {
+        let connections = Arc::downgrade(&node.connections);
+        node.connections
+            .set_consumer(Consumer::Sync(Arc::new(move |conn_id, _gen, bytes| {
+                service_unavailable(&connections, conn_id, bytes)
+            })));
+    }
 
     command::serve(
         command,
@@ -1152,26 +1160,29 @@ impl Node {
                 .saturating_add(config.server_config.max_request_head),
         );
         let in_flight = Arc::new(InFlightTracker::default());
-        let installed_bridge = !self.connections.has_consumer();
-        if installed_bridge {
+        // The bridge handles the connections' bytes from the next engine generation on, which
+        // refuses whatever the node's own consumer decided meanwhile (`service_unavailable`).
+        {
             let bridge_leader = Arc::clone(&leader);
             let bridge_recorder = self.recorder.clone();
             let bridge_connections = Arc::downgrade(&self.connections);
             let bridge_streams = Arc::clone(&self.active_streams);
             let bridge_in_flight = Arc::clone(&in_flight);
-            self.connections
-                .set_async_consumer(Some(Arc::new(move |conn_id, _gen, bytes| {
+            self.connections.set_consumer(Consumer::Async(Arc::new(
+                move |conn_id, _gen, bytes| {
                     let bridge_leader = Arc::clone(&bridge_leader);
                     let bridge_recorder = bridge_recorder.clone();
                     let bridge_connections = std::sync::Weak::clone(&bridge_connections);
                     let bridge_streams = Arc::clone(&bridge_streams);
                     let bridge_in_flight = Arc::clone(&bridge_in_flight);
                     Box::pin(async move {
+                        // No engine serves now (between two epochs, or while a crashed engine
+                        // is replaced): the node answers by itself.
                         let Some(client) = bridge_leader
                             .any_client()
                             .filter(|candidate| candidate.is_alive())
                         else {
-                            return crate::connections::ByteDecision::NeedMore;
+                            return service_unavailable(&bridge_connections, conn_id, &bytes);
                         };
                         let conns_opt = bridge_connections.upgrade();
                         let is_admin = conns_opt
@@ -1526,10 +1537,8 @@ impl Node {
                             }
                         }
                     })
-                })));
-            // Drive any already-buffered bytes (for example connections resumed across `exec`)
-            // without emitting a redundant `Input::RestartEngine` when the engine is already live.
-            self.connections.drive_pending();
+                },
+            )));
         }
         let resume: Resume = {
             let leader = Arc::clone(&leader);
@@ -1566,7 +1575,8 @@ impl Node {
         }
         self.active_streams.set_resume(Some(resume));
         // Wake buffered connections whenever a replica recovers from an engine crash or switches
-        // to a newly serving engine client, and mark engine loss when no replica serves.
+        // to a newly serving engine client, and start the next engine generation whenever the
+        // engine processes the bridge hands bytes to change.
         let recovery_watcher = {
             let mut changes = leader.status_changes();
             let weak_leader = Arc::downgrade(&leader);
@@ -1596,7 +1606,11 @@ impl Node {
                     // The machine's engine generation is the set of serving engine processes:
                     // a process that left ends it (its handler calls and the responses it
                     // formatted are refused from then on), and the processes serving then
-                    // start the next.
+                    // start the next. While none serves, the bridge answers by itself
+                    // (`service_unavailable`) under a generation of its own, which the first
+                    // process that serves again ends: a call the bridge answered meanwhile, one
+                    // that left a client's request unread among them, is refused, and its bytes
+                    // are handed to the engine.
                     let current = live_clients(&leader);
                     let had_serving = !previous.is_empty();
                     let departed = previous
@@ -1605,10 +1619,7 @@ impl Node {
                     let arrived = current
                         .iter()
                         .any(|now| !previous.iter().any(|old| old.ptr_eq(now)));
-                    if departed {
-                        connections.lose_engine();
-                    }
-                    if !current.is_empty() && (departed || !had_serving) {
+                    if departed || (arrived && !had_serving) {
                         connections.restart_engine();
                     } else if arrived {
                         connections.drive_pending();
@@ -1669,10 +1680,13 @@ impl Node {
         }
         self.set(Serving::Stopping);
         self.active_streams.set_resume(None);
-        self.connections.lose_engine();
-        if installed_bridge {
-            self.connections.set_consumer(None);
-        }
+        // The deployment's engines take no more requests: the node answers by itself as it comes
+        // down. The responses in flight go on, each formatted under the generation this starts.
+        let connections = Arc::downgrade(&self.connections);
+        self.connections
+            .set_consumer(Consumer::Sync(Arc::new(move |conn_id, _gen, bytes| {
+                service_unavailable(&connections, conn_id, bytes)
+            })));
         status::node(&self.recorder, NodeState::Stopping, &name, None);
         let drained = tokio::time::timeout(leader.server_config().shutdown_timeout, async {
             leader.drained().await;
@@ -2524,6 +2538,61 @@ fn might_compute_target(path: &str) -> bool {
         path,
         "/health" | "/version" | "/metrics" | "/v1/models" | "/v1/capabilities"
     ) && !is_admin_target(path)
+}
+
+/// The `Retry-After` delay-seconds (RFC 9110, section 10.2.3) of the node's own `503`: how soon a
+/// client of the admin socket asks again while no engine of the deployment serves, an engine's
+/// start or the switch between two epochs being seconds away.
+const RETRY_AFTER: u64 = 1;
+
+/// The node's own answer to `bytes`, the unread bytes of connection `conn_id` of `connections`,
+/// while no engine of its deployment serves them: as the deployment comes up, between two epochs
+/// and as it comes down.
+///
+/// Every response of the admin socket comes from a package of the deployment (`/admin/query`'s
+/// from its query package, `sql-query`), which only a serving engine runs, so a request of the
+/// admin socket is answered at once, once its head arrived, with `503 Service Unavailable` (RFC
+/// 9110, section 15.6.4), a `Retry-After` of [`RETRY_AFTER`] and an error naming the reason. Its
+/// connection then closes, which leaves the daemon no request body to frame. A request of the
+/// client listener waits, its bytes unread, for the deployment's engines, which the next engine
+/// generation hands them to.
+fn service_unavailable(
+    connections: &std::sync::Weak<ConnectionManager>,
+    conn_id: evoserve_core::connections::ConnId,
+    bytes: &[u8],
+) -> ByteDecision {
+    let admin = connections
+        .upgrade()
+        .and_then(|connections| connections.listener_of(conn_id))
+        == Some(crate::connections::ADMIN_LISTENER);
+    if !admin {
+        return ByteDecision::NeedMore;
+    }
+    let Some(head) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return ByteDecision::NeedMore;
+    };
+
+    let message = match request_path_prefix(bytes) {
+        Some("/admin/query") => "the deployment's query package (sql-query) is not serving: no \
+                                 engine of the deployment serves now"
+            .to_owned(),
+        Some(path) => {
+            format!("no engine of the deployment serves now, so no package answers {path}")
+        }
+        None => "no engine of the deployment serves now".to_owned(),
+    };
+    ByteDecision::Commit {
+        consumed: head + 4,
+        response: http_error_response(
+            503,
+            "Service Unavailable",
+            "service_unavailable",
+            &message,
+            Some(RETRY_AFTER),
+            true,
+        ),
+        close_after: true,
+    }
 }
 
 fn http_error_response(

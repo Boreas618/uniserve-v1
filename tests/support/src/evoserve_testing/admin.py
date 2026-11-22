@@ -277,11 +277,24 @@ def query(server: Server, sql: str) -> list[dict[str, Any]]:
     column (``labels``, ``fields``) is a mapping of strings, a time an RFC
     3339 string unless the statement casts it.
 
+    While no engine of the deployment serves its query package (as it comes
+    up, between two epochs), the daemon answers ``503`` with a
+    ``Retry-After`` (``docs/admin.md``, Endpoints): the statement is asked
+    again after that delay, for at most 60 seconds (scaled) in all.
+
     Raises:
         AssertionError: With the daemon's reason, when it refused the
-            statement.
+            statement or no engine served it in time.
     """  # noqa: D205
-    response = request(server, "POST", QUERY, data={"q": sql}, timeout_s=60)
+    deadline = time.monotonic() + server.scaled(60)
+    while True:
+        response = request(server, "POST", QUERY, data={"q": sql}, timeout_s=60)
+        if (
+            response.status_code != httpx.codes.SERVICE_UNAVAILABLE
+            or time.monotonic() >= deadline
+        ):
+            break
+        time.sleep(float(response.headers.get("retry-after", POLL_S)))
     assert response.status_code == 200, f"{sql}: {response.text}"
     return response.json()
 

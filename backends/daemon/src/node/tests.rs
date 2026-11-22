@@ -10,10 +10,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::serve::{Deployment, First, START, Start, run};
 use crate::config::{AdminConfig, Config};
+use crate::connections::ConnectionManager;
 use crate::connections::command;
 use crate::connections::listener::Listener;
 use crate::connections::ready::Ready;
-use crate::connections::{ByteDecision, ConnectionManager};
 use crate::observation::Kind;
 use crate::package::Package;
 use crate::package::revision::{KEPT, Revisions};
@@ -150,16 +150,6 @@ async fn node_accepts_connections_through_shm_manager_and_stops_cleanly() {
     let address = listener.endpoint().unwrap().to_string();
 
     let connections = ConnectionManager::new(64 * 1024);
-    connections.set_consumer(Some(Arc::new(|_id, _gen, bytes| {
-        let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return ByteDecision::NeedMore;
-        };
-        ByteDecision::Commit {
-            consumed: end + 4,
-            response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_vec(),
-            close_after: true,
-        }
-    })));
 
     let runtime = tempfile::tempdir().unwrap();
     let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();
