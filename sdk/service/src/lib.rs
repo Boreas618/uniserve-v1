@@ -20,6 +20,9 @@
 //! ([`Message`]). [`lock`] is the one way a thread takes a mutex, and [`wait`],
 //! [`wait_while`] and [`wait_timeout`] the one way it waits on a condition variable.
 //!
+//! A process maps the files it reads in place, such as a checkpoint's shards, read-only
+//! ([`Mapping`]).
+//!
 //! Every process records the stages its requests and batches pass through in rings of its
 //! own ([`span`]), which a reader turns into the spans of the deployment's request timelines.
 //!
@@ -34,6 +37,7 @@ pub mod exit_reason;
 pub mod frame;
 pub mod host;
 pub mod logging;
+mod mapping;
 pub mod msgpack;
 mod readiness;
 mod runtime;
@@ -49,6 +53,7 @@ pub use directories::{
     source_copy,
 };
 pub use endpoint::{Endpoint, EndpointError};
+pub use mapping::Mapping;
 pub use readiness::{Endpoints, Readiness, ReadyFd, ReadyReader, State};
 pub use runtime::{Instance, RuntimeDirectory};
 pub use versions::Versions;
