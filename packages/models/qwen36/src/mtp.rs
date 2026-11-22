@@ -101,9 +101,13 @@ impl Mtp {
         })
     }
 
-    /// The single-layer appended KV context kept for the MTP drafter. Its entry at a position
-    /// embeds the token after it, so a position depends on the input one after it; a step's
-    /// chain writes it at the `drafts - 1` positions after the last one the step commits.
+    /// The single-layer appended KV context kept for the MTP drafter.
+    ///
+    /// Its entry at a position embeds the token after it, so position `p` depends on the input
+    /// through `p + 1` (`after(1)`: its blocks are keyed over one more token and published once
+    /// the record holds it). A step's chain writes the entries of its `drafts - 1` chained drafts
+    /// at the positions after the row's last standing one, past what the step commits
+    /// (`ahead(drafts - 1)`: the base reserves them with the step and publishes none of them).
     pub fn context(&self) -> Context {
         let (kv_heads, head_dim, dtype) = self.kv;
         attention_context(1, kv_heads, head_dim, dtype)
