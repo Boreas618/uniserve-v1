@@ -11,6 +11,7 @@
 //! this store; the daemon itself links no DataFusion, Arrow, OpenTelemetry, or wasm runtime.
 
 mod core;
+mod cursor;
 mod events;
 pub(crate) mod format;
 pub(crate) mod log;
@@ -29,6 +30,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 
 pub use self::core::{Clock, SUBMITTER, System, WRITER};
+pub use self::cursor::Cursor;
 pub use self::events::{Event, Fields, Kind};
 pub use self::stats::{Error, Instrument, Labels, Retention, Tier};
 pub use self::view::{Events, Series, Stats, Window};
@@ -265,6 +267,15 @@ impl Store {
         out
     }
 
+    // NAME-PENDING: `Store::cursor`.
+    /// A cursor over the `stats` rows of the metrics `names` (every metric when empty), which
+    /// reads them a bounded batch at a time ([`Cursor::fetch`]): the rows of the series those
+    /// metrics hold now, in the schema of [`Self::stats_snapshot_json`].
+    pub fn cursor(&self, names: &[String]) -> Cursor {
+        let filter = (!names.is_empty()).then_some(names);
+        Cursor::new(Arc::clone(&self.core), self.core.stats_series(filter))
+    }
+
     /// Serializes a JSON array snapshot of `stats` rows (optionally filtered by metric `names`)
     /// matching the schema consumed by `packages/sql-query` and `packages/telemetry`.
     pub fn stats_snapshot_json(&self, names: &[String]) -> Vec<u8> {
@@ -394,7 +405,7 @@ struct StatRowJson<'a> {
 
 /// Streams one observation stat row directly as JSON without building intermediate
 /// `serde_json::Value` trees while holding the stats table lock.
-fn write_stat_row_json(
+pub(super) fn write_stat_row_json(
     out: &mut Vec<u8>,
     first: &mut bool,
     name: &str,

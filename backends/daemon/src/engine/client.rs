@@ -29,6 +29,7 @@ use service::{Connection, lock};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::engine::control::{ENGINE_GROUP, ProcessSocket};
+use crate::observation::{Cursor, Store};
 
 /// One engine process on a node, by the engine number its process link is
 /// registered under, which a command names and a report carries.
@@ -86,7 +87,10 @@ pub enum EngineOp {
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
     },
-    /// Forwards raw connection bytes to the engine's wasm protocol `Handler`.
+    /// Forwards raw connection bytes to the engine's wasm protocol `Handler`. `store` is the
+    /// observation store whose `stats` the handler fetches through cursors (`wire::Fetch`), on
+    /// a connection whose agreed version is `proto::FETCH` or later; `None` for a request that
+    /// reads none, whose handler's fetches fail.
     HandleBytes {
         connection: u64,
         input: Vec<u8>,
@@ -99,6 +103,7 @@ pub enum EngineOp {
         api_key: Option<String>,
         max_request_body: u64,
         max_request_head: u64,
+        store: Option<Store>,
     },
     /// Formats one or more timestamped scheduler events for a compute request through the engine's
     /// `ChatEngine`, `Handler::respond` probes, and wasm protocol `Handler`.
@@ -516,6 +521,45 @@ impl Shared {
                 .and_then(|()| writer.send(&frame))
         };
         sent.and_then(|()| writer.flush())
+    }
+
+    /// Sends `command`, built with the identity its response matches, and awaits the response.
+    ///
+    /// # Errors
+    ///
+    /// Fails at once when the connection refuses the command's frame: a command longer than a
+    /// message of the interface takes is refused whole while the connection goes on (the
+    /// connection's `InvalidInput`), so the engine never receives it and nothing would ever
+    /// respond to it. Fails when the engine ends before it responds.
+    async fn ask(
+        &self,
+        command: impl FnOnce(u64) -> wire::engine_command::Kind,
+    ) -> Result<Response, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (responder, response) = oneshot::channel();
+        // Registered before the frame is written, so a response that arrives at once finds it.
+        lock(&self.responses).insert(id, responder);
+        let sent = self.write(to_engine::Kind::Engine(wire::EngineCommand {
+            kind: Some(command(id)),
+        }));
+        if let Err(error) = sent {
+            lock(&self.responses).remove(&id);
+            return Err(format!(
+                "the engine's connection refused the command: {error}"
+            ));
+        }
+        // The reader marks the engine closed before it drops the responses it holds, so a responder
+        // registered after that finds the mark here and no reader ever drops it.
+        if matches!(
+            *self.state.borrow(),
+            EngineState::Stopped | EngineState::Failed(_)
+        ) {
+            lock(&self.responses).remove(&id);
+            return Err("the engine ended before it responded".to_owned());
+        }
+        response
+            .await
+            .unwrap_or_else(|_| Err("the engine ended before it responded".to_owned()))
     }
 
     /// Sends a command for one request.
@@ -969,43 +1013,13 @@ impl EngineClient {
         }
     }
 
-    /// Sends `command`, built with the identity its response matches, and
-    /// awaits the response.
-    ///
-    /// # Errors
-    ///
-    /// Fails at once when the connection refuses the command's frame: a command longer than a
-    /// message of the interface takes is refused whole while the connection goes on (the
-    /// connection's `InvalidInput`), so the engine never receives it and nothing would ever
-    /// respond to it. Fails when the engine ends before it responds.
+    /// Sends `command`, built with the identity its response matches, and awaits the response
+    /// ([`Shared::ask`]).
     async fn ask(
         &self,
         command: impl FnOnce(u64) -> wire::engine_command::Kind,
     ) -> Result<Response, String> {
-        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let (responder, response) = oneshot::channel();
-        // Registered before the frame is written, so a response that arrives at once finds it.
-        lock(&self.shared.responses).insert(id, responder);
-        let sent = self
-            .shared
-            .write(to_engine::Kind::Engine(wire::EngineCommand {
-                kind: Some(command(id)),
-            }));
-        if let Err(error) = sent {
-            lock(&self.shared.responses).remove(&id);
-            return Err(format!(
-                "the engine's connection refused the command: {error}"
-            ));
-        }
-        // The reader marks the engine closed before it drops the responses it holds, so a responder
-        // registered after that finds the mark here and no reader ever drops it.
-        if matches!(self.state(), EngineState::Stopped | EngineState::Failed(_)) {
-            lock(&self.shared.responses).remove(&id);
-            return Err("the engine ended before it responded".to_owned());
-        }
-        response
-            .await
-            .unwrap_or_else(|_| Err("the engine ended before it responded".to_owned()))
+        self.shared.ask(command).await
     }
 
     /// Executes a command-response operation (`op`) on the engine and returns its reply.
@@ -1050,8 +1064,10 @@ impl EngineClient {
                 api_key,
                 max_request_body,
                 max_request_head,
+                store,
             } => {
-                self.handle_bytes(
+                let handle = wire::HandleBytes {
+                    id: 0,
                     connection,
                     input,
                     models,
@@ -1063,8 +1079,8 @@ impl EngineClient {
                     api_key,
                     max_request_body,
                     max_request_head,
-                )
-                .await
+                };
+                self.handle_bytes(handle, store).await
             }
             EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
             EngineOp::Route { request, slots } => self.route(request, slots).await,
@@ -1085,43 +1101,29 @@ impl EngineClient {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the wire HandleBytes request fields"
-    )]
+    /// Hands `handle` (its `id` the command's own) to the engine's handler and returns what the
+    /// handler made of the bytes, answering each `Fetch` the handler reports on the way with the
+    /// next rows of its cursor over `store` ([`fetch_session`]).
+    ///
+    /// The handler of an admin request may fetch, and a handler that fetched waits in the engine
+    /// until its fetch is answered: such an exchange runs to its end on a task of its own,
+    /// whether or not the caller still waits for it, so the handler always resumes and the
+    /// engine's handler thread is never left waiting.
     async fn handle_bytes(
         &self,
-        connection: u64,
-        input: Vec<u8>,
-        models: Vec<String>,
-        capabilities: Vec<u8>,
-        stats_json: Vec<u8>,
-        events_json: Vec<u8>,
-        slots: Vec<wire::ReplicaSlot>,
-        is_admin: bool,
-        api_key: Option<String>,
-        max_request_body: u64,
-        max_request_head: u64,
+        handle: wire::HandleBytes,
+        store: Option<Store>,
     ) -> Result<EngineReply, String> {
-        match self
-            .ask(move |id| {
-                wire::engine_command::Kind::HandleBytes(wire::HandleBytes {
-                    id,
-                    connection,
-                    input,
-                    models,
-                    capabilities,
-                    stats_json,
-                    events_json,
-                    slots,
-                    is_admin,
-                    api_key,
-                    max_request_body,
-                    max_request_head,
-                })
-            })
-            .await?
-        {
+        let may_fetch = handle.is_admin;
+        let exchange = fetch_session(Arc::clone(&self.shared), handle, store);
+        let response = if may_fetch {
+            tokio::spawn(exchange).await.map_err(|error| {
+                format!("the request's exchange with its handler ended: {error}")
+            })??
+        } else {
+            exchange.await?
+        };
+        match response {
             Some(wire::operated::Reports::HandledBytes(handled)) => Ok(EngineReply::HandledBytes {
                 need_more: handled.need_more,
                 consumed: usize::try_from(handled.consumed).unwrap_or(0),
@@ -1559,6 +1561,76 @@ impl Drop for EngineClient {
 
 /// Why a response to `command` that carries `reports` of another kind is refused: the engine
 /// responded another command under its identity.
+/// Hands `handle` to the engine's handler and answers each `Fetch` the handler reports with the
+/// next rows of its cursor over `store` (declared at its first fetch), a batch of at most
+/// `proto::FETCH_MAX_BYTES`, until the handler responds otherwise, and returns that response.
+/// Without a store, each fetch is answered with why it reads nothing.
+///
+/// A batch is read on a blocking thread: a cursor takes the store's lock for each series it
+/// reads, and writes as many rows as the batch holds.
+///
+/// # Errors
+///
+/// As [`Shared::ask`], and when a blocking read could not run.
+async fn fetch_session(
+    shared: Arc<Shared>,
+    handle: wire::HandleBytes,
+    store: Option<Store>,
+) -> Result<Response, String> {
+    // The command whose response the handler's next fetch is: the `HandleBytes`, then each
+    // `FetchResponse`.
+    let mut correlation_id = 0;
+    let response = shared
+        .ask(|id| {
+            correlation_id = id;
+            wire::engine_command::Kind::HandleBytes(wire::HandleBytes { id, ..handle })
+        })
+        .await?;
+    let mut fetch = match response {
+        Some(wire::operated::Reports::Fetch(fetch)) => fetch,
+        other => return Ok(other),
+    };
+    // The handler's cursors, by the numbers it gave them; they end with the exchange.
+    let mut cursors: HashMap<u32, Cursor> = HashMap::new();
+    loop {
+        let (rows, error) = match &store {
+            Some(store) => {
+                let mut cursor = cursors
+                    .remove(&fetch.cursor)
+                    .unwrap_or_else(|| store.cursor(&fetch.names));
+                let (cursor, rows) = tokio::task::spawn_blocking(move || {
+                    let rows = cursor.fetch(proto::FETCH_MAX_BYTES);
+                    (cursor, rows)
+                })
+                .await
+                .map_err(|error| format!("a read of the observation store failed: {error}"))?;
+                cursors.insert(fetch.cursor, cursor);
+                (rows, String::new())
+            }
+            None => (
+                Vec::new(),
+                "this request reads no observation store".to_owned(),
+            ),
+        };
+        let answered = correlation_id;
+        let response = shared
+            .ask(|id| {
+                correlation_id = id;
+                wire::engine_command::Kind::FetchResponse(wire::FetchResponse {
+                    id,
+                    correlation_id: answered,
+                    rows,
+                    error,
+                })
+            })
+            .await?;
+        match response {
+            Some(wire::operated::Reports::Fetch(next)) => fetch = next,
+            other => return Ok(other),
+        }
+    }
+}
+
 fn unexpected(command: &str, reports: Response) -> String {
     format!("the engine responded {command} with {reports:?}")
 }
@@ -2540,6 +2612,7 @@ mod tests {
             api_key: None,
             max_request_body: 0,
             max_request_head: 0,
+            store: None,
         };
         let bound = <wire::ToEngine as service::Message>::MAX_BYTES;
         let within = std::time::Duration::from_secs(10);
@@ -2564,6 +2637,141 @@ mod tests {
             "{answered:?}"
         );
         answering.join().unwrap();
+    }
+
+    /// An admin request's handler reads the store's `stats` through its cursors: each fetch
+    /// answers the command whose response it was with the cursor's next rows, a cursor declared at
+    /// its first fetch over the metrics it names and read on until it answers none. The exchange
+    /// runs to the handler's response even when the caller stopped waiting for it, so the
+    /// engine's handler is never left waiting for a fetch.
+    #[tokio::test]
+    async fn a_handler_s_fetches_read_its_cursors_even_after_the_caller_left() {
+        let supervision = Supervision::serve(|_| Ok(()));
+        let (client, mut engine) = linked(supervised(7, &supervision));
+        let store = Store::new(
+            Arc::new(crate::observation::System),
+            crate::observation::Retention::default(),
+        )
+        .unwrap();
+        for (name, series) in [("a_total", 3), ("b_total", 2)] {
+            for index in 0..series {
+                let labels = [("index".to_owned(), index.to_string())].into();
+                store.add(name, &labels, 1, 1.0).unwrap();
+            }
+        }
+
+        /// The next engine command the engine receives.
+        fn command(engine: &mut Connection) -> wire::engine_command::Kind {
+            let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+            let Some(to_engine::Kind::Engine(wire::EngineCommand { kind: Some(kind) })) =
+                frame.kind
+            else {
+                panic!("the engine receives an engine command, not {frame:?}");
+            };
+            kind
+        }
+        /// Responds to command `id` with `reports`.
+        fn respond(engine: &mut Connection, id: u64, reports: wire::operated::Reports) {
+            engine
+                .deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Operated(wire::Operated {
+                        id,
+                        error: String::new(),
+                        reports: Some(reports),
+                    })),
+                })
+                .unwrap();
+        }
+        /// Fetches every row of cursor `cursor` over `names`, its first fetch the response to
+        /// command `asked`, which then names the command the next response answers.
+        fn read(
+            engine: &mut Connection,
+            asked: &mut u64,
+            cursor: u32,
+            names: &[&str],
+        ) -> Vec<serde_json::Value> {
+            let mut rows = Vec::new();
+            loop {
+                let fetch = wire::Fetch {
+                    cursor,
+                    names: names.iter().map(ToString::to_string).collect(),
+                };
+                respond(engine, *asked, wire::operated::Reports::Fetch(fetch));
+                let wire::engine_command::Kind::FetchResponse(response) = command(engine) else {
+                    panic!("a fetch is answered with rows");
+                };
+                assert_eq!(response.correlation_id, *asked);
+                assert_eq!(response.error, "");
+                *asked = response.id;
+                let batch: Vec<serde_json::Value> = serde_json::from_slice(&response.rows).unwrap();
+                if batch.is_empty() {
+                    return rows;
+                }
+                rows.extend(batch);
+            }
+        }
+
+        // The engine fetches every row of a cursor over `a_total`, then of one over every
+        // metric, and responds to the request.
+        let answering = std::thread::spawn(move || {
+            let wire::engine_command::Kind::HandleBytes(handle) = command(&mut engine) else {
+                panic!("the engine receives the request first");
+            };
+            let mut asked = handle.id;
+            let named = read(&mut engine, &mut asked, 0, &["a_total"]);
+            let every = read(&mut engine, &mut asked, 1, &[]);
+            let handled = wire::HandledBytes {
+                response: b"read".to_vec(),
+                ..wire::HandledBytes::default()
+            };
+            respond(
+                &mut engine,
+                asked,
+                wire::operated::Reports::HandledBytes(handled),
+            );
+            (named, every)
+        });
+        // The caller stops waiting as soon as the request went out.
+        let request = client.operate(EngineOp::HandleBytes {
+            connection: 1,
+            input: b"GET /admin/query?q=SELECT%201 HTTP/1.1\r\n\r\n".to_vec(),
+            models: Vec::new(),
+            capabilities: Vec::new(),
+            stats_json: Vec::new(),
+            events_json: Vec::new(),
+            slots: Vec::new(),
+            is_admin: true,
+            api_key: None,
+            max_request_body: 0,
+            max_request_head: 0,
+            store: Some(store),
+        });
+        let left = tokio::time::timeout(std::time::Duration::from_millis(1), request).await;
+        assert!(
+            left.is_err(),
+            "the caller left before the handler responded"
+        );
+
+        let (named, every) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || answering.join().unwrap()),
+        )
+        .await
+        .expect("every fetch is answered")
+        .unwrap();
+        let names = |rows: &[serde_json::Value]| {
+            let mut names: Vec<String> = rows
+                .iter()
+                .map(|row| row["name"].as_str().unwrap().to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&named), ["a_total"; 3]);
+        assert_eq!(
+            names(&every),
+            ["a_total", "a_total", "a_total", "b_total", "b_total"]
+        );
     }
 
     /// An engine's report of what it serves leaves out none of what the request interface

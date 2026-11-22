@@ -91,7 +91,7 @@ pub mod handoff {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, SUBSCRIPTIONS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, FETCH);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -119,6 +119,14 @@ pub const REJECTION_SAMPLING: u32 = 18;
 /// which the daemon notifies of each batch of events (`EngineCommand::notify`). An engine whose
 /// connection agreed on an earlier version refuses a subscription.
 pub const SUBSCRIPTIONS: u32 = 19;
+
+// NAME-PENDING: `FETCH`.
+/// The version of the engine interface in which the handler of an admin request reads the
+/// observation store's `stats` through cursors, a message of rows at a time (`Fetch`,
+/// `FetchResponse`), instead of the whole table within its `HandleBytes`, which a table larger than
+/// a message cannot cross. On a connection that agreed on an earlier version the request carries
+/// the table (`HandleBytes::stats_json`).
+pub const FETCH: u32 = 20;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
@@ -242,6 +250,12 @@ const MESSAGE_BYTES: usize = 64 << 20;
 /// engine's `Spans` and a node's `NodeSpans`, half of what a message takes, which leaves the rest
 /// to the envelope. A read takes as many pages as its spans fill.
 pub const SPAN_PAGE_BYTES: usize = MESSAGE_BYTES / 2;
+
+// NAME-PENDING: `FETCH_MAX_BYTES`.
+/// The bytes of rows one response to a fetch of a cursor carries (`FetchResponse::rows`): half of
+/// what a message takes, which leaves the rest to the envelope. A row longer than that still goes
+/// alone, so a cursor always moves on.
+pub const FETCH_MAX_BYTES: usize = MESSAGE_BYTES / 2;
 
 impl std::fmt::Display for process::Refusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

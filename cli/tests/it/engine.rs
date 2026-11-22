@@ -432,6 +432,190 @@ fn an_engine_started_on_the_meta_device_serves_and_shuts_down() {
     assert!(!holds_session(&storage, launch.epoch, launch.engine, token));
 }
 
+/// The clock of a store the test writes at the times it states.
+struct SimulatedClock(std::sync::Mutex<std::time::SystemTime>);
+
+impl daemon::observation::Clock for SimulatedClock {
+    fn now(&self) -> std::time::SystemTime {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// Executes `sql` through the engine's `/admin/query` handler on `requests`, playing the daemon:
+/// each `Fetch` the handler reports is answered, as the daemon's link answers it
+/// (`daemon::engine::client`), with the next batch of the cursor's rows over `store`, declared at
+/// its first fetch. Returns the response's status and body, and the fetches it took. `ids` numbers
+/// the commands.
+fn admin_query(
+    requests: &mut Connection,
+    store: &daemon::observation::Store,
+    ids: &mut u64,
+    sql: &str,
+) -> (String, serde_json::Value, usize) {
+    let input = format!(
+        "POST /admin/query HTTP/1.1\r\nhost: admin\r\ncontent-type: text/plain\r\n\
+         content-length: {}\r\n\r\n{sql}",
+        sql.len()
+    );
+    *ids += 1;
+    let mut asked = *ids;
+    requests
+        .deliver(&wire::ToEngine {
+            kind: Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(wire::engine_command::Kind::HandleBytes(wire::HandleBytes {
+                    id: asked,
+                    connection: 1,
+                    input: input.into_bytes(),
+                    is_admin: true,
+                    ..wire::HandleBytes::default()
+                })),
+            })),
+        })
+        .unwrap();
+
+    let mut cursors = std::collections::HashMap::new();
+    let mut fetches = 0;
+    loop {
+        let operated = until(requests, LONG, |kind| match kind {
+            from_engine::Kind::Operated(operated) if operated.id == asked => Some(operated),
+            _ => None,
+        });
+        assert_eq!(operated.error, "", "{sql}");
+        match operated.reports {
+            Some(wire::operated::Reports::Fetch(fetch)) => {
+                let rows = cursors
+                    .entry(fetch.cursor)
+                    .or_insert_with(|| store.cursor(&fetch.names))
+                    .fetch(proto::FETCH_MAX_BYTES);
+                assert!(rows.len() <= proto::FETCH_MAX_BYTES, "{}", rows.len());
+                fetches += 1;
+                *ids += 1;
+                let response = wire::FetchResponse {
+                    id: *ids,
+                    correlation_id: asked,
+                    rows,
+                    error: String::new(),
+                };
+                asked = response.id;
+                requests
+                    .deliver(&wire::ToEngine {
+                        kind: Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                            kind: Some(wire::engine_command::Kind::FetchResponse(response)),
+                        })),
+                    })
+                    .unwrap();
+            }
+            Some(wire::operated::Reports::HandledBytes(handled)) => {
+                let text = String::from_utf8(handled.response).unwrap();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap();
+                let status = head.lines().next().unwrap().to_owned();
+                return (status, serde_json::from_str(body).unwrap(), fetches);
+            }
+            other => panic!("the handler responded {other:?} to {sql}"),
+        }
+    }
+}
+
+/// A statement of `/admin/query` over a `stats` table larger than a message of the request
+/// interface answers over every row of the table: the engine's `sql-query` handler reads it
+/// through cursors over the daemon's observation store, a message of rows at a time
+/// (`proto::FETCH_MAX_BYTES`), and folds each row into its result as it reads it. The store holds
+/// what a mixture-of-experts deployment writes in half a minute of serving: the per-expert
+/// counter of 40 layers of 256 experts every second for 32 seconds, 327,680 rows. Its count, and
+/// the counter totals the evaluation harness reads of a server (`tools/eval`, its telemetry),
+/// answer as the store's rows state them, and a statement that reads no table fetches nothing.
+#[test]
+fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StorageServer::start();
+    let launch = launch(directory.path());
+    let Daemon {
+        mut requests,
+        processes: _processes,
+        engine: _engine,
+        _claim: _held,
+        ..
+    } = started(directory.path(), &launch, &storage, &[]);
+    until(&mut requests, LONG, |kind| match kind {
+        from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
+            Some(())
+        }
+        _ => None,
+    });
+
+    let start = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let clock = std::sync::Arc::new(SimulatedClock(std::sync::Mutex::new(start)));
+    let store = daemon::observation::Store::new(
+        std::sync::Arc::<SimulatedClock>::clone(&clock),
+        Default::default(),
+    )
+    .unwrap();
+    let name = "evoserve_expert_tokens_total";
+    let mut totals = std::collections::BTreeMap::new();
+    for second in 0..32_u64 {
+        *clock.0.lock().unwrap() = start + Duration::from_secs(second);
+        let mut batch = Vec::new();
+        for layer in 0..40_u64 {
+            for expert in 0..256_u64 {
+                let labels: daemon::observation::Labels = [
+                    ("replica".to_owned(), "0".to_owned()),
+                    ("scheduler".to_owned(), "0".to_owned()),
+                    ("layer".to_owned(), format!("layers.{layer}.mlp.experts")),
+                    ("expert".to_owned(), expert.to_string()),
+                ]
+                .into();
+                let tokens = ((layer * 256 + expert) % 13 + 1 + second) as f64;
+                *totals.entry(labels.clone()).or_insert(0.0) += tokens;
+                batch.push((labels, tokens));
+            }
+        }
+        store.record_counters_batch(name, 1, &batch).unwrap();
+    }
+    let bound = <wire::ToEngine as service::Message>::MAX_BYTES;
+    let whole = store.stats_snapshot_json(&[]).len();
+    assert!(whole > bound, "the table's {whole} bytes fit a message");
+
+    let mut ids = 0;
+    let (status, rows, fetches) = admin_query(
+        &mut requests,
+        &store,
+        &mut ids,
+        "SELECT count(*) AS n FROM stats",
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(rows, serde_json::json!([{"n": 40 * 256 * 32}]));
+    // Every batch but the last is all but full: the table took more than a message's worth.
+    assert!(
+        fetches > whole / proto::FETCH_MAX_BYTES,
+        "{fetches} fetches"
+    );
+
+    let (status, rows, _) = admin_query(
+        &mut requests,
+        &store,
+        &mut ids,
+        "SELECT name, labels, sum(value) AS total FROM stats WHERE histogram IS NULL \
+         GROUP BY name, labels",
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let read: std::collections::BTreeMap<daemon::observation::Labels, f64> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            assert_eq!(row["name"], name);
+            let labels = serde_json::from_value(row["labels"].clone()).unwrap();
+            (labels, row["total"].as_f64().unwrap())
+        })
+        .collect();
+    assert_eq!(read, totals);
+
+    let (status, rows, fetches) = admin_query(&mut requests, &store, &mut ids, "SELECT 1");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(rows, serde_json::json!([{"col_0": 1}]));
+    assert_eq!(fetches, 0);
+}
+
 /// The bound of each step of an engine on a device: its start reads and maps the release's
 /// weights and captures its graphs, its sleep copies the graph
 /// pools to host storage, and its close waits for the devices' work.

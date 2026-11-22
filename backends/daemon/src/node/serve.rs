@@ -1212,25 +1212,35 @@ impl Node {
                             models: Vec<String>,
                             capabilities: Vec<u8>,
                             stats_json: Vec<u8>,
+                            /// The store whose `stats` an admin request's handler fetches.
+                            store: Option<crate::observation::Store>,
                             /// The `events` rows an admin request reads; `None` for another route.
                             events: Option<AdminEventFetch>,
                             slots: Vec<proto::request::wire::ReplicaSlot>,
                             input: Vec<u8>,
                         }
                         let build_op = |input: Vec<u8>,
-                                        _target: &crate::engine::client::EngineClient|
+                                        target: &crate::engine::client::EngineClient|
                          -> BridgeOpInputs {
                             let mut models = vec![bridge_leader.served_model_name().to_string()];
                             models.extend(bridge_leader.adapter_names());
                             let capabilities = Vec::new();
-                            // Only `/admin*` requests accepted on the admin Unix socket carry the
-                            // store's rows, and only the tables their statement reads.
+                            // Only `/admin*` requests accepted on the admin Unix socket read the
+                            // store, and only the tables their statement reads. Their handler
+                            // fetches `stats` a message of rows at a time; an engine of an earlier
+                            // interface takes the table whole within the request, which a table
+                            // larger than a message cannot cross.
                             let reads = is_admin_route.then(|| admin_reads(&input));
+                            let fetches = target
+                                .interface()
+                                .is_none_or(|version| version >= proto::FETCH);
+                            let store = (reads.is_some() && fetches)
+                                .then(|| bridge_recorder.store().clone());
                             let stats_json = match &reads {
-                                Some(AdminReads { stats: true, .. }) => {
+                                Some(AdminReads { stats: true, .. }) if !fetches => {
                                     bridge_recorder.store().stats_snapshot_json(&[])
                                 }
-                                Some(AdminReads { stats: false, .. }) => Vec::new(),
+                                Some(_) => Vec::new(),
                                 None if is_metrics_route => {
                                     bridge_recorder.store().prometheus_snapshot_json()
                                 }
@@ -1250,6 +1260,7 @@ impl Node {
                                 models,
                                 capabilities,
                                 stats_json,
+                                store,
                                 events: reads.map(|reads| reads.events),
                                 slots,
                                 input,
@@ -1270,6 +1281,7 @@ impl Node {
                                 models,
                                 capabilities,
                                 stats_json,
+                                store: rows,
                                 events,
                                 slots,
                                 input,
@@ -1309,6 +1321,7 @@ impl Node {
                                             api_key,
                                             max_request_body,
                                             max_request_head,
+                                            store: rows,
                                         })
                                         .await
                                 };
@@ -2476,12 +2489,15 @@ fn percent_decode_lossy(input: &str) -> String {
 }
 
 /// What an admin request reads of the deployment's observation store. The store is the daemon's
-/// and the request's handler runs in the engine, so the rows the handler may read cross with the
-/// request, in its one `HandleBytes` message of the request interface (64 MiB at most): rows a
-/// request cannot read are not sent, since the store's `stats` alone outgrows a message while a
-/// deployment serves (each routed expert of each layer writes a row a second).
+/// and the request's handler runs in the engine: the `events` rows the handler may read cross
+/// with the request, in its one `HandleBytes` message of the request interface (64 MiB at most),
+/// so rows a request cannot read are not sent. Its handler fetches `stats` a message of rows at a
+/// time (`proto::FETCH`); an engine of an earlier interface takes `stats` within the request too,
+/// whole, which a store that outgrew a message cannot send (each routed expert of each layer
+/// writes a row a second).
 struct AdminReads {
-    /// Whether the request may read the `stats` table.
+    /// Whether the request may read the `stats` table: what an engine of an interface before
+    /// `proto::FETCH` is handed.
     stats: bool,
     /// Which rows of the `events` table it may read.
     events: AdminEventFetch,

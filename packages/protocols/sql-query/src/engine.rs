@@ -1,7 +1,7 @@
 //! Execution engine for parsed read-only SQL queries over `stats` and `events`.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -59,6 +59,82 @@ pub struct Snapshot {
     pub events: Vec<EventRow>,
 }
 
+// NAME-PENDING: `TableProvider`, `TableProvider::scan`.
+/// The rows of the observation tables a statement reads, handed to its execution through scans,
+/// as a DataFusion `TableProvider` hands an executor a table's rows: a scan visits each row once,
+/// and the statement keeps of them only what its result needs (the rows it projects, or each
+/// group's running aggregates), so a table of any size executes in the memory its result takes.
+pub trait TableProvider {
+    /// Visits every row of `table` (`stats` or `events`) as its columns, stopping at the first
+    /// error `visit` returns. `filter` lists the values of the table's `name` (`stats`) or `kind`
+    /// (`events`) column the statement's rows must take, empty when it constrains none: a provider
+    /// may leave out the rows outside it, and may visit them, since the statement filters them out
+    /// itself.
+    ///
+    /// # Errors
+    ///
+    /// The error of `visit`, an unknown table, or why the rows could not be read.
+    fn scan(
+        &self,
+        table: &str,
+        filter: &[String],
+        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
+    ) -> Result<(), String>;
+}
+
+impl TableProvider for Snapshot {
+    fn scan(
+        &self,
+        table: &str,
+        _filter: &[String],
+        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match table.to_ascii_lowercase().as_str() {
+            "stats" => self
+                .stats
+                .iter()
+                .try_for_each(|row| visit(row.clone().columns())),
+            "events" => self
+                .events
+                .iter()
+                .try_for_each(|row| visit(row.clone().columns())),
+            other => Err(format!(
+                "unknown table `{other}` (expected `stats` or `events`)"
+            )),
+        }
+    }
+}
+
+impl StatRow {
+    // NAME-PENDING: `StatRow::columns`.
+    /// The row's columns as a statement reads them.
+    pub fn columns(self) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("time".to_owned(), json!(self.time));
+        m.insert("name".to_owned(), Value::String(self.name));
+        m.insert("labels".to_owned(), json!(self.labels));
+        m.insert("value".to_owned(), json!(self.value));
+        m.insert("histogram".to_owned(), json!(self.histogram));
+        m.insert("revision".to_owned(), json!(self.revision));
+        m
+    }
+}
+
+impl EventRow {
+    // NAME-PENDING: `EventRow::columns`.
+    /// The row's columns as a statement reads them.
+    pub fn columns(self) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("id".to_owned(), json!(self.id));
+        m.insert("time".to_owned(), json!(self.time));
+        m.insert("kind".to_owned(), Value::String(self.kind));
+        m.insert("labels".to_owned(), json!(self.labels));
+        m.insert("fields".to_owned(), json!(self.fields));
+        m.insert("revision".to_owned(), json!(self.revision));
+        m
+    }
+}
+
 /// Returns the current Unix epoch timestamp in nanoseconds as exact `i64`.
 ///
 /// Inside `wasm32`, reads the base's `Clock` service (`evoserve::time::Instant::now`).
@@ -78,26 +154,33 @@ fn now_nanos() -> i64 {
 }
 
 /// Executes a read-only SQL query over `snapshot` and returns JSON row objects.
-pub fn execute(sql: &str, snapshot: &Snapshot) -> Result<Vec<Value>, String> {
-    execute_at(sql, snapshot, now_nanos())
+pub fn execute(sql: &str, tables: &dyn TableProvider) -> Result<Vec<Value>, String> {
+    execute_at(sql, tables, now_nanos())
 }
 
 /// Executes a pre-parsed read-only SQL [`Statement`] over `snapshot`.
-pub fn execute_statement(stmt: &Statement, snapshot: &Snapshot) -> Result<Vec<Value>, String> {
-    execute_statement_at(stmt, snapshot, now_nanos())
+pub fn execute_statement(
+    stmt: &Statement,
+    tables: &dyn TableProvider,
+) -> Result<Vec<Value>, String> {
+    execute_statement_at(stmt, tables, now_nanos())
 }
 
 /// Executes a read-only SQL query over `snapshot` with `now()` pinned to `now_ns` (nanoseconds
 /// since the Unix epoch).
-pub fn execute_at(sql: &str, snapshot: &Snapshot, now_ns: i64) -> Result<Vec<Value>, String> {
+pub fn execute_at(
+    sql: &str,
+    tables: &dyn TableProvider,
+    now_ns: i64,
+) -> Result<Vec<Value>, String> {
     let stmt = parse(sql)?;
-    execute_statement_at(&stmt, snapshot, now_ns)
+    execute_statement_at(&stmt, tables, now_ns)
 }
 
 /// Executes a pre-parsed read-only SQL [`Statement`] with `now()` pinned to `now_ns`.
 pub fn execute_statement_at(
     stmt: &Statement,
-    snapshot: &Snapshot,
+    tables: &dyn TableProvider,
     now_ns: i64,
 ) -> Result<Vec<Value>, String> {
     match stmt {
@@ -122,47 +205,13 @@ pub fn execute_statement_at(
                 "unknown table `{other}` (expected `stats` or `events`)"
             )),
         },
-        Statement::Select(select) => exec_select(select, snapshot, now_ns),
-    }
-}
-
-fn table_rows(name: &str, snapshot: &Snapshot) -> Result<Vec<Map<String, Value>>, String> {
-    match name.to_ascii_lowercase().as_str() {
-        "stats" => Ok(snapshot
-            .stats
-            .iter()
-            .map(|row| {
-                let mut m = Map::new();
-                m.insert("time".to_owned(), json!(row.time));
-                m.insert("name".to_owned(), json!(row.name));
-                m.insert("labels".to_owned(), json!(row.labels));
-                m.insert("value".to_owned(), json!(row.value));
-                m.insert("histogram".to_owned(), json!(row.histogram));
-                m.insert("revision".to_owned(), json!(row.revision));
-                m
-            })
-            .collect()),
-        "events" => Ok(snapshot
-            .events
-            .iter()
-            .map(|row| {
-                let mut m = Map::new();
-                m.insert("id".to_owned(), json!(row.id));
-                m.insert("time".to_owned(), json!(row.time));
-                m.insert("kind".to_owned(), json!(row.kind));
-                m.insert("labels".to_owned(), json!(row.labels));
-                m.insert("fields".to_owned(), json!(row.fields));
-                m.insert("revision".to_owned(), json!(row.revision));
-                m
-            })
-            .collect()),
-        other => Err(format!("unknown table `{other}` (expected `stats` or `events`)")),
+        Statement::Select(select) => exec_select(select, tables, now_ns),
     }
 }
 
 fn has_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::Call { name, .. } => matches!(name.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"),
+        Expr::Call { name, .. } => is_aggregate(name),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
             has_aggregate(expr)
         }
@@ -215,10 +264,10 @@ fn append_wildcard(
 
 fn eval_scalar_subquery(
     sub: &SelectStmt,
-    snapshot: &Snapshot,
+    tables: &dyn TableProvider,
     now_ns: i64,
 ) -> Result<Value, String> {
-    let rows = exec_select(sub, snapshot, now_ns)?;
+    let rows = exec_select(sub, tables, now_ns)?;
     Ok(rows
         .into_iter()
         .next()
@@ -254,7 +303,11 @@ fn value_to_expr(value: Value) -> Expr {
 /// Pre-evaluates every uncorrelated [`Expr::ScalarSubquery`] once before row iteration so queries
 /// such as `WHERE time = (SELECT max(time) FROM stats WHERE ...)` run in linear time instead of
 /// re-scanning the table per row.
-fn resolve_subqueries(expr: &Expr, snapshot: &Snapshot, now_ns: i64) -> Result<Expr, String> {
+fn resolve_subqueries(
+    expr: &Expr,
+    tables: &dyn TableProvider,
+    now_ns: i64,
+) -> Result<Expr, String> {
     match expr {
         Expr::Null
         | Expr::Bool(_)
@@ -263,24 +316,24 @@ fn resolve_subqueries(expr: &Expr, snapshot: &Snapshot, now_ns: i64) -> Result<E
         | Expr::String(_)
         | Expr::Ident(_) => Ok(expr.clone()),
         Expr::ScalarSubquery(sub) => {
-            let value = eval_scalar_subquery(sub, snapshot, now_ns)?;
+            let value = eval_scalar_subquery(sub, tables, now_ns)?;
             Ok(value_to_expr(value))
         }
         Expr::MapIndex { map, key } => Ok(Expr::MapIndex {
-            map: Box::new(resolve_subqueries(map, snapshot, now_ns)?),
-            key: Box::new(resolve_subqueries(key, snapshot, now_ns)?),
+            map: Box::new(resolve_subqueries(map, tables, now_ns)?),
+            key: Box::new(resolve_subqueries(key, tables, now_ns)?),
         }),
         Expr::Unary { op, expr } => Ok(Expr::Unary {
             op: *op,
-            expr: Box::new(resolve_subqueries(expr, snapshot, now_ns)?),
+            expr: Box::new(resolve_subqueries(expr, tables, now_ns)?),
         }),
         Expr::Binary { left, op, right } => Ok(Expr::Binary {
-            left: Box::new(resolve_subqueries(left, snapshot, now_ns)?),
+            left: Box::new(resolve_subqueries(left, tables, now_ns)?),
             op: *op,
-            right: Box::new(resolve_subqueries(right, snapshot, now_ns)?),
+            right: Box::new(resolve_subqueries(right, tables, now_ns)?),
         }),
         Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
-            expr: Box::new(resolve_subqueries(expr, snapshot, now_ns)?),
+            expr: Box::new(resolve_subqueries(expr, tables, now_ns)?),
             negated: *negated,
         }),
         Expr::InList {
@@ -288,10 +341,10 @@ fn resolve_subqueries(expr: &Expr, snapshot: &Snapshot, now_ns: i64) -> Result<E
             list,
             negated,
         } => {
-            let resolved_expr = resolve_subqueries(expr, snapshot, now_ns)?;
+            let resolved_expr = resolve_subqueries(expr, tables, now_ns)?;
             let mut resolved_list = Vec::with_capacity(list.len());
             for item in list {
-                resolved_list.push(resolve_subqueries(item, snapshot, now_ns)?);
+                resolved_list.push(resolve_subqueries(item, tables, now_ns)?);
             }
             Ok(Expr::InList {
                 expr: Box::new(resolved_expr),
@@ -300,7 +353,7 @@ fn resolve_subqueries(expr: &Expr, snapshot: &Snapshot, now_ns: i64) -> Result<E
             })
         }
         Expr::Cast { expr, target } => Ok(Expr::Cast {
-            expr: Box::new(resolve_subqueries(expr, snapshot, now_ns)?),
+            expr: Box::new(resolve_subqueries(expr, tables, now_ns)?),
             target: target.clone(),
         }),
         Expr::Call {
@@ -310,7 +363,7 @@ fn resolve_subqueries(expr: &Expr, snapshot: &Snapshot, now_ns: i64) -> Result<E
         } => {
             let mut resolved_args = Vec::with_capacity(args.len());
             for arg in args {
-                resolved_args.push(resolve_subqueries(arg, snapshot, now_ns)?);
+                resolved_args.push(resolve_subqueries(arg, tables, now_ns)?);
             }
             Ok(Expr::Call {
                 name: name.clone(),
@@ -323,7 +376,7 @@ fn resolve_subqueries(expr: &Expr, snapshot: &Snapshot, now_ns: i64) -> Result<E
 
 fn exec_select(
     select: &SelectStmt,
-    snapshot: &Snapshot,
+    tables: &dyn TableProvider,
     now_ns: i64,
 ) -> Result<Vec<Value>, String> {
     // Evaluate all uncorrelated scalar subqueries once up front (including nested ones, since
@@ -331,21 +384,21 @@ fn exec_select(
     let filter = select
         .filter
         .as_ref()
-        .map(|expr| resolve_subqueries(expr, snapshot, now_ns))
+        .map(|expr| resolve_subqueries(expr, tables, now_ns))
         .transpose()?;
     let mut projection = Vec::with_capacity(select.projection.len());
     for item in &select.projection {
         match item {
             SelectItem::Wildcard => projection.push(SelectItem::Wildcard),
             SelectItem::Expr { expr, alias } => projection.push(SelectItem::Expr {
-                expr: resolve_subqueries(expr, snapshot, now_ns)?,
+                expr: resolve_subqueries(expr, tables, now_ns)?,
                 alias: alias.clone(),
             }),
         }
     }
     let mut group_by = Vec::with_capacity(select.group_by.len());
     for expr in &select.group_by {
-        group_by.push(resolve_subqueries(expr, snapshot, now_ns)?);
+        group_by.push(resolve_subqueries(expr, tables, now_ns)?);
     }
     // Preserve whether each ORDER BY item was syntactically an integer column ordinal before
     // substituting scalar subqueries that might evaluate to an integer constant.
@@ -355,23 +408,8 @@ fn exec_select(
             Expr::Int(n) => Some(n),
             _ => None,
         };
-        let resolved = resolve_subqueries(&item.expr, snapshot, now_ns)?;
+        let resolved = resolve_subqueries(&item.expr, tables, now_ns)?;
         order_by.push((ordinal, resolved, item.desc));
-    }
-
-    let raw_rows = match &select.from {
-        Some(table) => table_rows(table, snapshot)?,
-        None => vec![Map::new()],
-    };
-    let mut filtered = Vec::new();
-    for row in raw_rows {
-        let keep = match &filter {
-            Some(filter) => truthy(&eval_scalar(filter, &row, snapshot, now_ns)?),
-            None => true,
-        };
-        if keep {
-            filtered.push(row);
-        }
     }
 
     let is_grouped = !group_by.is_empty()
@@ -379,28 +417,82 @@ fn exec_select(
             SelectItem::Wildcard => false,
             SelectItem::Expr { expr, .. } => has_aggregate(expr),
         });
-
-    let mut projected: Vec<ProjectedRow> = if is_grouped {
-        let mut groups: BTreeMap<String, Vec<Map<String, Value>>> = BTreeMap::new();
-        if group_by.is_empty() {
-            groups.insert(String::new(), filtered);
-        } else {
-            for row in filtered {
-                let mut key_parts = Vec::with_capacity(group_by.len());
-                for expr in &group_by {
-                    key_parts.push(eval_scalar(expr, &row, snapshot, now_ns)?.to_string());
-                }
-                groups.entry(key_parts.join("\x1f")).or_default().push(row);
+    // The aggregate calls of a grouped projection, whose running state each group keeps.
+    let mut aggregates = Vec::new();
+    if is_grouped {
+        for item in &projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                find_aggregate_exprs(expr, &mut aggregates);
             }
         }
-        let mut out = Vec::with_capacity(groups.len());
-        for (_, group_rows) in groups {
+    }
+
+    // One scan of the table: each row the filter keeps folds into its group's aggregates, or is
+    // projected, as it is read; no row is kept beyond what the result needs.
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    let mut projected: Vec<ProjectedRow> = Vec::new();
+    {
+        let mut accept = |row: Map<String, Value>| -> Result<(), String> {
+            let keep = match &filter {
+                Some(filter) => truthy(&eval_scalar(filter, &row, tables, now_ns)?),
+                None => true,
+            };
+            if !keep {
+                return Ok(());
+            }
+            if !is_grouped {
+                projected.push(project(
+                    &row,
+                    &projection,
+                    select.from.as_deref(),
+                    tables,
+                    now_ns,
+                )?);
+                return Ok(());
+            }
+            let mut key_parts = Vec::with_capacity(group_by.len());
+            for expr in &group_by {
+                key_parts.push(eval_scalar(expr, &row, tables, now_ns)?.to_string());
+            }
+            let group = match groups.entry(key_parts.join("\x1f")) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(Group::new(&aggregates, Some(row.clone()))?)
+                }
+            };
+            for (accumulator, call) in group.accumulators.iter_mut().zip(&aggregates) {
+                accumulator.update(call, &row, tables, now_ns)?;
+            }
+            Ok(())
+        };
+        match &select.from {
+            Some(table) => {
+                let column = if table.eq_ignore_ascii_case("events") {
+                    "kind"
+                } else {
+                    "name"
+                };
+                let pushed: Vec<String> = extract_column_literals(select.filter.as_ref(), column)
+                    .map(|values| values.into_iter().collect())
+                    .unwrap_or_default();
+                tables.scan(table, &pushed, &mut accept)?;
+            }
+            None => accept(Map::new())?,
+        }
+    }
+
+    if is_grouped {
+        // Aggregates without `GROUP BY` answer one row, over no rows as well.
+        if group_by.is_empty() && groups.is_empty() {
+            groups.insert(String::new(), Group::new(&aggregates, None)?);
+        }
+        for (_, group) in groups {
             let mut obj = Map::new();
             let mut cols = Vec::new();
             for (idx, item) in projection.iter().enumerate() {
                 match item {
                     SelectItem::Wildcard => {
-                        if let Some(first) = group_rows.first() {
+                        if let Some(first) = &group.first {
                             append_wildcard(first, select.from.as_deref(), &mut obj, &mut cols);
                         }
                     }
@@ -408,55 +500,23 @@ fn exec_select(
                         let name = alias
                             .clone()
                             .unwrap_or_else(|| default_col_name(expr, idx));
-                        let val = eval_group(expr, &group_rows, snapshot, now_ns)?;
+                        let val = eval_group(expr, &group, &aggregates, tables, now_ns)?;
                         cols.push(val.clone());
                         obj.insert(name, val);
                     }
                 }
             }
-            let mut order_ctx = group_rows.first().cloned().unwrap_or_default();
+            let mut order_ctx = group.first.unwrap_or_default();
             for (k, v) in &obj {
                 order_ctx.insert(k.clone(), v.clone());
             }
-            out.push(ProjectedRow {
+            projected.push(ProjectedRow {
                 output: obj,
                 cols,
                 order_ctx,
             });
         }
-        out
-    } else {
-        let mut out = Vec::with_capacity(filtered.len());
-        for row in &filtered {
-            let mut obj = Map::new();
-            let mut cols = Vec::new();
-            for (idx, item) in projection.iter().enumerate() {
-                match item {
-                    SelectItem::Wildcard => {
-                        append_wildcard(row, select.from.as_deref(), &mut obj, &mut cols);
-                    }
-                    SelectItem::Expr { expr, alias } => {
-                        let name = alias
-                            .clone()
-                            .unwrap_or_else(|| default_col_name(expr, idx));
-                        let val = eval_scalar(expr, row, snapshot, now_ns)?;
-                        cols.push(val.clone());
-                        obj.insert(name, val);
-                    }
-                }
-            }
-            let mut order_ctx = row.clone();
-            for (k, v) in &obj {
-                order_ctx.insert(k.clone(), v.clone());
-            }
-            out.push(ProjectedRow {
-                output: obj,
-                cols,
-                order_ctx,
-            });
-        }
-        out
-    };
+    }
 
     if !order_by.is_empty() {
         for (ordinal, _, _) in &order_by {
@@ -486,8 +546,8 @@ fn exec_select(
                     )
                 } else {
                     (
-                        eval_scalar(expr, &a.order_ctx, snapshot, now_ns).unwrap_or(Value::Null),
-                        eval_scalar(expr, &b.order_ctx, snapshot, now_ns).unwrap_or(Value::Null),
+                        eval_scalar(expr, &a.order_ctx, tables, now_ns).unwrap_or(Value::Null),
+                        eval_scalar(expr, &b.order_ctx, tables, now_ns).unwrap_or(Value::Null),
                     )
                 };
                 let ord = compare_values(&va, &vb);
@@ -515,83 +575,274 @@ fn default_col_name(expr: &Expr, idx: usize) -> String {
     }
 }
 
-fn eval_group(
-    expr: &Expr,
-    rows: &[Map<String, Value>],
-    snapshot: &Snapshot,
-    now_ns: i64,
-) -> Result<Value, String> {
+fn is_ident(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Ident(ident) if ident.eq_ignore_ascii_case(name))
+}
+
+/// Extracts a sound finite superset of string literal values that `column` must equal for `filter`
+/// to hold, or `None` when the predicate does not constrain `column` to string literals.
+pub(crate) fn extract_column_literals(filter: Option<&Expr>, column: &str) -> Option<BTreeSet<String>> {
+    let expr = filter?;
     match expr {
-        Expr::Call {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => extract_column_literals(Some(left), column)
+            .or_else(|| extract_column_literals(Some(right), column)),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => {
+            let mut lhs = extract_column_literals(Some(left), column)?;
+            let rhs = extract_column_literals(Some(right), column)?;
+            lhs.extend(rhs);
+            Some(lhs)
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => {
+            if is_ident(left, column)
+                && let Expr::String(lit) = right.as_ref()
+            {
+                return Some(BTreeSet::from([lit.clone()]));
+            }
+            if is_ident(right, column)
+                && let Expr::String(lit) = left.as_ref()
+            {
+                return Some(BTreeSet::from([lit.clone()]));
+            }
+            None
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if is_ident(expr, column) && !list.is_empty() => {
+            let mut out = BTreeSet::new();
+            for item in list {
+                let Expr::String(lit) = item else {
+                    return None;
+                };
+                out.insert(lit.clone());
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// The projection of one row of an ungrouped statement.
+fn project(
+    row: &Map<String, Value>,
+    projection: &[SelectItem],
+    from: Option<&str>,
+    tables: &dyn TableProvider,
+    now_ns: i64,
+) -> Result<ProjectedRow, String> {
+    let mut obj = Map::new();
+    let mut cols = Vec::new();
+    for (idx, item) in projection.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard => append_wildcard(row, from, &mut obj, &mut cols),
+            SelectItem::Expr { expr, alias } => {
+                let name = alias.clone().unwrap_or_else(|| default_col_name(expr, idx));
+                let val = eval_scalar(expr, row, tables, now_ns)?;
+                cols.push(val.clone());
+                obj.insert(name, val);
+            }
+        }
+    }
+    let mut order_ctx = row.clone();
+    for (k, v) in &obj {
+        order_ctx.insert(k.clone(), v.clone());
+    }
+    Ok(ProjectedRow {
+        output: obj,
+        cols,
+        order_ctx,
+    })
+}
+
+/// Whether `name` (upper case) is an aggregate function.
+fn is_aggregate(name: &str) -> bool {
+    matches!(name, "COUNT" | "SUM" | "AVG" | "MIN" | "MAX")
+}
+
+/// Appends the aggregate calls of `expr` that [`eval_group`] reads from a group's accumulators,
+/// outermost first; an aggregate's arguments are evaluated per row, not collected.
+fn find_aggregate_exprs<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Call { name, .. } if is_aggregate(name) => out.push(expr),
+        Expr::Call { name, args, .. } if name == "COALESCE" => {
+            for arg in args {
+                find_aggregate_exprs(arg, out);
+            }
+        }
+        Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } | Expr::Unary { expr, .. } => {
+            find_aggregate_exprs(expr, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            find_aggregate_exprs(left, out);
+            find_aggregate_exprs(right, out);
+        }
+        _ => {}
+    }
+}
+
+/// One group of a grouped statement: its first row, which its unaggregated columns read, and the
+/// running state of each aggregate call of the projection, in [`find_aggregate_exprs`] order.
+struct Group {
+    first: Option<Map<String, Value>>,
+    accumulators: Vec<Accumulator>,
+}
+
+impl Group {
+    /// A group whose first row is `first` (none for the one group of an aggregate over no rows),
+    /// with an empty accumulator for each call of `aggregates`.
+    fn new(aggregates: &[&Expr], first: Option<Map<String, Value>>) -> Result<Self, String> {
+        Ok(Self {
+            first,
+            accumulators: aggregates
+                .iter()
+                .map(|call| Accumulator::new(call))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+/// The running state of one aggregate call over the rows of a group, as DataFusion's
+/// `Accumulator` folds the rows of a group one batch at a time.
+enum Accumulator {
+    Count(u64),
+    Sum { total: f64, count: u64 },
+    Avg { total: f64, count: u64 },
+    Min(Option<Value>),
+    Max(Option<Value>),
+}
+
+impl Accumulator {
+    /// The empty state of the aggregate call `call`.
+    fn new(call: &Expr) -> Result<Self, String> {
+        let Expr::Call {
             name,
             args,
             wildcard,
-        } => match name.as_str() {
-            "COUNT" => {
-                if *wildcard {
-                    Ok(json!(rows.len()))
-                } else if let Some(arg) = args.first() {
-                    let mut count = 0u64;
-                    for row in rows {
-                        if !eval_scalar(arg, row, snapshot, now_ns)?.is_null() {
-                            count += 1;
-                        }
-                    }
-                    Ok(json!(count))
-                } else {
-                    Err("COUNT requires an argument or `*`".to_owned())
+        } = call
+        else {
+            return Err("an aggregate is a function call".to_owned());
+        };
+        if args.is_empty() && !(*wildcard && name == "COUNT") {
+            return Err(match name.as_str() {
+                "COUNT" => "COUNT requires an argument or `*`".to_owned(),
+                other => format!("{other} requires one argument"),
+            });
+        }
+        Ok(match name.as_str() {
+            "COUNT" => Self::Count(0),
+            "SUM" => Self::Sum {
+                total: 0.0,
+                count: 0,
+            },
+            "AVG" => Self::Avg {
+                total: 0.0,
+                count: 0,
+            },
+            "MIN" => Self::Min(None),
+            "MAX" => Self::Max(None),
+            other => return Err(format!("`{other}` is not an aggregate")),
+        })
+    }
+
+    /// Folds `row` into the state of the call `call`.
+    fn update(
+        &mut self,
+        call: &Expr,
+        row: &Map<String, Value>,
+        tables: &dyn TableProvider,
+        now_ns: i64,
+    ) -> Result<(), String> {
+        let Expr::Call { args, wildcard, .. } = call else {
+            return Ok(());
+        };
+        let argument = |row| match args.first() {
+            Some(arg) => eval_scalar(arg, row, tables, now_ns),
+            None => Ok(Value::Null),
+        };
+        match self {
+            Self::Count(count) => {
+                if *wildcard || !argument(row)?.is_null() {
+                    *count += 1;
                 }
             }
-            "SUM" | "AVG" => {
-                let arg = args
-                    .first()
-                    .ok_or_else(|| format!("{name} requires one argument"))?;
-                let mut total = 0.0f64;
-                let mut count = 0u64;
-                for row in rows {
-                    if let Some(n) = as_f64(&eval_scalar(arg, row, snapshot, now_ns)?) {
-                        total += n;
-                        count += 1;
-                    }
-                }
-                if count == 0 {
-                    Ok(Value::Null)
-                } else if name == "SUM" {
-                    Ok(json!(total))
-                } else {
-                    Ok(json!(total / count as f64))
+            Self::Sum { total, count } | Self::Avg { total, count } => {
+                if let Some(n) = as_f64(&argument(row)?) {
+                    *total += n;
+                    *count += 1;
                 }
             }
-            "MIN" | "MAX" => {
-                let arg = args
-                    .first()
-                    .ok_or_else(|| format!("{name} requires one argument"))?;
-                let mut best: Option<Value> = None;
-                for row in rows {
-                    let val = eval_scalar(arg, row, snapshot, now_ns)?;
-                    if val.is_null() {
-                        continue;
-                    }
-                    let replace = match &best {
-                        None => true,
-                        Some(current) => {
-                            let ord = compare_values(&val, current);
-                            if name == "MIN" {
-                                ord == Ordering::Less
-                            } else {
-                                ord == Ordering::Greater
-                            }
-                        }
-                    };
-                    if replace {
-                        best = Some(val);
-                    }
+            // A minimum keeps a value that orders before it, a maximum one that orders after.
+            Self::Min(best) => {
+                let val = argument(row)?;
+                if !val.is_null()
+                    && best
+                        .as_ref()
+                        .is_none_or(|current| compare_values(&val, current) == Ordering::Less)
+                {
+                    *best = Some(val);
                 }
-                Ok(best.unwrap_or(Value::Null))
             }
+            Self::Max(best) => {
+                let val = argument(row)?;
+                if !val.is_null()
+                    && best
+                        .as_ref()
+                        .is_none_or(|current| compare_values(&val, current) == Ordering::Greater)
+                {
+                    *best = Some(val);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The aggregate's value over the rows folded so far.
+    fn value(&self) -> Value {
+        match self {
+            Self::Count(count) => json!(count),
+            Self::Sum { count: 0, .. } | Self::Avg { count: 0, .. } => Value::Null,
+            Self::Sum { total, .. } => json!(total),
+            Self::Avg { total, count } => json!(total / *count as f64),
+            Self::Min(best) | Self::Max(best) => best.clone().unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// Evaluates `expr` of a grouped projection over `group`: its aggregate calls read the group's
+/// accumulators, and what lies outside them reads the group's first row.
+fn eval_group(
+    expr: &Expr,
+    group: &Group,
+    aggregates: &[&Expr],
+    tables: &dyn TableProvider,
+    now_ns: i64,
+) -> Result<Value, String> {
+    let first_row = |expr: &Expr| match &group.first {
+        Some(first) => eval_scalar(expr, first, tables, now_ns),
+        None => Ok(Value::Null),
+    };
+    match expr {
+        Expr::Call { name, args, .. } => match name.as_str() {
+            name if is_aggregate(name) => Ok(aggregates
+                .iter()
+                .position(|call| std::ptr::eq(*call, expr))
+                .map_or(Value::Null, |index| group.accumulators[index].value())),
             "COALESCE" => {
                 for arg in args {
-                    let v = eval_group(arg, rows, snapshot, now_ns)?;
+                    let v = eval_group(arg, group, aggregates, tables, now_ns)?;
                     if !v.is_null() {
                         return Ok(v);
                     }
@@ -604,39 +855,33 @@ fn eval_group(
                 }
                 Ok(json!(now_ns))
             }
-            _ => match rows.first() {
-                Some(first) => eval_scalar(expr, first, snapshot, now_ns),
-                None => Ok(Value::Null),
-            },
+            _ => first_row(expr),
         },
         Expr::Cast { expr, target } => {
-            let v = eval_group(expr, rows, snapshot, now_ns)?;
+            let v = eval_group(expr, group, aggregates, tables, now_ns)?;
             apply_cast(v, target)
         }
         Expr::IsNull { expr, negated } => {
-            let is_null = eval_group(expr, rows, snapshot, now_ns)?.is_null();
+            let is_null = eval_group(expr, group, aggregates, tables, now_ns)?.is_null();
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::Binary { left, op, right } => {
-            let l = eval_group(left, rows, snapshot, now_ns)?;
-            let r = eval_group(right, rows, snapshot, now_ns)?;
+            let l = eval_group(left, group, aggregates, tables, now_ns)?;
+            let r = eval_group(right, group, aggregates, tables, now_ns)?;
             apply_binary(*op, &l, &r)
         }
         Expr::Unary { op, expr } => {
-            let v = eval_group(expr, rows, snapshot, now_ns)?;
+            let v = eval_group(expr, group, aggregates, tables, now_ns)?;
             apply_unary(*op, &v)
         }
-        _ => match rows.first() {
-            Some(first) => eval_scalar(expr, first, snapshot, now_ns),
-            None => Ok(Value::Null),
-        },
+        _ => first_row(expr),
     }
 }
 
 fn eval_scalar(
     expr: &Expr,
     row: &Map<String, Value>,
-    snapshot: &Snapshot,
+    tables: &dyn TableProvider,
     now_ns: i64,
 ) -> Result<Value, String> {
     match expr {
@@ -647,8 +892,8 @@ fn eval_scalar(
         Expr::String(s) => Ok(Value::String(s.clone())),
         Expr::Ident(name) => Ok(row.get(name).cloned().unwrap_or(Value::Null)),
         Expr::MapIndex { map, key } => {
-            let m = eval_scalar(map, row, snapshot, now_ns)?;
-            let k = eval_scalar(key, row, snapshot, now_ns)?;
+            let m = eval_scalar(map, row, tables, now_ns)?;
+            let k = eval_scalar(key, row, tables, now_ns)?;
             let Some(k_str) = k.as_str() else {
                 return Ok(Value::Null);
             };
@@ -658,16 +903,16 @@ fn eval_scalar(
             }
         }
         Expr::Unary { op, expr } => {
-            let v = eval_scalar(expr, row, snapshot, now_ns)?;
+            let v = eval_scalar(expr, row, tables, now_ns)?;
             apply_unary(*op, &v)
         }
         Expr::Binary { left, op, right } => {
-            let l = eval_scalar(left, row, snapshot, now_ns)?;
-            let r = eval_scalar(right, row, snapshot, now_ns)?;
+            let l = eval_scalar(left, row, tables, now_ns)?;
+            let r = eval_scalar(right, row, tables, now_ns)?;
             apply_binary(*op, &l, &r)
         }
         Expr::IsNull { expr, negated } => {
-            let is_null = eval_scalar(expr, row, snapshot, now_ns)?.is_null();
+            let is_null = eval_scalar(expr, row, tables, now_ns)?.is_null();
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::InList {
@@ -675,10 +920,10 @@ fn eval_scalar(
             list,
             negated,
         } => {
-            let target = eval_scalar(expr, row, snapshot, now_ns)?;
+            let target = eval_scalar(expr, row, tables, now_ns)?;
             let mut found = false;
             for item in list {
-                let candidate = eval_scalar(item, row, snapshot, now_ns)?;
+                let candidate = eval_scalar(item, row, tables, now_ns)?;
                 if values_equal(&target, &candidate) {
                     found = true;
                     break;
@@ -687,7 +932,7 @@ fn eval_scalar(
             Ok(Value::Bool(if *negated { !found } else { found }))
         }
         Expr::Cast { expr, target } => {
-            let v = eval_scalar(expr, row, snapshot, now_ns)?;
+            let v = eval_scalar(expr, row, tables, now_ns)?;
             apply_cast(v, target)
         }
         Expr::Call { name, args, .. } => match name.as_str() {
@@ -701,8 +946,8 @@ fn eval_scalar(
                 if args.len() != 2 {
                     return Err("DATE_TRUNC requires two arguments: (unit, timestamp)".to_owned());
                 }
-                let unit_val = eval_scalar(&args[0], row, snapshot, now_ns)?;
-                let ts_val = eval_scalar(&args[1], row, snapshot, now_ns)?;
+                let unit_val = eval_scalar(&args[0], row, tables, now_ns)?;
+                let ts_val = eval_scalar(&args[1], row, tables, now_ns)?;
                 let Some(unit) = unit_val.as_str() else {
                     return Ok(Value::Null);
                 };
@@ -724,7 +969,7 @@ fn eval_scalar(
             "LOWER" => {
                 let v = args
                     .first()
-                    .map(|a| eval_scalar(a, row, snapshot, now_ns))
+                    .map(|a| eval_scalar(a, row, tables, now_ns))
                     .transpose()?
                     .unwrap_or(Value::Null);
                 Ok(v.as_str()
@@ -733,7 +978,7 @@ fn eval_scalar(
             "UPPER" => {
                 let v = args
                     .first()
-                    .map(|a| eval_scalar(a, row, snapshot, now_ns))
+                    .map(|a| eval_scalar(a, row, tables, now_ns))
                     .transpose()?
                     .unwrap_or(Value::Null);
                 Ok(v.as_str()
@@ -741,7 +986,7 @@ fn eval_scalar(
             }
             "COALESCE" => {
                 for arg in args {
-                    let v = eval_scalar(arg, row, snapshot, now_ns)?;
+                    let v = eval_scalar(arg, row, tables, now_ns)?;
                     if !v.is_null() {
                         return Ok(v);
                     }
@@ -750,7 +995,7 @@ fn eval_scalar(
             }
             other => Err(format!("unsupported SQL function `{other}`")),
         },
-        Expr::ScalarSubquery(sub) => eval_scalar_subquery(sub, snapshot, now_ns),
+        Expr::ScalarSubquery(sub) => eval_scalar_subquery(sub, tables, now_ns),
     }
 }
 

@@ -3283,6 +3283,7 @@ mod tests {
                 stats_json: b"[]".to_vec(),
                 events_json: b"[]".to_vec(),
                 generation_config: engine.generation_config().to_vec(),
+                fetch_stats: None,
             },
         )
         .expect("instantiate HandlerHost");
