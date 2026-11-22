@@ -2393,6 +2393,8 @@ fn is_admin_target(path: &str) -> bool {
     path == "/admin" || path.starts_with("/admin/")
 }
 
+/// Which events an `/admin/query` statement reads ([`events_read`]).
+#[derive(Debug, PartialEq, Eq)]
 enum AdminEventFetch {
     Skip,
     Kinds(Vec<String>),
@@ -2517,8 +2519,12 @@ fn admin_query_statement(input: &[u8]) -> Option<String> {
 }
 
 /// Which `events` rows the lowercased statement `lower` reads: none when it does not name the
-/// table, and one non-span kind (`kind = 'revision'`, `kind = 'log'`) when it filters to it alone,
-/// so it fetches no distributed spans and hands the WASM SQL evaluator no unrelated rows.
+/// table, and the kinds its `kind` predicates state (`kind = 'log'`, `kind IN ('revision',
+/// 'log')`) when every read of `events` has one, so it fetches distributed spans only when it reads
+/// `span` events and hands the WASM SQL evaluator no unrelated rows: the predicates are pushed
+/// down to the events the daemon hands over. A statement the pushdown cannot prove restricted (a
+/// disjunction, a negation, a read of `events` without a kind predicate of its own, an unknown
+/// kind) is handed every event.
 fn events_read(lower: &str) -> AdminEventFetch {
     if !lower.contains("events") {
         return AdminEventFetch::Skip;
@@ -2528,15 +2534,61 @@ fn events_read(lower: &str) -> AdminEventFetch {
         || lower.contains("not ")
         || compact.contains("!=")
         || compact.contains("<>");
-    if !has_negation_or_or && !lower.contains("span") {
-        if compact.contains("kind='revision'") {
-            return AdminEventFetch::Kinds(vec!["revision".to_owned()]);
+    if has_negation_or_or {
+        return AdminEventFetch::All;
+    }
+
+    // The union of the kinds holds every row the statement reads only when each read of `events`
+    // has a kind predicate of its own.
+    let reads = compact.matches("fromevents").count() + compact.matches("joinevents").count();
+    let mut predicates = 0;
+    let mut kinds: Vec<String> = Vec::new();
+    let mut rest = lower;
+    while let Some(at) = rest.find("kind") {
+        // The `kind` column, not a part of another name or a quoted key (`labels['kind']`).
+        let column = !rest[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '"' | '['));
+        rest = &rest[at + "kind".len()..];
+        if !column {
+            continue;
         }
-        if compact.contains("kind='log'") {
-            return AdminEventFetch::Kinds(vec!["log".to_owned()]);
+        let after: String = rest.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let quoted = |literal: &str| {
+            literal
+                .strip_prefix('\'')
+                .and_then(|literal| literal.strip_suffix('\''))
+                .map(str::to_owned)
+        };
+        let literals = if let Some(value) = after.strip_prefix('=') {
+            value
+                .strip_prefix('\'')
+                .and_then(|value| value.split_once('\''))
+                .map(|(kind, _)| vec![kind.to_owned()])
+        } else if let Some(list) = after.strip_prefix("in(") {
+            list.split_once(')')
+                .and_then(|(items, _)| items.split(',').map(quoted).collect::<Option<Vec<_>>>())
+        } else {
+            continue;
+        };
+        let Some(literals) = literals else {
+            return AdminEventFetch::All;
+        };
+        predicates += 1;
+        for kind in literals {
+            if kind.parse::<Kind>().is_err() {
+                return AdminEventFetch::All;
+            }
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
         }
     }
-    AdminEventFetch::All
+    if predicates == 0 || predicates != reads {
+        return AdminEventFetch::All;
+    }
+    AdminEventFetch::Kinds(kinds)
 }
 
 fn is_metrics_target(path: &str) -> bool {
@@ -3242,6 +3294,58 @@ mod tests {
         assert_eq!(*service::lock(&resumed), vec![id]);
         assert!(streams.spawn(id, true, |_pause, _guard| async {}));
         shutdown.cancel();
+    }
+
+    /// The event kinds a statement's `kind` predicates state reach the events the daemon hands
+    /// the query package (predicate pushdown), whether as `=` or `IN`, in the query string or a
+    /// form-encoded body; a statement they cannot be proven to restrict is handed every event.
+    #[test]
+    fn kind_predicates_push_down_to_the_events_read() {
+        let get = |sql: &str| {
+            let encoded: String = sql
+                .bytes()
+                .map(|byte| match byte {
+                    b' ' => "%20".to_owned(),
+                    b'\'' => "%27".to_owned(),
+                    byte => (byte as char).to_string(),
+                })
+                .collect();
+            admin_reads(
+                format!("GET /admin/query?q={encoded} HTTP/1.1\r\nhost: admin\r\n\r\n").as_bytes(),
+            )
+            .events
+        };
+        let kinds = |kinds: &[&str]| {
+            AdminEventFetch::Kinds(kinds.iter().map(|kind| (*kind).to_owned()).collect())
+        };
+
+        assert_eq!(
+            get("SELECT * FROM events WHERE kind = 'log'"),
+            kinds(&["log"])
+        );
+        assert_eq!(
+            get("SELECT * FROM events WHERE kind IN ('revision', 'log') ORDER BY 1"),
+            kinds(&["revision", "log"])
+        );
+        assert_eq!(
+            admin_reads(
+                b"POST /admin/query HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded\r\n\r\nq=SELECT+*+FROM+events+WHERE+kind+IN+(%27span%27)"
+            )
+            .events,
+            kinds(&["span"])
+        );
+        assert_eq!(get("SELECT name FROM stats"), AdminEventFetch::Skip);
+
+        // A disjunction, a read of `events` without a predicate of its own, a key named `kind`
+        // and an unknown kind are each handed every event.
+        for sql in [
+            "SELECT * FROM events WHERE kind = 'log' OR kind = 'span'",
+            "SELECT * FROM events WHERE kind = 'log' AND time > (SELECT max(time) FROM events)",
+            "SELECT * FROM events WHERE labels['kind'] = 'log'",
+            "SELECT * FROM events WHERE kind IN ('log', 'other')",
+        ] {
+            assert_eq!(get(sql), AdminEventFetch::All, "{sql}");
+        }
     }
 
     /// Two responses of one connection (a pipelined request's after another's) are two
