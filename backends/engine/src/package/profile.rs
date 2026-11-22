@@ -274,7 +274,7 @@ fn loaded(
         &[],
         "safetensors",
         &proto::config::Quantization::default(),
-        split.draft_tokens,
+        (split.draft_tokens, &[]),
     )
 }
 

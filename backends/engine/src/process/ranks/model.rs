@@ -475,6 +475,13 @@ impl ModelRunner {
         } else {
             crate::package::loader(&opened, weights)?
         };
+        // The rates the model's verifications accept its drafts by, one a depth of the drafts it
+        // loads for: the rule of the configuration this rank is aimed at.
+        let acceptance_rates = proto::config::SpeculativeConfig {
+            num_draft_tokens: drafts,
+            ..self.engine_config().speculative.clone()
+        }
+        .synthetic_conditional_rates();
         Ok(crate::package::load_with_format(
             (&built, module.as_ref()),
             &architecture,
@@ -487,7 +494,7 @@ impl ModelRunner {
             &crate::probes::module_functions(builtins, package),
             load_format,
             &self.engine_config().model.quantization,
-            drafts,
+            (drafts, &acceptance_rates),
         )?)
     }
 
