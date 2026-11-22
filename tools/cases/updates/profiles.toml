@@ -5,7 +5,7 @@ root = "../../.."
 [servers.base]
 host = "127.0.0.1"
 port = 18797
-ready_fd = true
+ready_path = "/health"
 command = ["target/release/evoserve", "serve", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
 
 [servers.base.environment]
@@ -21,7 +21,7 @@ CARGO_BUILD_JOBS = "16"
 [servers.kernel]
 host = "127.0.0.1"
 port = 18797
-ready_fd = true
+ready_path = "/health"
 command = ["target/release/evoserve", "serve", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
 
 [servers.kernel.environment]

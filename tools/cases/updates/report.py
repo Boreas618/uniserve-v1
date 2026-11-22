@@ -225,6 +225,14 @@ def cycle_span(cycle: dict[str, Any]) -> tuple[int, int]:
     return int(cycle["issued"]), max(ends)
 
 
+def reference_spans(cycle: dict[str, Any]) -> dict[str, list[list[int]]]:
+    """The spans of the cycle's reference window: `cycle.py` reads them with
+    the switch's, from before the first command to the switch's end.
+    """  # noqa: D205
+    switch = cycle.get("switch") or {}
+    return switch.get("spans") or {}
+
+
 def measure_cycles(
     cycles: list[dict[str, Any]], arrivals: list[int]
 ) -> list[dict[str, Any]]:
@@ -236,7 +244,7 @@ def measure_cycles(
             "harness_error": cycle.get("harness_error"),
         }
         issued = int(cycle["issued"]) if cycle.get("issued") else None
-        reference_launches = launches(cycle.get("reference_spans") or {})
+        reference_launches = launches(reference_spans(cycle))
         for side in SIDES:
             window = window_of(cycle, side)
             if window is None or issued is None:
@@ -288,7 +296,7 @@ def steady_gaps(
     ]
     engine: list[float] = []
     for cycle in cycles:
-        merged_launches = launches(cycle.get("reference_spans") or {})
+        merged_launches = launches(reference_spans(cycle))
         engine += [
             (start - end) / 1e6
             for (_, end), (start, _) in zip(
