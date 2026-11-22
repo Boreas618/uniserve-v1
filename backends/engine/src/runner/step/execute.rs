@@ -626,7 +626,7 @@ impl Forward for StepRunner {
                 .as_ref()
                 .map(|_| self.scores(logits))
                 .transpose()?,
-            drafts: successors
+            successors: successors
                 .as_ref()
                 .map(|successors| -> Result<[Tensor; 3]> {
                     Ok([
@@ -666,7 +666,7 @@ impl Forward for StepRunner {
 
         // Each logits row's scores are its committed token's: the token after it in its row
         // where that is what its function committed, else its chosen token's.
-        let scores = match (record.scores, record.drafts) {
+        let scores = match (record.scores, record.successors) {
             (Some(scores), Some([successors, logprobs, ranks])) => {
                 let stands = chosen.eq(&successors)?;
                 let mut outputs = scores.into_outputs();
