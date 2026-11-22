@@ -1395,9 +1395,8 @@ fn range_contains(ranges: &Vec<(ConnId, ConnId)>, id: ConnId) -> (res: Result<us
     Err(lo)
 }
 
-#[verifier::spinoff_prover]
-#[verifier::rlimit(25)]
-proof fn lemma_range_merge_both(
+/// Merging ranges `ins - 1` and `ins` across `id` keeps the range set well formed.
+proof fn lemma_range_merge_both_wf(
     old_r: Seq<(ConnId, ConnId)>,
     new_r: Seq<(ConnId, ConnId)>,
     ins: int,
@@ -1411,11 +1410,8 @@ proof fn lemma_range_merge_both(
         new_r =~= old_r.update(ins - 1, (old_r[ins - 1].0, old_r[ins].1)).remove(ins),
     ensures
         ranges_wf(new_r),
-        forall|x: ConnId|
-            #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id),
 {
     reveal(ranges_wf);
-    reveal(ranges_contains);
     assert(new_r.len() == old_r.len() - 1);
     assert forall|i: int| 0 <= i < new_r.len() implies
         (#[trigger] new_r[i]).0 <= new_r[i].1
@@ -1447,6 +1443,31 @@ proof fn lemma_range_merge_both(
             assert(new_r[i + 1] == old_r[i + 2]);
         }
     };
+}
+
+/// Merging ranges `ins - 1` and `ins` across `id` adds exactly `id` to the covered identities.
+///
+/// Only the two merged ranges need to be non-empty, so `ranges_wf` is not in this query: with it
+/// unfolded, its gap conjunct (triggered by `r[i]`, mentioning `r[i + 1]`) chains along every
+/// indexed term of the membership proof.
+proof fn lemma_range_merge_both_contains(
+    old_r: Seq<(ConnId, ConnId)>,
+    new_r: Seq<(ConnId, ConnId)>,
+    ins: int,
+    id: ConnId,
+)
+    requires
+        0 < ins < old_r.len(),
+        (old_r[ins - 1].1 as int) + 1 == id as int,
+        (id as int) + 1 == old_r[ins].0 as int,
+        new_r =~= old_r.update(ins - 1, (old_r[ins - 1].0, old_r[ins].1)).remove(ins),
+        old_r[ins - 1].0 <= old_r[ins - 1].1,
+        old_r[ins].0 <= old_r[ins].1,
+    ensures
+        forall|x: ConnId|
+            #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id),
+{
+    reveal(ranges_contains);
     assert forall|x: ConnId|
         #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id)
     by {
@@ -1477,6 +1498,32 @@ proof fn lemma_range_merge_both(
             }
         }
     };
+}
+
+/// Merging ranges `ins - 1` and `ins` across `id`: the well-formedness and the membership are
+/// proved by their own lemmas.
+proof fn lemma_range_merge_both(
+    old_r: Seq<(ConnId, ConnId)>,
+    new_r: Seq<(ConnId, ConnId)>,
+    ins: int,
+    id: ConnId,
+)
+    requires
+        ranges_wf(old_r),
+        0 < ins < old_r.len(),
+        (old_r[ins - 1].1 as int) + 1 == id as int,
+        (id as int) + 1 == old_r[ins].0 as int,
+        new_r =~= old_r.update(ins - 1, (old_r[ins - 1].0, old_r[ins].1)).remove(ins),
+    ensures
+        ranges_wf(new_r),
+        forall|x: ConnId|
+            #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id),
+{
+    lemma_range_merge_both_wf(old_r, new_r, ins, id);
+    assert(old_r[ins - 1].0 <= old_r[ins - 1].1 && old_r[ins].0 <= old_r[ins].1) by {
+        reveal(ranges_wf);
+    };
+    lemma_range_merge_both_contains(old_r, new_r, ins, id);
 }
 
 proof fn lemma_range_merge_left(
