@@ -284,8 +284,7 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
         4,
         2,
         vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-        vec![8],
-        8,
+        1,
     );
     ctx.take(CtxInput::AddRequest {
         home: 0,
@@ -296,6 +295,11 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
         request: 0,
         bound: 2,
     });
+    // A step runs only over positions the buffer pool placed: through the `top` it was asked.
+    ctx.take(CtxInput::Placed {
+        request: 0,
+        through: 2,
+    });
     ctx.take(CtxInput::Forward {
         request: 0,
         tokens: vec![],
@@ -305,15 +309,23 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
         snapshots: vec![],
     });
     while ctx.next().is_some() {}
-    // Start an uncommitted step and inject a fault.
+    // Start an uncommitted step, run it on the device, and inject a fault.
     ctx.take(CtxInput::Pick {
         request: 0,
         bound: 2,
     });
+    ctx.take(CtxInput::Placed {
+        request: 0,
+        through: 4,
+    });
+    ctx.take(CtxInput::Forward {
+        request: 0,
+        tokens: vec![5],
+    });
     ctx.take(CtxInput::Fault);
     let mut recovered = false;
     while let Some(out) = ctx.next() {
-        if matches!(out, CtxOutput::FaultRecovered {.. }) {
+        if matches!(out, CtxOutput::FaultRecovered { .. }) {
             recovered = true;
         }
     }

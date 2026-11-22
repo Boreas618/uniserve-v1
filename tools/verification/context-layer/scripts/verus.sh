@@ -16,13 +16,16 @@ LOG="$LOGS/verus-contexts.log"
     --triggers-mode silent \
     --num-threads "${VERUS_THREADS:-8}" \
     --verify-module contexts::types \
+    --verify-module contexts::keys \
     --verify-module contexts::spec \
-    --verify-module contexts::ops_basic \
-    --verify-module contexts::ops_step \
-    --verify-module contexts::ops_fault_move \
-    --verify-module contexts::ops_commit \
+    --verify-module contexts::safety \
     --verify-module contexts::machine \
-    --verify-module contexts::proofs \
+    --verify-module contexts::ops_basic \
+    --verify-module contexts::ops_admit \
+    --verify-module contexts::ops_reserve \
+    --verify-module contexts::ops_forward \
+    --verify-module contexts::ops_commit \
+    --verify-module contexts::ops_fault_move \
     "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 

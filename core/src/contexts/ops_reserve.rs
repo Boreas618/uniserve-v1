@@ -1,0 +1,1954 @@
+//! Reservations: `Pick`, `Placed`, `Short`, `Withdraw`.
+//!
+//! `pick` queues a step of a running request and reserves its positions: the `bound` positions
+//! past `Upper(r)` and, in each appended context, the context's `ahead` past them. Every empty
+//! cell of a block holding one of those positions becomes private; the buffer pool is asked to
+//! place their pages (`Output::Picked`). `placed` records the pool's answer for the oldest
+//! reservation it was asked to place. `short` (the pool could not place what it was asked) and
+//! `withdraw` (the schedule takes the newest step back) drop steps that have not run and release
+//! every private block past the reservation of the steps that stay.
+//!
+//! Each operation touches only the cells it can change: `pick` the blocks from the one holding
+//! `Upper(r)` to the end of the new reservation, `short`/`withdraw` the blocks from the one
+//! holding the new reservation end to the end of the old one.
+
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use super::keys::spec_block_digest;
+use super::ops_basic::vacant_request;
+#[cfg(verus_keep_ghost)]
+use super::safety::*;
+#[cfg(verus_keep_ghost)]
+use super::spec::*;
+use super::types::*;
+
+verus! {
+
+// ---------------------------------------------------------------------------
+// The invariant, one request at a time
+// ---------------------------------------------------------------------------
+
+/// `Contexts::req_inv` for one request `req` of `s`.
+spec fn req_body(s: Contexts, req: Request) -> bool {
+    let b = s.block_size as int;
+    &&& (req.state == RequestState::Waiting || req.state == RequestState::Running)
+        ==> req.rec@.len() < s.max_len as int
+    &&& req.state != RequestState::Running ==> {
+        &&& req.n == 0
+        &&& req.steps@.len() == 0
+        &&& spec_cells_released(req, s.block_size as nat)
+    }
+    &&& req.state == RequestState::Running ==> {
+        &&& (req.n as int) < req.rec@.len()
+        &&& (req.n as int) < s.max_len as int
+        &&& req.steps@.len() <= s.max_in_flight as nat
+        &&& spec_upper(req) <= s.max_len as int
+        &&& forall|c: int| 0 <= c < s.decls@.len() ==> {
+            let d = #[trigger] s.decls@[c];
+            &&& d.kind == Kind::Append ==> !req.live@[c] && req.lval@[c].is_none()
+            &&& d.kind == Kind::Overwrite ==> req.live@[c] && req.lval@[c].is_some()
+        }
+        &&& forall|c: int, k: int| 0 <= c < s.decls@.len() && 0 <= k < s.num_indices as int ==>
+            match #[trigger] req.tab@[c]@[k] {
+                Cell::Empty => true,
+                Cell::Own => s.decls@[c].kind == Kind::Append
+                    && k * b < spec_upper_c(req, s.decls@[c].ahead as nat)
+                    && (k + 1) * b > req.n as int,
+                Cell::Shared(d) => s.has(req.group as int, d)
+                    && (s.decls@[c].kind == Kind::Append ==> {
+                        &&& (k + 1) * b <= req.n as int
+                        &&& s.decls@[c].window == 0
+                            || (k + 1) * b + (s.decls@[c].window as int) > req.n as int
+                    }),
+            }
+        &&& forall|c: int, k: int| 0 <= c < s.decls@.len() && 0 <= k < s.num_indices as int
+            && #[trigger] req.tab@[c]@[k] != Cell::Own ==> req.pval@[c][k] =~= blank_val(s.block_size as nat)
+    }
+}
+
+/// What `Contexts::step_inv` states of step `j` of the running request `req` of `s`.
+spec fn step_entry(s: Contexts, req: Request, j: int) -> bool {
+    let st = req.steps@[j];
+    let prev_rec = spec_prev_record(req, j);
+    &&& 1 <= st.bound <= s.max_bound
+    &&& st.forwarded ==> st.placed
+    &&& !st.forwarded ==> st.out@.len() == 0
+    &&& st.forwarded ==> {
+        &&& st.base as int == spec_prev_n(req, j)
+        &&& st.top as int == st.base as int + st.bound as int
+        &&& st.base < st.committed_pos
+        &&& st.committed_pos <= st.top
+        &&& st.inputs@.len() == st.top as int + 1
+        &&& st.record@ =~= prev_rec + st.out@
+        &&& (st.committed_pos as int) < st.record@.len()
+        &&& st.record@.subrange(0, st.committed_pos as int) =~= st.inputs@.subrange(0, st.committed_pos as int)
+    }
+}
+
+/// `Contexts::step_inv` for one running request `req` of `s`.
+spec fn step_body(s: Contexts, req: Request) -> bool {
+    let b = s.block_size as int;
+    &&& forall|c: int, k: int|
+        0 <= c < s.decls@.len()
+        && s.decls@[c].kind == Kind::Append
+        && 0 <= k < s.num_indices as int
+        && step_index(k, req.n as int, spec_upper_c(req, s.decls@[c].ahead as nat), b) ==>
+        #[trigger] req.tab@[c]@[k] == Cell::Own
+    &&& forall|i: int, j: int|
+        0 <= j < i < req.steps@.len() && req.steps@[i].forwarded ==> req.steps@[j].forwarded
+    &&& forall|i: int, j: int|
+        0 <= j < i < req.steps@.len() && req.steps@[i].placed ==> req.steps@[j].placed
+    &&& forall|j: int| #![trigger req.steps@[j]] 0 <= j < req.steps@.len() ==> step_entry(s, req, j)
+}
+
+/// `Contexts::content_inv` for one running request `req` of `s`.
+spec fn content_body(s: Contexts, req: Request) -> bool {
+    let dn = spec_dev_n(req);
+    let drec = spec_dev_rec(req);
+    let b = s.block_size as int;
+    &&& forall|c: int, i: int|
+        0 <= c < s.decls@.len()
+        && s.decls@[c].kind == Kind::Append
+        && 0 <= i < dn
+        && #[trigger] req.tab@[c]@[block_of(i, b)] == Cell::Own ==>
+        req.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+            s.ver as nat,
+            c as nat,
+            s.decls@[c].by_content,
+            s.decls@[c].after as nat,
+            drec,
+            i,
+        ))
+    &&& forall|c: int, k: int|
+        0 <= c < s.decls@.len()
+        && s.decls@[c].kind == Kind::Append
+        && 0 <= k < s.num_indices as int ==>
+        match #[trigger] req.tab@[c]@[k] {
+            Cell::Shared(d) => d.0@ == spec_block_digest(
+                s.ver as nat,
+                c as nat,
+                s.decls@[c].by_content,
+                s.decls@[c].after as nat,
+                req.rec@,
+                k,
+                s.block_size as nat,
+            ),
+            _ => true,
+        }
+    &&& forall|c: int|
+        0 <= c < s.decls@.len() && s.decls@[c].kind == Kind::Overwrite ==>
+        #[trigger] req.lval@[c] == Some(state_at(s.ver as nat, c as nat, drec, dn))
+}
+
+/// `Contexts::retained_inv` for one running request `req` of `s`.
+spec fn retained_body(s: Contexts, req: Request) -> bool {
+    forall|c: int, i: int|
+        0 <= c < s.decls@.len()
+        && s.decls@[c].kind == Kind::Append
+        && 0 <= i < req.n as int
+        && reads_pos(s.decls@[c].window as nat, req.n as nat, i as nat) ==>
+        #[trigger] req.tab@[c]@[block_of(i, s.block_size as int)] != Cell::Empty
+}
+
+proof fn lemma_req_inv(s: Contexts)
+    ensures
+        s.req_inv() <==> forall|r: int| 0 <= r < s.reqs@.len() ==> req_body(s, #[trigger] s.reqs@[r]),
+{
+}
+
+proof fn lemma_step_inv(s: Contexts)
+    ensures
+        s.step_inv() <==> forall|r: int|
+            0 <= r < s.reqs@.len() && (#[trigger] s.reqs@[r]).state == RequestState::Running ==>
+            step_body(s, s.reqs@[r]),
+{
+    reveal(Contexts::step_inv);
+}
+
+proof fn lemma_content_inv(s: Contexts)
+    ensures
+        s.content_inv() <==> forall|r: int|
+            0 <= r < s.reqs@.len() && (#[trigger] s.reqs@[r]).state == RequestState::Running ==>
+            content_body(s, s.reqs@[r]),
+{
+    reveal(Contexts::content_inv);
+}
+
+proof fn lemma_retained_inv(s: Contexts)
+    ensures
+        s.retained_inv() <==> forall|r: int|
+            0 <= r < s.reqs@.len() && (#[trigger] s.reqs@[r]).state == RequestState::Running ==>
+            retained_body(s, s.reqs@[r]),
+{
+    reveal(Contexts::retained_inv);
+}
+
+/// `post` differs from `pre` in running request `r` alone (the frame every reservation keeps).
+spec fn reserve_frame(pre: Contexts, post: Contexts, r: int) -> bool {
+    &&& spec_same_config(pre, post)
+    &&& post.ver == pre.ver
+    &&& post.ever@ == pre.ever@
+    &&& spec_shared_same(pre, post)
+    &&& 0 <= r < pre.reqs@.len()
+    &&& spec_others_same(pre, post, r)
+    &&& pre.reqs@[r].state == RequestState::Running
+}
+
+/// The invariant holds of `post` when it differs from `pre` in running request `r` alone, which
+/// keeps running at its committed positions with its record, in the layer's shape, and satisfies
+/// its part of every invariant. Such a transition also satisfies C7 (`HandoffKeeps`), C8
+/// (`FaultKeeps`) and C11 (`Recorded`).
+proof fn lemma_reserve_frame(pre: Contexts, post: Contexts, r: int)
+    requires
+        pre.state_wf(),
+        reserve_frame(pre, post, r),
+        post.reqs@[r].state == RequestState::Running,
+        post.reqs@[r].n == pre.reqs@[r].n,
+        spec_same_record(post.reqs@[r], pre.reqs@[r]),
+        spec_req_shape(post.reqs@[r], pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat),
+        req_body(post, post.reqs@[r]),
+        step_body(post, post.reqs@[r]),
+        content_body(post, post.reqs@[r]),
+        retained_body(post, post.reqs@[r]),
+    ensures
+        post.state_wf(),
+        spec_handoff_keeps(pre, post),
+        spec_fault_keeps(pre, post),
+        spec_recorded(pre, post),
+{
+    lemma_shared_same_views(pre, post);
+    lemma_req_inv(pre);
+    lemma_step_inv(pre);
+    lemma_content_inv(pre);
+    lemma_retained_inv(pre);
+    lemma_req_inv(post);
+    lemma_step_inv(post);
+    lemma_content_inv(post);
+    lemma_retained_inv(post);
+
+    assert forall|c: int| 0 <= c < post.decls@.len() implies post.decl_ok(#[trigger] post.decls@[c]) by {
+        assert(pre.decl_ok(pre.decls@[c]));
+    };
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() implies {
+        let req = #[trigger] post.reqs@[rr];
+        &&& (req.group as int) < post.shared@.len()
+        &&& spec_req_shape(req, post.decls@.len() as int, post.num_indices as int, post.block_size as nat)
+        &&& req.state != RequestState::Free ==> {
+            &&& req.rec@.len() >= 1
+            &&& spec_chain_ok(req, post.block_size as nat)
+        }
+    } by {
+        assert(pre.reqs@[rr] == pre.reqs@[rr]);
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        }
+    };
+    assert(post.config_wf());
+    lemma_shared_inv_same(pre, post);
+
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() implies req_body(post, #[trigger] post.reqs@[rr]) by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+            assert(req_body(pre, pre.reqs@[rr]));
+        }
+    };
+    assert forall|rr: int|
+        0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies
+        step_body(post, post.reqs@[rr])
+    by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+            assert(step_body(pre, pre.reqs@[rr]));
+        }
+    };
+    assert forall|rr: int|
+        0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies
+        content_body(post, post.reqs@[rr])
+    by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+            assert(content_body(pre, pre.reqs@[rr]));
+        }
+    };
+    assert forall|rr: int|
+        0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies
+        retained_body(post, post.reqs@[rr])
+    by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+            assert(retained_body(pre, pre.reqs@[rr]));
+        }
+    };
+
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len() implies {
+        &&& post.reqs@[rr].state == (#[trigger] pre.reqs@[rr]).state
+        &&& post.reqs@[rr].n == pre.reqs@[rr].n
+        &&& post.reqs@[rr].group == pre.reqs@[rr].group
+        &&& post.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+    } by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        }
+    };
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
+        && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
+        && post.reqs@[rr].state != RequestState::Free implies {
+        &&& post.reqs@[rr].rec@.len() >= pre.reqs@[rr].rec@.len()
+        &&& post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@
+    } by {
+        assert(post.reqs@[rr].rec@ == pre.reqs@[rr].rec@);
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic of blocks and steps
+// ---------------------------------------------------------------------------
+
+/// Block `n / b` starts at or before position `n`.
+proof fn lemma_floor(n: int, b: int)
+    requires
+        b >= 1,
+        n >= 0,
+    ensures
+        0 <= n / b,
+        (n / b) * b <= n,
+{
+    assert(n == (n / b) * b + n % b && 0 <= n % b && 0 <= n / b) by (nonlinear_arith)
+        requires
+            b >= 1,
+            n >= 0,
+    ;
+}
+
+/// A block before block `n / b` ends at or before position `n`.
+proof fn lemma_before(k: int, n: int, b: int)
+    requires
+        b >= 1,
+        n >= 0,
+        0 <= k < n / b,
+    ensures
+        (k + 1) * b <= n,
+        k * b < n,
+{
+    lemma_floor(n, b);
+    assert((k + 1) * b <= (n / b) * b) by (nonlinear_arith)
+        requires
+            b >= 1,
+            k + 1 <= n / b,
+    ;
+    assert(k * b < (k + 1) * b) by (nonlinear_arith)
+        requires
+            b >= 1,
+    ;
+}
+
+/// Block `k2` starts no earlier than block `k`.
+proof fn lemma_mul_le(k: int, k2: int, b: int)
+    requires
+        0 <= k <= k2,
+        b >= 0,
+    ensures
+        k * b <= k2 * b,
+{
+    assert(k * b <= k2 * b) by (nonlinear_arith)
+        requires
+            0 <= k <= k2,
+            b >= 0,
+    ;
+}
+
+/// The number of steps that ran is at most the number of steps.
+proof fn lemma_ran_count_le(steps: Seq<Step>)
+    ensures
+        spec_ran_count(steps) <= steps.len(),
+    decreases steps.len(),
+{
+    if steps.len() > 0 {
+        lemma_ran_count_le(steps.drop_last());
+    }
+}
+
+/// The number of steps that ran depends only on which steps ran.
+proof fn lemma_ran_count_same(s1: Seq<Step>, s2: Seq<Step>)
+    requires
+        s1.len() == s2.len(),
+        forall|j: int| 0 <= j < s1.len() ==> s1[j].forwarded == s2[j].forwarded,
+    ensures
+        spec_ran_count(s1) == spec_ran_count(s2),
+    decreases s1.len(),
+{
+    if s1.len() > 0 {
+        let d1 = s1.drop_last();
+        let d2 = s2.drop_last();
+        assert forall|j: int| 0 <= j < d1.len() implies d1[j].forwarded == d2[j].forwarded by {
+            assert(d1[j] == s1[j] && d2[j] == s2[j]);
+        };
+        lemma_ran_count_same(d1, d2);
+        assert(s1.last().forwarded == s2.last().forwarded);
+    }
+}
+
+/// Dropping steps that have not run leaves the steps that ran.
+proof fn lemma_ran_count_trim(steps: Seq<Step>, keep: int)
+    requires
+        0 <= keep <= steps.len(),
+        forall|j: int| keep <= j < steps.len() ==> !(#[trigger] steps[j]).forwarded,
+    ensures
+        spec_ran_count(steps.subrange(0, keep)) == spec_ran_count(steps),
+    decreases steps.len(),
+{
+    if keep < steps.len() {
+        let d = steps.drop_last();
+        assert(!steps.last().forwarded);
+        assert(d.subrange(0, keep) =~= steps.subrange(0, keep));
+        assert forall|j: int| keep <= j < d.len() implies !(#[trigger] d[j]).forwarded by {
+            assert(d[j] == steps[j]);
+        };
+        lemma_ran_count_trim(d, keep);
+    } else {
+        assert(steps.subrange(0, keep) =~= steps);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pick
+// ---------------------------------------------------------------------------
+
+/// Cell `cell` of block `k` once every empty block holding one of the positions `from .. reach`
+/// is private.
+spec fn reserve_at(cell: Cell, k: int, b: int, from: int, reach: int) -> Cell {
+    if cell == Cell::Empty && step_index(k, from, reach, b) {
+        Cell::Own
+    } else {
+        cell
+    }
+}
+
+/// Cell `cell` of block `k` of a context declared `d` once a step's positions `from .. top` are
+/// reserved (in an appended context through its `ahead` past them).
+spec fn reserved_cell(d: ContextDecl, cell: Cell, k: int, b: int, from: int, top: int) -> Cell {
+    if d.kind == Kind::Append {
+        reserve_at(cell, k, b, from, top + d.ahead as int)
+    } else {
+        cell
+    }
+}
+
+/// What `Pick` does to the request's steps: one more step that has not run is queued, so the
+/// reservation grows by its bound while the device's progress stays.
+proof fn lemma_pick_steps(pre: Contexts, post: Contexts, r: usize, bound: usize)
+    requires
+        pre.state_wf(),
+        spec_pick(pre, post, r, bound),
+    ensures
+        ({
+            let p = pre.reqs@[r as int];
+            let q = post.reqs@[r as int];
+            &&& q.steps@ == p.steps@.push(q.steps@[p.steps@.len() as int])
+            &&& spec_upper(q) == spec_upper(p) + bound as int
+            &&& spec_dev_n(q) == spec_dev_n(p)
+            &&& spec_dev_rec(q) == spec_dev_rec(p)
+            &&& p.n as int <= spec_dev_n(p)
+            &&& spec_dev_n(p) <= spec_upper(p)
+            &&& forall|j: int| 0 <= j <= p.steps@.len() ==>
+                spec_prev_record(q, j) == spec_prev_record(p, j) && spec_prev_n(q, j) == spec_prev_n(p, j)
+        }),
+{
+    reveal(spec_pick);
+    let p = pre.reqs@[r as int];
+    let q = post.reqs@[r as int];
+    let len = p.steps@.len() as int;
+    let t = q.steps@[len];
+    assert(q.steps@ =~= p.steps@.push(t));
+    lemma_sum_bounds_push(p.steps@, t);
+    lemma_ran_count_push_unfwd(p.steps@, t);
+    lemma_step_chain_of(pre, r as int);
+
+    let m = spec_ran_count(p.steps@) as int;
+    if m > 0 {
+        assert(q.steps@[m - 1] == p.steps@[m - 1]);
+    }
+    assert forall|j: int| 0 <= j <= len implies
+        spec_prev_record(q, j) == spec_prev_record(p, j) && spec_prev_n(q, j) == spec_prev_n(p, j)
+    by {
+        if j > 0 {
+            assert(q.steps@[j - 1] == p.steps@[j - 1]);
+        }
+    };
+}
+
+/// `Pick` keeps the request's part of `req_inv`: a block it reserves lies past the committed
+/// positions and within the new reservation, which reaches past every block reserved before.
+proof fn lemma_pick_req(pre: Contexts, post: Contexts, r: usize, bound: usize)
+    requires
+        pre.state_wf(),
+        spec_pick(pre, post, r, bound),
+    ensures
+        req_body(post, post.reqs@[r as int]),
+        spec_req_shape(post.reqs@[r as int], pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat),
+{
+    reveal(spec_pick);
+    lemma_pick_steps(pre, post, r, bound);
+    lemma_req_inv(pre);
+    lemma_shared_same_views(pre, post);
+    let p = pre.reqs@[r as int];
+    let q = post.reqs@[r as int];
+    let b = pre.block_size as int;
+    let from = spec_upper(p);
+    let top = from + bound as int;
+    assert(req_body(pre, p));
+    assert(spec_req_shape(p, pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat));
+
+    assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int implies
+        match #[trigger] q.tab@[c]@[k] {
+            Cell::Empty => true,
+            Cell::Own => post.decls@[c].kind == Kind::Append
+                && k * b < spec_upper_c(q, post.decls@[c].ahead as nat)
+                && (k + 1) * b > q.n as int,
+            Cell::Shared(d) => post.has(q.group as int, d)
+                && (post.decls@[c].kind == Kind::Append ==> {
+                    &&& (k + 1) * b <= q.n as int
+                    &&& post.decls@[c].window == 0
+                        || (k + 1) * b + (post.decls@[c].window as int) > q.n as int
+                }),
+        }
+    by {
+        let ahead = pre.decls@[c].ahead as nat;
+        assert(spec_upper_c(q, ahead) == top + ahead as int);
+        assert(spec_upper_c(p, ahead) <= from + ahead as int);
+        assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
+    };
+    assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
+        && #[trigger] q.tab@[c]@[k] != Cell::Own implies q.pval@[c][k] =~= blank_val(post.block_size as nat)
+    by {
+        assert(p.tab@[c]@[k] == q.tab@[c]@[k]);
+    };
+}
+
+/// `Pick` keeps the request's part of `step_inv`: C9 holds of the new reservation, since every
+/// block past the old one it reaches was empty (a shared appended block holds committed
+/// positions only) and is now private; the new step has neither been placed nor run.
+proof fn lemma_pick_step(pre: Contexts, post: Contexts, r: usize, bound: usize)
+    requires
+        pre.state_wf(),
+        spec_pick(pre, post, r, bound),
+    ensures
+        step_body(post, post.reqs@[r as int]),
+{
+    reveal(spec_pick);
+    lemma_pick_steps(pre, post, r, bound);
+    lemma_req_inv(pre);
+    lemma_step_inv(pre);
+    let p = pre.reqs@[r as int];
+    let q = post.reqs@[r as int];
+    let b = pre.block_size as int;
+    let len = p.steps@.len() as int;
+    let from = spec_upper(p);
+    let top = from + bound as int;
+    assert(req_body(pre, p));
+    assert(step_body(pre, p));
+
+    assert forall|c: int, k: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= k < post.num_indices as int
+        && step_index(k, q.n as int, spec_upper_c(q, post.decls@[c].ahead as nat), b) implies
+        #[trigger] q.tab@[c]@[k] == Cell::Own
+    by {
+        let ahead = pre.decls@[c].ahead as nat;
+        assert(spec_upper_c(q, ahead) == top + ahead as int);
+        assert((k + 1) * b == k * b + b) by (nonlinear_arith);
+        if k * b < spec_upper_c(p, ahead) {
+            assert(step_index(k, p.n as int, spec_upper_c(p, ahead), b));
+            assert(p.tab@[c]@[k] == Cell::Own);
+        } else {
+            assert(step_index(k, from, top + ahead as int, b));
+            match p.tab@[c]@[k] {
+                Cell::Shared(_) => {
+                    assert((k + 1) * b <= p.n as int);
+                },
+                _ => {},
+            }
+        }
+    };
+    assert forall|a: int, j: int| 0 <= j < a < q.steps@.len() && q.steps@[a].forwarded implies
+        q.steps@[j].forwarded
+    by {
+        assert(a < len);
+        assert(q.steps@[a] == p.steps@[a] && q.steps@[j] == p.steps@[j]);
+    };
+    assert forall|a: int, j: int| 0 <= j < a < q.steps@.len() && q.steps@[a].placed implies
+        q.steps@[j].placed
+    by {
+        assert(a < len);
+        assert(q.steps@[a] == p.steps@[a] && q.steps@[j] == p.steps@[j]);
+    };
+    assert forall|j: int| 0 <= j < q.steps@.len() implies step_entry(post, q, j) by {
+        if j < len {
+            assert(q.steps@[j] == p.steps@[j]);
+            assert(step_entry(pre, p, j));
+        }
+    };
+}
+
+/// `Pick` keeps the request's part of `content_inv`: a block it reserves starts at or past the
+/// old reservation, past the device's progress, so no position the invariant reads is new.
+proof fn lemma_pick_content(pre: Contexts, post: Contexts, r: usize, bound: usize)
+    requires
+        pre.state_wf(),
+        spec_pick(pre, post, r, bound),
+    ensures
+        content_body(post, post.reqs@[r as int]),
+{
+    reveal(spec_pick);
+    lemma_pick_steps(pre, post, r, bound);
+    lemma_req_inv(pre);
+    lemma_step_inv(pre);
+    lemma_content_inv(pre);
+    let p = pre.reqs@[r as int];
+    let q = post.reqs@[r as int];
+    let b = pre.block_size as int;
+    let ni = pre.num_indices as int;
+    let from = spec_upper(p);
+    let top = from + bound as int;
+    assert(req_body(pre, p));
+    assert(step_body(pre, p));
+    assert(content_body(pre, p));
+
+    assert forall|c: int, i: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= i < spec_dev_n(q)
+        && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
+        q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+            post.ver as nat,
+            c as nat,
+            post.decls@[c].by_content,
+            post.decls@[c].after as nat,
+            spec_dev_rec(q),
+            i,
+        ))
+    by {
+        lemma_block_in_range(i, b, ni);
+        let k = block_of(i, b);
+        let ahead = pre.decls@[c].ahead as nat;
+        if p.tab@[c]@[k] != Cell::Own {
+            // A block `Pick` makes private starts at or past the old reservation's end.
+            assert(step_index(k, from, top + ahead as int, b));
+            if k * b < spec_upper_c(p, ahead) {
+                assert(step_index(k, p.n as int, spec_upper_c(p, ahead), b));
+            }
+            assert(false);
+        }
+    };
+    assert forall|c: int, k: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= k < post.num_indices as int implies
+        match #[trigger] q.tab@[c]@[k] {
+            Cell::Shared(d) => d.0@ == spec_block_digest(
+                post.ver as nat,
+                c as nat,
+                post.decls@[c].by_content,
+                post.decls@[c].after as nat,
+                q.rec@,
+                k,
+                post.block_size as nat,
+            ),
+            _ => true,
+        }
+    by {
+        assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
+    };
+}
+
+/// `Pick` keeps the request's part of `retained_inv`: it only makes empty cells private.
+proof fn lemma_pick_retained(pre: Contexts, post: Contexts, r: usize, bound: usize)
+    requires
+        pre.state_wf(),
+        spec_pick(pre, post, r, bound),
+    ensures
+        retained_body(post, post.reqs@[r as int]),
+{
+    reveal(spec_pick);
+    lemma_req_inv(pre);
+    lemma_retained_inv(pre);
+    let p = pre.reqs@[r as int];
+    let q = post.reqs@[r as int];
+    let b = pre.block_size as int;
+    let ni = pre.num_indices as int;
+    assert(req_body(pre, p));
+    assert(retained_body(pre, p));
+
+    assert forall|c: int, i: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= i < q.n as int
+        && reads_pos(post.decls@[c].window as nat, q.n as nat, i as nat) implies
+        #[trigger] q.tab@[c]@[block_of(i, post.block_size as int)] != Cell::Empty
+    by {
+        lemma_block_in_range(i, b, ni);
+        assert(p.tab@[c]@[block_of(i, b)] != Cell::Empty);
+    };
+}
+
+/// `Pick` preserves the invariant, and satisfies C7 (`HandoffKeeps`), C8 (`FaultKeeps`) and C11
+/// (`Recorded`): no request changes groups, state, committed positions or record.
+pub(crate) proof fn lemma_pick_preserves(pre: Contexts, post: Contexts, r: usize, bound: usize)
+    requires
+        pre.state_wf(),
+        spec_pick(pre, post, r, bound),
+    ensures
+        post.state_wf(),
+        spec_handoff_keeps(pre, post),
+        spec_fault_keeps(pre, post),
+        spec_recorded(pre, post),
+{
+    lemma_pick_req(pre, post, r, bound);
+    lemma_pick_step(pre, post, r, bound);
+    lemma_pick_content(pre, post, r, bound);
+    lemma_pick_retained(pre, post, r, bound);
+    reveal(spec_pick);
+    lemma_reserve_frame(pre, post, r as int);
+}
+
+// ---------------------------------------------------------------------------
+// Placed
+// ---------------------------------------------------------------------------
+
+/// What `Placed` does to the request's steps: the oldest unplaced step, which has not run, is
+/// placed; which steps ran, their records and the reservation are unchanged.
+proof fn lemma_placed_steps(pre: Contexts, post: Contexts, r: usize, through: usize)
+    requires
+        pre.state_wf(),
+        spec_placed(pre, post, r, through),
+    ensures
+        ({
+            let p = pre.reqs@[r as int];
+            let q = post.reqs@[r as int];
+            let i = spec_placed_count(p.steps@) as int;
+            &&& 0 <= i < p.steps@.len()
+            &&& !p.steps@[i].placed
+            &&& !p.steps@[i].forwarded
+            &&& forall|j: int| 0 <= j < i ==> (#[trigger] p.steps@[j]).placed
+            &&& forall|j: int| i < j < p.steps@.len() ==> !(#[trigger] p.steps@[j]).placed
+            &&& forall|j: int| 0 <= j < p.steps@.len() ==> (#[trigger] q.steps@[j]).forwarded == p.steps@[j].forwarded
+            &&& spec_upper(q) == spec_upper(p)
+            &&& forall|a: nat| #[trigger] spec_upper_c(q, a) == spec_upper_c(p, a)
+            &&& spec_dev_n(q) == spec_dev_n(p)
+            &&& spec_dev_rec(q) == spec_dev_rec(p)
+            &&& forall|j: int| 0 <= j <= p.steps@.len() ==>
+                spec_prev_record(q, j) == spec_prev_record(p, j) && spec_prev_n(q, j) == spec_prev_n(p, j)
+        }),
+{
+    reveal(spec_placed);
+    lemma_step_inv(pre);
+    let p = pre.reqs@[r as int];
+    let q = post.reqs@[r as int];
+    let i = spec_placed_count(p.steps@) as int;
+    let len = p.steps@.len() as int;
+    let t = q.steps@[i];
+    assert(step_body(pre, p));
+    lemma_placed_count_props(p.steps@);
+    assert(step_entry(pre, p, i));
+
+    assert(q.steps@ =~= p.steps@.update(i, t));
+    lemma_sum_bounds_update(p.steps@, i, t);
+    lemma_ran_count_same(p.steps@, q.steps@);
+    lemma_ran_count_le(p.steps@);
+
+    let m = spec_ran_count(p.steps@) as int;
+    if m > 0 {
+        assert(q.steps@[m - 1].committed_pos == p.steps@[m - 1].committed_pos);
+        assert(q.steps@[m - 1].record@ == p.steps@[m - 1].record@);
+    }
+    assert forall|j: int| 0 <= j <= len implies
+        spec_prev_record(q, j) == spec_prev_record(p, j) && spec_prev_n(q, j) == spec_prev_n(p, j)
+    by {
+        if j > 0 {
+            assert(q.steps@[j - 1].committed_pos == p.steps@[j - 1].committed_pos);
+            assert(q.steps@[j - 1].record@ == p.steps@[j - 1].record@);
+        }
+    };
+}
+
+/// `Placed` keeps the request's part of `step_inv`: the placed steps stay a prefix (the step it
+/// places is the oldest unplaced one) and every step keeps what the invariant states of it.
+proof fn lemma_placed_step(pre: Contexts, post: Contexts, r: usize, through: usize)
+    requires
+        pre.state_wf(),
+        spec_placed(pre, post, r, through),
+    ensures
+        step_body(post, post.reqs@[r as int]),
+{
+    reveal(spec_placed);
+    lemma_placed_steps(pre, post, r, through);
+    lemma_step_inv(pre);
+    let p = pre.reqs@[r as int];
+    let q = post.reqs@[r as int];
+    let i = spec_placed_count(p.steps@) as int;
+    assert(step_body(pre, p));
+
+    assert forall|c: int, k: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= k < post.num_indices as int
+        && step_index(k, q.n as int, spec_upper_c(q, post.decls@[c].ahead as nat), pre.block_size as int) implies
+        #[trigger] q.tab@[c]@[k] == Cell::Own
+    by {
+        assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == spec_upper_c(p, pre.decls@[c].ahead as nat));
+        assert(p.tab@[c]@[k] == q.tab@[c]@[k]);
+    };
+    assert forall|a: int, j: int| 0 <= j < a < q.steps@.len() && q.steps@[a].forwarded implies
+        q.steps@[j].forwarded
+    by {
+        assert(q.steps@[a].forwarded == p.steps@[a].forwarded);
+        assert(q.steps@[j].forwarded == p.steps@[j].forwarded);
+    };
+    assert forall|a: int, j: int| 0 <= j < a < q.steps@.len() && q.steps@[a].placed implies
+        q.steps@[j].placed
+    by {
+        if a > i {
+            assert(q.steps@[a] == p.steps@[a]);
+        } else if a == i {
+            assert(q.steps@[j] == p.steps@[j]);
+        } else {
+            assert(q.steps@[a] == p.steps@[a]);
+            assert(q.steps@[j] == p.steps@[j]);
+        }
+    };
+    assert forall|j: int| 0 <= j < q.steps@.len() implies step_entry(post, q, j) by {
+        assert(step_entry(pre, p, j));
+        if j != i {
+            assert(q.steps@[j] == p.steps@[j]);
+        }
+    };
+}
+
+/// `Placed` preserves the invariant, and satisfies C7, C8 and C11: nothing but one step's
+/// `placed` flag changes.
+pub(crate) proof fn lemma_placed_preserves(pre: Contexts, post: Contexts, r: usize, through: usize)
+    requires
+        pre.state_wf(),
+        spec_placed(pre, post, r, through),
+    ensures
+        post.state_wf(),
+        spec_handoff_keeps(pre, post),
+        spec_fault_keeps(pre, post),
+        spec_recorded(pre, post),
+{
+    lemma_placed_steps(pre, post, r, through);
+    lemma_placed_step(pre, post, r, through);
+    reveal(spec_placed);
+    lemma_req_inv(pre);
+    lemma_content_inv(pre);
+    lemma_retained_inv(pre);
+    lemma_shared_same_views(pre, post);
+    let p = pre.reqs@[r as int];
+    let q = post.reqs@[r as int];
+    assert(req_body(pre, p));
+    assert(content_body(pre, p));
+    assert(retained_body(pre, p));
+    assert(spec_req_shape(p, pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat));
+
+    // No cell and no private content changes, and the reservation is the same.
+    assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int implies
+        #[trigger] q.tab@[c]@[k] == p.tab@[c]@[k] && q.pval@[c][k] == p.pval@[c][k]
+    by {};
+    assert(req_body(post, q)) by {
+        assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int implies
+            match #[trigger] q.tab@[c]@[k] {
+                Cell::Empty => true,
+                Cell::Own => post.decls@[c].kind == Kind::Append
+                    && k * (post.block_size as int) < spec_upper_c(q, post.decls@[c].ahead as nat)
+                    && (k + 1) * (post.block_size as int) > q.n as int,
+                Cell::Shared(d) => post.has(q.group as int, d)
+                    && (post.decls@[c].kind == Kind::Append ==> {
+                        &&& (k + 1) * (post.block_size as int) <= q.n as int
+                        &&& post.decls@[c].window == 0
+                            || (k + 1) * (post.block_size as int) + (post.decls@[c].window as int) > q.n as int
+                    }),
+            }
+        by {
+            assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == spec_upper_c(p, pre.decls@[c].ahead as nat));
+            assert(p.tab@[c]@[k] == q.tab@[c]@[k]);
+        };
+    };
+    lemma_reserve_frame(pre, post, r as int);
+}
+
+// ---------------------------------------------------------------------------
+// Short and Withdraw: dropping steps that have not run
+// ---------------------------------------------------------------------------
+
+/// Cell `cell` of block `k` once the private blocks starting in `end .. limit` are released.
+spec fn release_at(cell: Cell, k: int, b: int, end: int, limit: int) -> Cell {
+    if cell == Cell::Own && k * b >= end && k * b < limit {
+        Cell::Empty
+    } else {
+        cell
+    }
+}
+
+/// The end of a context's reservation past `upper` positions: with a step in flight (`any`), the
+/// context's `ahead` past them.
+spec fn reach_of(upper: int, any: bool, ahead: usize) -> int {
+    upper + if any { ahead as int } else { 0 }
+}
+
+/// Cell `cell` of block `k` of a context declared `d` once a reservation through `upper` (with
+/// steps in flight when `any`) shrinks to one through `kept_upper` (when `kept_any`).
+spec fn released_cell(
+    d: ContextDecl,
+    cell: Cell,
+    k: int,
+    b: int,
+    kept_upper: int,
+    kept_any: bool,
+    upper: int,
+    any: bool,
+) -> Cell {
+    if d.kind == Kind::Append {
+        release_at(cell, k, b, reach_of(kept_upper, kept_any, d.ahead), reach_of(upper, any, d.ahead))
+    } else {
+        cell
+    }
+}
+
+/// Whether `Trim` releases cell `(c, k)` of `p` when its first `keep` steps stay
+/// (`spec_trim`'s `gone`).
+spec fn trim_gone(s: Contexts, p: Request, keep: int, c: int, k: int) -> bool {
+    let upper = p.n as int + spec_sum_bounds(p.steps@.subrange(0, keep)) as int;
+    &&& s.decls@[c].kind == Kind::Append
+    &&& p.tab@[c]@[k] == Cell::Own
+    &&& k * (s.block_size as int) >= upper + if keep > 0 { s.decls@[c].ahead as int } else { 0 }
+}
+
+/// `p`'s private contents once `Trim` keeps its first `keep` steps: a released block is blank.
+spec fn trim_pval(s: Contexts, p: Request, keep: int) -> Seq<Seq<Seq<Option<SpecContent>>>> {
+    Seq::new(
+        s.decls@.len(),
+        |c: int|
+            Seq::new(
+                s.num_indices as nat,
+                |k: int|
+                    if trim_gone(s, p, keep, c, k) {
+                        blank_val(s.block_size as nat)
+                    } else {
+                        p.pval@[c][k]
+                    },
+            ),
+    )
+}
+
+/// What `Trim` does to the request's steps when the steps it drops have not run: the
+/// reservation shrinks to the kept steps' (in every context), the steps that ran and the
+/// device's progress stay.
+proof fn lemma_trim_steps(pre: Contexts, post: Contexts, r: int, keep: int)
+    requires
+        pre.state_wf(),
+        reserve_frame(pre, post, r),
+        spec_trim(pre, pre.reqs@[r], post.reqs@[r], keep),
+        forall|j: int| keep <= j < pre.reqs@[r].steps@.len() ==> !(#[trigger] pre.reqs@[r].steps@[j]).forwarded,
+    ensures
+        ({
+            let p = pre.reqs@[r];
+            let q = post.reqs@[r];
+            &&& spec_upper(q) == p.n as int + spec_sum_bounds(p.steps@.subrange(0, keep)) as int
+            &&& spec_upper(q) <= spec_upper(p)
+            &&& forall|a: nat| #[trigger] spec_upper_c(q, a) == spec_upper(q) + if keep > 0 { a as int } else { 0 }
+            &&& forall|a: nat| #[trigger] spec_upper_c(q, a) <= spec_upper_c(p, a)
+            &&& spec_dev_n(q) == spec_dev_n(p)
+            &&& spec_dev_rec(q) == spec_dev_rec(p)
+            &&& forall|j: int| 0 <= j < keep ==> #[trigger] q.steps@[j] == p.steps@[j]
+            &&& forall|j: int| 0 <= j <= keep ==>
+                spec_prev_record(q, j) == spec_prev_record(p, j) && spec_prev_n(q, j) == spec_prev_n(p, j)
+        }),
+{
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    let len = p.steps@.len() as int;
+    let kept = p.steps@.subrange(0, keep);
+    lemma_sum_bounds_subrange_mono(p.steps@, keep, len);
+    assert(p.steps@.subrange(0, len) =~= p.steps@);
+    lemma_ran_count_trim(p.steps@, keep);
+    lemma_ran_count_le(kept);
+
+    let m = spec_ran_count(p.steps@) as int;
+    if m > 0 {
+        assert(q.steps@[m - 1] == p.steps@[m - 1]);
+    }
+    assert forall|j: int| 0 <= j <= keep implies
+        spec_prev_record(q, j) == spec_prev_record(p, j) && spec_prev_n(q, j) == spec_prev_n(p, j)
+    by {
+        if j > 0 {
+            assert(q.steps@[j - 1] == p.steps@[j - 1]);
+        }
+    };
+}
+
+/// `Trim` keeps the request's part of `req_inv`: a private block that stays lies before the
+/// kept reservation's end, and a released one is blank.
+proof fn lemma_trim_req(pre: Contexts, post: Contexts, r: int, keep: int)
+    requires
+        pre.state_wf(),
+        reserve_frame(pre, post, r),
+        spec_trim(pre, pre.reqs@[r], post.reqs@[r], keep),
+        forall|j: int| keep <= j < pre.reqs@[r].steps@.len() ==> !(#[trigger] pre.reqs@[r].steps@[j]).forwarded,
+    ensures
+        req_body(post, post.reqs@[r]),
+{
+    lemma_trim_steps(pre, post, r, keep);
+    lemma_req_inv(pre);
+    lemma_shared_same_views(pre, post);
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    let b = pre.block_size as int;
+    assert(req_body(pre, p));
+
+    assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int implies
+        match #[trigger] q.tab@[c]@[k] {
+            Cell::Empty => true,
+            Cell::Own => post.decls@[c].kind == Kind::Append
+                && k * b < spec_upper_c(q, post.decls@[c].ahead as nat)
+                && (k + 1) * b > q.n as int,
+            Cell::Shared(d) => post.has(q.group as int, d)
+                && (post.decls@[c].kind == Kind::Append ==> {
+                    &&& (k + 1) * b <= q.n as int
+                    &&& post.decls@[c].window == 0
+                        || (k + 1) * b + (post.decls@[c].window as int) > q.n as int
+                }),
+        }
+    by {
+        let ahead = pre.decls@[c].ahead as nat;
+        assert(spec_upper_c(q, ahead) == spec_upper(q) + if keep > 0 { ahead as int } else { 0 });
+        assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
+    };
+    assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
+        && #[trigger] q.tab@[c]@[k] != Cell::Own implies q.pval@[c][k] =~= blank_val(post.block_size as nat)
+    by {
+        assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
+    };
+}
+
+/// `Trim` keeps the request's part of `step_inv`: the kept reservation lies within the old one,
+/// whose blocks were private, and those blocks stay; the kept steps are a prefix of the old ones.
+proof fn lemma_trim_step(pre: Contexts, post: Contexts, r: int, keep: int)
+    requires
+        pre.state_wf(),
+        reserve_frame(pre, post, r),
+        spec_trim(pre, pre.reqs@[r], post.reqs@[r], keep),
+        forall|j: int| keep <= j < pre.reqs@[r].steps@.len() ==> !(#[trigger] pre.reqs@[r].steps@[j]).forwarded,
+    ensures
+        step_body(post, post.reqs@[r]),
+{
+    lemma_trim_steps(pre, post, r, keep);
+    lemma_step_inv(pre);
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    let b = pre.block_size as int;
+    assert(step_body(pre, p));
+
+    assert forall|c: int, k: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= k < post.num_indices as int
+        && step_index(k, q.n as int, spec_upper_c(q, post.decls@[c].ahead as nat), b) implies
+        #[trigger] q.tab@[c]@[k] == Cell::Own
+    by {
+        let ahead = pre.decls@[c].ahead as nat;
+        assert(spec_upper_c(q, ahead) <= spec_upper_c(p, ahead));
+        assert(spec_upper_c(q, ahead) == spec_upper(q) + if keep > 0 { ahead as int } else { 0 });
+        assert(step_index(k, p.n as int, spec_upper_c(p, ahead), b));
+        assert(p.tab@[c]@[k] == Cell::Own);
+    };
+    assert forall|a: int, j: int| 0 <= j < a < q.steps@.len() && q.steps@[a].forwarded implies
+        q.steps@[j].forwarded
+    by {
+        assert(q.steps@[a] == p.steps@[a] && q.steps@[j] == p.steps@[j]);
+    };
+    assert forall|a: int, j: int| 0 <= j < a < q.steps@.len() && q.steps@[a].placed implies
+        q.steps@[j].placed
+    by {
+        assert(q.steps@[a] == p.steps@[a] && q.steps@[j] == p.steps@[j]);
+    };
+    assert forall|j: int| 0 <= j < q.steps@.len() implies step_entry(post, q, j) by {
+        assert(q.steps@[j] == p.steps@[j]);
+        assert(step_entry(pre, p, j));
+    };
+}
+
+/// `Trim` keeps the request's part of `content_inv`: the device's progress is unchanged (the
+/// steps it drops have not run), and a private block that stays keeps its contents.
+proof fn lemma_trim_content(pre: Contexts, post: Contexts, r: int, keep: int)
+    requires
+        pre.state_wf(),
+        reserve_frame(pre, post, r),
+        spec_trim(pre, pre.reqs@[r], post.reqs@[r], keep),
+        forall|j: int| keep <= j < pre.reqs@[r].steps@.len() ==> !(#[trigger] pre.reqs@[r].steps@[j]).forwarded,
+    ensures
+        content_body(post, post.reqs@[r]),
+{
+    lemma_trim_steps(pre, post, r, keep);
+    lemma_req_inv(pre);
+    lemma_content_inv(pre);
+    lemma_step_chain_of(pre, r);
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    let b = pre.block_size as int;
+    let ni = pre.num_indices as int;
+    assert(req_body(pre, p));
+    assert(content_body(pre, p));
+
+    assert forall|c: int, i: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= i < spec_dev_n(q)
+        && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
+        q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+            post.ver as nat,
+            c as nat,
+            post.decls@[c].by_content,
+            post.decls@[c].after as nat,
+            spec_dev_rec(q),
+            i,
+        ))
+    by {
+        // The device's progress lies within `Upper(r) <= max_len`, inside the table.
+        lemma_block_in_range(i, b, ni);
+        let k = block_of(i, b);
+        assert(q.tab@[c]@[k] == if trim_gone(pre, p, keep, c, k) { Cell::Empty } else { p.tab@[c]@[k] });
+        assert(p.tab@[c]@[k] == Cell::Own);
+    };
+    assert forall|c: int, k: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= k < post.num_indices as int implies
+        match #[trigger] q.tab@[c]@[k] {
+            Cell::Shared(d) => d.0@ == spec_block_digest(
+                post.ver as nat,
+                c as nat,
+                post.decls@[c].by_content,
+                post.decls@[c].after as nat,
+                q.rec@,
+                k,
+                post.block_size as nat,
+            ),
+            _ => true,
+        }
+    by {
+        assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
+    };
+}
+
+/// `Trim` keeps the request's part of `retained_inv`: a released block starts at or past the
+/// kept reservation's end, past every committed position.
+proof fn lemma_trim_retained(pre: Contexts, post: Contexts, r: int, keep: int)
+    requires
+        pre.state_wf(),
+        reserve_frame(pre, post, r),
+        spec_trim(pre, pre.reqs@[r], post.reqs@[r], keep),
+        forall|j: int| keep <= j < pre.reqs@[r].steps@.len() ==> !(#[trigger] pre.reqs@[r].steps@[j]).forwarded,
+    ensures
+        retained_body(post, post.reqs@[r]),
+{
+    lemma_trim_steps(pre, post, r, keep);
+    lemma_req_inv(pre);
+    lemma_retained_inv(pre);
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    let b = pre.block_size as int;
+    let ni = pre.num_indices as int;
+    assert(req_body(pre, p));
+    assert(retained_body(pre, p));
+
+    assert forall|c: int, i: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= i < q.n as int
+        && reads_pos(post.decls@[c].window as nat, q.n as nat, i as nat) implies
+        #[trigger] q.tab@[c]@[block_of(i, post.block_size as int)] != Cell::Empty
+    by {
+        lemma_block_in_range(i, b, ni);
+        let ahead = pre.decls@[c].ahead as nat;
+        assert(spec_upper_c(q, ahead) == spec_upper(q) + if keep > 0 { ahead as int } else { 0 });
+        assert(p.tab@[c]@[block_of(i, b)] != Cell::Empty);
+    };
+}
+
+/// `Trim` keeping the first `keep` steps of running request `r`, when every step it drops has
+/// not run, preserves the invariant and satisfies C7, C8 and C11.
+proof fn lemma_trim_preserves(pre: Contexts, post: Contexts, r: int, keep: int)
+    requires
+        pre.state_wf(),
+        reserve_frame(pre, post, r),
+        spec_trim(pre, pre.reqs@[r], post.reqs@[r], keep),
+        forall|j: int| keep <= j < pre.reqs@[r].steps@.len() ==> !(#[trigger] pre.reqs@[r].steps@[j]).forwarded,
+    ensures
+        post.state_wf(),
+        spec_handoff_keeps(pre, post),
+        spec_fault_keeps(pre, post),
+        spec_recorded(pre, post),
+{
+    lemma_trim_req(pre, post, r, keep);
+    lemma_trim_step(pre, post, r, keep);
+    lemma_trim_content(pre, post, r, keep);
+    lemma_trim_retained(pre, post, r, keep);
+    lemma_reserve_frame(pre, post, r);
+}
+
+/// `Short` preserves the invariant, and satisfies C7, C8 and C11: the steps it drops were not
+/// placed, so none ran (C6).
+pub(crate) proof fn lemma_short_preserves(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_short(pre, post, r),
+    ensures
+        post.state_wf(),
+        spec_handoff_keeps(pre, post),
+        spec_fault_keeps(pre, post),
+        spec_recorded(pre, post),
+{
+    reveal(spec_short);
+    lemma_step_inv(pre);
+    let p = pre.reqs@[r as int];
+    let keep = spec_placed_count(p.steps@) as int;
+    assert(step_body(pre, p));
+    lemma_placed_count_props(p.steps@);
+    assert forall|j: int| keep <= j < p.steps@.len() implies !(#[trigger] p.steps@[j]).forwarded by {
+        assert(step_entry(pre, p, j));
+    };
+    lemma_trim_preserves(pre, post, r as int, keep);
+}
+
+/// `Withdraw` preserves the invariant, and satisfies C7, C8 and C11: the step it drops has not
+/// run.
+pub(crate) proof fn lemma_withdraw_preserves(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_withdraw(pre, post, r),
+    ensures
+        post.state_wf(),
+        spec_handoff_keeps(pre, post),
+        spec_fault_keeps(pre, post),
+        spec_recorded(pre, post),
+{
+    reveal(spec_withdraw);
+    let p = pre.reqs@[r as int];
+    let keep = p.steps@.len() - 1;
+    assert forall|j: int| keep <= j < p.steps@.len() implies !(#[trigger] p.steps@[j]).forwarded by {
+        assert(p.steps@[j] == p.steps@.last());
+    };
+    lemma_trim_preserves(pre, post, r as int, keep);
+}
+
+// ---------------------------------------------------------------------------
+// Executable helpers
+// ---------------------------------------------------------------------------
+
+/// `req`'s committed positions and the bound of its first `count` steps (`Upper(r)` when `count`
+/// is every step).
+fn upper_through(req: &Request, count: usize) -> (upper: usize)
+    requires
+        count <= req.steps@.len(),
+        spec_upper(*req) <= usize::MAX as int,
+    ensures
+        upper as int == req.n as int + spec_sum_bounds(req.steps@.subrange(0, count as int)) as int,
+{
+    let ghost steps = req.steps@;
+    let mut upper = req.n;
+    let mut j: usize = 0;
+    proof {
+        assert(steps.subrange(0, 0).len() == 0);
+    }
+    while j < count
+        invariant
+            steps == req.steps@,
+            count <= steps.len(),
+            0 <= j <= count,
+            upper as int == req.n as int + spec_sum_bounds(steps.subrange(0, j as int)) as int,
+            spec_upper(*req) <= usize::MAX as int,
+        decreases count - j,
+    {
+        // Every partial sum lies within `Upper(r)`, so adding the next bound does not overflow.
+        proof {
+            lemma_sum_bounds_subrange_mono(steps, j as int + 1, steps.len() as int);
+            assert(steps.subrange(0, j as int + 1).drop_last() =~= steps.subrange(0, j as int));
+            assert(steps.subrange(0, steps.len() as int) =~= steps);
+        }
+        upper = upper + req.steps[j].bound;
+        j = j + 1;
+    }
+    upper
+}
+
+/// The number of `steps` the pool placed (`spec_placed_count`): the placed steps form a prefix.
+fn placed_count(steps: &Vec<Step>) -> (i: usize)
+    requires
+        forall|a: int, j: int| 0 <= j < a < steps@.len() && steps@[a].placed ==> steps@[j].placed,
+    ensures
+        i as nat == spec_placed_count(steps@),
+        i <= steps@.len(),
+{
+    proof {
+        lemma_placed_count_props(steps@);
+    }
+    let mut i: usize = 0;
+    while i < steps.len() && steps[i].placed
+        invariant
+            i <= steps@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] steps@[j]).placed,
+            spec_placed_count(steps@) <= steps@.len(),
+            forall|j: int| 0 <= j < spec_placed_count(steps@) as int ==> (#[trigger] steps@[j]).placed,
+            forall|j: int| spec_placed_count(steps@) as int <= j < steps@.len() ==> !(#[trigger] steps@[j]).placed,
+        decreases steps@.len() - i,
+    {
+        i = i + 1;
+    }
+    proof {
+        let pc = spec_placed_count(steps@) as int;
+        if pc < i as int {
+            assert(steps@[pc].placed);
+        }
+        if (i as int) < pc {
+            assert(steps@[i as int].placed);
+        }
+    }
+    i
+}
+
+/// Makes private every empty cell of `row` (blocks of `b` positions) at a block holding one of
+/// the positions `from .. reach`. Visits only those blocks.
+fn reserve_row(row: &mut Vec<Cell>, b: usize, ni: usize, from: usize, reach: usize)
+    requires
+        b >= 1,
+        old(row)@.len() == ni,
+        (reach as int) + (b as int) <= usize::MAX,
+    ensures
+        final(row)@.len() == ni,
+        forall|k: int| 0 <= k < ni ==>
+            #[trigger] final(row)@[k] == reserve_at(old(row)@[k], k, b as int, from as int, reach as int),
+{
+    let ghost before = row@;
+
+    // The blocks before the one holding `from` hold no position from it on.
+    let mut k: usize = from / b;
+    proof {
+        lemma_floor(from as int, b as int);
+        assert forall|k2: int| 0 <= k2 < k implies !step_index(k2, from as int, reach as int, b as int) by {
+            lemma_before(k2, from as int, b as int);
+        };
+    }
+    let mut pos: usize = k * b;
+
+    while k < ni && pos < reach
+        invariant
+            b >= 1,
+            row@.len() == ni,
+            before.len() == ni,
+            (reach as int) + (b as int) <= usize::MAX,
+            k as int >= from as int / b as int,
+            pos as int == k as int * b as int,
+            forall|k2: int| 0 <= k2 < k && k2 < ni ==>
+                #[trigger] row@[k2] == reserve_at(before[k2], k2, b as int, from as int, reach as int),
+            forall|k2: int| k <= k2 < ni ==> #[trigger] row@[k2] == before[k2],
+        decreases ni - k,
+    {
+        // Block `k` starts before `reach` and ends past `from`: it holds one of the positions.
+        proof {
+            lemma_block_past(k as int, from as int, b as int);
+            assert(step_index(k as int, from as int, reach as int, b as int));
+            assert((k as int + 1) * (b as int) == pos as int + b as int) by (nonlinear_arith)
+                requires
+                    pos as int == k as int * b as int,
+            ;
+        }
+        if matches!(row[k], Cell::Empty) {
+            row.set(k, Cell::Own);
+        }
+        k = k + 1;
+        pos = pos + b;
+    }
+
+    // Past the loop every block starts at or past `reach`.
+    proof {
+        assert forall|k2: int| 0 <= k2 < ni implies
+            #[trigger] row@[k2] == reserve_at(before[k2], k2, b as int, from as int, reach as int)
+        by {
+            if k2 >= k {
+                lemma_mul_le(k as int, k2, b as int);
+            }
+        };
+    }
+}
+
+/// Reserves positions `from .. top` in `tab` (rows of `ni` blocks of `b` positions, one per
+/// context of `decls`): in each appended context, every empty cell of a block holding one of
+/// them or of the context's `ahead` past them becomes private. Returns, per appended context,
+/// the position through which the pool must place its pages (`(context, top + ahead)`).
+fn reserve_table(
+    tab: &mut Vec<Vec<Cell>>,
+    decls: &Vec<ContextDecl>,
+    b: usize,
+    ni: usize,
+    from: usize,
+    top: usize,
+) -> (reserve: Vec<(usize, usize)>)
+    requires
+        b >= 1,
+        old(tab)@.len() == decls@.len(),
+        forall|c: int| 0 <= c < old(tab)@.len() ==> (#[trigger] old(tab)@[c])@.len() == ni,
+        forall|c: int| 0 <= c < decls@.len() ==>
+            (top as int) + ((#[trigger] decls@[c]).ahead as int) + (b as int) <= usize::MAX,
+    ensures
+        final(tab)@.len() == old(tab)@.len(),
+        forall|c: int| 0 <= c < final(tab)@.len() ==> (#[trigger] final(tab)@[c])@.len() == ni,
+        forall|c: int, k: int| 0 <= c < decls@.len() && 0 <= k < ni ==>
+            #[trigger] final(tab)@[c]@[k]
+                == reserved_cell(decls@[c], old(tab)@[c]@[k], k, b as int, from as int, top as int),
+{
+    let ghost before = tab@;
+    let nc = decls.len();
+    let mut reserve: Vec<(usize, usize)> = Vec::new();
+    let mut c: usize = 0;
+    while c < nc
+        invariant
+            b >= 1,
+            nc == decls@.len(),
+            before.len() == nc,
+            tab@.len() == nc,
+            forall|c2: int| 0 <= c2 < nc ==> (#[trigger] before[c2])@.len() == ni,
+            forall|c2: int| 0 <= c2 < nc ==> (#[trigger] tab@[c2])@.len() == ni,
+            forall|c2: int| 0 <= c2 < nc ==>
+                (top as int) + ((#[trigger] decls@[c2]).ahead as int) + (b as int) <= usize::MAX,
+            forall|c2: int, k: int| 0 <= c2 < nc && 0 <= k < ni ==>
+                #[trigger] tab@[c2]@[k] == if c2 < c {
+                    reserved_cell(decls@[c2], before[c2]@[k], k, b as int, from as int, top as int)
+                } else {
+                    before[c2]@[k]
+                },
+        decreases nc - c,
+    {
+        if matches!(decls[c].kind, Kind::Append) {
+            let reach = top + decls[c].ahead;
+
+            // Take the context's row out of the table so its cells change in place.
+            let mut row: Vec<Cell> = Vec::new();
+            tab.set_and_swap(c, &mut row);
+            reserve_row(&mut row, b, ni, from, reach);
+            tab.set_and_swap(c, &mut row);
+            reserve.push((c, reach));
+        }
+        c = c + 1;
+    }
+    reserve
+}
+
+/// Empties every private cell of `row` (blocks of `b` positions) at a block starting in
+/// `end .. limit`, adding `(c, index)` to `released` for each. Visits only the blocks from the
+/// one holding `end` to the one holding `limit`.
+fn release_row(
+    row: &mut Vec<Cell>,
+    c: usize,
+    b: usize,
+    ni: usize,
+    end: usize,
+    limit: usize,
+    released: &mut Vec<(usize, usize)>,
+)
+    requires
+        b >= 1,
+        old(row)@.len() == ni,
+        (limit as int) + (b as int) <= usize::MAX,
+    ensures
+        final(row)@.len() == ni,
+        forall|k: int| 0 <= k < ni ==>
+            #[trigger] final(row)@[k] == release_at(old(row)@[k], k, b as int, end as int, limit as int),
+{
+    let ghost before = row@;
+
+    // The blocks before the one holding `end` start before it.
+    let mut k: usize = end / b;
+    proof {
+        lemma_floor(end as int, b as int);
+        assert forall|k2: int| 0 <= k2 < k && k2 < ni implies
+            #[trigger] row@[k2] == release_at(before[k2], k2, b as int, end as int, limit as int)
+        by {
+            lemma_before(k2, end as int, b as int);
+        };
+    }
+    let mut pos: usize = k * b;
+
+    while k < ni && pos < limit
+        invariant
+            b >= 1,
+            row@.len() == ni,
+            before.len() == ni,
+            (limit as int) + (b as int) <= usize::MAX,
+            pos as int == k as int * b as int,
+            forall|k2: int| 0 <= k2 < k && k2 < ni ==>
+                #[trigger] row@[k2] == release_at(before[k2], k2, b as int, end as int, limit as int),
+            forall|k2: int| k <= k2 < ni ==> #[trigger] row@[k2] == before[k2],
+        decreases ni - k,
+    {
+        proof {
+            assert((k as int + 1) * (b as int) == pos as int + b as int) by (nonlinear_arith)
+                requires
+                    pos as int == k as int * b as int,
+            ;
+        }
+        if pos >= end && matches!(row[k], Cell::Own) {
+            row.set(k, Cell::Empty);
+            released.push((c, k));
+        }
+        k = k + 1;
+        pos = pos + b;
+    }
+
+    // Past the loop every block starts at or past `limit`.
+    proof {
+        assert forall|k2: int| 0 <= k2 < ni implies
+            #[trigger] row@[k2] == release_at(before[k2], k2, b as int, end as int, limit as int)
+        by {
+            if k2 >= k {
+                lemma_mul_le(k as int, k2, b as int);
+            }
+        };
+    }
+}
+
+/// Shrinks the reservation recorded in `tab` (rows of `ni` blocks of `b` positions, one per
+/// context of `decls`) from `upper` positions (with steps in flight when `any`) to `kept_upper`
+/// (when `kept_any`): in each appended context, every private block starting from the new
+/// reservation end (its `ahead` past `kept_upper` when `kept_any`) up to the old one becomes
+/// empty. Returns every `(context, index)` cell released.
+fn release_table(
+    tab: &mut Vec<Vec<Cell>>,
+    decls: &Vec<ContextDecl>,
+    b: usize,
+    ni: usize,
+    kept_upper: usize,
+    kept_any: bool,
+    upper: usize,
+    any: bool,
+) -> (released: Vec<(usize, usize)>)
+    requires
+        b >= 1,
+        kept_upper <= upper,
+        old(tab)@.len() == decls@.len(),
+        forall|c: int| 0 <= c < old(tab)@.len() ==> (#[trigger] old(tab)@[c])@.len() == ni,
+        forall|c: int| 0 <= c < decls@.len() ==>
+            (upper as int) + ((#[trigger] decls@[c]).ahead as int) + (b as int) <= usize::MAX,
+    ensures
+        final(tab)@.len() == old(tab)@.len(),
+        forall|c: int| 0 <= c < final(tab)@.len() ==> (#[trigger] final(tab)@[c])@.len() == ni,
+        forall|c: int, k: int| 0 <= c < decls@.len() && 0 <= k < ni ==>
+            #[trigger] final(tab)@[c]@[k] == released_cell(
+                decls@[c],
+                old(tab)@[c]@[k],
+                k,
+                b as int,
+                kept_upper as int,
+                kept_any,
+                upper as int,
+                any,
+            ),
+{
+    let ghost before = tab@;
+    let nc = decls.len();
+    let mut released: Vec<(usize, usize)> = Vec::new();
+    let mut c: usize = 0;
+    while c < nc
+        invariant
+            b >= 1,
+            kept_upper <= upper,
+            nc == decls@.len(),
+            before.len() == nc,
+            tab@.len() == nc,
+            forall|c2: int| 0 <= c2 < nc ==> (#[trigger] before[c2])@.len() == ni,
+            forall|c2: int| 0 <= c2 < nc ==> (#[trigger] tab@[c2])@.len() == ni,
+            forall|c2: int| 0 <= c2 < nc ==>
+                (upper as int) + ((#[trigger] decls@[c2]).ahead as int) + (b as int) <= usize::MAX,
+            forall|c2: int, k: int| 0 <= c2 < nc && 0 <= k < ni ==>
+                #[trigger] tab@[c2]@[k] == if c2 < c {
+                    released_cell(
+                        decls@[c2],
+                        before[c2]@[k],
+                        k,
+                        b as int,
+                        kept_upper as int,
+                        kept_any,
+                        upper as int,
+                        any,
+                    )
+                } else {
+                    before[c2]@[k]
+                },
+        decreases nc - c,
+    {
+        if matches!(decls[c].kind, Kind::Append) {
+            let ahead = decls[c].ahead;
+            let end = if kept_any { kept_upper + ahead } else { kept_upper };
+            let limit = if any { upper + ahead } else { upper };
+
+            // Take the context's row out of the table so its cells change in place.
+            let mut row: Vec<Cell> = Vec::new();
+            tab.set_and_swap(c, &mut row);
+            release_row(&mut row, c, b, ni, end, limit, &mut released);
+            tab.set_and_swap(c, &mut row);
+        }
+        c = c + 1;
+    }
+    released
+}
+
+/// `Trim(r, keep)` on running request `req`, taken out of slot `r` of the state `s`: its first
+/// `keep` steps stay, and in each appended context every private block at or past the kept
+/// reservation's end is released (its contents go). Visits only the blocks between the kept
+/// reservation's end and the old one's, past which the request holds no private block.
+fn trim_request(
+    req: &mut Request,
+    keep: usize,
+    decls: &Vec<ContextDecl>,
+    b: usize,
+    ni: usize,
+    Ghost(s): Ghost<Contexts>,
+    Ghost(r): Ghost<int>,
+) -> (released: Vec<(usize, usize)>)
+    requires
+        s.state_wf(),
+        0 <= r < s.reqs@.len(),
+        s.reqs@[r].state == RequestState::Running,
+        *old(req) == s.reqs@[r],
+        decls@ == s.decls@,
+        b == s.block_size,
+        ni == s.num_indices,
+        keep <= old(req).steps@.len(),
+    ensures
+        spec_trim(s, *old(req), *final(req), keep as int),
+{
+    let ghost p = *req;
+    let ghost nc = s.decls@.len() as int;
+    proof {
+        lemma_req_inv(s);
+        assert(req_body(s, p));
+        assert(spec_req_shape(p, nc, ni as int, b as nat));
+        lemma_sum_bounds_subrange_mono(p.steps@, keep as int, p.steps@.len() as int);
+        assert(p.steps@.subrange(0, p.steps@.len() as int) =~= p.steps@);
+        assert forall|c: int| 0 <= c < decls@.len() implies
+            spec_upper(p) + ((#[trigger] decls@[c]).ahead as int) + (b as int) <= usize::MAX
+        by {
+            assert(s.decl_ok(s.decls@[c]));
+        };
+    }
+
+    // The reservations before and after: `Upper(r)` and the kept steps' share of it.
+    let count = req.steps.len();
+    let kept_upper = upper_through(req, keep);
+    let upper = upper_through(req, count);
+
+    let released = release_table(&mut req.tab, decls, b, ni, kept_upper, keep > 0, upper, count > 0);
+    req.steps.truncate(keep);
+    req.pval = Ghost(trim_pval(s, p, keep as int));
+
+    // A private block lies before the old reservation's end (C12), so the blocks released up to
+    // it are every private block past the kept reservation's end.
+    proof {
+        let q = *req;
+        assert forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni as int implies {
+            let gone = trim_gone(s, p, keep as int, c, k);
+            &&& #[trigger] q.tab@[c]@[k] == if gone { Cell::Empty } else { p.tab@[c]@[k] }
+            &&& q.pval@[c][k] == if gone { blank_val(s.block_size as nat) } else { p.pval@[c][k] }
+        } by {
+            assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
+        };
+        assert forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni as int implies
+            (#[trigger] q.pval@[c][k]).len() == b as int
+        by {
+            assert(p.pval@[c][k].len() == b as int);
+        };
+    }
+    released
+}
+
+// ---------------------------------------------------------------------------
+// The operations
+// ---------------------------------------------------------------------------
+
+impl Contexts {
+    /// `Input::Pick`: queues a step of running request `request` with `bound` positions past
+    /// `Upper(r)` (`1 <= bound <= max_bound`, at most `max_in_flight` steps in flight, through
+    /// at most `max_len`). In each appended context every empty cell of a block holding one of
+    /// those positions, or of the context's `ahead` past them, becomes private. Emits `Picked`
+    /// with the step's positions and, per appended context, the position through which the pool
+    /// must place its pages; an input that cannot run is rejected and changes nothing else.
+    pub(crate) fn pick(&mut self, request: usize, bound: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_pick(*old(self), *final(self), request, bound) || spec_stutter(*old(self), *final(self)),
+    {
+        let ghost pre = *self;
+
+        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running) {
+            self.emit(Output::Rejected { reason: "pick: request is not running" });
+            return;
+        }
+        if self.reqs[request].steps.len() >= self.max_in_flight {
+            self.emit(Output::Rejected { reason: "pick: steps in flight at the limit" });
+            return;
+        }
+        if bound == 0 || bound > self.max_bound {
+            self.emit(Output::Rejected { reason: "pick: bound out of range" });
+            return;
+        }
+
+        // `Upper(r)` lies within the request's length (`req_inv`), so its sum does not overflow.
+        let ghost p = pre.reqs@[request as int];
+        proof {
+            lemma_req_inv(pre);
+            assert(req_body(pre, p));
+            assert(p.steps@.subrange(0, p.steps@.len() as int) =~= p.steps@);
+        }
+        let upper = upper_through(&self.reqs[request], self.reqs[request].steps.len());
+        if bound > self.max_len - upper {
+            self.emit(Output::Rejected { reason: "pick: reservation past the request's length" });
+            return;
+        }
+        let top = upper + bound;
+
+        // Reserve the step's positions in place: take the request out of its slot, mark the
+        // blocks, queue the step, and put the request back.
+        proof {
+            assert(spec_req_shape(p, pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat));
+            assert forall|c: int| 0 <= c < pre.decls@.len() implies
+                (top as int) + ((#[trigger] pre.decls@[c]).ahead as int) + (pre.block_size as int) <= usize::MAX
+            by {
+                assert(pre.decl_ok(pre.decls@[c]));
+            };
+        }
+        let mut req = vacant_request();
+        self.reqs.set_and_swap(request, &mut req);
+        let reserve = reserve_table(&mut req.tab, &self.decls, self.block_size, self.num_indices, upper, top);
+        req.steps.push(
+            Step {
+                bound,
+                asked: top,
+                placed: false,
+                forwarded: false,
+                base: 0,
+                top: 0,
+                committed_pos: 0,
+                out: Vec::new(),
+                inputs: Ghost(Seq::empty()),
+                record: Ghost(Seq::empty()),
+            },
+        );
+        self.reqs.set_and_swap(request, &mut req);
+
+        proof {
+            assert(spec_pick(pre, *self, request, bound)) by {
+                reveal(spec_pick);
+                assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != request as int implies
+                    (#[trigger] self.reqs@[rr]) == pre.reqs@[rr]
+                by {};
+                assert forall|g: int| 0 <= g < pre.shared@.len() implies
+                    #[trigger] spec_group_same(pre, *self, g)
+                by {};
+            };
+            lemma_pick_preserves(pre, *self, request, bound);
+        }
+        let ghost mid = *self;
+        self.emit(Output::Picked { request, base: upper, top, reserve });
+        proof {
+            lemma_stutter_keeps(pre, mid, *self);
+            reveal(spec_pick);
+        }
+    }
+
+    /// `Input::Placed`: the pool placed running request `request`'s oldest unplaced
+    /// reservation, which it was asked to place through `through` (`Picked::top`). Marks that
+    /// step placed and emits `Placed`; an input that names no such reservation is rejected and
+    /// changes nothing else.
+    pub(crate) fn placed(&mut self, request: usize, through: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_placed(*old(self), *final(self), request, through) || spec_stutter(*old(self), *final(self)),
+    {
+        let ghost pre = *self;
+
+        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running) {
+            self.emit(Output::Rejected { reason: "placed: request is not running" });
+            return;
+        }
+
+        // The pool answers in the order it was asked: the oldest unplaced step.
+        proof {
+            lemma_step_inv(pre);
+            assert(step_body(pre, pre.reqs@[request as int]));
+        }
+        let i = placed_count(&self.reqs[request].steps);
+        if i >= self.reqs[request].steps.len() {
+            self.emit(Output::Rejected { reason: "placed: no reservation waiting to be placed" });
+            return;
+        }
+        if self.reqs[request].steps[i].asked != through {
+            self.emit(Output::Rejected { reason: "placed: not the oldest waiting reservation" });
+            return;
+        }
+
+        let mut req = vacant_request();
+        self.reqs.set_and_swap(request, &mut req);
+        req.steps[i].placed = true;
+        self.reqs.set_and_swap(request, &mut req);
+
+        proof {
+            assert(spec_placed(pre, *self, request, through)) by {
+                reveal(spec_placed);
+                assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != request as int implies
+                    (#[trigger] self.reqs@[rr]) == pre.reqs@[rr]
+                by {};
+                assert forall|g: int| 0 <= g < pre.shared@.len() implies
+                    #[trigger] spec_group_same(pre, *self, g)
+                by {};
+            };
+            lemma_placed_preserves(pre, *self, request, through);
+        }
+        let ghost mid = *self;
+        self.emit(Output::Placed { request, through });
+        proof {
+            lemma_stutter_keeps(pre, mid, *self);
+            reveal(spec_placed);
+        }
+    }
+
+    /// `Input::Short`: the pool could not place running request `request`'s unplaced
+    /// reservations. Their steps (none of which ran) are dropped, the placed ones stay, and every
+    /// private block past the kept reservation is released. Emits `Withdrawn` with the number of
+    /// steps dropped and the cells released; an input with no unplaced reservation is rejected
+    /// and changes nothing else.
+    pub(crate) fn short(&mut self, request: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_short(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+    {
+        let ghost pre = *self;
+
+        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running) {
+            self.emit(Output::Rejected { reason: "short: request is not running" });
+            return;
+        }
+
+        // The placed steps form a prefix; the steps past it are the ones dropped.
+        proof {
+            lemma_step_inv(pre);
+            assert(step_body(pre, pre.reqs@[request as int]));
+        }
+        let keep = placed_count(&self.reqs[request].steps);
+        let count = self.reqs[request].steps.len();
+        if keep >= count {
+            self.emit(Output::Rejected { reason: "short: no reservation waiting to be placed" });
+            return;
+        }
+
+        let mut req = vacant_request();
+        self.reqs.set_and_swap(request, &mut req);
+        let released = trim_request(
+            &mut req,
+            keep,
+            &self.decls,
+            self.block_size,
+            self.num_indices,
+            Ghost(pre),
+            Ghost(request as int),
+        );
+        self.reqs.set_and_swap(request, &mut req);
+
+        proof {
+            assert(spec_short(pre, *self, request)) by {
+                reveal(spec_short);
+                assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != request as int implies
+                    (#[trigger] self.reqs@[rr]) == pre.reqs@[rr]
+                by {};
+                assert forall|g: int| 0 <= g < pre.shared@.len() implies
+                    #[trigger] spec_group_same(pre, *self, g)
+                by {};
+            };
+            lemma_short_preserves(pre, *self, request);
+        }
+        let ghost mid = *self;
+        self.emit(Output::Withdrawn { request, steps: count - keep, released });
+        proof {
+            lemma_stutter_keeps(pre, mid, *self);
+            reveal(spec_short);
+        }
+    }
+
+    /// `Input::Withdraw`: running request `request`'s newest step, which has not run, is
+    /// dropped, and every private block past the reservation of the steps that stay is
+    /// released. Emits `Withdrawn` with the cells released; an input with no step, or whose
+    /// newest step ran, is rejected and changes nothing else.
+    pub(crate) fn withdraw(&mut self, request: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_withdraw(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+    {
+        let ghost pre = *self;
+
+        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running) {
+            self.emit(Output::Rejected { reason: "withdraw: request is not running" });
+            return;
+        }
+        let count = self.reqs[request].steps.len();
+        if count == 0 {
+            self.emit(Output::Rejected { reason: "withdraw: no step in flight" });
+            return;
+        }
+        if self.reqs[request].steps[count - 1].forwarded {
+            self.emit(Output::Rejected { reason: "withdraw: the newest step ran" });
+            return;
+        }
+
+        let mut req = vacant_request();
+        self.reqs.set_and_swap(request, &mut req);
+        let released = trim_request(
+            &mut req,
+            count - 1,
+            &self.decls,
+            self.block_size,
+            self.num_indices,
+            Ghost(pre),
+            Ghost(request as int),
+        );
+        self.reqs.set_and_swap(request, &mut req);
+
+        proof {
+            assert(spec_withdraw(pre, *self, request)) by {
+                reveal(spec_withdraw);
+                assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != request as int implies
+                    (#[trigger] self.reqs@[rr]) == pre.reqs@[rr]
+                by {};
+                assert forall|g: int| 0 <= g < pre.shared@.len() implies
+                    #[trigger] spec_group_same(pre, *self, g)
+                by {};
+            };
+            lemma_withdraw_preserves(pre, *self, request);
+        }
+        let ghost mid = *self;
+        self.emit(Output::Withdrawn { request, steps: 1, released });
+        proof {
+            lemma_stutter_keeps(pre, mid, *self);
+            reveal(spec_withdraw);
+        }
+    }
+}
+
+} // verus!

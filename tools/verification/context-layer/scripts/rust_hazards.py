@@ -1,50 +1,34 @@
 #!/usr/bin/env python3
 # ruff: noqa: E501
-"""Rust-side hazard verification runner for `Contexts` (`core/src/contexts/`).
+"""Rust-side hazards of the context layer (`core/src/contexts/`).
 
-Covers the unmutated baseline (all 12 properties C1-C12 hold) PLUS ALL 13 hazards
-listed in `tools/verification/context-layer/scripts/suite.sh`:
+Each hazard of `scripts/suite.sh` is behaviour of an implementation that breaks
+one rule of `Contexts.tla`. Here each is a surgical, verbatim (`count == 1`)
+mutation of the Rust guard that implements that rule, applied to a temporary
+copy of the shipped sources (the workspace is never touched), and shown to
+break the property `suite.sh` states for it in one of two ways:
 
-  12 direct `Contexts` runtime exec-guard hazards (surgical verbatim 1-guard
-  mutations in a temp copy of shipped `core/src/contexts/`, compiled
-  with `rustc --edition=2024 -C panic=abort`):
-    1.  `CommitAll`     -> `Coherent`                     (C1)
-    3.  `SnapshotDraft` -> `Snapshotted`                  (C4)
-    4.  `ReclaimHeld`   -> `Retained|Isolated|Coherent`   (C2/C5/C1)
-    5.  `WindowEarly`   -> `Retained`                     (C2)
-    6.  `MapDeepest`    -> `Retained|Coherent`            (C2/C1)
-    7.  `FaultKeep`     -> `Coherent`                     (C1)
-    8.  `Versionless`   -> `Keyed|Coherent`               (C3/C1)
-    9.  `PreemptStep`   -> `Isolated|Coherent`            (C5/C1)
-    10. `MoveAppended`  -> `HandoffKeeps`                 (C7)
-    11. `FaultReleases` -> `FaultKeeps`                   (C8)
-    12. `ReserveLanded` -> `Reserved|Isolated`            (C9/C5)
-    13. `DiscardKeeps`  -> `Released`                     (C12)
+  runtime  the mutated crate compiles, and a workload built for the rule runs
+           on it while the harness checks, after every input, the executable
+           part of `ContextSafety.tla` (C1's cells and digests, C2, C5, C6,
+           C7, C8, C9, C11, C12, C13, C14) and `Contexts::check()`: some
+           violation names the stated property;
+  Verus    the property is about ghost contents (a position's or value's
+           content, `ever`): Verus rejects the shipped proof of the single
+           mutated function, which verifies unmutated.
 
-  1 ghost-content + runner-speculation guard hazard (`KeepLive` -> `Coherent`, C1):
-    2.  `KeepLive`      -> `Coherent`                     (C1)
-        In `core/src/contexts/`, `Block.val` is ghost-tracked by Verus
-        and settled to `m` via `self.forward_write_live(r, m, inputs);` in
-        `forward_write_live_and_mark`; the corresponding device-side settle
-        select lives in `backends/engine/src/runner/step/execute.rs`. For
-        `KeepLive`, this runner:
-          a. Verifies the exact engine runner guard exists verbatim (`count == 1`)
-             in `backends/engine/src/runner/step/execute.rs`;
-          b. Mutates `self.forward_write_live(r, m, inputs);` (`count == 1`) in a
-             temp copy of `core/src/contexts/`, compiles cleanly with
-             `rustc --edition=2024 -C panic=abort`, and runs Verus
-             (`--verify-only-module contexts::ops_step --verify-function Contexts::forward_write_live_and_mark`)
-             asserting Verus REJECTS the mutated code while the unmutated
-             baseline verifies cleanly (`0 errors`); AND
-          c. Runs the coupled runtime counterexample harness against compiled
-             `Contexts` asserting `VIOLATED:Coherent`.
+The baseline runs every workload on the unmutated crate (no violation), Verus
+on the whole shipped contexts module, and Verus on each function a Verus
+hazard mutates. The device-side sibling of `KeepLive` (the copy of the
+recurrent states by the indices the fused verification epilogue derives from
+each row's last accepted token) is checked verbatim in the engine's runner.
 
-Compiles ONLY `(collections, machine, contexts)` against cached
-`vstd`/`verus_builtin`/`verus_builtin_macros` rlibs. Workspace files are NEVER
-modified.
+Compiles an isolated `evoserve_core` crate (`collections`, `machine`, `key`,
+`sha256`, `contexts`) with `rustc` against cached `vstd`/`verus_builtin`
+artifacts.
 
 Usage:
-    rust_hazards.py [--deps-dir DIR] [--workers N]
+    rust_hazards.py [NAME ...] [--deps-dir DIR] [--workers N]
 """
 
 from __future__ import annotations
@@ -54,13 +38,6 @@ import concurrent.futures
 import dataclasses
 import importlib.util
 import os
-import sys as _tp_sys
-import pathlib as _tp_pathlib
-_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
-if _tp_dir not in _tp_sys.path:
-    _tp_sys.path.insert(0, _tp_dir)
-import tool_paths as _tool_paths
-
 import re
 import subprocess
 import sys
@@ -83,1519 +60,1162 @@ def _load_module(name: str, path: Path) -> Any:
     return mod
 
 
+# The shared helpers import `tool_paths` by name from their own directory.
 sys.path.insert(0, str(VERIF_DIR))
+tool_paths = _load_module("_ctx_haz_tool_paths", VERIF_DIR / "tool_paths.py")
 shared_hazards = _load_module("_ctx_haz_shared", VERIF_DIR / "rust_hazards.py")
+tlc_drive = _load_module("_ctx_haz_tlc_drive", HERE / "tlc_drive.py")
 
-CORE_MODULES = ("collections", "machine")
-VERUS_BIN = _tool_paths.find_verus()
-
-# Verbatim engine-runner guard in `backends/engine/src/runner/step/execute.rs`
-# corresponding to `KeepLive` (copying recurrent state frames of `last` into live).
-ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
-    (
-        "KeepLive_settle_live_state",
-        "backends/engine/src/runner/step/execute.rs",
-        """                let read = self
-                    .column(Column::TokenFrames, (tokens, frames))?
-                    .index_select(&last, 0)?;""",
-    ),
+Mutation = shared_hazards.Mutation
+CONTEXTS = "core/src/contexts"
+MODEL = shared_hazards.ModelSpec(
+    name="context-layer",
+    core_modules=tlc_drive.CORE_MODULES,
+    core_dirs=("contexts",),
+    harness_rs="",
+    hazards=(),
 )
 
-CONTEXTS_HARNESS_RS = r"""
-use evoserve_core::contexts::{
-    BlockKey, BlockState, ContextDecl, Contexts, Input, KeyForm, Kind, Output, Request,
-    RequestState, Step, Token,
-};
-use evoserve_core::machine::{Machine, drain};
-
-fn fail(prop: &str, msg: &str) -> ! {
-    println!("VIOLATED:{prop}: {msg}");
-    std::process::exit(1);
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ContentVal {
-    ver: usize,
-    ctx: usize,
-    tokens: Vec<Token>,
-}
-
-fn ran_count(steps: &[Step]) -> usize {
-    steps.iter().take_while(|s| s.forwarded).count()
-}
-
-fn sum_bounds(steps: &[Step]) -> usize {
-    steps.iter().map(|s| s.bound).sum()
-}
-
-fn dev_n(req: &Request) -> usize {
-    let rc = ran_count(&req.steps);
-    if rc == 0 {
-        req.n
-    } else {
-        req.steps[rc - 1].committed_pos
-    }
-}
-
-fn dev_rec(req: &Request) -> &[Token] {
-    let rc = ran_count(&req.steps);
-    if rc == 0 {
-        &req.rec
-    } else {
-        &req.steps[rc - 1].out
-    }
-}
-
-fn written_max(kept: usize, rest: &[Step]) -> usize {
-    rest.iter()
-        .filter(|s| s.forwarded)
-        .map(|s| s.top)
-        .fold(kept, usize::max)
-}
-
-fn pos_content(ver: usize, ctx: usize, by_content: bool, seq: &[Token], i: usize) -> ContentVal {
-    let tokens = if by_content {
-        vec![seq[i]]
-    } else {
-        seq[..=i].to_vec()
-    };
-    ContentVal { ver, ctx, tokens }
-}
-
-fn state_at(ver: usize, ctx: usize, seq: &[Token], d: usize) -> ContentVal {
-    ContentVal {
-        ver,
-        ctx,
-        tokens: seq[..d].to_vec(),
-    }
-}
-
-fn key_content(key: &BlockKey, bs: usize) -> Vec<Option<ContentVal>> {
-    match key.form {
-        KeyForm::Content => (0..bs)
-            .map(|j| {
-                Some(ContentVal {
-                    ver: key.ver,
-                    ctx: key.ctx,
-                    tokens: vec![key.tokens[j]],
-                })
-            })
-            .collect(),
-        KeyForm::Prefix => {
-            let base = key.tokens.len() - bs;
-            (0..bs)
-                .map(|j| {
-                    Some(ContentVal {
-                        ver: key.ver,
-                        ctx: key.ctx,
-                        tokens: key.tokens[..base + j + 1].to_vec(),
-                    })
-                })
-                .collect()
-        }
-        KeyForm::Snapshot => (0..bs)
-            .map(|j| {
-                if j == 0 {
-                    Some(ContentVal {
-                        ver: key.ver,
-                        ctx: key.ctx,
-                        tokens: key.tokens.clone(),
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect(),
-    }
-}
-
-/// Shadow runner memory paired with real `Contexts` to check all 12 `ContextSafety.tla`
-/// properties C1-C12 (`Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded`,
-/// `HandoffKeeps`, `FaultKeeps`, `Reserved`, `Published`, `Recorded`, `Released`) on every transition.
-struct RunnerEnv {
-    m: Contexts,
-    bval: Vec<Vec<Option<ContentVal>>>,
-    /// Dispatched runner steps that hold private step blocks until `Commit`, `Discard`, or `Fault`.
-    dispatched: Vec<Vec<(usize, usize, Vec<Vec<Option<usize>>>)>>,
-    /// Mirrors `KeepLive` runner settle-to-`last` guard (`execute.rs`).
-    settle_live_on_forward: bool,
-}
-
-impl RunnerEnv {
-    fn new(
-        bs: usize,
-        max_len: usize,
-        max_bound: usize,
-        max_in_flight: usize,
-        decls: Vec<ContextDecl>,
-        caps: Vec<usize>,
-        total_blocks: usize,
-        settle_live_on_forward: bool,
-    ) -> Self {
-        Self {
-            m: Contexts::new(bs, max_len, max_bound, max_in_flight, decls, caps, total_blocks),
-            bval: vec![vec![None; bs]; total_blocks],
-            dispatched: Vec::new(),
-            settle_live_on_forward,
-        }
-    }
-
-    fn step(&mut self, input: Input, tag: &str) -> Vec<Output> {
-        let bs = self.m.block_size();
-        let pre_ver = self.m.version();
-        let pre_reqs = self.m.requests().to_vec();
-        let has_ow = self.m.decls().iter().any(|d| d.kind == Kind::Overwrite);
-        let is_fault = matches!(input, Input::Fault);
-
-        self.m.take(input.clone());
-        let outs = drain(&mut self.m);
-
-        for out in &outs {
-            match out {
-                Output::Added { .. } => {
-                    self.dispatched.push(Vec::new());
-                }
-                Output::Admitted {
-                    request,
-                    prefix,
-                    live_blocks,
-                    ..
-                } => {
-                    let req = &self.m.requests()[*request];
-                    for &(c, lb) in live_blocks {
-                        let restored_depth = if *prefix > 0
-                            && req.tab[c][(*prefix / bs) - 1].is_some()
-                        {
-                            *prefix
-                        } else {
-                            0
-                        };
-                        self.bval[lb] = vec![None; bs];
-                        self.bval[lb][0] = Some(state_at(pre_ver, c, &req.rec, restored_depth));
-                    }
-                }
-                Output::Picked {
-                    request, base, top, ..
-                } => {
-                    let s = self.m.requests()[*request].steps.last().expect("picked step");
-                    self.dispatched[*request].push((*base, *top, s.blocks.clone()));
-                }
-                Output::Forwarded { request } => {
-                    let rc = ran_count(&pre_reqs[*request].steps);
-                    let req = &self.m.requests()[*request];
-                    let s = &req.steps[rc];
-                    // Construct device-side `inputs` of length `s.top`: committed positions match
-                    // `s.out[..s.committed_pos]`, while any rejected draft position holds a token
-                    // distinct from the sampled token in `s.out`.
-                    let mut inputs = s.out[..s.committed_pos].to_vec();
-                    for i in s.committed_pos..s.top {
-                        let wrong = if i < s.out.len() {
-                            if s.out[i] == 1 { 2 } else { 1 }
-                        } else {
-                            1
-                        };
-                        inputs.push(wrong);
-                    }
-                    let settle_pos = if self.settle_live_on_forward {
-                        s.committed_pos
-                    } else {
-                        s.top
-                    };
-                    for (c, decl) in self.m.decls().iter().enumerate() {
-                        match decl.kind {
-                            Kind::Append => {
-                                for i in s.base..s.top {
-                                    let b = s.blocks[c][i / bs].expect("step append block");
-                                    self.bval[b][i % bs] =
-                                        Some(pos_content(pre_ver, c, decl.by_content, &inputs, i));
-                                }
-                            }
-                            Kind::Overwrite => {
-                                if let Some(lb) = req.live[c] {
-                                    self.bval[lb] = vec![None; bs];
-                                    self.bval[lb][0] = Some(state_at(pre_ver, c, &inputs, settle_pos));
-                                }
-                            }
-                        }
-                    }
-                }
-                Output::Committed {
-                    request,
-                    committed_pos,
-                    done,
-                    published,
-                    freed,
-                    ..
-                } => {
-                    let pre_s = &pre_reqs[*request].steps[0];
-                    let pre_rest = &pre_reqs[*request].steps[1..];
-                    let written = written_max(*committed_pos, pre_rest);
-                    // Record newly created snapshot contents before clearing freed blocks.
-                    for (b, key) in published {
-                        if key.form == KeyForm::Snapshot {
-                            self.bval[*b] = vec![None; bs];
-                            self.bval[*b][0] = Some(ContentVal {
-                                ver: pre_ver,
-                                ctx: key.ctx,
-                                tokens: key.tokens.clone(),
-                            });
-                        }
-                    }
-                    for &b in freed {
-                        self.bval[b] = vec![None; bs];
-                    }
-                    if !*done {
-                        let req = &self.m.requests()[*request];
-                        for (c, decl) in self.m.decls().iter().enumerate() {
-                            if decl.kind == Kind::Append {
-                                for (k, &cell) in req.tab[c].iter().enumerate() {
-                                    if let Some(b) = cell {
-                                        if self.m.blocks()[b].state == BlockState::Private {
-                                            for j in 0..bs {
-                                                let pos = k * bs + j;
-                                                if pos >= written && pos < pre_s.top {
-                                                    self.bval[b][j] = None;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if !self.dispatched[*request].is_empty() {
-                            self.dispatched[*request].remove(0);
-                        }
-                    } else {
-                        self.dispatched[*request].clear();
-                    }
-                }
-                Output::Discarded { request, freed } => {
-                    for &b in freed {
-                        self.bval[b] = vec![None; bs];
-                    }
-                    self.dispatched[*request].clear();
-                }
-                Output::Preempted { freed, .. } => {
-                    // Notice: `dispatched[*request]` is intentionally NOT cleared on Preempt
-                    // because a runner step already dispatched before a step boundary still
-                    // references its blocks (`PreemptStep` -> `Isolated`).
-                    for &b in freed {
-                        self.bval[b] = vec![None; bs];
-                    }
-                }
-                Output::Reclaimed { block } => {
-                    self.bval[*block] = vec![None; bs];
-                }
-                Output::FaultRecovered { reset, kept, freed } => {
-                    for &b in freed {
-                        self.bval[b] = vec![None; bs];
-                    }
-                    for &r in reset {
-                        self.dispatched[r].clear();
-                    }
-                    for &r in kept {
-                        self.dispatched[r].clear();
-                        let base = pre_reqs[r].n;
-                        let req = &self.m.requests()[r];
-                        for (c, decl) in self.m.decls().iter().enumerate() {
-                            if decl.kind == Kind::Append {
-                                for (k, &cell) in req.tab[c].iter().enumerate() {
-                                    if let Some(b) = cell {
-                                        if self.m.blocks()[b].state == BlockState::Private {
-                                            for j in 0..bs {
-                                                if k * bs + j >= base {
-                                                    self.bval[b][j] = None;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Output::Replaced { freed, .. } => {
-                    for &b in freed {
-                        self.bval[b] = vec![None; bs];
-                    }
-                }
-                Output::MovedGroup { copies, freed, .. } => {
-                    let prev_bval = self.bval.clone();
-                    for &(src, dst) in copies {
-                        self.bval[dst] = prev_bval[src].clone();
-                    }
-                    for &b in freed {
-                        self.bval[b] = vec![None; bs];
-                    }
-                }
-                Output::Rejected { .. } => {}
-            }
-        }
-
-        self.check_c1_to_c12(&pre_reqs, has_ow, is_fault, tag);
-        outs
-    }
-
-    fn check_c1_to_c12(
-        &self,
-        pre_reqs: &[Request],
-        has_ow: bool,
-        is_fault: bool,
-        tag: &str,
-    ) {
-        let bs = self.m.block_size();
-        let decls = self.m.decls();
-        let blocks = self.m.blocks();
-        let reqs = self.m.requests();
-        let ver = self.m.version();
-
-        // C7 HandoffKeeps
-        for (r, pre) in pre_reqs.iter().enumerate() {
-            let cur = &reqs[r];
-            if cur.group != pre.group && pre.state == RequestState::Running {
-                if cur.state != RequestState::Running || cur.n != pre.n {
-                    fail(
-                        "HandoffKeeps",
-                        &format!("{tag}: moving req {r} dropped progress (state={:?}, n={} vs pre n={})", cur.state, cur.n, pre.n),
-                    );
-                }
-            }
-        }
-
-        // C8 FaultKeeps
-        if is_fault {
-            for (r, pre) in pre_reqs.iter().enumerate() {
-                let rc = ran_count(&pre.steps);
-                let must_keep = pre.state == RequestState::Running && (rc == 0 || !has_ow);
-                if must_keep {
-                    let cur = &reqs[r];
-                    if cur.state != RequestState::Running || cur.n != pre.n {
-                        fail(
-                            "FaultKeeps",
-                            &format!("{tag}: fault reset req {r} that had no overwritten forward (state={:?}, n={} vs pre n={})", cur.state, cur.n, pre.n),
-                        );
-                    }
-                }
-            }
-        }
-
-        // C11 Recorded
-        for (r, pre) in pre_reqs.iter().enumerate() {
-            let cur = &reqs[r];
-            if cur.rec.len() < pre.rec.len() || &cur.rec[..pre.rec.len()] != pre.rec.as_slice() {
-                fail(
-                    "Recorded",
-                    &format!("{tag}: req {r} record mutated/truncated ({:?} -> {:?})", pre.rec, cur.rec),
-                );
-            }
-        }
-
-        // C4 Snapshotted & C10 Published
-        for (b, blk) in blocks.iter().enumerate() {
-            if blk.state == BlockState::Shared {
-                if let Some(ref key) = blk.key {
-                    if key.form == KeyForm::Snapshot && !self.m.committed_prefixes().contains(&key.tokens) {
-                        fail(
-                            "Snapshotted",
-                            &format!("{tag}: snapshot block {b} prefix {:?} was never committed", key.tokens),
-                        );
-                    }
-                    if key.form == KeyForm::Prefix && !self.m.committed_prefixes().contains(&key.tokens) {
-                        fail(
-                            "Published",
-                            &format!("{tag}: prefix block {b} prefix {:?} was never committed", key.tokens),
-                        );
-                    }
-                }
-            }
-        }
-
-        // C3 Keyed
-        for (b, blk) in blocks.iter().enumerate() {
-            if blk.state == BlockState::Shared {
-                let Some(ref key) = blk.key else {
-                    fail("Keyed", &format!("{tag}: shared block {b} missing key"));
-                };
-                let exp = key_content(key, bs);
-                if self.bval[b] != exp {
-                    fail(
-                        "Keyed",
-                        &format!("{tag}: shared block {b} content {:?} != key_content({key:?})", self.bval[b]),
-                    );
-                }
-            }
-        }
-
-        // C2 Retained
-        for (r, req) in reqs.iter().enumerate() {
-            if req.state != RequestState::Running {
-                continue;
-            }
-            for (c, decl) in decls.iter().enumerate() {
-                if decl.kind != Kind::Append {
-                    continue;
-                }
-                for i in 0..req.n {
-                    let reads = decl.window == 0 || i + decl.window >= req.n;
-                    if reads {
-                        match req.tab[c][i / bs] {
-                            None => fail(
-                                "Retained",
-                                &format!("{tag}: req {r} ctx {c} dropped in-window position {i} (n={})", req.n),
-                            ),
-                            Some(b) => {
-                                if blocks[b].state == BlockState::Free || self.bval[b][i % bs].is_none() {
-                                    fail(
-                                        "Retained",
-                                        &format!("{tag}: req {r} ctx {c} pos {i} points to free/empty block {b}"),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // C12 Released
-        for (r, req) in reqs.iter().enumerate() {
-            if req.state != RequestState::Running {
-                if !req.steps.is_empty() {
-                    fail("Released", &format!("{tag}: non-running req {r} retains {} steps", req.steps.len()));
-                }
-                for (c, row) in req.tab.iter().enumerate() {
-                    for (k, &cell) in row.iter().enumerate() {
-                        if let Some(b) = cell {
-                            if blocks[b].state != BlockState::Shared {
-                                fail(
-                                    "Released",
-                                    &format!("{tag}: non-running req {r} retains private block {b} at tab[{c}][{k}]"),
-                                );
-                            }
-                        }
-                    }
-                }
-                for (c, &cell) in req.live.iter().enumerate() {
-                    if let Some(b) = cell {
-                        fail("Released", &format!("{tag}: non-running req {r} retains live block {b} at ctx {c}"));
-                    }
-                }
-            }
-        }
-
-        // C9 Reserved
-        for (r, req) in reqs.iter().enumerate() {
-            if req.state != RequestState::Running {
-                continue;
-            }
-            let upper = req.n + sum_bounds(&req.steps);
-            for (c, decl) in decls.iter().enumerate() {
-                if decl.kind != Kind::Append {
-                    continue;
-                }
-                for k in 0..req.tab[c].len() {
-                    if k * bs < upper && (k + 1) * bs > req.n {
-                        match req.tab[c][k] {
-                            None => fail(
-                                "Reserved",
-                                &format!("{tag}: req {r} ctx {c} k={k} unreserved for [{}..{upper})", req.n),
-                            ),
-                            Some(b) => {
-                                let holders: Vec<usize> = (0..reqs.len()).filter(|&rr| self.m.holds(rr, b)).collect();
-                                if blocks[b].state != BlockState::Private || holders != vec![r] {
-                                    fail(
-                                        "Reserved",
-                                        &format!("{tag}: req {r} ctx {c} k={k} block {b} state={:?} holders={holders:?}", blocks[b].state),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // C5 Isolated (including dispatched runner steps)
-        for (b, blk) in blocks.iter().enumerate() {
-            if blk.state == BlockState::Private {
-                let holders: Vec<usize> = (0..reqs.len()).filter(|&r| self.m.holds(r, b)).collect();
-                if holders.len() > 1 {
-                    fail("Isolated", &format!("{tag}: private block {b} has multiple holders {holders:?}"));
-                }
-            }
-        }
-        for (r, req) in reqs.iter().enumerate() {
-            for b in 0..blocks.len() {
-                if self.m.holds(r, b) {
-                    if blocks[b].state == BlockState::Free || blocks[b].group != Some(req.group) {
-                        fail(
-                            "Isolated",
-                            &format!("{tag}: req {r} holds block {b} with state={:?}, group={:?}", blocks[b].state, blocks[b].group),
-                        );
-                    }
-                }
-            }
-            for &(base, top, ref step_blocks) in &self.dispatched[r] {
-                for (c, decl) in decls.iter().enumerate() {
-                    if decl.kind == Kind::Append {
-                        for k in 0..step_blocks[c].len() {
-                            if k * bs < top && (k + 1) * bs > base {
-                                let Some(b) = step_blocks[c][k] else {
-                                    fail("Isolated", &format!("{tag}: dispatched step missing block"));
-                                };
-                                let holders: Vec<usize> = (0..reqs.len()).filter(|&rr| self.m.holds(rr, b)).collect();
-                                if blocks[b].state != BlockState::Private || holders != vec![r] {
-                                    fail(
-                                        "Isolated",
-                                        &format!("{tag}: dispatched step for req {r} references block {b} with state={:?}, holders={holders:?}", blocks[b].state),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // C1 Coherent
-        for (r, req) in reqs.iter().enumerate() {
-            if req.state != RequestState::Running {
-                continue;
-            }
-            let dn = dev_n(req);
-            let drec = dev_rec(req);
-            if drec.len() < req.rec.len() || &drec[..req.rec.len()] != req.rec.as_slice() || req.n > dn {
-                fail("Coherent", &format!("{tag}: req {r} dev progress inconsistent (n={}, dn={dn})", req.n));
-            }
-            for (c, decl) in decls.iter().enumerate() {
-                match decl.kind {
-                    Kind::Append => {
-                        for i in 0..dn {
-                            let reads = decl.window == 0 || i + decl.window >= req.n;
-                            if reads {
-                                if let Some(b) = req.tab[c][i / bs] {
-                                    if i >= drec.len() {
-                                        fail(
-                                            "Coherent",
-                                            &format!("{tag}: req {r} dn={dn} exceeds drec.len()={}", drec.len()),
-                                        );
-                                    }
-                                    let exp = pos_content(ver, c, decl.by_content, drec, i);
-                                    if self.bval[b][i % bs].as_ref() != Some(&exp) {
-                                        fail(
-                                            "Coherent",
-                                            &format!("{tag}: req {r} ctx {c} pos {i} content {:?} != expected {:?}", self.bval[b][i % bs], exp),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Kind::Overwrite => {
-                        let Some(lb) = req.live[c] else {
-                            fail("Coherent", &format!("{tag}: req {r} ctx {c} missing live block"));
-                        };
-                        if dn > drec.len() {
-                            fail("Coherent", &format!("{tag}: req {r} dn={dn} > drec.len()={}", drec.len()));
-                        }
-                        let exp = state_at(ver, c, drec, dn);
-                        if self.bval[lb][0].as_ref() != Some(&exp) {
-                            fail(
-                                "Coherent",
-                                &format!("{tag}: req {r} ctx {c} live content {:?} != expected {:?}", self.bval[lb][0], exp),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // C6 Bounded + `Contexts::check()`
-        if let Err(err) = self.m.check() {
-            if err.contains("C4") {
-                fail("Snapshotted", &format!("{tag}: check(): {err}"));
-            } else if err.contains("C3") {
-                fail("Keyed", &format!("{tag}: check(): {err}"));
-            } else if err.contains("C2") {
-                fail("Retained", &format!("{tag}: check(): {err}"));
-            } else if err.contains("C9") {
-                fail("Reserved", &format!("{tag}: check(): {err}"));
-            } else if err.contains("C12") {
-                fail("Released", &format!("{tag}: check(): {err}"));
-            } else if err.contains("C5") || err.contains("wrong group") {
-                fail("Isolated", &format!("{tag}: check(): {err}"));
-            } else if err.contains("C6") {
-                fail("Bounded", &format!("{tag}: check(): {err}"));
-            } else {
-                fail("Coherent", &format!("{tag}: check(): {err}"));
-            }
-        }
-    }
-}
-
-fn main() {
-    // =========================================================================
-    // 1. `CommitAll` -> `Coherent` (C1)
-    //    Prompt `[1, 2]` (`B = 2`): step 1 commits pos 0..1 (`n = 1`); step 2
-    //    reserves `bound = 2` (pos 1..3) with rejected draft at pos 2 (`tokens = [2]` -> `m = 2`).
-    //    Commit must keep only `m = 2` and drop private block 1 (pos 2), NOT keep
-    //    `top = 3` (which leaves rejected draft `1` at pos 2 while `rec[2] == 2`).
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            6,
-            2,
-            2,
-            vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-            vec![5],
-            5,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2] }, "CommitAll:add");
-        env.step(Input::Admit { request: 0 }, "CommitAll:admit");
-        env.step(Input::Pick { request: 0, bound: 1 }, "CommitAll:pick1");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "CommitAll:fwd1");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "CommitAll:commit1",
-        );
-        // Step 2: bound 2 (`from = 1, top = 3`), emits 1 token `[2]` -> `m = 2 < top = 3`.
-        env.step(Input::Pick { request: 0, bound: 2 }, "CommitAll:pick2");
-        env.step(Input::Forward { request: 0, tokens: vec![2] }, "CommitAll:fwd2");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "CommitAll:commit2",
-        );
-    }
-
-    // =========================================================================
-    // 2. `KeepLive` -> `Coherent` (C1)
-    //    Hybrid Append+Overwrite: verification step computes past a rejected draft;
-    //    Forward must settle live block back to `m = 3`, not leave `top = 4`.
-    // =========================================================================
-    {
-        // GUARD:KeepLive (mirrors `execute.rs` `index_select(&last, 0)` + `forward_write_live`)
-        let settle_live_on_forward = true;
-        let mut env = RunnerEnv::new(
-            2,
-            6,
-            2,
-            2,
-            vec![
-                ContextDecl::new("kv", Kind::Append, 0, false),
-                ContextDecl::new("gdn", Kind::Overwrite, 0, false),
-            ],
-            vec![6],
-            6,
-            settle_live_on_forward,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "KeepLive:add");
-        env.step(Input::Admit { request: 0 }, "KeepLive:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "KeepLive:pick1");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "KeepLive:fwd1");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![1] },
-            "KeepLive:commit1",
-        );
-        env.step(Input::Pick { request: 0, bound: 2 }, "KeepLive:pick2");
-        env.step(Input::Forward { request: 0, tokens: vec![2] }, "KeepLive:fwd2");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "KeepLive:commit2",
-        );
-    }
-
-    // =========================================================================
-    // 3. `SnapshotDraft` -> `Snapshotted` (C4)
-    //    Step with rejected draft reaches `top = 4` (block boundary 4) while `m = 3`
-    //    (boundary 0 since `base = 2`). Requesting `snapshots: [1]` MUST be rejected;
-    //    taking a snapshot at draft boundary 4 records an uncommitted prefix.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            6,
-            2,
-            2,
-            vec![
-                ContextDecl::new("kv", Kind::Append, 0, false),
-                ContextDecl::new("gdn", Kind::Overwrite, 0, false),
-            ],
-            vec![6],
-            6,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "SnapshotDraft:add");
-        env.step(Input::Admit { request: 0 }, "SnapshotDraft:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "SnapshotDraft:pick1");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "SnapshotDraft:fwd1");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "SnapshotDraft:commit1",
-        );
-        env.step(Input::Pick { request: 0, bound: 2 }, "SnapshotDraft:pick2");
-        env.step(Input::Forward { request: 0, tokens: vec![2] }, "SnapshotDraft:fwd2");
-        let outs = env.step(
-            Input::Commit { request: 0, snapshots: vec![1] },
-            "SnapshotDraft:commit2",
-        );
-        if !matches!(outs.as_slice(), [Output::Rejected { .. }]) {
-            fail("Snapshotted", "SnapshotDraft accepted snapshot at uncommitted draft boundary");
-        }
-    }
-
-    // =========================================================================
-    // 4. `ReclaimHeld` -> `Retained|Isolated|Coherent`
-    //    Reclaiming a shared block still held by a running request MUST be refused.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            5,
-            2,
-            2,
-            vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-            vec![5],
-            5,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "ReclaimHeld:add");
-        env.step(Input::Admit { request: 0 }, "ReclaimHeld:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "ReclaimHeld:pick");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "ReclaimHeld:fwd");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "ReclaimHeld:commit",
-        );
-        let held_shared = env.m.requests()[0].tab[0][0].expect("shared block 0");
-        assert_eq!(env.m.blocks()[held_shared].state, BlockState::Shared);
-        let outs = env.step(Input::Reclaim { block: held_shared }, "ReclaimHeld:reclaim");
-        if !matches!(outs.as_slice(), [Output::Rejected { .. }]) {
-            fail("Retained", "ReclaimHeld reclaimed a shared block held by a running request");
-        }
-    }
-
-    // =========================================================================
-    // 5. `WindowEarly` -> `Retained` (C2)
-    //    Sliding window `window = 2`, `B = 2`: at `n = 3`, position 1 (in block 0)
-    //    is still read (`1 + 2 >= 3`), so block 0 MUST remain retained.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            5,
-            2,
-            2,
-            vec![
-                ContextDecl::new("swa", Kind::Append, 2, false),
-                ContextDecl::new("enc", Kind::Append, 0, true),
-            ],
-            vec![6],
-            6,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "WindowEarly:add");
-        env.step(Input::Admit { request: 0 }, "WindowEarly:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "WindowEarly:pick1");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "WindowEarly:fwd1");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "WindowEarly:commit1",
-        );
-        env.step(Input::Pick { request: 0, bound: 1 }, "WindowEarly:pick2");
-        env.step(Input::Forward { request: 0, tokens: vec![2] }, "WindowEarly:fwd2");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "WindowEarly:commit2",
-        );
-    }
-
-    // =========================================================================
-    // 6. `MapDeepest` -> `Retained|Coherent` (C2/C1)
-    //    Exact `log.md` entry 3 witness: req 0 commits block 0 of `kv` while skipping
-    //    `gdn` snapshot (`snapshots: []`). Req 1 (sharing prefix `[1, 2]`) admits:
-    //    `kv` reaches depth 2 but `gdn` only reaches depth 0 -> MUST admit at 0,
-    //    not depth 2 over an uninitialized `gdn` live value of depth 0.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            5,
-            2,
-            2,
-            vec![
-                ContextDecl::new("kv", Kind::Append, 0, false),
-                ContextDecl::new("gdn", Kind::Overwrite, 0, false),
-            ],
-            vec![6],
-            6,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "MapDeepest:add0");
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 2] }, "MapDeepest:add1");
-        env.step(Input::Admit { request: 0 }, "MapDeepest:admit0");
-        env.step(Input::Pick { request: 0, bound: 2 }, "MapDeepest:pick0");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "MapDeepest:fwd0");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "MapDeepest:commit0",
-        );
-        // Req 1 admits: only `kv` has depth 2; `gdn` has no snapshot at depth 2.
-        env.step(Input::Admit { request: 1 }, "MapDeepest:admit1");
-    }
-
-    // =========================================================================
-    // 7. `FaultKeep` -> `Coherent` (C1)
-    //    Hybrid Append+Overwrite: after `Forward` overwrote `live[gdn]` in place to
-    //    depth 2, `Fault` MUST reset req 0 to `Waiting` rather than keeping the
-    //    corrupted live state at `n = 0`.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            5,
-            2,
-            2,
-            vec![
-                ContextDecl::new("kv", Kind::Append, 0, false),
-                ContextDecl::new("gdn", Kind::Overwrite, 0, false),
-            ],
-            vec![6],
-            6,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "FaultKeep:add");
-        env.step(Input::Admit { request: 0 }, "FaultKeep:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "FaultKeep:pick");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "FaultKeep:fwd");
-        env.step(Input::Fault, "FaultKeep:fault");
-    }
-
-    // =========================================================================
-    // 8. `Versionless` -> `Keyed|Coherent` (C3/C1)
-    //    After `Replace` bumps `ver` from 1 to 2, publishing a block computed under
-    //    `ver = 2` MUST stamp key version 2 (not 1), and re-admitting MUST NOT map
-    //    a stale `ver = 1` block.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            5,
-            2,
-            2,
-            vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-            vec![5],
-            5,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "Versionless:add");
-        env.step(Input::Replace { decls: None }, "Versionless:replace");
-        assert_eq!(env.m.version(), 2);
-        env.step(Input::Admit { request: 0 }, "Versionless:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "Versionless:pick");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "Versionless:fwd");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "Versionless:commit",
-        );
-    }
-
-    // =========================================================================
-    // 9. `PreemptStep` -> `Isolated|Coherent` (C5/C1)
-    //    Preempting a request while an unforwarded step is in flight MUST be refused.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            5,
-            2,
-            2,
-            vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-            vec![5],
-            5,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "PreemptStep:add");
-        env.step(Input::Admit { request: 0 }, "PreemptStep:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "PreemptStep:pick");
-        let outs = env.step(Input::Preempt { request: 0 }, "PreemptStep:preempt");
-        if !matches!(outs.as_slice(), [Output::Rejected { .. }]) {
-            fail("Isolated", "PreemptStep preempted request while step was in flight");
-        }
-    }
-
-    // =========================================================================
-    // 10. `MoveAppended` -> `HandoffKeeps` (C7)
-    //     Moving a running hybrid request from group 0 to group 1 MUST keep
-    //     `state == Running` and `n == 2` (copying both appended and overwritten contexts).
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            5,
-            2,
-            2,
-            vec![
-                ContextDecl::new("kv", Kind::Append, 0, false),
-                ContextDecl::new("gdn", Kind::Overwrite, 0, false),
-            ],
-            vec![5, 5],
-            6,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "MoveAppended:add");
-        env.step(Input::Admit { request: 0 }, "MoveAppended:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "MoveAppended:pick");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "MoveAppended:fwd");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![1] },
-            "MoveAppended:commit",
-        );
-        env.step(Input::MoveGroup { request: 0, group: 1 }, "MoveAppended:move");
-    }
-
-    // =========================================================================
-    // 11. `FaultReleases` -> `FaultKeeps` (C8)
-    //     On an append-only model, a fault during a step MUST keep the running
-    //     request's committed positions (`state == Running`, `n == 2`).
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            5,
-            2,
-            2,
-            vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-            vec![5],
-            5,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "FaultReleases:add");
-        env.step(Input::Admit { request: 0 }, "FaultReleases:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "FaultReleases:pick1");
-        env.step(Input::Forward { request: 0, tokens: vec![] }, "FaultReleases:fwd1");
-        env.step(
-            Input::Commit { request: 0, snapshots: vec![] },
-            "FaultReleases:commit1",
-        );
-        env.step(Input::Pick { request: 0, bound: 1 }, "FaultReleases:pick2");
-        env.step(Input::Forward { request: 0, tokens: vec![2] }, "FaultReleases:fwd2");
-        env.step(Input::Fault, "FaultReleases:fault");
-    }
-
-    // =========================================================================
-    // 12. `ReserveLanded` -> `Reserved|Isolated` (C9/C5)
-    //     Pipelining two in-flight steps (`bound = 2` twice) MUST reserve private
-    //     blocks for `[0..4)` (`from = n + sum_bounds`), not overwrite `[0..2)`.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            6,
-            2,
-            2,
-            vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-            vec![5],
-            5,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "ReserveLanded:add");
-        env.step(Input::Admit { request: 0 }, "ReserveLanded:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "ReserveLanded:pick1");
-        env.step(Input::Pick { request: 0, bound: 2 }, "ReserveLanded:pick2");
-    }
-
-    // =========================================================================
-    // 13. `DiscardKeeps` -> `Released` (C12)
-    //     Discarding a running request while steps are in flight MUST release
-    //     all private blocks and clear steps, leaving no reserved blocks behind.
-    // =========================================================================
-    {
-        let mut env = RunnerEnv::new(
-            2,
-            6,
-            2,
-            2,
-            vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-            vec![5],
-            5,
-            true,
-        );
-        env.step(Input::AddRequest { home: 0, prompt: vec![1, 2, 1] }, "DiscardKeeps:add");
-        env.step(Input::Admit { request: 0 }, "DiscardKeeps:admit");
-        env.step(Input::Pick { request: 0, bound: 2 }, "DiscardKeeps:pick");
-        env.step(Input::Discard { request: 0 }, "DiscardKeeps:discard");
-    }
-}
-"""
-
-
-CORE_RUNTIME_MODEL = shared_hazards.ModelSpec(
-    name="context-layer",
-    core_modules=CORE_MODULES,
-    core_dirs=("contexts",),
-    harness_rs=CONTEXTS_HARNESS_RS,
-    hazards=(
-        shared_hazards.HazardSpec(
-            name="CommitAll",
-            expected_prop="Coherent",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_commit.rs",
-                    old="""        let m = self.reqs[r].steps[0].committed_pos;
-        let r2 = clone_tokens(&self.reqs[r].steps[0].out);""",
-                    new="""        let m = s_top;
-        let r2 = clone_tokens(&self.reqs[r].steps[0].out);""",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="SnapshotDraft",
-            expected_prop="Snapshotted",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_commit.rs",
-                    old="        let q = m / bs;",
-                    new="        let q = s_top / bs;",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="ReclaimHeld",
-            expected_prop="Retained|Isolated|Coherent",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_basic.rs",
-                    old="""        if self.is_block_held(b) {
-            return false;
-        }""",
-                    new="""        if false && self.is_block_held(b) {
-            return false;
-        }""",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="WindowEarly",
-            expected_prop="Retained",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_commit.rs",
-                    old="                    let unheld = win > 0 && win <= m && end <= m - win;",
-                    new="                    let unheld = win > 0 && win <= m + 1 && end <= m + 1 - win;",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="MapDeepest",
-            expected_prop="Retained|Coherent",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_step.rs",
-                    old="""            if !self.context_reaches(r, g, c, d) {
-                return false;
-            }
-            c = c + 1;
-        }
-        true""",
-                    new="""            if self.context_reaches(r, g, c, d) {
-                return true;
-            }
-            c = c + 1;
-        }
-        false""",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="FaultKeep",
-            expected_prop="Coherent",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_fault_move.rs",
-                    old="                if is_fwd && has_ow {",
-                    new="                if false && is_fwd && has_ow {",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="Versionless",
-            expected_prop="Keyed|Coherent",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_basic.rs",
-                    old="""        if self.decls[c].by_content {
-            let start = k * bs;
-            let toks = slice_tokens(rec, start, end);
-            BlockKey { ver: self.ver, ctx: c, form: KeyForm::Content, tokens: toks }
-        } else {
-            let toks = slice_tokens(rec, 0, end);
-            BlockKey { ver: self.ver, ctx: c, form: KeyForm::Prefix, tokens: toks }
-        }""",
-                    new="""        if self.decls[c].by_content {
-            let start = k * bs;
-            let toks = slice_tokens(rec, start, end);
-            BlockKey { ver: 1, ctx: c, form: KeyForm::Content, tokens: toks }
-        } else {
-            let toks = slice_tokens(rec, 0, end);
-            BlockKey { ver: 1, ctx: c, form: KeyForm::Prefix, tokens: toks }
-        }""",
-                ),
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_basic.rs",
-                    old="        BlockKey { ver: self.ver, ctx: c, form: KeyForm::Snapshot, tokens: toks }",
-                    new="        BlockKey { ver: 1, ctx: c, form: KeyForm::Snapshot, tokens: toks }",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="PreemptStep",
-            expected_prop="Isolated|Coherent",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_basic.rs",
-                    old="""        if !matches!(self.reqs[r].state, RequestState::Running) || !self.reqs[r].steps.is_empty() {
-            return None;
-        }
-        let freed = self.release_request(r, RequestState::Waiting);""",
-                    new="""        if !matches!(self.reqs[r].state, RequestState::Running)
-            || (!self.reqs[r].steps.is_empty() && self.reqs[r].steps[0].forwarded)
-        {
-            return None;
-        }
-        let freed = self.release_request(r, RequestState::Waiting);""",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="MoveAppended",
-            expected_prop="HandoffKeeps",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_fault_move.rs",
-                    old="""        if matches!(self.reqs[r].state, RequestState::Waiting) {
-            self.move_group_waiting(r, g2);
-            Some((from, Vec::new(), Vec::new()))
-        } else {
-            match self.move_group_running(r, g2) {
-                Some((copies, freed)) => Some((from, copies, freed)),
-                None => None,
-            }
-        }""",
-                    new="""        if matches!(self.reqs[r].state, RequestState::Waiting) {
-            self.move_group_waiting(r, g2);
-            Some((from, Vec::new(), Vec::new()))
-        } else if self.count_overwritten() > 0 {
-            let freed = self.release_request(r, RequestState::Waiting);
-            self.move_group_waiting(r, g2);
-            Some((from, Vec::new(), freed))
-        } else {
-            match self.move_group_running(r, g2) {
-                Some((copies, freed)) => Some((from, copies, freed)),
-                None => None,
-            }
-        }""",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="FaultReleases",
-            expected_prop="FaultKeeps",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_fault_move.rs",
-                    old="                if is_fwd && has_ow {",
-                    new="                if true || (is_fwd && has_ow) {",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="ReserveLanded",
-            expected_prop="Reserved|Isolated",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_step.rs",
-                    old="        let from = n + sum_b;",
-                    new="        let from = n;",
-                ),
-            ),
-        ),
-        shared_hazards.HazardSpec(
-            name="DiscardKeeps",
-            expected_prop="Released",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/contexts/ops_basic.rs",
-                    old="        let freed = self.release_request(r, RequestState::Done);",
-                    new="""        let freed = Vec::new();
-        self.reqs[r].state = RequestState::Done;
-        self.reqs[r].n = 0;
-        self.reqs[r].steps.clear();""",
-                ),
-            ),
-        ),
-    ),
+# The device-side sibling of `KeepLive`: the runner copies the recurrent states
+# by the indices the fused verification epilogue (`VerifyCommit`) derives from
+# each row's last accepted token.
+ENGINE_SIBLING = (
+    "KeepLive",
+    "backends/engine/src/runner/step/execute.rs",
+    """                    if held == 1 {
+                        columns::copy_rows(&group_views, &[], &into_first, &from_first)?;
+                    } else if held == frames {
+                        columns::copy_rows(&group_views, &[], &into_all, &from_frames)?;""",
 )
 
 
 @dataclasses.dataclass(frozen=True)
-class GhostRunnerHazard:
+class Hazard:
+    """A suite hazard: its guard mutation and the evidence it breaks `prop`.
+
+    `prop` is the pattern of property names `suite.sh` states. `workload`
+    names the runtime workload; `verus` the `(module, function)` whose shipped
+    proof Verus must reject.
+    """
+
     name: str
-    expected_prop: str
-    verus_module: str
-    verus_fn: str
-    sibling_note: str
-    core_mutation: shared_hazards.Mutation
-    harness_old: str
-    harness_new: str
+    prop: str
+    mutations: tuple[Any, ...]
+    workload: str | None = None
+    verus: tuple[str, str] | None = None
 
 
-KEEP_LIVE_HAZARD = GhostRunnerHazard(
-    name="KeepLive",
-    expected_prop="Coherent",
-    verus_module="contexts::ops_step",
-    verus_fn="Contexts::forward_write_live_and_mark",
-    sibling_note="backends/engine/src/runner/step/execute.rs (`index_select(&last, 0)` live settle)",
-    core_mutation=shared_hazards.Mutation(
-        rel_path="core/src/contexts/ops_step.rs",
-        old="        self.forward_write_live(r, m, inputs);",
-        new="        // KeepLive: self.forward_write_live(r, m, inputs);",
+HAZARDS: tuple[Hazard, ...] = (
+    Hazard(
+        name="CommitAll",
+        prop="Coherent",
+        # Commit keeps only the positions that stood: `n` becomes the step's
+        # committed positions, not its top.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="        let kept = landed.committed_pos;",
+                new="        let kept = landed.top;",
+            ),
+        ),
+        verus=("contexts::ops_commit", "*Contexts::land"),
     ),
-    harness_old="        let settle_live_on_forward = true;",
-    harness_new="        let settle_live_on_forward = false;",
+    Hazard(
+        name="KeepLive",
+        prop="Coherent",
+        # A step settles each overwritten value on the state after the
+        # positions that stood, not after every position it computed.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_forward.rs",
+                old="        req.lval = Ghost(forward_lval(pre, p, m as int, inputs));",
+                new="        req.lval = Ghost(forward_lval(pre, p, top as int, inputs));",
+            ),
+        ),
+        verus=("contexts::ops_forward", "*Contexts::forward"),
+    ),
+    Hazard(
+        name="SnapshotDraft",
+        prop="Snapshotted",
+        # The snapshot boundary is the deepest one the step committed, not
+        # the deepest one it computed.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="        let crossed = (kept / b) * b;",
+                new="        let crossed = (self.reqs[request].steps[0].top / b) * b;",
+            ),
+        ),
+        verus=("contexts::ops_commit", "*Contexts::commit"),
+    ),
+    Hazard(
+        name="ReclaimHeld",
+        prop="Retained|Isolated|Coherent",
+        # Only a block no request of its group holds is reclaimed.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_basic.rs",
+                old="        if self.group_holds(g, &digest) {",
+                new="        if false && self.group_holds(g, &digest) {",
+            ),
+        ),
+        workload="reclaim",
+    ),
+    Hazard(
+        name="WindowEarly",
+        prop="Retained",
+        # A window drops a block only once it reads none of its positions.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="            let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;",
+                new="            let passed = w > 0 && w <= kept + 1 && (k + 1) * b <= kept + 1 - w;",
+            ),
+        ),
+        workload="window",
+    ),
+    Hazard(
+        name="MapDeepest",
+        prop="Retained|Coherent",
+        # The start is the deepest depth every context reaches: an appended
+        # context whose block is unknown narrows it.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="            if !reach {",
+                new="            if false && !reach {",
+            ),
+        ),
+        workload="hybrid_start",
+    ),
+    Hazard(
+        name="FaultKeep",
+        prop="Coherent",
+        # A lost step that ran settled an overwritten value in place: its
+        # request starts again.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_fault_move.rs",
+                old="                if overwritten && self.reqs[r].steps[0].forwarded {",
+                new="                if false && overwritten && self.reqs[r].steps[0].forwarded {",
+            ),
+        ),
+        verus=("contexts::ops_fault_move", "*Contexts::fault"),
+    ),
+    Hazard(
+        name="Versionless",
+        prop="Keyed|Coherent",
+        # A key's digest carries the declaration's version.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/keys.rs",
+                old="    digest.number(ver as u64);",
+                new="    digest.number(1);",
+            ),
+        ),
+        workload="replace",
+    ),
+    Hazard(
+        name="PreemptStep",
+        prop="Isolated|Coherent",
+        # A request is preempted only at a step boundary.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_basic.rs",
+                old="            || self.reqs[request].steps.len() > 0\n",
+                new="            || (self.reqs[request].steps.len() > 0 && self.reqs[request].steps[0].forwarded)\n",
+            ),
+        ),
+        workload="preempt",
+    ),
+    Hazard(
+        name="MoveAppended",
+        prop="HandoffKeeps",
+        # Every context travels with a request that changes groups; the
+        # mutation moves the appended ones alone, so a request with an
+        # overwritten context starts again.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_fault_move.rs",
+                old="""        if running {
+            self.move_copy_held(request, group, &mut copied, Ghost(pre));
+        } else {""",
+                new="""        if running && self.fault_overwritten() {
+            let _ = self.release_cells(request);
+            self.reqs[request].state = RequestState::Waiting;
+            self.reqs[request].n = 0;
+        } else if running {
+            self.move_copy_held(request, group, &mut copied, Ghost(pre));
+        } else {""",
+            ),
+        ),
+        workload="move",
+    ),
+    Hazard(
+        name="FaultReleases",
+        prop="FaultKeeps",
+        # A lost step releases only what it invalidated.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_fault_move.rs",
+                old="                if overwritten && self.reqs[r].steps[0].forwarded {",
+                new="                if true || (overwritten && self.reqs[r].steps[0].forwarded) {",
+            ),
+        ),
+        workload="fault",
+    ),
+    Hazard(
+        name="ReserveLanded",
+        prop="Reserved|Isolated",
+        # A step reserves its bound past every step in flight at its bound.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="        let upper = upper_through(&self.reqs[request], self.reqs[request].steps.len());",
+                new="        let upper = upper_through(&self.reqs[request], 0);",
+            ),
+        ),
+        workload="overlap",
+    ),
+    Hazard(
+        name="DiscardKeeps",
+        prop="Released",
+        # A request that ends with steps in flight releases what they
+        # reserved.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_basic.rs",
+                old="""        let released = self.release_cells(request);
+
+        // The request ends; none of its steps commits.""",
+                new="""        let released: Vec<(usize, usize)> = Vec::new();
+
+        // The request ends; none of its steps commits.""",
+            ),
+        ),
+        workload="discard",
+    ),
+    Hazard(
+        name="ForwardUnplaced",
+        prop="Placement",
+        # A step runs only once the pool placed its reservation.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_forward.rs",
+                old="        if !self.reqs[request].steps[i].placed {",
+                new="        if false && !self.reqs[request].steps[i].placed {",
+            ),
+        ),
+        workload="unplaced",
+    ),
+    Hazard(
+        name="WithdrawRan",
+        prop="Coherent",
+        # Only the newest step that has not run is withdrawn.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="        if self.reqs[request].steps[count - 1].forwarded {",
+                new="        if false && self.reqs[request].steps[count - 1].forwarded {",
+            ),
+        ),
+        verus=("contexts::ops_reserve", "*Contexts::withdraw"),
+    ),
+    Hazard(
+        name="ShortPlaced",
+        prop="Coherent",
+        # A reservation the pool cannot place drops the steps it did not
+        # place, not the placed ones before them.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="""        let released = trim_request(
+            &mut req,
+            keep,""",
+                new="""        let released = trim_request(
+            &mut req,
+            0,""",
+            ),
+        ),
+        verus=("contexts::ops_reserve", "*Contexts::short"),
+    ),
+    Hazard(
+        name="ForgetRunning",
+        prop="Released",
+        # Only an ended request's slot is forgotten.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_basic.rs",
+                old="        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Done) {",
+                new="        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Done | RequestState::Running) {",
+            ),
+        ),
+        workload="forget",
+    ),
+    Hazard(
+        name="AheadUnreserved",
+        prop="Reserved|Isolated",
+        # A step reserves its contexts' `ahead` past its bound.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="            let reach = top + decls[c].ahead;",
+                new="            let reach = top;",
+            ),
+        ),
+        workload="ahead",
+    ),
+    Hazard(
+        name="AheadKept",
+        prop="Released",
+        # A landed step's `ahead` stays reserved only for a step behind it.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="        let reserved = kept + rest_bound + if rest_len > 0 { ahead } else { 0 };",
+                new="        let reserved = kept + rest_bound + ahead;",
+            ),
+        ),
+        workload="ahead",
+    ),
+    Hazard(
+        name="KeyShort",
+        prop="Coherent|Keyed",
+        # A key of a context declared `after` covers the tokens past its
+        # block.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/keys.rs",
+                old="        let tail = vstd::slice::slice_subrange(s, (k + 1) * b, (k + 1) * b + after);",
+                new="        let tail = vstd::slice::slice_subrange(s, (k + 1) * b, (k + 1) * b);",
+            ),
+        ),
+        workload="ahead",
+    ),
+    Hazard(
+        name="KeepFilled",
+        prop="Filled",
+        # A commit publishes the private blocks the kept positions fill.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="                    } else if (k + 1) * b <= kept {",
+                new="                    } else if false && (k + 1) * b <= kept {",
+            ),
+        ),
+        workload="commit",
+    ),
+    Hazard(
+        name="WindowLate",
+        prop="Windowed",
+        # A commit drops the blocks its window passed.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="            let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;",
+                new="            let passed = false;",
+            ),
+        ),
+        workload="window",
+    ),
+)
+
+HARNESS_RS = (
+    tlc_drive.KEY_DIGEST_RS
+    + r"""
+use std::collections::{BTreeMap, BTreeSet};
+
+use evoserve_core::contexts::{
+    BlockKey, Cell, ContextDecl, Contexts, Input, KeyForm, Kind, Output, Request, RequestState, Token,
+};
+use evoserve_core::key::{Digest, Key, page_key};
+use evoserve_core::machine::{Machine, drain};
+
+const A: Token = 1;
+const B: Token = 2;
+
+/// The properties of `ContextSafety.tla` the executable state of `Contexts` and its outputs
+/// show (contents and `ever` are ghost: Verus proves those). Each violation is named after
+/// the property it breaks.
+fn state_violations(m: &Contexts) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = Vec::new();
+    let b = m.block_size();
+    let ver = m.version();
+    let known: Vec<BTreeSet<Key>> =
+        (0..m.groups()).map(|g| m.shared_blocks(g).into_iter().map(|(d, _)| d).collect()).collect();
+
+    for (r, q) in m.requests().iter().enumerate() {
+        // C5 Isolated: a shared block a request holds is one its group knows.
+        for (c, row) in q.tab.iter().enumerate() {
+            for (k, cell) in row.iter().enumerate() {
+                if let Cell::Shared(d) = cell {
+                    if !known[q.group].contains(d) {
+                        v.push(("Isolated", format!("request {r} ({c}, {k}) holds {} its group lacks", d.hex())));
+                    }
+                }
+            }
+        }
+
+        // C12 Released: a request that is not running holds no step and no private position.
+        if q.state != RequestState::Running {
+            if !q.steps.is_empty() {
+                v.push(("Released", format!("request {r} is {:?} with {} steps in flight", q.state, q.steps.len())));
+            }
+            if q.tab.iter().flatten().any(|cell| *cell == Cell::Own) {
+                v.push(("Released", format!("request {r} is {:?} with private positions", q.state)));
+            }
+            continue;
+        }
+
+        let n = q.n;
+        let upper = n + q.steps.iter().map(|s| s.bound).sum::<usize>();
+
+        // C6 Placement: a step that ran was placed.
+        for (j, s) in q.steps.iter().enumerate() {
+            if s.forwarded && !s.placed {
+                v.push(("Placement", format!("request {r} step {j} ran unplaced")));
+            }
+        }
+
+        // C1 Coherent: the device's record extends the request's, its progress is at least
+        // the committed positions, and every position through it lies within that record.
+        let dev = m.dev_rec(r).unwrap_or_default();
+        let dn = m.dev_n(r);
+        if dn < n || dev.len() < q.rec.len() || dev[..q.rec.len()] != q.rec[..] {
+            v.push(("Coherent", format!("request {r}: device progress {dn} over {dev:?}, committed {n} over {:?}", q.rec)));
+        }
+
+        for (c, decl) in m.decls().iter().enumerate() {
+            let w = decl.window;
+            if decl.kind == Kind::Overwrite {
+                if !q.live[c] || dn > dev.len() {
+                    v.push(("Coherent", format!("request {r} context {c} lost its overwritten value")));
+                }
+                continue;
+            }
+
+            let reach = upper + if q.steps.is_empty() { 0 } else { decl.ahead };
+            for (k, cell) in q.tab[c].iter().enumerate() {
+                let own = *cell == Cell::Own;
+                // C9 Reserved (a conjunct of C5 Isolated): the positions past the committed
+                // ones through the steps' bounds and the context's `ahead` are private.
+                if k * b < reach && (k + 1) * b > n && !own {
+                    let msg = format!("request {r} ({c}, {k}) unreserved below {reach}");
+                    v.push(("Reserved", msg.clone()));
+                    v.push(("Isolated", msg));
+                }
+                // C12 Released: a private position lies in the reservation.
+                if own && k * b >= reach {
+                    v.push(("Released", format!("request {r} ({c}, {k}) private past its reservation {reach}")));
+                }
+                // C13 Filled: the committed positions fill no private block.
+                if own && (k + 1) * b <= n {
+                    v.push(("Filled", format!("request {r} ({c}, {k}) private and filled by {n}")));
+                }
+                // C14 Windowed: no block the window passed is held.
+                if *cell != Cell::Empty && w > 0 && (k + 1) * b + w <= n {
+                    v.push(("Windowed", format!("request {r} ({c}, {k}) held past window {w} at {n}")));
+                }
+            }
+
+            // C2 Retained: every committed position the window reads is mapped, in a private
+            // block or a shared block its group knows.
+            for i in 0..n {
+                if w > 0 && i + w < n {
+                    continue;
+                }
+                match q.tab[c][i / b] {
+                    Cell::Empty => v.push(("Retained", format!("request {r} context {c} lost position {i}"))),
+                    Cell::Shared(d) if !known[q.group].contains(&d) => {
+                        v.push(("Retained", format!("request {r} context {c} position {i} in {} its group lacks", d.hex())))
+                    }
+                    _ => {}
+                }
+            }
+
+            // C1 Coherent: a mapped position through the device's progress lies within its
+            // record (with `after`, through the token past it), and a shared block it maps is
+            // the block its group knows under the digest of the request's own key for it.
+            for i in 0..dn {
+                let cell = q.tab[c][i / b];
+                if (w > 0 && i + w < n) || cell == Cell::Empty {
+                    continue;
+                }
+                if i + 1 + decl.after > dev.len() {
+                    v.push(("Coherent", format!("request {r} context {c} position {i} past its record {dev:?}")));
+                    continue;
+                }
+                if let Cell::Shared(d) = cell {
+                    let k = i / b;
+                    let own_key = (k + 1) * b + decl.after <= dev.len()
+                        && d == block_digest(ver, c, decl.by_content, decl.after, &dev, k, b);
+                    if !known[q.group].contains(&d) || !own_key {
+                        v.push(("Coherent", format!("request {r} context {c} position {i} maps {}, not its own key's block", d.hex())));
+                    }
+                }
+            }
+        }
+    }
+
+    // `Contexts::check`, its finding named by the property it tags.
+    if let Err(e) = m.check() {
+        let props: &[&'static str] = if e.contains("(C2)") {
+            &["Retained"]
+        } else if e.contains("(C5)") {
+            &["Isolated"]
+        } else if e.contains("(C6)") {
+            &["Placement"]
+        } else if e.contains("(C9)") {
+            &["Reserved", "Isolated"]
+        } else if e.contains("(C12)") {
+            &["Released"]
+        } else if e.contains("(C13)") {
+            &["Filled"]
+        } else if e.contains("(C14)") {
+            &["Windowed"]
+        } else {
+            &["Check"]
+        };
+        for p in props {
+            v.push((*p, format!("check: {e}")));
+        }
+    }
+    v
+}
+
+fn ran(steps: &[evoserve_core::contexts::Step]) -> usize {
+    steps.iter().take_while(|s| s.forwarded).count()
+}
+
+/// The action properties over one input: C6 (a step runs only once placed), C7
+/// HandoffKeeps, C8 FaultKeeps and C11 Recorded.
+fn transition_violations(pre: &[Request], m: &Contexts, outs: &[Output], fault: bool) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = Vec::new();
+    let post = m.requests();
+    let has_ow = m.decls().iter().any(|d| d.kind == Kind::Overwrite);
+    let recovered = outs.iter().any(|o| matches!(o, Output::FaultRecovered { .. }));
+
+    for o in outs {
+        if let Output::Forwarded { request } = o {
+            let p = &pre[*request];
+            let i = ran(&p.steps);
+            if i >= p.steps.len() || !p.steps[i].placed {
+                v.push(("Placement", format!("request {request} ran step {i}, which the pool had not placed")));
+            }
+        }
+    }
+    for (r, p) in pre.iter().enumerate() {
+        let Some(q) = post.get(r) else { continue };
+        let kept = q.state == RequestState::Running && q.n == p.n;
+        if q.group != p.group && p.state == RequestState::Running && !kept {
+            v.push(("HandoffKeeps", format!("request {r} moved to group {} as {:?} at {}, from {}", q.group, q.state, q.n, p.n)));
+        }
+        if fault && recovered && p.state == RequestState::Running && (ran(&p.steps) == 0 || !has_ow) && !kept {
+            v.push(("FaultKeeps", format!("request {r} lost a step and is {:?} at {}, from {}", q.state, q.n, p.n)));
+        }
+        if p.state != RequestState::Free && q.state != RequestState::Free && !q.rec.starts_with(&p.rec) {
+            v.push(("Recorded", format!("request {r} record {:?} does not extend {:?}", q.rec, p.rec)));
+        }
+    }
+    v
+}
+
+/// One workload: the machine, the inputs taken so far and the first violation of each
+/// property, in the order they occurred.
+struct Run {
+    name: &'static str,
+    m: Contexts,
+    step: usize,
+    seen: BTreeMap<&'static str, String>,
+    order: Vec<&'static str>,
+}
+
+impl Run {
+    /// Blocks of 2 positions, records of at most 6 tokens, steps of at most 2 positions, 2
+    /// steps in flight.
+    fn new(name: &'static str, decls: Vec<ContextDecl>, groups: usize) -> Self {
+        Self { name, m: Contexts::new(2, 6, 2, 2, decls, groups), step: 0, seen: BTreeMap::new(), order: Vec::new() }
+    }
+
+    fn take(&mut self, input: Input) -> Vec<Output> {
+        self.step += 1;
+        let shown = format!("{input:?}");
+        let pre: Vec<Request> = self.m.requests().to_vec();
+        let fault = matches!(input, Input::Fault);
+        self.m.take(input);
+        let outs = drain(&mut self.m);
+        let mut found = transition_violations(&pre, &self.m, &outs, fault);
+        found.extend(state_violations(&self.m));
+        for (prop, msg) in found {
+            if !self.seen.contains_key(prop) {
+                self.seen.insert(prop, format!("{} step {} {shown}: {msg}", self.name, self.step));
+                self.order.push(prop);
+            }
+        }
+        outs
+    }
+
+    fn add(&mut self, home: usize, prompt: &[Token]) -> usize {
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec() });
+        match outs.first() {
+            Some(Output::Added { request }) => *request,
+            other => panic!("{}: adding a request gave {other:?}", self.name),
+        }
+    }
+
+    fn admit(&mut self, request: usize) -> Vec<Output> {
+        self.take(Input::Admit { request })
+    }
+
+    /// Picks a step and returns the `top` it asks the pool to place.
+    fn pick(&mut self, request: usize, bound: usize) -> Option<usize> {
+        let outs = self.take(Input::Pick { request, bound });
+        outs.iter().find_map(|o| match o {
+            Output::Picked { top, .. } => Some(*top),
+            _ => None,
+        })
+    }
+
+    fn placed(&mut self, request: usize, through: usize) {
+        self.take(Input::Placed { request, through });
+    }
+
+    fn forward(&mut self, request: usize, tokens: &[Token]) {
+        self.take(Input::Forward { request, tokens: tokens.to_vec() });
+    }
+
+    fn commit(&mut self, request: usize, snapshots: &[usize]) -> Vec<Output> {
+        self.take(Input::Commit { request, snapshots: snapshots.to_vec() })
+    }
+
+    /// A whole step: reserve `bound` positions, place them, run with the device reporting
+    /// `tokens` past its record, and land with `snapshots`.
+    fn step(&mut self, request: usize, bound: usize, tokens: &[Token], snapshots: &[usize]) -> Vec<Output> {
+        if let Some(top) = self.pick(request, bound) {
+            self.placed(request, top);
+        }
+        self.forward(request, tokens);
+        self.commit(request, snapshots)
+    }
+}
+
+/// The keys a commit published.
+fn published(outs: &[Output]) -> Vec<BlockKey> {
+    outs.iter()
+        .flat_map(|o| match o {
+            Output::Committed { published, .. } => published.iter().map(|(_, _, k)| k.clone()).collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn kv() -> ContextDecl {
+    ContextDecl::new("kv", Kind::Append, 0, false)
+}
+
+fn gdn() -> ContextDecl {
+    ContextDecl::new("gdn", Kind::Overwrite, 0, false)
+}
+
+// ---------------------------------------------------------------------------
+// The workloads, each for the rule of the hazards that name it
+// ---------------------------------------------------------------------------
+
+/// Two steps of a prefix-keyed context: the first commits the prompt's first block (filling
+/// and publishing it), the second a block of its own tokens.
+fn commit() -> Run {
+    let mut run = Run::new("commit", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[]);
+    run.step(r, 2, &[B, A], &[]);
+    run
+}
+
+/// The pool names the block a running request holds as a victim.
+fn reclaim() -> Run {
+    let mut run = Run::new("reclaim", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    let outs = run.step(r, 2, &[], &[]);
+    if let Some(key) = published(&outs).first() {
+        run.take(Input::Learned { group: 0, block: 7, key: key.clone() });
+        run.take(Input::Reclaim { block: 7 });
+    }
+    run
+}
+
+/// A window of one position over blocks of two: the first commit (2 positions) still reads
+/// position 1; the second (4 positions) passes block 0.
+fn window() -> Run {
+    let mut run = Run::new("window", vec![ContextDecl::new("swa", Kind::Append, 1, false)], 1);
+    let r = run.add(0, &[A, B, A, B]);
+    run.admit(r);
+    run.step(r, 2, &[], &[]);
+    run.step(r, 2, &[A], &[]);
+    run
+}
+
+/// A hybrid request publishes its first block and its snapshot there and is preempted; the
+/// block is reclaimed, the snapshot stays; a request of the same first block is admitted:
+/// the appended context reaches no block, so it starts at 0.
+fn hybrid_start() -> Run {
+    let mut run = Run::new("hybrid_start", vec![kv(), gdn()], 1);
+    let r0 = run.add(0, &[A, B, A]);
+    let r1 = run.add(0, &[A, B, B]);
+    run.admit(r0);
+    let outs = run.step(r0, 2, &[], &[1]);
+    run.take(Input::Preempt { request: r0 });
+    if let Some(key) = published(&outs).into_iter().find(|k| k.form == KeyForm::Prefix) {
+        run.take(Input::Learned { group: 0, block: 7, key });
+        run.take(Input::Reclaim { block: 7 });
+    }
+    run.admit(r1);
+    run
+}
+
+/// A request publishes its first block, the declaration changes, and it is admitted again
+/// under the new version.
+fn replace() -> Run {
+    let mut run = Run::new("replace", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[]);
+    run.take(Input::Replace { decls: None });
+    run.admit(r);
+    run
+}
+
+/// A request with a step in flight that has not run is named a victim, then admitted again.
+fn preempt() -> Run {
+    let mut run = Run::new("preempt", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.pick(r, 2);
+    run.take(Input::Preempt { request: r });
+    run.admit(r);
+    run
+}
+
+/// A hybrid request with committed positions and a snapshot changes groups.
+fn move_group() -> Run {
+    let mut run = Run::new("move", vec![kv(), gdn()], 2);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[1]);
+    run.take(Input::MoveGroup { request: r, group: 1 });
+    run
+}
+
+/// A request with committed positions loses a placed step that has not run.
+fn fault() -> Run {
+    let mut run = Run::new("fault", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[]);
+    if let Some(top) = run.pick(r, 1) {
+        run.placed(r, top);
+    }
+    run.take(Input::Fault);
+    run
+}
+
+/// Two steps in flight: the second reserves past the first's bound.
+fn overlap() -> Run {
+    let mut run = Run::new("overlap", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A, B, A]);
+    run.admit(r);
+    run.pick(r, 2);
+    run.pick(r, 2);
+    run
+}
+
+/// A request ends with a step in flight.
+fn discard() -> Run {
+    let mut run = Run::new("discard", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.pick(r, 2);
+    run.take(Input::Discard { request: r });
+    run
+}
+
+/// The device reports a step the pool has not placed.
+fn unplaced() -> Run {
+    let mut run = Run::new("unplaced", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.pick(r, 2);
+    run.forward(r, &[]);
+    run
+}
+
+/// The slot of a running request with a step in flight is forgotten.
+fn forget() -> Run {
+    let mut run = Run::new("forget", vec![kv()], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.pick(r, 2);
+    run.take(Input::Forget { request: r });
+    run
+}
+
+/// A multi-token prediction context (`ahead(1)`, `after(1)`): a step of 2 positions reserves
+/// the drafter's chain at position 2 (block 1) and lands alone, publishing block 0 under the
+/// key that covers the token after it.
+fn ahead() -> Run {
+    let mtp = ContextDecl::new("mtp", Kind::Append, 0, false).ahead(1).after(1);
+    let mut run = Run::new("ahead", vec![mtp], 1);
+    let r = run.add(0, &[A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[]);
+    run
+}
+
+fn main() {
+    let workloads: Vec<(&str, fn() -> Run)> = vec![
+        ("commit", commit),
+        ("reclaim", reclaim),
+        ("window", window),
+        ("hybrid_start", hybrid_start),
+        ("replace", replace),
+        ("preempt", preempt),
+        ("move", move_group),
+        ("fault", fault),
+        ("overlap", overlap),
+        ("discard", discard),
+        ("unplaced", unplaced),
+        ("forget", forget),
+        ("ahead", ahead),
+    ];
+    let wanted: Vec<String> = std::env::args().skip(1).collect();
+    for w in &wanted {
+        assert!(workloads.iter().any(|(n, _)| n == w), "unknown workload {w}");
+    }
+
+    let mut violated = false;
+    for (name, f) in &workloads {
+        if !wanted.is_empty() && !wanted.iter().any(|w| w == name) {
+            continue;
+        }
+        let run = f();
+        if run.order.is_empty() {
+            println!("ok    workload {name}: {} inputs, every property holds", run.step);
+        }
+        for prop in &run.order {
+            println!("VIOLATED:{prop}: {}", run.seen[prop]);
+            violated = true;
+        }
+    }
+    std::process::exit(if violated { 1 } else { 0 });
+}
+"""
 )
 
 
-def verify_engine_sibling_guards() -> tuple[bool, str]:
-    for label, rel, snip in ENGINE_SIBLING_GUARDS:
-        path = REPO / rel
-        if not path.is_file():
-            return False, f"FAIL  engine-guard {label}: missing file {rel}"
-        cnt = path.read_text().count(snip)
-        if cnt != 1:
-            return (
-                False,
-                f"FAIL  engine-guard {label}: expected 1 occurrence of {snip!r} in {rel}, found {cnt}",
-            )
-    return (
-        True,
-        f"ok    engine-guards context-layer: {len(ENGINE_SIBLING_GUARDS)} sibling execute.rs guard verified verbatim",
+def suite_hazards() -> list[tuple[str, str]]:
+    """The `(hazard, property pattern)` pairs `suite.sh` lists."""
+    text = (HERE / "suite.sh").read_text()
+    block = re.search(r'^hazards="\n(.*?)^"', text, re.S | re.M)
+    assert block is not None, "no hazards block in suite.sh"
+    pairs = []
+    for line in block.group(1).splitlines():
+        parts = line.split()
+        if parts:
+            pairs.append((parts[1], parts[2]))
+    return pairs
+
+
+def rustc(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [tool_paths.find_rustc(), *args], capture_output=True, text=True
     )
 
 
-def run_verus_baseline() -> tuple[bool, str]:
-    """Verify unmutated `Contexts::forward_write_live_and_mark` passes Verus (`0 errors`)."""
-    env = _tool_paths.cargo_env()
-    with tempfile.TemporaryDirectory(prefix="verus-ctx-base-") as tmp:
-        src_dir = Path(tmp) / "src"
-        shared_hazards.copy_core_subset(CORE_RUNTIME_MODEL, src_dir)
-        res_v = subprocess.run(
-            [
-                str(VERUS_BIN),
-                "--edition=2024",
-                "--crate-type=lib",
-                "--triggers-mode",
-                "silent",
-                "--verify-only-module",
-                KEEP_LIVE_HAZARD.verus_module,
-                "--verify-function",
-                KEEP_LIVE_HAZARD.verus_fn,
-                str(src_dir / "lib.rs"),
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=90,
-        )
-        combined = (res_v.stdout + "\n" + res_v.stderr).strip()
-        if res_v.returncode == 0 and "0 errors" in combined:
-            return (
-                True,
-                f"ok    rust-baseline context-layer-verus({KEEP_LIVE_HAZARD.verus_fn}): verified (0 errors)",
-            )
-        return (
-            False,
-            f"FAIL  rust-baseline context-layer-verus: rc={res_v.returncode}, {combined[-400:]}",
-        )
-
-
-def run_keep_live_hazard(
-    haz: GhostRunnerHazard,
+def build(
+    tmp: Path,
+    mutations: tuple[Any, ...],
     deps_tuple: tuple[Path, Path, Path, Path],
-) -> tuple[bool, str]:
-    """Verify `KeepLive` via BOTH Verus falsification on `forward_write_live_and_mark` AND coupled runtime."""
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = _tool_paths.find_rustc()
-    env = _tool_paths.cargo_env()
-    label = f"context-layer {haz.name}"
+    harness: bool,
+) -> tuple[Path, str | None]:
+    """Copies the shipped crate to `tmp`, mutates it, and compiles it.
 
-    with tempfile.TemporaryDirectory(prefix=f"rust-haz-ctx-{haz.name}-") as tmp:
-        tmp_path = Path(tmp)
-        src_dir = tmp_path / "src"
-        shared_hazards.copy_core_subset(CORE_RUNTIME_MODEL, src_dir)
-        try:
-            shared_hazards.apply_mutations(src_dir, (haz.core_mutation,))
-        except Exception as exc:
-            return False, f"FAIL  rust-hazard {label}: core mutation setup error: {exc}"
+    Compiles the harness too when `harness`. Returns the crate's `lib.rs` and
+    `None`, or an error message as the second element on failure.
+    """
+    src = tmp / "src"
+    shared_hazards.copy_core_subset(MODEL, src)
+    shared_hazards.apply_mutations(src, mutations)
 
-        # 1. Compile mutated `contexts` cleanly with `rustc`.
-        core_rlib = tmp_path / "libevoserve_core.rlib"
-        res_lib = subprocess.run(
-            [
-                rustc,
-                "--edition=2024",
-                "-C",
-                "panic=abort",
-                "--crate-type=rlib",
-                "--crate-name=evoserve_core",
-                "-Awarnings",
-                "-L",
-                f"dependency={deps}",
-                "--extern",
-                f"vstd={vstd_rlib}",
-                "--extern",
-                f"verus_builtin={builtin_rlib}",
-                "--extern",
-                f"verus_builtin_macros={macros_so}",
-                str(src_dir / "lib.rs"),
-                "-o",
-                str(core_rlib),
-            ],
+    lib = tmp / "libevoserve_core.rlib"
+    res = subprocess.run(
+        tlc_drive.rustc_lib(src / "lib.rs", lib, deps_tuple),
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return src / "lib.rs", f"crate compile failed:\n{res.stderr[-1500:]}"
+    if not harness:
+        return src / "lib.rs", None
+
+    (tmp / "harness.rs").write_text(HARNESS_RS)
+    res = rustc(
+        [
+            "--edition=2024",
+            "-C",
+            "panic=abort",
+            "--crate-type=bin",
+            "-Awarnings",
+            "-L",
+            f"dependency={deps_tuple[0]}",
+            "-L",
+            f"dependency={tmp}",
+            "--extern",
+            f"evoserve_core={lib}",
+            str(tmp / "harness.rs"),
+            "-o",
+            str(tmp / "harness"),
+        ]
+    )
+    if res.returncode != 0:
+        return src / "lib.rs", f"harness compile failed:\n{res.stderr[-1500:]}"
+    return src / "lib.rs", None
+
+
+def verus(lib_rs: Path, modules: list[str], function: str | None) -> str:
+    """Runs Verus on `modules` of the crate at `lib_rs`; returns its output.
+
+    With `function`, verifies that one function of the one module alone.
+    """
+    args = [
+        str(tool_paths.find_verus()),
+        "--edition=2024",
+        "--crate-type=lib",
+        "--triggers-mode",
+        "silent",
+        "--num-threads",
+        os.environ.get("VERUS_THREADS", "16"),
+    ]
+    if function is None:
+        for m in modules:
+            args += ["--verify-module", m]
+    else:
+        args += [
+            "--verify-only-module",
+            modules[0],
+            "--verify-function",
+            function,
+        ]
+    res = subprocess.run(
+        [*args, str(lib_rs)],
+        capture_output=True,
+        text=True,
+        env=tool_paths.cargo_env(),
+        timeout=1800,
+    )
+    return f"rc={res.returncode}\n{res.stdout}\n{res.stderr}"
+
+
+def verus_result(out: str) -> tuple[int, int] | None:
+    """`(verified, errors)` of a Verus run that verified, else `None`."""
+    m = re.search(r"verification results:: (\d+) verified, (\d+) errors", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def failures(out: str) -> str:
+    """Each located Verus error as `message at file:line`, on one line."""
+    found = re.findall(r"^error: (.*)\n\s*--> ([^:\n]+):(\d+)", out, re.M)
+    return "; ".join(
+        f"{msg} at {Path(f).name}:{line}" for msg, f, line in found
+    )
+
+
+def run_baseline(deps_tuple: tuple[Path, Path, Path, Path]) -> list[str]:
+    """Every workload on the shipped crate: no violation."""
+    with tempfile.TemporaryDirectory(prefix="ctx-haz-base-") as tmp:
+        _, err = build(Path(tmp), (), deps_tuple, harness=True)
+        if err:
+            return [f"FAIL  rust-baseline context-layer: {err}"]
+        res = subprocess.run(
+            [str(Path(tmp) / "harness")],
             capture_output=True,
             text=True,
+            timeout=120,
         )
-        if res_lib.returncode != 0:
-            return (
-                False,
-                f"FAIL  rust-hazard {label}: mutated core compile failed:\n{res_lib.stderr[-1200:]}",
-            )
+    out = (res.stdout + res.stderr).strip()
+    if res.returncode == 0 and "VIOLATED" not in out:
+        n = out.count("ok    workload")
+        return [
+            f"ok    rust-baseline context-layer: {n} workloads, every property holds"
+        ]
+    return [
+        f"FAIL  rust-baseline context-layer: rc={res.returncode}\n{out[-2000:]}"
+    ]
 
-        # 2. Verify Verus REJECTS `Contexts::forward_write_live_and_mark` without `forward_write_live`.
-        res_v = subprocess.run(
-            [
-                str(VERUS_BIN),
-                "--edition=2024",
-                "--crate-type=lib",
-                "--triggers-mode",
-                "silent",
-                "--verify-only-module",
-                haz.verus_module,
-                "--verify-function",
-                haz.verus_fn,
-                str(src_dir / "lib.rs"),
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=90,
-        )
-        v_combined = (res_v.stdout + "\n" + res_v.stderr).strip()
-        verus_rejected = res_v.returncode != 0 and bool(
-            re.search(
-                r"error: (?:postcondition|precondition|assertion) not satisfied|[1-9]\d* errors",
-                v_combined,
-            )
-        )
-        if not verus_rejected:
-            return (
-                False,
-                f"FAIL  rust-hazard {label}: expected Verus rejection on {haz.verus_fn}, "
-                f"rc={res_v.returncode}, out={v_combined[-400:]}",
-            )
 
-        # 3. Compile & execute coupled runtime counterexample harness against mutated `core_rlib`.
-        assert CONTEXTS_HARNESS_RS.count(haz.harness_old) == 1
-        mut_harness = CONTEXTS_HARNESS_RS.replace(haz.harness_old, haz.harness_new, 1)
-        harness_src = tmp_path / "harness.rs"
-        harness_src.write_text(mut_harness)
-        harness_bin = tmp_path / "harness"
-        res_bin = subprocess.run(
-            [
-                rustc,
-                "--edition=2024",
-                "-C",
-                "panic=abort",
-                "--crate-type=bin",
-                "-Awarnings",
-                "-L",
-                f"dependency={deps}",
-                "-L",
-                f"dependency={tmp_path}",
-                "--extern",
-                f"evoserve_core={core_rlib}",
-                str(harness_src),
-                "-o",
-                str(harness_bin),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if res_bin.returncode != 0:
-            return (
-                False,
-                f"FAIL  rust-hazard {label}: harness compile failed:\n{res_bin.stderr[-1200:]}",
-            )
-        res_run = subprocess.run([str(harness_bin)], capture_output=True, text=True, timeout=30)
-        combined = (res_run.stdout + "\n" + res_run.stderr).strip()
-        violated = re.findall(r"VIOLATED:([A-Za-z0-9_]+)", combined)
-        pat = re.compile(rf"^(?:{haz.expected_prop})$")
-        matched = [v for v in violated if pat.match(v)]
-        if res_run.returncode != 0 and matched:
-            return (
-                True,
-                f"ok    rust-hazard {label}: {matched[0]} (runtime + Verus {haz.verus_fn} rejected; {haz.sibling_note})",
-            )
+def run_verus_module(deps_tuple: tuple[Path, Path, Path, Path]) -> str:
+    """Verus on every module of the shipped contexts module (its unit tests are `cfg(test)`)."""
+    modules = sorted(
+        f"contexts::{p.stem}"
+        for p in (REPO / CONTEXTS).glob("*.rs")
+        if p.stem not in ("mod", "tests")
+    )
+    with tempfile.TemporaryDirectory(prefix="ctx-haz-verus-") as tmp:
+        lib_rs, err = build(Path(tmp), (), deps_tuple, harness=False)
+        if err:
+            return f"FAIL  rust-baseline context-layer-verus: {err}"
+        out = verus(lib_rs, modules, None)
+    result = verus_result(out)
+    if result is not None and result[1] == 0:
         return (
-            False,
-            f"FAIL  rust-hazard {label}: expected runtime violation {haz.expected_prop}, "
-            f"rc={res_run.returncode}, violated={violated}, out={combined[-400:]}",
+            f"ok    rust-baseline context-layer-verus: {len(modules)} modules, "
+            f"{result[0]} verified, 0 errors"
         )
+    shown = (
+        f"{result[0]} verified, {result[1]} errors" if result else "no result"
+    )
+    return (
+        f"FAIL  rust-baseline context-layer-verus: {len(modules)} modules, "
+        f"{shown}: {failures(out) or out[-800:]}"
+    )
+
+
+def run_verus_function(
+    deps_tuple: tuple[Path, Path, Path, Path], module: str, function: str
+) -> str:
+    """Verus on one shipped function that a Verus hazard mutates."""
+    with tempfile.TemporaryDirectory(prefix="ctx-haz-vfn-") as tmp:
+        lib_rs, err = build(Path(tmp), (), deps_tuple, harness=False)
+        if err:
+            return f"FAIL  rust-baseline context-layer-verus({function}): {err}"
+        out = verus(lib_rs, [module], function)
+    result = verus_result(out)
+    if result is not None and result[0] > 0 and result[1] == 0:
+        return (
+            f"ok    rust-baseline context-layer-verus({function}): "
+            f"{result[0]} verified, 0 errors"
+        )
+    return (
+        f"FAIL  rust-baseline context-layer-verus({function}): "
+        f"{failures(out) or out[-800:]}"
+    )
+
+
+def run_hazard(
+    haz: Hazard, deps_tuple: tuple[Path, Path, Path, Path]
+) -> tuple[bool, str]:
+    """Mutates the guard of `haz` and shows the stated property breaks."""
+    label = f"rust-hazard context-layer {haz.name}"
+    pat = re.compile(rf"^(?:{haz.prop})$")
+    with tempfile.TemporaryDirectory(prefix=f"ctx-haz-{haz.name}-") as tmp:
+        try:
+            lib_rs, err = build(
+                Path(tmp), haz.mutations, deps_tuple, haz.workload is not None
+            )
+        except Exception as exc:  # noqa: BLE001 - reported as the hazard's failure
+            return False, f"FAIL  {label}: mutation setup error: {exc}"
+        if err:
+            return False, f"FAIL  {label}: {err}"
+
+        if haz.verus is not None:
+            module, function = haz.verus
+            out = verus(lib_rs, [module], function)
+            result = verus_result(out)
+            if result is not None and result[1] > 0:
+                return True, (
+                    f"ok    {label}: {haz.prop.split('|')[0]} "
+                    f"(Verus rejects {function.lstrip('*')}: {failures(out)})"
+                )
+            return False, (
+                f"FAIL  {label}: expected Verus to reject {function}, got "
+                f"{result}: {out[-600:]}"
+            )
+
+        res = subprocess.run(
+            [str(Path(tmp) / "harness"), str(haz.workload)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    out = (res.stdout + res.stderr).strip()
+    violated = re.findall(r"^VIOLATED:(\w+): (.*)$", out, re.M)
+    matched = [(p, msg) for p, msg in violated if pat.match(p)]
+    if res.returncode != 0 and matched:
+        prop, msg = matched[0]
+        return True, f"ok    {label}: {prop} (runtime: {msg})"
+    return False, (
+        f"FAIL  {label}: expected a violation of {haz.prop}, got "
+        f"rc={res.returncode}, {[p for p, _ in violated]}: {out[-800:]}"
+    )
+
+
+def check_engine_sibling() -> tuple[bool, str]:
+    name, rel, snippet = ENGINE_SIBLING
+    path = REPO / rel
+    if not path.is_file():
+        return False, f"FAIL  engine-guard context-layer {name}: no {rel}"
+    count = path.read_text().count(snippet)
+    if count != 1:
+        return False, (
+            f"FAIL  engine-guard context-layer {name}: {count} occurrences of "
+            f"the state-frame settle in {rel}"
+        )
+    return True, (
+        f"ok    engine-guard context-layer {name}: the state-frame settle of "
+        f"{rel} verified verbatim"
+    )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Run Rust-side hazard checks for Contexts (baseline + all 13 suite.sh hazards)."
+        description="Rust-side hazards of Contexts: baseline and every suite hazard."
     )
+    ap.add_argument("names", nargs="*", help="hazards (default: all)")
     ap.add_argument("--deps-dir", type=Path, default=None)
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()
 
+    # Every hazard of the suite, with the property it states, has a mutation.
+    listed = suite_hazards()
+    ours = [(h.name, h.prop) for h in HAZARDS]
+    if sorted(listed) != sorted(ours):
+        print(
+            "FAIL  rust-hazards context-layer: suite.sh lists "
+            f"{sorted(set(listed) ^ set(ours))} differently"
+        )
+        return 1
+    hazards = [h for h in HAZARDS if not args.names or h.name in args.names]
+
     deps_tuple = shared_hazards.find_compatible_verus_deps(args.deps_dir)
-
-    # 1. Verify sibling engine guard verbatim.
-    ok_eng, msg_eng = verify_engine_sibling_guards()
-    print(msg_eng)
-    if not ok_eng:
-        return 1
-
-    # 2. Run unmutated baseline (runtime C1-C12 harness + Verus single-function baseline) in parallel.
     all_ok = True
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f_rt = pool.submit(shared_hazards.build_and_run_case, CORE_RUNTIME_MODEL, None, deps_tuple)
-        f_vs = pool.submit(run_verus_baseline)
-        for fut in (f_rt, f_vs):
-            ok, msg = fut.result()
-            print(msg)
-            if not ok:
-                all_ok = False
-    if not all_ok:
-        return 1
 
-    # 3. Run all 13 mutated hazards concurrently (12 direct exec-guard + KeepLive dual Verus+runtime).
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futs = [
-            pool.submit(shared_hazards.build_and_run_case, CORE_RUNTIME_MODEL, haz, deps_tuple)
-            for haz in CORE_RUNTIME_MODEL.hazards
-        ] + [
-            pool.submit(run_keep_live_hazard, KEEP_LIVE_HAZARD, deps_tuple),
+    ok, msg = check_engine_sibling()
+    print(msg, flush=True)
+    all_ok &= ok
+
+    verus_fns = sorted({h.verus for h in hazards if h.verus is not None})
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=args.workers
+    ) as pool:
+        base = pool.submit(run_baseline, deps_tuple)
+        module = pool.submit(run_verus_module, deps_tuple)
+        fns = [
+            pool.submit(run_verus_function, deps_tuple, m, f)
+            for m, f in verus_fns
         ]
+        futs = [pool.submit(run_hazard, h, deps_tuple) for h in hazards]
+
+        for line in base.result():
+            print(line, flush=True)
+            all_ok &= line.startswith("ok")
+        for fut in [module, *fns]:
+            line = fut.result()
+            print(line, flush=True)
+            all_ok &= line.startswith("ok")
         for fut in futs:
             ok, msg = fut.result()
-            print(msg)
-            if not ok:
-                all_ok = False
-
+            print(msg, flush=True)
+            all_ok &= ok
     return 0 if all_ok else 1
 
 

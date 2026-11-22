@@ -1,251 +1,825 @@
-use crate::harness;
-use crate::machine::{drain, Machine};
+//! Behaviour of the context layer through its public interface: the inputs `Contexts::take`
+//! accepts, the outputs it gives, and what its accessors state afterwards (cells, committed
+//! positions, steps in flight, the shared-block catalogue, `check()` and `footprint()`).
+//!
+//! Positions are 0-based here: cell `k` of an appended context holds positions
+//! `k * B .. (k + 1) * B`.
+
 use super::*;
+use crate::key::Key;
+use crate::machine::{Machine, drain};
 
-#[test]
-fn sliding_window_multi_context_and_fault_keep_hold_c1_to_c12() {
-    let decls = vec![
-        ContextDecl::new("full_kv", Kind::Append, 0, false),
-        ContextDecl::new("window_kv", Kind::Append, 2, false),
-        ContextDecl::new("recurrent", Kind::Overwrite, 0, false),
-    ];
-    let mut ctx = Contexts::new(2, 8, 4, 2, decls, vec![12, 12], 24);
-    ctx.take(Input::AddRequest {
-        home: 0,
-        prompt: vec![1, 2, 3, 4],
-    });
-    assert_eq!(drain(&mut ctx), vec![Output::Added { request: 0 }]);
+/// Applies `input`, holds the machine to the executable part of its invariant, and returns the
+/// outputs the input produced.
+fn take(m: &mut Contexts, input: Input) -> Vec<Output> {
+    m.take(input);
+    let out = drain(m);
+    if let Err(err) = m.check() {
+        panic!("invariant violated: {err}");
+    }
+    out
+}
 
-    // Admit, prefill 4 tokens (crosses block boundary 4), snapshot recurrent state.
-    ctx.take(Input::Admit { request: 0 });
-    let _ = drain(&mut ctx);
-    ctx.take(Input::Pick {
-        request: 0,
-        bound: 4,
-    });
-    let _ = drain(&mut ctx);
-    ctx.take(Input::Forward {
-        request: 0,
-        tokens: vec![5],
-    });
-    let _ = drain(&mut ctx);
-    ctx.take(Input::Commit {
-        request: 0,
-        snapshots: vec![2],
-    });
-    let commit_out = drain(&mut ctx);
-    assert!(ctx.check().is_ok());
-    // Window of size 2 at pos 4 must drop block 0 (positions 0..2) from window_kv, keep it in full_kv.
-    assert!(ctx.requests()[0].tab[0][0].is_some());
-    assert!(ctx.requests()[0].tab[1][0].is_none());
-    assert!(ctx.requests()[0].tab[1][1].is_some());
-    // Snapshot taken at boundary 4 (index 1).
-    assert!(ctx.requests()[0].tab[2][1].is_some());
-    assert!(matches!(
-        commit_out.as_slice(),
-        [Output::Committed {
-            committed_pos: 4,
-            done: false,
+fn refused(out: &[Output]) -> bool {
+    matches!(out, [Output::Rejected { .. }])
+}
+
+fn kv() -> ContextDecl {
+    ContextDecl::new("kv", Kind::Append, 0, false)
+}
+
+fn recurrent() -> ContextDecl {
+    ContextDecl::new("recurrent", Kind::Overwrite, 0, false)
+}
+
+/// A multi-token-prediction context: each position embeds the token after it, and a step's
+/// drafter writes one position past its bound.
+fn mtp() -> ContextDecl {
+    ContextDecl::new("mtp", Kind::Append, 0, false)
+        .ahead(1)
+        .after(1)
+}
+
+fn add(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
+    match take(m, Input::AddRequest { home, prompt }).as_slice() {
+        [Output::Added { request }] => *request,
+        other => panic!("expected Added, got {other:?}"),
+    }
+}
+
+/// Admits `request` and returns the prefix depth it starts at and the shared blocks it maps.
+fn admit_request(m: &mut Contexts, request: usize) -> (usize, Vec<(usize, usize, Key)>) {
+    match take(m, Input::Admit { request }).as_slice() {
+        [Output::Admitted { prefix, mapped, .. }] => (*prefix, mapped.clone()),
+        other => panic!("expected Admitted, got {other:?}"),
+    }
+}
+
+/// Reserves a step of `bound` positions and returns the `top` its reservation reaches.
+fn pick(m: &mut Contexts, request: usize, bound: usize) -> usize {
+    match take(m, Input::Pick { request, bound }).as_slice() {
+        [Output::Picked { top, .. }] => *top,
+        other => panic!("expected Picked, got {other:?}"),
+    }
+}
+
+fn place(m: &mut Contexts, request: usize, through: usize) {
+    let out = take(m, Input::Placed { request, through });
+    assert_eq!(out, vec![Output::Placed { request, through }]);
+}
+
+fn forward(m: &mut Contexts, request: usize, tokens: Vec<Token>) {
+    let out = take(m, Input::Forward { request, tokens });
+    assert_eq!(out, vec![Output::Forwarded { request }]);
+}
+
+/// What a commit reported: the committed position, the keys it published, the shared blocks
+/// it mapped, and the cells it released.
+struct Landed {
+    committed_pos: usize,
+    published: Vec<(usize, usize, BlockKey)>,
+    mapped: Vec<(usize, usize, Key)>,
+    released: Vec<(usize, usize)>,
+}
+
+fn commit(m: &mut Contexts, request: usize, snapshots: Vec<usize>) -> Landed {
+    match take(m, Input::Commit { request, snapshots })
+        .into_iter()
+        .next()
+    {
+        Some(Output::Committed {
+            committed_pos,
+            published,
+            mapped,
+            released,
             ..
-        }]
-    ));
+        }) => Landed {
+            committed_pos,
+            published,
+            mapped,
+            released,
+        },
+        other => panic!("expected Committed, got {other:?}"),
+    }
+}
 
-    // Second request sharing prefix [1, 2, 3, 4, 9] admits directly at depth 4 across all contexts.
-    ctx.take(Input::AddRequest {
-        home: 0,
-        prompt: vec![1, 2, 3, 4, 9],
-    });
-    let _ = drain(&mut ctx);
-    ctx.take(Input::Admit { request: 1 });
-    let admit_out = drain(&mut ctx);
-    assert!(matches!(
-        admit_out.as_slice(),
-        [Output::Admitted {
-            request: 1,
-            prefix: 4,
-            ..
-        }]
-    ));
-    assert!(ctx.check().is_ok());
+/// One whole step of `request`: reserve `bound` positions, have the pool place them, run the
+/// step reporting `tokens`, and land it.
+fn step(m: &mut Contexts, request: usize, bound: usize, tokens: Vec<Token>) -> Landed {
+    let top = pick(m, request, bound);
+    place(m, request, top);
+    forward(m, request, tokens);
+    commit(m, request, Vec::new())
+}
 
-    // Move request 1 to group 1, then fault before forward keeps committed position 4.
-    ctx.take(Input::MoveGroup {
-        request: 1,
-        group: 1,
-    });
-    let _ = drain(&mut ctx);
-    assert_eq!(ctx.requests()[1].group, 1);
-    ctx.take(Input::Pick {
-        request: 1,
-        bound: 1,
-    });
-    let _ = drain(&mut ctx);
-    ctx.take(Input::Fault);
-    let fault_out = drain(&mut ctx);
-    assert!(matches!(
-        fault_out.as_slice(),
-        [Output::FaultRecovered { kept, reset, .. }] if kept == &[1] && reset.is_empty()
-    ));
-    assert_eq!(ctx.requests()[1].n, 4);
-    assert!(ctx.check().is_ok());
+fn cell(m: &Contexts, request: usize, ctx: usize, k: usize) -> Cell {
+    m.requests()[request].tab[ctx][k]
+}
+
+/// The digests group `group` knows, sorted.
+fn catalogue(m: &Contexts, group: usize) -> Vec<Key> {
+    let mut keys: Vec<Key> = m.shared_blocks(group).into_iter().map(|(d, _)| d).collect();
+    keys.sort();
+    keys
 }
 
 #[test]
-fn multi_in_flight_pipelining_behind_step_and_discard() {
-    let decls = vec![
-        ContextDecl::new("full_kv", Kind::Append, 0, false),
-        ContextDecl::new("recurrent", Kind::Overwrite, 0, false),
-    ];
-    let mut ctx = Contexts::new(2, 10, 3, 2, decls, vec![16], 16);
-    ctx.take(Input::AddRequest {
-        home: 0,
-        prompt: vec![1, 2],
-    });
-    let _ = drain(&mut ctx);
-    ctx.take(Input::Admit { request: 0 });
-    let _ = drain(&mut ctx);
+fn prefix_hit_maps_shared_blocks_by_key() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    assert_eq!(admit_request(&mut m, a), (0, Vec::new()));
 
-    // Pick two steps back-to-back: step 0 bound=3 (covers 0..3), step 1 bound=2 (covers 3..5).
-    ctx.take(Input::Pick {
-        request: 0,
-        bound: 3,
-    });
-    let _ = drain(&mut ctx);
-    ctx.take(Input::Pick {
-        request: 0,
-        bound: 2,
-    });
-    let _ = drain(&mut ctx);
-    assert_eq!(ctx.in_flight(0), 2);
-    assert_eq!(ctx.in_flight_positions(0), 5);
-    assert_eq!(ctx.upper(0), 5);
-    assert!(ctx.check().is_ok());
+    // The prompt's positions 0..4 fill blocks 0 and 1, which the commit publishes.
+    let landed = step(&mut m, a, 4, Vec::new());
+    assert_eq!(landed.committed_pos, 4);
+    let keys: Vec<(usize, usize, Key)> = landed
+        .published
+        .iter()
+        .map(|(c, k, key)| (*c, *k, key.digest))
+        .collect();
+    assert_eq!(
+        keys.iter().map(|(c, k, _)| (*c, *k)).collect::<Vec<_>>(),
+        [(0, 0), (0, 1)]
+    );
+    for (_, _, key) in &landed.published {
+        assert_eq!((key.ver, key.ctx, key.form), (1, 0, KeyForm::Prefix));
+    }
+    let (d0, d1) = (keys[0].2, keys[1].2);
+    assert_eq!(cell(&m, a, 0, 0), Cell::Shared(d0));
+    assert_eq!(cell(&m, a, 0, 1), Cell::Shared(d1));
 
-    // Forward step 0 with only 1 token (accepted 0 draft positions -> committed_pos = 2 < top 3).
-    ctx.take(Input::Forward {
-        request: 0,
-        tokens: vec![3],
-    });
-    let _ = drain(&mut ctx);
-    assert_eq!(ctx.dev_n(0), 2);
-    assert_eq!(ctx.dev_rec(0), Some(&[1, 2, 3][..]));
-    assert!(ctx.check().is_ok());
+    // A request with the same first four tokens starts after them, holding both blocks.
+    let b = add(&mut m, 0, vec![1, 2, 3, 4, 9]);
+    assert_eq!(admit_request(&mut m, b), (4, vec![(0, 0, d0), (0, 1, d1)]));
+    assert_eq!(m.requests()[b].n, 4);
+    assert_eq!(cell(&m, b, 0, 1), Cell::Shared(d1));
 
-    // Forward step 1 behind step 0: starts at dev_n=2, bound=2 -> top=4, emits 2 tokens -> committed_pos=4.
-    ctx.take(Input::Forward {
-        request: 0,
-        tokens: vec![4, 5],
-    });
-    let _ = drain(&mut ctx);
-    assert_eq!(ctx.dev_n(0), 4);
-    assert_eq!(ctx.dev_rec(0), Some(&[1, 2, 3, 4, 5][..]));
-    assert!(ctx.check().is_ok());
+    // A shorter common prefix maps only the blocks it covers.
+    let c = add(&mut m, 0, vec![1, 2, 7, 7, 7]);
+    assert_eq!(admit_request(&mut m, c), (2, vec![(0, 0, d0)]));
 
-    // Commit step 0: lands pos 2, publishes block 0, keeps step 1's reserved blocks through 2 + 2 = 4,
-    // and drops block 2 (pos 4..6 >= reserved=4).
-    ctx.take(Input::Commit {
-        request: 0,
-        snapshots: vec![1],
-    });
-    let c0 = drain(&mut ctx);
-    assert!(matches!(
-        c0.as_slice(),
-        [Output::Committed {
-            committed_pos: 2,
-            done: false,
-            ..
-        }]
-    ));
-    assert_eq!(ctx.in_flight(0), 1);
-    assert_eq!(ctx.upper(0), 4);
-    assert_eq!(ctx.dev_n(0), 4);
-    assert!(ctx.check().is_ok());
-
-    // Discard while step 1 is still in flight frees remaining private blocks and marks Done (C12).
-    ctx.take(Input::Discard { request: 0 });
-    let disc = drain(&mut ctx);
-    assert!(matches!(
-        disc.as_slice(),
-        [Output::Discarded { request: 0, freed }] if !freed.is_empty()
-    ));
-    assert_eq!(ctx.requests()[0].state, RequestState::Done);
-    assert_eq!(ctx.in_flight(0), 0);
-    assert!(ctx.check().is_ok());
+    // A key covers the whole prefix through its block: equal later tokens do not match.
+    let d = add(&mut m, 0, vec![7, 2, 3, 4, 5]);
+    assert_eq!(admit_request(&mut m, d), (0, Vec::new()));
+    assert_eq!(catalogue(&m, 0).len(), 2);
 }
 
 #[test]
-fn shared_harness_enumerates_contexts_preserving_c1_to_c12() {
-    let decls = vec![
-        ContextDecl::new("kv", Kind::Append, 2, false),
-        ContextDecl::new("state", Kind::Overwrite, 0, false),
-    ];
-    let mut start = Contexts::new(2, 6, 2, 2, decls, vec![8, 8], 16);
-    start.take(Input::AddRequest {
-        home: 0,
-        prompt: vec![1, 2, 3],
-    });
-    let _ = drain(&mut start);
+fn after_one_keys_cover_the_token_after_the_block() {
+    // The same prompts over a plain context and over one declared `after(1)`.
+    let starts = |decl: ContextDecl| {
+        let mut m = Contexts::new(2, 16, 4, 2, vec![decl], 1);
+        let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+        admit_request(&mut m, a);
+        let landed = step(&mut m, a, 4, Vec::new());
+        assert_eq!(landed.published.len(), 2);
 
-    let alphabet = vec![
-        Input::Admit { request: 0 },
+        let differs_after = add(&mut m, 0, vec![1, 2, 9, 9, 9]);
+        let same_after = add(&mut m, 0, vec![1, 2, 3, 8, 8]);
+        (
+            admit_request(&mut m, differs_after),
+            admit_request(&mut m, same_after),
+        )
+    };
+
+    let (plain_differs, plain_same) = starts(kv());
+    assert_eq!(plain_differs.0, 2);
+    assert_eq!(plain_same.0, 2);
+
+    // Block 0's key covers tokens 0..=2 under `after(1)`: a request whose token 2 differs
+    // shares the block's own tokens but maps nothing.
+    let (after_differs, after_same) =
+        starts(ContextDecl::new("mtp", Kind::Append, 0, false).after(1));
+    assert_eq!(after_differs, (0, Vec::new()));
+    assert_eq!(after_same.0, 2);
+    assert_eq!(after_same.1.len(), 1);
+}
+
+#[test]
+fn commit_keeps_only_the_positions_that_stood() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    admit_request(&mut m, a);
+    step(&mut m, a, 2, Vec::new());
+
+    // Bound 3 from position 2 computes positions 2..5 over the record's token 2 and two
+    // proposals; one proposal stood, so the step reports it and the token sampled after it.
+    let top = pick(&mut m, a, 3);
+    assert_eq!(top, 5);
+    place(&mut m, a, top);
+    forward(&mut m, a, vec![4, 5]);
+    let landed = commit(&mut m, a, Vec::new());
+
+    assert_eq!(landed.committed_pos, 4);
+    assert_eq!(m.requests()[a].n, 4);
+    assert_eq!(m.requests()[a].rec, vec![1, 2, 3, 4, 5]);
+    // Block 1 (positions 2, 3) filled and is published; block 2 held only the rejected
+    // proposal's position and is released.
+    assert_eq!(
+        landed
+            .published
+            .iter()
+            .map(|(c, k, _)| (*c, *k))
+            .collect::<Vec<_>>(),
+        [(0, 1)]
+    );
+    assert_eq!(landed.released, [(0, 2)]);
+    assert_eq!(cell(&m, a, 0, 2), Cell::Empty);
+}
+
+#[test]
+fn commit_publishes_filled_blocks_and_dedups_an_identical_prompt() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    let b = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    // Both start before either published anything.
+    assert_eq!(admit_request(&mut m, a), (0, Vec::new()));
+    assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
+
+    let first = step(&mut m, a, 4, Vec::new());
+    assert_eq!(first.published.len(), 2);
+    assert!(first.mapped.is_empty());
+
+    // The second request's filled blocks are under keys the group holds: it maps those
+    // blocks and its own positions there are released, publishing nothing new.
+    let second = step(&mut m, b, 4, Vec::new());
+    assert!(second.published.is_empty());
+    let digests: Vec<(usize, usize, Key)> = first
+        .published
+        .iter()
+        .map(|(c, k, key)| (*c, *k, key.digest))
+        .collect();
+    assert_eq!(second.mapped, digests);
+    assert_eq!(m.requests()[b].tab[0][..2], m.requests()[a].tab[0][..2]);
+    assert_eq!(catalogue(&m, 0).len(), 2);
+}
+
+#[test]
+fn forward_of_an_unplaced_step_is_refused_and_changes_nothing() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    admit_request(&mut m, a);
+    let top = pick(&mut m, a, 2);
+
+    let before = m.clone();
+    assert!(refused(&take(
+        &mut m,
+        Input::Forward {
+            request: a,
+            tokens: Vec::new()
+        }
+    )));
+    assert_eq!(m, before);
+    // An answer naming another reservation than the one asked for is refused too.
+    assert!(refused(&take(
+        &mut m,
+        Input::Placed {
+            request: a,
+            through: top + 1
+        }
+    )));
+    assert_eq!(m, before);
+    // Nothing ran, so nothing lands.
+    assert!(refused(&take(
+        &mut m,
+        Input::Commit {
+            request: a,
+            snapshots: Vec::new()
+        }
+    )));
+    assert_eq!(m, before);
+
+    place(&mut m, a, top);
+    assert!(m.requests()[a].steps[0].placed);
+    forward(&mut m, a, Vec::new());
+    assert!(m.requests()[a].steps[0].forwarded);
+}
+
+#[test]
+fn ahead_reserves_past_the_bound_until_no_step_stays() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    admit_request(&mut m, a);
+
+    // A step of bound 2 reserves positions 0..2 and the drafter's position 2: cells 0 and 1.
+    match take(
+        &mut m,
         Input::Pick {
-            request: 0,
+            request: a,
             bound: 2,
         },
-        Input::Pick {
-            request: 0,
-            bound: 1,
+    )
+    .as_slice()
+    {
+        [
+            Output::Picked {
+                base: 0,
+                top: 2,
+                reserve,
+                ..
+            },
+        ] => assert_eq!(reserve, &[(0, 3)]),
+        other => panic!("expected Picked, got {other:?}"),
+    }
+    assert_eq!(cell(&m, a, 0, 1), Cell::Own);
+    // A second step reserves past the first, through position 4 and its drafter's 5.
+    let second = pick(&mut m, a, 2);
+    assert_eq!(second, 4);
+    assert_eq!(cell(&m, a, 0, 2), Cell::Own);
+    assert_eq!(m.upper(a), 4);
+
+    place(&mut m, a, 2);
+    place(&mut m, a, 4);
+    forward(&mut m, a, Vec::new());
+    // The first step lands with the second still in flight: its reservation, the drafter's
+    // position past it included, stays.
+    let landed = commit(&mut m, a, Vec::new());
+    assert_eq!(landed.committed_pos, 2);
+    assert!(landed.released.is_empty());
+    assert_eq!(cell(&m, a, 0, 2), Cell::Own);
+
+    // The last step lands: the drafter's position past it (cell 2) is released and is never
+    // published, while the blocks the committed positions filled are.
+    forward(&mut m, a, Vec::new());
+    let landed = commit(&mut m, a, Vec::new());
+    assert_eq!(landed.committed_pos, 4);
+    assert_eq!(landed.released, [(0, 2)]);
+    assert_eq!(
+        landed
+            .published
+            .iter()
+            .map(|(c, k, _)| (*c, *k))
+            .collect::<Vec<_>>(),
+        [(0, 1)]
+    );
+    assert_eq!(cell(&m, a, 0, 2), Cell::Empty);
+    assert_eq!(m.in_flight(a), 0);
+}
+
+#[test]
+fn withdraw_and_short_release_their_reservations() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    admit_request(&mut m, a);
+    let first = pick(&mut m, a, 2);
+    pick(&mut m, a, 2);
+    assert_eq!(cell(&m, a, 0, 2), Cell::Own);
+
+    // Withdrawing the newest step releases what it alone reserved; the first keeps its
+    // drafter's position 2 (cell 1).
+    let out = take(&mut m, Input::Withdraw { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 1,
+            released: vec![(0, 2)]
+        }]
+    );
+    assert_eq!((m.in_flight(a), m.upper(a)), (1, 2));
+    assert_eq!(cell(&m, a, 0, 1), Cell::Own);
+
+    // The pool places the first step but cannot place the second: Short drops the unplaced
+    // one and its positions, and keeps the placed one.
+    pick(&mut m, a, 2);
+    place(&mut m, a, first);
+    let out = take(&mut m, Input::Short { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 1,
+            released: vec![(0, 2)]
+        }]
+    );
+    assert_eq!(m.in_flight(a), 1);
+    assert!(refused(&take(&mut m, Input::Short { request: a })));
+
+    // A step that ran cannot be withdrawn.
+    forward(&mut m, a, Vec::new());
+    assert!(refused(&take(&mut m, Input::Withdraw { request: a })));
+    commit(&mut m, a, Vec::new());
+
+    // Withdrawing the only step releases its whole reservation, the drafter's included.
+    pick(&mut m, a, 2);
+    let out = take(&mut m, Input::Withdraw { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 1,
+            released: vec![(0, 1), (0, 2)]
+        }]
+    );
+    assert!(
+        m.requests()[a].tab[0][1..]
+            .iter()
+            .all(|c| *c == Cell::Empty)
+    );
+}
+
+#[test]
+fn forget_then_add_request_reuses_the_slot() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    let b = add(&mut m, 0, vec![4, 5, 6]);
+    assert_eq!((a, b), (0, 1));
+    assert!(refused(&take(&mut m, Input::Forget { request: a })));
+
+    // The request ends with a step in flight: every cell it held is released.
+    admit_request(&mut m, a);
+    pick(&mut m, a, 2);
+    match take(&mut m, Input::Discard { request: a }).as_slice() {
+        [Output::Discarded { released, .. }] => assert_eq!(released, &[(0, 0)]),
+        other => panic!("expected Discarded, got {other:?}"),
+    }
+    assert_eq!(m.requests()[a].state, RequestState::Done);
+
+    assert_eq!(
+        take(&mut m, Input::Forget { request: a }),
+        vec![Output::Forgotten { request: a }]
+    );
+    assert_eq!(m.requests()[a].state, RequestState::Free);
+    assert!(m.requests()[a].rec.is_empty());
+
+    // The next request takes the lowest free slot; with none free, a new one.
+    assert_eq!(add(&mut m, 0, vec![7, 8, 9]), a);
+    assert_eq!(m.requests()[a].state, RequestState::Waiting);
+    assert_eq!(m.requests()[a].rec, vec![7, 8, 9]);
+    assert_eq!(add(&mut m, 0, vec![7, 8, 9]), 2);
+
+    admit_request(&mut m, b);
+    assert!(refused(&take(&mut m, Input::Forget { request: b })));
+}
+
+#[test]
+fn learned_binds_or_adds_a_block_and_reclaim_refuses_a_held_one() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    admit_request(&mut m, a);
+    let landed = step(&mut m, a, 2, Vec::new());
+    let key = landed.published[0].2.clone();
+    let digest = key.digest;
+    assert_eq!(m.shared_blocks(0)[0].1.id, None);
+
+    // The pool names the block the commit published in group 0, and states a copy of it in
+    // group 1.
+    let out = take(
+        &mut m,
+        Input::Learned {
+            group: 0,
+            block: 10,
+            key: key.clone(),
         },
-        Input::Forward {
-            request: 0,
-            tokens: Vec::new(),
+    );
+    assert_eq!(
+        out,
+        vec![Output::Learned {
+            group: 0,
+            block: 10,
+            digest
+        }]
+    );
+    assert_eq!(m.shared_blocks(0)[0].1.id, Some(10));
+    let out = take(
+        &mut m,
+        Input::Learned {
+            group: 1,
+            block: 11,
+            key: key.clone(),
         },
-        Input::Forward {
-            request: 0,
-            tokens: vec![4],
+    );
+    assert_eq!(
+        out,
+        vec![Output::Learned {
+            group: 1,
+            block: 11,
+            digest
+        }]
+    );
+    assert_eq!(catalogue(&m, 1), [digest]);
+    // One identity names one block.
+    assert!(refused(&take(
+        &mut m,
+        Input::Learned {
+            group: 1,
+            block: 10,
+            key: key.clone()
+        }
+    )));
+
+    // A running request of group 0 holds block 10; nobody holds block 11.
+    assert!(refused(&take(&mut m, Input::Reclaim { block: 10 })));
+    let out = take(&mut m, Input::Reclaim { block: 11 });
+    assert_eq!(
+        out,
+        vec![Output::Reclaimed {
+            group: 1,
+            block: 11,
+            digest
+        }]
+    );
+    assert!(catalogue(&m, 1).is_empty());
+
+    // A block the pool states in group 1 serves a prefix hit there.
+    take(
+        &mut m,
+        Input::Learned {
+            group: 1,
+            block: 12,
+            key,
         },
-        Input::Commit {
-            request: 0,
-            snapshots: vec![1],
-        },
-        Input::Discard { request: 0 },
-        Input::Preempt { request: 0 },
-        Input::Fault,
+    );
+    let b = add(&mut m, 1, vec![1, 2, 9]);
+    assert_eq!(admit_request(&mut m, b), (2, vec![(0, 0, digest)]));
+    assert!(refused(&take(&mut m, Input::Reclaim { block: 12 })));
+
+    // Once no request holds it, the block is reclaimed.
+    take(&mut m, Input::Preempt { request: a });
+    let out = take(&mut m, Input::Reclaim { block: 10 });
+    assert_eq!(
+        out,
+        vec![Output::Reclaimed {
+            group: 0,
+            block: 10,
+            digest
+        }]
+    );
+    assert!(refused(&take(&mut m, Input::Reclaim { block: 99 })));
+}
+
+#[test]
+fn fault_keeps_appended_positions_and_restarts_a_written_overwritten_value() {
+    // Appended contexts only: a lost step costs the request nothing it committed.
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    assert!(refused(&take(&mut m, Input::Fault)));
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    admit_request(&mut m, a);
+    step(&mut m, a, 2, Vec::new());
+    let top = pick(&mut m, a, 2);
+    place(&mut m, a, top);
+    forward(&mut m, a, Vec::new());
+    match take(&mut m, Input::Fault).as_slice() {
+        [
+            Output::FaultRecovered {
+                reset,
+                kept,
+                released,
+            },
+        ] => {
+            assert!(reset.is_empty());
+            assert_eq!(kept, &[a]);
+            assert_eq!(released, &[(a, 0, 1)]);
+        }
+        other => panic!("expected FaultRecovered, got {other:?}"),
+    }
+    assert_eq!(
+        (m.requests()[a].state, m.requests()[a].n, m.in_flight(a)),
+        (RequestState::Running, 2, 0)
+    );
+
+    // With an overwritten context, a step that has not run leaves its value intact...
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    admit_request(&mut m, a);
+    let top = pick(&mut m, a, 2);
+    place(&mut m, a, top);
+    forward(&mut m, a, Vec::new());
+    let landed = commit(&mut m, a, vec![1]);
+    assert_eq!(landed.published.len(), 2);
+    pick(&mut m, a, 1);
+    take(&mut m, Input::Fault);
+    assert_eq!(
+        (m.requests()[a].state, m.requests()[a].n),
+        (RequestState::Running, 2)
+    );
+    assert!(m.requests()[a].live[1]);
+
+    // ...but one that ran overwrote it in place: the request starts again from what it can map.
+    let top = pick(&mut m, a, 1);
+    place(&mut m, a, top);
+    forward(&mut m, a, Vec::new());
+    match take(&mut m, Input::Fault).as_slice() {
+        [Output::FaultRecovered { reset, kept, .. }] => {
+            assert_eq!(reset, &[a]);
+            assert!(kept.is_empty());
+        }
+        other => panic!("expected FaultRecovered, got {other:?}"),
+    }
+    let req = &m.requests()[a];
+    assert_eq!((req.state, req.n), (RequestState::Waiting, 0));
+    assert!(req.tab.iter().flatten().all(|c| *c == Cell::Empty) && !req.live[1]);
+    // The published block and snapshot at depth 2 restart it there.
+    match take(&mut m, Input::Admit { request: a }).as_slice() {
+        [
+            Output::Admitted {
+                prefix: 2, live, ..
+            },
+        ] => assert_eq!(live, &[1]),
+        other => panic!("expected Admitted at depth 2, got {other:?}"),
+    }
+}
+
+#[test]
+fn move_group_keeps_positions_and_copies_the_shared_blocks_the_group_lacks() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 2);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    admit_request(&mut m, a);
+    step(&mut m, a, 4, Vec::new());
+    let held = catalogue(&m, 0);
+    assert_eq!(held.len(), 2);
+
+    pick(&mut m, a, 1);
+    assert!(refused(&take(
+        &mut m,
         Input::MoveGroup {
-            request: 0,
+            request: a,
+            group: 1
+        }
+    )));
+    take(&mut m, Input::Withdraw { request: a });
+    assert!(refused(&take(
+        &mut m,
+        Input::MoveGroup {
+            request: a,
+            group: 0
+        }
+    )));
+    assert!(refused(&take(
+        &mut m,
+        Input::MoveGroup {
+            request: a,
+            group: 2
+        }
+    )));
+
+    let tab = m.requests()[a].tab.clone();
+    match take(
+        &mut m,
+        Input::MoveGroup {
+            request: a,
             group: 1,
         },
-        Input::Replace { decls: None },
-    ];
-
-    let report = harness::enumerate(
-        start,
-        5,
-        Clone::clone,
-        |s, _| s.clone(),
-        |s| {
-            let r = &s.reqs[0];
-            let st: Vec<(usize, bool, usize)> = r
-                .steps
-                .iter()
-                .map(|st| (st.bound, st.forwarded, st.committed_pos))
-                .collect();
-            format!(
-                "{:?}|{}|{}|{}|{:?}|{}",
-                r.state,
-                r.n,
-                r.rec.len(),
-                r.group,
-                st,
-                s.ver
-            )
-        },
-        |_| alphabet.clone(),
-        Contexts::check,
-        |_| {},
-    );
-    assert!(report.is_ok());
-    if let Ok(report) = report {
-        assert!(report.states > 10 && report.transitions > 50);
+    )
+    .as_slice()
+    {
+        [
+            Output::MovedGroup {
+                from: 0,
+                to: 1,
+                copied,
+                ..
+            },
+        ] => {
+            let mut copied = copied.clone();
+            copied.sort();
+            assert_eq!(copied, held);
+        }
+        other => panic!("expected MovedGroup, got {other:?}"),
     }
+    let req = &m.requests()[a];
+    assert_eq!((req.group, req.state, req.n), (1, RequestState::Running, 4));
+    assert_eq!(req.tab, tab);
+    assert_eq!(catalogue(&m, 1), held);
+    assert!(m.shared_blocks(1).iter().all(|(_, s)| s.id.is_none()));
+
+    // Group 1 now serves the prefix; moving back copies nothing group 0 already holds.
+    let b = add(&mut m, 1, vec![1, 2, 3, 4, 9]);
+    assert_eq!(admit_request(&mut m, b).0, 4);
+    match take(
+        &mut m,
+        Input::MoveGroup {
+            request: a,
+            group: 0,
+        },
+    )
+    .as_slice()
+    {
+        [Output::MovedGroup { copied, .. }] => assert!(copied.is_empty()),
+        other => panic!("expected MovedGroup, got {other:?}"),
+    }
+
+    // A waiting request moves with nothing to copy.
+    let c = add(&mut m, 0, vec![5, 6, 7]);
+    match take(
+        &mut m,
+        Input::MoveGroup {
+            request: c,
+            group: 1,
+        },
+    )
+    .as_slice()
+    {
+        [Output::MovedGroup { copied, .. }] => assert!(copied.is_empty()),
+        other => panic!("expected MovedGroup, got {other:?}"),
+    }
+    assert_eq!(m.requests()[c].group, 1);
+}
+
+/// The executable state grows linearly with the tokens one request commits.
+///
+/// A request with a 240-token prompt commits 10,000 steps of one token each over one appended
+/// context with 16-position blocks. `footprint()` counts allocated capacity in machine words;
+/// for a record of `t` tokens it holds:
+/// - the record: its capacity grows by doubling from the prompt's, so it is at most `2t`
+///   tokens, two per word: at most `t` words;
+/// - the chain: `t / B + 1` digests whose capacity is at most twice that, `KEY` words each;
+/// - the catalogue: one entry per filled block, `KEY + SHARED` words each;
+/// - the cells and live flags, sized at construction by `max_len`, and the chain and record
+///   of the prompt: all in the footprint measured after the prompt's positions committed.
+///
+/// So `footprint(t) <= a·t + b` with `a = 1 + (3·KEY + SHARED) / B` words per token and `b`
+/// the footprint after the prompt plus two digests of rounding.
+///
+/// The record and the chain double their capacity whenever they fill, so their capacity
+/// relative to their length repeats with every doubling of the length. The growth is compared
+/// at record lengths 5,120 and 10,240, the same point of that cycle: a linear footprint grows
+/// over the last half of the record (5,120 to 10,240 tokens) by no more per token than over
+/// the run before it (240 to 5,120 tokens), which starts from the prompt's exact capacity. A
+/// term quadratic in the tokens grows three times as much per token over the last half.
+#[test]
+fn footprint_grows_linearly_with_committed_tokens() {
+    const B: usize = 16;
+    const PROMPT: usize = 240;
+    const STEPS: usize = 10_000;
+    const MIDPOINT: usize = 5_120;
+    const END: usize = PROMPT + STEPS;
+
+    let word = core::mem::size_of::<usize>();
+    let key = core::mem::size_of::<Key>().div_ceil(word);
+    let shared = core::mem::size_of::<Shared>().div_ceil(word);
+
+    // The request never reaches its length: one position past the last step stays free.
+    let mut m = Contexts::new(B, END + 1, PROMPT, 1, vec![kv()], 1);
+    let prompt: Vec<Token> = (0..PROMPT as u32).map(|t| t % 7 + 1).collect();
+    assert_eq!(prompt.capacity(), PROMPT);
+    let r = add(&mut m, 0, prompt);
+    admit_request(&mut m, r);
+    // The prompt's positions but its last, which the first one-token step computes.
+    step(&mut m, r, PROMPT - 1, Vec::new());
+    assert_eq!(m.requests()[r].rec.len(), PROMPT);
+
+    let base = m.footprint();
+    let bound = |tokens: usize| base + 2 * key + (tokens * (B + 3 * key + shared)).div_ceil(B);
+    let mut at_midpoint = 0;
+
+    for i in 0..STEPS {
+        // `check()` reads every position; every 1,000 steps keeps the run short in debug.
+        let checked = i % 1_000 == 0;
+        let token = (i % 4) as Token + 1;
+        let n = m.requests()[r].n;
+        let inputs = [
+            Input::Pick {
+                request: r,
+                bound: 1,
+            },
+            Input::Placed {
+                request: r,
+                through: n + 1,
+            },
+            Input::Forward {
+                request: r,
+                tokens: vec![token],
+            },
+            Input::Commit {
+                request: r,
+                snapshots: Vec::new(),
+            },
+        ];
+        for input in inputs {
+            m.take(input);
+            let out = drain(&mut m);
+            assert!(!refused(&out), "step {i} refused: {out:?}");
+        }
+        if checked && let Err(err) = m.check() {
+            panic!("invariant violated at step {i}: {err}");
+        }
+
+        let tokens = m.requests()[r].rec.len();
+        assert_eq!(tokens, PROMPT + i + 1);
+        let footprint = m.footprint();
+        assert!(
+            footprint <= bound(tokens),
+            "footprint {footprint} exceeds {} at {tokens} tokens",
+            bound(tokens)
+        );
+        if tokens == MIDPOINT {
+            at_midpoint = footprint;
+        }
+    }
+    let at_end = m.footprint();
+    assert_eq!(m.requests()[r].rec.len(), END);
+    assert_eq!(END, 2 * MIDPOINT);
+
+    // Per-token growth, compared by cross-multiplying the token counts of the two spans.
+    let first = (at_midpoint - base) * (END - MIDPOINT);
+    let last = (at_end - at_midpoint) * (MIDPOINT - PROMPT);
+    assert!(
+        last <= first,
+        "growth per token rose: {} words over {} tokens, then {} over {}",
+        at_midpoint - base,
+        MIDPOINT - PROMPT,
+        at_end - at_midpoint,
+        END - MIDPOINT
+    );
 }

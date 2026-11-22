@@ -1,39 +1,41 @@
 # The context layer's design model
 
-The model of the context layer of `specs/design.md` §6.2 to §6.4: the operations the base performs on the contexts a model declares, stated as actions over the blocks of the buffer pool, with the properties a declaration promises. It was written and checked before the layer was built (`specs/design.md` §10.4, §14.3 F12). Nothing here needs a device.
+The model of the context layer: the operations the base performs on the contexts a model declares, stated over the positions of each request, with the properties a declaration promises. The layer speaks positions only. The buffer pool below it owns pages, frames, capacity and the identities of the blocks it names; the layer keeps, per request, which of its positions are private and which lie in a shared block it names by key, the reservations of its steps in flight, its publish rules and its keys. Nothing here needs a device.
 
 ## Layout
 
 | Folder | What it holds |
 | --- | --- |
-| `model/` | `Contexts.tla`: requests with their records, the contexts a model declares (`append` or `overwrite`, with `window` and `content`), and the base's operations on them: `Admit` (map by key, the deepest position every context reaches; an overwritten value copied from its snapshot), `Pick` (reserve private positions for a step's bound past the committed positions and every step in flight; several steps of a request are in flight at once, in issue order), `Forward` (the device computes the oldest step that has not run from its progress: the record's tokens and past them its own proposals, writes the step's positions, and settles each overwritten value on the state after the positions that stood), `Commit` (the oldest step lands: record the tokens it committed, publish filled blocks, take a snapshot at the deepest boundary committed, drop what left a window, release what no step in flight still reserves), `Discard` (a request ends with steps in flight: none commits and every reservation is released), `Preempt` (`Victim::Request`), `Reclaim` (`Victim::Block`), `Fault` (the steps under way lost to a package's trap or a lost engine), `Replace` (a package replaced by one whose declaration changed) and `Move` (a request changes groups and its blocks, snapshots and overwritten values go with it). The buffer pool below is abstracted to its contract: a block is free, private or shared, lies in one group's memory, and each group holds a bounded number. Each hazard is behaviour that breaks one rule, switched on by its name in `Hazards`. `ContextsTrace.tla`: trace-alignment harness checking JSONL runs of `evoserve-core::Contexts` as behaviours of `Contexts` |
-| `properties/` | `ContextSafety.tla`: `Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded` as invariants and `HandoffKeeps`, `FaultKeeps` as action properties; `ContextWitness.tla`: behaviours the design must reach, each stated as never happening so that TLC reports it; `properties.toml` lists them |
+| `model/` | `Contexts.tla`: requests with their records, the contexts a model declares (`append` or `overwrite`, with `window`, `content`, `ahead` — a step writes the context past its bound, a drafter's chain — and `after` — a position depends on the token after it), and the base's operations on them: `Admit` (map by key the deepest position every context reaches; an overwritten value copied from its snapshot), `Pick` (reserve private positions for a step's bound past the committed positions and every step in flight, and each context's `ahead` past them), `Placed` (the pool placed the oldest reservation), `Short` (the pool could not place the reservations it was asked for: the steps not placed are dropped), `Forward` (the device computes the oldest placed step that has not run from its progress, writes the step's positions and its drafter's chain, and settles each overwritten value on the state after the positions that stood), `Commit` (the oldest step lands: record the tokens it committed, publish filled blocks under keys that cover `after` tokens, take a snapshot at the deepest boundary committed, drop what left a window, release what no step in flight still reserves), `Withdraw` (the newest step that has not run is dropped), `Discard`, `Preempt` (`Victim::Request`), `Reclaim` (`Victim::Block`), `Learned` (the pool states a shared block it holds), `Fault`, `Replace`, `Move`, `Forget` (an ended request's slot becomes reusable) and `AddRequest` (a request arrives in a reusable slot). Each hazard is behaviour that breaks one rule, switched on by its name in `Hazards`. `ContextsTrace.tla`: trace-alignment harness checking JSONL runs of `evoserve-core::Contexts` as behaviours of `Contexts` |
+| `properties/` | `ContextSafety.tla`: the invariants and action properties below; `ContextWitness.tla`: behaviours the design must reach, each stated as never happening so that TLC reports it; `properties.toml` lists them |
 | `configs/` | The configurations TLC searches (`MC_*.tla`, `MC_*.cfg`) |
-| `proof/` | Unbounded TLAPS safety proof under `Assumptions == Design /\ Sizes`: `ContextInductive.tla` (`IndInv`), `ContextProof.tla` (initiation `InitInv`, safety implication `InvSafe`, and shared arithmetic/set/sequence lemmas), `ContextStep1.tla` (`StepAdmit`, `StepPick`, `StepForward`), `ContextStep2.tla` (`StepCommit`), `ContextStep3.tla` (`ReleaseAllPreserves`, `StepPreempt`, `StepReplace`, `StepReclaim`, `StepFault`, `StepMove`), and `ContextStep.tla` (`Step`, `Invariant`, `Safe`, `HandoffSafe`, `FaultSafe`) |
-| `scripts/` | `tlc.sh`, one TLC configuration; `suite.sh`, unified verification suite (`design`, `hazards`, `witnesses`, `verus`, `trace`, `bidirectional`, `rust-hazards`); `prove.sh`, all 5 TLAPS proof modules (using `z3-capped.sh`); `verus.sh`, in-place Verus verification of shipped `core/src/contexts/` (`tools/verification/context-layer/verus/` was deleted once the proof moved in place); `trace.py`, Rust→TLC trace alignment of `evoserve-core::Contexts`; `tlc_drive.py`, bidirectional TLC→Rust replay across all 6 design configs; `rust_hazards.py`, dual-side Rust hazard verification for baseline + all 11 hazards |
+| `proof/` | Unbounded TLAPS safety proof under `Assumptions == Design /\ Sizes`: `ContextInductive.tla` (`IndInv`, `Safety`), `ContextProof.tla` (initiation `InitInv`, safety implication `InvSafe`, shared arithmetic/set/sequence/key lemmas, and the per-request form `RInv` of `IndInv` with its frame lemmas `RInvFrame` and `OthersFrame`), `ContextStep1.tla` (`StepAdmit`, `StepPick`, `StepPlaced`, `StepForward`), `ContextStep2.tla` (`StepCommit`), `ContextStep3.tla` (`StepDiscard`, `StepPreempt`, `StepWithdraw`, `StepShort`, `StepForget`, `StepAddRequest`, `StepMove`, `StepReclaim`, `StepLearned`, `StepFault`, `StepReplace`), and `ContextStep.tla` (`Step`, `Invariant`, `Safe`, `HandoffSafe`, `FaultSafe`, `RecordedSafe`) |
+| `scripts/` | `tlc.sh`, one TLC configuration; `suite.sh`, the verification suite (`design`, `hazards`, `witnesses`, `verus`, `trace`, `bidirectional`, `rust-hazards`); `prove.sh`, the 5 TLAPS proof modules (using `z3-capped.sh`); `verus.sh`, in-place Verus verification of shipped `core/src/contexts/`; `trace.py`, Rust→TLC trace alignment of `evoserve-core::Contexts`; `tlc_drive.py`, TLC→Rust replay across the 7 design configurations; `rust_hazards.py`, the Rust-side baseline and the 22 hazards as mutations of the shipped code |
 | `log.md` | Every run with its command, exact counts, log paths, and outcome |
 
 | Property | States |
 | --- | --- |
-| `Coherent` | Every position a running request reads holds what its record names: an appended position the content of its prefix, or with `content` of its own input; an overwritten value the value after the record's committed tokens |
-| `Retained` | A committed position of an appended context is never dropped while its request runs, unless its window passed it |
-| `Keyed` | A shared block's content is a function of its key |
-| `Snapshotted` | A snapshot is of a committed position |
-| `Isolated` | A private block has one holder; a held block is in use in its request's group; a step writes only its own request's private blocks |
-| `Bounded` | A group holds no more blocks than its memory |
-| `HandoffKeeps` | A request that changes groups keeps every position it holds: it computes nothing again |
-| `FaultKeeps` | A lost step costs a request only the positions it was given, unless it overwrote a value in place |
-| `Reserved` | Every position past a running request's committed ones through the bound of its steps in flight lies in a private block of its own: a step's positions are covered whatever the steps before it commit, all its proposals standing included |
-| `Published` | A shared block of a prefix or a snapshot holds positions some request committed: a step in flight publishes nothing |
-| `Recorded` | A request's record grows only by tokens the model samples |
-| `Released` | A request that is not running holds no step in flight and no private block |
+| C1 `Coherent` | Every position a running request reads holds what its record names: an appended position the content of its prefix (and of the token after it, with `after`), or with `content` of its own input; an overwritten value the value after the record's committed tokens |
+| C2 `Retained` | A committed position of an appended context is never dropped while its request runs, unless its window passed it |
+| C3 `Keyed` | A shared block's content is a function of its key; a key of a context declared `after` covers the tokens past its block |
+| C4 `Snapshotted` | A snapshot is of a committed position |
+| C5 `Isolated` | A position not private to a request holds nothing it wrote, a shared block a request holds is one its group knows, and every step's positions are reserved |
+| C6 `Placement` | A step runs only over positions the pool placed |
+| C7 `HandoffKeeps` | A request that changes groups keeps every position it holds: it computes nothing again |
+| C8 `FaultKeeps` | A lost step costs a request only the positions it was given, unless it overwrote a value in place |
+| C9 `Reserved` | Every position past a running request's committed ones through the bound of its steps in flight, and each appended context's `ahead` past them, is private to it |
+| C10 `Published` | A shared block of a prefix or a snapshot holds positions some request committed: a step in flight, and the positions its `ahead` wrote, publish nothing |
+| C11 `Recorded` | A request's record grows only by tokens the model samples |
+| C12 `Released` | A request holds private positions only through its committed ones and the reservation of its steps in flight; one that is not running holds no step and no private position |
+| C13 `Filled` | No private block of a running request is filled by its committed positions: a commit publishes the blocks it fills |
+| C14 `Windowed` | A running request holds no block of an appended context its window passed: a commit drops what leaves the window |
 
 | Hazard | The rule it breaks | Violates |
 | --- | --- | --- |
 | `CommitAll` | Commit keeps only the positions that stood | `Coherent` |
 | `KeepLive` | An overwritten value returns to the last committed position | `Coherent` |
 | `SnapshotDraft` | A snapshot is taken at a committed boundary | `Snapshotted` |
-| `ReclaimHeld` | Only a block nobody holds is reclaimed | `Coherent` (also `Retained`) |
+| `ReclaimHeld` | Only a block nobody of its group holds is reclaimed | `Coherent` (also `Retained`, `Isolated`) |
 | `WindowEarly` | A window drops only positions it no longer reads | `Retained` |
 | `MapDeepest` | A request starts from the deepest position every context reaches | `Coherent` |
 | `FaultKeep` | A value a lost step overwrote is invalid | `Coherent` |
@@ -43,44 +45,46 @@ The model of the context layer of `specs/design.md` §6.2 to §6.4: the operatio
 | `FaultReleases` | A lost step releases only what it invalidated | `FaultKeeps` |
 | `ReserveLanded` | A step reserves its bound past every step in flight at its bound | `Reserved` |
 | `DiscardKeeps` | A request that ends with steps in flight releases what they reserved | `Released` |
+| `ForwardUnplaced` | A step runs only once the pool placed its reservation | `Placement` |
+| `WithdrawRan` | Only a step that has not run is withdrawn | `Coherent` |
+| `ShortPlaced` | A shortage drops only the steps the pool has not placed | `Coherent` |
+| `ForgetRunning` | Only an ended request's slot is forgotten | `Released` |
+| `AheadUnreserved` | A step reserves its contexts' `ahead` past its bound | `Isolated` (also `Reserved`) |
+| `AheadKept` | A commit releases the landed step's `ahead` when no step stays | `Released` |
+| `KeyShort` | A key of a context declared `after` covers the token after its block | `Keyed` (also `Coherent`) |
+| `KeepFilled` | A commit publishes the private blocks the kept positions fill | `Filled` |
+| `WindowLate` | A commit drops the blocks the window passed | `Windowed` |
 
 | Configuration | What it searches |
 | --- | --- |
-| `MC_Text` | Full attention: one appended context keyed by prefix; two requests whose prompts share a block; one draft a step, a lost step, a preemption, a change of declaration; five blocks |
-| `MC_Hybrid` | Qwen3.6: one appended and one overwritten context; the same requests, drafts, a lost step and a preemption; six blocks |
-| `MC_Window` | A sliding-window context (two positions) beside one declared `content`; two requests of different prefixes; a lost step and a preemption |
+| `MC_Text` | Full attention: one appended context keyed by prefix; two requests whose prompts share a block; drafts, a lost step, a preemption, a change of declaration |
+| `MC_Hybrid` | Qwen3.6: one appended and one overwritten context; the same requests, drafts and a lost step |
+| `MC_Window` | A sliding-window context (one position, so a running request's window passes a block) beside one declared `content`; two requests of different prefixes; a lost step and a preemption |
 | `MC_Content` | One context declared `content` alone; two requests of different prefixes whose blocks share inputs |
 | `MC_Handoff` | The hybrid declaration, one request, two groups, up to two changes of group, a lost step |
 | `MC_Groups` | The hybrid declaration, two requests whose prompts share a block, each on a group of its own, one change of group: the blocks a request brings meet those the other published there |
+| `MC_Mtp` | Qwen3.6's multi-token prediction head: an appended context declared `ahead(1)` and `after(1)`; two requests that share their first block's tokens but not the token after it; drafts and a slot reused by the same prompt, which maps the blocks it published before |
 
 ## The model's actions in the tree
 
 | Action | Where the tree performs it |
 | --- | --- |
-| `Admit` | The scheduler's admission: the deepest boundary every class accepts (`backends/engine/src/scheduler/kv/tables.rs`, `lookup`, `admission_requests`), its live block of each overwritten context, a private block of the context's class at `LIVE` in its table, and a recurrent state restored from the checkpoint its prefix ends at into it (`first_call_asks`, `restored`, `holds_state`, the batch's `StateCopy`) |
-| `Pick` | The blocks of a call's positions at its bound (`next_call`, `first_call_asks`, `units_asked`), allocated by the buffer pool (`Allocate`), behind the calls in flight (`Request::pipelines`) |
-| `Forward` | The runner's forward from the slot's progress on the device (`prepare_inputs`), over the slot's tables, the live block of each overwritten context settled on the state after the last accepted token (`backends/engine/src/runner/step/speculation.rs`, `columns::fill_state`) |
-| `Commit` | The landing of a call's output (`update_decode`): `commit_filled` and `give_up_behind` (`commits.rs`), full blocks and the checkpoint the call kept within its landed tokens published under their keys, what left a window released, the call's rejected positions given back to the bound of the calls behind it |
-| `Discard` | A request that finishes while calls are in flight: their outputs are dropped and its blocks released |
-| `Preempt` | `Victim::Request`: the request ends as migratable and is submitted again with its tokens (`backends/engine/src/scheduler/schedule.rs`, `preempt`) |
-| `Reclaim` | `Victim::Block`: a block of the shortage's blocks, evicted by key only while no request holds it (`Kv::blocks`, `Kv::victim`, `backends/engine/src/scheduler/kv/cache.rs`) |
-| `Fault` | A scheduling policy that traps is instantiated again and its requests keep their blocks (`policy_failed`); a lost engine ends its requests as migratable, which resume from what they committed |
-| `Replace` | A generation or an epoch whose layout differs: its requests look their prefix up by the new keys (`sdk/storage/src/key.rs` roots a key at the weights' and layout's seed) |
-| `Move` | The handoff: `Lend` of the prefill's owner, `Import` of its pages and of its state's checkpoint into the decode's owner (`backends/engine/src/scheduler/kv/handoff.rs`, `backends/storage-server/src/sessions/imports.rs`) |
+| `Admit`, `Pick`, `Placed`, `Short`, `Forward`, `Commit`, `Withdraw`, `Discard`, `Preempt`, `Reclaim`, `Learned`, `Fault`, `Replace`, `Move`, `Forget`, `AddRequest` | The inputs of `evoserve_core::contexts::Contexts` (`core/src/contexts/`), one verified operation each (`ops_*.rs`), with the 1-to-1 `spec fn` of each action in `spec.rs`. The serving machine composes it with the core `Requests` and `Scheduler`; a reservation (`Output::Picked`) is performed as a buffer-pool grow, answered by `Placed` or `Short` |
+
+Keys are SHA-256 chain digests (`core/src/contexts/keys.rs`): a request's record is chained block by block once, and a key is the digest of the declaration's version, the context, its form, the chain value of the prefix it covers and the `after` tokens past it. Named backend assumption H1: these digests do not collide. The model's keys are their token preimages; the shipped layer compares digests, and its proof keeps every shared block a request maps the block under the digest of the request's own key for it, which H1 makes the block of the request's own prefix.
 
 ## Running the checks
 
 ```bash
 # Full verification suite (design + hazards + witnesses + verus + trace + bidirectional + rust-hazards)
-TLC_WORKERS=12 TLC_HEAP=24g tools/verification/context-layer/scripts/suite.sh
-tools/verification/context-layer/scripts/suite.sh bidirectional rust-hazards
+EVOSERVE_TOOLS_DIR=/path/to/tools tools/verification/context-layer/scripts/suite.sh
 tools/verification/context-layer/scripts/suite.sh hazards witnesses
 tools/verification/context-layer/scripts/tlc.sh MC_Hybrid
 HAZARDS=KeepLive tools/verification/context-layer/scripts/tlc.sh MC_Hybrid
 ONLY="NoSnapshotHit" tools/verification/context-layer/scripts/tlc.sh MC_Hybrid
 
 # TLAPS unbounded safety proofs (all 5 modules)
-TLAPS_THREADS=8 tools/verification/context-layer/scripts/prove.sh
+TLAPS_THREADS=16 tools/verification/context-layer/scripts/prove.sh
 
 # In-place Verus unbounded proof of shipped `core/src/contexts/`
 tools/verification/context-layer/scripts/verus.sh
@@ -88,35 +92,24 @@ tools/verification/context-layer/scripts/verus.sh
 # Rust -> TLC trace alignment (export evoserve-core::Contexts traces + TLC check pos & neg)
 tools/verification/context-layer/scripts/trace.py
 
-# Bidirectional TLC -> Rust replay across all 6 design configs
+# TLC -> Rust replay across the 7 design configurations
 tools/verification/context-layer/scripts/tlc_drive.py
 
-# Dual-side Rust hazard checks (baseline + all 11 suite.sh hazards)
+# Rust-side baseline and the 22 hazards as mutations of the shipped code
 tools/verification/context-layer/scripts/rust_hazards.py
 ```
 
-The TLA+ tools are TLC (`tla2tools.jar` 1.8.0) under JDK 21 and TLAPS (`tlapm`) in `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${EVOSERVE_TOOLS_DIR:-../tools}/tla`). `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and Java heap; TLC logs go to `$TLC_LOGS` (default `artifacts/verification/context-layer/`) and state directories are removed on exit. `TLAPS_THREADS` sets `tlapm` worker threads; per-module proof logs are written to `tools/verification/context-layer/proof/<module>.log` with fingerprints cached in `proof/.tlacache/`. `verus.sh` runs Verus (`$VERUS` (or `verus` on `PATH`), `--num-threads "${VERUS_THREADS:-8}"`, `--verify-only-module contexts`) directly on shipped `core/src/lib.rs` (`core/src/contexts/`) and writes its log to `artifacts/verification/context-layer/verus-contexts.log`. Both `tlc_drive.py` and `rust_hazards.py` compile an isolated minimal `evoserve_core` crate (`collections`, `machine`, `contexts`) in a temporary directory with `rustc --edition=2024 -C panic=abort` against cached `vstd`/`verus_builtin`/`verus_builtin_macros` artifacts without touching workspace files or `target/`.
+The TLA+ tools are TLC (`tla2tools.jar`) under JDK 21 and TLAPS (`tlapm`) in `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${EVOSERVE_TOOLS_DIR:-../tools}/tla`). `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and Java heap; TLC logs go to `$TLC_LOGS` (default `artifacts/verification/context-layer/`) and state directories are removed on exit. `TLAPS_THREADS` sets `tlapm` worker threads; per-module proof logs are written to `proof/<module>.log` with fingerprints cached in `proof/.tlacache/`. `verus.sh` runs Verus (`$VERUS` or `verus` on `PATH`, `--num-threads "${VERUS_THREADS:-8}"`) on shipped `core/src/lib.rs`, verifying every module of `core/src/contexts/`, and writes its log to `artifacts/verification/context-layer/verus-contexts.log`. `tlc_drive.py` and `rust_hazards.py` compile an isolated minimal `evoserve_core` crate (`collections`, `key`, `sha256`, `machine`, `contexts`) with `rustc --edition=2024 -C panic=abort` against cached `vstd`/`verus_builtin`/`verus_builtin_macros` artifacts.
 
 ## What is established
 
-Terms. **Proved (TLAPS):** mathematically proved for all parameter sizes satisfying `Assumptions == Design /\ Sizes` (unbounded requests, prompts, contexts, windows, blocks, groups, capacities, versions, and drafts). **Proved (Verus):** statically verified by SMT over unbounded pure-Rust state machine code (`#![forbid(unsafe_code)]`). **Checked (TLC):** no violation in a complete exhaustive search of a stated finite configuration. `log.md` holds each run's commands, counts, and log paths.
+Terms. **Proved (TLAPS):** mathematically proved for all parameters satisfying `Assumptions == Design /\ Sizes` (any requests, groups, prompts and vocabulary, any finite set of contexts with any declarations that keep the declaration rules, and any block size, windows, `ahead`, lengths, bounds, versions, and drafts). **Proved (Verus):** statically verified by SMT over the unbounded shipped Rust state machine (`#![forbid(unsafe_code)]`). **Checked (TLC):** no violation in a complete exhaustive search of a stated finite configuration. `log.md` holds each run's commands, counts, and log paths.
 
-- **Proved (TLAPS, 5,672/5,672 obligations, 0 failed).** Under `Assumptions == Design /\ Sizes`, `Spec => []Safety` (`Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded`), `Spec => HandoffKeeps`, and `Spec => FaultKeeps` are proved across all 5 modules (`log.md` entry 7):
-  - `proof/ContextProof.tla`: 641/641 obligations proved (`proof/ContextProof.log`)
-  - `proof/ContextStep1.tla`: 1,678/1,678 obligations proved (`proof/ContextStep1.log`)
-  - `proof/ContextStep2.tla`: 1,534/1,534 obligations proved (`proof/ContextStep2.log`)
-  - `proof/ContextStep3.tla`: 1,628/1,628 obligations proved (`proof/ContextStep3.log`)
-  - `proof/ContextStep.tla`: 191/191 obligations proved (`proof/ContextStep.log`)
-- **Proved in place (Verus, 549 verified, 0 errors).** The standalone mirror directory `tools/verification/context-layer/verus/` was deleted; Verus now verifies the shipped `core/src/contexts/` (`Contexts` implementing `Machine`) directly in place via `scripts/verus.sh`, with zero escapes (`assume`, `admit`, `external_body`), zero `unsafe`, and zero `serde`. It encodes 1-to-1 TLA+ action `spec fn`s matching `model/Contexts.tla` across all operations (`try_new`, `add_request`, `admit`, `pick`, `forward`, `commit`, `preempt`, `reclaim`, `fault`, `replace`, `move_group`, plus `Machine::take` / `Machine::next`), proving unbounded inductive invariant preservation (`wf()`), C1–C6 safety (`coherent`, `retained`, `keyed`, `snapshotted`, `isolated`, `bounded`), C7 (`spec_handoff_keeps`), and C8 (`spec_fault_keeps`) (`log.md` entry 9).
-- **Checked (TLC, 31/31 `ok`).** Every invariant and both action properties hold in `MC_Text` (7,473,612 generated / 1,340,658 distinct states), `MC_Hybrid` (3,443,699 / 729,773), `MC_Groups` (321,535 / 58,727), `MC_Window` (361,449 / 41,125), `MC_Handoff` (31,518 / 9,636), and `MC_Content` (2,254 / 622), with all 11 hazards violating their stated property and all 14 witnesses reached (`log.md` entries 6 and 7; `artifacts/verification/context-layer/suite/suite.txt`, `artifacts/verification/context-layer/suite-hw.txt`).
-- **Rust → TLC trace alignment (`core/tests/trace_alignment.rs` + `model/ContextsTrace.tla` + `scripts/trace.py`):** real `evoserve-core::Contexts` runs are exported as JSONL traces and checked step-by-step by TLC against unmodified `Contexts.tla` actions (`Hazards = {}`, `TypeOK`, `Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded`, `HandoffKeeps`, `FaultKeeps`, and postcondition `TraceAccepted`). All **4/4 positive traces (76 steps)** are accepted (`pos_text_drafts_preempt_replace_fault` 26 steps, `pos_hybrid_snapshots_fault` 20 steps, `pos_window_and_content` 15 steps, `pos_multi_group_handoff` 15 steps), and all **5/5 tampered negative traces** are explicitly rejected by TLC (`neg_window_early_drop` step 4, `neg_reclaim_held` step 9, `neg_fault_keep_overwritten` step 10, `neg_commit_rejected_draft` step 12, `neg_move_drops_progress` step 12). Trace alignment surfaced and resolved two real divergences in `core/src/contexts/::commit` (`r2` truncation at `max_len` and pre-commit `lookup` planning, now matching `Contexts.tla`). Summary and TLC logs: `artifacts/verification/context-layer/trace-alignment/` (`log.md` entry 8).
-- **Bidirectional TLC → Rust replay (`scripts/tlc_drive.py`, 6/6 configs `ok`, 180 traces, 3,908 steps, 0 mismatches):** genuine TLC `-simulate` behaviours (`30 traces × depth 35` per config) across all 6 design configs drive shipped `core/src/contexts/` step-by-step through `Machine::take` / `drain`, checking item-for-item `Vec<Output>` agreement, full post-state agreement (requests, tables, live blocks, steps, block states/groups/keys/slot `bval`, `ver`, `ever`), `Contexts::check().is_ok()`, and C1–C8 at every step (`log.md` entry 9):
-  - `MC_Content`: 30 traces, 527 steps, 5 actions (`Admit,Commit,Forward,Pick,Reclaim`), 0 mismatches
-  - `MC_Groups`: 30 traces, 675 steps, 6 actions (`Admit,Commit,Forward,Move,Pick,Reclaim`), 0 mismatches
-  - `MC_Handoff`: 30 traces, 372 steps, 7 actions (`Admit,Commit,Fault,Forward,Move,Pick,Reclaim`), 0 mismatches
-  - `MC_Hybrid`: 30 traces, 710 steps, 7 actions (`Admit,Commit,Fault,Forward,Pick,Preempt,Reclaim`), 0 mismatches
-  - `MC_Text`: 30 traces, 695 steps, 8 actions (`Admit,Commit,Fault,Forward,Pick,Preempt,Reclaim,Replace`), 0 mismatches
-  - `MC_Window`: 30 traces, 929 steps, 7 actions (`Admit,Commit,Fault,Forward,Pick,Preempt,Reclaim`), 0 mismatches
-- **Dual-side Rust hazards (`scripts/rust_hazards.py`, baseline + 11/11 hazards `ok`):** unmutated shipped `core/src/contexts/` passes all 8 C1–C8 workloads and Verus baseline (`Contexts::commit_install_running`, 0 errors), with the sibling engine guard in `backends/engine/src/runner/step/speculation.rs` verified verbatim; every one of the 11 surgical guard mutations (`count == 1`) breaks its stated property (`CommitAll` → `Coherent`, `KeepLive` → `Coherent` via both Verus rejection on `Contexts::commit_install_running` and coupled runtime counterexample, `SnapshotDraft` → `Snapshotted`, `ReclaimHeld` → `Retained`, `WindowEarly` → `Retained`, `MapDeepest` → `Coherent`, `FaultKeep` → `Coherent`, `Versionless` → `Keyed`, `PreemptStep` → `Isolated`, `MoveAppended` → `HandoffKeeps`, `FaultReleases` → `FaultKeeps`) (`log.md` entry 9).
-- **Abstracted.** The buffer pool is its contract: P1 to P3 of `tools/verification/buffer-pool` (one holder of a private block, a block committed only after the batch that wrote it, conservation of units) are what the model takes as atomic allocation, release and copy; the stamps, deferred work, tiers, regions, trial and the transfer of a move are that model's. Snapshots are taken at the deepest boundary a step commits, one per step. A lost step's overwritten value is invalid as a whole and the request starts again from what it can map; a request whose contexts are all appended loses only the positions it was given.
-- **Scope.** Safety (`Coherent`, `Retained`, `Keyed`, `Snapshotted`, `Isolated`, `Bounded`, `HandoffKeeps`, `FaultKeeps`) is proved unbounded in both TLAPS and in-place Verus on shipped `core/src/contexts/`, and cross-checked bidirectionally with `Contexts.tla` via Rust→TLC trace alignment (`trace.py`), TLC→Rust simulation replay (`tlc_drive.py`), and dual-side Rust hazard mutations (`rust_hazards.py`); liveness is not part of this model.
+- **Proved (TLAPS, 6,479/6,479 obligations, 0 failed).** Under `Assumptions == Design /\ Sizes`, `Spec => []IndInv`, `Spec => []Safety` (C1–C6, C9, C10, C12, C13, C14), `Spec => HandoffKeeps`, `Spec => FaultKeeps`, and `Spec => Recorded` (`log.md` entry 11): `ContextProof` 1,795, `ContextStep1` 1,623, `ContextStep2` 1,255, `ContextStep3` 1,340, `ContextStep` 466.
+- **Proved in place (Verus).** Every module of `core/src/contexts/` verifies with zero `assume`, `admit`, `external_body`, `unsafe` or `serde` (`log.md` entry 12). `Contexts` implements `Machine`: `take` performs, for every input, the 1-to-1 `spec fn` of its `Contexts.tla` action or changes nothing but its output queue, and preserves the inductive invariant `wf()` (`spec.rs`); `lemma_wf_implies_safety` (`safety.rs`) derives C1–C6, C9, C10, C12 from it, `req_inv` states C13 and C14, and each action's preservation lemma (`lemma_*_preserves` in `ops_*.rs`) ensures C7, C8 (where the action keeps it) and C11. C1 holds the private positions to the content of the device's record and the shared blocks a request maps to the digest of its own key (H1). Exec state is linear in the tokens: committed prefixes and contents are ghost, a step keeps only the tokens past the record before it, and a slot whose request ended is reused.
+- **Checked (TLC).** Every invariant and the action properties hold in complete searches of `MC_Content`, `MC_Handoff`, `MC_Window`, `MC_Groups`, `MC_Hybrid` and `MC_Mtp`; the search of `MC_Text` found no violation in 295,776,498 distinct states but did not complete. All 22 hazards violate their stated property and all 25 witnesses are reached (`log.md` entry 12).
+- **Rust → TLC trace alignment (`core/tests/trace_alignment.rs` + `model/ContextsTrace.tla` + `scripts/trace.py`).** Runs of `evoserve-core::Contexts` are exported as JSONL traces of their executable state and checked step by step by TLC against the unmodified `Contexts.tla` actions, which track the ghost contents and check every invariant of the configurations, the action properties and `TraceAccepted`: 5/5 positive traces are accepted and 9/9 tampered traces are rejected at the tampered input (`log.md` entry 12).
+- **TLC → Rust replay (`scripts/tlc_drive.py`).** TLC `-simulate` behaviours of all 7 configurations (2,000 each, depth 60) drive the shipped machine step by step, checking its outputs, its executable state (each model key mapped to its digest) and `Contexts::check()` at every step, with 0 mismatches (`log.md` entry 12).
+- **Rust-side hazards (`scripts/rust_hazards.py`).** The unmutated machine passes its workloads and Verus; each of the 22 hazards is a verbatim mutation of the shipped guard that implements its rule, shown to break its property by a runtime workload or, for a property of the ghost contents, by Verus rejecting the mutated operation (`log.md` entry 12).
+- **Abstracted.** The buffer pool is its contract: it places a reservation in the order asked or reports it short, keeps a shared block under its key until it is evicted by `Victim::Block`, and states only blocks a request published (`Learned` takes a key some request published). A lost step's overwritten value is invalid as a whole and the request starts again from what it can map; a request whose contexts are all appended loses only the positions it was given. A step chooses one token past its last position, so `after` is `0` or `1`.
+- **Scope.** Safety is proved unbounded in TLAPS for the model and in Verus for the shipped code, and cross-checked with Rust→TLC trace alignment, TLC→Rust replay and Rust-side hazard mutations; liveness is not part of this model.

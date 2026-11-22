@@ -25,12 +25,13 @@ use evoserve_core::connections::{
     ConnId, ConnState, Connections, Input as ConnInput, ListenerId, Output as ConnOutput, recorded,
 };
 use evoserve_core::contexts::{
-    BlockKey, BlockState, ContextDecl, Contexts, Input as CtxInput, KeyForm, Kind as CtxKind,
+    BlockKey, Cell, ContextDecl, Contexts, Input as CtxInput, KeyForm, Kind as CtxKind,
     Output as CtxOutput, RequestState,
 };
 use evoserve_core::fault::Fault;
 use evoserve_core::handles::{Access, Extent, Handle, Handles};
 use evoserve_core::harness::{self, Mutation};
+use evoserve_core::key::Key;
 use evoserve_core::ledger::Term;
 use evoserve_core::machine::{Machine, drain};
 use evoserve_core::registry::{Binding, Registry};
@@ -2952,129 +2953,152 @@ fn export_requests_traces() {
 // 4. CONTEXTS (evoserve_core::Contexts)
 // ===========================================================================
 
-/// Deterministic token sampler matching `TNextToken(s)` in `context-layer/scripts/trace.py`:
+/// The model's sampler, `TNextToken` of `context-layer/scripts/trace.py`:
 /// `((Len(s) + (IF Len(s) = 0 THEN 0 ELSE s[Len(s)])) % 4) + 1`.
 fn next_token(prefix: &[u32]) -> u32 {
     let last = prefix.last().copied().unwrap_or(0);
     ((prefix.len() as u32 + last) % 4) + 1
 }
 
-/// Returns a valid token in `1..=4` guaranteed to differ from `next_token(prefix)`.
-fn wrong_token(prefix: &[u32]) -> u32 {
-    (next_token(prefix) % 4) + 1
+fn tokens_json(tokens: &[u32]) -> Json {
+    Json::Arr(tokens.iter().map(|&t| Json::Uint(u64::from(t))).collect())
 }
 
+/// A shared block's key as `Contexts.tla` states it: the declaration's version, the context,
+/// the key's form and the tokens it covers. The implementation keeps those tokens as ghost
+/// state and names the key by their digest; the driver learns them from the commit that
+/// published the key, as the record the commit left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelKey {
+    ver: usize,
+    ctx: usize,
+    form: KeyForm,
+    tokens: Vec<u32>,
+}
+
+impl ModelKey {
+    fn json(&self) -> Json {
+        let form = match self.form {
+            KeyForm::Content => "content",
+            KeyForm::Prefix => "prefix",
+            KeyForm::Snapshot => "snapshot",
+        };
+        Json::obj(vec![
+            ("ver", Json::usize(self.ver)),
+            ("ctx", Json::usize(self.ctx)),
+            ("form", Json::str(form)),
+            ("tokens", tokens_json(&self.tokens)),
+        ])
+    }
+}
+
+/// Drives `Contexts` through one scenario and records it for `ContextsTrace.tla`.
+///
+/// The first line states the configuration and the state after every request arrived; each
+/// further line states one input, its arguments, whether the machine refused it, and the
+/// executable state it left (`ContextsTrace.tla`'s `View`, with 0-based slots, groups,
+/// contexts and cell indices that `trace.py` renames). A cell that maps a shared block states
+/// the block's key, which the driver knows from the output that published it.
 struct ContextsDriver {
     machine: Contexts,
+    block_size: usize,
+    decls: Vec<ContextDecl>,
+    /// Each slot's home group and prompt; a reused slot receives the same request again.
+    arrivals: Vec<(usize, Vec<u32>)>,
+    /// Every digest a commit published, with its key as the model states it and as the
+    /// implementation gave it.
+    keys: BTreeMap<Key, (ModelKey, BlockKey)>,
+    /// The group and digest of each block the pool named.
+    ids: BTreeMap<usize, (usize, Key)>,
     faults: usize,
     moves: usize,
     preempts: usize,
+    forgets: usize,
     lines: Vec<Json>,
-    seq: usize,
 }
 
 impl ContextsDriver {
     #[allow(clippy::too_many_arguments)]
     fn new(
         scenario: &str,
-        b: usize,
+        block_size: usize,
         max_len: usize,
         max_bound: usize,
+        max_in_flight: usize,
         decls: Vec<ContextDecl>,
-        caps: Vec<usize>,
-        total_blocks: usize,
-        requests: Vec<(usize, Vec<u32>)>,
+        groups: usize,
+        arrivals: Vec<(usize, Vec<u32>)>,
     ) -> Self {
-        let max_in_flight = 2usize;
         let mut machine = Contexts::new(
-            b,
+            block_size,
             max_len,
             max_bound,
             max_in_flight,
             decls.clone(),
-            caps.clone(),
-            total_blocks,
+            groups,
         );
-        let mut req_inits = Vec::new();
-        for (id, (home, prompt)) in requests.into_iter().enumerate() {
+        for (slot, (home, prompt)) in arrivals.iter().enumerate() {
             machine.take(CtxInput::AddRequest {
-                home,
+                home: *home,
                 prompt: prompt.clone(),
             });
-            let out = drain(&mut machine);
-            assert_eq!(out, vec![CtxOutput::Added { request: id }]);
-            req_inits.push((id, home, prompt));
+            assert_eq!(
+                drain(&mut machine),
+                vec![CtxOutput::Added { request: slot }]
+            );
         }
-        let vocab = [1u32, 2, 3, 4];
-        let mut drv = Self {
-            machine,
-            faults: 0,
-            moves: 0,
-            preempts: 0,
-            lines: Vec::new(),
-            seq: 0,
-        };
+
+        let contexts = decls
+            .iter()
+            .map(|d| {
+                let kind = match d.kind {
+                    CtxKind::Append => "append",
+                    CtxKind::Overwrite => "overwrite",
+                };
+                Json::obj(vec![
+                    ("name", Json::str(d.name.clone())),
+                    ("kind", Json::str(kind)),
+                    ("window", Json::usize(d.window)),
+                    ("by_content", Json::Bool(d.by_content)),
+                    ("ahead", Json::usize(d.ahead)),
+                    ("after", Json::usize(d.after)),
+                ])
+            })
+            .collect();
+        let requests = arrivals
+            .iter()
+            .map(|(home, prompt)| {
+                Json::obj(vec![
+                    ("home", Json::usize(*home)),
+                    ("prompt", tokens_json(prompt)),
+                ])
+            })
+            .collect();
         let config = Json::obj(vec![
-            ("b", Json::usize(b)),
+            ("b", Json::usize(block_size)),
             ("max_len", Json::usize(max_len)),
             ("max_bound", Json::usize(max_bound)),
             ("max_in_flight", Json::usize(max_in_flight)),
-            (
-                "vocab",
-                Json::Arr(vocab.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
-            ),
-            (
-                "contexts",
-                Json::Arr(
-                    decls
-.iter()
-.map(|d| {
-                            Json::obj(vec![
-                                ("name", Json::str(d.name.clone())),
-                                (
-                                    "kind",
-                                    Json::str(match d.kind {
-                                        CtxKind::Append => "append",
-                                        CtxKind::Overwrite => "overwrite",
-                                    }),
-                                ),
-                                ("window", Json::usize(d.window)),
-                                ("by_content", Json::Bool(d.by_content)),
-                            ])
-                        })
-.collect(),
-                ),
-            ),
-            (
-                "caps",
-                Json::Arr(caps.iter().map(|&c| Json::usize(c)).collect()),
-            ),
-            ("total_blocks", Json::usize(total_blocks)),
-            (
-                "requests",
-                Json::Arr(
-                    req_inits
-.iter()
-.map(|(id, home, prompt)| {
-                            Json::obj(vec![
-                                ("id", Json::usize(*id)),
-                                ("home", Json::usize(*home)),
-                                (
-                                    "prompt",
-                                    Json::Arr(
-                                        prompt
-.iter()
-.map(|&t| Json::Uint(u64::from(t)))
-.collect(),
-                                    ),
-                                ),
-                            ])
-                        })
-.collect(),
-                ),
-            ),
+            ("vocab", tokens_json(&[1, 2, 3, 4])),
+            ("contexts", Json::Arr(contexts)),
+            ("groups", Json::usize(groups)),
+            ("requests", Json::Arr(requests)),
         ]);
-        let state = drv.snapshot_state();
+
+        let mut drv = Self {
+            machine,
+            block_size,
+            decls,
+            arrivals,
+            keys: BTreeMap::new(),
+            ids: BTreeMap::new(),
+            faults: 0,
+            moves: 0,
+            preempts: 0,
+            forgets: 0,
+            lines: Vec::new(),
+        };
+        let state = drv.state();
         drv.lines.push(Json::obj(vec![
             ("kind", Json::str("init")),
             ("machine", Json::str("contexts")),
@@ -3086,240 +3110,307 @@ impl ContextsDriver {
         drv
     }
 
-    fn key_json(key: &BlockKey) -> Json {
-        let form = match key.form {
-            KeyForm::Content => "content",
-            KeyForm::Prefix => "prefix",
-            KeyForm::Snapshot => "snapshot",
-        };
-        Json::obj(vec![
-            ("ver", Json::usize(key.ver)),
-            ("ctx", Json::usize(key.ctx)),
-            ("form", Json::str(form)),
-            (
-                "tokens",
-                Json::Arr(
-                    key.tokens
-.iter()
-.map(|&t| Json::Uint(u64::from(t)))
-.collect(),
-                ),
-            ),
-        ])
-    }
-
-    fn opt_blk(v: Option<usize>) -> Json {
-        match v {
-            None => Json::Null,
-            Some(b) => Json::usize(b),
+    fn key_of(&self, digest: &Key) -> &ModelKey {
+        match self.keys.get(digest) {
+            Some((key, _)) => key,
+            None => panic!("no commit published digest {digest:?}"),
         }
     }
 
-    fn snapshot_state(&self) -> Json {
-        let mut phase = Vec::new();
-        let mut rec = Vec::new();
-        let mut n = Vec::new();
-        let mut grp = Vec::new();
-        let mut tab = Vec::new();
-        let mut live = Vec::new();
-        let mut steps = Vec::new();
+    /// The key the implementation gave when it published `digest`.
+    fn block_key(&self, digest: &Key) -> BlockKey {
+        match self.keys.get(digest) {
+            Some((_, key)) => key.clone(),
+            None => panic!("no commit published digest {digest:?}"),
+        }
+    }
 
-        for (r, req) in self.machine.requests().iter().enumerate() {
-            let k = r.to_string();
-            let ph = match req.state {
-                RequestState::Waiting => "waiting",
-                RequestState::Running => "running",
-                RequestState::Done => "done",
-            };
-            phase.push((k.clone(), Json::str(ph)));
-            rec.push((
-                k.clone(),
-                Json::Arr(req.rec.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
-            ));
-            n.push((k.clone(), Json::usize(req.n)));
-            grp.push((k.clone(), Json::usize(req.group)));
-            tab.push((
-                k.clone(),
+    /// The key of the cell `(ctx, index)` request `r` maps, from the state as it stands.
+    fn mapped_key(&self, r: usize, ctx: usize, index: usize) -> Key {
+        match self.machine.requests()[r].tab[ctx][index] {
+            Cell::Shared(digest) => digest,
+            other => panic!("request {r} cell ({ctx}, {index}) maps no block: {other:?}"),
+        }
+    }
+
+    fn cell_json(&self, cell: &Cell) -> Json {
+        match cell {
+            Cell::Empty => Json::str("none"),
+            Cell::Own => Json::str("own"),
+            Cell::Shared(digest) => Json::obj(vec![("ref", self.key_of(digest).json())]),
+        }
+    }
+
+    /// The machine's executable state as `ContextsTrace.tla`'s `View` states it.
+    fn state(&self) -> Json {
+        let reqs = self.machine.requests();
+        let phase = reqs
+            .iter()
+            .map(|req| {
+                Json::str(match req.state {
+                    RequestState::Waiting => "waiting",
+                    RequestState::Running => "running",
+                    RequestState::Done => "done",
+                    RequestState::Free => "free",
+                })
+            })
+            .collect();
+        let tab = reqs
+            .iter()
+            .map(|req| {
                 Json::Arr(
                     req.tab
-.iter()
-.map(|row| Json::Arr(row.iter().copied().map(Self::opt_blk).collect()))
-.collect(),
-                ),
-            ));
-            live.push((
-                k.clone(),
-                Json::Arr(req.live.iter().copied().map(Self::opt_blk).collect()),
-            ));
-            let st_j = Json::Arr(
-                req.steps
+                        .iter()
+                        .map(|row| Json::Arr(row.iter().map(|c| self.cell_json(c)).collect()))
+                        .collect(),
+                )
+            })
+            .collect();
+        // A step that ran states the record it leaves: the record of the step before it (or
+        // the request's) and the tokens it reported.
+        let steps = reqs
+            .iter()
+            .map(|req| {
+                let mut record = req.rec.clone();
+                let steps = req
+                    .steps
                     .iter()
                     .map(|s| {
-                        let inputs: Vec<u32> = if s.forwarded {
-                            let mut inp = s.out[..s.committed_pos].to_vec();
-                            while inp.len() < s.top {
-                                inp.push(wrong_token(&inp));
-                            }
-                            inp
+                        let out = if s.forwarded {
+                            record.extend_from_slice(&s.out);
+                            record.clone()
                         } else {
                             Vec::new()
                         };
                         Json::obj(vec![
                             ("bound", Json::usize(s.bound)),
+                            ("placed", Json::Bool(s.placed)),
+                            ("fwd", Json::Bool(s.forwarded)),
                             ("base", Json::usize(s.base)),
                             ("top", Json::usize(s.top)),
                             ("m", Json::usize(s.committed_pos)),
-                            (
-                                "inputs",
-                                Json::Arr(inputs.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
-                            ),
-                            (
-                                "out",
-                                Json::Arr(s.out.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
-                            ),
-                            ("fwd", Json::Bool(s.forwarded)),
-                            (
-                                "blk",
-                                Json::Arr(
-                                    s.blocks
-                                        .iter()
-                                        .map(|row| {
-                                            Json::Arr(row.iter().copied().map(Self::opt_blk).collect())
-                                        })
-                                        .collect(),
-                                ),
-                            ),
+                            ("out", tokens_json(&out)),
                         ])
                     })
-                    .collect(),
-            );
-            steps.push((k, st_j));
+                    .collect();
+                Json::Arr(steps)
+            })
+            .collect();
+        let mut shared = Vec::new();
+        for g in 0..self.machine.groups() {
+            for (digest, entry) in self.machine.shared_blocks(g) {
+                let key = self.key_of(&digest);
+                assert_eq!(
+                    (key.ver, key.ctx, key.form),
+                    (entry.ver, entry.ctx, entry.form),
+                    "group {g} holds {digest:?} under another key than the one published"
+                );
+                shared.push(Json::obj(vec![("g", Json::usize(g)), ("key", key.json())]));
+            }
         }
 
-        let bstate = self
-.machine
-.blocks()
-.iter()
-.map(|blk| {
-                Json::str(match blk.state {
-                    BlockState::Free => "free",
-                    BlockState::Private => "private",
-                    BlockState::Shared => "shared",
-                })
-            })
-.collect();
-        let bkey = self
-.machine
-.blocks()
-.iter()
-.map(|blk| match &blk.key {
-                None => Json::Null,
-                Some(key) => Self::key_json(key),
-            })
-.collect();
-        let bgrp = self
-.machine
-.blocks()
-.iter()
-.map(|blk| Self::opt_blk(blk.group))
-.collect();
-        let ever = self
-.machine
-.committed_prefixes()
-.iter()
-.map(|seq| Json::Arr(seq.iter().map(|&t| Json::Uint(u64::from(t))).collect()))
-.collect();
-
         Json::obj(vec![
-            ("phase", Json::Obj(phase)),
-            ("rec", Json::Obj(rec)),
-            ("n", Json::Obj(n)),
-            ("grp", Json::Obj(grp)),
-            ("tab", Json::Obj(tab)),
-            ("live", Json::Obj(live)),
-            ("steps", Json::Obj(steps)),
-            ("bstate", Json::Arr(bstate)),
-            ("bkey", Json::Arr(bkey)),
-            ("bgrp", Json::Arr(bgrp)),
+            ("phase", Json::Arr(phase)),
+            (
+                "rec",
+                Json::Arr(reqs.iter().map(|q| tokens_json(&q.rec)).collect()),
+            ),
+            (
+                "n",
+                Json::Arr(reqs.iter().map(|q| Json::usize(q.n)).collect()),
+            ),
+            (
+                "grp",
+                Json::Arr(reqs.iter().map(|q| Json::usize(q.group)).collect()),
+            ),
+            ("tab", Json::Arr(tab)),
+            (
+                "live",
+                Json::Arr(
+                    reqs.iter()
+                        .map(|q| Json::Arr(q.live.iter().map(|&l| Json::Bool(l)).collect()))
+                        .collect(),
+                ),
+            ),
+            ("steps", Json::Arr(steps)),
+            ("shared", Json::Arr(shared)),
             ("ver", Json::usize(self.machine.version())),
             ("faults", Json::usize(self.faults)),
             ("moves", Json::usize(self.moves)),
             ("preempts", Json::usize(self.preempts)),
-            ("ever", Json::Arr(ever)),
+            ("forgets", Json::usize(self.forgets)),
         ])
     }
 
-    fn apply(&mut self, input: CtxInput) -> Vec<CtxOutput> {
-        let (action, args) = match &input {
-            CtxInput::AddRequest {.. } => panic!("AddRequest must happen at init"),
-            CtxInput::Admit { request } => ("Admit", Json::obj(vec![("r", Json::usize(*request))])),
+    /// The model's name and arguments of `input`, read against the state before it.
+    fn describe(&self, input: &CtxInput) -> (&'static str, Json) {
+        let r = |request: &usize| ("r", Json::usize(*request));
+        match input {
+            CtxInput::AddRequest { home, prompt } => {
+                let free = self
+                    .machine
+                    .requests()
+                    .iter()
+                    .position(|q| q.state == RequestState::Free);
+                let Some(slot) = free else {
+                    panic!("a request arrives in a reusable slot");
+                };
+                assert_eq!(
+                    (home, prompt),
+                    (&self.arrivals[slot].0, &self.arrivals[slot].1),
+                    "a reused slot receives the request it first held"
+                );
+                ("AddRequest", Json::obj(vec![r(&slot)]))
+            }
+            CtxInput::Admit { request } => ("Admit", Json::obj(vec![r(request)])),
             CtxInput::Pick { request, bound } => (
                 "Pick",
-                Json::obj(vec![
-                    ("r", Json::usize(*request)),
-                    ("bound", Json::usize(*bound)),
-                ]),
+                Json::obj(vec![r(request), ("bound", Json::usize(*bound))]),
             ),
+            CtxInput::Placed { request, through } => {
+                // The answer is stale when it names another reservation than the oldest one
+                // waiting, as the `Picked` output that asked for it stated.
+                let waiting = self.machine.requests()[*request]
+                    .steps
+                    .iter()
+                    .find(|s| !s.placed);
+                let stale = waiting.is_some_and(|s| s.asked != *through);
+                (
+                    "Placed",
+                    Json::obj(vec![
+                        r(request),
+                        ("through", Json::usize(*through)),
+                        ("stale", Json::Bool(stale)),
+                    ]),
+                )
+            }
+            CtxInput::Short { request } => ("Short", Json::obj(vec![r(request)])),
             CtxInput::Forward { request, tokens } => (
                 "Forward",
-                Json::obj(vec![
-                    ("r", Json::usize(*request)),
-                    (
-                        "tokens",
-                        Json::Arr(tokens.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
-                    ),
-                ]),
+                Json::obj(vec![r(request), ("tokens", tokens_json(tokens))]),
             ),
             CtxInput::Commit { request, snapshots } => (
                 "Commit",
                 Json::obj(vec![
-                    ("r", Json::usize(*request)),
+                    r(request),
                     (
                         "snapshots",
                         Json::Arr(snapshots.iter().map(|&c| Json::usize(c)).collect()),
                     ),
                 ]),
             ),
-            CtxInput::Discard { request } => (
-                "Discard",
-                Json::obj(vec![("r", Json::usize(*request))]),
-            ),
-            CtxInput::Preempt { request } => {
-                ("Preempt", Json::obj(vec![("r", Json::usize(*request))]))
-            }
+            CtxInput::Discard { request } => ("Discard", Json::obj(vec![r(request)])),
+            CtxInput::Withdraw { request } => ("Withdraw", Json::obj(vec![r(request)])),
+            CtxInput::Preempt { request } => ("Preempt", Json::obj(vec![r(request)])),
             CtxInput::Reclaim { block } => {
-                ("Reclaim", Json::obj(vec![("b", Json::usize(*block))]))
+                let mut args = vec![
+                    ("block", Json::usize(*block)),
+                    ("known", Json::Bool(self.ids.contains_key(block))),
+                ];
+                if let Some((g, digest)) = self.ids.get(block) {
+                    args.push(("g", Json::usize(*g)));
+                    args.push(("key", self.key_of(digest).json()));
+                }
+                ("Reclaim", Json::obj(args))
+            }
+            CtxInput::Learned { group, block, key } => {
+                // Whether the group knows the key already (the pool names that block), and
+                // whether the identity, or the block under the key, already has a name.
+                let entry = self
+                    .machine
+                    .shared_blocks(*group)
+                    .into_iter()
+                    .find(|(digest, _)| *digest == key.digest)
+                    .map(|(_, entry)| entry.id);
+                let named = self.ids.contains_key(block) || entry.is_some_and(|id| id.is_some());
+                (
+                    "Learned",
+                    Json::obj(vec![
+                        ("g", Json::usize(*group)),
+                        ("block", Json::usize(*block)),
+                        ("key", self.key_of(&key.digest).json()),
+                        ("known", Json::Bool(entry.is_some())),
+                        ("named", Json::Bool(named)),
+                    ]),
+                )
             }
             CtxInput::Fault => ("Fault", Json::obj(vec![])),
-            CtxInput::Replace {.. } => ("Replace", Json::obj(vec![])),
+            CtxInput::Replace { decls } => {
+                assert!(
+                    decls.is_none(),
+                    "the model replaces packages under one declaration"
+                );
+                ("Replace", Json::obj(vec![]))
+            }
             CtxInput::MoveGroup { request, group } => (
                 "Move",
-                Json::obj(vec![
-                    ("r", Json::usize(*request)),
-                    ("g", Json::usize(*group)),
-                ]),
+                Json::obj(vec![r(request), ("g", Json::usize(*group))]),
             ),
-        };
+            CtxInput::Forget { request } => ("Forget", Json::obj(vec![r(request)])),
+        }
+    }
 
+    /// Records the keys a commit published, as the record it left states them.
+    fn learn_published(&mut self, request: usize, published: &[(usize, usize, BlockKey)]) {
+        let b = self.block_size;
+        for (ctx, index, key) in published {
+            let rec = &self.machine.requests()[request].rec;
+            let tokens = match key.form {
+                KeyForm::Prefix => rec[..(index + 1) * b + self.decls[*ctx].after].to_vec(),
+                KeyForm::Content => rec[index * b..(index + 1) * b].to_vec(),
+                KeyForm::Snapshot => rec[..(index + 1) * b].to_vec(),
+            };
+            let model = ModelKey {
+                ver: key.ver,
+                ctx: key.ctx,
+                form: key.form,
+                tokens,
+            };
+            let known = self
+                .keys
+                .entry(key.digest)
+                .or_insert_with(|| (model.clone(), key.clone()));
+            assert_eq!(known.0, model, "one digest names two keys");
+        }
+    }
+
+    /// Applies `input`, records it with the state it left, and returns its outputs.
+    fn apply(&mut self, input: CtxInput) -> Vec<CtxOutput> {
+        let (action, args) = self.describe(&input);
         self.machine.take(input);
         let outputs = drain(&mut self.machine);
         if let Err(err) = self.machine.check() {
-            panic!("Contexts invariant violated: {err}");
+            panic!("Contexts invariant violated after {action}: {err}");
         }
-        let refused = outputs.iter().any(|o| matches!(o, CtxOutput::Rejected {.. }));
-        if !refused {
-            match action {
-                "Fault" => self.faults += 1,
-                "Move" => self.moves += 1,
-                "Preempt" => self.preempts += 1,
+
+        let refused = matches!(outputs.as_slice(), [CtxOutput::Rejected { .. }]);
+        for out in &outputs {
+            match out {
+                CtxOutput::Committed {
+                    request, published, ..
+                } => self.learn_published(*request, published),
+                CtxOutput::Learned {
+                    group,
+                    block,
+                    digest,
+                } => {
+                    self.ids.insert(*block, (*group, *digest));
+                }
+                CtxOutput::Reclaimed { block, .. } => {
+                    self.ids.remove(block);
+                }
+                CtxOutput::FaultRecovered { .. } => self.faults += 1,
+                CtxOutput::MovedGroup { .. } => self.moves += 1,
+                CtxOutput::Preempted { .. } => self.preempts += 1,
+                CtxOutput::Forgotten { .. } => self.forgets += 1,
                 _ => {}
             }
         }
-        self.seq += 1;
-        let state = self.snapshot_state();
+
+        let state = self.state();
         self.lines.push(Json::obj(vec![
             ("kind", Json::str("step")),
-            ("seq", Json::usize(self.seq)),
+            ("seq", Json::usize(self.lines.len())),
             ("action", Json::str(action)),
             ("args", args),
             ("refused", Json::Bool(refused)),
@@ -3327,593 +3418,581 @@ impl ContextsDriver {
         ]));
         outputs
     }
+
+    /// Applies `input`, which the machine must refuse.
+    fn refuse(&mut self, input: CtxInput) {
+        let out = self.apply(input);
+        assert!(
+            matches!(out.as_slice(), [CtxOutput::Rejected { .. }]),
+            "expected a refusal, got {out:?}"
+        );
+    }
+
+    /// Applies `input`, which the machine must take.
+    fn accept(&mut self, input: CtxInput) -> Vec<CtxOutput> {
+        let out = self.apply(input);
+        assert!(
+            !matches!(out.as_slice(), [CtxOutput::Rejected { .. }]),
+            "expected the input to be taken, got {out:?}"
+        );
+        out
+    }
+
+    /// The index of the line the last input recorded.
+    fn last(&self) -> usize {
+        self.lines.len() - 1
+    }
+
+    fn admit(&mut self, r: usize) -> usize {
+        match self.accept(CtxInput::Admit { request: r }).as_slice() {
+            [CtxOutput::Admitted { prefix, .. }] => *prefix,
+            other => panic!("expected Admitted, got {other:?}"),
+        }
+    }
+
+    fn pick(&mut self, r: usize, bound: usize) {
+        self.accept(CtxInput::Pick { request: r, bound });
+    }
+
+    /// The pool places `r`'s oldest reservation waiting, through the top `Picked` stated.
+    fn place(&mut self, r: usize) {
+        let waiting = self.machine.requests()[r].steps.iter().find(|s| !s.placed);
+        let Some(through) = waiting.map(|s| s.asked) else {
+            panic!("no reservation of request {r} waits to be placed");
+        };
+        self.accept(CtxInput::Placed {
+            request: r,
+            through,
+        });
+    }
+
+    /// The device runs `r`'s oldest step that has not run, from its progress, with `accepted`
+    /// of its proposals standing: past the device's record the step reports each proposal
+    /// that stood and the token sampled after them.
+    fn run(&mut self, r: usize, accepted: usize) {
+        let waiting = self.machine.requests()[r]
+            .steps
+            .iter()
+            .find(|s| !s.forwarded);
+        let Some(bound) = waiting.map(|s| s.bound) else {
+            panic!("no step of request {r} waits to run");
+        };
+        let top = self.machine.dev_n(r) + bound;
+        let Some(mut record) = self.machine.dev_rec(r) else {
+            panic!("no request {r}");
+        };
+        let len = record.len();
+        let mut tokens = Vec::new();
+        if top >= len {
+            assert!(
+                accepted <= top - len,
+                "more proposals stand than the step computed"
+            );
+            for _ in 0..=accepted {
+                let t = next_token(&record);
+                record.push(t);
+                tokens.push(t);
+            }
+        }
+        self.accept(CtxInput::Forward { request: r, tokens });
+    }
+
+    fn commit(&mut self, r: usize, snapshots: Vec<usize>) -> usize {
+        match self
+            .accept(CtxInput::Commit {
+                request: r,
+                snapshots,
+            })
+            .as_slice()
+        {
+            [CtxOutput::Committed { committed_pos, .. }] => *committed_pos,
+            other => panic!("expected Committed, got {other:?}"),
+        }
+    }
+
+    /// One whole step of `r`: reserve, place, run with `accepted` proposals standing, land.
+    fn step(&mut self, r: usize, bound: usize, accepted: usize, snapshots: Vec<usize>) -> usize {
+        self.pick(r, bound);
+        self.place(r);
+        self.run(r, accepted);
+        self.commit(r, snapshots)
+    }
+
+    fn n(&self, r: usize) -> usize {
+        self.machine.requests()[r].n
+    }
+
+    fn phase(&self, r: usize) -> RequestState {
+        self.machine.requests()[r].state
+    }
+}
+
+/// A field of a JSON object of a recorded trace.
+fn field_mut<'a>(json: &'a mut Json, name: &str) -> &'a mut Json {
+    match json.get_mut(name) {
+        Some(value) => value,
+        None => panic!("no field {name}"),
+    }
+}
+
+/// An element of a JSON array of a recorded trace.
+fn item_mut(json: &mut Json, index: usize) -> &mut Json {
+    match json {
+        Json::Arr(items) => &mut items[index],
+        other => panic!("not an array: {other:?}"),
+    }
+}
+
+/// The state a trace's line `line` records.
+fn state_at(lines: &mut [Json], line: usize) -> &mut Json {
+    field_mut(&mut lines[line], "state")
+}
+
+/// Request `r`'s cell `(ctx, index)` in the state of line `line`.
+fn cell_at(lines: &mut [Json], line: usize, r: usize, ctx: usize, index: usize) -> &mut Json {
+    let tab = field_mut(state_at(lines, line), "tab");
+    item_mut(item_mut(item_mut(tab, r), ctx), index)
 }
 
 #[test]
 fn export_contexts_traces() {
-    // Positive 1: full attention text model — prefix hit, 2-draft speculation (1 accepted + 1
-    // rejected), speculative completion at m == max_len (verifying r2 retention), Preempt,
-    // Reclaim, Append-only Fault keep, Replace version bump, and boundary refusals.
-    let text_trace = {
-        let mut drv = ContextsDriver::new(
-            "pos_text_drafts_preempt_replace_fault",
-            2,
-            6,
-            3,
-            vec![ContextDecl::new("kv", CtxKind::Append, 0, false)],
-            vec![6],
-            6,
-            vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
-        );
-        drv.apply(CtxInput::Admit { request: 0 });
-        drv.apply(CtxInput::Pick {
-            request: 0,
-            bound: 2,
-        });
-        // Refusals while step active / not forwarded.
-        assert!(matches!(
-            drv.apply(CtxInput::Preempt { request: 0 }).as_slice(),
-            [CtxOutput::Rejected {.. }]
-        ));
-        assert!(matches!(
-            drv.apply(CtxInput::Replace { decls: None }).as_slice(),
-            [CtxOutput::Rejected {.. }]
-        ));
-        assert!(matches!(
-            drv.apply(CtxInput::Commit {
-                request: 0,
-                snapshots: vec![],
-            })
-.as_slice(),
-            [CtxOutput::Rejected {.. }]
-        ));
-        drv.apply(CtxInput::Forward {
-            request: 0,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 0,
-            snapshots: vec![],
-        });
+    let kv = || ContextDecl::new("kv", CtxKind::Append, 0, false);
+    let recurrent = || ContextDecl::new("recurrent", CtxKind::Overwrite, 0, false);
 
-        // Req 1 admits and hits shared block 0 at depth 2.
-        let out = drv.apply(CtxInput::Admit { request: 1 });
-        assert!(matches!(
-            out.as_slice(),
-            [CtxOutput::Admitted { prefix: 2,.. }]
-        ));
-        // Refusal: cannot reclaim held shared block 0.
-        assert!(matches!(
-            drv.apply(CtxInput::Reclaim { block: 0 }).as_slice(),
-            [CtxOutput::Rejected {.. }]
-        ));
+    // Positive 1: a text model's single appended context. Refusals while a step is in flight
+    // or unplaced, a prefix hit, a reclaim refused while held, drafts (one stands, one is
+    // rejected), completion at the length, a fault that keeps the committed positions,
+    // preemption and reclaim, a declaration replaced, discard, and a slot forgotten and reused.
+    let mut text = ContextsDriver::new(
+        "pos_text_drafts_preempt_replace_fault",
+        2,
+        6,
+        3,
+        2,
+        vec![kv()],
+        1,
+        vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
+    );
+    assert_eq!(text.admit(0), 0);
+    text.pick(0, 2);
+    text.refuse(CtxInput::Preempt { request: 0 });
+    text.refuse(CtxInput::Replace { decls: None });
+    text.refuse(CtxInput::Forward {
+        request: 0,
+        tokens: Vec::new(),
+    });
+    text.refuse(CtxInput::Commit {
+        request: 0,
+        snapshots: Vec::new(),
+    });
+    text.refuse(CtxInput::Placed {
+        request: 0,
+        through: 3,
+    });
+    text.place(0);
+    text.run(0, 0);
+    assert_eq!(text.commit(0, Vec::new()), 2);
 
-        // Req 0 speculative decode with bound 3: 1 draft accepted + 1 rejected (2 tokens emitted).
-        let rec0 = drv.machine.requests()[0].rec.clone();
-        let d1 = next_token(&rec0);
-        let mut after_d1 = rec0.clone();
-        after_d1.push(d1);
-        let tok_after_d1 = next_token(&after_d1);
-        drv.apply(CtxInput::Pick {
-            request: 0,
-            bound: 3,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 0,
-            tokens: vec![d1, tok_after_d1],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 0,
-            snapshots: vec![],
-        });
-        assert_eq!(drv.machine.requests()[0].n, 4);
-        assert_eq!(drv.machine.requests()[0].rec.len(), 5);
+    assert_eq!(text.admit(1), 2);
+    let block = text.mapped_key(1, 0, 0);
+    text.accept(CtxInput::Learned {
+        group: 0,
+        block: 0,
+        key: text.block_key(&block),
+    });
+    text.refuse(CtxInput::Reclaim { block: 0 });
+    let reclaim_held = text.last();
 
-        // Req 0 final speculative step reaches m == max_len (6) and commits sampled token (len 7).
-        let rec0_2 = drv.machine.requests()[0].rec.clone();
-        let d_last = next_token(&rec0_2);
-        let mut after_last = rec0_2.clone();
-        after_last.push(d_last);
-        let tok_final = next_token(&after_last);
-        drv.apply(CtxInput::Pick {
-            request: 0,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 0,
-            tokens: vec![d_last, tok_final],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 0,
-            snapshots: vec![],
-        });
-        assert_eq!(drv.machine.requests()[0].state, RequestState::Done);
-        assert_eq!(drv.machine.requests()[0].rec.len(), 7);
+    // Bound 3 past position 2 computes positions 2..5; one proposal stands.
+    assert_eq!(text.step(0, 3, 1, Vec::new()), 4);
+    let draft_commit = text.last();
+    assert_eq!(text.machine.requests()[0].rec.len(), 5);
+    assert_eq!(text.step(0, 2, 1, Vec::new()), 6);
+    assert_eq!(text.phase(0), RequestState::Done);
 
-        // Req 1 takes a step then hits Fault (Append-only keeps committed n=2).
-        let rec1_f = drv.machine.requests()[1].rec.clone();
-        let tok_f = next_token(&rec1_f);
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 1,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![tok_f],
-        });
-        drv.apply(CtxInput::Fault);
-        assert_eq!(drv.machine.requests()[1].state, RequestState::Running);
-        assert_eq!(drv.machine.requests()[1].n, 2);
-
-        // Preempt req 1 -> block 0 becomes unheld -> Reclaim block 0 -> Admit -> Replace -> Admit v2.
-        drv.apply(CtxInput::Preempt { request: 1 });
-        drv.apply(CtxInput::Reclaim { block: 0 });
-        drv.apply(CtxInput::Admit { request: 1 });
-        assert_eq!(drv.machine.requests()[1].n, 0);
-        drv.apply(CtxInput::Replace { decls: None });
-        assert_eq!(drv.machine.version(), 2);
-        drv.apply(CtxInput::Admit { request: 1 });
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 1,
-            snapshots: vec![],
-        });
-        drv.lines
-    };
+    text.pick(1, 1);
+    text.place(1);
+    text.run(1, 0);
+    text.accept(CtxInput::Fault);
+    assert_eq!((text.phase(1), text.n(1)), (RequestState::Running, 2));
+    text.accept(CtxInput::Preempt { request: 1 });
+    text.accept(CtxInput::Reclaim { block: 0 });
+    assert_eq!(text.admit(1), 0);
+    text.accept(CtxInput::Replace { decls: None });
+    assert_eq!(text.machine.version(), 2);
+    assert_eq!(text.admit(1), 0);
+    assert_eq!(text.step(1, 2, 0, Vec::new()), 2);
+    text.pick(1, 1);
+    text.accept(CtxInput::Discard { request: 1 });
+    text.accept(CtxInput::Forget { request: 1 });
+    text.accept(CtxInput::AddRequest {
+        home: 0,
+        prompt: vec![1, 2, 4],
+    });
+    assert_eq!(text.admit(1), 2);
+    text.accept(CtxInput::Forget { request: 0 });
     write_jsonl(
         "context-layer",
         "pos_text_drafts_preempt_replace_fault",
-        &text_trace,
+        &text.lines,
     );
 
-    // Positive 2: hybrid model (Append + Overwrite) — live copy-on-write, boundary snapshots,
-    // snapshot prefix hit, Fault before Forward (keep) vs Fault after Forward (reset), rejected
-    // draft rolling back live block, deduplication, and completion.
-    let hybrid_trace = {
-        let mut drv = ContextsDriver::new(
-            "pos_hybrid_snapshots_fault",
-            2,
-            6,
-            2,
-            vec![
-                ContextDecl::new("kv", CtxKind::Append, 0, false),
-                ContextDecl::new("recurrent", CtxKind::Overwrite, 0, false),
-            ],
-            vec![8],
-            8,
-            vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
-        );
-        drv.apply(CtxInput::Admit { request: 0 });
-        drv.apply(CtxInput::Pick {
-            request: 0,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 0,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 0,
-            snapshots: vec![1],
-        });
-
-        // Req 1 admits and hits BOTH kv block and recurrent snapshot at depth 2!
-        let out = drv.apply(CtxInput::Admit { request: 1 });
-        assert!(matches!(
-            out.as_slice(),
-            [CtxOutput::Admitted { prefix: 2,.. }]
-        ));
-
-        // Fault BEFORE Forward on hybrid model keeps req 1 running at n=2.
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 1,
-        });
-        drv.apply(CtxInput::Fault);
-        assert_eq!(drv.machine.requests()[1].state, RequestState::Running);
-        assert_eq!(drv.machine.requests()[1].n, 2);
-
-        // Fault AFTER Forward on hybrid model MUST reset req 1 to waiting (live overwritten!).
-        let rec1_pre = drv.machine.requests()[1].rec.clone();
-        let tok_pre = next_token(&rec1_pre);
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 1,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![tok_pre],
-        });
-        drv.apply(CtxInput::Fault);
-        assert_eq!(drv.machine.requests()[1].state, RequestState::Waiting);
-        assert_eq!(drv.machine.requests()[1].n, 0);
-
-        // Req 1 re-admits at depth 2 from the snapshot, tests rejected draft rolling back live.
-        drv.apply(CtxInput::Admit { request: 1 });
-        assert_eq!(drv.machine.requests()[1].n, 2);
-        let rec1 = drv.machine.requests()[1].rec.clone();
-        let tok1 = next_token(&rec1);
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![tok1],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 1,
-            snapshots: vec![],
-        });
-        assert_eq!(drv.machine.requests()[1].n, 3);
-
-        // Continue req 1 across boundary 4 with snapshot and finish at len 6.
-        let rec1_b = drv.machine.requests()[1].rec.clone();
-        let tok2 = next_token(&rec1_b);
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 1,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![tok2],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 1,
-            snapshots: vec![1],
-        });
-        let rec1_c = drv.machine.requests()[1].rec.clone();
-        let tok3 = next_token(&rec1_c);
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 1,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![tok3],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 1,
-            snapshots: vec![],
-        });
-        assert_eq!(drv.machine.requests()[1].state, RequestState::Done);
-        drv.lines
-    };
-    write_jsonl(
-        "context-layer",
+    // Positive 2: a hybrid model (appended and overwritten contexts). A boundary snapshot, a
+    // hit on the prefix and the snapshot, a fault before the step ran (kept) and after it
+    // overwrote the value (restarted), a rejected proposal, a snapshot refused at no crossed
+    // boundary, and completion.
+    let mut hybrid = ContextsDriver::new(
         "pos_hybrid_snapshots_fault",
-        &hybrid_trace,
+        2,
+        6,
+        2,
+        2,
+        vec![kv(), recurrent()],
+        1,
+        vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
     );
+    hybrid.admit(0);
+    assert_eq!(hybrid.step(0, 2, 0, vec![1]), 2);
+    assert_eq!(hybrid.admit(1), 2);
+    hybrid.pick(1, 1);
+    hybrid.place(1);
+    hybrid.accept(CtxInput::Fault);
+    assert_eq!((hybrid.phase(1), hybrid.n(1)), (RequestState::Running, 2));
+    hybrid.pick(1, 1);
+    hybrid.place(1);
+    hybrid.run(1, 0);
+    hybrid.accept(CtxInput::Fault);
+    let fault_after_forward = hybrid.last();
+    assert_eq!((hybrid.phase(1), hybrid.n(1)), (RequestState::Waiting, 0));
+    assert_eq!(hybrid.admit(1), 2);
+    hybrid.pick(1, 2);
+    hybrid.place(1);
+    hybrid.run(1, 0);
+    hybrid.refuse(CtxInput::Commit {
+        request: 1,
+        snapshots: vec![1],
+    });
+    assert_eq!(hybrid.commit(1, Vec::new()), 3);
+    assert_eq!(hybrid.step(1, 1, 0, vec![1]), 4);
+    hybrid.step(1, 1, 0, Vec::new());
+    assert_eq!(hybrid.phase(1), RequestState::Done);
+    write_jsonl("context-layer", "pos_hybrid_snapshots_fault", &hybrid.lines);
 
-    // Positive 3: sliding-window context + by_content context across different prefixes.
-    let window_content_trace = {
-        let mut drv = ContextsDriver::new(
-            "pos_window_and_content",
-            2,
-            6,
-            2,
-            vec![
-                ContextDecl::new("win_kv", CtxKind::Append, 2, false),
-                ContextDecl::new("vision", CtxKind::Append, 0, true),
-            ],
-            vec![8],
-            8,
-            vec![(0, vec![1, 2, 3, 4, 1]), (0, vec![2, 1, 3, 4, 2])],
-        );
-        drv.apply(CtxInput::Admit { request: 0 });
-        drv.apply(CtxInput::Pick {
-            request: 0,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 0,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 0,
-            snapshots: vec![],
-        });
-        // Remember win_kv block 0 so we can reclaim it after window evicts it.
-        let win_blk0 = match drv.machine.requests()[0].tab[0][0] {
-            Some(b) => b,
-            None => panic!("expected win_kv block 0"),
-        };
-        // Commit positions 3..4: win_kv (window=2) evicts block 0, vision publishes [3, 4] by content!
-        drv.apply(CtxInput::Pick {
-            request: 0,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 0,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 0,
-            snapshots: vec![],
-        });
-        assert_eq!(drv.machine.requests()[0].tab[0][0], None);
-        // Evicted window block is unheld -> Reclaim succeeds!
-        drv.apply(CtxInput::Reclaim { block: win_blk0 });
-
-        // Req 1 has DIFFERENT prefix [2, 1, 3, 4] so block 0 misses, but block 1 of `vision`
-        // ([3, 4]) deduplicates against req 0's shared by_content block on Commit!
-        drv.apply(CtxInput::Admit { request: 1 });
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 1,
-            snapshots: vec![],
-        });
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 1,
-            snapshots: vec![],
-        });
-        // Both requests' vision[1] now point to the exact same shared block!
-        assert_eq!(
-            drv.machine.requests()[0].tab[1][1],
-            drv.machine.requests()[1].tab[1][1]
-        );
-        drv.lines
-    };
-    write_jsonl(
-        "context-layer",
+    // Positive 3: a sliding window and a context keyed by content. The window drops a block,
+    // which is then reclaimed; a request with another prefix maps nothing on admission but
+    // dedups a content-keyed block on commit.
+    let mut window = ContextsDriver::new(
         "pos_window_and_content",
-        &window_content_trace,
+        2,
+        6,
+        2,
+        2,
+        vec![
+            ContextDecl::new("win_kv", CtxKind::Append, 2, false),
+            ContextDecl::new("vision", CtxKind::Append, 0, true),
+        ],
+        1,
+        vec![(0, vec![1, 2, 3, 4, 1]), (0, vec![2, 1, 3, 4, 2])],
     );
-
-    // Positive 4: multi-group hybrid handoff (Move waiting + Move running with shared dedup +
-    // private live/partial copy + post-move step commit).
-    let handoff_trace = {
-        let mut drv = ContextsDriver::new(
-            "pos_multi_group_handoff",
-            2,
-            6,
-            3,
-            vec![
-                ContextDecl::new("kv", CtxKind::Append, 0, false),
-                ContextDecl::new("recurrent", CtxKind::Overwrite, 0, false),
-            ],
-            vec![6, 6],
-            10,
-            vec![(0, vec![1, 2, 3, 4]), (1, vec![1, 2, 4, 3])],
-        );
-        // Move req 1 while waiting (1 -> 0 -> 1) to exercise waiting-move path.
-        drv.apply(CtxInput::MoveGroup {
+    window.admit(0);
+    window.step(0, 2, 0, Vec::new());
+    let first_commit = window.last();
+    let dropped = window.mapped_key(0, 0, 0);
+    window.step(0, 2, 0, Vec::new());
+    assert_eq!(window.machine.requests()[0].tab[0][0], Cell::Empty);
+    window.accept(CtxInput::Learned {
+        group: 0,
+        block: 0,
+        key: window.block_key(&dropped),
+    });
+    window.accept(CtxInput::Reclaim { block: 0 });
+    assert_eq!(window.admit(1), 0);
+    window.step(1, 2, 0, Vec::new());
+    window.pick(1, 2);
+    window.place(1);
+    window.run(1, 0);
+    match window
+        .accept(CtxInput::Commit {
             request: 1,
-            group: 0,
-        });
-        drv.apply(CtxInput::MoveGroup {
-            request: 1,
-            group: 1,
-        });
-        // Refusal: moving to same group.
-        assert!(matches!(
-            drv.apply(CtxInput::MoveGroup {
-                request: 1,
-                group: 1
-            })
-.as_slice(),
-            [CtxOutput::Rejected {.. }]
-        ));
-
-        // Req 1 publishes shared [1, 2] kv block (no snapshot) on group 1.
-        drv.apply(CtxInput::Admit { request: 1 });
-        drv.apply(CtxInput::Pick {
-            request: 1,
-            bound: 2,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 1,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 1,
-            snapshots: vec![],
-        });
-
-        // Req 0 commits 3 positions on group 0 (holds shared kv[0], private partial kv[1],
-        // shared snapshot recurrent[0], private live recurrent).
-        drv.apply(CtxInput::Admit { request: 0 });
-        drv.apply(CtxInput::Pick {
-            request: 0,
-            bound: 3,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 0,
-            tokens: vec![],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 0,
-            snapshots: vec![1],
-        });
-        assert_eq!(drv.machine.requests()[0].n, 3);
-
-        // Move running req 0 from group 0 to group 1: kv[0] deduplicates to group 1's shared block,
-        // snapshot recurrent[0] & private kv[1] & private live copy to group 1, n stays 3 (C7)!
-        drv.apply(CtxInput::MoveGroup {
-            request: 0,
-            group: 1,
-        });
-        assert_eq!(drv.machine.requests()[0].group, 1);
-        assert_eq!(drv.machine.requests()[0].n, 3);
-        assert_eq!(
-            drv.machine.requests()[0].tab[0][0],
-            drv.machine.requests()[1].tab[0][0]
-        );
-
-        // Compute & commit next token of req 0 on destination group 1!
-        let rec0 = drv.machine.requests()[0].rec.clone();
-        let tok = next_token(&rec0);
-        drv.apply(CtxInput::Pick {
-            request: 0,
-            bound: 1,
-        });
-        drv.apply(CtxInput::Forward {
-            request: 0,
-            tokens: vec![tok],
-        });
-        drv.apply(CtxInput::Commit {
-            request: 0,
-            snapshots: vec![],
-        });
-        assert_eq!(drv.machine.requests()[0].n, 4);
-        drv.lines
-    };
-    write_jsonl("context-layer", "pos_multi_group_handoff", &handoff_trace);
-
-    // Negative 1: Reclaim of held shared block claimed accepted (violates Reclaim / Retained).
-    let mut neg1 = text_trace.clone();
-    for rec in neg1.iter_mut().skip(1) {
-        if rec.is_step("Reclaim", true) {
-            if let Some(r) = rec.get_mut("refused") {
-                *r = Json::Bool(false);
-            }
-            break;
-        }
+            snapshots: Vec::new(),
+        })
+        .as_slice()
+    {
+        [CtxOutput::Committed { mapped, .. }] => assert_eq!(mapped.len(), 1),
+        other => panic!("expected Committed, got {other:?}"),
     }
+    assert_eq!(
+        window.machine.requests()[0].tab[1][1],
+        window.machine.requests()[1].tab[1][1]
+    );
+    write_jsonl("context-layer", "pos_window_and_content", &window.lines);
+
+    // Positive 4: two groups. A waiting request moves and back, a move to its own group and
+    // one with a step in flight are refused, a running request moves keeping its positions
+    // (mapping the block the group holds, copying the snapshot it lacks) and commits there,
+    // and the pool states in the first group a block published in the second.
+    let mut handoff = ContextsDriver::new(
+        "pos_multi_group_handoff",
+        2,
+        6,
+        3,
+        2,
+        vec![kv(), recurrent()],
+        2,
+        vec![(0, vec![1, 2, 3, 4]), (1, vec![1, 2, 4, 3])],
+    );
+    handoff.accept(CtxInput::MoveGroup {
+        request: 1,
+        group: 0,
+    });
+    handoff.accept(CtxInput::MoveGroup {
+        request: 1,
+        group: 1,
+    });
+    handoff.refuse(CtxInput::MoveGroup {
+        request: 1,
+        group: 1,
+    });
+    handoff.admit(1);
+    handoff.step(1, 2, 0, Vec::new());
+    handoff.admit(0);
+    assert_eq!(handoff.step(0, 3, 0, vec![1]), 3);
+    handoff.pick(0, 1);
+    handoff.refuse(CtxInput::MoveGroup {
+        request: 0,
+        group: 1,
+    });
+    handoff.accept(CtxInput::Withdraw { request: 0 });
+    match handoff
+        .accept(CtxInput::MoveGroup {
+            request: 0,
+            group: 1,
+        })
+        .as_slice()
+    {
+        [CtxOutput::MovedGroup { copied, .. }] => assert_eq!(copied.len(), 1),
+        other => panic!("expected MovedGroup, got {other:?}"),
+    }
+    let running_move = handoff.last();
+    assert_eq!((handoff.phase(0), handoff.n(0)), (RequestState::Running, 3));
+    assert_eq!(handoff.step(0, 1, 0, vec![1]), 4);
+    let published = handoff.mapped_key(0, 0, 1);
+    handoff.accept(CtxInput::Learned {
+        group: 0,
+        block: 0,
+        key: handoff.block_key(&published),
+    });
+    write_jsonl("context-layer", "pos_multi_group_handoff", &handoff.lines);
+
+    // Positive 5: a multi-token-prediction context (`ahead(1)`, `after(1)`) beside a plain
+    // one. Overlapped steps reserve past each other and their drafter's positions; the pool
+    // cannot place one (Short), the schedule withdraws one, a step lands while the next runs
+    // and keeps its `ahead`, the last releases it; a prompt whose token after the first block
+    // differs maps nothing; the pool names and states blocks, a held one is not reclaimed and
+    // an unheld one is; an ended request's slot is forgotten and reused, and the request maps
+    // what it published.
+    let mut mtp = ContextsDriver::new(
+        "pos_mtp_ahead_after",
+        2,
+        8,
+        2,
+        2,
+        vec![
+            kv(),
+            ContextDecl::new("mtp", CtxKind::Append, 0, false)
+                .ahead(1)
+                .after(1),
+        ],
+        2,
+        vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
+    );
+    mtp.admit(0);
+    mtp.pick(0, 2);
+    mtp.pick(0, 2);
+    mtp.place(0);
+    match mtp.accept(CtxInput::Short { request: 0 }).as_slice() {
+        [CtxOutput::Withdrawn { steps: 1, .. }] => {}
+        other => panic!("expected one step withdrawn, got {other:?}"),
+    }
+    mtp.pick(0, 2);
+    mtp.accept(CtxInput::Withdraw { request: 0 });
+    let withdraw = mtp.last();
+    mtp.run(0, 0);
+    mtp.pick(0, 2);
+    mtp.place(0);
+    let second_placed = mtp.last();
+    assert_eq!(mtp.commit(0, Vec::new()), 2);
+    let commit_behind = mtp.last();
+    assert_eq!(mtp.machine.requests()[0].tab[1][2], Cell::Own);
+    mtp.run(0, 1);
+    let second_run = mtp.last();
+    assert_eq!(mtp.commit(0, Vec::new()), 4);
+    assert_eq!(mtp.machine.requests()[0].tab[1][2], Cell::Empty);
+
+    assert_eq!(mtp.admit(1), 0);
+    let admit_after = mtp.last();
+    let kv_block = mtp.mapped_key(0, 0, 0);
+    let mtp_block = mtp.mapped_key(0, 1, 0);
+    mtp.accept(CtxInput::Learned {
+        group: 1,
+        block: 1,
+        key: mtp.block_key(&mtp_block),
+    });
+    mtp.accept(CtxInput::Learned {
+        group: 0,
+        block: 0,
+        key: mtp.block_key(&kv_block),
+    });
+    mtp.refuse(CtxInput::Learned {
+        group: 1,
+        block: 0,
+        key: mtp.block_key(&kv_block),
+    });
+    mtp.refuse(CtxInput::Reclaim { block: 0 });
+    assert_eq!(mtp.step(1, 2, 0, Vec::new()), 2);
+    assert_eq!(mtp.step(0, 2, 0, Vec::new()), 5);
+    assert_eq!(mtp.step(0, 2, 1, Vec::new()), 7);
+    assert_eq!(mtp.phase(0), RequestState::Done);
+    mtp.refuse(CtxInput::Reclaim { block: 0 });
+    mtp.accept(CtxInput::Reclaim { block: 1 });
+    mtp.accept(CtxInput::Forget { request: 0 });
+    mtp.accept(CtxInput::AddRequest {
+        home: 0,
+        prompt: vec![1, 2, 3],
+    });
+    assert_eq!(mtp.admit(0), 2);
+    write_jsonl("context-layer", "pos_mtp_ahead_after", &mtp.lines);
+
+    // Negative traces: each states what an implementation that breaks one rule would have
+    // recorded, and TLC must find no behaviour of the model that matches it.
+    let mut neg = text.lines.clone();
+    *field_mut(&mut neg[reclaim_held], "refused") = Json::Bool(false);
+    // The refused reclaim named the only block the group knows.
+    let Json::Arr(shared) = field_mut(state_at(&mut neg, reclaim_held), "shared") else {
+        panic!("shared blocks are an array");
+    };
+    assert_eq!(shared.len(), 1);
+    shared.clear();
     write_jsonl(
         "context-layer",
         "neg_reclaim_held",
         &mark_negative(
-            neg1,
+            neg,
             "neg_reclaim_held",
-            "Reclaim accepted on a shared block held by running requests",
+            "Reclaim took a shared block running requests hold",
         ),
     );
 
-    // Negative 2: Commit keeps rejected draft (n advanced past accepted count -> violates Coherent).
-    let mut neg2 = text_trace;
-    for rec in neg2.iter_mut().skip(1) {
-        if rec.is_step("Commit", false)
-            && matches!(
-                rec.get("state")
-                    .and_then(|s| s.get("n"))
-                    .and_then(|nm| nm.get("0")),
-                Some(Json::Uint(4))
-            )
-        {
-            if let Some(r0) = rec
-.get_mut("state")
-.and_then(|s| s.get_mut("n"))
-.and_then(|nm| nm.get_mut("0"))
-            {
-                *r0 = Json::usize(5);
-            }
-            break;
-        }
-    }
+    let mut neg = text.lines.clone();
+    *item_mut(field_mut(state_at(&mut neg, draft_commit), "n"), 0) = Json::usize(5);
     write_jsonl(
         "context-layer",
         "neg_commit_rejected_draft",
         &mark_negative(
-            neg2,
+            neg,
             "neg_commit_rejected_draft",
-            "Commit kept rejected draft position (n=5 instead of 4)",
+            "Commit kept the position of a rejected proposal",
         ),
     );
 
-    // Negative 3: Fault after Forward on hybrid model keeps request running (violates Coherent).
-    let mut neg3 = hybrid_trace;
-    let mut fault_seen = 0usize;
-    for rec in neg3.iter_mut().skip(1) {
-        if rec.is_step("Fault", false) {
-            fault_seen += 1;
-            if fault_seen == 2 {
-                if let Some(st) = rec.get_mut("state") {
-                    if let Some(r1) = st.get_mut("phase").and_then(|p| p.get_mut("1")) {
-                        *r1 = Json::str("running");
-                    }
-                    if let Some(r1) = st.get_mut("n").and_then(|nm| nm.get_mut("1")) {
-                        *r1 = Json::usize(2);
-                    }
-                }
-                break;
-            }
-        }
-    }
+    let mut neg = hybrid.lines.clone();
+    let state = state_at(&mut neg, fault_after_forward);
+    *item_mut(field_mut(state, "phase"), 1) = Json::str("running");
+    *item_mut(field_mut(state, "n"), 1) = Json::usize(2);
     write_jsonl(
         "context-layer",
         "neg_fault_keep_overwritten",
         &mark_negative(
-            neg3,
+            neg,
             "neg_fault_keep_overwritten",
-            "Fault after Forward on Overwrite context kept request running",
+            "Fault kept a request whose overwritten value the lost step wrote",
         ),
     );
 
-    // Negative 4: Window drops in-window block early during Commit (violates Retained).
-    let mut neg4 = window_content_trace;
-    for rec in neg4.iter_mut().skip(1) {
-        if rec.is_step("Commit", false) {
-            if let Some(Json::Arr(rows)) = rec
-.get_mut("state")
-.and_then(|s| s.get_mut("tab"))
-.and_then(|t| t.get_mut("0"))
-                && let Some(Json::Arr(win_row)) = rows.first_mut()
-                && let Some(slot0) = win_row.first_mut()
-            {
-                *slot0 = Json::Null;
-            }
-            break;
-        }
-    }
+    let mut neg = window.lines.clone();
+    *cell_at(&mut neg, first_commit, 0, 0, 0) = Json::str("none");
     write_jsonl(
         "context-layer",
         "neg_window_early_drop",
         &mark_negative(
-            neg4,
+            neg,
             "neg_window_early_drop",
-            "Commit dropped block 0 while still inside sliding window",
+            "Commit dropped a block the window still reads",
         ),
     );
 
-    // Negative 5: Move resets running request's progress to 0 / waiting (violates HandoffKeeps).
-    let mut neg5 = handoff_trace;
-    let mut move_seen = 0usize;
-    for rec in neg5.iter_mut().skip(1) {
-        if rec.is_step("Move", false) {
-            move_seen += 1;
-            if move_seen == 3 {
-                if let Some(st) = rec.get_mut("state") {
-                    if let Some(r0) = st.get_mut("phase").and_then(|p| p.get_mut("0")) {
-                        *r0 = Json::str("waiting");
-                    }
-                    if let Some(r0) = st.get_mut("n").and_then(|nm| nm.get_mut("0")) {
-                        *r0 = Json::usize(0);
-                    }
-                }
-                break;
-            }
-        }
-    }
+    let mut neg = handoff.lines.clone();
+    let state = state_at(&mut neg, running_move);
+    *item_mut(field_mut(state, "phase"), 0) = Json::str("waiting");
+    *item_mut(field_mut(state, "n"), 0) = Json::usize(0);
     write_jsonl(
         "context-layer",
         "neg_move_drops_progress",
         &mark_negative(
-            neg5,
+            neg,
             "neg_move_drops_progress",
-            "Move reset running request to waiting with n=0 (violates HandoffKeeps)",
+            "Move restarted a running request instead of keeping its positions",
+        ),
+    );
+
+    // The pool never answers the second reservation, yet the step runs: the lines after the
+    // removed answer state the step unplaced until it runs.
+    let mut neg = mtp.lines.clone();
+    for line in commit_behind..=second_run {
+        let steps = field_mut(state_at(&mut neg, line), "steps");
+        *field_mut(item_mut(item_mut(steps, 0), 0), "placed") = Json::Bool(false);
+    }
+    neg.remove(second_placed);
+    write_jsonl(
+        "context-layer",
+        "neg_forward_unplaced",
+        &mark_negative(
+            neg,
+            "neg_forward_unplaced",
+            "Forward ran a step the pool never placed",
+        ),
+    );
+
+    let mut neg = mtp.lines.clone();
+    *cell_at(&mut neg, commit_behind, 0, 1, 2) = Json::str("none");
+    write_jsonl(
+        "context-layer",
+        "neg_ahead_released_early",
+        &mark_negative(
+            neg,
+            "neg_ahead_released_early",
+            "Commit released the drafter's position of a step still in flight",
+        ),
+    );
+
+    // Keys of the `after(1)` context without the token after the block: the second prompt
+    // would map the first block of both contexts.
+    let mut neg = mtp.lines.clone();
+    let kv_ref = cell_at(&mut neg, admit_after, 0, 0, 0).clone();
+    let mtp_ref = cell_at(&mut neg, admit_after, 0, 1, 0).clone();
+    *cell_at(&mut neg, admit_after, 1, 0, 0) = kv_ref;
+    *cell_at(&mut neg, admit_after, 1, 1, 0) = mtp_ref;
+    *item_mut(field_mut(state_at(&mut neg, admit_after), "n"), 1) = Json::usize(2);
+    write_jsonl(
+        "context-layer",
+        "neg_key_short",
+        &mark_negative(
+            neg,
+            "neg_key_short",
+            "Admit mapped an after(1) block whose next token differs",
+        ),
+    );
+
+    let mut neg = mtp.lines.clone();
+    let kept = field_mut(state_at(&mut neg, withdraw - 1), "tab").clone();
+    *field_mut(state_at(&mut neg, withdraw), "tab") = kept;
+    write_jsonl(
+        "context-layer",
+        "neg_withdraw_keeps",
+        &mark_negative(
+            neg,
+            "neg_withdraw_keeps",
+            "Withdraw kept the positions of the step it dropped",
         ),
     );
 
@@ -4010,7 +4089,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
     );
     assert!(matches!(req_mut.as_deref(), Ok([r]) if r.rule == "single_rank_barrier"));
 
-    // Contexts: replay_checked + mutation detection (window dropped prematurely).
+    // Contexts: mutation detection (a window that drops committed positions the model reads).
     fn make_ctx(window: usize) -> Contexts {
         Contexts::new(
             2,
@@ -4018,8 +4097,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
             4,
             2,
             vec![ContextDecl::new("kv", CtxKind::Append, window, false)],
-            vec![6],
-            6,
+            1,
         )
     }
     let ctx_inputs = vec![
@@ -4031,6 +4109,10 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
         CtxInput::Pick {
             request: 0,
             bound: 4,
+        },
+        CtxInput::Placed {
+            request: 0,
+            through: 4,
         },
         CtxInput::Forward {
             request: 0,
