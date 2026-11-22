@@ -6669,6 +6669,42 @@ impl Executor {
         max_s
     }
 
+    /// The `Stamp` job at `at` is the only job of the log that carries stamp `id`, because
+    /// `spec_jobs_wf` keeps stamp ids pairwise distinct across the job log.
+    proof fn lemma_stamp_job_unique(pre: Self, at: int, id: StampId, position: Position, unit: Unit)
+        requires
+            pre.spec_jobs_wf(),
+            0 <= at < pre.jobs@.len(),
+            pre.jobs@[at] == (ExecutorJob::Stamp { id, position, unit }),
+        ensures
+            forall|ji: int| 0 <= ji < pre.jobs@.len() ==>
+                match #[trigger] pre.jobs@[ji] {
+                    ExecutorJob::Stamp { id: other,.. } => other == id ==> ji == at,
+                    _ => true,
+                },
+    {
+        assert forall|ji: int| 0 <= ji < pre.jobs@.len() implies
+            match #[trigger] pre.jobs@[ji] {
+                ExecutorJob::Stamp { id: other,.. } => other == id ==> ji == at,
+                _ => true,
+            }
+        by {
+            if ji != at {
+                assert(match (pre.jobs@[ji], pre.jobs@[at]) {
+                    (ExecutorJob::Stamp { id: id1,.. }, ExecutorJob::Stamp { id: id2,.. }) => id1 != id2,
+                    _ => true,
+                });
+            }
+        };
+    }
+
+    /// Applying the `Stamp` job at `at` on rank `r_idx` (recording its stamp in the pending entry
+    /// `idx`, which is `removed` once every rank has applied the job) preserves `spec_stamps_wf`.
+    ///
+    /// The proof uses one fact of `spec_jobs_wf`: no other job carries stamp `id`. Its definition
+    /// is hidden and that fact is supplied by [`Self::lemma_stamp_job_unique`] instead, because the
+    /// pairwise stamp-id quantifier of `spec_jobs_wf` is instantiated for every pair of job terms
+    /// and the three nested-quantifier conjuncts proved here create many such terms.
     #[verifier::spinoff_prover]
     proof fn lemma_stamp_step_preserves_stamps_wf(
         pre: Self,
@@ -6715,6 +6751,9 @@ impl Executor {
         ensures
             post.spec_stamps_wf(),
     {
+        hide(Executor::spec_jobs_wf);
+        Self::lemma_stamp_job_unique(pre, at, id, position, unit);
+
         assert forall|si: int, sj: int|
             0 <= si < post.stamps@.len() && 0 <= sj < post.stamps@.len() && si != sj
             implies post.stamps@[si].id != post.stamps@[sj].id
