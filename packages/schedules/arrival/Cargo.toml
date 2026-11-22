@@ -8,6 +8,8 @@ description = "The built-in schedule: first come first served, running requests 
 
 [dependencies]
 evoserve.workspace = true
+# The encoding of the soft state it hands to the schedule that replaces it.
+serde.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the schedule's calls from.

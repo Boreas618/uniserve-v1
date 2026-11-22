@@ -32,6 +32,7 @@ members = [
     "backends/engine",
     "backends/registry",
     "backends/registry/tests/deployment",
+    "backends/registry/tests/composition",
     "backends/storage-server",
     "backends/download",
     "backends/media",
@@ -67,6 +68,7 @@ members = [
     "packages/schedules/chunked-prefill",
     "packages/schedules/deadline",
     "packages/schedules/disaggregation",
+    "packages/schedules/hierarchical",
     "packages/schedules/pd-schedule",
     "packages/schedules/prefill-share",
     "packages/schedules/priority",
@@ -150,6 +152,7 @@ openai = { path = "packages/protocols/openai" }
 sql-query = { path = "packages/protocols/sql-query" }
 telemetry = { path = "packages/protocols/telemetry" }
 arrival = { path = "packages/schedules/arrival" }
+hierarchical = { path = "packages/schedules/hierarchical" }
 graph-runner = { path = "packages/runners/graph-runner" }
 latency = { path = "packages/probes/latency" }
 request-probes = { path = "packages/probes/request-probes" }
@@ -383,6 +386,7 @@ plugin = [
     "chunked-prefill",
     "deadline",
     "disaggregation",
+    "hierarchical",
     "pd-schedule",
     "prefill-share",
     "priority",
@@ -394,6 +398,7 @@ plugin = [
     "f16-weights",
     "mock",
     "registry-deployment",
+    "registry-composition",
     "testkit-deployment",
 ]
 # Outside the served system, so no rule constrains them; no crate of the served system ships one.

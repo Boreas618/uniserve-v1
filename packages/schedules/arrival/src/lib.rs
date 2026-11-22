@@ -26,6 +26,10 @@
 //!
 //! It rejects no request: a waiting request waits until a step admits it, however long that takes;
 //! only the base's limits (`max_queued_requests`, `request_timeout`) refuse or end one.
+//!
+//! Its soft state, which phase computes next and which group takes the next tie, is handed to the
+//! `Arrival` that replaces it (`Schedule::save`, `Schedule::restore`), so a replaced schedule's
+//! turns go on where they were.
 
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
@@ -34,9 +38,10 @@ use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
 use evoserve::request::Request;
 use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use serde::{Deserialize, Serialize};
 
 /// First come first served.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Arrival {
     /// Whether the last step that had both decodes and prompts under way computed the prompts.
     prompts_first: bool,
@@ -175,7 +180,22 @@ impl Schedule for Arrival {
     fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
+
+    fn save(&mut self) -> Vec<u8> {
+        evoserve::abi::encode(&(STATE, &*self)).unwrap_or_default()
+    }
+
+    fn restore(&mut self, state: Vec<u8>) {
+        // Another schedule's state, or another encoding of it, is not read: this one starts with
+        // its own turns.
+        if let Ok((STATE, saved)) = evoserve::abi::decode::<(u32, Arrival)>(&state) {
+            *self = saved;
+        }
+    }
 }
+
+/// The encoding of the soft state [`Arrival`] saves.
+const STATE: u32 = 0x4172_7231;
 
 impl Arrival {
     /// The group an admission of `pending` tokens goes to: the fewest requests of `load` among
@@ -241,6 +261,32 @@ mod tests {
 
         assert_eq!(first, [(0, 1, 256), (0, 3, 100)]);
         assert_eq!(second, [(0, 2, 1), (0, 3, 100)]);
+    }
+
+    #[test]
+    fn a_replacement_takes_its_turns_up_where_the_schedule_it_replaces_left_them() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 256;
+        base.record(1, running(1, 1000, 0));
+        base.record(2, running(2, 1, 5));
+        let mut replaced = Arrival::default();
+
+        // The replaced schedule computed the prompt last.
+        let first = base.pick(&mut replaced, &[4096], budget(8192, 16));
+        let mut replacing = Arrival::default();
+        replacing.restore(replaced.save());
+        let next = base.pick(&mut replacing, &[4096], budget(8192, 16));
+
+        assert_eq!(first, [(0, 1, 256)]);
+        assert_eq!(next, [(0, 2, 1)]);
+
+        // A state of no encoding it reads leaves its own turns: the prompt first again.
+        let mut fresh = Arrival::default();
+        fresh.restore(vec![1, 2, 3]);
+        assert_eq!(
+            base.pick(&mut fresh, &[4096], budget(8192, 16)),
+            [(0, 1, 256)]
+        );
     }
 
     #[test]
