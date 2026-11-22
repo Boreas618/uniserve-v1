@@ -40,9 +40,10 @@
 //! placed whole or not at all: its pages are checked one by one against what the arenas hold, what
 //! the answer already accepted or undid, and the block's other pages; a block with an offset
 //! missing or refused is undone, and its pages, never published, are deallocated at once. When a
-//! required block finds no room, the ledger asks `migrate(unplaced)` ([`Migrate`]), performs the
-//! moves it accepts, waits for them to end and their sources to return, and asks `allocate` again;
-//! a block still unplaced then is a [`Shortage`]. At the end of every step of the owner's session
+//! required block finds no room, the ledger asks `migrate(unplaced)` ([`Migrate`]) for the
+//! demands that found no place, performs the moves it accepts, waits for them to end and their
+//! sources to return, and asks `allocate` again for every demand of the blocks left unplaced; a
+//! block still unplaced then is a [`Shortage`]. At the end of every step of the owner's session
 //! with no question open, the ledger asks `migrate(&[])` for the moves the allocator wants on its
 //! own.
 //!
@@ -324,11 +325,13 @@ pub enum Question {
     Idle,
     /// `allocate(demands)` is asked; `second` when it is asked again after migrating.
     Allocate { id: u64, demands: Vec<Demand>, second: bool },
-    /// `migrate(unplaced)` is asked; with none unplaced, at a step's end.
-    Migrate { id: u64, unplaced: Vec<Demand> },
+    /// `migrate(unplaced)` is asked for the demands `allocate` left without an offset, and
+    /// `retry` holds every demand of their blocks, which `allocate` is asked for again; with none
+    /// unplaced, at a step's end.
+    Migrate { id: u64, unplaced: Vec<Demand>, retry: Vec<Demand> },
     /// The moves `migrate(unplaced)` answered are in flight, or their sources wait for their
-    /// readers: once none is left, `allocate(unplaced)` is asked again.
-    Waiting { unplaced: Vec<Demand>, flights: Vec<u64>, retirements: Vec<u64> },
+    /// readers: once none is left, `allocate(retry)` is asked again.
+    Waiting { retry: Vec<Demand>, flights: Vec<u64>, retirements: Vec<u64> },
 }
 
 /// One arena: memory mapped once, a GPU's or a host's share, whose bytes its owner's allocator
@@ -1280,7 +1283,7 @@ pub struct Deallocate {
     pages: Vec<Page>,
 }
 
-/// Required pages the allocator found no room for after migrating: the engine asks
+/// The demands of the blocks the allocator found no room for after migrating: the engine asks
 /// `Schedule::preempt` what gives way.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Shortage {
@@ -1352,6 +1355,10 @@ pub enum Input {
     Advance { client: ClientId, group: GroupId, completed: u64 },
     /// A new allocator instance answers the owner's questions from now on.
     Instance,
+    /// The arena numbered `arena` takes `bytes` from now on: its quota changed. It grows freely
+    /// and shrinks only once no range it holds reaches past its new end; otherwise it keeps its
+    /// bytes.
+    Resize { arena: u32, bytes: u64 },
 }
 
 impl Allocate {
@@ -1813,7 +1820,7 @@ pub open spec fn spec_frame(pre: ArenasView, post: ArenasView, input: Input) -> 
     &&& forall|a: int| 0 <= a < pre.arenas.len() ==> {
         &&& (#[trigger] post.arenas[a]).index == pre.arenas[a].index
         &&& post.arenas[a].medium == pre.arenas[a].medium
-        &&& post.arenas[a].bytes == pre.arenas[a].bytes
+        &&& (post.arenas[a].bytes == pre.arenas[a].bytes || resizes(input, pre.arenas[a].index))
         &&& post.arenas[a].owner == pre.arenas[a].owner
     }
     &&& super::seq_extends(pre.outputs, post.outputs)
@@ -1963,7 +1970,7 @@ pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o:
             _ => false,
         },
         Output::Migrate(q) => pre.next_id <= q.spec_id() < post.next_id && match post.question {
-            Question::Migrate { id, unplaced } => id == q.spec_id() && unplaced@ == q.spec_unplaced(),
+            Question::Migrate { id, unplaced, .. } => id == q.spec_id() && unplaced@ == q.spec_unplaced(),
             _ => false,
         },
         Output::Place(pl) => is_answered(input) && forall|j: int|
@@ -2103,8 +2110,42 @@ pub open spec fn ignored(pre: ArenasView, post: ArenasView) -> bool {
     post == ArenasView { refusals: spec_inc(pre.refusals), outputs: pre.outputs.push(Output::spec_refused(1)), ..pre }
 }
 
+/// The input resizes the arena numbered `index`.
+pub open spec fn resizes(input: Input, index: u32) -> bool {
+    match input {
+        Input::Resize { arena, .. } => arena == index,
+        _ => false,
+    }
+}
+
+/// No range of `s` reaches past `bytes`.
+pub open spec fn within_end(s: Seq<Held>, bytes: u64) -> bool {
+    forall|i: int| 0 <= i < s.len() ==> held_end(#[trigger] s[i]) <= bytes as int
+}
+
+/// A resize takes its bytes exactly when no range of its arena reaches past them, and changes
+/// nothing else.
+pub open spec fn spec_resized(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    match input {
+        Input::Resize { arena, bytes } => {
+            &&& post == (ArenasView { arenas: post.arenas, ..pre })
+            &&& post.arenas.len() == pre.arenas.len()
+            &&& forall|a: int| 0 <= a < pre.arenas.len() ==> {
+                &&& (#[trigger] post.arenas[a]).held == pre.arenas[a].held
+                &&& post.arenas[a].bytes == if pre.arenas[a].index == arena && within_end(pre.arenas[a].held, bytes) {
+                    bytes
+                } else {
+                    pre.arenas[a].bytes
+                }
+            }
+        },
+        _ => true,
+    }
+}
+
 /// One step of the ledger for `input`, from `pre` to `post`.
 pub open spec fn spec_take(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    &&& spec_resized(pre, post, input)
     &&& spec_frame(pre, post, input)
     &&& spec_arenas_wf(post)
     &&& spec_kept(pre, post, input)
@@ -2114,6 +2155,58 @@ pub open spec fn spec_take(pre: ArenasView, post: ArenasView, input: Input) -> b
     &&& spec_frees(pre, post, input)
     &&& spec_counts(pre, post, input)
     &&& (unasked(pre, input) ==> ignored(pre, post))
+}
+
+/// A step that keeps every arena's ranges and number keeps every range, places none, and states
+/// the same holds.
+proof fn lemma_same_held(pre: ArenasView, post: ArenasView, input: Input)
+    requires
+        post.arenas.len() == pre.arenas.len(),
+        forall|a: int| 0 <= a < pre.arenas.len() ==> (#[trigger] post.arenas[a]).held == pre.arenas[a].held
+            && post.arenas[a].index == pre.arenas[a].index,
+    ensures
+        spec_kept(pre, post, input),
+        spec_fresh(pre, post, input),
+        forall|p: Page, h: Hold| holds(pre, p, h) <==> #[trigger] holds(post, p, h),
+{
+    assert forall|a: int, i: int|
+        #![trigger pre.arenas[a].held[i]]
+        0 <= a < pre.arenas.len() && 0 <= i < pre.arenas[a].held.len() implies kept_one(
+        pre,
+        post,
+        input,
+        a,
+        pre.arenas[a].held[i],
+    ) by {
+        assert(post.arenas[a].held[i] == pre.arenas[a].held[i]);
+        assert(post.arenas[a].held.contains(pre.arenas[a].held[i]));
+    };
+    assert forall|a: int, k: int|
+        #![trigger post.arenas[a].held[k]]
+        0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies starts_in(
+        pre.arenas[a].held,
+        post.arenas[a].held[k].offset,
+    ) by {
+        assert(pre.arenas[a].held[k].offset == post.arenas[a].held[k].offset);
+    };
+    assert forall|p: Page, h: Hold| holds(pre, p, h) <==> #[trigger] holds(post, p, h) by {
+        if holds(pre, p, h) {
+            let (a, k) = choose|a: int, k: int|
+                #![trigger pre.arenas[a].held[k]]
+                at_arena(pre, a, p.arena) && 0 <= k < pre.arenas[a].held.len() && pre.arenas[a].held[k].offset == p.offset
+                    && pre.arenas[a].held[k].bytes == p.bytes && pre.arenas[a].held[k].hold == h;
+            assert(post.arenas[a].held[k] == pre.arenas[a].held[k]);
+            assert(at_arena(post, a, p.arena));
+        }
+        if holds(post, p, h) {
+            let (a, k) = choose|a: int, k: int|
+                #![trigger post.arenas[a].held[k]]
+                at_arena(post, a, p.arena) && 0 <= k < post.arenas[a].held.len() && post.arenas[a].held[k].offset == p.offset
+                    && post.arenas[a].held[k].bytes == p.bytes && post.arenas[a].held[k].hold == h;
+            assert(pre.arenas[a].held[k] == post.arenas[a].held[k]);
+            assert(at_arena(pre, a, p.arena));
+        }
+    };
 }
 
 /// A step that leaves every arena as it was keeps every range and places none.
@@ -2178,6 +2271,33 @@ proof fn lemma_arena_unique(v: ArenasView, a: int, b: int, index: u32)
     if a != b {
         assert(v.arenas[a].index != v.arenas[b].index);
     }
+}
+
+/// The byte after the last range of an ordered sequence: no range reaches past it, and the last
+/// range ends at it unless the sequence is empty.
+fn reach(s: &Vec<Held>) -> (end: u64)
+    requires
+        ordered(s@),
+        forall|i: int| 0 <= i < s@.len() ==> held_end(#[trigger] s@[i]) <= u64::MAX as int,
+    ensures
+        within_end(s@, end),
+        s@.len() == 0 ==> end == 0,
+        s@.len() > 0 ==> end as int == held_end(s@[s@.len() - 1]),
+{
+    if s.len() == 0 {
+        return 0;
+    }
+    let last = s[s.len() - 1];
+    proof {
+        let n = s@.len() as int;
+        assert forall|i: int| 0 <= i < n implies held_end(#[trigger] s@[i]) <= held_end(s@[n - 1]) by {
+            if i < n - 1 {
+                lemma_ordered_before(s@, i, n - 1);
+            }
+        };
+        assert(held_end(last) <= u64::MAX as int);
+    }
+    last.offset + last.bytes
 }
 
 fn position(arenas: &Vec<Arena>, index: u32) -> (res: Option<usize>)
@@ -2423,12 +2543,13 @@ pub open spec fn asked_allocate(pre: ArenasView, post: ArenasView, demands: Seq<
     }
 }
 
-/// `post` is `pre` with `migrate(unplaced)` asked under `pre`'s next number.
-pub open spec fn asked_migrate(pre: ArenasView, post: ArenasView, unplaced: Seq<Demand>) -> bool {
+/// `post` is `pre` with `migrate(unplaced)` asked under `pre`'s next number, `allocate(retry)` to
+/// be asked again once its moves are done.
+pub open spec fn asked_migrate(pre: ArenasView, post: ArenasView, unplaced: Seq<Demand>, retry: Seq<Demand>) -> bool {
     &&& post == (ArenasView { question: post.question, next_id: (pre.next_id + 1) as u64, outputs: post.outputs, ..pre })
     &&& pre.next_id < u64::MAX
     &&& match post.question {
-        Question::Migrate { id, unplaced: u } => id == pre.next_id && u@ == unplaced,
+        Question::Migrate { id, unplaced: u, retry: r } => id == pre.next_id && u@ == unplaced && r@ == retry,
         _ => false,
     }
     &&& post.outputs.len() == pre.outputs.len() + 1
@@ -2465,7 +2586,7 @@ pub open spec fn exhausted(pre: ArenasView, post: ArenasView) -> bool {
 /// The demands the shortage episode asks for again.
 pub open spec fn waiting_demands(q: Question) -> Seq<Demand> {
     match q {
-        Question::Waiting { unplaced, .. } => unplaced@,
+        Question::Waiting { retry, .. } => retry@,
         _ => Seq::empty(),
     }
 }
@@ -3765,7 +3886,7 @@ proof fn lemma_advance_emitted(
         settled(s1) && s1.next_id < u64::MAX ==> asked_allocate(s1, s2, waiting_demands(s1.question), true)
             && s2.pending == s1.pending,
         settled(s1) && s1.next_id == u64::MAX ==> exhausted(s1, s2),
-        post == s2 || (is_idle(s2.question) && s2.next_id < u64::MAX && asked_migrate(s2, post, Seq::empty())),
+        post == s2 || (is_idle(s2.question) && s2.next_id < u64::MAX && asked_migrate(s2, post, Seq::empty(), Seq::empty())),
     ensures
         spec_emitted(pre, post, Input::Advance { client, group, completed }),
 {
@@ -3845,7 +3966,7 @@ proof fn lemma_advance_done(
         settled(s1) && s1.next_id < u64::MAX ==> asked_allocate(s1, s2, waiting_demands(s1.question), true)
             && s2.pending == s1.pending,
         settled(s1) && s1.next_id == u64::MAX ==> exhausted(s1, s2),
-        post == s2 || (is_idle(s2.question) && s2.next_id < u64::MAX && asked_migrate(s2, post, Seq::empty())),
+        post == s2 || (is_idle(s2.question) && s2.next_id < u64::MAX && asked_migrate(s2, post, Seq::empty(), Seq::empty())),
     ensures
         spec_inv(post),
         spec_take(pre, post, Input::Advance { client, group, completed }),
@@ -5261,11 +5382,11 @@ proof fn lemma_move_started(
 }
 
 /// The moves of an answered `migrate` question are a step of the ledger, and keep its invariant.
-proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, post: ArenasView, mig: Migrated, unplaced: Seq<Demand>)
+proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, post: ArenasView, mig: Migrated, retry: Seq<Demand>)
     requires
         spec_inv(pre),
         match pre.question {
-            Question::Migrate { id, unplaced: u } => id == mig.spec_id() && u@ == unplaced,
+            Question::Migrate { id, retry: r, .. } => id == mig.spec_id() && r@ == retry,
             _ => false,
         },
         migrating(pre, c),
@@ -5876,24 +5997,24 @@ proof fn lemma_answered_done(
 }
 
 impl Arenas {
-    /// Asks `migrate(unplaced)` under the next number, and reports them short once numbers ran
-    /// out.
-    fn ask_migrate(&mut self, unplaced: Vec<Demand>)
+    /// Asks `migrate(unplaced)` under the next number, to ask `allocate(retry)` again once its
+    /// moves are done, and reports `retry` short once numbers ran out.
+    fn ask_migrate(&mut self, unplaced: Vec<Demand>, retry: Vec<Demand>)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
         ensures
             final(self).outputs.wf(),
             final(self).pending.wf(),
-            old(self).next_id < u64::MAX ==> asked_migrate(old(self).view(), final(self).view(), unplaced@),
+            old(self).next_id < u64::MAX ==> asked_migrate(old(self).view(), final(self).view(), unplaced@, retry@),
             old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
     {
         if self.next_id == u64::MAX {
-            self.shorten(unplaced);
+            self.shorten(retry);
             return;
         }
         let id = self.next_id;
-        self.question = Question::Migrate { id, unplaced: copy_demands(&unplaced) };
+        self.question = Question::Migrate { id, unplaced: copy_demands(&unplaced), retry };
         self.next_id = id + 1;
         self.outputs.push_back(Output::Migrate(Migrate { id, owner: self.owner, unplaced }));
     }
@@ -6005,9 +6126,9 @@ impl Arenas {
         }
         let mut question = Question::Idle;
         core::mem::swap(&mut self.question, &mut question);
-        if let Question::Waiting { unplaced, .. } = question {
+        if let Question::Waiting { retry, .. } = question {
             let ghost mid = self.view();
-            self.ask(unplaced, true);
+            self.ask(retry, true);
             proof {
                 assert(mid == (ArenasView { question: Question::Idle, ..pre }));
             }
@@ -6524,7 +6645,7 @@ impl Arenas {
             _ => false,
         };
         if grew && client == self.owner.0 && idle && self.next_id < u64::MAX {
-            self.ask_migrate(Vec::new());
+            self.ask_migrate(Vec::new(), Vec::new());
         }
         proof {
             lemma_advance_done(pre, s0, s1, s2, self.view(), client, group, completed, due@);
@@ -6550,13 +6671,13 @@ impl Arenas {
         let mut question = Question::Idle;
         core::mem::swap(&mut self.question, &mut question);
         let question = match question {
-            Question::Waiting { unplaced, flights, retirements } => {
+            Question::Waiting { retry, flights, retirements } => {
                 let mut flights = flights;
                 let mut retirements = retirements;
                 if remove_id(&mut flights, id) && retired {
                     retirements.push(id);
                 }
-                Question::Waiting { unplaced, flights, retirements }
+                Question::Waiting { retry, flights, retirements }
             },
             other => other,
         };
@@ -6857,11 +6978,11 @@ impl Arenas {
         }
         let mut question = Question::Idle;
         core::mem::swap(&mut self.question, &mut question);
-        let unplaced = match question {
-            Question::Migrate { unplaced, .. } => unplaced,
+        let retry = match question {
+            Question::Migrate { retry, .. } => retry,
             _ => Vec::new(),
         };
-        let ghost u = unplaced@;
+        let ghost u = retry@;
         proof {
             let c = self.view();
             assert(c.arenas == pre.arenas);
@@ -6925,10 +7046,10 @@ impl Arenas {
             self.refuse(refused);
         }
         let ghost s1 = self.view();
-        if unplaced.len() == 0 {
+        if retry.len() == 0 {
             self.finish_question();
         } else {
-            self.question = Question::Waiting { unplaced, flights: accepted, retirements: Vec::new() };
+            self.question = Question::Waiting { retry, flights: accepted, retirements: Vec::new() };
             let ghost s2 = self.view();
             self.check_waiting();
             proof {
@@ -7010,13 +7131,16 @@ impl Arenas {
 
     /// Takes the allocator's offsets for `demands` apart, a run of one block's demands at a
     /// time: a run whose every offset is a candidate is staged as accepted and makes a `Place`; a
-    /// run with an offset missing or refused is staged as undone, and its demands, when one is
-    /// required, are unplaced. Returns the accepted and undone ranges per arena, the `Place`s,
-    /// the unplaced demands and the count of refused offsets.
+    /// run with an offset missing or refused is staged as undone and, when one of its demands is
+    /// required, is retried: its demands without a candidate are unplaced (what `migrate` is
+    /// asked to make room for) and all its demands are asked of `allocate` again. Returns the
+    /// accepted and undone ranges per arena, the `Place`s, the unplaced demands, the retried
+    /// demands and the count of refused offsets.
     fn take_answer(&self, demands: &Vec<Demand>, offsets: &Vec<Option<u64>>) -> (res: (
         Vec<Vec<Held>>,
         Vec<Vec<Held>>,
         Vec<Place>,
+        Vec<Demand>,
         Vec<Demand>,
         u64,
     ))
@@ -7025,7 +7149,7 @@ impl Arenas {
         ensures
             staged(self.view(), res.0@, res.1@, demands@),
             placed_staged(self.view(), res.0@, res.2@),
-            some_broken(self.view(), demands@, offsets@, demands@.len() as int) ==> res.4 > 0,
+            some_broken(self.view(), demands@, offsets@, demands@.len() as int) ==> res.5 > 0,
     {
         let ghost v = self.view();
         let mut temp: Vec<Vec<Held>> = Vec::new();
@@ -7062,6 +7186,7 @@ impl Arenas {
         }
         let mut placed: Vec<Place> = Vec::new();
         let mut unplaced: Vec<Demand> = Vec::new();
+        let mut retry: Vec<Demand> = Vec::new();
         let mut refused: u64 = 0;
         let mut i: usize = 0;
         while i < demands.len()
@@ -7077,6 +7202,8 @@ impl Arenas {
             let start = i;
             let block = demands[i].block;
             let mut run: Vec<(usize, Held)> = Vec::new();
+            // The block's demands that found no candidate: what it lacks room for.
+            let mut failing: Vec<Demand> = Vec::new();
             let mut whole = true;
             let mut required = false;
             while i < demands.len() && demands[i].block == block
@@ -7098,6 +7225,7 @@ impl Arenas {
                 match offset {
                     None => {
                         whole = false;
+                        failing.push(demands[i]);
                     },
                     Some(o) => {
                         match self.candidate(&temp, &undone, &run, demands, i, o) {
@@ -7127,6 +7255,7 @@ impl Arenas {
                             },
                             None => {
                                 whole = false;
+                                failing.push(demands[i]);
                                 refused = if refused < u64::MAX { refused + 1 } else { refused };
                             },
                         }
@@ -7191,13 +7320,22 @@ impl Arenas {
                     lemma_stage_undone(v, temp@, undone0, undone@, demands@, block, run@);
                 }
                 if required {
+                    let mut f: usize = 0;
+                    while f < failing.len()
+                        invariant
+                            0 <= f <= failing@.len(),
+                        decreases failing@.len() - f,
+                    {
+                        unplaced.push(failing[f]);
+                        f = f + 1;
+                    }
                     let mut k: usize = start;
                     while k < i
                         invariant
                             start <= k <= i <= demands@.len(),
                         decreases i - k,
                     {
-                        unplaced.push(demands[k]);
+                        retry.push(demands[k]);
                         k = k + 1;
                     }
                 }
@@ -7215,7 +7353,7 @@ impl Arenas {
             }
             x = x + 1;
         }
-        (temp, undone, placed, unplaced, refused)
+        (temp, undone, placed, unplaced, retry, refused)
     }
 
     /// The allocator's offsets for an `allocate` question. Each offset is checked against I1; a
@@ -7242,9 +7380,9 @@ impl Arenas {
             }
             return;
         }
-        let (temp, undone, placed, unplaced, refused) = match &self.question {
+        let (temp, undone, placed, unplaced, retry, refused) = match &self.question {
             Question::Allocate { demands, .. } => self.take_answer(demands, &ans.offsets),
-            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0),
+            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0),
         };
         let ghost demands = match pre.question {
             Question::Allocate { demands, .. } => demands@,
@@ -7395,12 +7533,12 @@ impl Arenas {
             };
         }
         // The question: closed, the episode's `migrate`, or its end short.
-        if unplaced.len() == 0 {
+        if retry.len() == 0 {
             self.finish_question();
         } else if !second {
-            self.ask_migrate(unplaced);
+            self.ask_migrate(unplaced, retry);
         } else {
-            self.outputs.push_back(Output::Shortage(Shortage { owner: self.owner, unplaced }));
+            self.outputs.push_back(Output::Shortage(Shortage { owner: self.owner, unplaced: retry }));
             let ghost o1 = self.view();
             self.finish_question();
             proof {
@@ -7417,6 +7555,91 @@ impl Arenas {
                 }
             };
             lemma_answered_done(pre, m, o, post, ans, demands, second, temp@, undone@, refused);
+        }
+    }
+
+    /// The arena numbered `arena` takes `bytes`, unless a range it holds reaches past them.
+    fn resize(&mut self, arena: u32, bytes: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Resize { arena, bytes }),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Resize { arena, bytes };
+        let found = position(&self.arenas, arena);
+        if let Some(p) = found {
+            proof {
+                let h = pre.arenas[p as int].held;
+                assert(arena_wf(h, pre.arenas[p as int].bytes));
+                assert forall|i: int| 0 <= i < h.len() implies held_end(#[trigger] h[i]) <= u64::MAX as int by {
+                    assert(within(h[i], pre.arenas[p as int].bytes));
+                };
+            }
+            let end = reach(&self.arenas[p].held);
+            if end <= bytes {
+                self.arenas[p].bytes = bytes;
+            }
+            proof {
+                let h = pre.arenas[p as int].held;
+                if !(end <= bytes) {
+                    // The last range reaches past the new end.
+                    assert(self.arenas@[p as int].view().held == h);
+                    assert(h.len() > 0);
+                    assert(held_end(h[h.len() - 1]) > bytes as int);
+                    assert(!within_end(h, bytes));
+                }
+            }
+        }
+        proof {
+            let post = self.view();
+            assert forall|a: int| 0 <= a < pre.arenas.len() implies {
+                &&& (#[trigger] post.arenas[a]).held == pre.arenas[a].held
+                &&& post.arenas[a].index == pre.arenas[a].index
+                &&& post.arenas[a].bytes == if pre.arenas[a].index == arena && within_end(pre.arenas[a].held, bytes) {
+                    bytes
+                } else {
+                    pre.arenas[a].bytes
+                }
+            } by {
+                match found {
+                    Some(p) => {
+                        if pre.arenas[a].index == arena {
+                            lemma_arena_unique(pre, a, p as int, arena);
+                        }
+                    },
+                    None => {},
+                }
+            };
+            assert forall|a: int| 0 <= a < post.arenas.len() implies {
+                &&& arena_wf((#[trigger] post.arenas[a]).held, post.arenas[a].bytes)
+                &&& post.arenas[a].owner == post.owner
+            } by {
+                assert(arena_wf(pre.arenas[a].held, pre.arenas[a].bytes));
+                let h = pre.arenas[a].held;
+                assert forall|i: int| 0 <= i < h.len() implies within(#[trigger] h[i], post.arenas[a].bytes) by {
+                    assert(within(h[i], pre.arenas[a].bytes));
+                };
+            };
+            assert(spec_arenas_wf(post));
+            lemma_same_held(pre, post, input);
+            lemma_records_same(pre, post, input);
+            assert(spec_flights_wf(post));
+            assert(spec_holds_wf(post)) by {
+                assert forall|a: int, k: int|
+                    #![trigger post.arenas[a].held[k]]
+                    0 <= a < post.arenas.len() && 0 <= k < post.arenas[a].held.len() implies match post.arenas[a].held[k].hold {
+                        Hold::Retired { retirement } => exists|i: int|
+                            0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
+                        Hold::Moving { move_id } => exists|j: int|
+                            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
+                                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+                        Hold::Live(_) => true,
+                    } by {
+                    assert(pre.arenas[a].held[k] == post.arenas[a].held[k]);
+                };
+            };
         }
     }
 
@@ -7461,6 +7684,7 @@ impl Machine for Arenas {
             Input::Release { block, pages, after } => self.release(block, pages, after),
             Input::Advance { client, group, completed } => self.advance(client, group, completed),
             Input::Instance => self.instance(),
+            Input::Resize { arena, bytes } => self.resize(arena, bytes),
         }
     }
 

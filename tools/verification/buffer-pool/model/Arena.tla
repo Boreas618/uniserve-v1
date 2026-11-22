@@ -18,11 +18,17 @@
 (*   "EarlyFree"  an Advance returns every retired range, its readers'     *)
 (*                stamp reached or not (I2 is not checked);                *)
 (*   "EarlyMove"  a move's destination becomes its block's page when the   *)
-(*                move starts (I3's repointing on its end is not kept).    *)
+(*                move starts (I3's repointing on its end is not kept);    *)
+(*   "EarlyShrink" a resize takes its size whatever reaches past it (the   *)
+(*                arena shrinks under ranges it holds).                    *)
+(*                                                                         *)
+(* An arena's size changes when its quota does (`Resize`): it grows freely *)
+(* and shrinks only once no range it holds reaches past its new end.       *)
 EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS Arenas,    \* the owner's arenas
-          Cells,     \* the cells of each arena
+          Cells,     \* the most cells of an arena
+          Sizes,     \* the sizes, in cells, an arena may be resized to
           Blocks,    \* the blocks the owner's steps ask pages for
           Lengths,   \* the lengths of a page, in cells
           MaxStamp,  \* the last batch stamp
@@ -35,9 +41,10 @@ VARIABLES held,       \* per arena, the set of held ranges
           flights,    \* the moves in flight
           question,   \* the question open, or the episode waiting
           nextId,     \* the next number of a question or a move
-          freed       \* the places the step deallocated (for DeallocFree)
+          freed,      \* the places the step deallocated (for DeallocFree)
+          size        \* per arena, its cells
 
-vars == <<held, completed, writers, flights, question, nextId, freed>>
+vars == <<held, completed, writers, flights, question, nextId, freed, size>>
 
 NONE == "none"
 (* A move to a tier: its destination is no place of an arena.              *)
@@ -54,7 +61,7 @@ Place(a, o, l) == [arena |-> a, off |-> o, len |-> l]
 PlaceOf(a, r) == Place(a, r.off, r.len)
 
 Apart(r, o, l) == r.off + r.len <= o \/ o + l <= r.off
-Within(o, l) == o + l <= Cells /\ o % l = 0
+Within(a, o, l) == o + l <= size[a] /\ o % l = 0
 Free(a, o, l, extra) == \A r \in held[a] \cup extra : Apart(r, o, l)
 FreePlace(p) == Free(p.arena, p.off, p.len, {})
 
@@ -73,6 +80,7 @@ TypeOK ==
     /\ completed \in 0 .. MaxStamp
     /\ writers \in 0 .. MaxStamp
     /\ nextId \in 0 .. MaxId + 1
+    /\ \A a \in Arenas : size[a] \in Sizes \cup {Cells}
 
 Init ==
     /\ held = [a \in Arenas |-> {}]
@@ -82,6 +90,7 @@ Init ==
     /\ question = Idle
     /\ nextId = 0
     /\ freed = {}
+    /\ size = [a \in Arenas |-> Cells]
 
 (* A step of the owner's group: its batch writes the owner's pages; it     *)
 (* asks pages for a block that holds none, when no question is open.       *)
@@ -89,7 +98,7 @@ Step ==
     /\ writers < MaxStamp
     /\ writers' = writers + 1
     /\ freed' = {}
-    /\ UNCHANGED <<held, completed, flights>>
+    /\ UNCHANGED <<held, completed, flights, size>>
     /\ \/ /\ IsIdle
           /\ nextId <= MaxId
           /\ \E b \in Blocks, pages \in {<<p>> : p \in Arenas \X Lengths}
@@ -112,7 +121,7 @@ Accepted(pages, offs, i) ==
              l == pages[i][2]
              o == offs[i]
              prior == {r[2] : r \in {x \in before : x[1] = a}}
-         IN IF Within(o, l)
+         IN IF Within(a, o, l)
                /\ ("NoFit" \in Hazards \/ Free(a, o, l, prior))
             THEN before \cup {<<a, Range(o, l, NONE)>>}
             ELSE before
@@ -139,7 +148,7 @@ Answer ==
                     /\ question' = [kind |-> "migrate", id |-> nextId, block |-> b,
                                     pages |-> question.pages]
                     /\ nextId' = nextId + 1
-    /\ UNCHANGED <<completed, writers, flights>>
+    /\ UNCHANGED <<completed, writers, flights, size>>
 
 (* The allocator's moves for the open `migrate` question: at most one, from *)
 (* a live page that does not move, to a tier or to free cells of an arena  *)
@@ -160,7 +169,7 @@ Migrated ==
                  /\ r \in held[src]
                  /\ r.hold.kind = "live"
                  /\ Place(src, r.off, r.len) \notin Sources
-                 /\ to[1] # "tier" => Within(to[2], r.len) /\ Free(to[1], to[2], r.len, {})
+                 /\ to[1] # "tier" => Within(to[1], to[2], r.len) /\ Free(to[1], to[2], r.len, {})
                  /\ LET f == [id |-> nextId, block |-> r.hold.block,
                               from |-> PlaceOf(src, r),
                               to |-> IF to[1] = "tier" THEN Tier ELSE Place(to[1], to[2], r.len),
@@ -175,7 +184,7 @@ Migrated ==
                            ELSE [kind |-> "waiting", block |-> question.block,
                                  pages |-> question.pages, flight |-> nextId]
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers>>
+    /\ UNCHANGED <<completed, writers, size>>
 
 (* A move ended, `ok` or not, with the stamp of the last batch launched    *)
 (* with the page's old place.                                              *)
@@ -201,7 +210,7 @@ Finish ==
                            THEN [kind |-> "allocate", id |-> question.flight, block |-> question.block,
                                  pages |-> question.pages, second |-> TRUE]
                            ELSE question
-    /\ UNCHANGED <<completed, writers, nextId>>
+    /\ UNCHANGED <<completed, writers, nextId, size>>
 
 (* The block gives its pages up; `after` is the stamp of the last batch    *)
 (* that may read them. A page that moves is marked and waits for the move. *)
@@ -214,7 +223,7 @@ Release ==
          /\ flights' = {IF f.block = b /\ f.released = Unreleased THEN [f EXCEPT !.released = after] ELSE f
                         : f \in flights}
     /\ freed' = {}
-    /\ UNCHANGED <<completed, writers, question, nextId>>
+    /\ UNCHANGED <<completed, writers, question, nextId, size>>
 
 (* A batch ends: every retired range whose readers' stamp it reaches        *)
 (* returns; with no question open, the allocator is asked for its moves.   *)
@@ -228,17 +237,28 @@ Advance ==
        THEN /\ question' = [kind |-> "migrate", id |-> nextId, block |-> NONE, pages |-> <<>>]
             /\ nextId' = nextId + 1
        ELSE UNCHANGED <<question, nextId>>
-    /\ UNCHANGED <<writers, flights>>
+    /\ UNCHANGED <<writers, flights, size>>
 
-Next == Step \/ Answer \/ Migrated \/ Finish \/ Release \/ Advance
+(* The quota of an arena changed: it takes the new size when no range it   *)
+(* holds reaches past it, and keeps its size otherwise.                    *)
+Resize ==
+    /\ \E a \in Arenas, n \in Sizes \cup {Cells} :
+         size' = [size EXCEPT ![a] =
+                    IF "EarlyShrink" \in Hazards \/ \A r \in held[a] : r.off + r.len <= n
+                    THEN n ELSE @]
+    /\ freed' = {}
+    /\ UNCHANGED <<held, completed, writers, flights, question, nextId>>
+
+Next == Step \/ Answer \/ Migrated \/ Finish \/ Release \/ Advance \/ Resize
 
 Spec == Init /\ [][Next]_vars
 
 ---------------------------------------------------------------------------
-(* I1: the held ranges of an arena are pairwise apart, inside it, aligned. *)
+(* I1: the held ranges of an arena are pairwise apart, inside its size,   *)
+(* aligned.                                                                *)
 I1 ==
     \A a \in Arenas : \A r \in held[a] :
-        /\ Within(r.off, r.len)
+        /\ Within(a, r.off, r.len)
         /\ \A s \in held[a] : s # r => Apart(s, r.off, r.len)
 
 (* One holder: a place is held by one range, and a live range by one block. *)
