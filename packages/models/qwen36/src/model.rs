@@ -439,7 +439,7 @@ impl Model for Qwen36 {
         };
         let is_verify = batch.function() == "verify";
         let ids = batch.ids;
-        let next = batch.next;
+        let following = batch.following;
         let parents = batch.parents;
         let positions = batch.positions;
         let offsets = batch.offsets;
@@ -469,7 +469,7 @@ impl Model for Qwen36 {
 
             let proposal = mtp.propose(
                 self,
-                (ids, next),
+                (ids, following),
                 positions,
                 (&cos, &sin),
                 offsets,
@@ -487,7 +487,7 @@ impl Model for Qwen36 {
 
         let proposal = mtp.propose(
             self,
-            (ids, next),
+            (ids, following),
             positions,
             (&cos, &sin),
             offsets,

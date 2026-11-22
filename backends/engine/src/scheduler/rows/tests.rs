@@ -12,7 +12,6 @@ use proto::request::{
 };
 use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
-use evoserve::sampling::commit::{self, COMMIT_FIELDS};
 
 use super::super::tests::{bench, serve_functions};
 use super::super::{Request, RequestStatus, Scheduler};
@@ -200,11 +199,6 @@ fn batch(function: &'static str) -> Batch {
     }
 }
 
-/// One cell of the commit table, which is column-major over the batch's calls.
-fn cell(batch: &Batch, column: usize, call: usize) -> i64 {
-    batch.columns.commit[column * batch.columns.calls() + call]
-}
-
 /// A batch of one row of `function` and `tokens` tokens for `request`.
 fn one(scheduler: &mut Scheduler, request: Request, function: &'static str, tokens: u32) -> Batch {
     let id = request.id;
@@ -250,17 +244,15 @@ fn two_prefill_chunks_are_two_rows_at_their_own_positions() {
         (BLOCK, 4096)
     );
     assert_eq!(batch.requests, vec![RequestId(1), RequestId(2)]);
-    let tasks: Vec<i64> = (0..2)
-        .map(|call| cell(&batch, commit::column::TASK, call))
-        .collect();
-    assert_eq!(tasks, vec![-1, 0]);
 
     scheduler.seal(&mut batch).unwrap();
     assert_eq!(batch.shape, Shape::prefill(2, 6, StepMode::PREFILL_OUTPUT));
 }
 
+/// A chunk that ends its prompt samples its last token, at the position after the prompt, and
+/// the token it commits counts toward its penalties.
 #[test]
-fn a_prefill_that_samples_installs_its_token_at_the_host_coordinates() {
+fn a_prefill_that_samples_states_its_extent_draw_and_penalties() {
     let mut scheduler = scheduler(&[]);
     let batch = one(
         &mut scheduler,
@@ -269,24 +261,9 @@ fn a_prefill_that_samples_installs_its_token_at_the_host_coordinates() {
         4,
     );
 
-    assert_eq!(
-        cell(&batch, commit::column::MODE, 0),
-        commit::mode::EXPLICIT
-    );
-    assert_eq!(cell(&batch, commit::column::CACHE_LENGTH, 0), 12);
-    assert_eq!(
-        cell(&batch, commit::column::LOGICAL, 0),
-        12,
-        "the position after the prompt"
-    );
-    assert_eq!(
-        cell(&batch, commit::column::SAMPLING, 0),
-        1,
-        "the request's draws after the one this prefill makes"
-    );
-    assert_eq!(cell(&batch, commit::column::VISIBLE, 0), 0);
-    assert_eq!(cell(&batch, commit::column::TASK, 0), 0);
-    assert_eq!(cell(&batch, commit::column::PENALTIES, 0), 1);
+    assert_eq!(batch.columns.rows.seq_lens, vec![12]);
+    assert_eq!(batch.columns.rows.logits_rows, vec![0]);
+    assert_eq!(batch.columns.penalties, vec![true]);
     assert_eq!(batch.columns.draws[0].position, 12);
 }
 
@@ -297,17 +274,8 @@ fn a_prefill_that_samples_nothing_still_states_its_cache_extent() {
     input(&mut chunk).sampling = neutral();
     let mut batch = one(&mut scheduler, chunk, "prefill", 2);
 
-    assert_eq!(cell(&batch, commit::column::MODE, 0), commit::mode::CACHE);
-    assert_eq!(cell(&batch, commit::column::CACHE_LENGTH, 0), 10);
-    assert_eq!(cell(&batch, commit::column::TASK, 0), -1);
-    for column in [
-        commit::column::LOGICAL,
-        commit::column::SAMPLING,
-        commit::column::VISIBLE,
-        commit::column::PENALTIES,
-    ] {
-        assert_eq!(cell(&batch, column, 0), 0);
-    }
+    assert_eq!(batch.columns.rows.seq_lens, vec![10]);
+    assert!(batch.columns.penalties.is_empty());
     assert_eq!(batch.columns.rows.logits_rows, vec![-1]);
 
     scheduler.seal(&mut batch).unwrap();
@@ -315,7 +283,7 @@ fn a_prefill_that_samples_nothing_still_states_its_cache_extent() {
 }
 
 #[test]
-fn a_decode_advances_its_own_slot_and_states_only_its_task() {
+fn a_decode_samples_on_its_own_slot_and_counts_its_penalties() {
     let mut scheduler = scheduler(&[]);
     let mut decoding = request(1, (1..=12).collect(), 3, 12);
     decoding.token_ids.push(42);
@@ -329,23 +297,8 @@ fn a_decode_advances_its_own_slot_and_states_only_its_task() {
     assert_eq!(rows.seq_lens, vec![13]);
     assert_eq!(rows.query_offsets, vec![0, 1]);
     assert_eq!(rows.logits_rows, vec![0]);
-    assert_eq!(cell(&batch, commit::column::SLOT, 0), 3);
-    assert_eq!(cell(&batch, commit::column::MODE, 0), commit::mode::DECODE);
-    assert_eq!(cell(&batch, commit::column::TASK, 0), 0);
-    for column in [
-        commit::column::CACHE_LENGTH,
-        commit::column::LOGICAL,
-        commit::column::SAMPLING,
-        commit::column::VISIBLE,
-    ] {
-        assert_eq!(
-            cell(&batch, column, 0),
-            0,
-            "the device advances a decode's lengths from its own state"
-        );
-    }
-    assert_eq!(cell(&batch, commit::column::PENALTIES, 0), 1);
-    assert_eq!(batch.columns.commit.len(), COMMIT_FIELDS);
+    assert_eq!(batch.columns.slots, vec![3]);
+    assert_eq!(batch.columns.penalties, vec![true]);
     assert_eq!(batch.columns.draws[0].position, 13);
 
     scheduler.seal(&mut batch).unwrap();
@@ -397,20 +350,6 @@ fn a_verification_is_one_row_of_its_committed_token_and_its_drafts() {
     assert_eq!(rows.seq_lens, vec![11]);
     assert_eq!(rows.query_offsets, vec![0, 3]);
     assert_eq!(rows.logits_rows, vec![0]);
-    assert_eq!(cell(&batch, commit::column::MODE, 0), commit::mode::VERIFY);
-    assert_eq!(
-        cell(&batch, commit::column::VISIBLE, 0),
-        8,
-        "the base its accepted count is added to"
-    );
-    assert_eq!(cell(&batch, commit::column::LOGICAL, 0), 8);
-    assert_eq!(
-        cell(&batch, commit::column::SAMPLING, 0),
-        1,
-        "the draws so far: the prompt's token"
-    );
-    assert_eq!(cell(&batch, commit::column::CACHE_LENGTH, 0), 0);
-    assert_eq!(cell(&batch, commit::column::TASK, 0), 0);
     assert_eq!(batch.columns.draws[0].position, 11);
 
     scheduler.seal(&mut batch).unwrap();
@@ -446,7 +385,7 @@ fn a_verification_behind_one_in_flight_is_stated_at_the_bound() {
 }
 
 #[test]
-fn tasks_are_numbered_over_the_sampling_calls_only() {
+fn only_the_chunks_that_end_their_prompts_sample() {
     let mut scheduler = scheduler(&[]);
     // A chunk that ends no prompt, then two that end theirs.
     scheduler
@@ -463,15 +402,9 @@ fn tasks_are_numbered_over_the_sampling_calls_only() {
         assert!(scheduler.push_token_rows(&mut batch, RequestId(id), "prefill", 2));
     }
 
-    let column = |column| {
-        (0..3)
-            .map(|call| cell(&batch, column, call))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(column(commit::column::TASK), vec![-1, 0, 1]);
-    assert_eq!(column(commit::column::SLOT), vec![1, 2, 3]);
-    assert_eq!(column(commit::column::CACHE_LENGTH), vec![10, 10, 12]);
-    assert_eq!(batch.columns.commit.len(), COMMIT_FIELDS * 3);
+    assert_eq!(batch.columns.rows.logits_rows, vec![-1, 1, 2]);
+    assert_eq!(batch.columns.slots, vec![1, 2, 3]);
+    assert_eq!(batch.columns.rows.seq_lens, vec![10, 10, 12]);
     scheduler.seal(&mut batch).unwrap();
 }
 
@@ -645,13 +578,11 @@ fn an_image_block_takes_cache_rows_and_its_span_of_positions() {
             feature: 5,
         }]
     );
-    assert_eq!(cell(&batch, commit::column::CACHE_LENGTH, 0), 16);
+    assert_eq!(batch.columns.rows.seq_lens, vec![16]);
     assert_eq!(
-        cell(&batch, commit::column::LOGICAL, 0),
-        12,
+        batch.columns.draws[0].position, 12,
         "the sampled token follows the image's span"
     );
-    assert_eq!(batch.columns.draws[0].position, 12);
 
     // A chunk that ends inside the block, and a block whose encoder output has no position,
     // are no row.
@@ -674,7 +605,6 @@ fn a_context_that_ends_with_an_image_decodes_from_its_first_token() {
     context.encodings = vec![(Key([1; 32]), Some(0))];
     let prefill = one(&mut scheduler, context, "prefill", 5);
     assert_eq!(prefill.columns.rows.logits_rows, vec![-1]);
-    assert_eq!(cell(&prefill, commit::column::MODE, 0), commit::mode::CACHE);
 
     scheduler
         .requests
@@ -719,7 +649,7 @@ fn a_prefill_chunk_states_the_prompt_token_after_it() {
     let mut batch = batch("prefill");
     assert!(scheduler.push_token_rows(&mut batch, RequestId(1), "prefill", 4));
     assert!(scheduler.push_token_rows(&mut batch, RequestId(2), "prefill", 2));
-    assert_eq!(batch.columns.next_ids, vec![13, -1]);
+    assert_eq!(batch.columns.following, vec![13, -1]);
 
     let ending = one(
         &mut scheduler,
@@ -727,7 +657,7 @@ fn a_prefill_chunk_states_the_prompt_token_after_it() {
         "prefill",
         4,
     );
-    assert!(ending.columns.next_ids.is_empty());
+    assert!(ending.columns.following.is_empty());
 }
 
 #[test]
@@ -810,8 +740,8 @@ fn a_batch_is_served_greedily_only_when_no_row_draws() {
     assert_eq!(mode("decode", &[0.0]), StepMode::DECODE_GREEDY);
     assert_eq!(mode("decode", &[0.5]), StepMode::DECODE_SAMPLED);
     assert_eq!(mode("decode", &[0.0, 0.5]), StepMode::DECODE_SAMPLED);
-    assert_eq!(mode("verify", &[0.0, 0.0]), StepMode::VERIFY_GREEDY);
-    assert_eq!(mode("verify", &[0.0, 0.5]), StepMode::VERIFY_SAMPLED);
+    assert_eq!(mode("verify", &[0.0, 0.0]), StepMode::DECODE_GREEDY);
+    assert_eq!(mode("verify", &[0.0, 0.5]), StepMode::DECODE_SAMPLED);
 
     // A temperature-0 row that carries logit-shaping penalties routes to the sampled mode
     // so full-vocab shaping still runs deterministically.

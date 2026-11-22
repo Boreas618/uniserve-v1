@@ -91,14 +91,29 @@ impl Bucket {
         bucket
     }
 
-    /// Whether this bucket is a non-speculative progress (decode) bucket.
+    /// Whether this bucket continues its rows from their progress on the device: a bucket of
+    /// [`Bucket::stride`] above zero.
     pub fn is_decode(&self) -> bool {
-        self.mode.progress && !self.mode.verifies
+        self.mode.progress
     }
 
-    /// Whether this bucket is a speculative verification bucket.
-    pub fn is_verify(&self) -> bool {
-        self.mode.verifies
+    /// The tokens each row of a progress bucket takes, its rows laid out at this stride (row `r`
+    /// from token `r · stride`); zero for a packed bucket, whose rows' spans are packed
+    /// (`evoserve::schedule::Bucket::stride`).
+    pub fn stride(&self) -> u32 {
+        match self.mode.progress {
+            true => self.tokens / self.rows.max(1),
+            false => 0,
+        }
+    }
+
+    /// The logits rows a step of this bucket computes: every token of a progress bucket, each
+    /// of which chooses the token after it, and one a row of a packed bucket, its last token's.
+    pub fn logits(&self) -> u32 {
+        match self.mode.progress {
+            true => self.tokens,
+            false => self.rows,
+        }
     }
 
     /// Whether this bucket is an ingest (prefill) bucket.
@@ -122,13 +137,21 @@ impl Bucket {
     }
 
     /// Whether a forward of `shape` is served by this bucket: the same function and mode, and room
-    /// for its rows and tokens.
+    /// for its rows and tokens. A progress shape states its rows laid out at a stride, `rows ·
+    /// stride` tokens: a progress bucket holds it when it has as many rows and a stride at least
+    /// the shape's, since every row of it takes one stride whatever tokens it holds.
     pub fn holds(&self, shape: &Shape) -> bool {
         if self.function != shape.function || self.mode != shape.mode {
             return false;
         }
         if self.mode.host {
             return true;
+        }
+        if self.mode.progress {
+            let stride = shape.tokens.div_ceil(shape.rows.max(1));
+            return self.rows >= shape.rows
+                && self.stride() >= stride
+                && self.extent == shape.extent;
         }
         self.rows >= shape.rows && self.tokens >= shape.tokens && self.extent == shape.extent
     }
@@ -192,7 +215,7 @@ fn check_microbatches(shape: &evoserve::schedule::Bucket) -> Result<()> {
 
     Err(Error::Invalid(format!(
         "runner planned `{}` at {} tokens and {} requests in {} microbatches: the base cuts a \
-         decode or verification step into parts of at least one row each, and runs every other \
+         progress step into parts of at least one row each, and runs every other \
          step whole",
         shape.function, shape.tokens, shape.requests, shape.microbatches
     )))
@@ -243,27 +266,11 @@ impl Buckets {
                     Bucket::step(function, StepMode::HOST, shape.requests, shape.tokens)
                         .at_capacity(shape.capacity),
                 );
-            } else if shape.stride() > 1 {
-                // A progress shape of more than one token a row verifies proposals.
-                if shape.tokens < shape.requests {
-                    return Err(Error::Invalid(format!(
-                        "runner planned verification bucket `{}` with {} tokens for {} requests",
-                        shape.function, shape.tokens, shape.requests
-                    )));
-                }
-                let tokens = shape.requests * (shape.tokens / shape.requests);
-                buckets.push(
-                    Bucket::step(function.clone(), StepMode::VERIFY_GREEDY, shape.requests, tokens)
-                        .at_capacity(shape.capacity),
-                );
-                if sampled {
-                    buckets.push(
-                        Bucket::step(function, StepMode::VERIFY_SAMPLED, shape.requests, tokens)
-                            .at_capacity(shape.capacity),
-                    );
-                }
             } else if shape.flags & Planned::PROGRESS != 0 {
-                let tokens = shape.tokens.max(shape.requests);
+                // A progress shape lays its rows out at its stride, a whole number of tokens a
+                // row: one for a decode, a step's next token and the tokens proposed after it
+                // for a model that proposes.
+                let tokens = shape.requests * shape.stride().max(1);
                 buckets.push(
                     Bucket::step(function.clone(), StepMode::DECODE_GREEDY, shape.requests, tokens)
                         .at_capacity(shape.capacity),
@@ -394,17 +401,22 @@ impl Bucket {
         }
     }
 
-    /// A verification bucket of `rows` verifications of at most `drafts` drafts each.
-    pub(crate) const fn verify(rows: u32, drafts: u32, greedy: bool) -> Self {
+    /// A progress bucket of `function` over `rows` rows of `stride` tokens each.
+    pub(crate) const fn strided(
+        function: &'static str,
+        rows: u32,
+        stride: u32,
+        greedy: bool,
+    ) -> Self {
         Self {
-            function: Cow::Borrowed("verify"),
+            function: Cow::Borrowed(function),
             mode: if greedy {
-                StepMode::VERIFY_GREEDY
+                StepMode::DECODE_GREEDY
             } else {
-                StepMode::VERIFY_SAMPLED
+                StepMode::DECODE_SAMPLED
             },
             rows,
-            tokens: rows * (drafts + 1),
+            tokens: rows * stride,
             extent: Extent::None,
             serves: None,
             capacity: 0,
@@ -438,8 +450,7 @@ mod tests {
     ) -> evoserve::schedule::Bucket {
         use evoserve::schedule::Bucket as Planned;
         let flags = match function {
-            "decode" => Planned::PROGRESS,
-            "verify" => Planned::PROGRESS,
+            "decode" | "chain" => Planned::PROGRESS,
             "expert_join" => Planned::JOIN,
             _ => 0,
         };
@@ -465,18 +476,30 @@ mod tests {
         assert_eq!(buckets.functions(), vec!["decode", "prefill"]);
     }
 
+    /// A progress shape of several tokens a row is laid out at its stride, its sampled variant
+    /// beside the greedy one, and nothing else is prepared beside it.
     #[test]
-    fn a_speculating_rank_verifies_without_auxiliary_drafter_buckets() {
+    fn a_progress_shape_of_several_tokens_a_row_is_strided() {
         let buckets = Buckets::from_planned(
             &[
-                planned_shape("verify", 8, 32),
+                planned_shape("chain", 8, 32),
                 planned_shape("prefill", 8, 64),
             ],
             true,
         )
         .unwrap();
 
-        assert_eq!(buckets.functions(), vec!["prefill", "verify"]);
+        assert_eq!(buckets.functions(), vec!["chain", "prefill"]);
+        let strided: Vec<&Bucket> = buckets.iter().filter(|b| b.is_decode()).collect();
+        assert_eq!(strided.len(), 2);
+        assert!(strided.iter().all(|b| b.stride() == 4 && b.logits() == 32));
+
+        // It holds a step of as many rows whose rows hold at most its stride, and no other.
+        let greedy = strided.iter().find(|b| b.mode.greedy).unwrap();
+        let held =
+            |rows, stride| Shape::step("chain", StepMode::DECODE_GREEDY, rows, rows * stride);
+        assert!(greedy.holds(&held(8, 4)) && greedy.holds(&held(3, 1)));
+        assert!(!greedy.holds(&held(9, 1)) && !greedy.holds(&held(2, 5)));
     }
 
     #[test]

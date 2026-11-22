@@ -192,7 +192,7 @@ fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
         token_blocks: None,
         parents: None,
         draws: None,
-        next_ids: None,
+        following: None,
         accept_rates: None,
     }
 }

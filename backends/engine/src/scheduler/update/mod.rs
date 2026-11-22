@@ -239,13 +239,6 @@ impl Scheduler {
         if committed > 0 {
             self.core.on_token_commit(id, committed, &call.tokens);
         }
-        // The chunk that samples the prompt's first token asked the drafter for proposals after
-        // it, which the first verification carries (SD §7.2 "Speculation").
-        if !call.tokens.is_empty()
-            && let Some(request) = self.requests.get_mut(&id)
-        {
-            request.spec_token_ids.clone_from(&call.draft_token_ids);
-        }
         self.commit_filled(id, (batch, row, start));
         self.give_up_behind(id, (batch, row, start));
         if !self.prompt_scores(id, batch, row, &call) {
@@ -302,7 +295,6 @@ impl Scheduler {
         let start = request.landed_tokens().saturating_sub(scheduled);
         let rejected = scheduled.saturating_sub(len32(tokens.len()));
         request.num_computed_tokens = request.num_computed_tokens.saturating_sub(rejected);
-        request.spec_token_ids.clone_from(&call.draft_token_ids);
         self.core
             .on_token_commit(id, scheduled.saturating_sub(rejected), &tokens);
         self.count_speculation(batch, row, &call);

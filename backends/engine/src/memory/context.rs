@@ -114,10 +114,13 @@ pub struct ContextLayout {
     pub fields: Vec<Vec<StateField>>,
     /// True when this appended context carries ephemeral step rows rather than pool blocks.
     pub ephemeral: bool,
-    /// The inputs after a position its entry depends on, for an appended context of attention
-    /// planes whose model declares it (`evoserve::context::Context::reads_ahead`); zero
-    /// otherwise.
+    /// The positions past a step's last one a step writes of this appended context of
+    /// attention planes (`evoserve::context::Context::ahead`); zero otherwise.
     pub ahead: u32,
+    /// The input positions after a position its entry depends on, for an appended context of
+    /// attention planes whose model declares it (`evoserve::context::Context::after`); zero
+    /// otherwise.
+    pub after: u32,
 }
 
 impl ContextLayout {
@@ -138,6 +141,7 @@ impl ContextLayout {
             planes: Some(planes),
             ephemeral: false,
             ahead: 0,
+            after: 0,
         }
     }
 
@@ -157,6 +161,7 @@ impl ContextLayout {
             fields,
             ephemeral: false,
             ahead: 0,
+            after: 0,
         }
     }
 
@@ -176,6 +181,7 @@ impl ContextLayout {
             fields: vec![fields],
             ephemeral: false,
             ahead: 0,
+            after: 0,
         }
     }
 
@@ -191,14 +197,23 @@ impl ContextLayout {
             fields: Vec::new(),
             ephemeral: true,
             ahead: 0,
+            after: 0,
         }
     }
 
-    /// This appended context of attention planes, its entries also depending on the `inputs`
-    /// inputs after their position.
+    /// This appended context of attention planes, a step writing it at up to `positions`
+    /// positions past its last.
     #[must_use]
-    pub fn reading_ahead(mut self, inputs: u32) -> Self {
-        self.ahead = inputs;
+    pub fn ahead(mut self, positions: u32) -> Self {
+        self.ahead = positions;
+        self
+    }
+
+    /// This appended context of attention planes, its entries also depending on the
+    /// `positions` input positions after their own.
+    #[must_use]
+    pub fn after(mut self, positions: u32) -> Self {
+        self.after = positions;
         self
     }
 

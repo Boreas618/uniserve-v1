@@ -45,9 +45,17 @@ pub struct Sampling {
     pub valid: Option<Tensor>,
     /// What a step that reports scores has its chosen tokens scored into.
     pub scores: Option<Scores>,
-    /// The drafted tokens a verification that reports scores has scored beside its chosen
-    /// tokens: `[rows]` U32, and their log-probabilities and ranks, written.
+    /// The token after each row in its row's tree, which a strided step that reports scores
+    /// has scored beside its chosen tokens (`u32::MAX` for a row followed by none): `[rows]`
+    /// U32, and their log-probabilities and ranks, written.
     pub drafts: Option<[Tensor; 3]>,
+    /// A strided step's token ids, `[requests, stride]` U32, the tree whose path to each token
+    /// its penalties count (`evoserve::sampling::Sampling::inputs`); `None` for a step of
+    /// stride one or a packed step.
+    pub inputs: Option<Tensor>,
+    /// Each of those tokens' parent among its request's tokens, `[requests, stride]` I32;
+    /// `None` with `inputs`.
+    pub parents: Option<Tensor>,
 }
 
 /// The scores of a step's chosen tokens (`evoserve::sampling::Sampling`): `[rows]` F32
@@ -62,7 +70,8 @@ pub struct Scores {
 impl Sampling {
     /// The record of the sampled rows `rows` of this one: what one part of a step cut into
     /// microbatches samples under. Every per-row column is a view of its rows, so what the part's
-    /// step writes (its validity, its scores) lands in this record's rows; the slots' penalty
+    /// step writes (its validity, its scores) lands in this record's rows, and a strided step's
+    /// tree is a view of the requests whose tokens they are; the slots' penalty
     /// counts, the bias rows and the ban masks are the step's whole, which the rows address by
     /// slot and by mask.
     ///
@@ -73,6 +82,16 @@ impl Sampling {
         let (first, count) = (rows.start, rows.len());
         let narrow = |column: &Tensor| column.narrow(0, first, count);
         let optional = |column: &Option<Tensor>| column.as_ref().map(narrow).transpose();
+        // A strided step's tree is `[requests, stride]`: the requests whose tokens the rows are.
+        let tree = |column: &Option<Tensor>| {
+            column
+                .as_ref()
+                .map(|tree| {
+                    let stride = tree.dims().get(1).copied().unwrap_or(1).max(1);
+                    tree.narrow(0, first / stride, count / stride)
+                })
+                .transpose()
+        };
 
         Ok(Self {
             parameters: narrow(&self.parameters)?,
@@ -100,6 +119,8 @@ impl Sampling {
                     ])
                 })
                 .transpose()?,
+            inputs: tree(&self.inputs)?,
+            parents: tree(&self.parents)?,
         })
     }
 }

@@ -75,7 +75,7 @@ pub mod tolerance {
 pub use element::{cast, difference, elementwise, fill, reduce};
 pub use linear::gemm;
 pub use media::{conv, pcm, rgb};
-pub use sequence::{commit, copy_strided, index, progress, rows, sampler, values};
+pub use sequence::{copy_strided, index, progress, rows, sampler, values};
 
 pub use backend::{
     GENERIC_OPERATORS, cuda, empty, external, lent, meta, meta_tensor, operand, retained,

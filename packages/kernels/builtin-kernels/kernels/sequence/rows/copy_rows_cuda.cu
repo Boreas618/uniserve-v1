@@ -180,7 +180,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_copy_rows_batch32_byt
         return;
     }
 
-    // Resolve this CTA's view pointers in registers BEFORE waiting on upstream `verify_commit`.
+    // Resolve this CTA's view pointers in registers BEFORE waiting on the upstream `commit`.
     uint8_t* const d_base = select_ptr32(
         view_idx,
         d0, d1, d2, d3, d4, d5, d6, d7,

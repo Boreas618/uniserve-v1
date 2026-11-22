@@ -149,8 +149,6 @@ pub struct CommitArgs {
     pub drawn: Operand,
     /// `[tokens]` i32: each token's parent among its row's ([`PrepareArgs::parents`]).
     pub parents: Operand,
-    /// `[tokens]` u32: each token's cache slot ([`PrepareArgs::slots`]).
-    pub slots: Operand,
     /// `[rows]` u32: each row's live state block; unlent for a model without an overwritten
     /// context.
     pub live_blocks: Lent,

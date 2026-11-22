@@ -59,8 +59,8 @@ fn batch_reading(
     row_pages: usize,
     history: Option<&nn::family::TokenHistory>,
 ) -> nn::TokenBatch {
-    // Every step is lent the input after each row's tokens, which a model that reads ahead of
-    // its positions embeds at a row's last one.
+    // Every step is lent the token after each token, which a context whose positions depend on
+    // the input after them embeds.
     record(&[], || {
         let batch = text::batch(
             decode,
@@ -81,7 +81,7 @@ fn batch_reading(
             PAGE_TOKENS * row_pages as u32,
         );
         Ok(nn::TokenBatch {
-            next_ids: Some(meta(rows, DType::U32)),
+            following: Some(meta(tokens, DType::U32)),
             ..batch
         })
     })

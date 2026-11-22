@@ -392,7 +392,6 @@ impl Kernel<Commit> for CommitTriton {
             &[Some(tokens)],
         )?;
         operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
-        operand("the cache slots", args.slots, DType::U32, &[Some(tokens)])?;
         // A step keeps a state block per token only with the rows' live blocks to copy into.
         let states = args.token_blocks.is_bound();
         if states && !args.live_blocks.is_bound() {

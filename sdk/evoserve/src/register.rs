@@ -87,9 +87,9 @@ impl Interface for dyn Architecture {
                 output(&architecture.next(model, &request))
             }
 
-            // forward(model, function, batch, [ids, parents, positions, offsets, logits, next,
-            // draws, sampling], contexts, requests) -> the outputs, whose tensors the base holds
-            // from here on.
+            // forward(model, function, batch, [ids, parents, positions, offsets, logits, draws,
+            // sampling, following], contexts, requests) -> the outputs, whose tensors the base
+            // holds from here on.
             3 => {
                 type Lent = (
                     u64,
@@ -106,9 +106,9 @@ impl Interface for dyn Architecture {
                     positions,
                     offsets,
                     logits,
-                    next,
                     draws,
                     sampling,
+                    following,
                 ] = inputs.map(Tensor::from_handle);
                 let contexts = contexts
                     .into_iter()
@@ -129,9 +129,9 @@ impl Interface for dyn Architecture {
                         positions: &positions,
                         offsets: &offsets,
                         logits: &logits,
-                        next: &next,
                         draws: &draws,
                         sampling: &sampling,
+                        following: &following,
                         requests: &requests,
                         contexts: &mut (),
                         function: &function,
@@ -244,9 +244,9 @@ impl<M: Model> Architecture for Typed<M> {
             positions: batch.positions,
             offsets: batch.offsets,
             logits: batch.logits,
-            next: batch.next,
             draws: batch.draws,
             sampling: batch.sampling,
+            following: batch.following,
             requests: batch.requests,
             contexts: &mut declared,
             function: batch.function,

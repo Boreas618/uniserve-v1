@@ -700,12 +700,13 @@ fn layout(
             )));
         }
         // Only the keys a prefix chains name inputs after a position: an entry of any other
-        // context that read ahead would be published under a key that does not cover them.
-        if context.ahead() > 0
+        // context that depends on the input after it would be published under a key that does
+        // not cover it.
+        if context.after_positions() > 0
             && (context.keyed_by_content() || !context.appends() || !paged.contains(name))
         {
             return Err(refused(format!(
-                "its context `{name}` reads inputs ahead of its positions, which only an \
+                "its context `{name}` depends on the input after its positions, which only an \
                  appended context of attention planes does"
             )));
         }
@@ -722,18 +723,22 @@ fn layout(
         } else if !context.appends() {
             ContextLayout::overwritten(name.clone(), bytes as u64, overwritten(name, context)?)
         } else if paged.contains(name) {
-            let ahead = u32::try_from(context.ahead()).map_err(|_| {
-                refused(format!(
-                    "its context `{name}` reads more inputs ahead than a u32 counts"
-                ))
-            })?;
+            let positions = |count: usize| {
+                u32::try_from(count).map_err(|_| {
+                    refused(format!(
+                        "its context `{name}` states more positions around a step than a u32 \
+                         counts"
+                    ))
+                })
+            };
             ContextLayout::appended_planes(
                 name.clone(),
                 (window, bytes as u64),
                 pages(name, context)?,
                 host::declared_fields(context),
             )
-            .reading_ahead(ahead)
+            .ahead(positions(context.ahead_positions())?)
+            .after(positions(context.after_positions())?)
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
             let row = width * dtype.size_in_bytes().unwrap_or(0);
@@ -964,11 +969,7 @@ impl PackageModel {
 
     /// Encodes an opaque content input payload directly into the model's declared content context
     /// field views by invoking `Model::forward("encode")`.
-    pub fn encode_content(
-        &self,
-        payload: &Tensor,
-        fields: &[(String, Tensor)],
-    ) -> nn::Result<()> {
+    pub fn encode_content(&self, payload: &Tensor, fields: &[(String, Tensor)]) -> nn::Result<()> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let (contexts, requests) = lock(&loaded.host).prepare_encode_content(
@@ -1131,8 +1132,8 @@ impl PackageModel {
                 Some(draws) => host.lend(handles, draws.clone(), Access::Read),
                 None => 0,
             };
-            let next = match &batch.next_ids {
-                Some(next) => host.lend(handles, next.clone(), Access::Read),
+            let following = match &batch.following {
+                Some(following) => host.lend(handles, following.clone(), Access::Read),
                 None => 0,
             };
             let inputs = [
@@ -1141,9 +1142,9 @@ impl PackageModel {
                 host.lend(handles, positions.clone(), Access::Read),
                 host.lend(handles, batch.query_offsets.clone(), Access::Read),
                 host.lend(handles, logits.clone(), Access::Read),
-                next,
                 draws,
                 host.lend(handles, parameters.clone(), Access::Read),
+                following,
             ];
 
             let mut first = 0;
@@ -1250,12 +1251,7 @@ impl PackageModel {
             // SAFETY: the batch, the contexts, the buffers and the sampling record outlive the call
             // below, after which the lending ends.
             unsafe {
-                host.lend_step(
-                    batch,
-                    (appended, exchange),
-                    (state, overwritten),
-                    record,
-                );
+                host.lend_step(batch, (appended, exchange), (state, overwritten), record);
             }
             host.lend_rows(kept);
             (inputs, contexts)
@@ -1359,7 +1355,11 @@ impl PackageModel {
         (pages, state, exchange): (&[Blocks], Option<&StateViews>, Option<&ExpertExchange>),
         sampling: Option<&Sampling>,
     ) -> nn::Result<StepOutput> {
-        self.call(function, (batch, inputs, (pages, exchange), state), sampling)
+        self.call(
+            function,
+            (batch, inputs, (pages, exchange), state),
+            sampling,
+        )
     }
 
     pub fn hidden(&self) -> u32 {

@@ -29,8 +29,8 @@ use crate::scheduler::GraphLimits;
 use crate::scheduler::{Ceilings, ceilings};
 
 /// The options the runners of a deployment of `config` take under `options`, a generation's
-/// graph options: the buckets of their sizes within the deployment's bounds, their candidates
-/// and their drafts.
+/// graph options: the buckets of their sizes within the deployment's bounds, laid out for the
+/// generation's drafts, their candidates and their drafts.
 ///
 /// # Errors
 ///

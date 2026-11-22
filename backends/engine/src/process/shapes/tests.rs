@@ -149,7 +149,12 @@ fn drafts_from_or_to_none_change_the_token_phases_a_group_serves() {
         under.scheduling.functions,
         vec![(GroupId(0), capacity.functions.clone())]
     );
-    assert!(capacity.buckets.iter().any(Shape::is_verify));
+    assert!(
+        capacity
+            .buckets
+            .iter()
+            .any(|shape| shape.mode.progress && shape.tokens > shape.rows)
+    );
 
     let decoding = under.under(
         &config,

@@ -415,7 +415,11 @@ impl Scheduler {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
-        let Some(function) = request.ready_functions(&self.groups).next().map(str::to_owned) else {
+        let Some(function) = request
+            .ready_functions(&self.groups)
+            .next()
+            .map(str::to_owned)
+        else {
             return;
         };
         self.schedule_call(id, &function, asked, step);
@@ -491,8 +495,7 @@ impl Scheduler {
 
         // The request's own state says whether it has such a call, and the consumer's window
         // whether its output fits.
-        if !request.ready(function, &self.groups)
-            || !request.has_event_room(function, &self.groups)
+        if !request.ready(function, &self.groups) || !request.has_event_room(function, &self.groups)
         {
             return false;
         }
@@ -722,8 +725,6 @@ impl Scheduler {
         let name: Cow<'static, str> = Cow::Owned(function.to_owned());
         let shape = if capacity.is_ingest(function) {
             Shape::step(name.clone(), StepMode::PREFILL_WRITE, 0, 0)
-        } else if capacity.is_verify(function) {
-            Shape::step(name.clone(), StepMode::VERIFY_GREEDY, 0, 0)
         } else if capacity.is_progress(function) {
             Shape::step(name.clone(), StepMode::DECODE_GREEDY, 0, 0)
         } else if capacity.is_encoder(function) {
@@ -1602,10 +1603,7 @@ impl Scheduler {
             .iter()
             .filter(|group| group.serves(function))
             .filter(|group| {
-                request
-                    .groups
-                    .values()
-                    .any(|&placed| placed == group.id())
+                request.groups.values().any(|&placed| placed == group.id())
                     || self.free_slots(group) > 0
             })
             .map(|group| group.id())

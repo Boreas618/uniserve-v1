@@ -114,7 +114,11 @@ impl Capacity {
     pub fn verify_function(&self) -> Option<&str> {
         self.buckets
             .iter()
-            .find(|shape| shape.mode.verifies && self.serves(shape.function.as_ref()))
+            .find(|shape| {
+                shape.mode.progress
+                    && shape.tokens > shape.rows
+                    && self.serves(shape.function.as_ref())
+            })
             .map(|shape| shape.function.as_ref())
     }
 
@@ -147,9 +151,9 @@ impl Capacity {
 
     /// Whether `function` is a speculative verification function on this group.
     pub fn is_verify(&self, function: &str) -> bool {
-        self.buckets
-            .iter()
-            .any(|shape| shape.function == function && shape.mode.verifies)
+        self.buckets.iter().any(|shape| {
+            shape.function == function && shape.mode.progress && shape.tokens > shape.rows
+        })
     }
 
     /// Whether `function` is an encoder function on this group.

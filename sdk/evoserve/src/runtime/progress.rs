@@ -331,8 +331,6 @@ pub struct CommitArgs<'a> {
     /// `[tokens]` I32: each token's parent among its row's tokens ([`PrepareArgs::parents`]): the
     /// tree a device row's standing tokens are checked against.
     pub parents: &'a Tensor,
-    /// `[tokens]` U32: each token's cache slot ([`PrepareArgs::slots`]).
-    pub slots: &'a Tensor,
     /// `[rows]` U32: each row's live state block; unbound for a model without an overwritten
     /// context.
     pub live_blocks: &'a Tensor,
@@ -385,7 +383,6 @@ impl Op for Commit {
             Arg::Read(arguments.positions),
             Arg::Read(arguments.drawn),
             Arg::Read(arguments.parents),
-            Arg::Read(arguments.slots),
             Arg::read_bound(arguments.live_blocks),
             Arg::read_bound(arguments.token_blocks),
             Arg::Write(arguments.lengths),
@@ -414,7 +411,6 @@ impl Op for Commit {
             positions,
             drawn,
             parents,
-            slots,
             live_blocks,
             token_blocks,
             lengths,
@@ -440,7 +436,6 @@ impl Op for Commit {
             positions: positions.read()?,
             drawn: drawn.read()?,
             parents: parents.read()?,
-            slots: slots.read()?,
             live_blocks: live_blocks.bound()?,
             token_blocks: token_blocks.bound()?,
             lengths: lengths.write()?,
@@ -757,7 +752,7 @@ mod tests {
 
     #[test]
     fn commit_lists_its_arguments_in_order_and_reads_each_back_into_its_field() {
-        let mut held = tensors::<23>();
+        let mut held = tensors::<22>();
         let [
             rows,
             sampled,
@@ -768,7 +763,6 @@ mod tests {
             positions,
             drawn,
             parents,
-            slots,
             live_blocks,
             token_blocks,
             lengths,
@@ -793,7 +787,6 @@ mod tests {
             positions,
             drawn,
             parents,
-            slots,
             live_blocks,
             token_blocks,
             lengths,
@@ -810,9 +803,9 @@ mod tests {
             vocabulary: 151_936,
         };
 
-        // The 12 tensors read, the 11 written, then the vocabulary.
+        // The 11 tensors read, the 11 written, then the vocabulary.
         let list = Commit::arguments(&mut arguments);
-        let runs = [Run::Read(12), Run::Write(11), Run::Integer(151_936)];
+        let runs = [Run::Read(11), Run::Write(11), Run::Integer(151_936)];
         assert_eq!(described(&list), expected(&runs));
 
         let read = Commit::from_arguments(list).unwrap();
@@ -826,7 +819,6 @@ mod tests {
             read.positions.handle(),
             read.drawn.handle(),
             read.parents.handle(),
-            read.slots.handle(),
             read.live_blocks.handle(),
             read.token_blocks.handle(),
             read.lengths.handle(),
@@ -849,7 +841,7 @@ mod tests {
     fn commit_carries_the_tensors_a_step_lends_none_of_as_unbound() {
         // A step of a model without an overwritten context whose function stated no commit
         // flags and no proposal.
-        let mut held = tensors::<18>();
+        let mut held = tensors::<17>();
         let [
             rows,
             sampled,
@@ -857,7 +849,6 @@ mod tests {
             positions,
             drawn,
             parents,
-            slots,
             lengths,
             future,
             future_parents,
@@ -888,7 +879,6 @@ mod tests {
             positions,
             drawn,
             parents,
-            slots,
             live_blocks,
             token_blocks,
             lengths,
@@ -912,7 +902,7 @@ mod tests {
             Run::Integer(0),
             Run::Integer(0),
             Run::Integer(0),
-            Run::Read(4),
+            Run::Read(3),
             Run::Integer(0),
             Run::Integer(0),
             Run::Write(11),
@@ -931,7 +921,7 @@ mod tests {
             (3, 4),
             "the bound tensors around them keep their places"
         );
-        assert_eq!(read.cache_into.handle(), 18);
+        assert_eq!(read.cache_into.handle(), 17);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! parts interleaved so that one part's collectives run while another part computes.
 //!
 //! A bucket states how many parts its steps are cut into (`Bucket::microbatches`, the runner's
-//! answer). Only a bucket whose rows lie at one stride is cut: a decode's or a verification's,
-//! whose row `r` holds tokens `r · span .. (r + 1) · span` (`nn::TokenBatch::span`). Its rows are
+//! answer). Only a bucket whose rows lie at one stride is cut: a progress bucket's, whose row `r`
+//! holds tokens `r · span .. (r + 1) · span` (`nn::TokenBatch::span`). Its rows are
 //! cut into consecutive runs ([`split`]), each part's batch is a view of the step's
 //! (`nn::TokenBatch::part`, `Sampling::part`, each attention group's page-table rows), and the
 //! parts' outputs are joined back in row order, so the forward around the model's step (the
@@ -100,7 +100,7 @@ impl StepRunner {
         }
         let rows = split(batch.rows() as u32, parts)?;
 
-        // A verification samples each token of its rows, a decode each row.
+        // A strided step samples each token of its rows, a step of stride one each row.
         let (ids, logits_rows, sampling) = step.inputs;
         let per_token = logits_rows.elem_count() == batch.tokens();
 
@@ -153,7 +153,8 @@ impl StepRunner {
 }
 
 /// The parts' outputs joined in row order: what the uncut step returns. An output the parts do
-/// not all return (a verification's commit, a proposal) is returned when every part returns it.
+/// not all return (a strided step's commit flags, a proposal) is returned when every part
+/// returns it.
 fn joined(parts: Vec<StepOutput>) -> Result<StepOutput> {
     let tokens = cat(parts.iter().map(|part| Some(&part.tokens)))?;
     let hidden = cat(parts.iter().map(|part| Some(&part.hidden)))?;

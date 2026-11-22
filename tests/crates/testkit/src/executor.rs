@@ -819,8 +819,9 @@ impl Executor for FakeExecutor {
 
 /// `batch` responded to by the fake's rule: a token call samples [`draw_token`] of its last row's
 /// draw ([`SAMPLED`] plus its place when the row has none), `end.token` from `end.position` on,
-/// and nothing when that row's logits are not wanted; it reports the keys that row sees as its
-/// extent and scores every prompt target its tokens name. A media call completes its denoising
+/// and nothing when that row's logits are not wanted; it reports as committed the tokens of a
+/// prompt chunk and the token a progress call chose, and scores every prompt target its tokens
+/// name. A media call completes its denoising
 /// step, opens its trajectory at the step its row states, and on the final muxing call (the one
 /// that hands no round) copies the artifact into a sealed memory file (`proto::MappedMedia`), as a
 /// worker's media host holds one. A case's own [`OutputFn`] starts from this to change some calls
@@ -846,15 +847,15 @@ fn sampled(batch: &Batch, index: usize, end: Option<EndOfText>) -> CallOutput {
     let columns = &batch.columns;
     let rows = &columns.rows;
     let row = sampling_row(batch, index);
-    let seen = rows
-        .seq_lens
-        .get(row)
-        .map_or(0, |seen| u32::try_from(*seen).unwrap_or(0));
-    let mut output = completed(Vec::new(), seen);
+    let mut output = completed(Vec::new(), 0);
 
-    // The prompt tokens the call's tokens score, in input order.
+    // The prompt tokens the call's tokens score, in input order; a prompt chunk commits its
+    // tokens.
     if let Some(call) = rows.calls.get(index) {
         let tokens = offset(rows, call.rows.start)..offset(rows, call.rows.end);
+        if !batch.shape.mode.progress {
+            output.committed = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+        }
         let targets = tokens.filter_map(|token| columns.targets.get(token).copied());
         let targets = targets.filter_map(|target| u32::try_from(target).ok());
         output.prompt_logprobs = targets.map(scored).collect();
@@ -870,6 +871,9 @@ fn sampled(batch: &Batch, index: usize, end: Option<EndOfText>) -> CallOutput {
     };
     output.tokens = vec![token];
     output.token_logprobs = vec![scored(token)];
+    if batch.shape.mode.progress {
+        output.committed = 1;
+    }
     output
 }
 
@@ -880,8 +884,6 @@ fn media(batch: &Batch, index: usize) -> CallOutput {
         return output;
     };
     match batch.function.as_ref() {
-        "denoise" => output.step_index = row.step + 1,
-        "latent_prepare" => output.step_index = row.step,
         "mux" if row.rounds == 0 => {
             let payload = format!("evoserve-fake-video request={}", row.request.0);
             match publish(payload.as_bytes()) {
@@ -894,20 +896,17 @@ fn media(batch: &Batch, index: usize) -> CallOutput {
     output
 }
 
-/// A call that completed with `tokens` and the extent `seen`.
-fn completed(tokens: Vec<u32>, seen: u32) -> CallOutput {
+/// A call that completed with `tokens`, committing `committed` positions.
+fn completed(tokens: Vec<u32>, committed: u32) -> CallOutput {
     CallOutput {
         status: CallStatus::Ok,
         error_code: None,
         error_message: None,
         tokens,
-        step_index: 0,
-        cache_computed_len: seen,
-        cache_visible_len: seen,
+        committed,
         token_logprobs: Vec::new(),
         prompt_logprobs: Vec::new(),
         media_output: None,
-        draft_token_ids: Vec::new(),
     }
 }
 
@@ -1161,7 +1160,7 @@ mod tests {
             position: 10,
         });
         assert_eq!(responded.calls[0].tokens, vec![drawn]);
-        assert_eq!(responded.calls[0].cache_visible_len, 10);
+        assert_eq!(responded.calls[0].committed, 1);
         assert_eq!(responded.calls[1].tokens, vec![EOS], "the text ends at 20");
 
         // A chunk whose logits are not wanted samples nothing.

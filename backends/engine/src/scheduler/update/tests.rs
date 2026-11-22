@@ -106,13 +106,10 @@ fn output(tokens: &[u32]) -> CallOutput {
         error_code: None,
         error_message: None,
         tokens: tokens.to_vec(),
-        step_index: 0,
-        cache_computed_len: 0,
-        cache_visible_len: 0,
+        committed: 0,
         token_logprobs: Vec::new(),
         prompt_logprobs: Vec::new(),
         media_output: None,
-        draft_token_ids: Vec::new(),
     }
 }
 
@@ -306,7 +303,7 @@ fn a_finished_requests_call_in_flight_is_dropped_and_then_its_blocks_are_given_u
 }
 
 /// A verification took its committed token and two drafts; the one draft it rejected was not
-/// computed, and its drafter's proposals are the next verification's.
+/// computed.
 #[test]
 fn a_verification_takes_back_the_drafts_it_rejected() {
     let (mut bench, outputs) = scheduler();
@@ -314,16 +311,11 @@ fn a_verification_takes_back_the_drafts_it_rejected() {
     schedule(&mut bench, "verify", 1, 3);
     assert_eq!(bench.scheduler.requests[&ID].num_computed_tokens, 6);
 
-    let call = CallOutput {
-        draft_token_ids: vec![11, 12],
-        ..output(&[5, 6])
-    };
-    apply(&mut bench, batch("verify", 3, 3), call);
+    apply(&mut bench, batch("verify", 3, 3), output(&[5, 6]));
 
     let request = &bench.scheduler.requests[&ID];
     assert_eq!(request.num_computed_tokens, 5);
     assert_eq!(request.token_ids, [1, 2, 3, 5, 6]);
-    assert_eq!(request.spec_token_ids, [11, 12]);
     assert_eq!(events(&outputs).len(), 2);
 }
 

@@ -6,7 +6,7 @@
 //   `chain_offsets`, `chain_queries`, AND precomputes all `drafts - 1` chained steps'
 //   rotary positions, visible KV lengths, and MTP KV write slots in one launch. The entry at a
 //   position embeds the token after it: the row's next input id inside its span, at its last
-//   position the input the base states after the span (`next`, the prompt's next token after a
+//   position the token the base states after it (`following`, the prompt's next token after a
 //   chunk that does not end the prompt) or else the token the step chose.
 // - `evoserve_mtp_pack_proposal`: packs up to 4 draft token vectors (`[rows] u32`) into
 //   `Proposal { tokens: [rows, drafts] u32, parents: [rows, drafts] i32 }` in one launch.
@@ -69,7 +69,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
     const uint32_t* __restrict__ writable,
     const uint32_t* __restrict__ chosen,
     const uint32_t* __restrict__ commit,
-    const uint32_t* __restrict__ next,
+    const uint32_t* __restrict__ following,
     uint32_t* __restrict__ next_ids,
     uint32_t* __restrict__ entry_slots,
     uint32_t* __restrict__ last_idx,
@@ -155,9 +155,10 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
       last_kv = is_real ? (kv_start + best) : 0;
     }
   } else {
-    // The token after the row's span: the input the base states (a prompt's next token after
-    // a chunk that does not end the prompt), else the one the step chose for the row.
-    const uint32_t row_next = next[row];
+    // The token after the row's span: the one the base states after its last token (a
+    // prompt's next token after a chunk that does not end the prompt), else the one the step
+    // chose for the row.
+    const uint32_t row_next = (count > 0) ? following[start + count - 1] : kNoSlot;
     uint32_t row_after = (row_next != kNoSlot) ? row_next : chosen[row];
     if (row_after > vocab_cap) {
       row_after = vocab_cap;

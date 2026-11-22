@@ -461,7 +461,7 @@ mod tests {
                 function: Cow::Borrowed(function),
                 mode: match function {
                     "prefill" => crate::batch::StepMode::PREFILL_GREEDY,
-                    "verify" => crate::batch::StepMode::VERIFY_GREEDY,
+                    "verify" => crate::batch::StepMode::DECODE_GREEDY,
                     _ => crate::batch::StepMode::DECODE_GREEDY,
                 },
                 rows: calls.len() as u32,
@@ -481,13 +481,10 @@ mod tests {
             error_code,
             error_message: None,
             tokens: tokens.to_vec(),
-            step_index: 0,
-            cache_computed_len: 0,
-            cache_visible_len: 0,
+            committed: 0,
             token_logprobs: Vec::new(),
             prompt_logprobs: Vec::new(),
             media_output: None,
-            draft_token_ids: Vec::new(),
         }
     }
 

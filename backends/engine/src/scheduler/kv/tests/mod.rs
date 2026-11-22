@@ -394,8 +394,8 @@ fn keys_chain_the_prompt_under_the_seed_and_the_isolation_key() {
 /// every other class and not the drafter's, and a block whose next token the request does not
 /// hold yet is neither keyed nor published.
 #[test]
-fn a_block_that_reads_ahead_is_keyed_and_published_with_the_token_after_it() {
-    let drafter = (ContextPolicy::append().reading_ahead(1), 4);
+fn a_block_whose_entries_depend_on_the_token_after_it_is_keyed_and_published_with_it() {
+    let drafter = (ContextPolicy::append().after(1), 4);
     let mut session = serving(&[full(4), drafter], KvCacheConfig::default());
     let id = session.request(1, (1..=8).collect());
     let parted = session.request(2, [1, 2, 3, 4, 50, 6, 7, 8].into());
@@ -1067,7 +1067,10 @@ fn install_victims_chunks_large_warm_cache_within_schedule_fuel() {
         })
         .collect();
     session.list(&listed);
-    session.pool.register(1).store(count as u64, Ordering::Release);
+    session
+        .pool
+        .register(1)
+        .store(count as u64, Ordering::Release);
 
     // Trigger whole-region installation via a smaller bound (matching shrink/excess on switch).
     session.scheduler.kv.resized(0, 1);

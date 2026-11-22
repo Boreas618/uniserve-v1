@@ -1,14 +1,13 @@
 //! Host-side batch column encoders and row packers.
 //!
 //! Pure host functions that pack request sampling parameters, counter-based Philox uniform draws,
-//! logit adjustment flags/ban masks, per-slot initial count/bias rows, device commit tables, and
-//! scored logprob outputs. Device token selection (`sample`) and draft acceptance (`accept`) are
-//! operators registered in the package registry (`packages/builtin-kernels`, `packages/mock`,
-//! `packages/accept`), never a hardcoded engine sampler.
+//! logit adjustment flags/ban masks, per-slot initial count/bias rows, and scored logprob
+//! outputs. Device token selection (`sample`) and acceptance (`accept`) are operators registered
+//! in the package registry (`packages/builtin-kernels`, `packages/mock`, `packages/accept`), never
+//! a hardcoded engine sampler.
 
 use nn::NO_SLOT;
 use evoserve::sampling::ban_words;
-use evoserve::sampling::commit::{COMMIT_FIELDS, column};
 use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
 
 use crate::error::{Error, Result};
@@ -149,48 +148,6 @@ pub(crate) fn write_adjustments(
         }
     }
     Ok(masks)
-}
-
-/// Packs a `[COMMIT_FIELDS, rows]` I64 batch commit table into `[COMMIT_FIELDS, capacity]` I32,
-/// filling trailing padding rows with inert `-1` slot/task entries.
-///
-/// # Errors
-///
-/// [`Error::Invariant`] on malformed dimensions; [`Error::Invalid`] for values outside `i32`.
-pub(crate) fn commit_table(commit: &[i64], rows: usize, capacity: usize) -> Result<Vec<i32>> {
-    if commit.len() != COMMIT_FIELDS * rows || rows > capacity {
-        return Err(Error::Invariant(format!(
-            "a commit table of {} values for {COMMIT_FIELDS} fields of {rows} rows in a table \
-             of {capacity}",
-            commit.len()
-        )));
-    }
-
-    let mut table = vec![0_i32; COMMIT_FIELDS * capacity];
-    for row in rows..capacity {
-        table[column::SLOT * capacity + row] = -1;
-        table[column::TASK * capacity + row] = -1;
-    }
-    for field in 0..COMMIT_FIELDS {
-        for row in 0..rows {
-            let value = commit[field * rows + row];
-            table[field * capacity + row] = i32::try_from(value).map_err(|_| {
-                Error::Invalid(format!("a commit table value {value} does not fit i32"))
-            })?;
-        }
-    }
-    Ok(table)
-}
-
-/// Returns an inert `[COMMIT_FIELDS, rows]` I64 commit table (slot and task `-1`, all other fields
-/// zero) for warmup/rehearsal graph captures.
-pub(crate) fn inert_commit(rows: usize) -> Vec<i64> {
-    let mut table = vec![0_i64; COMMIT_FIELDS * rows];
-    for row in 0..rows {
-        table[column::SLOT * rows + row] = -1;
-        table[column::TASK * rows + row] = -1;
-    }
-    table
 }
 
 /// Assembles one scored token's logprob entries: the chosen token followed by ranked top

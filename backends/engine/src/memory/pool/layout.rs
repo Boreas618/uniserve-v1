@@ -637,8 +637,8 @@ impl CacheLayout {
     }
 
     /// Adds a secondary appended attention-plane context (such as an embedded MTP or DSpark KV
-    /// context) to the pool before the state group, whose entries also depend on the `ahead`
-    /// inputs after their position (`ContextPolicy::ahead`).
+    /// context) to the pool before the state group, whose entries also depend on the `after`
+    /// input positions after their own (`ContextPolicy::after`).
     ///
     /// When `layers < self.columns`, each layer spans `span = span_of(self.columns, layers)`
     /// columns of a unit so a single unit stores `first.block_size * span` logical positions
@@ -650,7 +650,7 @@ impl CacheLayout {
         layers: u32,
         kv_heads: u32,
         head_dim: u32,
-        ahead: u32,
+        after: u32,
     ) -> Result<Self> {
         let first = self
             .groups
@@ -679,7 +679,7 @@ impl CacheLayout {
             .max()
             .map_or(0, |id| id + 1);
         let added = GroupLayout {
-            policy: ContextPolicy::append().reading_ahead(ahead),
+            policy: ContextPolicy::append().after(after),
             block_size: first.block_size * span,
             units_per_page: 1,
             layers: (0..layers).map(|layer| format!("{name}.{layer}")).collect(),

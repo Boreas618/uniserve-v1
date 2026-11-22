@@ -131,13 +131,10 @@ fn sampled(token: u64) -> CallOutput {
         error_code: None,
         error_message: None,
         tokens: vec![token as u32],
-        step_index: 1,
-        cache_computed_len: 1,
-        cache_visible_len: 1,
+        committed: 1,
         token_logprobs: Vec::new(),
         prompt_logprobs: Vec::new(),
         media_output: None,
-        draft_token_ids: Vec::new(),
     }
 }
 
