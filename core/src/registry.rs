@@ -874,7 +874,9 @@ impl<I> Registry<I> {
         (pi, false)
     }
 
-    proof fn lemma_register_new_iface(
+    /// Inserting the new interface `iface_b` with its one path at sorted index `ii` keeps the
+    /// registry well formed.
+    proof fn lemma_register_new_iface_wf(
         pre: &Registry<I>,
         post: &Registry<I>,
         ii: int,
@@ -897,10 +899,6 @@ impl<I> Registry<I> {
             post.table@[ii].paths@[0].stack@ =~= Seq::empty().push(imp),
         ensures
             post.wf(),
-            post.view_interface(iface_b) =~= Map::empty().insert(key_b, Seq::empty().push(imp)),
-            pre.view_interface(iface_b) =~= Map::empty(),
-            forall|other: SpecPath| !(other =~= iface_b) ==>
-                post.view_interface(other) =~= pre.view_interface(other),
     {
         assert(Self::paths_wf(post.table@[ii].paths@));
         assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
@@ -930,6 +928,44 @@ impl<I> Registry<I> {
             }
         };
         assert(post.wf());
+    }
+
+    /// Inserting the new interface `iface_b` with its one path at sorted index `ii` gives it the
+    /// one-path table and leaves every other interface's table unchanged.
+    ///
+    /// `wf` of both registries is hidden: [`Self::lemma_view_interface_at`] supplies the tables
+    /// at the indices named below, and the order of `pre` is revealed only to place `iface_b`
+    /// below the entries after `ii`. Unfolded, the quadratic order quantifiers of both tables
+    /// and of every path list instantiate against every table term of the query.
+    proof fn lemma_register_new_iface_view(
+        pre: &Registry<I>,
+        post: &Registry<I>,
+        ii: int,
+        iface_b: SpecPath,
+        key_b: SpecPath,
+        imp: I,
+    )
+        requires
+            pre.wf(),
+            0 <= ii <= pre.table@.len(),
+            forall|k: int| 0 <= k < ii ==> bytes_lt_spec((#[trigger] pre.table@[k]).iface_bytes(), iface_b),
+            ii < pre.table@.len() ==> bytes_lt_spec(iface_b, pre.table@[ii].iface_bytes()),
+            post.sealed == pre.sealed,
+            post.table@.len() == pre.table@.len() + 1,
+            forall|k: int| 0 <= k < ii ==> post.table@[k] == pre.table@[k],
+            forall|k: int| ii < k < post.table@.len() ==> post.table@[k] == pre.table@[k - 1],
+            post.table@[ii].iface_bytes() =~= iface_b,
+            post.table@[ii].paths@.len() == 1,
+            post.table@[ii].paths@[0].path_bytes() =~= key_b,
+            post.table@[ii].paths@[0].stack@ =~= Seq::empty().push(imp),
+            post.wf(),
+        ensures
+            post.view_interface(iface_b) =~= Map::empty().insert(key_b, Seq::empty().push(imp)),
+            pre.view_interface(iface_b) =~= Map::empty(),
+            forall|other: SpecPath| !(other =~= iface_b) ==>
+                post.view_interface(other) =~= pre.view_interface(other),
+    {
+        hide(Registry::wf);
         post.lemma_view_interface_at(ii);
         assert forall|k: int| 0 <= k < pre.table@.len() implies
             !(pre.table@[k].iface_bytes() =~= iface_b)
@@ -940,6 +976,9 @@ impl<I> Registry<I> {
             } else if k == ii {
                 lemma_bytes_cmp_total_order(iface_b, pre.table@[k].iface_bytes(), pre.table@[k].iface_bytes());
             } else {
+                assert(bytes_lt_spec(pre.table@[ii].iface_bytes(), pre.table@[k].iface_bytes())) by {
+                    reveal(Registry::wf);
+                };
                 lemma_bytes_cmp_total_order(
                     iface_b,
                     pre.table@[ii].iface_bytes(),
@@ -1374,7 +1413,15 @@ impl<I> Registry<I> {
                 },
             );
             proof {
-                Self::lemma_register_new_iface(
+                Self::lemma_register_new_iface_wf(
+                    old(self),
+                    self,
+                    ii as int,
+                    iface_bytes@,
+                    key_bytes@,
+                    implementation,
+                );
+                Self::lemma_register_new_iface_view(
                     old(self),
                     self,
                     ii as int,
@@ -1727,23 +1774,32 @@ impl<I> Registry<I> {
                     post.view_interface(other) =~= pre.view_interface(other)
             }),
     {
-        assert forall|a: int, b: int| 0 <= a < b < post.table@[ii].paths@.len() implies
-            bytes_lt_spec(
-                (#[trigger] post.table@[ii].paths@[a]).path_bytes(),
-                (#[trigger] post.table@[ii].paths@[b]).path_bytes(),
-            )
-        by {
-            assert(post.table@[ii].paths@[a].path_bytes() == pre.table@[ii].paths@[a].path_bytes());
-            assert(post.table@[ii].paths@[b].path_bytes() == pre.table@[ii].paths@[b].path_bytes());
+        // `wf` and `paths_wf` are revealed only to prove `post.wf()`; the interface tables come
+        // from `lemma_view_interface_at` and `lemma_other_ifaces_same_slot`. Unfolded in the
+        // whole query, the quadratic order quantifiers of the interface table and of every path
+        // list instantiate against every table term of the query.
+        hide(Registry::wf);
+        hide(Registry::paths_wf);
+        assert(post.wf()) by {
+            reveal(Registry::wf);
+            reveal(Registry::paths_wf);
+            assert forall|a: int, b: int| 0 <= a < b < post.table@[ii].paths@.len() implies
+                bytes_lt_spec(
+                    (#[trigger] post.table@[ii].paths@[a]).path_bytes(),
+                    (#[trigger] post.table@[ii].paths@[b]).path_bytes(),
+                )
+            by {
+                assert(post.table@[ii].paths@[a].path_bytes() == pre.table@[ii].paths@[a].path_bytes());
+                assert(post.table@[ii].paths@[b].path_bytes() == pre.table@[ii].paths@[b].path_bytes());
+            };
+            assert(Self::paths_wf(post.table@[ii].paths@));
+            assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
+                bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
+            by {
+                assert(post.table@[a].iface_bytes() == pre.table@[a].iface_bytes());
+                assert(post.table@[b].iface_bytes() == pre.table@[b].iface_bytes());
+            };
         };
-        assert(Self::paths_wf(post.table@[ii].paths@));
-        assert forall|a: int, b: int| 0 <= a < b < post.table@.len() implies
-            bytes_lt_spec((#[trigger] post.table@[a]).iface_bytes(), (#[trigger] post.table@[b]).iface_bytes())
-        by {
-            assert(post.table@[a].iface_bytes() == pre.table@[a].iface_bytes());
-            assert(post.table@[b].iface_bytes() == pre.table@[b].iface_bytes());
-        };
-        assert(post.wf());
         pre.lemma_view_interface_at(ii);
         post.lemma_view_interface_at(ii);
         let iface_b = pre.table@[ii].iface_bytes();
@@ -1751,25 +1807,7 @@ impl<I> Registry<I> {
         let old_t = pre.view_interface(iface_b);
         let new_t = post.view_interface(iface_b);
         assert(new_t =~= old_t.insert(best_b, spec_pop_top(old_t[best_b])));
-        assert forall|other: SpecPath| !(other =~= iface_b) implies
-            post.view_interface(other) =~= pre.view_interface(other)
-        by {
-            if exists|k: int| 0 <= k < pre.table@.len() && pre.table@[k].iface_bytes() =~= other {
-                let k = choose|k: int| 0 <= k < pre.table@.len() && pre.table@[k].iface_bytes() =~= other;
-                assert(k != ii);
-                pre.lemma_view_interface_at(k);
-                post.lemma_view_interface_at(k);
-                assert(post.table@[k] == pre.table@[k]);
-            } else {
-                assert forall|k: int| 0 <= k < post.table@.len() implies
-                    !(post.table@[k].iface_bytes() =~= other)
-                by {
-                    if k != ii {
-                        assert(post.table@[k] == pre.table@[k]);
-                    }
-                };
-            }
-        };
+        Self::lemma_other_ifaces_same_slot(pre, post, ii);
     }
 
     proof fn lemma_unregister_remove_path_wf(
@@ -1840,6 +1878,13 @@ impl<I> Registry<I> {
                     post.view_interface(other) =~= pre.view_interface(other)
             }),
     {
+        // `post.wf()` comes from `lemma_unregister_remove_path_wf` and the interface tables from
+        // `lemma_view_interface_at`, so `wf` and `paths_wf` stay hidden except to take the
+        // edited path list's `paths_wf`. Unfolded in the whole query, the quadratic order
+        // quantifiers of the interface table and of every path list instantiate against every
+        // table term of the query.
+        hide(Registry::wf);
+        hide(Registry::paths_wf);
         Self::lemma_unregister_remove_path_wf(pre, post, ii, pi);
         let old_ps = pre.table@[ii].paths@;
         let new_ps = post.table@[ii].paths@;
@@ -1849,6 +1894,9 @@ impl<I> Registry<I> {
         let best_b = old_ps[pi].path_bytes();
         let old_t = pre.view_interface(iface_b);
         let new_t = post.view_interface(iface_b);
+        assert(Self::paths_wf(old_ps)) by {
+            reveal(Registry::wf);
+        };
         Self::lemma_paths_distinct(old_ps);
         assert(!new_t.dom().contains(best_b)) by {
             if new_t.dom().contains(best_b) {
