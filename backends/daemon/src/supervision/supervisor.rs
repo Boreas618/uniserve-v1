@@ -3,22 +3,35 @@
 //! A node's processes are engines: a spawn (`Spawn`) carries an engine's launch, and the node runs
 //! it as the `engine` command of the daemon's own image (`proto::ENGINE_COMMAND`), with the launch
 //! inherited and its lifeline, so every engine a daemon starts is of the daemon's build. Each
-//! becomes a child of the daemon's service thread and leads a process group of its own, so the
-//! Storage Server's shoot-down of a previous writer ends the processes it started and never the
-//! daemon. The daemon reaps each child and reports its exit
-//! to the asker of its launch. A process writes its own log, to the standard error it inherits
-//! from the daemon; how it ended travels as its exit status, a failure it observed as its report
-//! on the process interface, and the error it ended with as its exit reason: every process
-//! inherits an exit reason file of its own (`service::exit_reason`), which the daemon reads when
-//! it reaps the process and carries in its exit report, so a process that fails before it can
-//! report anything (an engine that cannot read its launch) still says why.
+//! becomes a child of the daemon's service thread and leads a session (and so a process group) of
+//! its own: the Storage Server's shoot-down of a previous writer ends the processes it started and
+//! never the daemon, and every process the engine starts, a compile job leading a group of its own
+//! among them, stays in the engine's session. The daemon reports each exit to the asker of its
+//! launch. A process writes its own log, to the standard error it inherits from the daemon; how it
+//! ended travels as its exit status, a failure it observed as its report on the process interface,
+//! and the error it ended with as its exit reason: every process inherits an exit reason file of
+//! its own (`service::exit_reason`), which the daemon reads when it reaps the process and carries
+//! in its exit report, so a process that fails before it can report anything (an engine that
+//! cannot read its launch) still says why.
+//!
+//! The session is the unit a process ends as. A process ends when the daemon stops it, when the
+//! connection that asked for it closes, or by itself; in every case the daemon reports its exit
+//! only once nothing of its session remains: it sends the session's groups `SIGTERM`, then
+//! `SIGKILL` after [`TERMINATE_GRACE`] or as soon as the engine itself exited, and reaps the
+//! engine, whose unreaped process keeps its id (and with it the session's) from being reused, only
+//! once no other process of the session is left. None of this blocks: the service thread observes
+//! the engine's exit through its pidfd and looks at its session again every [`ENDING_POLL`]. A
+//! stop is replied to once every process it ended was reaped, naming each (`Stopped::exited`), or
+//! after [`STOP_BOUND`] with the ones still alive named in its error: a process in uninterruptible
+//! sleep (a GPU driver hang) stays supervised and unreported, and its exit is reported whenever it
+//! comes.
 //!
 //! A process ends with its daemon through its lifeline: a pipe whose write
 //! end the daemon holds and whose read end every process inherits, at the
 //! descriptor the last option of its command line names
 //! (`proto::LIFELINE_OPTION`). The engine exits once it reads the pipe's end,
 //! which the kernel delivers when the last write end closed, however the
-//! daemon ended. An exec hands the processes,
+//! daemon ended. An exec hands the processes, those ending among them,
 //! and the write end with them, to the daemon's next image
 //! (`Supervisor::hand_over`), which supervises them from then on through
 //! their pidfds (`Supervisor::adopt`): the pipe stays open across it, so no
@@ -53,6 +66,21 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
+use std::time::{Duration, Instant};
+
+/// How long the processes of an ending session have after `SIGTERM` to end in order (an engine
+/// closes its workers and destroys its NCCL communicators, releasing `/dev/shm/nccl-*` segments)
+/// before the session is sent `SIGKILL`.
+pub(crate) const TERMINATE_GRACE: Duration = Duration::from_secs(10);
+
+/// How long a stop waits for the processes it ended before it is replied to without them: past
+/// the grace, `SIGKILL` has gone to their sessions, so a process still there is one the kernel
+/// cannot end now (uninterruptible sleep).
+pub(crate) const STOP_BOUND: Duration = Duration::from_secs(30);
+
+/// How often the service looks again at a session that is ending: an engine's exit wakes the
+/// service through its pidfd, while the rest of its session is found gone by looking.
+pub(crate) const ENDING_POLL: Duration = Duration::from_millis(50);
 
 /// Whom a request of the process interface is served for (`proto::process::Owner`): the engine
 /// of a number, which owns the processes it starts and claims as itself, or the deployment's head
@@ -128,7 +156,7 @@ impl Asker {
 /// the socket shares the deployment's head as owner, and two of them may name one group and rank,
 /// as two engines do during an epoch change. Its exit report goes to that asker, and it ends with
 /// that asker's connection.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct Key {
     owner: Owner,
     asker: Asker,
@@ -181,15 +209,50 @@ pub(crate) struct Supervisor {
     image: PathBuf,
     /// The pipe every process inherits the read end of.
     lifeline: Lifeline,
+    /// The processes that run, none of which the daemon is ending or saw exit.
     children: HashMap<Key, Child>,
+    /// The processes the daemon is ending or saw exit, until nothing of their sessions remains:
+    /// each is reported then ([`Supervisor::exits`]).
+    ending: Vec<Ending>,
+    /// The stops not replied to yet, each until every process it ended was reaped or
+    /// [`STOP_BOUND`] passed.
+    stopping: Vec<Stopping>,
+    /// The replies of the stops that ended, each with the asker of the stop, which
+    /// [`Supervisor::stopped`] hands the service.
+    stopped: Vec<(Asker, proto::process::Reply)>,
     reservations: HashMap<u64, Reservation>,
     next_reservation: u64,
-    /// The exits of the processes a stop ended, each with the asker of the stop, which
-    /// [`Supervisor::exits`] reports with the next exits it reaps: to the updater, which keeps a
-    /// previous epoch's weights on that exit, and to the leader that stopped a process of
-    /// another node. The asker of the process's launch is not told: it reads an exit as its
-    /// engine's unexpected end, and the stop's reply already ended what it asked for.
-    stopped: Vec<(Asker, Exit)>,
+}
+
+/// A process the daemon is ending, or one it saw exit, while its session is not empty.
+struct Ending {
+    key: Key,
+    child: Child,
+    /// Whom its exit is reported to: the asker of the stop that ended it, else the asker of its
+    /// launch.
+    report: Asker,
+    /// What its exit report states as the reason of its end: the daemon's (empty for a stop,
+    /// whose end is the stop's, whatever the process stated), or `None` for the reason the
+    /// process stated itself.
+    reason: Option<String>,
+    /// When `SIGTERM` went to its session; `None` for a process that exited by itself or was
+    /// handed over ending, whose session is sent `SIGKILL` at once.
+    terminated: Option<Instant>,
+    /// Whether `SIGKILL` went to its session.
+    killed: bool,
+    /// Whether the process itself exited (its pidfd turned readable); it is reaped once the rest
+    /// of its session is gone.
+    exited: bool,
+}
+
+/// A stop not replied to yet: its asker and request, the processes it ended that were not reaped
+/// yet, the launch generations of those that were, and when it is replied to regardless.
+struct Stopping {
+    asker: Asker,
+    request: u64,
+    keys: Vec<Key>,
+    exited: Vec<u64>,
+    deadline: Instant,
 }
 
 /// A daemon's lifeline: both ends of the pipe, close-on-exec in the
@@ -234,9 +297,11 @@ impl Supervisor {
             image,
             lifeline: Lifeline::new()?,
             children: HashMap::new(),
+            ending: Vec::new(),
+            stopping: Vec::new(),
+            stopped: Vec::new(),
             reservations: HashMap::new(),
             next_reservation: 1,
-            stopped: Vec::new(),
         })
     }
 
@@ -322,11 +387,11 @@ impl Supervisor {
         ::service::exit_reason::inherit(&mut command, &reason);
         command.args(::service::logging::arguments());
         inherit_lifeline(&mut command, &self.lifeline.read);
-        // A worker leads a process group of its own, with every process it
-        // starts: the Storage Server shoots down a previous writer by its
-        // group, which ends the children that may have inherited its device
-        // descriptors, and never the daemon.
-        command.process_group(0);
+        // A worker leads a session, and so a process group, of its own, with every process it
+        // starts: the Storage Server shoots down a previous writer by its group, which ends the
+        // children that may have inherited its device descriptors, and never the daemon; and the
+        // daemon ends the worker as its session, which holds the groups its compile jobs lead.
+        lead_session(&mut command);
         for reservation in &spawn.inherit {
             if let Some(held) = self.reservations.remove(reservation) {
                 inherit_listener(&mut command, held.listener);
@@ -337,10 +402,19 @@ impl Supervisor {
             .map_err(|error| format!("spawning {}: {error}", self.image.display()))?;
         let pid = child.id();
         tracing::info!(group = %spawn.group, rank = spawn.rank, generation = spawn.generation, pid, "started a process");
-        if let Some(mut previous) = self.children.insert(key, child) {
-            // A spawn repeated for one launch replaces its process.
-            let _ = previous.kill();
-            let _ = previous.wait();
+        if let Some(previous) = self.children.insert(key.clone(), child) {
+            // A spawn repeated for one launch replaces its process, whose session is killed and
+            // whose exit is reported once nothing of it remains.
+            signal_session(previous.id(), libc::SIGKILL);
+            self.ending.push(Ending {
+                key,
+                child: previous,
+                report: asker,
+                reason: Some("a repeated spawn of its launch replaced it".to_owned()),
+                terminated: None,
+                killed: true,
+                exited: false,
+            });
         }
         Ok(pid)
     }
@@ -397,43 +471,63 @@ impl Supervisor {
     }
 
     /// Stops every process of `owner`'s `group`, of launch generation `generation` when one is
-    /// named, and reports each exit to `asker`, the asker of the stop, with the next
-    /// [`Supervisor::exits`]; a stop of the whole group also closes its reservations, ahead of
-    /// its next launch.
+    /// named, as request `request` of `asker` asked: each process's session is sent `SIGTERM`,
+    /// and `SIGKILL` once [`TERMINATE_GRACE`] passed, and the stop is replied to
+    /// ([`Supervisor::stopped`]) once every one of them was reaped, or after [`STOP_BOUND`]; each
+    /// exit is reported to `asker` with the next [`Supervisor::exits`]. A stop of the whole group
+    /// also closes its reservations, ahead of its next launch.
     pub(crate) fn stop(
         &mut self,
         owner: Owner,
         asker: Asker,
-        group: &str,
-        generation: Option<u64>,
+        (group, generation): (&str, Option<u64>),
+        request: u64,
     ) {
-        let stopped: Vec<Key> = self
+        let matches = |key: &Key| {
+            key.owner == owner
+                && key.group == group
+                && generation.is_none_or(|generation| key.generation == generation)
+        };
+        let now = Instant::now();
+        let mut keys: Vec<Key> = self
             .children
             .keys()
-            .filter(|key| {
-                key.owner == owner
-                    && key.group == group
-                    && generation.is_none_or(|generation| key.generation == generation)
-            })
+            .filter(|key| matches(key))
             .cloned()
             .collect();
-        let ended = self.terminate(stopped);
-        let host = self.host.clone();
-        // A stopped process's end is the stop's, whatever it stated before.
-        self.stopped.extend(ended.into_iter().map(|(key, status)| {
-            let (_, exit) = key.exit(&host, status, String::new());
-            (asker, exit)
-        }));
-        // A group's reservations serve every launch of it; they end with the
-        // group.
+        for key in &keys {
+            if let Some(child) = self.children.remove(key) {
+                // A stopped process's end is the stop's, whatever it states.
+                self.end(key.clone(), child, asker, Some(String::new()), now);
+            }
+        }
+        // A process that was ending already ends with this stop too: its reaping replies to it.
+        let already: Vec<Key> = self
+            .ending
+            .iter()
+            .filter(|ending| matches(&ending.key) && !keys.contains(&ending.key))
+            .map(|ending| ending.key.clone())
+            .collect();
+        keys.extend(already);
+        self.stopping.push(Stopping {
+            asker,
+            request,
+            keys,
+            exited: Vec::new(),
+            deadline: now + STOP_BOUND,
+        });
+        // A group's reservations serve every launch of it; they end with the group.
         if generation.is_none() {
             self.reservations
                 .retain(|_, held| held.owner != owner || held.group != group);
         }
+        self.settle_stops(now);
     }
 
     /// Ends what a connection that closed leaves: every process it asked for, and, when it was
-    /// `engine`'s process link, every process and reservation that engine owns.
+    /// `engine`'s process link, every process and reservation that engine owns. Each exit is
+    /// reported, with the next [`Supervisor::exits`], to the asker of its launch: the updater
+    /// reads every exit the node reports.
     pub(crate) fn release(&mut self, connection: u64, engine: Option<u64>) {
         let owner = engine.map(Owner::Engine);
         let ended: Vec<Key> = self
@@ -442,141 +536,306 @@ impl Supervisor {
             .filter(|key| key.asker == Asker::Connection(connection) || Some(key.owner) == owner)
             .cloned()
             .collect();
-        // Their asker or their owner is gone, and with it whoever would read their exits.
-        let _ = self.terminate(ended);
+        let now = Instant::now();
+        for key in ended {
+            if let Some(child) = self.children.remove(&key) {
+                let reason = if Some(key.owner) == owner {
+                    "the process link of the engine that owns it closed"
+                } else {
+                    "the connection that asked for its launch closed"
+                };
+                let asker = key.asker;
+                self.end(key, child, asker, Some(reason.to_owned()), now);
+            }
+        }
         if let Some(owner) = owner {
             self.reservations.retain(|_, held| held.owner != owner);
         }
     }
 
-    /// Ends every process this daemon supervises.
+    /// Ends every process this daemon supervises, as the daemon ends: each session is sent
+    /// `SIGTERM`, then `SIGKILL` after [`TERMINATE_GRACE`], and this returns once every process
+    /// was reaped, or after [`STOP_BOUND`] with the ones the kernel cannot end left behind. It
+    /// reports nothing: no one reads the exits.
     pub(crate) fn terminate_all(&mut self) {
+        let now = Instant::now();
         let all: Vec<Key> = self.children.keys().cloned().collect();
-        // The daemon ends with them: no one reads their exits.
-        let _ = self.terminate(all);
+        for key in all {
+            if let Some(child) = self.children.remove(&key) {
+                let asker = key.asker;
+                self.end(key, child, asker, Some(String::new()), now);
+            }
+        }
         self.reservations.clear();
+        let deadline = now + STOP_BOUND;
+        while !self.ending.is_empty() && Instant::now() < deadline {
+            let _ = self.exits();
+            if !self.ending.is_empty() {
+                std::thread::sleep(ENDING_POLL);
+            }
+        }
+        if !self.ending.is_empty() {
+            tracing::warn!(
+                processes = self.ending.len(),
+                "processes did not end within the bound as their daemon ended"
+            );
+        }
     }
 
-    /// Returns, with the asker of its launch, every child that exited since the last call, which
-    /// is supervised no longer. A child whose status cannot be read is reported as exited.
+    /// Starts ending `child`, the process of `key`, at `now`: its session is sent `SIGTERM`, and
+    /// its exit is reported to `report` with `reason` ([`Ending::reason`]).
+    fn end(&mut self, key: Key, child: Child, report: Asker, reason: Option<String>, now: Instant) {
+        signal_session(child.id(), libc::SIGTERM);
+        self.ending.push(Ending {
+            key,
+            child,
+            report,
+            reason,
+            terminated: Some(now),
+            killed: false,
+            exited: false,
+        });
+    }
+
+    /// Returns, with the asker each goes to, the exit of every process that ended since the last
+    /// call and of whose session nothing remains, which is supervised no longer; advances the
+    /// sessions that are ending meanwhile and settles the stops they end. Never blocks.
     pub(crate) fn exits(&mut self) -> Vec<(Asker, Exit)> {
-        let mut exited = Vec::new();
-        for (key, child) in &mut self.children {
-            let (status, success) = match child.try_wait() {
-                Ok(Some(status)) => (status.to_string(), status.success()),
-                Ok(None) => continue,
-                Err(error) => (format!("exit status unreadable: {error}"), false),
-            };
-            // The process has exited, so its exit reason is final.
-            exited.push((key.clone(), status, success, child.reason()));
+        let now = Instant::now();
+        // A process that exited by itself ends its session with it: whatever it started is killed.
+        let exited: Vec<Key> = self
+            .children
+            .iter_mut()
+            .filter_map(|(key, child)| child_exited(child, key).then(|| key.clone()))
+            .collect();
+        for key in exited {
+            if let Some(child) = self.children.remove(&key) {
+                signal_session(child.id(), libc::SIGKILL);
+                let asker = key.asker;
+                self.ending.push(Ending {
+                    key,
+                    child,
+                    report: asker,
+                    reason: None,
+                    terminated: None,
+                    killed: true,
+                    exited: true,
+                });
+            }
         }
-        let mut reported = std::mem::take(&mut self.stopped);
-        for (key, status, success, reason) in exited {
-            self.children.remove(&key);
-            // The report names the owner the process was spawned for, its rank, how it ended and
-            // the error it stated as it ended; the rest of its account is in its own log.
+
+        let mut reported = Vec::new();
+        let mut index = 0;
+        while index < self.ending.len() {
+            let ending = &mut self.ending[index];
+            if !ending.exited {
+                ending.exited = child_exited(&mut ending.child, &ending.key);
+            }
+            let grace_over = ending
+                .terminated
+                .is_none_or(|terminated| now.duration_since(terminated) >= TERMINATE_GRACE);
+            if !ending.killed && (ending.exited || grace_over) {
+                if !ending.exited {
+                    tracing::warn!(
+                        group = %ending.key.group,
+                        rank = ending.key.rank,
+                        pid = ending.child.id(),
+                        "a process did not end after SIGTERM; its session is sent SIGKILL"
+                    );
+                }
+                signal_session(ending.child.id(), libc::SIGKILL);
+                ending.killed = true;
+            }
+            // The process stays unreaped, and its id with it, until nothing of its session
+            // remains: the session's id names no other process meanwhile.
+            if !ending.exited || session_lives(ending.child.id()) {
+                index += 1;
+                continue;
+            }
+            let mut ending = self.ending.swap_remove(index);
+            let status = match ending.child.reap() {
+                Ok(status) => status.to_string(),
+                Err(error) => format!("exit status unreadable: {error}"),
+            };
+            let reason = ending
+                .reason
+                .take()
+                .unwrap_or_else(|| ending.child.reason());
             let Key {
                 owner,
                 group,
                 rank,
                 generation,
                 ..
-            } = &key;
-            if success {
-                tracing::info!(?owner, %group, rank, generation, "a process exited");
-            } else {
-                tracing::warn!(?owner, %group, rank, generation, %status, %reason, "a process exited");
+            } = &ending.key;
+            tracing::info!(?owner, %group, rank, generation, %status, %reason, "a process ended");
+            for stopping in &mut self.stopping {
+                if let Some(at) = stopping.keys.iter().position(|key| *key == ending.key) {
+                    stopping.keys.swap_remove(at);
+                    stopping.exited.push(ending.key.generation);
+                }
             }
-            reported.push(key.exit(&self.host, status, reason));
+            let (_, exit) = ending.key.exit(&self.host, status, reason);
+            reported.push((ending.report, exit));
         }
+        self.settle_stops(now);
         reported
     }
 
-    /// The descriptors that turn readable when a supervised process exits, one per process: the
-    /// service waits on them beside its sockets, so an exit ends its wait.
-    pub(crate) fn exit_descriptors(&self) -> impl Iterator<Item = std::os::fd::RawFd> + '_ {
-        self.children.values().map(Child::exit_descriptor)
+    /// Replies to every stop whose processes were all reaped, or whose [`STOP_BOUND`] passed by
+    /// `now`, naming in its error the ones still alive: no process is replied to as stopped
+    /// before it was reaped.
+    fn settle_stops(&mut self, now: Instant) {
+        let mut index = 0;
+        while index < self.stopping.len() {
+            let stopping = &self.stopping[index];
+            if !stopping.keys.is_empty() && now < stopping.deadline {
+                index += 1;
+                continue;
+            }
+            let mut stopping = self.stopping.swap_remove(index);
+            stopping.exited.sort_unstable();
+            stopping.exited.dedup();
+            let mut alive: Vec<u64> = stopping.keys.iter().map(|key| key.generation).collect();
+            alive.sort_unstable();
+            alive.dedup();
+            let error = if alive.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{}: the processes of launch generations {alive:?} did not end within {}s of \
+                     the stop",
+                    self.host,
+                    STOP_BOUND.as_secs()
+                )
+            };
+            self.stopped.push((
+                stopping.asker,
+                proto::process::Reply {
+                    id: stopping.request,
+                    error,
+                    kind: Some(proto::process::reply::Kind::Stopped(
+                        proto::process::Stopped {
+                            exited: stopping.exited,
+                        },
+                    )),
+                    lost: false,
+                },
+            ));
+        }
     }
 
-    /// Stops the processes of `keys` gracefully with `SIGTERM` first so each engine can close its
-    /// workers and destroy NCCL communicators (releasing `/dev/shm/nccl-*` segments), escalating to
-    /// `SIGKILL` only for processes still alive after the grace window, then reaps each one.
-    fn terminate(&mut self, keys: Vec<Key>) -> Vec<(Key, String)> {
-        const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+    /// The replies of the stops that ended since the last call, each with the asker of its stop.
+    pub(crate) fn stopped(&mut self) -> Vec<(Asker, proto::process::Reply)> {
+        std::mem::take(&mut self.stopped)
+    }
 
-        let mut ending = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(mut child) = self.children.remove(&key) {
-                if let Err(error) = child.signal(libc::SIGTERM) {
-                    tracing::warn!(group = %key.group, rank = key.rank, %error, "a process could not be signaled");
-                }
-                ending.push((key, child));
-            }
-        }
-        if ending.is_empty() {
-            return Vec::new();
-        }
+    /// How long the service may wait before it looks at the processes again: [`ENDING_POLL`]
+    /// while a session is ending or a stop awaits its processes, and no bound otherwise (the exit
+    /// of a running process wakes the service through its pidfd).
+    pub(crate) fn next_look(&self) -> Option<Duration> {
+        (!self.ending.is_empty() || !self.stopping.is_empty()).then_some(ENDING_POLL)
+    }
 
-        let deadline = std::time::Instant::now() + TERMINATE_GRACE;
-        loop {
-            let mut alive = false;
-            for (_, child) in &mut ending {
-                if matches!(child.try_wait(), Ok(None)) {
-                    alive = true;
-                }
-            }
-            if !alive || std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-
-        for (key, child) in &mut ending {
-            if matches!(child.try_wait(), Ok(None)) {
-                tracing::warn!(
-                    group = %key.group,
-                    rank = key.rank,
-                    pid = child.id(),
-                    "a process did not exit after SIGTERM; escalating to SIGKILL"
-                );
-                if let Err(error) = child.kill() {
-                    tracing::warn!(group = %key.group, rank = key.rank, %error, "a process could not be stopped");
-                }
-            }
-        }
-
-        ending
-            .into_iter()
-            .map(|(key, mut child)| {
-                let status = match child.wait() {
-                    Ok(status) => status.to_string(),
-                    Err(error) => format!("exit status unreadable: {error}"),
-                };
-                (key, status)
-            })
-            .collect()
+    /// The descriptors that turn readable when a supervised process exits, one per process whose
+    /// exit was not seen yet: the service waits on them beside its sockets, so an exit ends its
+    /// wait.
+    pub(crate) fn exit_descriptors(&self) -> impl Iterator<Item = std::os::fd::RawFd> + '_ {
+        self.children.values().map(Child::exit_descriptor).chain(
+            self.ending
+                .iter()
+                .filter(|ending| !ending.exited)
+                .map(|ending| ending.child.exit_descriptor()),
+        )
     }
 }
 
+/// Whether `child`, the process of `key`, exited, without reaping it. A process whose status
+/// cannot be read is taken as exited, since nothing could observe its end otherwise.
+fn child_exited(child: &mut Child, key: &Key) -> bool {
+    match child.has_exited() {
+        Ok(exited) => exited,
+        Err(error) => {
+            tracing::warn!(
+                group = %key.group,
+                rank = key.rank,
+                pid = child.id(),
+                %error,
+                "a process's status is unreadable; it is taken as exited"
+            );
+            true
+        }
+    }
+}
+
+/// Sends `signal` to every process group of the session process `leader` leads. The caller has
+/// not reaped `leader`, so its id names the session and no process that could take the id.
+fn signal_session(leader: u32, signal: libc::c_int) {
+    let Ok(leader) = libc::pid_t::try_from(leader) else {
+        return;
+    };
+    let mut groups = vec![leader];
+    for (_, group) in session_members(leader) {
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    for group in groups {
+        // SAFETY: the call takes integers only; a group that is gone is ignored.
+        let _ = unsafe { libc::kill(-group, signal) };
+    }
+}
+
+/// Whether a process other than `leader` itself is still in the session `leader` leads.
+fn session_lives(leader: u32) -> bool {
+    libc::pid_t::try_from(leader).is_ok_and(|leader| !session_members(leader).is_empty())
+}
+
+/// Every process of the session `leader` leads but `leader` itself, each with its process group,
+/// as `/proc` states them.
+fn session_members(leader: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t)> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let pid: libc::pid_t = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            if pid == leader {
+                return None;
+            }
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // The fields after the parenthesized name: state, parent, process group, session.
+            let mut fields = stat.rsplit_once(") ")?.1.split(' ');
+            let group: libc::pid_t = fields.nth(2)?.parse().ok()?;
+            let session: libc::pid_t = fields.next()?.parse().ok()?;
+            (session == leader).then_some((pid, group))
+        })
+        .collect()
+}
+
 impl Supervisor {
-    /// The processes this node supervises now, named as `hand_over` names
-    /// them and without giving any of them up: what the daemon's process
-    /// table reports to the admin API.
+    /// The processes this node supervises now, those ending among them, named as `hand_over`
+    /// names them and without giving any of them up: what the daemon's process table reports to
+    /// the admin API.
     pub(crate) fn live(&self) -> Vec<ProcessHandoff> {
         self.children
             .iter()
             .map(|(key, child)| ProcessHandoff::of(key, child.id()))
+            .chain(
+                self.ending
+                    .iter()
+                    .map(|ending| ProcessHandoff::of(&ending.key, ending.child.id())),
+            )
             .collect()
     }
 
-    /// Hands every process and reservation to this daemon's next in a
-    /// exec, which goes on with them ([`Supervisor::adopt`]): their
-    /// keys, and a pidfd for each process followed by each reservation's
-    /// socket, then the lifeline's read and write ends, then the exit reason file of each process
-    /// that has one, in the processes' order, and last the GPU registration's, in `descriptors`.
-    /// The next image that predates the exit reason files takes the descriptors it knows by their
-    /// places from both ends and drops these.
+    /// Hands every process, those ending among them with the stops they end, and every
+    /// reservation to this daemon's next in a exec, which goes on with them
+    /// ([`Supervisor::adopt`]): their keys, and a pidfd for each process followed by each
+    /// reservation's socket, then the lifeline's read and write ends, then the exit reason file
+    /// of each process that has one, in the processes' order, and last the GPU registration's, in
+    /// `descriptors`. The next image that predates the exit reason files takes the descriptors it
+    /// knows by their places from both ends and drops these.
     /// This daemon supervises nothing afterwards.
     ///
     /// # Errors
@@ -584,13 +843,24 @@ impl Supervisor {
     /// Fails when a process's pidfd cannot be opened; the supervisor keeps
     /// every process then.
     pub(crate) fn hand_over(&mut self) -> std::io::Result<(ProcessesHandoff, Vec<OwnedFd>)> {
-        let mut processes = Vec::with_capacity(self.children.len());
-        let mut descriptors = Vec::with_capacity(self.children.len() + self.reservations.len());
+        let count = self.children.len() + self.ending.len();
+        let mut processes = Vec::with_capacity(count);
+        let mut descriptors = Vec::with_capacity(count + self.reservations.len());
         let mut reasons = Vec::new();
-        for (key, child) in &self.children {
+        let running = self.children.iter().map(|(key, child)| (key, child, None));
+        let ending = self.ending.iter().map(|ending| {
+            let handoff = EndingHandoff {
+                report: ending.report,
+                reason: ending.reason.clone(),
+                killed: ending.killed,
+            };
+            (&ending.key, &ending.child, Some(handoff))
+        });
+        for (key, child, ending) in running.chain(ending) {
             let (pidfd, reason) = child.hand_over_descriptors()?;
             descriptors.push(pidfd);
             let mut process = ProcessHandoff::of(key, child.id());
+            process.ending = ending;
             if let Some(reason) = reason {
                 reasons.push(reason);
                 process.reason = true;
@@ -612,22 +882,35 @@ impl Supervisor {
         let (gpus, registration) = self.gpus.hand_over()?;
         descriptors.push(registration);
         self.reservations.clear();
+        let stopping = self
+            .stopping
+            .drain(..)
+            .map(|stopping| StoppingHandoff {
+                asker: stopping.asker,
+                request: stopping.request,
+                keys: stopping.keys,
+                exited: stopping.exited,
+            })
+            .collect();
         // The next image supervises and reaps them now, through their pidfds: the exec keeps
-        // this process their parent.
+        // this process their parent. Replies of stops that ended go with the service's handoff.
         self.children.clear();
+        self.ending.clear();
         Ok((
             ProcessesHandoff {
                 gpus,
                 processes,
                 reservations,
                 next_reservation: self.next_reservation,
+                stopping,
             },
             descriptors,
         ))
     }
 
-    /// Goes on with the processes and reservations the previous image passed on
-    /// ([`Supervisor::hand_over`]), with their descriptors in its order.
+    /// Goes on with the processes, stops and reservations the previous image passed on
+    /// ([`Supervisor::hand_over`]), with their descriptors in its order. A process that was
+    /// ending goes on ending: its session's grace starts again, or it is sent `SIGKILL` again.
     ///
     /// # Errors
     ///
@@ -677,26 +960,57 @@ impl Supervisor {
             read: next()?,
             write: next()?,
         };
+        let now = Instant::now();
         for (process, pidfd) in adopted {
             let reason = if process.reason { Some(next()?) } else { None };
             let child = Child::adopt(process.pid, pidfd, reason);
-            tracing::info!(group = %process.group, rank = process.rank, generation = process.generation, pid = process.pid, "adopted a process");
-            supervisor.children.insert(
-                Key {
-                    owner: process.owner,
-                    asker: process.asker,
-                    group: process.group,
-                    rank: process.rank,
-                    generation: process.generation,
-                },
-                child,
-            );
+            tracing::info!(group = %process.group, rank = process.rank, generation = process.generation, pid = process.pid, ending = process.ending.is_some(), "adopted a process");
+            let key = Key {
+                owner: process.owner,
+                asker: process.asker,
+                group: process.group,
+                rank: process.rank,
+                generation: process.generation,
+            };
+            match process.ending {
+                None => {
+                    supervisor.children.insert(key, child);
+                }
+                Some(ending) => {
+                    let signal = if ending.killed {
+                        libc::SIGKILL
+                    } else {
+                        libc::SIGTERM
+                    };
+                    signal_session(child.id(), signal);
+                    supervisor.ending.push(Ending {
+                        key,
+                        child,
+                        report: ending.report,
+                        reason: ending.reason,
+                        terminated: Some(now),
+                        killed: ending.killed,
+                        exited: false,
+                    });
+                }
+            }
         }
+        supervisor.stopping = handoff
+            .stopping
+            .into_iter()
+            .map(|stopping| Stopping {
+                asker: stopping.asker,
+                request: stopping.request,
+                keys: stopping.keys,
+                exited: stopping.exited,
+                deadline: now + STOP_BOUND,
+            })
+            .collect();
         // The lifeline is the processes': a supervised process ends when every write
         // end of the pipe closes, so the next image that did not take these would let the
         // engine die the moment the previous image exits.
         tracing::info!(
-            processes = supervisor.children.len(),
+            processes = supervisor.children.len() + supervisor.ending.len(),
             "a supervisor adopted the processes the previous daemon supervised, with their \
              lifeline"
         );
@@ -708,7 +1022,7 @@ impl Supervisor {
 impl Drop for Supervisor {
     /// A daemon's processes never outlive it, unless it passed them on. Its GPU claims drop
     /// with its fields after this returns, so they are released only once every process it
-    /// supervised ended.
+    /// supervised ended, or the bound of [`Supervisor::terminate_all`] passed.
     fn drop(&mut self) {
         self.terminate_all();
     }
@@ -722,6 +1036,10 @@ pub(crate) struct ProcessesHandoff {
     pub(crate) processes: Vec<ProcessHandoff>,
     pub(crate) reservations: Vec<ReservationHandoff>,
     pub(crate) next_reservation: u64,
+    /// The stops not replied to yet, which the next image replies to once their processes are
+    /// reaped.
+    #[serde(default)]
+    pub(crate) stopping: Vec<StoppingHandoff>,
 }
 
 /// One process of the handoff: its key and process id.
@@ -738,6 +1056,9 @@ pub(crate) struct ProcessHandoff {
     /// previous that predates the files, whose processes state no reason.
     #[serde(default)]
     pub(crate) reason: bool,
+    /// How the daemon was ending it, when it was.
+    #[serde(default)]
+    pub(crate) ending: Option<EndingHandoff>,
 }
 
 impl ProcessHandoff {
@@ -750,8 +1071,26 @@ impl ProcessHandoff {
             generation: key.generation,
             pid,
             reason: false,
+            ending: None,
         }
     }
+}
+
+/// How a daemon was ending a process it hands over ([`Ending`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EndingHandoff {
+    report: Asker,
+    reason: Option<String>,
+    killed: bool,
+}
+
+/// A stop not replied to yet, which a daemon hands over ([`Stopping`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StoppingHandoff {
+    asker: Asker,
+    request: u64,
+    keys: Vec<Key>,
+    exited: Vec<u64>,
 }
 
 /// One reservation of the handoff.
@@ -760,6 +1099,20 @@ pub(crate) struct ReservationHandoff {
     pub(crate) id: u64,
     pub(crate) owner: Owner,
     pub(crate) group: String,
+}
+
+/// Makes the process `command` starts lead a session, and so a process group, of its own.
+fn lead_session(command: &mut Command) {
+    // SAFETY: the closure runs in the forked child between fork and exec and only calls
+    // `setsid`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Makes the process `command` starts inherit the lifeline's read end at its
@@ -894,63 +1247,35 @@ impl Child {
         self.pidfd.try_clone()
     }
 
-    /// Sends signal `signal` to the rank through its pidfd, unless it already ended.
-    pub(crate) fn signal(&mut self, signal: libc::c_int) -> std::io::Result<()> {
+    /// Whether the process exited, without reaping it: its unreaped process keeps its id, and
+    /// with it its session's, from naming another process.
+    fn has_exited(&mut self) -> std::io::Result<bool> {
         if self.exited.is_some() {
-            return Ok(());
+            return Ok(true);
         }
-        // SAFETY: the call takes a live pidfd and no pointers but a null `siginfo`.
-        let sent = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.pidfd.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        if sent == -1 {
-            let error = std::io::Error::last_os_error();
-            // A process that already exited cannot be signaled.
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error);
-            }
-        }
-        Ok(())
+        Ok(pidfd_wait(&self.pidfd, libc::WNOWAIT)?.is_some())
     }
 
-    /// Sends the rank SIGKILL, unless it already ended.
-    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
-        self.signal(libc::SIGKILL)
-    }
-
-    /// Returns how the rank ended if it has, reaping it, and `None` while it runs.
-    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        if self.exited.is_none() {
-            self.exited = pidfd_wait(&self.pidfd, false)?;
-        }
-        Ok(self.exited)
-    }
-
-    /// Waits for the rank to exit, reaps it, and returns how it ended.
-    pub(crate) fn wait(&mut self) -> std::io::Result<ExitStatus> {
+    /// Reaps the process, which exited ([`Child::has_exited`]), and returns how it ended.
+    fn reap(&mut self) -> std::io::Result<ExitStatus> {
         if let Some(exited) = self.exited {
             return Ok(exited);
         }
-        let exited = pidfd_wait(&self.pidfd, true)?.ok_or_else(|| {
-            std::io::Error::other("a blocking wait for a process returned before it exited")
+        let exited = pidfd_wait(&self.pidfd, 0)?.ok_or_else(|| {
+            std::io::Error::other("the process had not exited when it was reaped")
         })?;
         self.exited = Some(exited);
         Ok(exited)
     }
 }
 
-/// Reaps the child of this process that `pidfd` names once it exited (`waitid(P_PIDFD)`), and
-/// returns its status; `None` while it runs. Blocks until it exits when `block`.
-fn pidfd_wait(pidfd: &OwnedFd, block: bool) -> std::io::Result<Option<ExitStatus>> {
+/// Returns the status of the child of this process that `pidfd` names once it exited
+/// (`waitid(P_PIDFD)`), reaping it unless `options` holds `WNOWAIT`; `None` while it runs. Never
+/// blocks.
+fn pidfd_wait(pidfd: &OwnedFd, options: libc::c_int) -> std::io::Result<Option<ExitStatus>> {
     use std::os::unix::process::ExitStatusExt as _;
 
-    let options = libc::WEXITED | if block { 0 } else { libc::WNOHANG };
+    let options = libc::WEXITED | libc::WNOHANG | options;
     loop {
         // SAFETY: a zeroed siginfo is valid; `waitid` fills it when a child changed state.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -1036,10 +1361,15 @@ mod tests {
         // The handoff carries the process as its pid and a pidfd; the spawning handle is gone.
         let mut child = Child::adopt(pid, pidfd_open(pid).unwrap(), None);
         drop(spawned);
-        assert_eq!(child.try_wait().unwrap(), None);
+        assert!(!child.has_exited().unwrap());
 
         drop(holder);
-        let status = child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !child.has_exited().unwrap() {
+            assert!(Instant::now() < deadline, "the process did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = child.reap().unwrap();
         assert_eq!(status.code(), Some(3));
         let deadline = Instant::now() + Duration::from_secs(30);
         while !reaped(pid) {
@@ -1049,5 +1379,227 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A supervisor of host `n0` over a GPU registration file in `dir`.
+    fn supervisor(dir: &std::path::Path) -> Supervisor {
+        let gpus = crate::supervision::gpus::Gpus::open(&dir.join("gpus"), "deployment").unwrap();
+        Supervisor::new("n0".to_owned(), gpus, PathBuf::from("/bin/true")).unwrap()
+    }
+
+    /// Supervises the process `command` starts, in a session of its own as an engine is, as the
+    /// engine of launch `generation` the daemon's engine control asked for over connection
+    /// `connection`; returns its process id.
+    fn supervise(
+        supervisor: &mut Supervisor,
+        command: &mut Command,
+        connection: u64,
+        generation: u64,
+    ) -> u32 {
+        lead_session(command);
+        let child = Child::spawn(command, ::service::exit_reason::create().unwrap()).unwrap();
+        let pid = child.id();
+        supervisor.children.insert(
+            Key {
+                owner: Owner::Head,
+                asker: Asker::Connection(connection),
+                group: "engine".to_owned(),
+                rank: 0,
+                generation,
+            },
+            child,
+        );
+        pid
+    }
+
+    /// The exits `supervisor` reports within `within`, polled as the service polls it.
+    fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(Asker, Exit)> {
+        let deadline = Instant::now() + within;
+        loop {
+            let exits = supervisor.exits();
+            if !exits.is_empty() || Instant::now() >= deadline {
+                return exits;
+            }
+            std::thread::sleep(ENDING_POLL);
+        }
+    }
+
+    /// Waits until process `pid` exited (its pidfd turns readable), without reaping it.
+    fn await_exit(pid: u32) {
+        let pidfd = pidfd_open(pid).unwrap();
+        let mut ready = [libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // SAFETY: polls one live descriptor for at most 30 s.
+        let polled = unsafe { libc::poll(ready.as_mut_ptr(), 1, 30_000) };
+        assert_eq!(polled, 1, "the process did not exit");
+    }
+
+    /// Whether process `pid` still runs (exists and is no zombie).
+    fn runs(pid: libc::pid_t) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, fields)| fields.chars().next())
+            })
+            .is_some_and(|state| state != 'Z')
+    }
+
+    /// The process id `marker` holds once a process wrote it there.
+    fn written_pid(marker: &std::path::Path) -> libc::pid_t {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(marker)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no process id was written");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A process ended because the connection that asked for its launch closed is reported, to
+    /// that asker, with how it ended: the updater reads every exit the node reports.
+    #[test]
+    fn a_process_its_connection_left_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor(dir.path());
+        let pid = supervise(&mut supervisor, Command::new("sleep").arg("60"), 7, 5);
+
+        supervisor.release(7, None);
+        let exits = exits_within(&mut supervisor, Duration::from_secs(30));
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        let (asker, exit) = &exits[0];
+        assert_eq!(*asker, Asker::Connection(7));
+        assert_eq!(exit.generation, 5);
+        assert_eq!(exit.status, "signal: 15 (SIGTERM)");
+        assert!(reaped(pid), "the reported process was reaped");
+    }
+
+    /// A process that exits by itself in the round its connection closes is reported with its own
+    /// status: the close does not reap it out of the report.
+    #[test]
+    fn an_exit_in_the_round_its_connection_closes_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor(dir.path());
+        let pid = supervise(
+            &mut supervisor,
+            Command::new("sh").args(["-c", "exit 3"]),
+            7,
+            5,
+        );
+        await_exit(pid);
+
+        supervisor.release(7, None);
+        let exits = exits_within(&mut supervisor, Duration::from_secs(30));
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(exits[0].1.status, "exit status: 3");
+    }
+
+    /// A stop never blocks its caller, the service thread: it returns at once, and its reply
+    /// waits until the process it ended was reaped, past the grace a process that ignores
+    /// `SIGTERM` is given, with the process named as exited.
+    #[test]
+    fn a_stop_returns_at_once_and_is_replied_to_once_its_process_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor(dir.path());
+        let marker = dir.path().join("trapped");
+        let command = format!(
+            "trap '' TERM; echo $$ > {}; exec sleep 60",
+            marker.display()
+        );
+        supervise(
+            &mut supervisor,
+            Command::new("sh").args(["-c", &command]),
+            7,
+            5,
+        );
+        // The shell ignores SIGTERM once it wrote its id.
+        written_pid(&marker);
+
+        let began = Instant::now();
+        supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 11);
+        assert!(began.elapsed() < Duration::from_secs(1), "the stop blocked");
+        assert!(supervisor.exits().is_empty());
+        assert!(
+            supervisor.stopped().is_empty(),
+            "no reply while the process runs"
+        );
+        assert_eq!(supervisor.next_look(), Some(ENDING_POLL));
+
+        let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(20));
+        assert!(
+            began.elapsed() >= TERMINATE_GRACE,
+            "SIGKILL waited for the grace"
+        );
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(
+            exits[0].0,
+            Asker::Updater,
+            "the exit goes to the stop's asker"
+        );
+        let replies = supervisor.stopped();
+        assert_eq!(replies.len(), 1);
+        let (asker, reply) = &replies[0];
+        assert_eq!(
+            (*asker, reply.id, reply.error.as_str()),
+            (Asker::Updater, 11, "")
+        );
+        assert_eq!(
+            reply.kind,
+            Some(proto::process::reply::Kind::Stopped(
+                proto::process::Stopped { exited: vec![5] }
+            ))
+        );
+    }
+
+    /// A stop of a launch this node does not supervise is replied to at once, naming no process
+    /// as exited.
+    #[test]
+    fn a_stop_of_no_process_here_names_none_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor(dir.path());
+        supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(9)), 3);
+        let replies = supervisor.stopped();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].1.kind,
+            Some(proto::process::reply::Kind::Stopped(
+                proto::process::Stopped { exited: Vec::new() }
+            ))
+        );
+    }
+
+    /// A stop ends the engine's whole session: a process the engine started in its own group, as
+    /// a compile job leads one, ends with it, and the engine is reported only once it did.
+    #[test]
+    fn a_stop_ends_every_process_of_the_engines_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor(dir.path());
+        let marker = dir.path().join("job");
+        // With job control on, the shell puts its background job in a process group of its own.
+        let command = format!("set -m; sleep 120 & echo $! > {}; wait", marker.display());
+        supervise(
+            &mut supervisor,
+            Command::new("sh").args(["-c", &command]),
+            7,
+            5,
+        );
+        let job = written_pid(&marker);
+
+        supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 1);
+        let exits = exits_within(&mut supervisor, Duration::from_secs(30));
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        let ran = runs(job);
+        // SAFETY: ends what the test left by its process id, if anything.
+        unsafe { libc::kill(job, libc::SIGKILL) };
+        assert!(
+            !ran,
+            "the engine's job outlived the stop that reported the engine ended"
+        );
     }
 }

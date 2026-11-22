@@ -181,6 +181,9 @@ message Reply {
     NodeSpans spans = 17;
     SourceCopied source_copied = 18;
   }
+  // The node the request went to was lost before it replied: whether it acted
+  // on the request is unknown, and `error` says why.
+  bool lost = 19;
 }
 
 // The deployment's nodes as the leader knows them now, a node that joined
@@ -228,8 +231,10 @@ message Spawned {
   uint32 pid = 1;
 }
 
-// Stop every process of one worker group on every node; their exits are not
-// reported.
+// Stop every process of one worker group on every node. Each node ends each
+// process's session and replies once it reaped every process it ended, or
+// after its bound with the ones still alive named in the reply's error; each
+// exit is reported to the stop's asker.
 message Stop {
   string group = 1;
   // The one launch generation to end; every generation of the group when
@@ -237,7 +242,13 @@ message Stop {
   optional uint64 generation = 2;
 }
 
-message Stopped {}
+message Stopped {
+  // The launch generations of the processes the nodes reaped for the stop: a
+  // process is stopped only once it is named here. A process no node names was
+  // not proven ended: its node was lost, could not end it within its bound, or
+  // supervised no process of that launch.
+  repeated uint64 exited = 1;
+}
 
 // Bind and hold a listening TCP socket on a node for a worker group, which a
 // process the group spawns there inherits.

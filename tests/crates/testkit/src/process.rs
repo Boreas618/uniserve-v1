@@ -305,6 +305,9 @@ pub struct Refusals {
     /// Moving retained weights to host storage: the node keeps them on its
     /// GPUs and says why (`WeightsKept::refused`).
     pub host_storage: Option<String>,
+    /// Every `Stop`: the node does not end the process in time, and names it
+    /// not as exited.
+    pub stop: Option<String>,
 }
 
 /// The bytes of weights a fake node moves to host storage when it is asked to
@@ -353,8 +356,21 @@ pub fn node_reply(request: &process::Request, refusals: &Refusals) -> process::R
         (Some(Kind::PublishEpochs(_)), _) => {
             reply.kind = Some(reply::Kind::EpochsPublished(process::EpochsPublished {}));
         }
-        (Some(Kind::Stop(_)), _) => {
-            reply.kind = Some(reply::Kind::Stopped(process::Stopped {}));
+        (
+            Some(Kind::Stop(_)),
+            Refusals {
+                stop: Some(why), ..
+            },
+        ) => {
+            // The node could not end the process: it names nothing as exited.
+            reply.error.clone_from(why);
+            reply.kind = Some(reply::Kind::Stopped(process::Stopped::default()));
+        }
+        (Some(Kind::Stop(stop)), _) => {
+            // The node reaped the process of the launch it was asked to stop.
+            reply.kind = Some(reply::Kind::Stopped(process::Stopped {
+                exited: stop.generation.into_iter().collect(),
+            }));
         }
         (Some(Kind::CopySource(_)), _) => {
             reply.kind = Some(reply::Kind::SourceCopied(process::SourceCopied {}));
