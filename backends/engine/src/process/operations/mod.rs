@@ -442,6 +442,7 @@ fn operate(
                 Some(options) if reshapes => super::generation::measure(
                     workers,
                     binding,
+                    None,
                     &super::shapes::runner_options(config, options)?,
                     None,
                 )?,

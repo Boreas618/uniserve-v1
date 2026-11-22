@@ -33,9 +33,11 @@ use crate::memory::reload::MetaWeights;
 use crate::runner::GraphOptions;
 use crate::worker::{Error, Result, Worker};
 
-/// The model a kernel generation serves a rank's shapes with, loaded over meta weights, and the
-/// device bytes the weights its load adds to the rank's take ([`WeightBinding::meta_models`]).
-pub(crate) type MetaModel = (Model, u64);
+/// The model a kernel generation serves a rank's shapes with, loaded over meta weights, the
+/// device bytes the weights its load adds to the rank's take
+/// ([`crate::memory::weights::WeightStore::added_bytes`]), and every kernel launch recorded during
+/// `Model::open` under the generation's kernel sources ([`WeightBinding::meta_models`]).
+pub(crate) type MetaModel = (Model, u64, crate::modules::kernels::Keys);
 
 /// A model one rank loaded for a kernel generation: its weights in its load's order, and those
 /// of them the rank's serving model does not read, which the load published.
@@ -86,10 +88,12 @@ impl WeightBinding {
     }
 
     /// For each of `workers`, in their order, the model a kernel generation of `options` serves
-    /// its shapes with, loaded over meta weights, and the device bytes the
-    /// weights its load adds to the rank's take ([`crate::memory::weights::WeightStore::added_bytes`]);
-    /// `None` for a worker of no text rank of this process, and for every worker when the
-    /// generation serves the serving model ([`Self::loads_model`]).
+    /// its shapes with, loaded over meta weights, the device bytes the weights its load adds to
+    /// the rank's take ([`crate::memory::weights::WeightStore::added_bytes`]), and every kernel
+    /// launch `Model::open` recorded under `kernels` (when provided) so staging compiles new or
+    /// updated open-time kernels before device load; `None` for a worker of no text rank of this
+    /// process, and for every worker when the generation serves the serving model
+    /// ([`Self::loads_model`]).
     ///
     /// # Errors
     ///
@@ -99,15 +103,24 @@ impl WeightBinding {
         &self,
         workers: &[Arc<Worker>],
         options: &GraphOptions,
+        kernels: Option<&[Arc<ops::Generation>]>,
     ) -> Result<Vec<Option<MetaModel>>> {
         if !self.loads_model(options) {
             return Ok(vec![None; workers.len()]);
+        }
+        if let Some(kernels) = kernels
+            && kernels.len() != workers.len()
+        {
+            return Err(Error::State(
+                "each worker requires its own kernel generation for meta model load",
+            ));
         }
         let target = self.drafting(options);
 
         workers
             .iter()
-            .map(|worker| {
+            .enumerate()
+            .map(|(worker_index, worker)| {
                 let Some(index) = self.rank_of(worker) else {
                     return Ok(None);
                 };
@@ -119,7 +132,30 @@ impl WeightBinding {
                 };
 
                 let meta = MetaWeights::new();
-                let loaded = model.model(&target, &meta).map_err(Error::Invalid)?;
+                // When the caller supplies a generation carrying the update's kernel sources,
+                // install a recording meta context so `Model::open` keys its kernels against those
+                // sources rather than falling back to the base generation in `package::load`.
+                let meta_ctx = kernels.map(|generations| {
+                    let ctx = ops::Context::meta(None);
+                    ctx.set_kernels(Arc::clone(&generations[worker_index]));
+                    ctx.record_launches();
+                    ctx
+                });
+                let loaded = {
+                    let _guard = meta_ctx.as_ref().map(ops::Context::enter);
+                    model.model(&target, &meta).map_err(Error::Invalid)?
+                };
+                let open_keys: crate::modules::kernels::Keys = match meta_ctx {
+                    Some(ctx) => ctx
+                        .take_launches()
+                        .into_iter()
+                        .map(|(operator, key, ..)| (operator, key))
+                        .collect(),
+                    None => loaded
+                        .text()
+                        .map(|package| package.open_keys().clone())
+                        .unwrap_or_default(),
+                };
                 // A writable table lives in the loading process alone and is allocated fresh for
                 // every load, so it counts beside weights not already retained on the rank.
                 let added: Vec<(WeightKey, bool, u64)> = meta
@@ -127,16 +163,17 @@ impl WeightBinding {
                     .into_iter()
                     .filter(|(key, writable, _)| *writable || !serving.contains(key))
                     .collect();
-                Ok(Some((loaded, weights.added_bytes(&added))))
+                Ok(Some((loaded, weights.added_bytes(&added), open_keys)))
             })
             .collect()
     }
 
     /// Loads, on each rank of this process whose worker is one of `workers`, the model kernel
     /// generation `generation` of `options` serves its shapes with, through the rank's store
-    /// beside the weights that serve, every rank on a thread of its own, and returns each
-    /// worker's, in their order (`None` as [`Self::meta_models`] states it). The generation's
-    /// commit or its release ends what the loads published.
+    /// beside the weights that serve, every rank on a thread of its own with `kernels` installed
+    /// in a launching device context so `Model::open` executes its initialization kernels on GPU,
+    /// and returns each worker's, in their order (`None` as [`Self::meta_models`] states it). The
+    /// generation's commit or its release ends what the loads published.
     ///
     /// # Errors
     ///
@@ -147,9 +184,15 @@ impl WeightBinding {
         workers: &[Arc<Worker>],
         generation: u64,
         options: &GraphOptions,
+        kernels: &[Arc<ops::Generation>],
     ) -> Result<Vec<Option<Model>>> {
         if !self.loads_model(options) {
             return Ok(vec![None; workers.len()]);
+        }
+        if kernels.len() != workers.len() {
+            return Err(Error::State(
+                "each worker requires its own kernel generation for device model load",
+            ));
         }
         let mut held = lock(&self.models);
         if let Some(drafting) = held.as_ref() {
@@ -168,13 +211,23 @@ impl WeightBinding {
         };
         // Every rank loads through its own store at once: a load maps the weights its rank
         // serves as they are and computes the model's tables, and no rank waits for another's.
-        let indices: Vec<Option<usize>> =
-            workers.iter().map(|worker| self.rank_of(worker)).collect();
+        let indices: Vec<Option<(usize, Arc<ops::Generation>)>> = workers
+            .iter()
+            .zip(kernels)
+            .map(|(worker, kernels)| {
+                self.rank_of(worker)
+                    .map(|index| (index, Arc::clone(kernels)))
+            })
+            .collect();
         let target = &target;
         let loads: Vec<Option<Result<(Model, Loaded)>>> = std::thread::scope(|scope| {
             let loading: Vec<_> = indices
-                .iter()
-                .map(|index| index.map(|index| scope.spawn(move || self.load_rank(index, target))))
+                .into_iter()
+                .map(|entry| {
+                    entry.map(|(index, rank_kernels)| {
+                        scope.spawn(move || self.load_rank(index, target, rank_kernels))
+                    })
+                })
                 .collect();
             loading
                 .into_iter()
@@ -216,8 +269,13 @@ impl WeightBinding {
     }
 
     /// One rank's load of `target` through its store ([`Self::load_models`]).
-    fn load_rank(&self, index: usize, target: &Target) -> Result<(Model, Loaded)> {
-        let (model, weights, serving) = {
+    fn load_rank(
+        &self,
+        index: usize,
+        target: &Target,
+        kernels: Arc<ops::Generation>,
+    ) -> Result<(Model, Loaded)> {
+        let (device, model, weights, serving) = {
             let rank = lock(&self.ranks[index]);
             let serving: HashSet<WeightKey> = rank
                 .serving
@@ -225,13 +283,47 @@ impl WeightBinding {
                 .filter(|(_, writable)| !*writable)
                 .map(|(key, _)| key.clone())
                 .collect();
-            (Arc::clone(&rank.model), Arc::clone(&rank.weights), serving)
+            (
+                rank.device,
+                Arc::clone(&rank.model),
+                Arc::clone(&rank.weights),
+                serving,
+            )
         };
 
-        let loaded = model
-            .model(target, weights.as_ref())
-            .map_err(Error::Invalid)
-            .and_then(|model| Ok((model, weights.finish()?)));
+        // Enter the rank's CUDA primary context and a launching `ops::Context` on this load
+        // thread, matching initial rank load (`process/ranks/load.rs`). Without a device context,
+        // `package::load_with_format` falls back to `ops::Context::meta(None)` and skips GPU
+        // initialization kernels launched inside `Model::open` (such as `InvFreq`, `Cast`, and
+        // `PackScales`), leaving newly allocated writable tables all-zero.
+        let context = platform::PrimaryContext::retain(device)
+            .map_err(|error| Error::transport_source("retaining the device's context", error))?;
+        let _current = context
+            .enter()
+            .map_err(|error| Error::transport_source("entering the device's context", error))?;
+        let load_stream = platform::Stream::new(device)
+            .map_err(|error| Error::transport_source("creating weight-load stream", error))?;
+        let load_ctx = ops::Context::new(
+            device.0 as usize,
+            load_stream.clone(),
+            kernels,
+            platform::DeviceRange::new(platform::DevicePtr::from_address(0), 0),
+        );
+
+        let opened = {
+            let _load_guard = load_ctx.enter();
+            let result = model
+                .model(target, weights.as_ref())
+                .map_err(Error::Invalid);
+            // Synchronize `load_stream` unconditionally before `weights.finish()` (which reads
+            // tables back for launch-fingerprint equating) or `weights.abandon()` (which drops
+            // `loading_tables`), so no GPU initialization write races with readback or free.
+            let synced = load_stream.synchronize().map_err(|error| {
+                Error::transport_source("synchronizing device weight initialization", error)
+            });
+            result.and_then(|model| synced.map(|()| model))
+        };
+        let loaded = opened.and_then(|model| Ok((model, weights.finish()?)));
         let (model, order) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
