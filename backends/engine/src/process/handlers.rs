@@ -658,7 +658,7 @@ impl HandlerHost {
         let mut objects = Objects::new();
         objects.register_service::<dyn HandlerHostObject>(Box::new(host_obj.clone()), Access::Read);
         objects.register_service::<dyn ObservationObject>(Box::new(host_obj), Access::Read);
-        objects.register_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
+        objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         let registry = Registry::with_builtins(builtins, module, objects, Budget::MODEL)?;
         Ok(Self {
             registry,

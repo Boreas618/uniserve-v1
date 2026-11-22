@@ -1575,9 +1575,18 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                 let (data, state) = memory.data_and_store_mut(&mut caller);
                 let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
                 let input = memory_slice(data, input_ptr, input_len)?;
-                state
+                let outcome = state
                     .objects
-                    .dispatch_object(handle, interface, method, input)
+                    .dispatch_object(handle, interface, method, input);
+
+                // A charged service's time counts as the instance's own: once it spends the
+                // call's remaining deadline, the return into the instance traps with
+                // `EpochTimeout` (`new_store`'s `ReturningFromHost` hook).
+                let charged = state.objects.take_charged();
+                if let Some(remaining_ticks) = state.wasm_remaining_ticks.as_mut() {
+                    *remaining_ticks = remaining_ticks.saturating_sub(charged);
+                }
+                outcome
             };
             // The object delivered a batch of the call's input: the call's budget starts over.
             if REARMED.replace(false)

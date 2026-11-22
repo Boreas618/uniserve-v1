@@ -434,6 +434,11 @@ pub fn check_operator_arguments(
 enum Service {
     /// A standalone native `#[interface]` object.
     Object(Box<dyn NativeObject>),
+    /// A standalone native `#[interface]` object whose calls do work on the calling instance's
+    /// behalf (decoding and resampling media, say): the wall-clock time each call takes is
+    /// charged to the deadline of the base's call into the instance ([`Objects::take_charged`]),
+    /// as the time of the instance's own code is.
+    Charged(Box<dyn NativeObject>),
     /// The object of the [`InterfaceBackend`] registered for the interface.
     Backend,
 }
@@ -469,6 +474,9 @@ pub struct Objects {
     backends: Vec<(&'static str, Box<dyn InterfaceBackend>)>,
     operators: Option<Box<dyn OperatorBackend>>,
     probe: Option<Box<dyn FnMut(u32, bool) + Send>>,
+    /// Epoch ticks the calls of [`Service::Charged`] services took since the last
+    /// [`Objects::take_charged`].
+    charged: u64,
 }
 
 impl Default for Objects {
@@ -495,6 +503,7 @@ impl Objects {
             backends: Vec::new(),
             operators: None,
             probe: None,
+            charged: 0,
         }
     }
 
@@ -594,6 +603,30 @@ impl Objects {
     ) {
         let object = Box::new(RegisteredObject::new(implementation));
         self.set_service(I::NAME, access, Service::Object(object));
+    }
+
+    /// Registers a standalone native `#[interface]` object as the service of `I::NAME`, as
+    /// [`Self::register_service`] does, whose calls are charged to the calling instance: the
+    /// wall-clock time each call takes counts against the deadline of the base's call into the
+    /// instance ([`crate::Budget::deadline_ms`]). The epoch deadline interrupts only the
+    /// instance's own code, never a native call in progress, and the time of other native calls
+    /// is not counted, so a service doing work an instance asks for in amounts of its choosing is
+    /// registered charged: the instance's calls then end within its deadline plus one call of
+    /// the service.
+    pub fn register_charged_service<I: Interface + ?Sized + Send + 'static>(
+        &mut self,
+        implementation: Box<I>,
+        access: Access,
+    ) {
+        let object = Box::new(RegisteredObject::new(implementation));
+        self.set_service(I::NAME, access, Service::Charged(object));
+    }
+
+    /// The epoch ticks ([`crate::EPOCH_TICK_MS`] each) that calls of charged services
+    /// ([`Self::register_charged_service`]) took since the last take, which the caller charges
+    /// to the running call's deadline.
+    pub(crate) fn take_charged(&mut self) -> u64 {
+        std::mem::take(&mut self.charged)
     }
 
     /// Registers a handle-backed [`InterfaceBackend`] for `backend.interface()`.
@@ -879,7 +912,9 @@ impl Objects {
         let required = match handles.check(resolved, found_interface, Access::Read)? {
             ObjectEntry::Object(object) => object.access(method),
             ObjectEntry::Service(index) => match self.services.get(*index) {
-                Some((_, _, Service::Object(object))) => object.access(method),
+                Some((_, _, Service::Object(object) | Service::Charged(object))) => {
+                    object.access(method)
+                }
                 _ => return Err(Fault::NoHandle(resolved)),
             },
             ObjectEntry::Payload(_) | ObjectEntry::Reborrowed => {
@@ -894,6 +929,12 @@ impl Objects {
             ObjectEntry::Object(object) => Ok(object.dispatch(method, input)),
             ObjectEntry::Service(index) => match self.services.get_mut(*index) {
                 Some((_, _, Service::Object(object))) => Ok(object.dispatch(method, input)),
+                Some((_, _, Service::Charged(object))) => {
+                    let entered = crate::current_epoch_acquire();
+                    let reply = object.dispatch(method, input);
+                    self.charged += crate::current_epoch_acquire().saturating_sub(entered);
+                    Ok(reply)
+                }
                 _ => Err(Fault::NoHandle(resolved)),
             },
             ObjectEntry::Payload(_) | ObjectEntry::Reborrowed => Err(Fault::NoHandle(resolved)),

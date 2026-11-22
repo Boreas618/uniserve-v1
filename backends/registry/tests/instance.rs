@@ -21,8 +21,8 @@ use evoserve::interface::Interface;
 use evoserve::mesh::{DeviceMesh, Split};
 use evoserve::model::Forward;
 use evoserve::objects::{
-    CheckpointObject, DeviceObject, ModuleObject, QueueObject, RequestStoreObject, SpanStoreObject,
-    StatsObject, TensorObject,
+    CheckpointObject, DeviceObject, MediaObject, ModuleObject, QueueObject, RequestStoreObject,
+    SpanStoreObject, StatsObject, TensorObject,
 };
 use evoserve::request::{Request, RequestId};
 use evoserve::decision::Brand;
@@ -1220,6 +1220,132 @@ fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
         elapsed < std::time::Duration::from_secs(2),
         "epoch timeout took too long: {elapsed:?}"
     );
+}
+
+/// A media service each of whose calls holds the host for `hold`, as a decode an instance asked
+/// for does; every call but `probe` is refused.
+struct HeldMedia {
+    hold: std::time::Duration,
+}
+
+impl HeldMedia {
+    fn refused<T>(&self) -> evoserve::Result<T> {
+        std::thread::sleep(self.hold);
+        Err(evoserve::Error::new("the test's media serves probes only"))
+    }
+}
+
+impl MediaObject for HeldMedia {
+    fn decode_image(&self, _: &[u8]) -> evoserve::Result<(u32, u32, Vec<u8>)> {
+        self.refused()
+    }
+
+    fn probe(&self, _: &str, _: &[u8]) -> evoserve::Result<Vec<u8>> {
+        std::thread::sleep(self.hold);
+        Ok(Vec::new())
+    }
+
+    fn resize_image(
+        &self,
+        _: &[u8],
+        _: (u32, u32),
+        _: (u32, u32),
+        _: (u32, u32, u32, u32),
+    ) -> evoserve::Result<Vec<u8>> {
+        self.refused()
+    }
+
+    fn decode_video(
+        &self,
+        _: &[u8],
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> evoserve::Result<Vec<u8>> {
+        self.refused()
+    }
+
+    fn decode_audio(
+        &self,
+        _: &[u8],
+        _: u32,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> evoserve::Result<Vec<u8>> {
+        self.refused()
+    }
+
+    fn encode_video(&self, _: &[u8], _: u32, _: u32, _: u32, _: u32) -> evoserve::Result<Vec<u8>> {
+        self.refused()
+    }
+
+    fn encode_audio(&self, _: &[u8], _: u32) -> evoserve::Result<Vec<u8>> {
+        self.refused()
+    }
+
+    fn mux_mp4(&self, _: &[Vec<u8>], _: &[u8], _: u32, _: u32) -> evoserve::Result<Vec<u8>> {
+        self.refused()
+    }
+}
+
+/// What the epoch deadline interrupts: an instance's own code, never a native call in progress,
+/// which runs to its end however long it takes. The time of an ordinary service's call is not
+/// counted against the deadline. A charged service's is: a call of it that outlasts the deadline
+/// ends the instance's call with `EpochTimeout` when it returns, and an instance calling it
+/// without end is ended once its calls spent the deadline, however little fuel they use.
+#[test]
+fn a_charged_service_spends_the_deadline_of_the_call_that_uses_it() {
+    use std::time::{Duration, Instant};
+
+    let budget = Budget {
+        fuel: u64::MAX / 2,
+        memory: 128 << 20,
+        deadline_ms: 100,
+    };
+    let run = |charged: bool, hold: Duration, function: &str| {
+        let launched = Arc::default();
+        let mut objects = model_objects(Arc::clone(&launched));
+        let media = Box::new(HeldMedia { hold });
+        if charged {
+            objects.register_charged_service::<dyn MediaObject>(media, Access::Read);
+        } else {
+            objects.register_service::<dyn MediaObject>(media, Access::Read);
+        }
+        let mut registry = Registry::with_builtins(
+            registry::tree_builtins().expect("the built-in packages build"),
+            Some(&module()),
+            objects,
+            budget,
+        )
+        .expect("instantiates");
+        let model = open(&mut registry);
+        let started = Instant::now();
+        let outcome = forward(&mut registry, &launched, model, function);
+        (outcome, started.elapsed())
+    };
+    let held = Duration::from_millis(300);
+
+    // An ordinary service's call three times the deadline long is not counted: the forward ends.
+    let (outcome, elapsed) = run(false, held, "media_once");
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(elapsed >= held, "{elapsed:?}");
+
+    // The same call of a charged service runs to its end, uninterrupted, and spends the deadline.
+    let (outcome, elapsed) = run(true, held, "media_once");
+    assert_eq!(outcome, Err(Error::Fault(Fault::EpochTimeout)));
+    assert!(
+        elapsed >= held,
+        "the native call ran to its end: {elapsed:?}"
+    );
+
+    // Short charged calls without end are ended once together they spent the deadline.
+    let (outcome, elapsed) = run(true, Duration::from_millis(20), "media_spin");
+    assert_eq!(outcome, Err(Error::Fault(Fault::EpochTimeout)));
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
 
 #[test]
