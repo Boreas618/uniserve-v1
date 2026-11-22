@@ -18,7 +18,7 @@ use crate::test_support::{Engines, Seen};
 use crate::updates::change::{Serving, Sides};
 use crate::updates::observe::Observer;
 use crate::updates::observe::{Baseline, Trial};
-use crate::updates::update::{EpochSwitch, Node, Update};
+use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
 use crate::updates::{Transition, Updater};
 
 /// A trial long enough that no test reaches its end, so only a decision ends it.
@@ -1237,3 +1237,127 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
 }
 
 mod epoch;
+
+/// The launch generation the leader starts a recovered replica's engine at.
+const RECOVERED: u64 = 12;
+
+/// A recovery records its epoch, has the leader start each closed replica's engine, adopts
+/// the engine that started as serving the epoch in the process table, and has its host publish
+/// the epoch: the epoch table is written from the updater's outputs alone. The replica whose
+/// engine did not start serves nothing, which is the recovery's failure.
+#[test]
+fn a_recovery_records_and_publishes_its_epoch_from_the_updaters_outputs() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let record = EpochRecord {
+        config: deployment.target.engine.clone(),
+        previous: None,
+        status: EpochState::Preparing,
+        generation: None,
+    };
+    let update = Update::recovery(
+        4,
+        deployment.target.clone(),
+        SERVING,
+        "engine".to_owned(),
+        Recovery {
+            epoch: TARGET,
+            record,
+            replicas: vec![(0, HOST.to_owned()), (1, OTHER.to_owned())],
+            hosts: vec![HOST.to_owned()],
+        },
+    );
+    deployment.apply(update);
+    assert_eq!(deployment.record(TARGET).status, EpochState::Preparing);
+    assert!(deployment.engines.publications().is_empty());
+
+    let restarts = deployment.updater.restarts();
+    assert_eq!(
+        restarts
+            .iter()
+            .map(|restart| (restart.replica(), restart.host().to_owned()))
+            .collect::<Vec<_>>(),
+        [(0, HOST.to_owned()), (1, OTHER.to_owned())]
+    );
+    let mut restarts = restarts.into_iter();
+    let (first, second) = (restarts.next().unwrap(), restarts.next().unwrap());
+    deployment.engines.start_controlled(HOST, RECOVERED, BUILD);
+    deployment.updater.restarted(first, RECOVERED, Some(3));
+    deployment
+        .updater
+        .done(|now_ns| second.failed("no device is free".to_owned(), now_ns));
+    deployment.run();
+
+    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
+    let row = deployment
+        .epochs
+        .processes()
+        .into_iter()
+        .find(|row| row.generation == RECOVERED)
+        .expect("the started engine has a row");
+    assert_eq!(row.epoch, Some(TARGET));
+    assert_eq!(row.state, proto::admin::ProcessState::Serving);
+    assert!(
+        row.interface.is_some(),
+        "the row states the engine's interface"
+    );
+    let published: Vec<(String, Vec<u64>)> = deployment
+        .engines
+        .publications()
+        .into_iter()
+        .map(|publish| (publish.host, publish.epochs))
+        .collect();
+    assert_eq!(published, [(HOST.to_owned(), vec![TARGET])]);
+
+    let status = deployment.status();
+    assert_eq!(status["phase"], "committed");
+    assert_eq!(status["change"], "recovery");
+    assert_eq!(status["failure"]["kind"], "spawn_failed", "{status}");
+    assert_eq!(status["unserved"][0], "replica 1: no device is free");
+}
+
+/// A generation update's report names the replicas it left serving nothing and the storage it
+/// left held, as an epoch update's does.
+#[test]
+fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
+    let snapshot = evoserve_core::updater::UpdateSnapshot {
+        number: 1,
+        digest: "next".to_owned(),
+        serving_epoch: SERVING,
+        target_epoch: SERVING,
+        stage: evoserve_core::updater::Stage::RolledBack,
+        is_epoch: false,
+        back: true,
+        failure: None,
+        commit_asked: false,
+        rollback_asked: false,
+        switch_began_ns: Some(1),
+        switched_in_ns: None,
+        trial_began_ns: None,
+        trial_ns: 0,
+        uncompared: Vec::new(),
+        claim_failed: None,
+        generation: Some(2),
+        serving_count: 2,
+        target_launch_count: 0,
+        shrink: false,
+        kept: None,
+        host_refused: Vec::new(),
+        moved_bytes: 0,
+        drain_ms: 0,
+        build: None,
+        unserved: vec![(SECOND, "its rollback did not reach it".to_owned())],
+        storage_kept: vec!["epoch 1: no reply".to_owned()],
+        publish_failed: Vec::new(),
+        program: false,
+        recovery: false,
+    };
+    let report = crate::updates::update::snapshot_to_report(&snapshot, 2, None);
+    assert!(report.epoch_form.is_none());
+    assert_eq!(
+        report.unserved,
+        [format!(
+            "launch generation {SECOND}: its rollback did not reach it"
+        )]
+    );
+    assert_eq!(report.storage_kept, ["epoch 1: no reply"]);
+}

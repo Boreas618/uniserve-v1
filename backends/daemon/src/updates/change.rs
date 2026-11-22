@@ -77,17 +77,15 @@ pub(crate) enum Convergence {
     /// The replicas took the options that changed in place: at their engines' next step, or
     /// from the daemon's next request on.
     InPlace,
-    /// Host-only package programs (`Schedule`, `Handler`, `Controller`, `Processor`, host-only
-    /// `Probe`s) were swapped at the next step boundary by a committed program update, every
-    /// replica's engine having taken them, without touching device graphs or running a
-    /// generation trial (`Effect::Program`).
-    Program,
     /// The daemon's own options change: the daemon executes its image again serving `config`,
     /// the current configuration with the target's daemon options, and the next image applies
     /// the change again for the rest: the daemon changes before what it updates.
     Daemon { config: Box<Config> },
-    /// An update started, in its generation or its epoch form: the report is
-    /// the update as it stood when its `Preparing` began.
+    /// An update started, in its generation, program or epoch form: the report is the update as
+    /// it stood when its `Preparing` began. A program update that commits in its program form
+    /// (its report's `change` is [`proto::admin::ChangeForm::Program`]) swapped host-only package
+    /// programs at the replicas' next step boundary without touching device graphs
+    /// (`Effect::Program`).
     Update(Box<UpdateReport>),
 }
 

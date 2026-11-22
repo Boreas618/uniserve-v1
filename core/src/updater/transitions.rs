@@ -30,6 +30,33 @@ impl Phases {
                 ClaimFinish::Rollback { .. } => SpecContinuation::ClaimRollback,
             },
             Some(Continuation::Programs { .. }) => SpecContinuation::Programs,
+            Some(Continuation::Restarts { .. }) => SpecContinuation::Restarts,
+            Some(Continuation::Publications { .. }) => SpecContinuation::Publications,
+        }
+    }
+
+    /// Whether the update in flight is a recovery ([`UpdateForm::Recovery`]).
+    pub closed spec fn spec_recovering(&self) -> bool {
+        match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Recovery(_) => true,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Exec form of [`Self::spec_recovering`].
+    fn recovering(&self) -> (res: bool)
+        ensures
+            res == self.spec_recovering(),
+    {
+        match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Recovery(_) => true,
+                _ => false,
+            },
+            None => false,
         }
     }
 
@@ -64,6 +91,37 @@ impl Phases {
                 weights_kept: Set::empty(),
                 relaunch_due: Set::empty(),
                 claimed: false,
+                recovery: false,
+            },
+            ActiveForm::Recovery(r) => SpecActiveUpdate {
+                number: u.number,
+                is_epoch: false,
+                digest: u.digest@,
+                serving_epoch: u.serving_epoch,
+                stage: u.stage,
+                back: u.back,
+                failed: u.failure.is_some(),
+                commit_asked: u.commit_asked,
+                rollback_asked: u.rollback_asked.is_some(),
+                switch_began: u.switch_began_ns.is_some(),
+                trial_began: u.trial_began_ns.is_some(),
+                nodes_len: u.nodes@.len(),
+                acked: u.acknowledged@.to_set(),
+                target_epoch: r.epoch,
+                launches_len: 0,
+                targets_len: 0,
+                parked: Set::empty(),
+                serving: Set::empty(),
+                draining: false,
+                drained: Set::empty(),
+                targets_draining: false,
+                target_left: Set::empty(),
+                previous_stopped: false,
+                previous_exited: Set::empty(),
+                weights_kept: Set::empty(),
+                relaunch_due: Set::empty(),
+                claimed: false,
+                recovery: true,
             },
             ActiveForm::Epoch(t) => SpecActiveUpdate {
                 number: u.number,
@@ -93,6 +151,7 @@ impl Phases {
                 weights_kept: t.weights_kept@.to_set(),
                 relaunch_due: t.relaunch_due@.to_set(),
                 claimed: t.claimed,
+                recovery: false,
             },
         }
     }
@@ -131,6 +190,8 @@ impl Phases {
                 None => awaiting@.len() > 0,
             },
             Some(Continuation::Programs { pending }) => pending@.len() > 0,
+            Some(Continuation::Restarts { pending }) => pending@.len() > 0,
+            Some(Continuation::Publications { pending }) => pending@.len() > 0,
         }
         &&& match &self.active {
             None => true,
@@ -185,6 +246,23 @@ impl Phases {
                             },
                             Some(Continuation::CopySources { .. }) => false,
                             Some(Continuation::Programs { .. }) => false,
+                            Some(Continuation::Restarts { .. }) => false,
+                            Some(Continuation::Publications { .. }) => false,
+                        }
+                    }
+                    ActiveForm::Recovery(r) => {
+                        // A recovery commits or is abandoned once its replicas' starts ended: it has no
+                        // switch, trial or rollback, and its epoch stays recorded.
+                        &&& !u.back
+                        &&& (u.stage == Stage::Preparing || u.stage == Stage::Committed || u.stage == Stage::Abandoned)
+                        &&& !self.trial_observing
+                        &&& u.nodes@.len() == 0
+                        &&& records_dom(self.records@).contains(r.epoch)
+                        &&& match &self.continuation {
+                            None => true,
+                            Some(Continuation::Restarts { .. }) => u.stage == Stage::Preparing,
+                            Some(Continuation::Publications { .. }) => u.stage == Stage::Committed,
+                            _ => false,
                         }
                     }
                 }
@@ -552,6 +630,7 @@ impl Phases {
         requires
             match &u.form {
                 ActiveForm::Generation => true,
+                ActiveForm::Recovery(_) => true,
                 ActiveForm::Epoch(t) => idx_set_wf(t.relaunch_due@, u.nodes@.len()),
             },
     {
@@ -602,6 +681,7 @@ impl Phases {
                     storage_kept: clone_string_vec(u.storage_kept.as_slice()),
                     publish_failed: clone_string_vec(u.publish_failed.as_slice()),
                     program: u.program.is_some(),
+                    recovery: false,
                 }
             }
             ActiveForm::Epoch(t) => {
@@ -648,8 +728,41 @@ impl Phases {
                     storage_kept: clone_string_vec(u.storage_kept.as_slice()),
                     publish_failed: clone_string_vec(u.publish_failed.as_slice()),
                     program: false,
+                    recovery: false,
                 }
             }
+            ActiveForm::Recovery(r) => UpdateSnapshot {
+                number: u.number,
+                digest: clone_string(&u.digest),
+                serving_epoch: u.serving_epoch,
+                target_epoch: r.epoch,
+                stage: u.stage,
+                is_epoch: false,
+                back: u.back,
+                failure: clone_opt_failure(&u.failure),
+                commit_asked: u.commit_asked,
+                rollback_asked: u.rollback_asked.is_some(),
+                switch_began_ns: u.switch_began_ns,
+                switched_in_ns: u.switched_in_ns,
+                trial_began_ns: u.trial_began_ns,
+                trial_ns: u.trial_ns,
+                uncompared: clone_string_vec(u.uncompared.as_slice()),
+                claim_failed: clone_opt_string(&u.claim_failed),
+                generation: None,
+                serving_count: r.started.len(),
+                target_launch_count: r.replicas.len(),
+                shrink: false,
+                kept: None,
+                host_refused: Vec::new(),
+                moved_bytes: 0,
+                drain_ms: 0,
+                build: None,
+                unserved: clone_unserved(u.unserved.as_slice()),
+                storage_kept: clone_string_vec(u.storage_kept.as_slice()),
+                publish_failed: clone_string_vec(u.publish_failed.as_slice()),
+                program: false,
+                recovery: true,
+            },
         }
     }
 
@@ -814,6 +927,8 @@ impl Phases {
                 None => awaiting@.len() > 0,
             },
                 Some(Continuation::Programs { pending }) => pending@.len() > 0,
+                Some(Continuation::Restarts { pending }) => pending@.len() > 0,
+                Some(Continuation::Publications { pending }) => pending@.len() > 0,
             },
             match &old(self).active {
                 None => true,
@@ -867,6 +982,23 @@ impl Phases {
                                 },
                                 Some(Continuation::CopySources { .. }) => false,
                                 Some(Continuation::Programs { .. }) => false,
+                                Some(Continuation::Restarts { .. }) => false,
+                                Some(Continuation::Publications { .. }) => false,
+                            }
+                        }
+                        ActiveForm::Recovery(r) => {
+                            // A recovery commits or is abandoned once its replicas' starts ended: it has no
+                            // switch, trial or rollback, and its epoch stays recorded.
+                            &&& !u.back
+                            &&& (u.stage == Stage::Preparing || u.stage == Stage::Committed || u.stage == Stage::Abandoned)
+                            &&& !old(self).trial_observing
+                            &&& u.nodes@.len() == 0
+                            &&& records_dom(old(self).records@).contains(r.epoch)
+                            &&& match &old(self).continuation {
+                                None => true,
+                                Some(Continuation::Restarts { .. }) => u.stage == Stage::Preparing,
+                                Some(Continuation::Publications { .. }) => u.stage == Stage::Committed,
+                                _ => false,
                             }
                         }
                     }
@@ -907,6 +1039,7 @@ impl Phases {
         let target_epoch = match &u.form {
             ActiveForm::Generation => u.serving_epoch,
             ActiveForm::Epoch(t) => t.plan.epoch,
+            ActiveForm::Recovery(r) => r.epoch,
         };
         let unavailable = if stage_eq(u.stage, Stage::RolledBack) {
             match &u.failure {
@@ -926,7 +1059,7 @@ impl Phases {
             unavail_insert(&mut self.unavailable, m);
         }
         let retire = match u.form {
-            ActiveForm::Generation => Vec::new(),
+            ActiveForm::Generation | ActiveForm::Recovery(_) => Vec::new(),
             ActiveForm::Epoch(t) => t.retire,
         };
         u64_vec_extend(&mut self.retire, retire.as_slice());
@@ -1036,7 +1169,7 @@ impl Phases {
             match res {
                 Some((idx, true)) => match &u.form {
                     ActiveForm::Epoch(t) => idx < t.targets@.len(),
-                    ActiveForm::Generation => false,
+                    ActiveForm::Generation | ActiveForm::Recovery(_) => false,
                 },
                 Some((idx, false)) => idx < u.nodes@.len(),
                 None => true,
@@ -1050,6 +1183,7 @@ impl Phases {
                     match &u.form {
                         ActiveForm::Epoch(t2) => t2.targets@.len() == t.targets@.len(),
                         ActiveForm::Generation => false,
+                        ActiveForm::Recovery(_) => false,
                     },
                 decreases t.targets@.len() - i,
             {
@@ -1303,6 +1437,7 @@ impl Phases {
                 &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
                 &&& match &u.form {
                     ActiveForm::Generation => false,
+                    ActiveForm::Recovery(_) => false,
                     ActiveForm::Epoch(t) => {
                         &&& t.targets@.len() <= t.plan.launches@.len()
                         &&& idx_set_wf(t.parked@, t.targets@.len())
@@ -1350,6 +1485,7 @@ impl Phases {
                 &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
                 &&& match &u.form {
                     ActiveForm::Generation => false,
+                    ActiveForm::Recovery(_) => false,
                     ActiveForm::Epoch(t) => {
                         &&& t.targets@.len() <= t.plan.launches@.len()
                         &&& idx_set_wf(t.parked@, t.targets@.len())
@@ -1865,7 +2001,7 @@ impl Phases {
                     }
                     (t.plan.epoch, t.claimed, Self::node_hosts(t.targets.as_slice()), launches)
                 }
-                ActiveForm::Generation => {
+                ActiveForm::Generation | ActiveForm::Recovery(_) => {
                     proof { assert(false); }
                     return;
                 }
@@ -2241,7 +2377,7 @@ impl Phases {
             final(self).wf(),
             old(self).active.is_some() ==> final(self).spec_view() == old(self).spec_view(),
             old(self).active.is_none() ==> match &spec.form {
-                UpdateForm::Generation | UpdateForm::Program => spec_updater_start_generation(
+                UpdateForm::Generation | UpdateForm::Program { .. } => spec_updater_start_generation(
                     old(self).spec_view(),
                     final(self).spec_view(),
                     spec.number,
@@ -2252,31 +2388,42 @@ impl Phases {
                     spec.number,
                     plan.epoch,
                 ),
+                UpdateForm::Recovery { epoch, .. } => spec_updater_start_recovery(
+                    old(self).spec_view(),
+                    final(self).spec_view(),
+                    spec.number,
+                    *epoch,
+                ),
             },
     {
         if self.active.is_some() {
             self.emit(Output::RefusedInProgress);
             return;
         }
+        if let UpdateForm::Recovery { .. } = &spec.form {
+            self.start_recovery(spec, now_ns);
+            return;
+        }
         self.trial_observing = false;
         let is_gen = match &spec.form {
-            UpdateForm::Generation | UpdateForm::Program => true,
+            UpdateForm::Generation | UpdateForm::Program { .. } | UpdateForm::Recovery { .. } => true,
             UpdateForm::Epoch(_) => false,
         };
         let ghost spec_target_epoch: u64 = match &spec.form {
-            UpdateForm::Generation | UpdateForm::Program => spec.serving_epoch,
+            UpdateForm::Generation | UpdateForm::Program { .. } | UpdateForm::Recovery { .. } => spec.serving_epoch,
             UpdateForm::Epoch(plan) => plan.epoch,
         };
         // A program update swaps the replicas' programs while one replica holds its world's
         // first rank; with none, it is a generation's.
         let program = match &spec.form {
-            UpdateForm::Program => {
+            UpdateForm::Program { standbys } => {
                 let replicas = Self::program_replicas(spec.nodes.as_slice());
                 if replicas.len() > 0 {
                     Some(ProgramSwap {
                         replicas,
                         swapped: Vec::new(),
                         switched: false,
+                        standbys: clone_replicas_of(standbys.as_slice()),
                     })
                 } else {
                     None
@@ -2286,7 +2433,7 @@ impl Phases {
         };
         let swaps = program.is_some();
         let form = match spec.form {
-            UpdateForm::Generation | UpdateForm::Program => ActiveForm::Generation,
+            UpdateForm::Generation | UpdateForm::Program { .. } | UpdateForm::Recovery { .. } => ActiveForm::Generation,
             UpdateForm::Epoch(plan) => {
                 // The epochs earlier updates dropped, whose engines were proven ended: the
                 // update's first claim retires them.
@@ -2336,6 +2483,7 @@ impl Phases {
                 group: clone_string(&spec.group),
                 rank: spec.nodes[i].rank,
                 launch: spec.nodes[i].launch,
+                epoch: None,
             });
             i = i + 1;
         }
@@ -2514,7 +2662,7 @@ impl Phases {
                     clone_string(&u.group),
                     clone_target_launches(t.plan.launches.as_slice()),
                 ),
-                ActiveForm::Generation => return,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => return,
             },
             None => return,
         };
@@ -2589,7 +2737,7 @@ impl Phases {
                         srv,
                     )
                 }
-                ActiveForm::Generation => return,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => return,
             },
             None => return,
         };
@@ -2722,6 +2870,7 @@ impl Phases {
                     &&& records_dom(old(self).records@).contains(t.plan.epoch)
                 }
                 ActiveForm::Generation => false,
+                ActiveForm::Recovery(_) => false,
             },
         ensures
             final(self).wf(),
@@ -3061,12 +3210,15 @@ impl Phases {
                 group,
                 rank,
                 launch,
+                program,
             } => {
+                let program_host = clone_string(&host);
                 self.emit(Output::Adopt {
                     host: clone_string(&host),
                     group,
                     rank,
                     launch,
+                    epoch: None,
                 });
                 self.emit(Output::Command(Command {
                     host,
@@ -3076,6 +3228,18 @@ impl Phases {
                         grow: false,
                     },
                 }));
+                if program {
+                    // The promoted engine executes the serving program from its next step; its
+                    // end is an input, which no update awaits.
+                    let ticket = self.issue();
+                    self.emit(Output::Program(Program {
+                        ticket,
+                        host: program_host,
+                        launch,
+                        build: false,
+                        restore: true,
+                    }));
+                }
             }
             Input::StopEngine { group, launch } => {
                 let ticket = self.issue();
@@ -3111,6 +3275,30 @@ impl Phases {
         };
         if tracked_effect {
             self.forget(ticket);
+        }
+        if self.recovering() {
+            // A recovery takes the ends of its own starts and publications; the retention in
+            // flight takes its own; any other end is of an effect of an update that ended, and
+            // nothing of the recovery depends on it.
+            proof { self.lemma_wf_implies_spec_inv(); }
+            match effect {
+                Effect::Restart { replica } => self.recovery_restart_done(ticket, replica, outcome, now_ns),
+                Effect::Publish { host, .. } => {
+                    if self.publishes(ticket) {
+                        self.recovery_published(ticket, host, outcome, now_ns);
+                    } else {
+                        self.publish_done(host, outcome);
+                    }
+                }
+                Effect::KeepWeights { host, .. } if self.retains(ticket) => {
+                    self.retention_kept(ticket, host, outcome);
+                }
+                Effect::Stop { launch } if self.retains(ticket) => {
+                    self.retention_stopped(ticket, launch, outcome);
+                }
+                _ => {}
+            }
+            return;
         }
         match effect {
             Effect::CopySource { host } => {
@@ -3163,6 +3351,14 @@ impl Phases {
                 self.handle_room_made(update, host, launch, id, made, now_ns);
             }
             Effect::Program { .. } => self.program_done(ticket, outcome, now_ns),
+            Effect::Restart { .. } => {
+                // A start every one of which a recovery awaits before it settles: none ends
+                // outside one.
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+            }
         }
     }
 
@@ -3339,7 +3535,7 @@ impl Phases {
                 u.stage,
                 u.back,
                 match &u.form {
-                    ActiveForm::Generation => true,
+                    ActiveForm::Generation | ActiveForm::Recovery(_) => true,
                     ActiveForm::Epoch(_) => false,
                 },
                 clone_string(&u.group),
@@ -3489,7 +3685,7 @@ impl Phases {
                 let trial_stop = match &self.active {
                     Some(u) => stage_eq(u.stage, Stage::Trial) && match &u.form {
                         ActiveForm::Epoch(t) => t.previous_stopped,
-                        ActiveForm::Generation => false,
+                        ActiveForm::Generation | ActiveForm::Recovery(_) => false,
                     },
                     None => false,
                 };
@@ -3518,7 +3714,7 @@ impl Phases {
             match res {
                 Some((idx, true)) => match &u.form {
                     ActiveForm::Epoch(t) => idx < t.targets@.len(),
-                    ActiveForm::Generation => false,
+                    ActiveForm::Generation | ActiveForm::Recovery(_) => false,
                 },
                 Some((idx, false)) => idx < u.nodes@.len(),
                 None => true,
@@ -3532,6 +3728,7 @@ impl Phases {
                     match &u.form {
                         ActiveForm::Epoch(t2) => t2.targets@.len() == t.targets@.len(),
                         ActiveForm::Generation => false,
+                        ActiveForm::Recovery(_) => false,
                     },
                 decreases t.targets@.len() - i,
             {
@@ -3561,8 +3758,11 @@ impl Phases {
         ensures
             final(self).wf(),
             spec_updater_events(old(self).spec_view(), final(self).spec_view()),
+            old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {
-        if self.active.is_none() {
+        // With no update, or a recovery, in flight, no event moves anything: an engine asking for
+        // room is refused it. A recovery's engines are its replicas' own, which supervise them.
+        if self.active.is_none() || self.recovering() {
             let mut i: usize = 0;
             while i < events.len()
                 invariant
@@ -3588,7 +3788,10 @@ impl Phases {
                 }
                 i = i + 1;
             }
-            proof { self.lemma_wf_implies_spec_inv(); }
+            proof {
+                self.lemma_wf_implies_spec_inv();
+                lemma_same_or_settled_refl(self.spec_view());
+            }
             return;
         }
 
@@ -3789,7 +3992,7 @@ impl Phases {
         }
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation => true,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
                 ActiveForm::Epoch(_) => false,
             },
             None => false,
@@ -3897,6 +4100,7 @@ impl Phases {
             match &old(self).active.unwrap().form {
                 ActiveForm::Epoch(t) => target < t.targets@.len(),
                 ActiveForm::Generation => false,
+                ActiveForm::Recovery(_) => false,
             },
         ensures
             final(self).wf(),
@@ -3951,7 +4155,7 @@ impl Phases {
                 let info = match &self.active {
                     Some(u) => match &u.form {
                         ActiveForm::Epoch(t) => Some((clone_string(&t.targets[target].host), t.targets[target].launch)),
-                        ActiveForm::Generation => None,
+                        ActiveForm::Generation | ActiveForm::Recovery(_) => None,
                     },
                     None => None,
                 };
@@ -3974,7 +4178,7 @@ impl Phases {
                             clone_string(&t.targets[target].host),
                             t.targets[target].launch,
                         )),
-                        ActiveForm::Generation => None,
+                        ActiveForm::Generation | ActiveForm::Recovery(_) => None,
                     },
                     None => None,
                 };
@@ -4010,7 +4214,7 @@ impl Phases {
                             )),
                             _ => None,
                         },
-                        ActiveForm::Generation => None,
+                        ActiveForm::Generation | ActiveForm::Recovery(_) => None,
                     },
                     None => None,
                 };
@@ -4173,6 +4377,7 @@ impl Phases {
             final(self).active.unwrap().nodes@.len() == old(self).active.unwrap().nodes@.len(),
             match (&old(self).active.unwrap().form, &final(self).active.unwrap().form) {
                 (ActiveForm::Generation, ActiveForm::Generation) => true,
+                (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                 (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                 _ => false,
             },
@@ -4203,7 +4408,7 @@ impl Phases {
             let _ = idx_set_insert(&mut u.acknowledged, node, Ghost(nlen));
             let is_epoch = match &u.form {
                 ActiveForm::Epoch(_) => true,
-                ActiveForm::Generation => false,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => false,
             };
             if first && is_epoch {
                 serve_epoch = Some(epoch);
@@ -4237,7 +4442,7 @@ impl Phases {
                         },
                     ))
                 }
-                ActiveForm::Generation => None,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => None,
             },
             None => None,
         };
@@ -4277,7 +4482,7 @@ impl Phases {
                 u.stage,
                 u.back,
                 match &u.form {
-                    ActiveForm::Generation => true,
+                    ActiveForm::Generation | ActiveForm::Recovery(_) => true,
                     ActiveForm::Epoch(_) => false,
                 },
             ),
@@ -4627,6 +4832,7 @@ impl Phases {
                 group,
                 rank,
                 launch,
+                epoch: None,
             });
             self.previous_serves(idx);
             self.progress(now_ns);
@@ -4643,8 +4849,13 @@ impl Phases {
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_updater_commit(old(self).spec_view(), final(self).spec_view()),
+            !old(self).spec_recovering() ==> spec_updater_commit(old(self).spec_view(), final(self).spec_view()),
+            old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {
+        // A recovery commits once its replicas started, which no operator's decision changes.
+        if self.recovering() {
+            return;
+        }
         let mut do_commit = false;
         if let Some(mut u) = self.active.take() {
             match (u.stage, u.back) {
@@ -4670,8 +4881,13 @@ impl Phases {
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_updater_rollback(old(self).spec_view(), final(self).spec_view()),
+            !old(self).spec_recovering() ==> spec_updater_rollback(old(self).spec_view(), final(self).spec_view()),
+            old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {
+        // A recovery has nothing to go back to: its replicas served nothing before it.
+        if self.recovering() {
+            return;
+        }
         let (stage, back) = match &self.active {
             Some(u) => (u.stage, u.back),
             None => {
@@ -4711,6 +4927,7 @@ impl Phases {
     fn abandon(&mut self, failure: Failure, now_ns: u64)
         requires
             old(self).wf(),
+            !old(self).spec_recovering(),
             old(self).active.is_some(),
             !old(self).active.unwrap().back,
             old(self).active.unwrap().stage == Stage::Preparing,
@@ -4720,7 +4937,7 @@ impl Phases {
     {
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation => true,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
                 ActiveForm::Epoch(_) => false,
             },
             None => {
@@ -4799,7 +5016,7 @@ impl Phases {
                         tls,
                     )
                 }
-                ActiveForm::Generation => {
+                ActiveForm::Generation | ActiveForm::Recovery(_) => {
                     proof { self.lemma_wf_implies_spec_inv(); }
                     return;
                 }
@@ -4867,6 +5084,7 @@ impl Phases {
             match (&old(self).active, failed) {
                 (Some(u), Some(idx)) => match &u.form {
                     ActiveForm::Generation => idx < u.nodes@.len(),
+                    ActiveForm::Recovery(_) => idx < u.nodes@.len(),
                     ActiveForm::Epoch(t) => idx < t.targets@.len(),
                 },
                 _ => true,
@@ -4880,6 +5098,7 @@ impl Phases {
                         && final(self).active.unwrap().number == u.number
                         && match (&u.form, &final(self).active.unwrap().form) {
                             (ActiveForm::Generation, ActiveForm::Generation) => true,
+                            (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                             (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                             _ => false,
                         }
@@ -4906,7 +5125,7 @@ impl Phases {
             Some(u) => u.program.is_some()
                 && stage_eq(u.stage, Stage::Switching)
                 && match &u.form {
-                    ActiveForm::Generation => true,
+                    ActiveForm::Generation | ActiveForm::Recovery(_) => true,
                     ActiveForm::Epoch(_) => false,
                 },
             None => false,
@@ -4921,7 +5140,7 @@ impl Phases {
         }
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation => true,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
                 ActiveForm::Epoch(_) => false,
             },
             None => return,
@@ -5432,6 +5651,36 @@ impl Phases {
             }
             self.emit(Output::EpochCommitted { epoch });
             i = i + 1;
+        }
+        // Every parked standby installs the target's program the replicas execute: each is an
+        // effect whose end is an input, which the ended update does not await.
+        let standbys = match &self.active {
+            Some(u) => match &u.program {
+                Some(swap) => clone_replicas_of(swap.standbys.as_slice()),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let mut s: usize = 0;
+        while s < standbys.len()
+            invariant
+                0 <= s <= standbys@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.ended == old(self).ended,
+                self.trial_observing == old(self).trial_observing,
+                self.active == old(self).active,
+            decreases standbys@.len() - s,
+        {
+            let ticket = self.issue();
+            self.emit(Output::Program(Program {
+                ticket,
+                host: clone_string(&standbys[s].0),
+                launch: standbys[s].1,
+                build: false,
+                restore: false,
+            }));
+            s = s + 1;
         }
         self.set_stage_and_emit(Stage::Committed);
         self.finish_if_ended(now_ns);
@@ -6155,16 +6404,489 @@ impl Phases {
         self.retention_progress();
     }
 
+    /// Starts a recovery ([`UpdateForm::Recovery`]): its epoch is recorded preparing and every
+    /// replica's engine is started at it, each start an effect whose end is an input
+    /// ([`Restart::started`], [`Restart::failed`]). With no replica to start, the epoch is released
+    /// and the recovery abandoned at once.
+    fn start_recovery(&mut self, spec: UpdateSpec, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_none(),
+            spec.form is Recovery,
+        ensures
+            final(self).wf(),
+            match spec.form {
+                UpdateForm::Recovery { epoch, .. } => spec_updater_start_recovery(
+                    old(self).spec_view(),
+                    final(self).spec_view(),
+                    spec.number,
+                    epoch,
+                ),
+                _ => false,
+            },
+    {
+        let ghost pre = self.spec_view();
+        let number = spec.number;
+        let (epoch, replicas, hosts) = match spec.form {
+            UpdateForm::Recovery { epoch, replicas, hosts } => (epoch, replicas, hosts),
+            _ => return,
+        };
+        self.trial_observing = false;
+        let modules = clone_string(&spec.target_modules);
+        records_insert(
+            &mut self.records,
+            epoch,
+            EpochRecord {
+                status: EpochStatus::Preparing,
+                modules,
+                previous: None,
+                generation: None,
+            },
+        );
+        self.emit(Output::EpochRecorded {
+            epoch,
+            status: EpochStatus::Preparing,
+            generation: None,
+            build: None,
+        });
+        let starts = clone_replicas(replicas.as_slice());
+        self.active = Some(ActiveUpdate {
+            number,
+            digest: spec.digest,
+            serving_epoch: spec.serving_epoch,
+            group: spec.group,
+            target_modules: spec.target_modules,
+            has_package_source: spec.has_package_source,
+            stage: Stage::Preparing,
+            form: ActiveForm::Recovery(Box::new(Recovery {
+                epoch,
+                replicas,
+                hosts,
+                started: Vec::new(),
+                failed: Vec::new(),
+            })),
+            nodes: Vec::new(),
+            acknowledged: Vec::new(),
+            back: false,
+            failure: None,
+            commit_asked: false,
+            rollback_asked: None,
+            trial_ns: spec.trial_ns,
+            switch_began_ns: None,
+            switched_in_ns: None,
+            trial_began_ns: None,
+            uncompared: Vec::new(),
+            claim_failed: None,
+            unserved: Vec::new(),
+            storage_kept: Vec::new(),
+            publish_failed: Vec::new(),
+            program: None,
+        });
+        self.emit(Output::StageEntered {
+            update: number,
+            stage: Stage::Preparing,
+        });
+        proof {
+            self.lemma_wf_implies_spec_inv();
+            assert(self.spec_view().records.contains_key(epoch));
+            assert(self.spec_view().records[epoch].status == EpochStatus::Preparing);
+        }
+        let ghost started_view = self.spec_view();
+        // Every replica starts at once: the starts are independent of one another.
+        let mut pending: Vec<(Ticket, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < starts.len()
+            invariant
+                0 <= i <= starts@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.spec_view() == started_view,
+                self.spec_recovering(),
+                self.active.unwrap().stage == Stage::Preparing,
+                match &self.active.unwrap().form {
+                    ActiveForm::Recovery(r) => r.started@.len() == 0,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+                pending@.len() == i,
+            decreases starts@.len() - i,
+        {
+            let ticket = self.issue();
+            self.emit(Output::Restart(Restart {
+                ticket,
+                replica: starts[i].0,
+                host: clone_string(&starts[i].1),
+                epoch,
+            }));
+            pending.push((ticket, starts[i].0));
+            i = i + 1;
+        }
+        if pending.len() > 0 {
+            self.continuation = Some(Continuation::Restarts { pending });
+            proof {
+                self.lemma_wf_implies_spec_inv();
+                assert(self.spec_view().records == started_view.records);
+            }
+        } else {
+            self.recovery_settle(now_ns);
+        }
+    }
+
+    /// The start `ticket` of replica `replica`'s engine ended as `outcome` states: an engine that
+    /// started is adopted into supervision as serving the recovery's epoch, and one that did not
+    /// leaves its replica serving nothing. Once every start ended, the recovery settles.
+    fn recovery_restart_done(&mut self, ticket: Ticket, replica: u64, outcome: Outcome, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).spec_recovering(),
+        ensures
+            final(self).wf(),
+            spec_updater_recovery_done(old(self).spec_view(), final(self).spec_view()),
+    {
+        let ghost pre = self.spec_view();
+        proof { self.lemma_wf_implies_spec_inv(); }
+        let rest = match &self.continuation {
+            Some(Continuation::Restarts { pending }) => Self::restarts_but(pending.as_slice(), ticket),
+            _ => return,
+        };
+        let (rest, found) = rest;
+        if !found {
+            return;
+        }
+        let (epoch, group, host) = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Recovery(r) => (r.epoch, clone_string(&u.group), Self::replica_host(r.replicas.as_slice(), replica)),
+                _ => return,
+            },
+            None => return,
+        };
+        let started = match &outcome {
+            Outcome::Started(launch) => Some(*launch),
+            _ => None,
+        };
+        let reason = outcome_reason(outcome);
+        let ghost stage = self.active.unwrap().stage;
+        if let Some(mut u) = self.active.take() {
+            u.form = match u.form {
+                ActiveForm::Recovery(mut r) => {
+                    match started {
+                        Some(launch) => r.started.push((replica, launch)),
+                        None => r.failed.push(fmt_restart_failed(replica, reason.as_str())),
+                    }
+                    ActiveForm::Recovery(r)
+                }
+                other => other,
+            };
+            if started.is_none() {
+                u.unserved.push((replica, reason));
+            }
+            self.active = Some(u);
+        }
+        proof {
+            assert(self.active.unwrap().stage == stage);
+            assert(self.spec_recovering());
+        }
+        if let Some(launch) = started {
+            // The engine the leader started serves the epoch: supervision reports and stops it
+            // like the engines the updater starts itself.
+            self.emit(Output::Adopt {
+                host,
+                group,
+                rank: 0,
+                launch,
+                epoch: Some(epoch),
+            });
+        }
+        if rest.len() > 0 {
+            self.continuation = Some(Continuation::Restarts { pending: rest });
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        self.continuation = None;
+        proof { self.lemma_wf_implies_spec_inv(); }
+        self.recovery_settle(now_ns);
+    }
+
+    /// Every start of the recovery ended. When a replica's engine started, the epoch is recorded
+    /// serving, requests are routed to it, the recovery commits and every host publishes the
+    /// epoch, each publication an effect whose end is an input; when none started, the epoch is
+    /// released and the recovery abandoned. A start that failed is the recovery's failure.
+    fn recovery_settle(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).spec_recovering(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+        ensures
+            final(self).wf(),
+            ({
+                let u = old(self).spec_view().active.unwrap();
+                let post = final(self).spec_view();
+                ||| {
+                    &&& post.active.is_some()
+                    &&& post.active.unwrap().number == u.number
+                    &&& post.active.unwrap().recovery
+                    &&& post.active.unwrap().target_epoch == u.target_epoch
+                    &&& post.active.unwrap().stage == Stage::Committed
+                    &&& !post.active.unwrap().back
+                    &&& post.continuation == SpecContinuation::Publications
+                    &&& post.ended == old(self).spec_view().ended
+                    &&& post.records.contains_key(u.target_epoch)
+                    &&& post.records[u.target_epoch].status == EpochStatus::Serving
+                }
+                ||| {
+                    &&& post.active.is_none()
+                    &&& !post.trial_observing
+                    &&& post.continuation == SpecContinuation::None
+                    &&& post.records.contains_key(u.target_epoch)
+                    &&& ((post.ended == spec_ended_append(old(self).spec_view().ended, (u.number, Stage::Committed))
+                            && post.records[u.target_epoch].status == EpochStatus::Serving)
+                        || (post.ended == spec_ended_append(old(self).spec_view().ended, (u.number, Stage::Abandoned))
+                            && post.records[u.target_epoch].status == EpochStatus::Released))
+                }
+            }),
+            // With no replica started, the recovery is abandoned.
+            match &old(self).active.unwrap().form {
+                ActiveForm::Recovery(r) => r.started@.len() == 0 ==> {
+                    &&& final(self).active.is_none()
+                    &&& final(self).continuation.is_none()
+                    &&& !final(self).trial_observing
+                    &&& final(self).spec_view().records.contains_key(r.epoch)
+                    &&& final(self).spec_view().records[r.epoch].status == EpochStatus::Released
+                    &&& final(self).spec_view().ended == spec_ended_append(
+                        old(self).spec_view().ended,
+                        (old(self).spec_view().active.unwrap().number, Stage::Abandoned),
+                    )
+                },
+                _ => true,
+            },
+    {
+        let ghost u0 = self.spec_view().active.unwrap();
+        let (epoch, started_any, failed, hosts, modules) = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Recovery(r) => (
+                    r.epoch,
+                    r.started.len() > 0,
+                    clone_string_vec(r.failed.as_slice()),
+                    clone_string_vec(r.hosts.as_slice()),
+                    clone_string(&u.target_modules),
+                ),
+                _ => return,
+            },
+            None => return,
+        };
+        if let Some(mut u) = self.active.take() {
+            if failed.len() > 0 {
+                u.failure = Some(Failure::new(FailureKind::SpawnFailed, join_strings(failed.as_slice())));
+            } else if !started_any {
+                u.failure = Some(Failure::new(
+                    FailureKind::SpawnFailed,
+                    "the recovery had no replica to start".to_owned(),
+                ));
+            }
+            self.active = Some(u);
+        }
+        let status = if started_any { EpochStatus::Serving } else { EpochStatus::Released };
+        records_insert(
+            &mut self.records,
+            epoch,
+            EpochRecord {
+                status,
+                modules,
+                previous: None,
+                generation: None,
+            },
+        );
+        self.emit(Output::EpochRecorded {
+            epoch,
+            status,
+            generation: None,
+            build: None,
+        });
+        proof {
+            assert(self.spec_view().records.contains_key(epoch));
+            assert(self.spec_view().records[epoch].status == status);
+        }
+        if !started_any {
+            self.set_stage_and_emit(Stage::Abandoned);
+            self.finish_if_ended(now_ns);
+            return;
+        }
+        self.emit(Output::Serve { epoch });
+        proof { self.lemma_wf_implies_spec_inv(); }
+        let ghost committed_view = self.spec_view();
+        // Every host publishes the epoch at once: the publications are independent. The
+        // recovery commits as they are asked for, and ends once each ended.
+        let mut pending: Vec<Ticket> = Vec::new();
+        let mut h: usize = 0;
+        while h < hosts.len()
+            invariant
+                0 <= h <= hosts@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.spec_view() == committed_view,
+                self.spec_recovering(),
+                self.active.unwrap().stage == Stage::Preparing,
+                pending@.len() == h,
+            decreases hosts@.len() - h,
+        {
+            let ticket = self.issue();
+            self.emit(Output::Publish(Publish {
+                ticket,
+                host: clone_string(&hosts[h]),
+                epoch,
+            }));
+            pending.push(ticket);
+            h = h + 1;
+        }
+        if pending.len() > 0 {
+            self.continuation = Some(Continuation::Publications { pending });
+            self.set_stage_and_emit(Stage::Committed);
+            proof { self.lemma_wf_implies_spec_inv(); }
+        } else {
+            self.set_stage_and_emit(Stage::Committed);
+            self.finish_if_ended(now_ns);
+        }
+    }
+
+    /// The publication `ticket` of the committed recovery's epoch on `host` ended as `outcome`
+    /// states: one that failed is reported. Once every publication ended, the recovery ends.
+    fn recovery_published(&mut self, ticket: Ticket, host: String, outcome: Outcome, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).spec_recovering(),
+        ensures
+            final(self).wf(),
+            spec_updater_recovery_done(old(self).spec_view(), final(self).spec_view()),
+    {
+        proof { self.lemma_wf_implies_spec_inv(); }
+        let (rest, found) = match &self.continuation {
+            Some(Continuation::Publications { pending }) => Self::tickets_without(pending.as_slice(), ticket),
+            _ => return,
+        };
+        if !found {
+            return;
+        }
+        let failed = match &outcome {
+            Outcome::Done => false,
+            _ => true,
+        };
+        if failed {
+            let reason = outcome_reason(outcome);
+            if let Some(mut u) = self.active.take() {
+                u.publish_failed.push(fmt_host_msg(host.as_str(), reason.as_str()));
+                self.active = Some(u);
+            }
+        }
+        if rest.len() > 0 {
+            self.continuation = Some(Continuation::Publications { pending: rest });
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        self.continuation = None;
+        self.finish_if_ended(now_ns);
+    }
+
+    /// The restarts `pending` but `ticket`'s, and whether `ticket` was among them.
+    fn restarts_but(pending: &[(Ticket, u64)], ticket: Ticket) -> (res: (Vec<(Ticket, u64)>, bool))
+        ensures
+            res.0@.len() <= pending@.len(),
+            !res.1 ==> res.0@.len() == pending@.len(),
+    {
+        let mut rest: Vec<(Ticket, u64)> = Vec::new();
+        let mut found = false;
+        let mut i: usize = 0;
+        while i < pending.len()
+            invariant
+                0 <= i <= pending@.len(),
+                rest@.len() <= i,
+                !found ==> rest@.len() == i,
+            decreases pending@.len() - i,
+        {
+            if pending[i].0 == ticket {
+                found = true;
+            } else {
+                rest.push(pending[i]);
+            }
+            i = i + 1;
+        }
+        (rest, found)
+    }
+
+    /// The tickets `pending` but `ticket`, and whether `ticket` was among them.
+    fn tickets_without(pending: &[Ticket], ticket: Ticket) -> (res: (Vec<Ticket>, bool))
+        ensures
+            res.0@.len() <= pending@.len(),
+    {
+        let mut rest: Vec<Ticket> = Vec::new();
+        let mut found = false;
+        let mut i: usize = 0;
+        while i < pending.len()
+            invariant
+                0 <= i <= pending@.len(),
+                rest@.len() <= i,
+            decreases pending@.len() - i,
+        {
+            if pending[i] == ticket {
+                found = true;
+            } else {
+                rest.push(pending[i]);
+            }
+            i = i + 1;
+        }
+        (rest, found)
+    }
+
+    /// Whether `ticket` is a publication of the committed recovery in flight.
+    fn publishes(&self, ticket: Ticket) -> bool {
+        match &self.continuation {
+            Some(Continuation::Publications { pending }) => {
+                let mut i: usize = 0;
+                while i < pending.len()
+                    invariant
+                        0 <= i <= pending@.len(),
+                    decreases pending@.len() - i,
+                {
+                    if pending[i] == ticket {
+                        return true;
+                    }
+                    i = i + 1;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The host of replica `replica`'s engine among the recovery's `replicas`.
+    fn replica_host(replicas: &[(u64, String)], replica: u64) -> String {
+        let mut i: usize = 0;
+        while i < replicas.len()
+            invariant
+                0 <= i <= replicas@.len(),
+            decreases replicas@.len() - i,
+        {
+            if replicas[i].0 == replica {
+                return clone_string(&replicas[i].1);
+            }
+            i = i + 1;
+        }
+        String::new()
+    }
+
     fn prepared(u: &ActiveUpdate) -> (res: bool)
         ensures
             res ==> match &u.form {
                 ActiveForm::Generation => true,
                 ActiveForm::Epoch(t) => t.targets@.len() > 0,
+                ActiveForm::Recovery(_) => false,
             },
     {
         match &u.form {
             ActiveForm::Generation => u.acknowledged.len() == u.nodes.len(),
             ActiveForm::Epoch(t) => !t.targets.is_empty() && t.parked.len() == t.targets.len(),
+            // A recovery does not prepare: its replicas start directly at its epoch.
+            ActiveForm::Recovery(_) => false,
         }
     }
 
@@ -6208,6 +6930,7 @@ impl Phases {
             !old(self).active.unwrap().back,
             match &old(self).active.unwrap().form {
                 ActiveForm::Generation => true,
+                ActiveForm::Recovery(_) => false,
                 ActiveForm::Epoch(t) => t.targets@.len() > 0,
             },
         ensures
@@ -6223,7 +6946,7 @@ impl Phases {
         let mut cmds: Vec<(String, u64, EngineCommand)> = Vec::new();
         if let Some(u) = &self.active {
             match &u.form {
-                ActiveForm::Generation => {
+                ActiveForm::Generation | ActiveForm::Recovery(_) => {
                     let mut i: usize = 0;
                     while i < u.nodes.len()
                         invariant
@@ -6274,6 +6997,7 @@ impl Phases {
                 self.active.unwrap().switch_began_ns.is_some(),
                 match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
                     (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                     (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                     _ => false,
                 },
@@ -6350,7 +7074,7 @@ impl Phases {
                     done = t.draining && t.drained.len() == u.nodes.len();
                     u.form = ActiveForm::Epoch(t);
                 }
-                ActiveForm::Generation => {
+                ActiveForm::Generation | ActiveForm::Recovery(_) => {
                     done = u.acknowledged.len() == u.nodes.len();
                 }
             }
@@ -6368,6 +7092,7 @@ impl Phases {
                 !self.active.unwrap().back,
                 match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
                     (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                     (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                     _ => false,
                 },
@@ -6409,7 +7134,7 @@ impl Phases {
             };
             u.trial_began_ns = Some(now_ns);
             match u.form {
-                ActiveForm::Generation => {
+                ActiveForm::Generation | ActiveForm::Recovery(_) => {
                     let mut ri: usize = 0;
                     while ri < prev_recs.len()
                         invariant
@@ -6459,6 +7184,7 @@ impl Phases {
                 self.active.unwrap().trial_began_ns.is_some(),
                 match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
                     (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                     (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                     _ => false,
                 },
@@ -6513,6 +7239,7 @@ impl Phases {
                 !self.active.unwrap().back,
                 match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
                     (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                     (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                     _ => false,
                 },
@@ -6548,6 +7275,7 @@ impl Phases {
                         && final(self).active.unwrap().number == u.number
                         && match (&u.form, &final(self).active.unwrap().form) {
                             (ActiveForm::Generation, ActiveForm::Generation) => true,
+                            (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                             (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                             _ => false,
                         }
@@ -6568,7 +7296,7 @@ impl Phases {
         };
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation => true,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
                 ActiveForm::Epoch(_) => false,
             },
             None => return,
@@ -6721,7 +7449,7 @@ impl Phases {
                         steps,
                     )
                 }
-                ActiveForm::Generation => return,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => return,
             },
             None => return,
         };
@@ -6815,6 +7543,7 @@ impl Phases {
                         && final(self).active.unwrap().number == u.number
                         && match (&u.form, &final(self).active.unwrap().form) {
                             (ActiveForm::Generation, ActiveForm::Generation) => true,
+                            (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
                             (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
                             _ => false,
                         }
@@ -6837,7 +7566,7 @@ impl Phases {
         }
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation => true,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
                 ActiveForm::Epoch(_) => false,
             },
             None => return,
@@ -7027,6 +7756,20 @@ spec fn spec_finish_rank(finish: ClaimFinish) -> nat {
 /// Concrete-to-abstract step relation connecting every [`Updater::take`] input directly to the
 /// corresponding TLA+ action (`Updater.tla` / `spec_next`).
 pub open spec fn spec_updater_step_for_input(pre: SpecUpdater, post: SpecUpdater, input: Input) -> bool {
+    if spec_updater_recovering(pre) {
+        // A recovery moves on by the ends of its own effects alone.
+        match input {
+            Input::Adopt { .. } => spec_updater_adopt(pre, post),
+            Input::Done { .. } => spec_updater_recovery_done(pre, post),
+            _ => post == pre,
+        }
+    } else {
+        spec_updater_step_unless_recovering(pre, post, input)
+    }
+}
+
+/// [`spec_updater_step_for_input`] while no recovery is in flight.
+pub open spec fn spec_updater_step_unless_recovering(pre: SpecUpdater, post: SpecUpdater, input: Input) -> bool {
     match input {
         Input::Adopt { .. } => spec_updater_adopt(pre, post),
         Input::Apply { spec, .. } => {
@@ -7034,9 +7777,11 @@ pub open spec fn spec_updater_step_for_input(pre: SpecUpdater, post: SpecUpdater
                 post == pre
             } else {
                 match spec.form {
-                    UpdateForm::Generation | UpdateForm::Program =>
+                    UpdateForm::Generation | UpdateForm::Program { .. } =>
                         spec_updater_start_generation(pre, post, spec.number),
                     UpdateForm::Epoch(plan) => spec_updater_start_epoch(pre, post, spec.number, plan.epoch),
+                    UpdateForm::Recovery { epoch, .. } =>
+                        spec_updater_start_recovery(pre, post, spec.number, epoch),
                 }
             }
         }
@@ -7065,6 +7810,7 @@ pub closed spec fn spec_ticket(output: Output) -> Option<Ticket> {
         Output::Relaunch(e) => Some(e.ticket),
         Output::AskRoom(e) => Some(e.ticket),
         Output::Program(e) => Some(e.ticket),
+        Output::Restart(e) => Some(e.ticket),
         _ => None,
     }
 }
@@ -7242,6 +7988,26 @@ pub proof fn lemma_take_refines_spec_next(
         commit_decided: commit_decided_post,
         ..s
     };
+    if spec_updater_recovering(pre.spec_view()) {
+        // A recovery moves on by the ends of its own effects alone.
+        match input {
+            Input::Adopt { .. } => {
+                assert(spec_adopt(s, post_s));
+            }
+            Input::Done { .. } => {
+                if post.spec_view() == pre.spec_view() {
+                    assert(post_s == s);
+                } else {
+                    assert(spec_recovery_step(s, post_s));
+                }
+            }
+            _ => {
+                assert(post_s == s);
+            }
+        }
+        lemma_spec_next_preserves_inv(s, post_s);
+        return post_s;
+    }
     match input {
         Input::Adopt { .. } => {
             assert(spec_adopt(s, post_s));
@@ -7251,11 +8017,15 @@ pub proof fn lemma_take_refines_spec_next(
                 assert(post_s == s);
             } else {
                 match spec.form {
-                    UpdateForm::Generation | UpdateForm::Program => {
+                    UpdateForm::Generation | UpdateForm::Program { .. } => {
                         assert(spec_start_generation(s, post_s));
                     }
                     UpdateForm::Epoch(_) => {
                         assert(spec_start_epoch(s, post_s));
+                    }
+                    UpdateForm::Recovery { epoch, .. } => {
+                        assert(spec_updater_start_recovery(s.daemon, post_s.daemon, spec.number, epoch));
+                        assert(spec_start_recovery(s, post_s));
                     }
                 }
             }

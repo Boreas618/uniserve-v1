@@ -87,6 +87,16 @@ pub(crate) struct EpochSwitch {
     pub(crate) bystanders: Vec<Node>,
 }
 
+/// What a recovery states: the replicas whose engines are gone, each started again at `epoch`,
+/// whose record is `record`, and the hosts that publish the epoch.
+pub(crate) struct Recovery {
+    pub(crate) epoch: u64,
+    pub(crate) record: EpochRecord,
+    /// Each replica to start again, by its ordinal and the host of its engine's first rank.
+    pub(crate) replicas: Vec<(u64, String)>,
+    pub(crate) hosts: Vec<String>,
+}
+
 /// Non-core daemon payload retained while an update is in flight so backend effects
 /// (`CopySource`, `Spawn`, `Prepare`, `EpochRecorded`, `EpochSwitched`) carry full protobuf and
 /// configuration objects.
@@ -103,7 +113,8 @@ pub(crate) struct ActivePayload {
 pub(crate) struct Update {
     number: u64,
     target: Epoch,
-    serving: EpochId,
+    /// The number of the epoch the deployment serves.
+    serving: u64,
     group: String,
     nodes: Vec<Node>,
     trial: Duration,
@@ -111,6 +122,11 @@ pub(crate) struct Update {
     /// Whether the serving engines first try to take the target's modules as a program at their
     /// next step ([`core::UpdateForm::Program`]).
     program: bool,
+    /// The parked standbys of a program update, each by the host and launch of its world's first
+    /// rank, which install the target's program once the update committed.
+    standbys: Vec<(String, u64)>,
+    /// The recovery the update is ([`core::UpdateForm::Recovery`]), if it is one.
+    recovery: Option<Box<Recovery>>,
 }
 
 impl Update {
@@ -128,36 +144,66 @@ impl Update {
         Self {
             number,
             target,
-            serving,
+            serving: serving.number(),
             group,
             nodes,
             trial,
             switch: None,
             program: false,
+            standbys: Vec::new(),
+            recovery: None,
         }
     }
 
     /// A program update: a generation update whose target's modules differ from the serving
     /// ones in the program alone, as far as the daemon tells; the serving engines `nodes` take
     /// the target's program at their next step, and the update goes on as a generation's when
-    /// the first replica's engine finds the modules computing otherwise on the devices.
+    /// the first replica's engine finds the modules computing otherwise on the devices. Once it
+    /// committed, the parked standbys `standbys` install the target's program too.
     pub(crate) fn program(
         number: u64,
         target: Epoch,
         serving: EpochId,
         group: String,
         nodes: Vec<Node>,
+        standbys: Vec<(String, u64)>,
         trial: Duration,
+    ) -> Self {
+        Self {
+            number,
+            target,
+            serving: serving.number(),
+            group,
+            nodes,
+            trial,
+            switch: None,
+            program: true,
+            standbys,
+            recovery: None,
+        }
+    }
+
+    /// A recovery: the replicas whose engines are gone, `recovery`'s, start again directly at its
+    /// epoch, `target`'s configuration, which no engine served before; `serving` is the epoch the
+    /// deployment served last.
+    pub(crate) fn recovery(
+        number: u64,
+        target: Epoch,
+        serving: u64,
+        group: String,
+        recovery: Recovery,
     ) -> Self {
         Self {
             number,
             target,
             serving,
             group,
-            nodes,
-            trial,
+            nodes: Vec::new(),
+            trial: Duration::ZERO,
             switch: None,
-            program: true,
+            program: false,
+            standbys: Vec::new(),
+            recovery: Some(Box::new(recovery)),
         }
     }
 
@@ -177,12 +223,14 @@ impl Update {
         Self {
             number,
             target,
-            serving,
+            serving: serving.number(),
             group,
             nodes,
             trial,
             switch: Some(Box::new(switch)),
             program: false,
+            standbys: Vec::new(),
+            recovery: None,
         }
     }
 
@@ -200,7 +248,32 @@ impl Update {
         let core_nodes: Vec<core::Node> = self.nodes.iter().map(Node::to_core).collect();
 
         let (form, launches, target_epoch, epoch_record) = match self.switch {
-            None if self.program => (core::UpdateForm::Program, Vec::new(), None, None),
+            None if let Some(recovery) = self.recovery => {
+                let Recovery {
+                    epoch,
+                    record,
+                    replicas,
+                    hosts,
+                } = *recovery;
+                (
+                    core::UpdateForm::Recovery {
+                        epoch,
+                        replicas,
+                        hosts,
+                    },
+                    Vec::new(),
+                    Some(epoch),
+                    Some(record),
+                )
+            }
+            None if self.program => (
+                core::UpdateForm::Program {
+                    standbys: self.standbys,
+                },
+                Vec::new(),
+                None,
+                None,
+            ),
             None => (core::UpdateForm::Generation, Vec::new(), None, None),
             Some(switch) => {
                 let target_launches: Vec<core::TargetLaunch> = switch
@@ -252,7 +325,7 @@ impl Update {
         let spec = core::UpdateSpec {
             number: self.number,
             digest,
-            serving_epoch: self.serving.number(),
+            serving_epoch: self.serving,
             group: self.group,
             target_modules,
             has_package_source,
@@ -493,6 +566,17 @@ pub(crate) fn snapshot_to_report(
     now_ns: u64,
     build_fallback: Option<String>,
 ) -> UpdateReport {
+    let unserved = snap
+        .unserved
+        .iter()
+        .map(|(engine, reason)| {
+            if snap.recovery {
+                format!("replica {engine}: {reason}")
+            } else {
+                format!("launch generation {engine}: {reason}")
+            }
+        })
+        .collect();
     let epoch_form = snap.is_epoch.then(|| EpochSwitchReport {
         build: snap
             .build
@@ -508,13 +592,6 @@ pub(crate) fn snapshot_to_report(
         previous_epoch_kept: snap.kept.map_or(PreviousEpoch::Parked, keep_to_previous),
         host_refused: snap.host_refused.clone(),
         moved_to_host_bytes: snap.moved_bytes,
-        unserved: snap
-            .unserved
-            .iter()
-            .map(|(launch, reason)| format!("launch generation {launch}: {reason}"))
-            .collect(),
-        storage_kept: snap.storage_kept.clone(),
-        publish_failed: snap.publish_failed.clone(),
     });
     let deadline_s = (snap.stage == core::Stage::Trial)
         .then(|| {
@@ -529,6 +606,10 @@ pub(crate) fn snapshot_to_report(
     UpdateReport {
         change: if snap.is_epoch {
             ChangeForm::Epoch
+        } else if snap.recovery {
+            ChangeForm::Recovery
+        } else if snap.program {
+            ChangeForm::Program
         } else {
             ChangeForm::Generation
         },
@@ -545,6 +626,9 @@ pub(crate) fn snapshot_to_report(
         uncompared: snap.uncompared.clone(),
         claim_failed: snap.claim_failed.clone(),
         generation: snap.generation,
+        unserved,
+        storage_kept: snap.storage_kept.clone(),
+        publish_failed: snap.publish_failed.clone(),
         epoch_form,
         trial: None,
         transfers: None,
@@ -581,6 +665,16 @@ fn target_launch_json(launch: &core::TargetLaunch) -> Value {
     })
 }
 
+/// A recovery's replicas as the model names them: each by its ordinal and its engine's host.
+fn recovery_replicas_json(replicas: &[(u64, String)]) -> Value {
+    json!(
+        replicas
+            .iter()
+            .map(|(replica, host)| json!({"replica": replica, "host": host}))
+            .collect::<Vec<_>>()
+    )
+}
+
 fn indices_json(set: &BTreeSet<usize>) -> Vec<usize> {
     set.iter().map(|i| i + 1).collect()
 }
@@ -592,7 +686,8 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
         "form": match spec.form {
             core::UpdateForm::Generation => "generation",
             core::UpdateForm::Epoch(_) => "epoch",
-            core::UpdateForm::Program => "program",
+            core::UpdateForm::Program { .. } => "program",
+            core::UpdateForm::Recovery { .. } => "recovery",
         },
         "digest": spec.digest,
         "se": spec.serving_epoch,
@@ -612,6 +707,19 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
         "claimed": false, "keeps": "parked", "recompute": false, "complete": false,
         "tlayouts": [], "retire": [], "bystanders": [],
     });
+    if let (
+        core::UpdateForm::Recovery {
+            epoch,
+            replicas,
+            hosts,
+        },
+        Some(fields),
+    ) = (&spec.form, model.as_object_mut())
+    {
+        fields.insert("te".to_owned(), json!(epoch));
+        fields.insert("replicas".to_owned(), recovery_replicas_json(replicas));
+        fields.insert("hosts".to_owned(), json!(hosts));
+    }
     if let (core::UpdateForm::Epoch(plan), Some(fields)) = (&spec.form, model.as_object_mut()) {
         let mut layouts = plan.target_layouts.clone();
         layouts.sort();
@@ -657,7 +765,13 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
 pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
     let mut model = json!({
         "n": m.number,
-        "form": if m.is_epoch { "epoch" } else { "generation" },
+        "form": if m.is_epoch {
+            "epoch"
+        } else if m.recovery.is_some() {
+            "recovery"
+        } else {
+            "generation"
+        },
         "digest": m.digest,
         "se": m.serving_epoch,
         "phase": m.stage.name(),
@@ -676,6 +790,25 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
         "claimed": false, "keeps": "parked", "recompute": false, "complete": false,
         "tlayouts": [], "retire": [], "bystanders": [],
     });
+    if let (Some(recovery), Some(fields)) = (&m.recovery, model.as_object_mut()) {
+        fields.insert("te".to_owned(), json!(recovery.epoch));
+        fields.insert(
+            "replicas".to_owned(),
+            recovery_replicas_json(&recovery.replicas),
+        );
+        fields.insert("hosts".to_owned(), json!(recovery.hosts));
+        fields.insert(
+            "started".to_owned(),
+            json!(
+                recovery
+                    .started
+                    .iter()
+                    .map(|(replica, launch)| json!({"replica": replica, "launch": launch}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        fields.insert("failedStarts".to_owned(), json!(recovery.failed.len()));
+    }
     if let (Some(ep), Some(fields)) = (&m.epoch, model.as_object_mut()) {
         let mut layouts = ep.target_layouts.clone();
         layouts.sort();

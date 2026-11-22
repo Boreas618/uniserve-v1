@@ -1807,16 +1807,23 @@ impl Node {
         let held = submission.map(|submission| submission.held.clone());
         let ended = match applied {
             Ok(Convergence::Unchanged | Convergence::InPlace) => Ok(()),
-            Ok(Convergence::Program) => {
-                self.revisions
-                    .mark_program_effect(number)
-                    .map_err(ChangeError::state)?;
-                Ok(())
-            }
             Ok(Convergence::Update(_)) => loop {
                 phases.borrow_and_update();
                 match leader.update_phase(id) {
-                    Some(Phase::Committed) => break Ok(()),
+                    Some(Phase::Committed) => {
+                        // A program update that committed in its program form swapped the
+                        // modules' host code alone: its revision's change is a program's.
+                        let program = leader.update_status().is_some_and(|update| {
+                            update.update == id
+                                && update.change == proto::admin::ChangeForm::Program
+                        });
+                        if program {
+                            self.revisions
+                                .mark_program_effect(number)
+                                .map_err(ChangeError::state)?;
+                        }
+                        break Ok(());
+                    }
                     Some(Phase::RolledBack | Phase::Abandoned) | None => {
                         let reason = leader
                             .update_status()

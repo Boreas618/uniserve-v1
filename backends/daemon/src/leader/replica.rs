@@ -20,9 +20,10 @@ use tracing::{debug, info, warn};
 use super::migration::{Migrator, Next, RequestEvents};
 use super::prepare::stats_sink;
 use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
+use super::updates::{Ended, take};
 use crate::config::Config;
 use crate::engine::client::{
-    EngineClient, EngineOp, EngineReply, EngineState, Program, StateSeeds, SubmitError,
+    EngineClient, EngineOp, EngineState, Program, StateSeeds, SubmitError,
 };
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::engine::hold::{HoldChanges, HoldState, HoldTarget, RequestHold};
@@ -1328,39 +1329,42 @@ impl Replica {
         Ok(())
     }
 
-    /// Applies `program`, which the serving engines swapped in place, to this replica's parked
-    /// standby when one is parked, so the standby is not started again; a standby that declines
-    /// or fails the swap is started again.
-    pub(super) async fn sync_standby_program(self: &Arc<Self>, program: Program) {
-        let client = service::lock(&self.standby)
-            .as_ref()
-            .map(|standby| Arc::clone(&standby.client));
-        let Some(client) = client else {
+    /// The parked standby's engine holding its world's first rank, by its host and launch, with
+    /// its client: what a program update's standbys install the target's program on.
+    pub(super) fn standby_engine(&self) -> Option<(String, u64, Arc<EngineClient>)> {
+        let standby = service::lock(&self.standby);
+        let standby = standby.as_ref()?;
+        let launch = standby.client.engine()?;
+        let host = standby
+            .generations
+            .iter()
+            .find(|(_, generation)| *generation == launch)
+            .map(|(host, _)| host.clone())?;
+        Some((host, launch, Arc::clone(&standby.client)))
+    }
+
+    /// How the parked standby of client `client` took `program`, the target's program of a
+    /// committed program update: one that took it executes it from now on, and one that did not
+    /// is started again from what the deployment runs now.
+    pub(super) fn standby_took(
+        self: &Arc<Self>,
+        client: &Arc<EngineClient>,
+        program: &Program,
+        took: bool,
+    ) {
+        if took {
+            if let Some(standby) = service::lock(&self.standby).as_mut()
+                && Arc::ptr_eq(&standby.client, client)
+            {
+                standby.program = Program {
+                    built: None,
+                    ..program.clone()
+                };
+            }
             return;
-        };
-        match client
-            .operate(EngineOp::ApplyProgram(program.clone()))
-            .await
-        {
-            Ok(EngineReply::ProgramApplied { swapped: true, .. }) => {
-                if let Some(standby) = service::lock(&self.standby).as_mut()
-                    && Arc::ptr_eq(&standby.client, &client)
-                {
-                    standby.program = Program {
-                        built: None,
-                        ..program
-                    };
-                }
-            }
-            Ok(_) => {
-                warn!("parked standby declined host program swap; restarting standby");
-                self.restart_standby();
-            }
-            Err(error) => {
-                warn!(%error, "updating parked standby host programs failed; restarting standby");
-                self.restart_standby();
-            }
         }
+        warn!("the parked standby did not take the program update's program; it starts again");
+        self.restart_standby();
     }
 
     /// Marks the standby of `generations` lost.
@@ -1487,8 +1491,23 @@ impl Replica {
                     .collect::<anyhow::Result<Vec<_>>>()
             })
             .map_err(|error| format!("its world places no rank: {error:#}"))?;
+        // A standby started before the replica's last program update executes the program it was
+        // started with: once promoted, its engine executes the replica's serving one, which the
+        // updater asks of the engine holding the world's first rank.
+        let served = service::lock(&self.served).clone();
+        let head = standby.client.engine();
+        let reprograms = served
+            .as_ref()
+            .is_some_and(|served| !standby.program.serves(&served.engine_config));
         for (host, generation, rank) in placed {
-            updater.promote(host, crate::engine::control::ENGINE_GROUP, rank, generation);
+            let program = reprograms && Some(generation) == head;
+            updater.promote(
+                host,
+                crate::engine::control::ENGINE_GROUP,
+                rank,
+                generation,
+                program,
+            );
         }
         standby
             .client
@@ -1503,19 +1522,24 @@ impl Replica {
                 .collect(),
             None => Vec::new(),
         };
-        let served = service::lock(&self.served).clone();
         if let Some(served) = served {
             let tuning = proto::config::Tuning::of(&served.engine_config, served.revision);
             if let Err(error) = standby.client.operate(EngineOp::Tune(tuning)).await {
                 warn!(%error, "the promoted standby keeps its launch's step values");
             }
-            if !standby.program.serves(&served.engine_config)
-                && let Err(error) = standby
-                    .client
-                    .operate(EngineOp::ApplyProgram(Program::of(&served.engine_config)))
-                    .await
-            {
-                warn!(%error, "the promoted standby keeps its launch's host programs");
+            let program = Program::of(&served.engine_config);
+            for asked in updater.programs(|asked| Some(asked.launch()) == head) {
+                let ended = take(&standby.client, program.clone(), asked).await;
+                match &ended {
+                    Ended::Swapped(_) => {}
+                    Ended::Declined(_) => {
+                        warn!("the promoted standby declined the replica's serving program");
+                    }
+                    Ended::Failed(_, reason) => {
+                        warn!(%reason, "the promoted standby keeps its launch's host programs");
+                    }
+                }
+                updater.done(ended.input());
             }
         }
         *service::lock(&self.domain) = None;

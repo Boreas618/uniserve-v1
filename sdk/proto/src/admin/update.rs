@@ -57,8 +57,13 @@ impl std::fmt::Display for Phase {
 pub enum ChangeForm {
     /// New modules inside the serving engines.
     Generation,
+    /// New host code of the modules alone, taken by the serving engines at their next step
+    /// boundary without a new generation.
+    Program,
     /// A new epoch beside the serving one.
     Epoch,
+    /// Replicas whose engines are gone started again directly at a new epoch.
+    Recovery,
 }
 
 /// The engines an epoch update moves service between.
@@ -103,17 +108,6 @@ pub struct EpochSwitchReport {
     pub host_refused: Vec<String>,
     /// The bytes of the previous epoch's weights moved to host storage.
     pub moved_to_host_bytes: u64,
-    /// The engines the update could not return to serving, each naming its launch generation
-    /// and why: their replicas serve nothing.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unserved: Vec<String>,
-    /// The storage the update left held because the end of the engines that used it was not
-    /// proven, each naming its epoch and why.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub storage_kept: Vec<String>,
-    /// The hosts that did not publish the committed epoch, each with why.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub publish_failed: Vec<String>,
 }
 
 /// An update as the operator reads it: the fields of its `log` events of source `update`, one
@@ -145,6 +139,18 @@ pub struct UpdateReport {
     pub claim_failed: Option<String>,
     /// The generation the update's engines execute.
     pub generation: Option<u64>,
+    /// The replicas the update left serving nothing, each naming its engine's launch generation
+    /// (or, for a recovery, the replica) and why: an engine that could not be returned to
+    /// serving in either form, or a recovery's start that failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unserved: Vec<String>,
+    /// The storage the update left held because the end of the engines that used it was not
+    /// proven, each naming its epoch and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_kept: Vec<String>,
+    /// The hosts that did not publish the epoch the update committed, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish_failed: Vec<String>,
     /// What an epoch update reports beyond this.
     #[serde(flatten)]
     pub epoch_form: Option<EpochSwitchReport>,

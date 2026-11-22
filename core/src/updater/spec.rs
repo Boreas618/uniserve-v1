@@ -31,6 +31,10 @@ pub enum SpecContinuation {
     ClaimRollback,
     /// [`Program`] effects of a program update in flight.
     Programs,
+    /// [`Restart`] effects of a recovery in flight.
+    Restarts,
+    /// [`Publish`] effects of a committed recovery in flight.
+    Publications,
 }
 
 /// Pure abstract view of an active update (`Updater.tla` `u`).
@@ -62,6 +66,9 @@ pub ghost struct SpecActiveUpdate {
     pub weights_kept: Set<usize>,
     pub relaunch_due: Set<usize>,
     pub claimed: bool,
+    /// Whether the update is a recovery ([`UpdateForm::Recovery`]), whose epoch is
+    /// `target_epoch`.
+    pub recovery: bool,
 }
 
 /// Pure abstract view of [`Updater`] (`Updater.tla` daemon state `d`).
@@ -117,6 +124,15 @@ pub open spec fn spec_updater_inv(d: SpecUpdater) -> bool {
                 || u.stage.spec_ended()
             ))
             &&& forall|x: usize| #[trigger] u.acked.contains(x) ==> x < u.nodes_len
+            // A recovery starts its replicas at its epoch and commits or is abandoned: it has no
+            // switch, trial or rollback.
+            &&& (u.recovery ==> {
+                &&& !u.is_epoch
+                &&& !u.back
+                &&& (u.stage == Stage::Preparing || u.stage == Stage::Committed || u.stage == Stage::Abandoned)
+                &&& !d.trial_observing
+                &&& d.records.contains_key(u.target_epoch)
+            })
             &&& (u.is_epoch ==> {
                 &&& u.targets_len <= u.launches_len
                 &&& forall|x: usize| #[trigger] u.parked.contains(x) ==> x < u.targets_len
@@ -131,17 +147,19 @@ pub open spec fn spec_updater_inv(d: SpecUpdater) -> bool {
             })
             &&& match d.continuation {
                 SpecContinuation::None => true,
-                SpecContinuation::CopySources => !u.is_epoch && !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                SpecContinuation::CopySources => !u.is_epoch && !u.recovery && !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
                 SpecContinuation::SpawnTargets => u.is_epoch && !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
                 SpecContinuation::ClaimPrepare => u.is_epoch && !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
                 SpecContinuation::ClaimAbandon => u.is_epoch && !u.back && u.stage == Stage::Abandoned,
                 SpecContinuation::ClaimCommit => u.is_epoch && !u.back && u.stage == Stage::Committed,
                 SpecContinuation::ClaimRollback => u.is_epoch && u.back && u.stage == Stage::Switching,
-                SpecContinuation::Programs => !u.is_epoch && (
+                SpecContinuation::Programs => !u.is_epoch && !u.recovery && (
                     u.stage == Stage::Preparing
                     || u.stage == Stage::Switching
                     || u.stage == Stage::Abandoned
                 ),
+                SpecContinuation::Restarts => u.recovery && u.stage == Stage::Preparing,
+                SpecContinuation::Publications => u.recovery && u.stage == Stage::Committed,
             }
         }
     }
@@ -371,6 +389,8 @@ pub open spec fn spec_updater_effect_reply(pre: SpecUpdater, post: SpecUpdater) 
                 SpecContinuation::None => post == pre,
                 // A program effect's end moves the update on as an engine's event does.
                 SpecContinuation::Programs => post == pre,
+                // A recovery's effects end through `spec_updater_recovery_done`.
+                SpecContinuation::Restarts | SpecContinuation::Publications => post == pre,
                 SpecContinuation::CopySources => {
                     ||| {
                         &&& post.active.is_some()
@@ -524,6 +544,91 @@ pub open spec fn spec_updater_start_epoch(pre: SpecUpdater, post: SpecUpdater, n
     &&& post.records.contains_key(target_epoch)
 }
 
+/// Whether `d`'s update in flight is a recovery ([`UpdateForm::Recovery`]).
+pub open spec fn spec_updater_recovering(d: SpecUpdater) -> bool {
+    match d.active {
+        Some(u) => u.recovery,
+        None => false,
+    }
+}
+
+/// Abstract updater transition for starting a recovery of epoch `epoch`: the epoch is recorded
+/// preparing and the replicas' starts are in flight, or, with no replica to start, the epoch is
+/// released and the recovery abandoned.
+pub open spec fn spec_updater_start_recovery(pre: SpecUpdater, post: SpecUpdater, number: u64, epoch: u64) -> bool {
+    &&& spec_updater_inv(post)
+    &&& pre.active.is_none()
+    &&& !post.trial_observing
+    &&& post.records.contains_key(epoch)
+    &&& {
+        ||| {
+            &&& post.active.is_some()
+            &&& post.active.unwrap().number == number
+            &&& post.active.unwrap().recovery
+            &&& post.active.unwrap().target_epoch == epoch
+            &&& post.active.unwrap().stage == Stage::Preparing
+            &&& !post.active.unwrap().back
+            &&& post.continuation == SpecContinuation::Restarts
+            &&& post.ended == pre.ended
+            &&& post.records[epoch].status == EpochStatus::Preparing
+        }
+        ||| {
+            &&& post.active.is_none()
+            &&& post.continuation == SpecContinuation::None
+            &&& post.ended == spec_ended_append(pre.ended, (number, Stage::Abandoned))
+            &&& post.records[epoch].status == EpochStatus::Released
+        }
+    }
+}
+
+/// Abstract updater transition for the end of an effect while a recovery is in flight: an end of
+/// none of its own effects changes nothing; once every start ended, the recovery commits with
+/// its epoch recorded serving and its publications in flight (or ends at once, with no host to
+/// publish on), or, when no replica started, is abandoned with its epoch released; once every
+/// publication ended, the committed recovery ends.
+pub open spec fn spec_updater_recovery_done(pre: SpecUpdater, post: SpecUpdater) -> bool {
+    &&& spec_updater_inv(post)
+    &&& match pre.active {
+        None => false,
+        Some(u) => {
+            let epoch = u.target_epoch;
+            ||| post == pre
+            ||| {
+                &&& pre.continuation == SpecContinuation::Restarts
+                &&& post.active.is_some()
+                &&& post.active.unwrap().number == u.number
+                &&& post.active.unwrap().recovery
+                &&& post.active.unwrap().target_epoch == epoch
+                &&& post.active.unwrap().stage == Stage::Committed
+                &&& !post.active.unwrap().back
+                &&& post.continuation == SpecContinuation::Publications
+                &&& post.ended == pre.ended
+                &&& post.records.contains_key(epoch)
+                &&& post.records[epoch].status == EpochStatus::Serving
+            }
+            ||| {
+                &&& pre.continuation == SpecContinuation::Restarts
+                &&& post.active.is_none()
+                &&& !post.trial_observing
+                &&& post.continuation == SpecContinuation::None
+                &&& post.records.contains_key(epoch)
+                &&& ((post.ended == spec_ended_append(pre.ended, (u.number, Stage::Committed))
+                        && post.records[epoch].status == EpochStatus::Serving)
+                    || (post.ended == spec_ended_append(pre.ended, (u.number, Stage::Abandoned))
+                        && post.records[epoch].status == EpochStatus::Released))
+            }
+            ||| {
+                &&& pre.continuation == SpecContinuation::Publications
+                &&& post.active.is_none()
+                &&& !post.trial_observing
+                &&& post.continuation == SpecContinuation::None
+                &&& post.records == pre.records
+                &&& post.ended == spec_ended_append(pre.ended, (u.number, Stage::Committed))
+            }
+        }
+    }
+}
+
 /// Abstract updater transition for `Adopt`: the epoch records and unavailable marks a
 /// deployment carries over join the recorded ones; nothing about an update changes.
 pub open spec fn spec_updater_adopt(pre: SpecUpdater, post: SpecUpdater) -> bool {
@@ -541,10 +646,14 @@ pub open spec fn spec_updater_adopt(pre: SpecUpdater, post: SpecUpdater) -> bool
 /// moves that continuation on as a node's reply does; any other effect's end moves the update
 /// on as an engine's event does.
 pub open spec fn spec_updater_done(pre: SpecUpdater, post: SpecUpdater) -> bool {
-    ||| spec_updater_effect_reply(pre, post)
-    ||| spec_updater_same_or_settled(pre, post)
-    ||| spec_updater_room_made(pre, post)
-    ||| spec_updater_relaunched(pre, post)
+    if spec_updater_recovering(pre) {
+        spec_updater_recovery_done(pre, post)
+    } else {
+        ||| spec_updater_effect_reply(pre, post)
+        ||| spec_updater_same_or_settled(pre, post)
+        ||| spec_updater_room_made(pre, post)
+        ||| spec_updater_relaunched(pre, post)
+    }
 }
 
 /// A step that changes nothing is one that stays on the same update.
@@ -1347,6 +1456,24 @@ pub open spec fn spec_start_epoch(pre: SpecState, post: SpecState) -> bool {
     }
 }
 
+/// 2b. Start a recovery (`Updater.tla` `ApplyUpdate` for the `"recovery"` form).
+pub open spec fn spec_start_recovery(pre: SpecState, post: SpecState) -> bool {
+    exists|number: u64, epoch: u64| {
+        &&& (pre.cur != 0 ==> number as nat != pre.cur)
+        &&& spec_updater_start_recovery(pre.daemon, post.daemon, number, epoch)
+        &&& spec_env_unchanged(pre, post)
+        &&& post.commit_decided == pre.commit_decided
+    }
+}
+
+/// 2c. A recovery's start or publication ends (`Updater.tla` `Done` while recovering).
+pub open spec fn spec_recovery_step(pre: SpecState, post: SpecState) -> bool {
+    &&& spec_updater_recovering(pre.daemon)
+    &&& spec_updater_recovery_done(pre.daemon, post.daemon)
+    &&& spec_env_unchanged(pre, post)
+    &&& post.commit_decided == (pre.commit_decided || spec_daemon_has_committed(post.daemon))
+}
+
 /// 3. Advance preparation acknowledgements / target spawning / claiming (`Updater.tla` `Preparing`).
 pub open spec fn spec_prepare(pre: SpecState, post: SpecState) -> bool {
     &&& pre.daemon.active.is_some()
@@ -1967,6 +2094,8 @@ pub open spec fn spec_next(pre: SpecState, post: SpecState) -> bool {
     ||| post == pre
     ||| spec_start_generation(pre, post)
     ||| spec_start_epoch(pre, post)
+    ||| spec_start_recovery(pre, post)
+    ||| spec_recovery_step(pre, post)
     ||| spec_adopt(pre, post)
     ||| spec_prepare(pre, post)
     ||| spec_switch(pre, post)
@@ -2254,6 +2383,77 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
         }
     };
     lemma_daemon_only_preserves_inv(pre, post);
+}
+
+/// A recovery's steps change the daemon alone: they preserve `spec_inv`.
+pub(super) proof fn lemma_step_recovery_actions(pre: SpecState, post: SpecState)
+    requires
+        spec_inv(pre),
+        spec_start_recovery(pre, post) || spec_recovery_step(pre, post),
+    ensures
+        spec_inv(post),
+{
+    assert(spec_env_unchanged(pre, post));
+    assert(spec_updater_inv(post.daemon));
+    if spec_start_recovery(pre, post) {
+        let (number, epoch) = choose|number: u64, epoch: u64| {
+            &&& (pre.cur != 0 ==> number as nat != pre.cur)
+            &&& spec_updater_start_recovery(pre.daemon, post.daemon, number, epoch)
+            &&& spec_env_unchanged(pre, post)
+            &&& post.commit_decided == pre.commit_decided
+        };
+        assert(spec_current_committed(post)) by {
+            if post.cur != 0 && post.daemon.ended != pre.daemon.ended {
+                lemma_ended_append_preserves_not_failed(pre.daemon.ended, number, Stage::Abandoned, pre.cur);
+            }
+        };
+        assert(spec_commit_decided(post) ==> post.commit_decided) by {
+            if spec_commit_decided(post) && post.daemon.ended != pre.daemon.ended {
+                if exists|k: int| 0 <= k < post.daemon.ended.len()
+                    && (#[trigger] post.daemon.ended[k]).1 == Stage::Committed
+                {
+                    let k = choose|k: int| 0 <= k < post.daemon.ended.len()
+                        && (#[trigger] post.daemon.ended[k]).1 == Stage::Committed;
+                    lemma_ended_append_committed(pre.daemon.ended, (number, Stage::Abandoned), k);
+                }
+            }
+        };
+    } else {
+        let u = pre.daemon.active.unwrap();
+        assert(spec_current_committed(post)) by {
+            if post.cur != 0 && post.daemon.ended != pre.daemon.ended {
+                if post.daemon.ended == spec_ended_append(pre.daemon.ended, (u.number, Stage::Committed)) {
+                    lemma_ended_append_preserves_not_failed(pre.daemon.ended, u.number, Stage::Committed, pre.cur);
+                } else {
+                    assert(post.daemon.ended == spec_ended_append(pre.daemon.ended, (u.number, Stage::Abandoned)));
+                    lemma_ended_append_preserves_not_failed(pre.daemon.ended, u.number, Stage::Abandoned, pre.cur);
+                }
+            }
+        };
+    }
+    lemma_daemon_only_preserves_inv(pre, post);
+}
+
+/// An entry that `ended` holds after appending `entry`, other than `entry`, was there before.
+pub(super) proof fn lemma_ended_append_committed(ended: Seq<(u64, Stage)>, entry: (u64, Stage), k: int)
+    requires
+        0 <= k < spec_ended_append(ended, entry).len(),
+        entry.1 != Stage::Committed,
+        spec_ended_append(ended, entry)[k].1 == Stage::Committed,
+    ensures
+        exists|j: int| 0 <= j < ended.len() && (#[trigger] ended[j]).1 == Stage::Committed,
+{
+    let appended = spec_ended_append(ended, entry);
+    if ended.len() == ENDED_KEPT {
+        let trimmed = ended.subrange(1, ended.len() as int);
+        assert(appended == trimmed.push(entry));
+        assert(k < trimmed.len());
+        assert(appended[k] == ended[k + 1]);
+    } else {
+        assert(appended == ended.push(entry));
+        assert(k < ended.len());
+        assert(appended[k] == ended[k]);
+    }
 }
 
 pub(super) proof fn lemma_step_rev_actions(pre: SpecState, post: SpecState)
@@ -2752,6 +2952,8 @@ pub proof fn lemma_spec_next_preserves_inv(pre: SpecState, post: SpecState)
         spec_inv(post),
 {
     if post == pre {
+    } else if spec_start_recovery(pre, post) || spec_recovery_step(pre, post) {
+        lemma_step_recovery_actions(pre, post);
     } else if spec_start_generation(pre, post)
         || spec_start_epoch(pre, post)
         || spec_adopt(pre, post)
