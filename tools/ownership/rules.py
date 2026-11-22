@@ -1,6 +1,6 @@
 """Checks the three layer rules of the base against the workspace.
 
-Usage: rules.py [WORKSPACE_ROOT]
+Usage: rules.py [--write] [WORKSPACE_ROOT]
 
 The rules hold of every crate of the served system other than a backend, the
 native code that performs outputs:
@@ -10,11 +10,18 @@ native code that performs outputs:
   wrappers    the crate depends on neither `platform` (the device boundary)
               nor `wasmtime` (the module runtime) directly, by a normal or a
               build dependency of any feature or target;
-  disallowed  the `clippy.toml` Clippy reads for the crate, the nearest one
-              from its directory upward, disallows every path listed in
-              `disallowed-methods` and `disallowed-types` of
-              `[workspace.metadata.rules]`: the clock, files, sockets,
-              processes, threads, `TypeId::of` and `type_name`.
+  disallowed  the crate has a `clippy.toml` of its own, in its directory,
+              that disallows every path listed in `disallowed-methods` and
+              `disallowed-types` of `[workspace.metadata.rules]`: the clock,
+              files, sockets, processes, threads, `TypeId::of` and
+              `type_name`. Clippy reads the nearest `clippy.toml` from the
+              crate's directory upward, so the crate's own file is the one it
+              reads wherever the crate's directory is built from.
+
+Every `plugin` crate's `clippy.toml` is generated from the workspace's lists:
+it states each entry as `[workspace.metadata.rules]` does, so no package's file
+varies from another's. `--write` writes it into every plugin crate's directory;
+the check fails for a plugin crate whose file is not the generated one.
 
 `[workspace.metadata.rules.classes]` of the root `Cargo.toml` places every
 workspace member in one class. A `backend` is exempt from the rules; `tool`
@@ -56,6 +63,29 @@ BOUNDARIES = ["platform", "wasmtime"]
 
 # The names Clippy looks for in a directory, in its order.
 CLIPPY_FILES = [".clippy.toml", "clippy.toml"]
+
+# The head of every plugin crate's generated `clippy.toml`.
+PLUGIN_CLIPPY_HEAD = """\
+# A package runs in its module's instance and reaches the world only
+# through the base: it reads the clock as `evoserve::time::Instant`, opens
+# no file or socket, and starts no process or thread; and its generic code
+# does not tell its type parameters apart, so it answers a decision lent to
+# it from the candidates' views alone. Clippy reads only the nearest
+# `clippy.toml`, so every package carries this one in its own directory.
+# It states the workspace's `[workspace.metadata.rules]` and is generated
+# from them (`python3 -I tools/ownership/rules.py --write`; `just rules`
+# checks).
+"""
+
+# The tail of every plugin crate's generated `clippy.toml`: the workspace's
+# test settings.
+PLUGIN_CLIPPY_TAIL = """\
+
+# A failed unwrap in a test is the test's failure report (the workspace's
+# `clippy.toml`).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+"""
 
 
 def metadata(root: Path) -> dict:
@@ -99,16 +129,18 @@ def forbids_unsafe(manifest: dict, workspace_lints: dict) -> bool:
     return level == "forbid"
 
 
-def clippy_config(directory: Path, root: Path) -> Path | None:
-    """The `clippy.toml` Clippy reads for a crate: the nearest upward."""
-    for candidate in [directory, *directory.parents]:
-        for name in CLIPPY_FILES:
-            path = candidate / name
-            if path.is_file():
-                return path
-        if candidate == root:
-            return None
+def own_clippy_config(directory: Path) -> Path | None:
+    """The crate's own `clippy.toml`, in its directory, which Clippy reads."""
+    for name in CLIPPY_FILES:
+        path = directory / name
+        if path.is_file():
+            return path
     return None
+
+
+def entry_path(entry: str | dict) -> str:
+    """A disallowed entry's path: a bare path or a `{ path, reason }` table."""
+    return entry if isinstance(entry, str) else entry["path"]
 
 
 def disallowed_paths(config: Path | None) -> set[str]:
@@ -120,8 +152,33 @@ def disallowed_paths(config: Path | None) -> set[str]:
     paths = set()
     for key in ("disallowed-methods", "disallowed-types"):
         for entry in settings.get(key, []):
-            paths.add(entry if isinstance(entry, str) else entry["path"])
+            paths.add(entry_path(entry))
     return paths
+
+
+def toml_entry(entry: str | dict) -> str:
+    """A disallowed entry as Clippy's inline table.
+
+    A JSON string of these characters is a TOML basic string, so `json.dumps`
+    quotes each value.
+    """
+    if isinstance(entry, str):
+        return f"{{ path = {json.dumps(entry)} }}"
+    fields = ", ".join(
+        f"{key} = {json.dumps(value)}" for key, value in entry.items()
+    )
+    return f"{{ {fields} }}"
+
+
+def plugin_clippy(rules: dict) -> str:
+    """Every plugin crate's `clippy.toml`: the workspace's entries in order."""
+    text = PLUGIN_CLIPPY_HEAD
+    for key in ("disallowed-methods", "disallowed-types"):
+        text += f"{key} = [\n"
+        for entry in rules.get(key, []):
+            text += f"  {toml_entry(entry)},\n"
+        text += "]\n"
+    return text + PLUGIN_CLIPPY_TAIL
 
 
 def deny_wrappers(root: Path) -> dict[str, set[str]]:
@@ -166,12 +223,45 @@ def breaks(crate: str, package: dict, context: dict) -> dict[str, str]:
     if reached:
         found["wrappers"] = "depends on " + ", ".join(reached)
 
-    config = clippy_config(manifest_path.parent, context["root"])
-    missing = context["required"] - disallowed_paths(config)
-    if missing:
-        where = config.relative_to(context["root"]) if config else "none"
-        found["disallowed"] = f"{where} omits {len(missing)} paths"
+    config = own_clippy_config(manifest_path.parent)
+    if config is None:
+        found["disallowed"] = "has no `clippy.toml` of its own"
+    else:
+        missing = context["required"] - disallowed_paths(config)
+        if missing:
+            where = config.relative_to(context["root"])
+            found["disallowed"] = f"{where} omits {len(missing)} paths"
     return found
+
+
+def plugin_configs(names: dict, classes: dict) -> dict[str, Path]:
+    """Each plugin crate's `clippy.toml`, in the crate's directory."""
+    return {
+        crate: Path(package["manifest_path"]).parent / "clippy.toml"
+        for crate, package in sorted(names.items())
+        if classes.get(crate) == "plugin"
+    }
+
+
+def check_plugin_configs(
+    paths: dict, expected: str, root: Path, errors: list
+) -> None:
+    """Each plugin crate's configuration is the generated one, its only one.
+
+    A missing one is the `disallowed` rule's finding, not reported here.
+    """
+    for crate, path in paths.items():
+        stray = path.parent / CLIPPY_FILES[0]
+        if stray.is_file():
+            where = stray.relative_to(root)
+            errors.append(f"`{crate}` has {where}, which Clippy reads first")
+        if not path.is_file():
+            continue
+        if path.read_text() != expected:
+            errors.append(
+                f"{path.relative_to(root)} is not the generated one"
+                " (`python3 -I tools/ownership/rules.py --write`)"
+            )
 
 
 def pending_reasons(groups: list[dict], rule: str, errors: list[str]) -> dict:
@@ -209,8 +299,14 @@ def report(broken: dict, pending: dict, classes: dict, errors: list) -> bool:
 
 
 def main() -> int:
-    """Runs the check on the workspace; returns the process's exit status."""
-    root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    """Runs the check on the workspace; returns the process's exit status.
+
+    With `--write` it writes every plugin crate's `clippy.toml` instead.
+    """
+    arguments = sys.argv[1:]
+    write = "--write" in arguments
+    arguments = [argument for argument in arguments if argument != "--write"]
+    root = Path(arguments[0] if arguments else ".").resolve()
     with (root / "Cargo.toml").open("rb") as file:
         workspace = tomllib.load(file)["workspace"]
     rules = workspace.get("metadata", {}).get("rules", {})
@@ -222,6 +318,15 @@ def main() -> int:
     names = {package["name"]: package for package in members.values()}
     classes = classify(rules, names, errors)
     shipped = shipped_edges(graph, packages, members)
+
+    configs = plugin_configs(names, classes)
+    expected = plugin_clippy(rules)
+    if write:
+        for path in configs.values():
+            path.write_text(expected)
+        print(f"wrote the clippy.toml of {len(configs)} plugin crates")
+        return 0
+    check_plugin_configs(configs, expected, root, errors)
 
     # A crate outside the served system reaches none of it: no served crate
     # ships one.
@@ -243,8 +348,11 @@ def main() -> int:
         for crate in sorted(granted[boundary] - dependents):
             errors.append(f"deny.toml lets `{crate}` use unused `{boundary}`")
 
-    required = set(rules.get("disallowed-methods", []))
-    required |= set(rules.get("disallowed-types", []))
+    required = {
+        entry_path(entry)
+        for key in ("disallowed-methods", "disallowed-types")
+        for entry in rules.get(key, [])
+    }
     if not required:
         errors.append("[workspace.metadata.rules] disallows no path")
 
