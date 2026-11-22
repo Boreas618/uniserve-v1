@@ -448,6 +448,14 @@ pub(crate) struct Subscription {
     pub(crate) request: Request,
 }
 
+/// The path of the request-target (RFC 9112, 3.2) of the HTTP/1.1 request at the front of
+/// `input`, its query left out; `None` before the request line arrived whole.
+pub(crate) fn request_target(input: &[u8]) -> Option<&str> {
+    let line = &input[..input.iter().position(|&byte| byte == b'\r')?];
+    let target = std::str::from_utf8(line).ok()?.split(' ').nth(1)?;
+    Some(target.split_once('?').map_or(target, |(path, _)| path))
+}
+
 fn is_admin_path(path: &str) -> bool {
     path == "/admin" || path.starts_with("/admin/")
 }

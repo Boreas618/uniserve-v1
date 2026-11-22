@@ -171,12 +171,24 @@ enum Completed {
 /// Number of persistent worker threads handling concurrent `HandleBytes` and `FormatEvents` RPCs.
 const WORK_POOL_THREADS: usize = 16;
 
+/// Number of threads, and of `HandlerHost` instances, that execute `/admin/query` statements.
+///
+/// A statement runs as long as its tables take to read, with no bound but the rows it reads, so
+/// statements execute apart from the admin thread that serves `/metrics` and every other admin
+/// route: a long statement delays none of them. Statements execute concurrently, each in an
+/// instance of its own (an instance runs one call at a time, and its memory grows up to the
+/// handler's budget, 1 GiB); four bound what concurrent statements hold, in instances and in the
+/// daemon's cursors, while a statement waits only behind four that are already running.
+const QUERY_POOL_THREADS: usize = 4;
+
 /// Pool of engine-hosted wasm protocol `HandlerHost` instances, split into:
-/// - a pooled set for concurrent inference `HandleBytes` / `FormatEvents` calls, and
-/// - a dedicated `admin` slot for `/metrics` and `/admin*` scrapes carrying large snapshots so
-///   observability traffic never serializes or stalls token streaming.
+/// - a pooled set for concurrent inference `HandleBytes` / `FormatEvents` calls,
+/// - a pooled set of [`QUERY_POOL_THREADS`] for `/admin/query` statements, and
+/// - a dedicated `admin` slot for `/metrics` and the other `/admin*` routes, so observability
+///   traffic never serializes or stalls token streaming, nor waits behind a statement.
 struct HandlerPool {
     pool: std::sync::Mutex<Vec<handlers::HandlerHost>>,
+    queries: std::sync::Mutex<Vec<handlers::HandlerHost>>,
     admin: std::sync::Mutex<Option<handlers::HandlerHost>>,
     epoch: AtomicU64,
 }
@@ -185,6 +197,7 @@ impl HandlerPool {
     fn new() -> Self {
         Self {
             pool: std::sync::Mutex::new(Vec::new()),
+            queries: std::sync::Mutex::new(Vec::new()),
             admin: std::sync::Mutex::new(None),
             epoch: AtomicU64::new(0),
         }
@@ -194,6 +207,7 @@ impl HandlerPool {
     fn reset(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         service::lock(&self.pool).clear();
+        service::lock(&self.queries).clear();
         *service::lock(&self.admin) = None;
     }
 
@@ -233,8 +247,37 @@ impl HandlerPool {
         package: Option<&proto::config::Package>,
         context: handlers::HandlerContext,
     ) -> Result<PooledHandler<'_>> {
+        self.checkout_from(&self.pool, WORK_POOL_THREADS, builtins, package, context)
+    }
+
+    /// Checks out a `HandlerHost` of the statements' pool (creating one on demand if none are
+    /// idle).
+    fn checkout_query(
+        &self,
+        builtins: &proto::config::Package,
+        package: Option<&proto::config::Package>,
+        context: handlers::HandlerContext,
+    ) -> Result<PooledHandler<'_>> {
+        self.checkout_from(
+            &self.queries,
+            QUERY_POOL_THREADS,
+            builtins,
+            package,
+            context,
+        )
+    }
+
+    /// Checks out a `HandlerHost` of `hosts`, which keeps `capacity` idle ones at most.
+    fn checkout_from<'a>(
+        &'a self,
+        hosts: &'a std::sync::Mutex<Vec<handlers::HandlerHost>>,
+        capacity: usize,
+        builtins: &proto::config::Package,
+        package: Option<&proto::config::Package>,
+        context: handlers::HandlerContext,
+    ) -> Result<PooledHandler<'a>> {
         let epoch = self.epoch.load(Ordering::Acquire);
-        let existing = service::lock(&self.pool).pop();
+        let existing = service::lock(hosts).pop();
         let host = match existing {
             Some(host) => {
                 host.set_context(context);
@@ -244,6 +287,8 @@ impl HandlerPool {
         };
         Ok(PooledHandler {
             pool: self,
+            hosts,
+            capacity,
             epoch,
             host: Some(host),
         })
@@ -283,6 +328,9 @@ impl HandlerPool {
 /// discarded after a wasm fault or invalidated by a generation change.
 struct PooledHandler<'a> {
     pool: &'a HandlerPool,
+    /// The set the host returns to, which keeps `capacity` idle hosts at most.
+    hosts: &'a std::sync::Mutex<Vec<handlers::HandlerHost>>,
+    capacity: usize,
     epoch: u64,
     host: Option<handlers::HandlerHost>,
 }
@@ -305,9 +353,9 @@ impl Drop for PooledHandler<'_> {
         if self.pool.epoch.load(Ordering::Acquire) != self.epoch {
             return;
         }
-        let mut pool = service::lock(&self.pool.pool);
-        if self.pool.epoch.load(Ordering::Acquire) == self.epoch && pool.len() < WORK_POOL_THREADS {
-            pool.push(host);
+        let mut hosts = service::lock(self.hosts);
+        if self.pool.epoch.load(Ordering::Acquire) == self.epoch && hosts.len() < self.capacity {
+            hosts.push(host);
         }
     }
 }
@@ -779,6 +827,9 @@ pub(crate) struct MainProcess {
     /// Dedicated persistent worker for observability `/metrics` and `/admin*` `HandleBytes` RPCs
     /// so scrapes never queue behind high-rate token-streaming `FormatEvents` traffic.
     admin_pool: Sender<Job>,
+    /// The [`QUERY_POOL_THREADS`] workers that execute `/admin/query` statements, apart from the
+    /// admin worker, so a long statement delays no scrape.
+    query_pool: Sender<Job>,
     watchdog: Watchdog,
     /// The metrics' running sums since the start, and each scheduler's lifetime counts as its
     /// last statistics stated them (steps, batches, schedule calls).
@@ -889,6 +940,22 @@ impl MainProcess {
                 .context("starting the engine admin pool")?;
         }
 
+        let (query_pool, query_jobs) = crossbeam_channel::unbounded::<Job>();
+        for worker_idx in 0..QUERY_POOL_THREADS {
+            let rx = query_jobs.clone();
+            let done = completed.0.clone();
+            std::thread::Builder::new()
+                .name(format!("query-pool-{worker_idx}"))
+                .spawn(move || {
+                    for job in rx {
+                        if done.send(job()).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .context("starting the engine query pool")?;
+        }
+
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
         Ok(Self {
@@ -926,6 +993,7 @@ impl MainProcess {
             operations,
             work_pool,
             admin_pool,
+            query_pool,
             metrics: wire::Metrics::default(),
             lifetime: Vec::new(),
             next_metrics: Instant::now() + report_period,
@@ -1000,6 +1068,9 @@ impl MainProcess {
 
         let is_observability =
             req.is_admin || !req.stats_json.is_empty() || !req.events_json.is_empty();
+        // A statement executes in the statements' pool, apart from the admin worker.
+        let is_query = req.is_admin
+            && handlers::request_target(&req.input).is_some_and(|path| path == "/admin/query");
         // The id the command's response names: the `HandleBytes`' own until its handler fetches,
         // then that of the `FetchResponse` that answered the handler's last fetch.
         let reply_to = Arc::new(AtomicU64::new(req.id));
@@ -1093,12 +1164,16 @@ impl MainProcess {
                     max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
                 };
                 let mut pooled_host: Option<PooledHandler<'_>> = None;
-                let accepted = if is_observability {
+                let accepted = if is_observability && !is_query {
                     handlers.with_admin(&builtins, package.as_ref(), context, |host| {
                         host.accept_with(&req.input, &policy)
                     })?
                 } else {
-                    let mut pooled = handlers.checkout(&builtins, package.as_ref(), context)?;
+                    let mut pooled = if is_query {
+                        handlers.checkout_query(&builtins, package.as_ref(), context)?
+                    } else {
+                        handlers.checkout(&builtins, package.as_ref(), context)?
+                    };
                     match pooled.get_mut().accept_with(&req.input, &policy) {
                         Ok(frame) => {
                             pooled_host = Some(pooled);
@@ -1343,7 +1418,15 @@ impl MainProcess {
                 result,
             }
         });
-        if is_observability {
+        if is_query {
+            if self.query_pool.send(job).is_err() {
+                let reason = "the engine query pool ended".to_owned();
+                self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Work, reason, None),
+                );
+            }
+        } else if is_observability {
             if self.admin_pool.send(job).is_err() {
                 let reason = "the engine admin pool ended".to_owned();
                 self.fail(
