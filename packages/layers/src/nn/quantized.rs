@@ -34,10 +34,12 @@ impl Share {
     /// block of its rows (`Column`), a block of its columns (`Row`), or the whole matrix.
     pub fn of(parallel: Parallel, (output, input): (usize, usize)) -> Self {
         match parallel {
-            Parallel::None => Self::rows(vec![0..output], input),
+            // Each share is one run of rows: `rows` lists runs so that a fused projection's share
+            // can hold one run per part.
+            Parallel::None => Self::rows(std::iter::once(0..output).collect(), input),
             Parallel::Column(split) => Self::rows(vec![split.range(output)], input),
             Parallel::Row(split) => Self {
-                rows: vec![0..output],
+                rows: std::iter::once(0..output).collect(),
                 columns: split.range(input),
             },
         }
@@ -66,7 +68,7 @@ impl Share {
     /// A run that begins inside a block, or one before the last that ends inside one.
     fn blocks(&self, (rows, columns): (usize, usize)) -> Result<Self> {
         let scaled = |run: &Range<usize>, block: usize, last: bool| -> Result<Range<usize>> {
-            if run.start % block != 0 || (!last && run.len() % block != 0) {
+            if !run.start.is_multiple_of(block) || (!last && !run.len().is_multiple_of(block)) {
                 return Err(Error::new(format!(
                     "the entries {run:?} of a matrix scaled in blocks of {block} are no whole \
                      blocks"
@@ -162,7 +164,9 @@ impl Weight {
         let path = module.path();
         let refuse = |problem: String| Error::new(format!("the projection `{path}`: {problem}"));
         let whole = |columns: usize| -> Result<()> {
-            match share.columns.start % columns == 0 && share.columns.len() % columns == 0 {
+            match share.columns.start.is_multiple_of(columns)
+                && share.columns.len().is_multiple_of(columns)
+            {
                 true => Ok(()),
                 false => Err(refuse(format!(
                     "its columns {:?} are no whole blocks of {columns}",

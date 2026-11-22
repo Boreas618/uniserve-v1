@@ -76,7 +76,7 @@ impl Kernel<Accept> for TritonAccept {
             || parents.len() != tokens
             || commit.len() != tokens
             || committed.len() != tokens
-            || offsets.len() < 1
+            || offsets.is_empty()
             || rates_len == 0
             || draws.shape() != [2, tokens]
         {
@@ -207,11 +207,8 @@ mod tests {
 
     #[test]
     fn source_declares_triton_accept_kernel() {
-        let source = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/kernels/accept.py"
-        ))
-        .unwrap();
+        // The kernel's source as the package ships it, taken when the test is built.
+        let source = include_str!("../kernels/accept.py");
         assert!(source.contains("@triton.jit"));
         assert!(source.contains("def accept("));
         assert!(matches!(

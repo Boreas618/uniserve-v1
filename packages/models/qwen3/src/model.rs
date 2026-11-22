@@ -19,8 +19,9 @@ pub struct Qwen3State {
 enum FeedForward {
     /// The gated MLP.
     Dense(Mlp),
-    /// Routed experts (`Qwen3MoeSparseMoeBlock`) and their router.
-    Routed(Moe, Linear),
+    /// Routed experts (`Qwen3MoeSparseMoeBlock`) and their router; the experts are boxed so a
+    /// dense layer's value is not the size of a routed one's.
+    Routed(Box<Moe>, Linear),
 }
 
 impl FeedForward {
@@ -87,7 +88,7 @@ impl DecoderLayer {
             )?,
             mlp: match config.routes(layer) {
                 true => FeedForward::Routed(
-                    experts(config, weights.at("mlp"), mesh, layer)?,
+                    Box::new(experts(config, weights.at("mlp"), mesh, layer)?),
                     Linear::new(
                         weights.at("mlp").at("gate"),
                         &config.quantization,

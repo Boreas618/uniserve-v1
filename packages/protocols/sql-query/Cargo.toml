@@ -11,5 +11,9 @@ serde.workspace = true
 serde_json.workspace = true
 evoserve.workspace = true
 
+[dev-dependencies]
+# The base whose clock the unit tests' queries read `now()` from.
+evoserve-testing.workspace = true
+
 [lints]
 workspace = true

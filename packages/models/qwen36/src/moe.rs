@@ -77,7 +77,7 @@ pub fn sparse_moe(
     let shared_rows = mesh.tensor.range(config.shared_expert_intermediate_size);
     let local_shared = shared_rows.len();
     let gate_stride = (experts + 1).next_multiple_of(8) - experts;
-    let gate_run = [0..experts];
+    let gate_run = 0..experts;
     let shared_gate_runs: Vec<Range<usize>> = (0..gate_stride).map(|_| 0..1).collect();
     let shared_runs = std::slice::from_ref(&shared_rows);
     let shared_weights = weights.at("shared_expert");
@@ -85,7 +85,7 @@ pub fn sparse_moe(
         quantization,
         config.hidden_size,
         &[
-            (weights.at("gate"), &gate_run[..]),
+            (weights.at("gate"), std::slice::from_ref(&gate_run)),
             (weights.at("shared_expert_gate"), shared_gate_runs.as_slice()),
             (shared_weights.at("gate_proj"), shared_runs),
             (shared_weights.at("up_proj"), shared_runs),

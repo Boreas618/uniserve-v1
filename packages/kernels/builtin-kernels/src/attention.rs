@@ -286,6 +286,8 @@ struct Coords<'a> {
     queries: &'a Tensor,
     slots: &'a Tensor,
     span: usize,
+    /// The bound of every row's key length in `lengths`, in positions.
+    max_kv_len: usize,
 }
 
 /// The rows of a lent field and the width of their block tables, its columns checked against
@@ -636,8 +638,8 @@ fn extents(
     out: &Tensor,
     (keys, values): (&Pages, &Pages),
     coords: Coords<'_>,
-    max_kv_len: usize,
 ) -> Result<Extents> {
+    let max_kv_len = coords.max_kv_len;
     let (tokens, q_heads, head_dim) = heads_of(operator, "queries", query)?;
     if out.shape() != query.shape() {
         return Err(Error::new(format!(
@@ -741,11 +743,10 @@ fn attend(
     (keys, values): (&mut Pages, &Pages),
     coords: Coords<'_>,
     scale: f32,
-    max_kv_len: usize,
     pre_staged: bool,
     out: &mut Tensor,
 ) -> Result<()> {
-    let extents = extents(operator, query, out, (keys, values), coords, max_kv_len)?;
+    let extents = extents(operator, query, out, (keys, values), coords)?;
     // The planes' element type decides whether they are read through scales, so a mismatch in
     // either direction is refused before any tactic reads them.
     scale_of(operator, "keys", keys)?;
@@ -1211,6 +1212,7 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
             } else {
                 a.span
             },
+            max_kv_len: a.max_kv_len,
         };
         attend(
             NAME,
@@ -1218,7 +1220,6 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
             (&mut keys, &values),
             coords,
             a.scale,
-            a.max_kv_len,
             false,
             a.out,
         )
@@ -1262,6 +1263,7 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
             } else {
                 a.span
             },
+            max_kv_len: a.max_kv_len,
         };
         attend(
             NAME,
@@ -1269,7 +1271,6 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
             (&mut keys, &values),
             coords,
             a.scale,
-            a.max_kv_len,
             true,
             a.out,
         )

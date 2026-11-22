@@ -304,7 +304,7 @@ struct Stack<'s, 'c> {
 impl Stack<'_, '_> {
     /// Refuses a share of each expert's width that is not whole blocks of `block` elements.
     fn whole(&self, block: usize) -> Result<()> {
-        match self.columns.start % block == 0 && self.columns.len() % block == 0 {
+        match self.columns.start.is_multiple_of(block) && self.columns.len().is_multiple_of(block) {
             true => Ok(()),
             false => Err(Error::new(format!(
                 "the experts at `{}`: columns {:?} of each expert are no whole blocks of {block}",
@@ -323,8 +323,9 @@ impl Stack<'_, '_> {
         (rows_per, columns_per): (usize, usize),
         (dtype, layout): (DType, Layout),
     ) -> Result<Tensor> {
-        let rows = [self.columns.start / rows_per..self.columns.end.div_ceil(rows_per)];
-        let selection = [(0, &rows[..])];
+        // One run of rows per expert projection: the share's columns of the expert's width.
+        let rows = self.columns.start / rows_per..self.columns.end.div_ceil(rows_per);
+        let selection = [(0, std::slice::from_ref(&rows))];
         let parts: Vec<(Weights<'_>, Selection<'_>)> = self
             .held
             .experts
@@ -335,7 +336,7 @@ impl Stack<'_, '_> {
             .collect();
         let shape = [
             self.held.experts.len(),
-            2 * rows[0].len(),
+            2 * rows.len(),
             self.hidden.div_ceil(columns_per),
         ];
         Weights::concat(&shape, &parts)
@@ -349,8 +350,9 @@ impl Stack<'_, '_> {
         (rows_per, columns_per): (usize, usize),
         (dtype, layout): (DType, Layout),
     ) -> Result<Tensor> {
-        let columns = [self.columns.start / columns_per..self.columns.end.div_ceil(columns_per)];
-        let selection = [(1, &columns[..])];
+        // One run of columns per expert's down projection: the share of its width.
+        let columns = self.columns.start / columns_per..self.columns.end.div_ceil(columns_per);
+        let selection = [(1, std::slice::from_ref(&columns))];
         let parts: Vec<(Weights<'_>, Selection<'_>)> = self
             .held
             .experts
@@ -365,7 +367,7 @@ impl Stack<'_, '_> {
         let shape = [
             self.held.experts.len(),
             self.hidden.div_ceil(rows_per),
-            columns[0].len(),
+            columns.len(),
         ];
         Weights::concat(&shape, &parts)
     }
