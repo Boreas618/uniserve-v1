@@ -699,6 +699,137 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
     );
 }
 
+/// Sends the engine command `HandleBytes` of `id` over `input` on `requests`, of the admin
+/// listener when `is_admin`, carrying `stats_json`.
+fn handle_bytes(
+    requests: &mut Connection,
+    id: u64,
+    input: &str,
+    is_admin: bool,
+    stats_json: &[u8],
+) {
+    requests
+        .deliver(&wire::ToEngine {
+            kind: Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(wire::engine_command::Kind::HandleBytes(wire::HandleBytes {
+                    id,
+                    connection: id,
+                    input: input.as_bytes().to_vec(),
+                    is_admin,
+                    stats_json: stats_json.to_vec(),
+                    ..wire::HandleBytes::default()
+                })),
+            })),
+        })
+        .unwrap();
+}
+
+/// A statement that runs long, here one whose handler waits for the rows it fetched, delays
+/// neither a `/metrics` scrape nor another statement: statements execute in a pool of their own,
+/// apart from the admin worker, each in an instance of its own.
+#[test]
+fn a_statement_waiting_for_its_rows_delays_neither_metrics_nor_another_statement() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StorageServer::start();
+    let launch = launch(directory.path());
+    let Daemon {
+        mut requests,
+        processes: _processes,
+        engine: _engine,
+        _claim: _held,
+        ..
+    } = started(directory.path(), &launch, &storage, &[]);
+    until(&mut requests, LONG, |kind| match kind {
+        from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
+            Some(())
+        }
+        _ => None,
+    });
+    let statement = |sql: &str| {
+        format!(
+            "POST /admin/query HTTP/1.1\r\nhost: admin\r\ncontent-type: text/plain\r\n\
+             content-length: {}\r\n\r\n{sql}",
+            sql.len()
+        )
+    };
+    let response = |handled: wire::HandledBytes| {
+        let text = String::from_utf8(handled.response).unwrap();
+        text.split_once("\r\n\r\n").unwrap().1.to_owned()
+    };
+
+    // The long statement fetches its first rows, which the daemon does not answer yet.
+    handle_bytes(
+        &mut requests,
+        1,
+        &statement("SELECT count(*) AS n FROM stats"),
+        true,
+        b"",
+    );
+    until(&mut requests, LONG, |kind| match kind {
+        from_engine::Kind::Operated(operated) if operated.id == 1 => match operated.reports {
+            Some(wire::operated::Reports::Fetch(_)) => Some(()),
+            other => panic!("the statement fetched no rows: {other:?}"),
+        },
+        _ => None,
+    });
+
+    // A scrape and another statement are answered meanwhile.
+    let rows = br#"[{"time":1795678971000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
+    handle_bytes(
+        &mut requests,
+        2,
+        "GET /metrics HTTP/1.1\r\nhost: local\r\n\r\n",
+        false,
+        rows,
+    );
+    handle_bytes(&mut requests, 3, &statement("SELECT 1"), true, b"");
+    let mut answered = std::collections::BTreeMap::new();
+    while answered.len() < 2 {
+        let (id, handled) = until(&mut requests, LONG, |kind| match kind {
+            from_engine::Kind::Operated(operated) if operated.id == 2 || operated.id == 3 => {
+                match operated.reports {
+                    Some(wire::operated::Reports::HandledBytes(handled)) => {
+                        Some((operated.id, handled))
+                    }
+                    other => panic!("command {} was answered {other:?}", operated.id),
+                }
+            }
+            _ => None,
+        });
+        answered.insert(id, response(handled));
+    }
+    assert!(
+        answered[&2].contains("request_success_total 12"),
+        "{}",
+        answered[&2]
+    );
+    assert_eq!(answered[&3], r#"[{"col_0":1}]"#);
+
+    // The long statement goes on once its rows arrive: none.
+    requests
+        .deliver(&wire::ToEngine {
+            kind: Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(wire::engine_command::Kind::FetchResponse(
+                    wire::FetchResponse {
+                        id: 4,
+                        correlation_id: 1,
+                        rows: b"[]".to_vec(),
+                        error: String::new(),
+                    },
+                )),
+            })),
+        })
+        .unwrap();
+    let handled = until(&mut requests, LONG, |kind| match kind {
+        from_engine::Kind::Operated(operated) if operated.id == 4 => match operated.reports {
+            Some(wire::operated::Reports::HandledBytes(handled)) => Some(handled),
+            other => panic!("the statement responded {other:?}"),
+        },
+        _ => None,
+    });
+    assert_eq!(response(handled), r#"[{"n":0}]"#);
+}
+
 /// The bound of each step of an engine on a device: its start reads and maps the release's
 /// weights and captures its graphs, its sleep copies the graph
 /// pools to host storage, and its close waits for the devices' work.
