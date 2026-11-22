@@ -49,7 +49,7 @@ use crate::storage::{
 };
 
 pub use image::FORMATS;
-pub use lends::{ImportWork, LentBlocks, NamedRun, REVOKING, Revoke, Revoked};
+pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
 /// A kind of block, as a session states it in its layout; the pool keeps
 /// its host region by the pool's number of that region.
 pub use crate::storage::Class;

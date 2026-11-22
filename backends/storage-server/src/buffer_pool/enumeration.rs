@@ -23,7 +23,7 @@ use std::path::Path;
 use storage::protocol::Key;
 use storage::runtime::{GroupId, Lender, OwnerId, Request, RequestId, Stamps, Medium};
 
-use super::replay::{SessionNames, apply, copies_asked, stated_input};
+use super::replay::{Held, SessionNames, apply, copies_asked, stated_input};
 use evoserve_core::{Machine, harness};
 use super::trace::Input;
 use super::{BufferPool, Class, Group, Memories};
@@ -717,13 +717,12 @@ impl Driver {
     /// Acts on an input as the buffer pool's thread does, and counts the
     /// copies its completions ask for.
     fn act(&mut self, input: &Input) -> Result<(), String> {
-        self.act_with(&mut Vec::new(), input)
+        self.act_with(&mut Held::default(), input)
     }
 
-    /// [`Self::act`], with the revocations the pool asked and no input answered yet in
-    /// `revoking`.
-    fn act_with(&mut self, revoking: &mut Vec<super::Revoke>, input: &Input) -> Result<(), String> {
-        apply(&mut self.pool, revoking, input)?;
+    /// [`Self::act`], with the revocations the pool asked and no input answered yet in `held`.
+    fn act_with(&mut self, held: &mut Held, input: &Input) -> Result<(), String> {
+        apply(&mut self.pool, held, input)?;
         self.names.update(&self.pool.open_sessions());
         while let Some((_, _, completion)) = self.pool.next_completion() {
             self.copies += copies_asked(&completion);
@@ -1008,12 +1007,12 @@ impl Driver {
             // The peer's connection closes: the pool holds each borrow for its revocation,
             // which nothing here reads past, so each is answered at once, in the one step.
             Step::ReleaseBorrows(None) => {
-                let mut revoking = Vec::new();
+                let mut held = Held::default();
                 let gone = Input::BorrowerGone(PEER);
-                self.act_with(&mut revoking, &gone)?;
-                let lends: Vec<_> = revoking.iter().map(|revoke| revoke.lend()).collect();
+                self.act_with(&mut held, &gone)?;
+                let lends: Vec<_> = held.revoking.iter().map(|revoke| revoke.lend()).collect();
                 for lend in lends {
-                    self.act_with(&mut revoking, &Input::Revoked(PEER, lend))?;
+                    self.act_with(&mut held, &Input::Revoked(PEER, lend))?;
                 }
                 return Ok(gone);
             }
@@ -1144,7 +1143,7 @@ impl Driver {
                 match self.driver.apply(step) {
                     Ok(input) => {
                         let text = match pre_pool.and_then(|bytes| super::serde_image::from_slice(&bytes).ok()) {
-                            Some(pool) => stated_input(&pool, &pre_names, &input),
+                            Some((pool, _)) => stated_input(&pool, &pre_names, &input),
                             None => pre_text(&self.driver, &input),
                         };
                         self.last_input = Some(text);
@@ -1190,7 +1189,8 @@ impl Driver {
             shape: m.driver.shape,
         };
         let rebuild = |s: &Snapshot, _path: &[Step]| {
-            let pool = super::serde_image::from_slice(&s.image).unwrap_or_else(|_| BufferPool::new((1_000, 1_000)));
+            let pool = super::serde_image::from_slice(&s.image)
+                .map_or_else(|_| BufferPool::new((1_000, 1_000)), |(pool, _)| pool);
             StepMachine {
                 driver: Driver {
                     shape: s.shape,

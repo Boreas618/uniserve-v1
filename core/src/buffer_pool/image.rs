@@ -28,7 +28,11 @@ use crate::storage::{
 use super::blocks_disjoint;
 use super::lends::Import;
 use super::machine::{Output, SpanEvent};
-use super::pages::Paged;
+pub use super::arena::{ImageArena, ImageLedger};
+use super::arena::{Arenas, LedgerState};
+#[cfg(verus_keep_ghost)]
+use super::arena::ledger_state;
+use super::pages::{Continuation, Paged, Placing};
 use super::region::{Region, Run, runs_overlap};
 use super::util::{Queue, clone_vec_vec_u8, push_u64};
 #[cfg(verus_keep_ghost)]
@@ -39,7 +43,7 @@ use super::{
 };
 
 /// The formats of the images this build reads, of which it writes the newest.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::one(10);
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::one(11);
 
 verus! {
 
@@ -336,6 +340,32 @@ pub struct ImageImport {
     pub transport: ImageTransportCode,
 }
 
+/// What a page set's placement completes, as an image states it: a `Copy` completion by its
+/// record under request number 0 (`Completion::encode`).
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub enum ImageContinuation {
+    Grow { through: u32 },
+    Copy { completion: Vec<u8> },
+    Task,
+}
+
+/// A page set asked of a ledger and not yet placed or short: its blocks by their numbers in the
+/// image.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct ImagePlacing {
+    pub queue: QueueId,
+    pub request: u64,
+    pub owner: u64,
+    pub blocks: Vec<(u32, u8, u32, u32)>,
+    pub then: ImageContinuation,
+}
+
 /// Complete portable snapshot of a [`BufferPool`]. Maps keyed by more than a number are lists of
 /// pairs.
 #[derive(Debug, PartialEq, Eq)]
@@ -369,6 +399,14 @@ pub struct PoolImage {
     pub lends: Vec<(ClientId, u64, u64)>,
     pub imports: Vec<(QueueId, u64, ImageImport)>,
     pub borrows: Vec<(u64, ClientId, u64, Vec<u32>)>,
+    /// The ledger of every queue pair that owns arenas.
+    pub ledgers: Vec<ImageLedger>,
+    /// The page sets asked of a ledger and not yet placed or short, by number.
+    pub placing: Vec<(u64, ImagePlacing)>,
+    /// The paged block that holds each place `(arena, offset)`, by its number in the image.
+    pub places: Vec<((u32, u64), u32)>,
+    /// The number of the next page set.
+    pub next_set: u64,
 }
 
 // -------------------------------------------------------------------------
@@ -479,6 +517,23 @@ pub ghost struct ImportState {
     pub transport: TransportCode,
 }
 
+/// What a page set's placement completes: a `Copy` completion by its record under request
+/// number 0.
+pub ghost enum ContinuationState {
+    Grow { through: u32 },
+    Copy { completion: Seq<u8> },
+    Task,
+}
+
+/// A page set asked of a ledger and not yet placed or short.
+pub ghost struct PlacingState {
+    pub queue: QueueId,
+    pub request: RequestId,
+    pub owner: OwnerId,
+    pub blocks: Seq<(usize, u8, u32, u32)>,
+    pub then: ContinuationState,
+}
+
 /// The state of a pool: its tables, regions, blocks, queues and words, without the counts the
 /// pool derives from its holders and without the arena's free list. Blocks are named by their
 /// number in the arena, and a completion not yet written by its record (`Completion::encode`).
@@ -512,6 +567,10 @@ pub ghost struct PoolState {
     pub traces: Map<(QueueId, RequestId), u64>,
     pub spans: Seq<SpanEvent>,
     pub responses_out: Seq<Output>,
+    pub ledgers: Map<QueueId, LedgerState>,
+    pub placing: Map<u64, PlacingState>,
+    pub places: Map<(u32, u64), u64>,
+    pub next_set: usize,
 }
 
 /// The map a list of pairs states: a later pair of a key replaces an earlier one.
@@ -881,6 +940,44 @@ impl PoolImage {
             traces: Map::empty(),
             spans: Seq::empty(),
             responses_out: Seq::empty(),
+            ledgers: pairs_map(self.ledgers_pairs()),
+            placing: pairs_map(self.placing_pairs()),
+            places: pairs_map(self.places_pairs()),
+            next_set: self.next_set as usize,
+        }
+    }
+
+    pub open(crate) spec fn ledgers_pairs(&self) -> Seq<(QueueId, LedgerState)> {
+        self.ledgers@.map_values(|l: ImageLedger| (l.owner, l.state()))
+    }
+
+    pub open(crate) spec fn placing_pairs(&self) -> Seq<(u64, PlacingState)> {
+        self.placing@.map_values(|p: (u64, ImagePlacing)| (p.0, p.1.state()))
+    }
+
+    pub open(crate) spec fn places_pairs(&self) -> Seq<((u32, u64), u64)> {
+        self.places@.map_values(|p: ((u32, u64), u32)| (p.0, p.1 as u64))
+    }
+}
+
+impl ImageContinuation {
+    pub open(crate) spec fn state(&self) -> ContinuationState {
+        match self {
+            ImageContinuation::Grow { through } => ContinuationState::Grow { through: *through },
+            ImageContinuation::Copy { completion } => ContinuationState::Copy { completion: completion@ },
+            ImageContinuation::Task => ContinuationState::Task,
+        }
+    }
+}
+
+impl ImagePlacing {
+    pub open(crate) spec fn state(&self) -> PlacingState {
+        PlacingState {
+            queue: self.queue,
+            request: RequestId(self.request),
+            owner: OwnerId(self.owner),
+            blocks: self.blocks@.map_values(|b: (u32, u8, u32, u32)| (b.0 as usize, b.1, b.2, b.3)),
+            then: self.then.state(),
         }
     }
 }
@@ -1139,6 +1236,34 @@ pub(crate) open spec fn segments_state(s: Seq<Segments>) -> Seq<Seq<(Segment, u3
     s.map_values(|x: Segments| x@)
 }
 
+pub(crate) open spec fn ledgers_state(m: Map<QueueId, Arenas>) -> Map<QueueId, LedgerState> {
+    m.map_values(|a: Arenas| ledger_state(a.view()))
+}
+
+pub(crate) open spec fn continuation_state(c: Continuation) -> ContinuationState {
+    match c {
+        Continuation::Grow { through } => ContinuationState::Grow { through },
+        Continuation::Copy { completion } => ContinuationState::Copy {
+            completion: spec_encode_completion(RequestId(0), completion),
+        },
+        Continuation::Task => ContinuationState::Task,
+    }
+}
+
+pub(crate) open spec fn placing_state(p: Placing) -> PlacingState {
+    PlacingState {
+        queue: p.queue,
+        request: p.request,
+        owner: p.owner,
+        blocks: p.blocks@,
+        then: continuation_state(p.then),
+    }
+}
+
+pub(crate) open spec fn placing_table_state(m: Map<u64, Placing>) -> Map<u64, PlacingState> {
+    m.map_values(|p: Placing| placing_state(p))
+}
+
 impl BufferPool {
     /// The pool's [`PoolState`].
     pub open(crate) spec fn state(&self) -> PoolState {
@@ -1170,6 +1295,10 @@ impl BufferPool {
             traces: self.traces.map_view(),
             spans: self.spans.view(),
             responses_out: self.responses_out.view(),
+            ledgers: ledgers_state(self.ledgers.map_view()),
+            placing: placing_table_state(self.placing.map_view()),
+            places: self.places.map_view(),
+            next_set: self.next_set,
         }
     }
 
@@ -1204,6 +1333,10 @@ impl BufferPool {
         &&& self.traces == other.traces
         &&& self.spans == other.spans
         &&& self.responses_out == other.responses_out
+        &&& self.ledgers == other.ledgers
+        &&& self.placing == other.placing
+        &&& self.places == other.places
+        &&& self.next_set == other.next_set
     }
 }
 
@@ -2555,6 +2688,195 @@ fn borrows_from_image(image: &PoolImage, blocks: usize) -> (res: Result<DenseMap
     Ok(map)
 }
 
+/// The ledgers of an image, each restored only when it holds the ledger's invariant
+/// ([`Arenas::restore`]).
+fn ledgers_from_image(image: &PoolImage) -> (res: Result<DenseMap<QueueId, Arenas>, String>)
+    ensures
+        match res {
+            Ok(map) => {
+                &&& map.wf()
+                &&& forall|q: QueueId| #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf()
+                &&& ledgers_state(map.map_view()) == pairs_map(image.ledgers_pairs())
+            },
+            Err(_) => true,
+        },
+{
+    let mut map: DenseMap<QueueId, Arenas> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < image.ledgers.len()
+        invariant
+            0 <= i <= image.ledgers@.len(),
+            map.wf(),
+            forall|q: QueueId| #[trigger] map.dom_spec().contains(q) ==> map.map_view()[q].wf(),
+            ledgers_state(map.map_view()) =~= pairs_map(image.ledgers_pairs().subrange(0, i as int)),
+        decreases image.ledgers@.len() - i,
+    {
+        let ledger = match Arenas::restore(&image.ledgers[i]) {
+            Some(ledger) => ledger,
+            None => {
+                return Err("the image's ledger of an allocator's arenas breaks its invariant".to_owned());
+            },
+        };
+        let key = image.ledgers[i].owner;
+        let ghost before = map.map_view();
+        let ghost value = ledger;
+        let _ = map.insert(key, ledger);
+        proof {
+            lemma_pairs_map_push(image.ledgers_pairs(), i as int);
+            assert(ledgers_state(map.map_view()) =~= ledgers_state(before).insert(key, ledger_state(value.view())));
+            assert forall|q: QueueId| #[trigger] map.dom_spec().contains(q) implies map.map_view()[q].wf() by {
+                if q != key {
+                    assert(before.dom().contains(q));
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(image.ledgers_pairs().subrange(0, image.ledgers@.len() as int) =~= image.ledgers_pairs());
+    }
+    Ok(map)
+}
+
+/// The blocks of a page set of an image, by their numbers in the pool: each must be a block the
+/// image holds.
+fn placing_blocks_from_image(blocks: &Vec<(u32, u8, u32, u32)>, held: usize) -> (res: Option<Vec<(BlockId, u8, u32, u32)>>)
+    ensures
+        match res {
+            Some(out) => out@ == blocks@.map_values(|b: (u32, u8, u32, u32)| (b.0 as usize, b.1, b.2, b.3)),
+            None => true,
+        },
+{
+    let mut out: Vec<(BlockId, u8, u32, u32)> = Vec::with_capacity(blocks.len());
+    let mut i: usize = 0;
+    while i < blocks.len()
+        invariant
+            0 <= i <= blocks@.len(),
+            out@ =~= blocks@.subrange(0, i as int).map_values(|b: (u32, u8, u32, u32)| (b.0 as usize, b.1, b.2, b.3)),
+        decreases blocks@.len() - i,
+    {
+        let (block, class, position, count) = blocks[i];
+        if block as usize >= held {
+            return None;
+        }
+        out.push((block as usize, class, position, count));
+        i = i + 1;
+    }
+    proof {
+        assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+    }
+    Some(out)
+}
+
+/// What a page set's placement completes, from an image: a `Copy` completion must read back
+/// under request number 0.
+fn continuation_from_image(then: &ImageContinuation) -> (res: Option<Continuation>)
+    ensures
+        match res {
+            Some(c) => continuation_state(c) == then.state(),
+            None => true,
+        },
+{
+    match then {
+        ImageContinuation::Grow { through } => Some(Continuation::Grow { through: *through }),
+        ImageContinuation::Copy { completion } => match Completion::decode(completion.as_slice()) {
+            Ok((request, decoded)) => {
+                if request.0 == 0 {
+                    proof {
+                        assert(request == RequestId(0));
+                    }
+                    Some(Continuation::Copy { completion: decoded })
+                } else {
+                    None
+                }
+            },
+            Err(_) => None,
+        },
+        ImageContinuation::Task => Some(Continuation::Task),
+    }
+}
+
+fn placing_from_image(image: &PoolImage, held: usize) -> (res: Result<DenseMap<u64, Placing>, String>)
+    ensures
+        match res {
+            Ok(map) => map.wf() && placing_table_state(map.map_view()) == pairs_map(image.placing_pairs()),
+            Err(_) => true,
+        },
+{
+    let mut map: DenseMap<u64, Placing> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < image.placing.len()
+        invariant
+            0 <= i <= image.placing@.len(),
+            map.wf(),
+            placing_table_state(map.map_view()) =~= pairs_map(image.placing_pairs().subrange(0, i as int)),
+        decreases image.placing@.len() - i,
+    {
+        let stated = &image.placing[i].1;
+        let blocks = match placing_blocks_from_image(&stated.blocks, held) {
+            Some(blocks) => blocks,
+            None => return Err("the image's page set names a block it does not hold".to_owned()),
+        };
+        let then = match continuation_from_image(&stated.then) {
+            Some(then) => then,
+            None => return Err("the image's page set completes a record that does not read back".to_owned()),
+        };
+        let placing = Placing {
+            queue: stated.queue,
+            request: RequestId(stated.request),
+            owner: OwnerId(stated.owner),
+            blocks,
+            then,
+        };
+        let key = image.placing[i].0;
+        let ghost before = map.map_view();
+        let ghost value = placing;
+        let _ = map.insert(key, placing);
+        proof {
+            lemma_pairs_map_push(image.placing_pairs(), i as int);
+            assert(placing_state(value) == image.placing@[i as int].1.state());
+            assert(placing_table_state(map.map_view()) =~= placing_table_state(before).insert(key, placing_state(value)));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(image.placing_pairs().subrange(0, image.placing@.len() as int) =~= image.placing_pairs());
+    }
+    Ok(map)
+}
+
+fn places_from_image(image: &PoolImage, held: usize) -> (res: Result<DenseMap<(u32, u64), u64>, String>)
+    ensures
+        match res {
+            Ok(map) => map.wf() && map.map_view() == pairs_map(image.places_pairs()),
+            Err(_) => true,
+        },
+{
+    let mut map: DenseMap<(u32, u64), u64> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < image.places.len()
+        invariant
+            0 <= i <= image.places@.len(),
+            map.wf(),
+            map.map_view() =~= pairs_map(image.places_pairs().subrange(0, i as int)),
+        decreases image.places@.len() - i,
+    {
+        let (place, block) = image.places[i];
+        if block as usize >= held {
+            return Err("the image's place is held by a block it does not hold".to_owned());
+        }
+        let _ = map.insert(place, block as u64);
+        proof {
+            lemma_pairs_map_push(image.places_pairs(), i as int);
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(image.places_pairs().subrange(0, image.places@.len() as int) =~= image.places_pairs());
+    }
+    Ok(map)
+}
+
 impl BufferPool {
     /// Reconstructs a pool from its [`PoolImage`]: the restored pool holds the representation
     /// invariant and its state is the image's ([`PoolImage::state`]); the counts the pool
@@ -2711,6 +3033,9 @@ impl BufferPool {
         let lends = lends_from_image(&image);
         let imports = imports_from_image(&image);
         let borrows = borrows_from_image(&image, num_blocks)?;
+        let ledgers = ledgers_from_image(&image)?;
+        let placing = placing_from_image(&image, num_blocks)?;
+        let places = places_from_image(&image, num_blocks)?;
 
         let mut completions: Queue<(QueueId, RequestId, Completion)> = Queue::new();
         let mut c: usize = 0;
@@ -2786,10 +3111,10 @@ impl BufferPool {
             lends,
             imports,
             borrows,
-            ledgers: DenseMap::new(),
-            placing: DenseMap::new(),
-            places: DenseMap::new(),
-            next_set: 0,
+            ledgers,
+            placing,
+            places,
+            next_set: image.next_set as usize,
             asked: FifoQueue::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
@@ -3178,6 +3503,52 @@ impl BufferPool {
             borrows.push((*peer, *client, owner.0, mapped));
         }
 
+        // The allocators' questions and moves are tokens the backend takes as they leave: an image
+        // is made once it took them, and states the questions and moves open in the ledgers.
+        if self.asked.iter().next().is_some() {
+            return Err("outputs for the backend wait to be taken".to_owned());
+        }
+        let mut ledgers = Vec::with_capacity(self.ledgers.len());
+        for (_, ledger) in self.ledgers.iter() {
+            ledgers.push(
+                ledger
+                    .stated()
+                    .ok_or_else(|| "a ledger's outputs wait to be taken".to_owned())?,
+            );
+        }
+        let mut placing = Vec::with_capacity(self.placing.len());
+        for (set, waiting) in self.placing.iter() {
+            let mut blocks = Vec::with_capacity(waiting.blocks.len());
+            for &(bid, class, position, count) in &waiting.blocks {
+                blocks.push((name(bid)?, class, position, count));
+            }
+            let then = match &waiting.then {
+                Continuation::Grow { through } => ImageContinuation::Grow { through: *through },
+                Continuation::Copy { completion } => {
+                    let mut record = Vec::new();
+                    completion.encode(RequestId(0), &mut record);
+                    ImageContinuation::Copy { completion: record }
+                }
+                Continuation::Task => ImageContinuation::Task,
+            };
+            placing.push((
+                *set,
+                ImagePlacing {
+                    queue: waiting.queue,
+                    request: waiting.request.0,
+                    owner: waiting.owner.0,
+                    blocks,
+                    then,
+                },
+            ));
+        }
+        placing.sort_unstable_by_key(|(set, _)| *set);
+        let mut places = Vec::with_capacity(self.places.len());
+        for (place, bid) in self.places.iter() {
+            places.push((*place, name(*bid as BlockId)?));
+        }
+        places.sort_unstable_by_key(|(place, _)| *place);
+
         let completions: Vec<(QueueId, Vec<u8>)> = self
             .completions
             .active_slice()
@@ -3298,6 +3669,25 @@ impl BufferPool {
                 })
                 .collect(),
             borrows,
+            ledgers,
+            placing,
+            places,
+            next_set: self.next_set as u64,
         })
+    }
+
+    /// Reconstructs a pool from its [`PoolImage`] for a backend that goes on from the one that
+    /// made it ([`Self::from_image`]), with the tokens of every question its ledgers have open
+    /// and every move they have in flight ([`Arenas::outstanding`]): the backend holds them in
+    /// place of those its predecessor held, whose completions were written before the image was
+    /// made, and states them to no queue pair again.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::from_image`] does.
+    pub fn resume(image: PoolImage) -> Result<(Self, Vec<Output>), String> {
+        let pool = Self::from_image(image)?;
+        let outstanding = pool.outstanding();
+        Ok((pool, outstanding))
     }
 }

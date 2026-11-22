@@ -49,9 +49,9 @@ pub struct ImportWork {
     pub transport: TransportCode,
     /// The memory the importing owner's group addresses.
     pub memory: String,
-    /// Per page, its class and position, the runs of the importing owner's block, and for a
-    /// lender of this pool the runs of its block, by the names of their regions.
-    pub pages: Vec<(u8, u32, Vec<NamedRun>, Vec<NamedRun>)>,
+    /// Per page, its class and position, the pages of the importing owner's block, and for a
+    /// lender of this pool the pages of its block, by the names of their regions.
+    pub pages: Vec<(u8, u32, Vec<NamedPage>, Vec<NamedPage>)>,
     /// For a lender of this pool, the memory its group addresses.
     pub lender_memory: Option<String>,
 }
@@ -68,11 +68,12 @@ pub(crate) struct Import {
 
 /// The blocks a lent owner holds, by class and position, as a borrow states them
 /// ([`BufferPool::borrow`]), with the memory its group addresses.
-pub type LentBlocks = (String, Vec<(u8, u32, Vec<NamedRun>)>);
+pub type LentBlocks = (String, Vec<(u8, u32, Vec<NamedPage>)>);
 
-/// A run of units by the name of its region, its first unit and its count: what a task of the
-/// Transfer Server names ([`BufferPool::units_of`]).
-pub type NamedRun = (String, u32, u32);
+/// A page by the name of its region: its first byte and its bytes, in one rank's part of the
+/// region (the ranks of a group share every offset). What a task of the Transfer Server names:
+/// a page of an arena lies at any byte of it, and a block of a unit region covers whole units.
+pub type NamedPage = (String, u64, u64);
 
 /// The bit a borrow's holder takes once the connection that held the borrow closed: the borrow
 /// is then held by its revocation, under `(peer + REVOKING, client, owner)`, until the backend
@@ -94,8 +95,8 @@ pub struct Revoke {
     /// The memories that hold the borrowed blocks' content, by name: the lend's group's, and any
     /// a crossing filled.
     memories: Vec<String>,
-    /// The runs of every borrowed block, by the names of their regions.
-    runs: Vec<NamedRun>,
+    /// The pages of every borrowed block, by the names of their regions.
+    pages: Vec<NamedPage>,
 }
 
 impl Revoke {
@@ -114,10 +115,10 @@ impl Revoke {
         self.memories.as_slice()
     }
 
-    /// The runs of the borrowed blocks, by the names of their regions: what a read of the lend
+    /// The pages of the borrowed blocks, by the names of their regions: what a read of the lend
     /// reaches, in every memory of [`Self::memories`].
-    pub fn runs(&self) -> &[NamedRun] {
-        self.runs.as_slice()
+    pub fn pages(&self) -> &[NamedPage] {
+        self.pages.as_slice()
     }
 
     /// The answer to this revocation: nothing reads the borrowed blocks any more, and nothing
@@ -141,13 +142,13 @@ pub struct Revoked {
 }
 
 impl BufferPool {
-    /// A block's places as runs of units by the names of their regions.
-    fn named_runs(&self, block_id: BlockId) -> Vec<NamedRun>
+    /// A block's places as pages by the names of their regions.
+    fn named_pages(&self, block_id: BlockId) -> Vec<NamedPage>
         requires
             self.inv(),
     {
         let stated = self.block_stated(block_id);
-        let mut out: Vec<NamedRun> = Vec::with_capacity(stated.len());
+        let mut out: Vec<NamedPage> = Vec::with_capacity(stated.len());
         let mut i: usize = 0;
         while i < stated.len()
             invariant
@@ -155,8 +156,9 @@ impl BufferPool {
                 0 <= i <= stated@.len(),
             decreases stated@.len() - i,
         {
-            let (name, first, count) = self.units_of(stated[i]);
-            out.push((name.to_owned(), first, count));
+            let page = stated[i];
+            let name = if page.arena <= 255 { self.region_name(page.arena as u8) } else { "" };
+            out.push((name.to_owned(), page.offset, page.bytes));
             i = i + 1;
         }
         out
@@ -456,7 +458,7 @@ impl BufferPool {
                 p = p + 1;
             }
         }
-        let mut stated: Vec<(u8, u32, Vec<NamedRun>)> = Vec::with_capacity(blocks.len());
+        let mut stated: Vec<(u8, u32, Vec<NamedPage>)> = Vec::with_capacity(blocks.len());
         let mut j: usize = 0;
         while j < blocks.len()
             invariant
@@ -466,7 +468,7 @@ impl BufferPool {
             decreases blocks@.len() - j,
         {
             let (class, position, block_id) = blocks[j];
-            stated.push((class, position, self.named_runs(block_id)));
+            stated.push((class, position, self.named_pages(block_id)));
             j = j + 1;
         }
         let mem_name = if (memory as usize) < self.memories.len() {
@@ -571,14 +573,14 @@ impl BufferPool {
                         p = p + 1;
                     }
                 }
-                let (memories, runs) = self.held_extent(held.as_slice());
+                let (memories, pages) = self.held_extent(held.as_slice());
                 let _ = self.borrows_insert(held_by, held);
                 asked.push(Revoke {
                     peer,
                     client,
                     owner,
                     memories,
-                    runs,
+                    pages,
                 });
             }
             j = j + 1;
@@ -638,13 +640,13 @@ impl BufferPool {
     }
 
     /// What a revocation of `blocks` reaches: the memories that hold their content, by name,
-    /// and every block's runs, by the names of their regions.
-    fn held_extent(&self, blocks: &[BlockId]) -> (Vec<String>, Vec<NamedRun>)
+    /// and every block's pages, by the names of their regions.
+    fn held_extent(&self, blocks: &[BlockId]) -> (Vec<String>, Vec<NamedPage>)
         requires
             self.inv(),
     {
         let mut memories: Vec<String> = Vec::new();
-        let mut runs: Vec<NamedRun> = Vec::new();
+        let mut pages: Vec<NamedPage> = Vec::new();
         let mut i: usize = 0;
         while i < blocks.len()
             invariant
@@ -687,19 +689,19 @@ impl BufferPool {
                     n = n + 1;
                 }
             }
-            let named = self.named_runs(blocks[i]);
+            let named = self.named_pages(blocks[i]);
             let mut r: usize = 0;
             while r < named.len()
                 invariant
                     0 <= r <= named@.len(),
                 decreases named@.len() - r,
             {
-                runs.push((named[r].0.as_str().to_owned(), named[r].1, named[r].2));
+                pages.push((named[r].0.as_str().to_owned(), named[r].1, named[r].2));
                 r = r + 1;
             }
             i = i + 1;
         }
-        (memories, runs)
+        (memories, pages)
     }
 
     /// Looks up `(class, pos)` in a lent-blocks slice.
@@ -1009,7 +1011,7 @@ impl BufferPool {
         } else {
             None
         };
-        let mut pages: Vec<(u8, u32, Vec<NamedRun>, Vec<NamedRun>)> = Vec::new();
+        let mut pages: Vec<(u8, u32, Vec<NamedPage>, Vec<NamedPage>)> = Vec::new();
         if let Some(cidx) = self.copies_find(task) {
             let copies = self.copies.val_at(cidx);
             let mut ci: usize = 0;
@@ -1020,13 +1022,13 @@ impl BufferPool {
                 decreases copies@.len() - ci,
             {
                 if let Target::Import { class, at,.. } = copies[ci].to {
-                    let write_runs = self.named_runs(copies[ci].write);
-                    let read_runs = if copies[ci].reads.len() > 0 {
-                        self.named_runs(copies[ci].reads[0])
+                    let write_pages = self.named_pages(copies[ci].write);
+                    let read_pages = if copies[ci].reads.len() > 0 {
+                        self.named_pages(copies[ci].reads[0])
                     } else {
                         Vec::new()
                     };
-                    pages.push((class, at, write_runs, read_runs));
+                    pages.push((class, at, write_pages, read_pages));
                 }
                 ci = ci + 1;
             }
