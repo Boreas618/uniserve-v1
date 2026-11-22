@@ -446,7 +446,15 @@ struct Shared {
     /// Set once the client let go of the link without shutting the engine down
     /// ([`EngineClient::detach`]): the link's close is then the client's, not the engine's.
     detached: std::sync::atomic::AtomicBool,
+    /// Whether the engine's end is proven, once its link ended ([`end_link`]): `Ok` once the
+    /// engine reported that it stopped or the daemon's supervision reaped its process, `Err` with
+    /// why the end is not proven. `None` while the link is read.
+    ended: watch::Sender<Option<Ended>>,
 }
+
+/// Whether an engine whose link ended is proven to compute nothing more: `Ok` by its own report
+/// that it stopped or by its process's reaping, `Err` with why neither proves it.
+pub type Ended = Result<(), String>;
 
 /// Where an engine command's response goes: each worker's result, or why the
 /// command failed.
@@ -637,6 +645,7 @@ impl EngineClient {
             responses: Mutex::default(),
             epoch,
             detached: std::sync::atomic::AtomicBool::new(false),
+            ended: watch::channel(None).0,
         });
         let thread = {
             let shared = Arc::clone(&shared);
@@ -757,6 +766,37 @@ impl EngineClient {
     /// The engine's state, observed as it changes.
     pub fn states(&self) -> watch::Receiver<EngineState> {
         self.shared.state.subscribe()
+    }
+
+    /// Whether the engine's end is proven, observed as it changes: `None` while its link is read,
+    /// then what the link's end established ([`Ended`]). A state of `Failed` or `Stopped` says
+    /// only that the engine serves no more; this says whether it still computes.
+    pub fn ends(&self) -> watch::Receiver<Option<Ended>> {
+        self.shared.ended.subscribe()
+    }
+
+    /// Ends the engine and returns once its end is established: shuts its request link down, so
+    /// its reader ends the link as for any other end ([`end_link`]), which stops the engine's
+    /// process through the daemon's supervision unless the engine reported that it stopped. An
+    /// engine whose link ended already is not stopped again; its established end returns.
+    ///
+    /// # Errors
+    ///
+    /// Fails, with why, when the engine's end is not proven: its process was not stopped, or this
+    /// client let go of the link ([`Self::detach`]) and another connection supervises the engine.
+    pub async fn terminate(&self) -> Ended {
+        let mut ends = self.ends();
+        if ends.borrow_and_update().is_none() {
+            lock(&self.shared.writer).shutdown();
+        }
+        loop {
+            if let Some(ended) = ends.borrow_and_update().clone() {
+                return ended;
+            }
+            if ends.changed().await.is_err() {
+                return Err("the engine's client closed before its end was established".to_owned());
+            }
+        }
     }
 
     /// Submits `request` under an identity of the client's choosing, which
@@ -1969,6 +2009,7 @@ fn end_link(shared: &Shared, ended: &str, processes: &ProcessSocket, engine: u64
         };
         let _ = request.events.send(event);
     }
+    shared.ended.send_replace(Some(gone));
 }
 
 /// Stops engine process `engine`, whose request link ended for the reason `ended` without the
@@ -2577,6 +2618,85 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(client.in_flight(), 0);
+    }
+
+    /// An engine that states its failure while its link stays open may still run: it serves no
+    /// more, but its end is not established until it is terminated, and `terminate` returns only
+    /// once the daemon's supervision stopped and reaped its process, which it asks for once.
+    #[tokio::test]
+    async fn an_engine_that_states_its_failure_has_ended_only_once_its_process_was_reaped() {
+        let (stopping, stopped) = std::sync::mpsc::channel::<()>();
+        let reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let process: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let supervision = {
+            let (reaped, stops, process) = (
+                Arc::clone(&reaped),
+                Arc::clone(&stops),
+                Arc::clone(&process),
+            );
+            Supervision::serve(move |engine| {
+                lock(&stops).push(engine);
+                let _ = stopping.send(());
+                if let Some(process) = lock(&process).take() {
+                    process.join().unwrap();
+                }
+                reaped.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        };
+        let (client, mut link) = linked(supervised(7, &supervision));
+        *lock(&process) = Some(std::thread::spawn(move || {
+            let failed = wire::State {
+                state: wire::EngineState::Failed as i32,
+                info: None,
+                error: "a fatal worker error".to_owned(),
+            };
+            link.deliver(&wire::FromEngine {
+                kind: Some(wire::from_engine::Kind::State(failed)),
+            })
+            .unwrap();
+            // The process runs, its link open, until it is stopped.
+            let _ = stopped.recv();
+            drop(link);
+        }));
+
+        let mut states = client.states();
+        states
+            .wait_for(|state| matches!(state, EngineState::Failed(_)))
+            .await
+            .unwrap();
+        assert_eq!(
+            *client.ends().borrow(),
+            None,
+            "the failure alone ends nothing"
+        );
+
+        assert_eq!(client.terminate().await, Ok(()));
+        assert!(
+            reaped.load(Ordering::SeqCst),
+            "the end was established before the process was reaped"
+        );
+        assert_eq!(
+            client.terminate().await,
+            Ok(()),
+            "a second terminate stops nothing"
+        );
+        assert_eq!(*lock(&stops), [7], "the engine's process was stopped once");
+    }
+
+    /// An engine whose process the daemon's supervision did not stop has no established end:
+    /// `terminate` says why.
+    #[tokio::test]
+    async fn an_engine_whose_stop_failed_has_no_established_end() {
+        let supervision = Supervision::serve(|_| Err("the node is unreachable".to_owned()));
+        let (client, link) = linked(supervised(7, &supervision));
+        let ended = client.terminate().await;
+        drop(link);
+        assert!(
+            matches!(&ended, Err(why) if why.contains("the node is unreachable")),
+            "{ended:?}"
+        );
     }
 
     /// Once the engine's link ended, the client takes no request: a submission and a takeover

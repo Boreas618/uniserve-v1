@@ -501,22 +501,20 @@ impl Leader {
                         replica.close_hold(
                             "recovering unresponsive serving engine into target epoch".to_owned(),
                         );
-                        let mut states = client.states();
                         if let Some(launch) = client.engine() {
                             self.updates
                                 .stop_engine(crate::engine::control::ENGINE_GROUP, launch);
                         }
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(15),
-                            states.wait_for(|state| {
-                                matches!(
-                                    state,
-                                    crate::engine::client::EngineState::Stopped
-                                        | crate::engine::client::EngineState::Failed(_)
-                                )
-                            }),
-                        )
-                        .await;
+                        // The recovery reuses the engine's devices, so it waits for the engine's
+                        // proven end (its reaping), which the daemon's supervision bounds; an end
+                        // that is not proven refuses the update rather than starting beside it.
+                        if let Err(unproven) = client.terminate().await {
+                            return Err(UpdateError::Refused(format!(
+                                "the unresponsive engine of replica {} was not proven ended: \
+                                 {unproven}",
+                                replica.ordinal()
+                            )));
+                        }
                         wedged = true;
                     }
                 }
