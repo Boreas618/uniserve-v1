@@ -48,9 +48,8 @@ MC_Starve NoStalled NoTakeoverDone
 # breaks, and the witnesses each configuration must violate.
 core_design="MC_Core:16 MC_Window:8"
 core_hazards="
-MC_Core NoDepth Depth
-MC_Window NoWindow Window
-MC_Core AnyStep AnsweredAsked
+MC_Core NoDepth Depth|FromCandidates
+MC_Window NoWindow Window|FromCandidates
 MC_Core AnyFinish InOrder
 MC_Core KeepPending Stated
 MC_Window NoWatchdog Watchdog

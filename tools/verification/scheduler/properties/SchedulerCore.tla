@@ -7,10 +7,10 @@
 (* - C3 `Isolation`: a request's steps in flight all run on one group,     *)
 (*   whose queue names it in exactly that many batches, and a request the  *)
 (*   scheduler does not hold has nothing in flight and no statement.       *)
-(* - C4 `Order`: a group's batches in flight ascend by step, every step    *)
-(*   lies below the next question's, and an open question is the one      *)
-(*   asked last.                                                           *)
-(* - R1 `AnsweredAsked`: an answer is accepted only to the open question.  *)
+(* - C4 `Order`: a group's batches in flight ascend by step, and every     *)
+(*   step lies below the next decision's.                                  *)
+(* - R1 `FromCandidates`: an accepted answer names only candidates the     *)
+(*   decision lent: groups with room and ready requests, each once.        *)
 (* - R2 `InOrder`: an end is accepted only of the batch it names, the      *)
 (*   oldest in flight on its group.                                        *)
 (* - R3 `Stated`: a launch consumes a statement the model made since the   *)
@@ -28,11 +28,10 @@ TypeOK ==
     /\ idle \in [Requests -> Nat]
     /\ queue \in [Groups -> Seq(Flights)]
     /\ step \in Nat
-    /\ asked \in Nat \cup {None}
     /\ refused \in Nat
     /\ fresh \in [Requests -> BOOLEAN]
     /\ h \in [stalled : BOOLEAN, refusedAnswer : BOOLEAN, launched : BOOLEAN,
-              unasked : BOOLEAN, restated : BOOLEAN, wrongEnd : BOOLEAN, dropped : BOOLEAN]
+              unlent : BOOLEAN, restated : BOOLEAN, wrongEnd : BOOLEAN, dropped : BOOLEAN]
 
 \* The batches of `q` that name `r`.
 Count(q, r) == SumSeq(q, LAMBDA b : IF r \in b.members THEN 1 ELSE 0)
@@ -48,13 +47,11 @@ Isolation ==
         /\ r \notin known => pending[r] = 0 /\ group[r] = None /\ idle[r] = 0
 
 Order ==
-    /\ \A g \in Groups :
-          /\ \A i, j \in 1..Len(queue[g]) : i < j => queue[g][i].step < queue[g][j].step
-          /\ \A i \in 1..Len(queue[g]) : queue[g][i].step < step
-    /\ asked # None => /\ asked + 1 = step
-                       /\ \A g \in Groups : \A i \in 1..Len(queue[g]) : queue[g][i].step < asked
+    \A g \in Groups :
+        /\ \A i, j \in 1..Len(queue[g]) : i < j => queue[g][i].step < queue[g][j].step
+        /\ \A i \in 1..Len(queue[g]) : queue[g][i].step < step
 
-AnsweredAsked == ~h.unasked
+FromCandidates == ~h.unlent
 
 InOrder == ~h.wrongEnd
 
@@ -67,7 +64,7 @@ Safety ==
     /\ Window
     /\ Isolation
     /\ Order
-    /\ AnsweredAsked
+    /\ FromCandidates
     /\ InOrder
     /\ Stated
     /\ Watchdog

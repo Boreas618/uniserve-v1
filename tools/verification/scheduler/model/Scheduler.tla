@@ -7,20 +7,22 @@
 (* its next step (`pending`, a `Demand`), the group its steps in flight    *)
 (* run on and their number, and the steps in a row it was ready and passed *)
 (* over; per group, the batches in flight, oldest first, each under the    *)
-(* step whose answer launched it. It asks the package a question when none *)
-(* is open and a request is ready (`asked`), accepts an answer to the open *)
-(* question only, and only if `Check` holds of it, and ends a group's      *)
-(* oldest batch only on a report naming that batch's step. A launch        *)
-(* consumes the statement it used: the request is ready again only once    *)
-(* the model states its next step.                                         *)
+(* step of the decision that launched it. Each step it lends the package   *)
+(* a decision (`Scheduler::decide`): the ready requests and the groups     *)
+(* with room are its candidates, and an answer is made of picks of them    *)
+(* (`Formed`), so only `Check`'s numeric part and the group a request's    *)
+(* steps run on are judged. An accepted answer launches under the next     *)
+(* step; a group's oldest batch ends only on a report naming that batch's  *)
+(* step. A launch consumes the statement it used: the request is ready     *)
+(* again only once the model states its next step.                         *)
 (*                                                                         *)
 (* The environment is the model (`Demand`), the request records           *)
-(* (`Dropped`), the step clock (`Tick`), the package (`Answer`,            *)
-(* `PickRefused`) and the ranks (`Finish`); a recorded trace replayed out  *)
-(* of order, or a backend that took a timeout for an end, gives the        *)
-(* responses that answer nothing (`PickStale`, `FinishStale`), which       *)
-(* change nothing but the count of refusals. Each hazard is switched on by *)
-(* its name in `Hazards`.                                                  *)
+(* (`Dropped`), the package (`Answer`, `PickRefused`) and the ranks        *)
+(* (`Finish`); a recorded trace replayed out of order, or a backend that   *)
+(* took a timeout for an end, gives the reports that answer nothing        *)
+(* (`FinishStale`), which change nothing but the count of refusals. An     *)
+(* answer of another decision is no value of this one's type, so it is no  *)
+(* action here. Each hazard is switched on by its name in `Hazards`.       *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets, SeqOps
 
@@ -33,12 +35,12 @@ CONSTANTS
     RequestBudget,  \* the most pieces of work of one step
     Stall,          \* the steps in a row a ready request may be passed over
     MaxPending,     \* the most positions a statement names
-    MaxSteps,       \* the questions asked at most (the step counter's bound)
+    MaxSteps,       \* the decisions made at most (the step counter's bound)
     MaxRefused,     \* the refusal counter's bound
     Answers,        \* the answers a package may give: sequences of batches
     Hazards         \* the hazards switched on, by name
 
-\* No group, no open question: not a group id nor a step.
+\* No group: not a group id.
 None == -1
 
 \* A piece of work and a batch, as a package answers them.
@@ -54,13 +56,12 @@ VARIABLES
     inflight,   \* [Requests -> Nat]: its steps in flight
     idle,       \* [Requests -> Nat]: steps in a row it was ready and passed over
     queue,      \* [Groups -> Seq(Flights)]: each group's batches in flight, oldest first
-    step,       \* the step the next question names
-    asked,      \* the step of the open question, or None
+    step,       \* the step the next decision launches under
     refused,    \* responses that answered nothing
     fresh,      \* [Requests -> BOOLEAN]: a statement waits that no launch consumed (history)
     h           \* history the properties read; no guard reads it
 
-vars == <<known, pending, group, inflight, idle, queue, step, asked, refused, fresh, h>>
+vars == <<known, pending, group, inflight, idle, queue, step, refused, fresh, h>>
 
 Init ==
     /\ known = {}
@@ -70,11 +71,10 @@ Init ==
     /\ idle = [r \in Requests |-> 0]
     /\ queue = [g \in Groups |-> <<>>]
     /\ step = 0
-    /\ asked = None
     /\ refused = 0
     /\ fresh = [r \in Requests |-> FALSE]
     /\ h = [stalled |-> FALSE, refusedAnswer |-> FALSE, launched |-> FALSE,
-            unasked |-> FALSE, restated |-> FALSE, wrongEnd |-> FALSE, dropped |-> FALSE]
+            unlent |-> FALSE, restated |-> FALSE, wrongEnd |-> FALSE, dropped |-> FALSE]
 
 (***************************************************************************)
 (* Readiness, judged on a state given by its parts.                        *)
@@ -92,25 +92,16 @@ ReadyIn(kn, pe, gr, inf, qu, r) ==
 
 Ready(r) == ReadyIn(known, pending, group, inflight, queue, r)
 
-\* `Ask`, folded into every input but an answer: the question of the next step is put when none
-\* is open and a request is ready in the state the input left.
-AskIn(kn, pe, gr, inf, qu) ==
-    IF asked = None /\ step < MaxSteps /\ \E r \in Requests : ReadyIn(kn, pe, gr, inf, qu, r)
-    THEN asked' = step /\ step' = step + 1
-    ELSE UNCHANGED <<asked, step>>
-
 Refuse == refused' = IF refused < MaxRefused THEN refused + 1 ELSE refused
 
 (***************************************************************************)
-(* The model states a request's next step; the request records drop it;   *)
-(* the step clock ticks.                                                   *)
+(* The model states a request's next step; the request records drop it.  *)
 (***************************************************************************)
 Demand(r, p) ==
     /\ known' = known \cup {r}
     /\ pending' = [pending EXCEPT ![r] = p]
     /\ fresh' = [fresh EXCEPT ![r] = p > 0]
-    /\ AskIn(known', pending', group, inflight, queue)
-    /\ UNCHANGED <<group, inflight, idle, queue, refused, h>>
+    /\ UNCHANGED <<group, inflight, idle, queue, step, refused, h>>
 
 \* The request leaves the table and every batch in flight; its batches end without it.
 Dropped(r) ==
@@ -123,15 +114,11 @@ Dropped(r) ==
     /\ queue' = [g \in Groups |->
                     [i \in 1..Len(queue[g]) |-> [queue[g][i] EXCEPT !.members = @ \ {r}]]]
     /\ h' = [h EXCEPT !.dropped = TRUE]
-    /\ AskIn(known', pending', group', inflight', queue')
-    /\ UNCHANGED refused
-
-Tick ==
-    /\ AskIn(known, pending, group, inflight, queue)
-    /\ UNCHANGED <<known, pending, group, inflight, idle, queue, refused, fresh, h>>
+    /\ UNCHANGED <<step, refused>>
 
 (***************************************************************************)
-(* The package's answer (`Scheduler::check`).                              *)
+(* The step's decision (`Scheduler::decide`) and its answer               *)
+(* (`Scheduler::check`).                                                   *)
 (***************************************************************************)
 WorkAt(ans, i, k) == ans[i].work[k]
 Slots(ans) == UNION {{<<i, k>> : k \in 1..Len(ans[i].work)} : i \in 1..Len(ans)}
@@ -139,12 +126,11 @@ Mentioned(ans, r) == \E s \in Slots(ans) : WorkAt(ans, s[1], s[2]).req = r
 TotalTokens(ans) == SumSeq(ans, LAMBDA b : SumSeq(b.work, LAMBDA w : w.tokens))
 TotalWorks(ans) == SumSeq(ans, LAMBDA b : Len(b.work))
 
-\* What `Scheduler::check` accepts of an answer: every batch names a distinct group with room
-\* (`NoGroup`); every piece of work a request held, with room in its window, whose steps in flight
-\* run on the batch's group (`NoRequest`), of 1 to `pending` tokens (`NoTokens`,
-\* `BeyondPending`); no request twice (`Twice`); within the budget (`BeyondBudget`). Hazards
-\* `NoDepth` and `NoWindow` leave out the room of the group's queue and of the request's window.
-Check(ans) ==
+\* The answers the step's decision admits: made of picks of its candidates, the groups with room
+\* and the ready requests (`Scheduler::candidates`), each named once (a pick is not `Copy`), each
+\* work of at least one token (`NonZeroU32`). Hazards `NoDepth` and `NoWindow` lend a group
+\* without room and a request without room in its window.
+Lent(ans) ==
     /\ ans \in Seq(BatchRecs)
     /\ \A i \in 1..Len(ans) :
           /\ "NoDepth" \in Hazards \/ FreeIn(queue, ans[i].group)
@@ -152,10 +138,32 @@ Check(ans) ==
     /\ \A s \in Slots(ans) :
           LET w == WorkAt(ans, s[1], s[2]) IN
           /\ w.req \in known
+          /\ pending[w.req] > 0
           /\ "NoWindow" \in Hazards \/ inflight[w.req] < CallWindow
-          /\ group[w.req] \in {None, ans[s[1]].group}
-          /\ 1 <= w.tokens /\ w.tokens <= pending[w.req]
+          /\ 1 <= w.tokens
     /\ \A s, t \in Slots(ans) : s # t => WorkAt(ans, s[1], s[2]).req # WorkAt(ans, t[1], t[2]).req
+
+\* The same, of the candidates the decision lends without any hazard: what R1 holds launches to.
+Formed(ans) ==
+    /\ ans \in Seq(BatchRecs)
+    /\ \A i \in 1..Len(ans) : FreeIn(queue, ans[i].group)
+    /\ \A i, j \in 1..Len(ans) : i # j => ans[i].group # ans[j].group
+    /\ \A s \in Slots(ans) :
+          LET w == WorkAt(ans, s[1], s[2]) IN
+          /\ w.req \in known
+          /\ pending[w.req] > 0
+          /\ inflight[w.req] < CallWindow
+          /\ 1 <= w.tokens
+    /\ \A s, t \in Slots(ans) : s # t => WorkAt(ans, s[1], s[2]).req # WorkAt(ans, t[1], t[2]).req
+
+\* What `Scheduler::check` judges of a lent answer: every piece of work of a request whose steps
+\* in flight run on another group is refused (`Pinned`), and so is one of more than `pending`
+\* tokens (`BeyondPending`), or a step beyond the budget (`BeyondBudget`).
+Check(ans) ==
+    /\ \A s \in Slots(ans) :
+          LET w == WorkAt(ans, s[1], s[2]) IN
+          /\ group[w.req] \in {None, ans[s[1]].group}
+          /\ w.tokens <= pending[w.req]
     /\ TotalTokens(ans) <= TokenBudget
     /\ TotalWorks(ans) <= RequestBudget
 
@@ -168,18 +176,17 @@ MembersOn(ans, g) ==
 \* Watchdog counter step, capped at `Stall + 1` so the model stays finite.
 IncIdle(n) == IF n <= Stall THEN n + 1 ELSE n
 
-\* An accepted answer to the question of step `s`. Hazard `AnyStep` accepts an answer to any
-\* step; hazard `KeepPending` leaves the statement a launch used; hazard `NoWatchdog` never
-\* faults a schedule that passes a ready request over.
-Answer(s, ans) ==
-    /\ asked # None
-    /\ "AnyStep" \in Hazards \/ s = asked
-    /\ s <= step
+\* An accepted answer of the step's decision, launching under `step`. Hazard `KeepPending` leaves
+\* the statement a launch used; hazard `NoWatchdog` never faults a schedule that passes a ready
+\* request over.
+Answer(ans) ==
+    /\ step < MaxSteps
+    /\ Lent(ans)
     /\ Check(ans)
-    /\ asked' = None
+    /\ step' = step + 1
     /\ queue' = [g \in Groups |->
                     IF LaunchesOn(ans, g)
-                    THEN Append(queue[g], [step |-> s, members |-> MembersOn(ans, g)])
+                    THEN Append(queue[g], [step |-> step, members |-> MembersOn(ans, g)])
                     ELSE queue[g]]
     /\ pending' = IF "KeepPending" \in Hazards THEN pending
                   ELSE [r \in Requests |-> IF Mentioned(ans, r) THEN 0 ELSE pending[r]]
@@ -194,24 +201,16 @@ Answer(s, ans) ==
                                   /\ \E r \in Requests :
                                         Ready(r) /\ ~Mentioned(ans, r) /\ IncIdle(idle[r]) > Stall),
                 !.launched = @ \/ \E g \in Groups : LaunchesOn(ans, g),
-                !.unasked = @ \/ s # asked,
+                !.unlent = @ \/ ~Formed(ans),
                 !.restated = @ \/ \E r \in Requests : Mentioned(ans, r) /\ ~fresh[r]]
-    /\ UNCHANGED <<known, step, refused>>
+    /\ UNCHANGED <<known, refused>>
 
-\* An illegal answer to the open question: refused whole, the question closed.
+\* A lent answer `Check` refuses: refused whole, no step spent.
 PickRefused(ans) ==
-    /\ asked # None
+    /\ Lent(ans)
     /\ ~Check(ans)
-    /\ asked' = None
     /\ h' = [h EXCEPT !.refusedAnswer = TRUE]
     /\ UNCHANGED <<known, pending, group, inflight, idle, queue, step, refused, fresh>>
-
-\* An answer to a question no one put or one already answered: counted, nothing else changes.
-PickStale(s) ==
-    /\ s <= step
-    /\ asked # s
-    /\ Refuse
-    /\ UNCHANGED <<known, pending, group, inflight, idle, queue, step, asked, fresh, h>>
 
 (***************************************************************************)
 (* The ranks report the end of a batch (`Launch::finished`).               *)
@@ -228,8 +227,7 @@ Finish(s, g) ==
           /\ group' = [r \in Requests |->
                           IF ends(r) /\ inflight[r] = 1 THEN None ELSE group[r]]
           /\ h' = [h EXCEPT !.wrongEnd = @ \/ Head(queue[g]).step # s]
-          /\ AskIn(known, pending, group', inflight', queue')
-    /\ UNCHANGED <<known, pending, idle, refused, fresh>>
+    /\ UNCHANGED <<known, pending, idle, step, refused, fresh>>
 
 \* A report of a batch that is not the oldest in flight on its group: counted, nothing changes.
 FinishStale(s, g) ==
@@ -237,15 +235,13 @@ FinishStale(s, g) ==
     /\ ~(queue[g] # <<>> /\ Head(queue[g]).step = s)
     /\ "AnyFinish" \notin Hazards \/ queue[g] = <<>>
     /\ Refuse
-    /\ UNCHANGED <<known, pending, group, inflight, idle, queue, step, asked, fresh, h>>
+    /\ UNCHANGED <<known, pending, group, inflight, idle, queue, step, fresh, h>>
 
 Next ==
     \/ \E r \in Requests, p \in 0..MaxPending : Demand(r, p)
     \/ \E r \in Requests : Dropped(r)
-    \/ Tick
-    \/ \E s \in 0..step, ans \in Answers : Answer(s, ans)
+    \/ \E ans \in Answers : Answer(ans)
     \/ \E ans \in Answers : PickRefused(ans)
-    \/ \E s \in 0..step : PickStale(s)
     \/ \E s \in 0..step, g \in Groups : Finish(s, g)
     \/ \E s \in 0..step, g \in Groups : FinishStale(s, g)
 

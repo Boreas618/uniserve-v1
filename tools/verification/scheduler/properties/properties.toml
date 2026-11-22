@@ -226,7 +226,7 @@ file = "SchedulerCore.tla"
 name = "Steps ascend"
 kind = "safety"
 statement = """A group's batches in flight ascend by the step that launched them and lie below the \
-next question's step; an open question is the one asked last, above every batch in flight."""
+step the next decision launches under."""
 formulas = ["Order"]
 assumptions = []
 violated_by = []
@@ -238,14 +238,14 @@ configurations = ["MC_Core", "MC_Window"]
 [[property]]
 id = "R1"
 file = "SchedulerCore.tla"
-name = "An answer is accepted only to the open question"
+name = "An accepted answer names only the decision's candidates"
 kind = "safety"
-statement = """No accepted schedule answer answers a step other than the open question's; an answer \
-to any other step, and an answer given again once its question closed, changes nothing but the \
-count of refusals."""
-formulas = ["AnsweredAsked"]
+statement = """Every accepted schedule answer is made of picks of the step decision's candidates: \
+groups with room and ready requests, each named once, each work of a token; a decision that lent \
+a group without room or a request without room in its window would launch beyond them."""
+formulas = ["FromCandidates"]
 assumptions = []
-violated_by = ["AnyStep"]
+violated_by = ["NoDepth", "NoWindow"]
 status = "proved"
 assumes = ["CoreDesign", "CoreSizes"]
 proof = "proof/CoreProof.tla"
