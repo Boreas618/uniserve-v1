@@ -1,6 +1,7 @@
 # The core reads no clock, opens nothing and starts nothing: time, bytes and completions arrive as
-# inputs, and every effect leaves as an output that a backend carries out (`specs/core-audit.md`
-# §2.1). Clippy reads only the nearest `clippy.toml`, so this one repeats the workspace's.
+# inputs, and every effect leaves as an output that a backend carries out; and its generic code
+# does not tell its type parameters apart (the workspace's `[workspace.metadata.rules]`,
+# `just rules`). Clippy reads only the nearest `clippy.toml`, so this one repeats the workspace's.
 disallowed-methods = [
   { path = "std::time::Instant::now", reason = "time is an input of the machine" },
   { path = "std::time::SystemTime::now", reason = "time is an input of the machine" },
@@ -14,6 +15,9 @@ disallowed-methods = [
   { path = "std::fs::create_dir_all", reason = "a machine opens nothing" },
   { path = "std::fs::remove_file", reason = "a machine opens nothing" },
   { path = "std::env::var", reason = "a machine's configuration is an input" },
+  { path = "std::any::TypeId::of", reason = "generic code does not tell its type parameters apart" },
+  { path = "std::any::type_name", reason = "generic code does not tell its type parameters apart" },
+  { path = "std::any::type_name_of_val", reason = "generic code does not tell its type parameters apart" },
 ]
 disallowed-types = [
   { path = "std::fs::File", reason = "a machine opens nothing" },
@@ -23,8 +27,10 @@ disallowed-types = [
   { path = "std::net::UdpSocket", reason = "a machine opens nothing" },
   { path = "std::os::unix::net::UnixStream", reason = "a machine opens nothing" },
   { path = "std::os::unix::net::UnixListener", reason = "a machine opens nothing" },
+  { path = "std::os::unix::net::UnixDatagram", reason = "a machine opens nothing" },
   { path = "std::time::Instant", reason = "time is an input of the machine" },
   { path = "std::time::SystemTime", reason = "time is an input of the machine" },
+  { path = "std::thread::Builder", reason = "a machine starts nothing" },
 ]
 
 # A failed unwrap in a test is the test's failure report (the workspace's `clippy.toml`).

@@ -1,11 +1,13 @@
-# The dependency rule of the base's layers (`specs/core-audit.md` §2.1, `just rules`).
+# The dependency rule of the base's layers (`[workspace.metadata.rules]` of `Cargo.toml`,
+# `just rules`).
 #
 # `platform` (the device boundary: CUDA, NCCL, NVML, CUPTI) and `wasmtime` (the runtime of a
 # package's module) may be direct dependencies of backend crates only, the native code that
 # carries out the core's outputs. Every other crate, the core, the SDK's contracts, the daemon's
 # control path and every package included, reaches neither; a crate that depends on a backend
-# crate reaches them only through it. A backend crate is listed here by name, as the workspace's
-# `unsafe_code` ban lists the crates exempt from it by their own `[lints]` table.
+# crate reaches them only through it. The wrappers below are exactly the crates that depend on
+# each today, which `just rules` checks: a backend, a test harness, or a crate the rule's pending
+# list of `Cargo.toml` names (`[[workspace.metadata.rules.pending.wrappers]]`).
 [graph]
 all-features = true
 # The rule holds of what a crate ships; a test of the daemon may reach a device to set one up.

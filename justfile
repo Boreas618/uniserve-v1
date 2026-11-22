@@ -34,12 +34,15 @@ test-rust *cargo:
 bench-build *cargo:
     cargo bench --workspace --no-run "$@"
 
-# The base's layer rules (`specs/core-audit.md` §2.1): `platform` and `wasmtime` are direct
-# dependencies of backend crates only (`deny.toml`), and the core's machines read no clock, open
-# nothing and start nothing (`core/clippy.toml`). The third rule, no `unsafe` outside backend
-# crates, is the workspace's `unsafe_code = "forbid"`, which every build enforces.
-[doc("Layer rules: dependency bans and the core's disallowed methods")]
+# The base's layer rules (`[workspace.metadata.rules]` of `Cargo.toml`): every crate of the served
+# system other than a backend forbids `unsafe`, depends on neither `platform` nor `wasmtime`
+# directly, and disallows the clock, files, sockets, processes, threads and type inspection in its
+# `clippy.toml`. The check prints the crates that break each rule and fails when they differ from
+# the crates listed for it; cargo-deny enforces the dependency grants of `deny.toml`, the
+# workspace's `unsafe_code = "forbid"` every build, and Clippy each crate's disallowed paths.
+[doc("Layer rules: the crates that break each rule, dependency bans and the core's disallowed paths")]
 rules:
+    python3 -I tools/ownership/rules.py
     cargo deny check bans
     cargo clippy -p evoserve-core --lib --no-deps -- -D warnings
 

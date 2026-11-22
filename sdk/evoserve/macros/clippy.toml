@@ -1,0 +1,37 @@
+# A derive macro generates code from its input alone: it reads no clock, opens no file or socket,
+# starts no process or thread, and does not tell types apart by their identity (the workspace's
+# `[workspace.metadata.rules]`, `just rules`). Clippy reads only the nearest `clippy.toml`, so this
+# one repeats the workspace's.
+disallowed-methods = [
+  { path = "std::time::Instant::now", reason = "the clock is read by a backend" },
+  { path = "std::time::SystemTime::now", reason = "the clock is read by a backend" },
+  { path = "std::thread::spawn", reason = "threads are started by a backend" },
+  { path = "std::thread::scope", reason = "threads are started by a backend" },
+  { path = "std::process::Command::new", reason = "processes are started by a backend" },
+  { path = "std::fs::read", reason = "files are opened by a backend" },
+  { path = "std::fs::read_to_string", reason = "files are opened by a backend" },
+  { path = "std::fs::write", reason = "files are opened by a backend" },
+  { path = "std::fs::read_dir", reason = "files are opened by a backend" },
+  { path = "std::fs::create_dir_all", reason = "files are opened by a backend" },
+  { path = "std::fs::remove_file", reason = "files are opened by a backend" },
+  { path = "std::any::TypeId::of", reason = "generic code does not tell its type parameters apart" },
+  { path = "std::any::type_name", reason = "generic code does not tell its type parameters apart" },
+  { path = "std::any::type_name_of_val", reason = "generic code does not tell its type parameters apart" },
+]
+disallowed-types = [
+  { path = "std::time::Instant", reason = "the clock is read by a backend" },
+  { path = "std::time::SystemTime", reason = "the clock is read by a backend" },
+  { path = "std::fs::File", reason = "files are opened by a backend" },
+  { path = "std::fs::OpenOptions", reason = "files are opened by a backend" },
+  { path = "std::net::TcpStream", reason = "sockets are opened by a backend" },
+  { path = "std::net::TcpListener", reason = "sockets are opened by a backend" },
+  { path = "std::net::UdpSocket", reason = "sockets are opened by a backend" },
+  { path = "std::os::unix::net::UnixStream", reason = "sockets are opened by a backend" },
+  { path = "std::os::unix::net::UnixListener", reason = "sockets are opened by a backend" },
+  { path = "std::os::unix::net::UnixDatagram", reason = "sockets are opened by a backend" },
+  { path = "std::thread::Builder", reason = "threads are started by a backend" },
+]
+
+# A failed unwrap in a test is the test's failure report (the workspace's `clippy.toml`).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
