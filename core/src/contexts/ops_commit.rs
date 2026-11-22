@@ -633,8 +633,10 @@ proof fn lemma_map_at_publish(
     };
 }
 
-/// Taking the new snapshot of overwritten context `c` under `d` walks the context.
-proof fn lemma_map_at_snapshot(
+/// The keys of the catalogue once the new snapshot of overwritten context `c` is taken under
+/// `d`: the first conjunct of `commit_map_at` at `(c + 1, 0)`.
+#[verifier::spinoff_prover]
+proof fn lemma_map_at_snapshot_keys(
     pre: Contexts,
     p: Request,
     snaps: Seq<usize>,
@@ -652,7 +654,16 @@ proof fn lemma_map_at_snapshot(
         d.0@ == commit_snap_bytes(pre, p, c),
         commit_snap_entry(pre, p, c, e),
     ensures
-        commit_map_at(pre, p, snaps, map.insert(d, e), c + 1, 0),
+        forall|x: Key| #[trigger] map.insert(d, e).contains_key(x) <==> (
+            pre.has(p.group as int, x)
+            || (exists|c2: int, k2: int|
+                0 <= c2 < pre.decls@.len() as int && 0 <= k2 < pre.num_indices as int
+                && commit_before(c2, k2, c + 1, 0)
+                && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2))
+            || (exists|c2: int|
+                0 <= c2 < pre.decls@.len() as int && c2 < c + 1
+                && #[trigger] commit_new_snap(pre, p, snaps, c2)
+                && x.0@ == commit_snap_bytes(pre, p, c2))),
 {
     reveal(commit_map_at);
     let g = p.group as int;
@@ -693,9 +704,46 @@ proof fn lemma_map_at_snapshot(
             }
         }
     };
-    assert forall|x: Key| pre.has(g, x) implies #[trigger] m2[x] == pre.entry(g, x) by {
-        assert(x != d);
-    };
+}
+
+/// The entries the catalogue gains once the new snapshot of overwritten context `c` is taken
+/// under `d`: the third conjunct of `commit_map_at` at `(c + 1, 0)`.
+#[verifier::spinoff_prover]
+proof fn lemma_map_at_snapshot_entries(
+    pre: Contexts,
+    p: Request,
+    snaps: Seq<usize>,
+    map: Map<Key, Shared>,
+    c: int,
+    d: Key,
+    e: Shared,
+)
+    requires
+        commit_map_at(pre, p, snaps, map, c, 0),
+        0 <= c < pre.decls@.len(),
+        pre.decls@[c].kind == Kind::Overwrite,
+        !map.contains_key(d),
+        commit_new_snap(pre, p, snaps, c),
+        d.0@ == commit_snap_bytes(pre, p, c),
+        commit_snap_entry(pre, p, c, e),
+    ensures
+        forall|x: Key| #[trigger] map.insert(d, e).contains_key(x) && !pre.has(p.group as int, x) ==> (
+            (exists|c2: int, k2: int|
+                0 <= c2 < pre.decls@.len() as int && 0 <= k2 < pre.num_indices as int
+                && commit_before(c2, k2, c + 1, 0)
+                && #[trigger] commit_fresh(pre, p, c2, k2) && x.0@ == commit_pub_bytes(pre, p, c2, k2)
+                && commit_fresh_entry(pre, p, c2, k2, map.insert(d, e)[x]))
+            || (exists|c2: int|
+                0 <= c2 < pre.decls@.len() as int && c2 < c + 1
+                && #[trigger] commit_new_snap(pre, p, snaps, c2)
+                && x.0@ == commit_snap_bytes(pre, p, c2)
+                && commit_snap_entry(pre, p, c2, map.insert(d, e)[x]))),
+{
+    reveal(commit_map_at);
+    let g = p.group as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    let m2 = map.insert(d, e);
     assert forall|x: Key| #[trigger] m2.contains_key(x) && !pre.has(g, x) implies (
         (exists|c2: int, k2: int|
             0 <= c2 < nc && 0 <= k2 < ni && commit_before(c2, k2, c + 1, 0)
@@ -726,6 +774,43 @@ proof fn lemma_map_at_snapshot(
                 assert(c2 < c + 1);
             }
         }
+    };
+}
+
+/// Taking the new snapshot of overwritten context `c` under `d` walks the context.
+///
+/// Each conjunct of `commit_map_at` that needs the walk is proved by its own lemma in its own
+/// solver: proved together, the byte comparisons of both conjuncts' keys with the snapshot and
+/// fresh-block digests instantiate the sequence and array axioms against each other, a search
+/// whose cost depends on the queries the solver ran before it.
+proof fn lemma_map_at_snapshot(
+    pre: Contexts,
+    p: Request,
+    snaps: Seq<usize>,
+    map: Map<Key, Shared>,
+    c: int,
+    d: Key,
+    e: Shared,
+)
+    requires
+        commit_map_at(pre, p, snaps, map, c, 0),
+        0 <= c < pre.decls@.len(),
+        pre.decls@[c].kind == Kind::Overwrite,
+        !map.contains_key(d),
+        commit_new_snap(pre, p, snaps, c),
+        d.0@ == commit_snap_bytes(pre, p, c),
+        commit_snap_entry(pre, p, c, e),
+    ensures
+        commit_map_at(pre, p, snaps, map.insert(d, e), c + 1, 0),
+{
+    lemma_map_at_snapshot_keys(pre, p, snaps, map, c, d, e);
+    lemma_map_at_snapshot_entries(pre, p, snaps, map, c, d, e);
+    reveal(commit_map_at);
+    let g = p.group as int;
+    let m2 = map.insert(d, e);
+    assert(!pre.has(g, d));
+    assert forall|x: Key| pre.has(g, x) implies #[trigger] m2[x] == pre.entry(g, x) by {
+        assert(x != d);
     };
 }
 
