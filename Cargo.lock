@@ -2916,6 +2916,7 @@ dependencies = [
  "libc",
  "num-integer",
  "pkg-config",
+ "png",
  "proto",
  "serde",
  "service",
