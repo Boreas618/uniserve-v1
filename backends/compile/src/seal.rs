@@ -499,7 +499,7 @@ pub fn remove_tree(directory: &Path) -> io::Result<()> {
 /// The digest of every file of the tree `directory` but its manifest, by its path relative to
 /// the tree with `/` between components.
 fn digests(directory: &Path) -> Result<BTreeMap<String, String>, Refused> {
-    let mut files = BTreeMap::new();
+    let mut found = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
         let here = directory.join(&relative);
@@ -530,16 +530,25 @@ fn digests(directory: &Path) -> Result<BTreeMap<String, String>, Refused> {
                     "it is linked from elsewhere: a sealed tree's files are its own",
                 ));
             }
-            let mut file = open_regular(&path).map_err(|error| Refused::io(&path, error))?;
-            let digest = digest_reader(&mut file).map_err(|error| Refused::io(&path, error))?;
             let key = name
                 .to_str()
                 .ok_or_else(|| Refused::altered(&path, "its name is not UTF-8"))?
                 .to_owned();
-            files.insert(key, digest);
+            found.push((key, path));
         }
     }
-    Ok(files)
+
+    // Each file is read on a thread of its own among a few: on a network file system every read
+    // is a round trip, which the threads overlap.
+    let digested = service::fork_join(&found, |(_, path)| {
+        let mut file = open_regular(path).map_err(|error| Refused::io(path, error))?;
+        digest_reader(&mut file).map_err(|error| Refused::io(path, error))
+    });
+    found
+        .into_iter()
+        .zip(digested)
+        .map(|((key, _), digest)| Ok((key, digest?)))
+        .collect()
 }
 
 /// Opens `path` for reading only if it is a regular file, never following a symbolic link and
@@ -574,19 +583,37 @@ fn digest_reader(reader: &mut impl io::Read) -> io::Result<String> {
 
 /// Makes every file and directory of the tree `directory` read-only, the directories last.
 fn read_only(directory: &Path) -> Result<(), Refused> {
-    let entries = std::fs::read_dir(directory).map_err(|error| Refused::io(directory, error))?;
-    for entry in entries {
-        let path = entry.map_err(|error| Refused::io(directory, error))?.path();
-        let meta = std::fs::symlink_metadata(&path).map_err(|error| Refused::io(&path, error))?;
-        if meta.is_dir() {
-            read_only(&path)?;
-        } else {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
-                .map_err(|error| Refused::io(&path, error))?;
+    let mut files = Vec::new();
+    let mut directories = vec![directory.to_path_buf()];
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(here) = pending.pop() {
+        let entries = std::fs::read_dir(&here).map_err(|error| Refused::io(&here, error))?;
+        for entry in entries {
+            let path = entry.map_err(|error| Refused::io(&here, error))?.path();
+            let meta =
+                std::fs::symlink_metadata(&path).map_err(|error| Refused::io(&path, error))?;
+            if meta.is_dir() {
+                directories.push(path.clone());
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
         }
     }
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555))
-        .map_err(|error| Refused::io(directory, error))
+
+    // The files on a few threads, each change a round trip on a network file system; then the
+    // directories, the deepest first, so no directory is read-only before what lies in it is.
+    service::fork_join(&files, |path| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))
+            .map_err(|error| Refused::io(path, error))
+    })
+    .into_iter()
+    .collect::<Result<(), Refused>>()?;
+    for directory in directories.iter().rev() {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555))
+            .map_err(|error| Refused::io(directory, error))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

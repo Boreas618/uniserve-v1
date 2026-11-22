@@ -20,13 +20,13 @@
 
 pub mod copy;
 mod files;
+mod index;
 pub mod revision;
 pub(crate) mod trace;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -147,12 +147,12 @@ impl Package {
         Self::read_in_with_source(cache, address).map(|(package, _)| package)
     }
 
-    /// [`Self::read_in`], also returning the collected module source tree so callers that keep a
+    /// [`Self::read_in`], also returning the files of the module's source so callers that keep a
     /// source copy do not resolve the dependency graph a second time.
     fn read_in_with_source(
         cache: &Path,
         address: &str,
-    ) -> anyhow::Result<(Self, BTreeMap<PathBuf, Vec<u8>>)> {
+    ) -> anyhow::Result<(Self, BTreeMap<PathBuf, Content>)> {
         let (address, directory, commit) = checkout(cache, address)?;
         // Resolving writes the lockfile of a package that has none, which the files then hold.
         let Read {
@@ -328,11 +328,8 @@ pub fn builtins() -> anyhow::Result<proto::config::Package> {
     // Every engine builds the built-in packages' module from the copy of what was digested here,
     // as it builds a deployment's.
     if !copy::held(&digest, &directory)? {
-        let files = files
-            .into_iter()
-            .map(|(path, contents)| (path.to_string_lossy().into_owned(), contents))
-            .collect();
-        copy::write(&digest, &files).context("keeping the source of the built-in packages")?;
+        copy::write(&digest, &contents(files)?)
+            .context("keeping the source of the built-in packages")?;
     }
     Ok(proto::config::Package {
         directory: directory.to_string_lossy().into_owned(),
@@ -675,22 +672,6 @@ fn metadata(directory: &Path, lockfile: &Path) -> anyhow::Result<Vec<u8>> {
     }
 }
 
-/// Cached result of `cargo metadata --offline` for a root package directory: its workspace root,
-/// sorted transitive path-package directories, and the content hashes of `Cargo.lock` and every
-/// resolved path package's `Cargo.toml` (root manifest hashed without `[package.metadata.evoserve]`).
-///
-/// While every recorded manifest and `Cargo.lock` keep the same hashes — which holds across all
-/// option edits under `[package.metadata.evoserve]` and all `src/*.rs` edits — the resolved path
-/// dependency graph is unchanged and `cargo metadata --offline` does not need to spawn again.
-struct CachedMetadataGraph {
-    workspace_root: PathBuf,
-    lockfile_hash: [u8; 32],
-    manifests: Vec<(PathBuf, [u8; 32])>,
-    directories: Vec<PathBuf>,
-}
-
-static METADATA_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedMetadataGraph>>> = OnceLock::new();
-
 /// Computes the SHA-256 hash of `bytes`.
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
@@ -754,28 +735,27 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
         return Ok((workspace_root(base), vec![base.to_path_buf()]));
     }
 
+    // The graph resolved before stands while the lockfile and every manifest it read hold what
+    // they held then ([`index::Graph`]): an edit of options or of sources leaves it.
     let root_hash = sha256(&without_options(&root_manifest_bytes)?);
-    if let Some(hit) = {
-        let cache = service::lock(METADATA_CACHE.get_or_init(Mutex::default));
-        cache.get(base).and_then(|entry| {
-            let lock_ok =
-                file_hash_or_empty(&entry.workspace_root.join(LOCKFILE)) == entry.lockfile_hash;
-            if !lock_ok {
-                return None;
+    if let Some(hit) = index::graph(base).and_then(|entry| {
+        let lock_ok =
+            file_hash_or_empty(&entry.workspace_root.join(LOCKFILE)) == entry.lockfile_hash;
+        if !lock_ok {
+            return None;
+        }
+        let manifests_ok = entry.manifests.iter().all(|(path, expected)| {
+            if *path == root_manifest_path {
+                root_hash == *expected
+            } else {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|bytes| without_options(&bytes).ok())
+                    .is_some_and(|stripped| sha256(&stripped) == *expected)
             }
-            let manifests_ok = entry.manifests.iter().all(|(path, expected)| {
-                if *path == root_manifest_path {
-                    root_hash == *expected
-                } else {
-                    std::fs::read(path)
-                        .ok()
-                        .and_then(|bytes| without_options(&bytes).ok())
-                        .is_some_and(|stripped| sha256(&stripped) == *expected)
-                }
-            });
-            manifests_ok.then(|| (entry.workspace_root.clone(), entry.directories.clone()))
-        })
-    } {
+        });
+        manifests_ok.then_some((entry.workspace_root, entry.directories))
+    }) {
         return Ok(hit);
     }
 
@@ -829,18 +809,15 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
         manifests.push((path, hash));
     }
     let lockfile_hash = file_hash_or_empty(&metadata.workspace_root.join(LOCKFILE));
-    {
-        let mut cache = service::lock(METADATA_CACHE.get_or_init(Mutex::default));
-        cache.insert(
-            base.to_path_buf(),
-            CachedMetadataGraph {
-                workspace_root: metadata.workspace_root.clone(),
-                lockfile_hash,
-                manifests,
-                directories: directories.clone(),
-            },
-        );
-    }
+    index::keep_graph(
+        base,
+        index::Graph {
+            workspace_root: metadata.workspace_root.clone(),
+            lockfile_hash,
+            manifests,
+            directories: directories.clone(),
+        },
+    );
     Ok((metadata.workspace_root, directories))
 }
 
@@ -1004,27 +981,80 @@ pub(crate) struct Read {
     /// The lowercase hexadecimal SHA-256 digest of what the module is built from.
     pub(crate) digest: String,
     /// The files the module is built from, by their absolute paths.
-    pub(crate) files: BTreeMap<PathBuf, Vec<u8>>,
+    pub(crate) files: BTreeMap<PathBuf, Content>,
     /// Each path package's kernel sources by its name, each file of its `kernels` directory by
     /// its path there to its digest.
     pub(crate) kernels: proto::config::Kernels,
 }
 
-/// What the module of the package in `directory` is built from, its digest and the kernel sources
-/// of its path packages: the lowercase hexadecimal SHA-256 over its workspace's lockfile, then, for
-/// every path package the root package depends on transitively (itself included), each file of its
-/// source by its path, in order, but the files of its `kernels` directory, then the manifest of
-/// each workspace those packages belong to that is no package of them, and the toolchain and cargo
-/// configuration files cargo and rustup read in the root package's directory and its parents. The
-/// files are returned by their absolute paths, the root package's under `directory`: a node of the
-/// deployment writes them at those paths under its copy of the source (`service::source_copy`) and
-/// builds the module there.
+/// A file of a module's source as a copy of the source holds it ([`copy`]).
+pub(crate) enum Content {
+    /// Bytes read as the source was digested: a manifest, which the digest covers without the
+    /// deployment's options, and a workspace's manifest as the copy states it.
+    Read(Vec<u8>),
+    /// A file of a path package that the digest covers by the SHA-256 of its bytes, read only
+    /// when a copy is written ([`Content::bytes`]).
+    File { path: PathBuf, digest: [u8; 32] },
+}
+
+impl Content {
+    /// The file's bytes: those read, or the file's, read now.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read, or no longer holds the bytes the source's digest covers: the
+    /// package changed since it was read.
+    pub(crate) fn bytes(self) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Read(bytes) => Ok(bytes),
+            Self::File { path, digest } => {
+                let bytes =
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                ensure!(
+                    sha256(&bytes) == digest,
+                    "{} changed since the package was read: read the package again",
+                    path.display()
+                );
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+/// The bytes of every file of `files`, a module's source ([`Read::files`]), by its absolute path
+/// as a copy names it ([`copy::write`]).
 ///
-/// A package's source is what cargo packages of it ([`files::package_files`]): no build product, no
-/// package nested in its directory and nothing its repository ignores (a Python environment beside
-/// its sources) is part of the module's source or digest. The packages are those cargo loads to
-/// build the module, each development dependency of a package among them: cargo resolves those of
-/// every member of the module's workspace.
+/// # Errors
+///
+/// As [`Content::bytes`].
+pub(crate) fn contents(files: BTreeMap<PathBuf, Content>) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+    files
+        .into_iter()
+        .map(|(path, content)| Ok((path.to_string_lossy().into_owned(), content.bytes()?)))
+        .collect()
+}
+
+/// What the module of the package in `directory` is built from, its digest and the kernel sources
+/// of its path packages: the lowercase hexadecimal SHA-256 over the SHA-256 of its workspace's
+/// lockfile, then, for every path package the root package depends on transitively (itself
+/// included), each file of its source by its path, its length and the SHA-256 of its bytes, in
+/// order, but the files of its `kernels` directory, then the manifest of each workspace those
+/// packages belong to that is no package of them, and the toolchain and cargo configuration files
+/// cargo and rustup read in the root package's directory and its parents, each the same way. A
+/// manifest is covered without the deployment's options ([`without_options`]). The files are
+/// returned by their absolute paths, the root package's under `directory`: a node of the
+/// deployment writes them at those paths under its copy of the source (`service::source_copy`)
+/// and builds the module there.
+///
+/// A file's SHA-256 is the index's when its `stat` is the one the index recorded ([`index`]), so
+/// reading a package again reads only the files that changed and the manifests; the bytes of
+/// the rest are read only when a copy of the source is written ([`Content::bytes`]).
+///
+/// A package's source is what cargo packages of it ([`files::package_paths`]): no build product,
+/// no package nested in its directory and nothing its repository ignores (a Python environment
+/// beside its sources) is part of the module's source or digest. The packages are those cargo
+/// loads to build the module, each development dependency of a package among them: cargo
+/// resolves those of every member of the module's workspace.
 ///
 /// A file of a package's `kernels` directory is a kernel source: it is digested apart, recorded
 /// under the package's name and its path there, and kept by its digest on this host
@@ -1050,29 +1080,38 @@ fn source(directory: &Path) -> anyhow::Result<Read> {
     let mut kernels = proto::config::Kernels::new();
     let lockfile = workspace_root.join(LOCKFILE);
     if let Ok(lock) = std::fs::read(&lockfile) {
-        hasher.update(&lock);
-        source.insert(placed(&lockfile), lock);
+        hasher.update(sha256(&lock));
+        source.insert(placed(&lockfile), Content::Read(lock));
     }
+    let mut add = |name: &Path, length: u64, digest: &[u8; 32]| {
+        hasher.update(name.to_string_lossy().as_bytes());
+        hasher.update(length.to_le_bytes());
+        hasher.update(digest);
+    };
     for root in &directories {
-        let files = files::package_files(root)?;
         let named = root.strip_prefix(&base).unwrap_or(root);
         let mut held = BTreeMap::new();
-        for (path, contents) in files {
+        for path in files::package_paths(root)? {
+            let file = root.join(&path);
             if let Ok(kernel) = path.strip_prefix(KERNELS) {
-                let digest = hex(&sha2::Sha256::digest(&contents));
-                keep_kernel(&digest, &contents)?;
+                let (_, digest) = index::digest(&file)?;
+                let digest = hex(&digest);
+                keep_kernel_file(&digest, &file)?;
                 held.insert(kernel.to_string_lossy().into_owned(), digest);
                 continue;
             }
-            let mut hashed = contents.clone();
             if path == Path::new(MANIFEST) {
-                hashed = without_options(&contents)
-                    .with_context(|| format!("reading {}", root.join(&path).display()))?;
+                let contents =
+                    std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+                let hashed = without_options(&contents)
+                    .with_context(|| format!("reading {}", file.display()))?;
+                add(&named.join(&path), hashed.len() as u64, &sha256(&hashed));
+                source.insert(placed(&file), Content::Read(contents));
+                continue;
             }
-            hasher.update(named.join(&path).to_string_lossy().as_bytes());
-            hasher.update((hashed.len() as u64).to_le_bytes());
-            hasher.update(&hashed);
-            source.insert(placed(&root.join(&path)), contents);
+            let (length, digest) = index::digest(&file)?;
+            add(&named.join(&path), length, &digest);
+            source.insert(placed(&file), Content::File { path: file, digest });
         }
         if !held.is_empty() {
             let name = package_name(root)?;
@@ -1108,19 +1147,18 @@ fn source(directory: &Path) -> anyhow::Result<Read> {
         let contents =
             std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         let mut hashed = contents.clone();
-        let mut copied = contents.clone();
+        let mut copied = contents;
         if file.file_name() == Some(MANIFEST.as_ref()) {
-            hashed = without_options(&contents)
+            hashed = without_options(&copied)
                 .with_context(|| format!("reading {}", file.display()))?;
-            copied = workspace_of(&contents, &file, &directories)
+            copied = workspace_of(&copied, &file, &directories)
                 .with_context(|| format!("reading {}", file.display()))?;
         }
         let named = file.strip_prefix(&base).unwrap_or(&file);
-        hasher.update(named.to_string_lossy().as_bytes());
-        hasher.update((hashed.len() as u64).to_le_bytes());
-        hasher.update(&hashed);
-        source.insert(placed(&file), copied);
+        add(named, hashed.len() as u64, &sha256(&hashed));
+        source.insert(placed(&file), Content::Read(copied));
     }
+    index::save();
     Ok(Read {
         digest: hex(&hasher.finalize()),
         files: source,
@@ -1184,6 +1222,26 @@ fn package_name(directory: &Path) -> anyhow::Result<String> {
 pub(crate) fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
     service::keep_kernel_source(digest, contents)
         .with_context(|| format!("keeping the kernel source {digest}"))
+}
+
+/// Keeps the kernel source `file`, of digest `digest`, on this host unless the host keeps that
+/// digest already: the file is read only then, and kept only when it still holds those bytes.
+///
+/// # Errors
+///
+/// As [`keep_kernel`], or a file that cannot be read or changed since it was digested.
+fn keep_kernel_file(digest: &str, file: &Path) -> anyhow::Result<()> {
+    let kept = service::kernel_source(digest).context("naming a kernel source")?;
+    if kept.is_file() {
+        return Ok(());
+    }
+    let contents = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    ensure!(
+        hex(&sha256(&contents)) == digest,
+        "{} changed since the package was read: read the package again",
+        file.display()
+    );
+    keep_kernel(digest, &contents)
 }
 
 /// The manifest of the workspace the package in `directory` belongs to, as cargo finds it for a
@@ -1288,6 +1346,33 @@ mod tests {
             Package::read(&address).unwrap().source.digest,
             first.source.digest
         );
+    }
+
+    /// A file read again is digested anew whenever it may hold other bytes than the ones its
+    /// digest was taken of: an edit in place that keeps the file's size and gives it back its
+    /// modification time, as a tool restoring time stamps does, changes the digest at once, and
+    /// restoring the bytes gives the digest back.
+    #[test]
+    fn an_edit_that_keeps_size_and_time_changes_the_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        write_package(directory.path(), "d", "model = \"m\"", &[("src/lib.rs", "pub const A: u8 = 1;\n")]);
+        let address = directory.path().to_string_lossy().into_owned();
+        let file = directory.path().join("src/lib.rs");
+        let first = Package::read(&address).unwrap().source.digest;
+
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, "pub const A: u8 = 2;\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let edited = Package::read(&address).unwrap().source.digest;
+        assert_ne!(edited, first);
+
+        std::fs::write(&file, "pub const A: u8 = 1;\n").unwrap();
+        assert_eq!(Package::read(&address).unwrap().source.digest, first);
     }
 
     /// A package's source is what cargo packages of it: an environment its repository's ignore
