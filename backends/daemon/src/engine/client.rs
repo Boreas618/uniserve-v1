@@ -244,8 +244,8 @@ impl StateSeeds {
     /// `previous` computes wherever `next` computes otherwise. `None` when the
     /// two compute the same pages, whose state `next` reads as its own.
     pub fn between(previous: &EngineClient, next: &EngineClient) -> Option<Self> {
-        let prefix_seeds = (previous.info.prefix_seeds != next.info.prefix_seeds)
-            .then(|| previous.info.prefix_seeds.clone());
+        let kept = previous.prefix_seeds();
+        let prefix_seeds = (kept != next.prefix_seeds()).then_some(kept);
         prefix_seeds.map(|seeds| Self {
             epoch: previous.epoch(),
             prefix_seeds: Some(seeds),
@@ -443,6 +443,10 @@ struct Shared {
     /// The epoch the engine executes, which its statistics are recorded
     /// under.
     epoch: u64,
+    /// What the engine serves, as it last stated it: at its start, and again whenever a state it
+    /// announces describes it (a generation's switch or rollback that changes its numerics, its
+    /// page seeds with them, or its graphs' bounds).
+    info: Mutex<EngineInfo>,
     /// Set once the client let go of the link without shutting the engine down
     /// ([`EngineClient::detach`]): the link's close is then the client's, not the engine's.
     detached: std::sync::atomic::AtomicBool,
@@ -587,7 +591,6 @@ impl Shared {
 /// The client of one engine process that serves requests.
 pub struct EngineClient {
     shared: Arc<Shared>,
-    info: EngineInfo,
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The daemon connection the engine's process lives under, which reports
     /// its exit; `None` for an engine whose process another connection
@@ -644,6 +647,7 @@ impl EngineClient {
             next_id: AtomicU64::new(1),
             responses: Mutex::default(),
             epoch,
+            info: Mutex::new(info),
             detached: std::sync::atomic::AtomicBool::new(false),
             ended: watch::channel(None).0,
         });
@@ -655,7 +659,6 @@ impl EngineClient {
         };
         Ok(Self {
             shared,
-            info,
             reader: Mutex::new(Some(thread)),
             control: Mutex::new(control),
             engine,
@@ -740,11 +743,18 @@ impl EngineClient {
 
     /// Summarizes what this engine serves for callers outside `daemon::engine`.
     pub fn capabilities(&self) -> EngineCapabilities {
+        let info = lock(&self.shared.info);
         EngineCapabilities {
-            limits: self.info.limits.clone(),
-            schedulers: self.info.schedulers,
-            max_segment_units: self.info.segments.iter().map(|group| group.units).max(),
+            limits: info.limits.clone(),
+            schedulers: info.schedulers,
+            max_segment_units: info.segments.iter().map(|group| group.units).max(),
         }
+    }
+
+    /// The page seeds of the page chains the engine computes, as it last stated them
+    /// ([`EngineInfo::prefix_seeds`]).
+    pub fn prefix_seeds(&self) -> Vec<[u8; 32]> {
+        lock(&self.shared.info).prefix_seeds.clone()
     }
 
     /// The engine's state as of now.
@@ -1026,7 +1036,7 @@ impl EngineClient {
     /// The requests in flight on each of the engine's schedulers, by its index: those the engine
     /// accepted and that have not ended.
     pub fn in_flight_by_scheduler(&self) -> Vec<u32> {
-        let mut counts = vec![0_u32; self.info.schedulers as usize];
+        let mut counts = vec![0_u32; lock(&self.shared.info).schedulers as usize];
         for pending in lock(&self.shared.requests).pending.values() {
             if let Some(count) = pending
                 .scheduler
@@ -1880,12 +1890,25 @@ fn forward_scheduler_stats(shared: &Shared, stats: &StatsSink, report: wire::Sta
     }
 }
 
-/// Applies an engine lifecycle announcement.
+/// Applies an engine lifecycle announcement, and what it serves when the announcement describes
+/// it: the engine states its page seeds again whenever a generation's switch or rollback changes
+/// the numerics its pages are keyed by, so the recorded seeds follow the generation it serves.
+/// The engine states no cache segments after its start, so the ones it started with are kept.
 ///
 /// # Errors
 ///
-/// Fails on a state value the request interface does not define.
+/// Fails on a state value the request interface does not define, and on a description that
+/// leaves out what the interface requires.
 fn apply_announced_state(shared: &Shared, state: wire::State) -> Result<(), String> {
+    if let Some(info) = state.info.clone() {
+        let mut stated = EngineInfo::try_from(info)
+            .map_err(|error| format!("the engine stated what it serves wrongly: {error}"))?;
+        let mut recorded = lock(&shared.info);
+        if stated.segments.is_empty() {
+            stated.segments = std::mem::take(&mut recorded.segments);
+        }
+        *recorded = stated;
+    }
     let announced = match wire::EngineState::try_from(state.state) {
         Ok(wire::EngineState::Starting) => EngineState::Starting,
         Ok(wire::EngineState::Parked) => EngineState::Parked,
@@ -2697,6 +2720,52 @@ mod tests {
             matches!(&ended, Err(why) if why.contains("the node is unreachable")),
             "{ended:?}"
         );
+    }
+
+    /// An engine states its page seeds again when a generation it switches to keys its pages by
+    /// other numerics: the client records what it last stated, so the requests leaving it keep
+    /// the state that generation computed, keyed by the seeds it computes now.
+    #[tokio::test]
+    async fn the_page_seeds_an_engine_states_again_replace_the_ones_it_started_with() {
+        let supervision = Supervision::serve(|_| Ok(()));
+        let (previous, mut link) = linked(supervised(7, &supervision));
+        let (next, _next_link) = linked(supervised(8, &supervision));
+        assert_eq!(StateSeeds::between(&previous, &next), None);
+
+        let info = engine_info();
+        let switched = wire::State {
+            state: wire::EngineState::Serving as i32,
+            info: Some(wire::EngineInfo {
+                limits: Some((&info.limits).into()),
+                schedulers: info.schedulers,
+                capacity: Some(info.capacity),
+                prefix_seeds: vec![vec![3; 32]],
+                ..wire::EngineInfo::default()
+            }),
+            error: String::new(),
+        };
+        link.deliver(&wire::FromEngine {
+            kind: Some(wire::from_engine::Kind::State(switched)),
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while previous.prefix_seeds().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stated seeds were not recorded"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            StateSeeds::between(&previous, &next),
+            Some(StateSeeds {
+                epoch: 1,
+                prefix_seeds: Some(vec![[3; 32]]),
+            })
+        );
+        assert!(previous.is_serving());
+        drop(link);
     }
 
     /// Once the engine's link ended, the client takes no request: a submission and a takeover
