@@ -702,7 +702,7 @@ impl Preparation {
     /// # Errors
     ///
     /// A module's `main` fails or registers what does not link, or the model does not open.
-    pub(crate) fn prepare(
+    pub fn prepare(
         &self,
         builtins: Module,
         module: Option<Module>,

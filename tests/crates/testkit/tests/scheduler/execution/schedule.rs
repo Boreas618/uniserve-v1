@@ -74,10 +74,21 @@ fn served_first(harness: &mut Harness, ids: (u64, u64, u64)) -> RequestId {
     first.expect("both waiting requests are served")
 }
 
-/// Sends `SetSchedule` with `module`, as a generation's switch does, and returns its reply.
+/// Switches to the schedule of `module` over the built-in packages as a generation's switch does:
+/// `Prepare` hands out what the scheduler's schedules are instantiated over, the schedule is
+/// instantiated from it beside the scheduler (`Preparation::prepare`), and `SetSchedule` serves
+/// it from the next step. Returns the switch's reply, or the preparation's refusal.
 fn switch(harness: &mut Harness, module: Option<registry::Module>) -> Result<(), String> {
+    let (asked, preparation) = crossbeam_channel::bounded(1);
+    harness.apply(Message::Prepare(asked));
+    let prepared = preparation
+        .try_recv()
+        .unwrap()
+        .prepare(builtins().clone(), module)
+        .map_err(|fault| fault.to_string())?;
+
     let (reply, replied) = crossbeam_channel::bounded(1);
-    harness.apply(Message::SetSchedule(builtins().clone(), module, reply));
+    harness.apply(Message::SetSchedule(Box::new(prepared), reply));
     replied
         .try_recv()
         .unwrap()
