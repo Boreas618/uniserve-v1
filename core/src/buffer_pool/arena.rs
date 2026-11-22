@@ -184,9 +184,9 @@
 //!
 //! # How the buffer pool composes it
 //!
-//! The ledger is self-contained: it uses nothing of [`super::BufferPool`], and the pool's request
-//! handlers do not use it yet. The pool holds one [`Arenas`] per queue pair that owns arenas and
-//! turns its inputs into the ledger's:
+//! The ledger is self-contained: it uses nothing of [`super::BufferPool`]. The pool holds one
+//! [`Arenas`] per queue pair that owns arenas and turns its inputs into the ledger's (the pool's
+//! side is `super::pages`):
 //!
 //! | `BufferPool` input | Ledger input |
 //! | --- | --- |
@@ -194,16 +194,16 @@
 //! | Queue-pair `Grow` of a step | [`Input::Step`]: the step's batch stamp and the demands derived from the classes' page shapes |
 //! | The engine's answer to a held `Allocate` or `Migrate` | [`Allocate::answer`], [`Migrate::answer`] |
 //! | A worker's end of a held `Move` | [`Move::finished`] |
-//! | `Release`, `Evict`, `Detach`, and the drop of a block's last reference | [`Input::Release`] with the block's pages and the stamps of the batches that may read them |
+//! | The drop of a paged block's last reference, by `Release`, `Evict`, `Detach` or a close | [`Input::Release`] with the block's pages; the stamps of the batches that read them are the ledger's own `Advance`s |
 //! | `Advance { client, group, completed }` | [`Input::Advance`] to every owner's ledger (a shared page's readers may be of another session); a closed session's groups advance to `u64::MAX` |
-//! | A new allocator instance of the queue pair | [`Input::Instance`] |
+//! | A new allocator instance of the queue pair (`Instance`) | [`Input::Instance`] |
+//! | `Resize { arena, bytes }` of an arena the queue pair's ledger holds | [`Input::Resize`] |
 //!
 //! Its outputs: [`Output::Place`] becomes the pool's placement completion for the block's owner
 //! table; [`Output::Repointed`] repoints the pool's record of the block's pages; [`Output::Allocate`],
 //! [`Output::Migrate`], [`Output::Move`], [`Output::Deallocate`], [`Output::Shortage`] and
-//! [`Output::Refused`] leave through the pool to its backend as they are. A quota change of an arena
-//! (`Resize`) is the pool's to add with the rewiring: an arena may grow at any time, and shrink
-//! only once no range reaches past its new end.
+//! [`Output::Refused`] leave through the pool to its backend as they are. An arena may grow at any
+//! time, and shrinks only once no range reaches past its new end.
 
 use vstd::prelude::*;
 
@@ -224,25 +224,10 @@ verus! {
 /// `completed` word is at least the sequence; a sequence of 0 is reached from the start.
 pub type Stamp = (ClientId, GroupId, u64);
 
-/// A page's place: its arena and its bytes there. A `Page` is plain data that grants nothing: an
-/// allocator states places with it, and only the arena's ledger decides what a place holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Page {
-    /// The number of the arena, host-wide.
-    pub arena: u32,
-    /// The byte the page starts at.
-    pub offset: u64,
-    /// The page's bytes.
-    pub bytes: u64,
-}
-
-/// Where a page's bytes are, or go: a place in an arena, or a tier by its number among the tiers
-/// the deployment registered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Location {
-    Page(Page),
-    Tier(u32),
-}
+/// A page's place ([`crate::storage::Page`]): plain data that grants nothing. An allocator states
+/// places with it, and only the arena's ledger decides what a place holds. Where a page's bytes
+/// are, or go: [`crate::storage::Location`].
+pub use crate::storage::{Location, Page};
 
 /// A page a step needs, or a copy the base may keep: the allocator's `Demand`, with the block it
 /// is a page of.
@@ -1480,6 +1465,57 @@ impl Output {
     }
 }
 
+impl Place {
+    /// The block and the pages it reads from now on, taken out of the placement by the pool that
+    /// carries it out.
+    pub fn into_parts(self) -> (parts: (BlockId, Vec<Page>))
+        ensures
+            parts.0 == self.spec_block(),
+            parts.1@ == self.spec_pages(),
+    {
+        (self.block, self.pages)
+    }
+}
+
+impl Repointed {
+    /// The block, the place its page left and the place it reads it at from now on.
+    pub fn into_parts(self) -> (parts: (BlockId, Page, Location))
+        ensures
+            parts.0 == self.spec_block(),
+            parts.1 == self.spec_from(),
+            parts.2 == self.spec_to(),
+    {
+        (self.block, self.from, self.to)
+    }
+}
+
+impl Deallocate {
+    /// The places that are free again.
+    pub fn into_pages(self) -> (pages: Vec<Page>)
+        ensures
+            pages@ == self.spec_pages(),
+    {
+        self.pages
+    }
+}
+
+impl Shortage {
+    /// The demands of the blocks found no room.
+    pub fn into_unplaced(self) -> (unplaced: Vec<Demand>) {
+        self.unplaced
+    }
+}
+
+impl Refused {
+    /// The number of values refused.
+    pub fn counted(&self) -> (count: u64)
+        ensures
+            count == self.spec_count(),
+    {
+        self.count
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The ledger of one owner's arenas, and its abstraction
 // ---------------------------------------------------------------------------------------------
@@ -2682,6 +2718,134 @@ impl Arenas {
             };
         }
         Some(m)
+    }
+
+    /// The ledger of `owner` with no arena: what a composing pool puts in a ledger's place while
+    /// it gives the ledger an input.
+    pub fn empty(owner: QueueId) -> (res: Arenas)
+        ensures
+            res.wf(),
+            res.view().owner == owner,
+    {
+        let m = Arenas {
+            owner,
+            arenas: Vec::new(),
+            completed: Vec::new(),
+            writers: Vec::new(),
+            retirements: Vec::new(),
+            flights: Vec::new(),
+            question: Question::Idle,
+            pending: FifoQueue::new(),
+            fresh: true,
+            next_id: 0,
+            refusals: 0,
+            outputs: FifoQueue::new(),
+        };
+        proof {
+            assert(m.view().arenas =~= Seq::<ArenaView>::empty());
+        }
+        m
+    }
+
+    /// Whether one of the arenas is numbered `index`.
+    pub fn holds_arena(&self, index: u32) -> (yes: bool) {
+        position(&self.arenas, index).is_some()
+    }
+
+    /// Whether no arena holds a range and no move is in flight: every byte of the arenas is
+    /// free.
+    pub fn holds_nothing(&self) -> (yes: bool) {
+        if self.flights.len() > 0 {
+            return false;
+        }
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            invariant
+                0 <= a <= self.arenas@.len(),
+            decreases self.arenas@.len() - a,
+        {
+            if self.arenas[a].held.len() > 0 {
+                return false;
+            }
+            a = a + 1;
+        }
+        true
+    }
+
+    /// The bytes of the arena numbered `index`, if one is.
+    pub fn arena_bytes(&self, index: u32) -> (bytes: Option<u64>) {
+        match position(&self.arenas, index) {
+            Some(p) => Some(self.arenas[p].bytes),
+            None => None,
+        }
+    }
+
+    /// The byte after the last range the arena numbered `index` holds: it shrinks to no fewer
+    /// bytes. `None` when no arena is numbered `index`.
+    pub fn arena_reach(&self, index: u32) -> (end: Option<u64>)
+        requires
+            self.wf(),
+    {
+        match position(&self.arenas, index) {
+            Some(p) => {
+                proof {
+                    let v = self.view();
+                    let h = v.arenas[p as int].held;
+                    assert(self.arenas@[p as int].view() == v.arenas[p as int]);
+                    assert(arena_wf(h, v.arenas[p as int].bytes));
+                    assert forall|i: int| 0 <= i < h.len() implies held_end(#[trigger] h[i]) <= u64::MAX as int by {
+                        assert(within(h[i], v.arenas[p as int].bytes));
+                    };
+                }
+                Some(reach(&self.arenas[p].held))
+            },
+            None => None,
+        }
+    }
+
+    /// Whether the arenas hold `page` as a live page of block `block`.
+    pub fn live_at(&self, page: Page, block: BlockId) -> (yes: bool)
+        requires
+            self.wf(),
+    {
+        let p = match position(&self.arenas, page.arena) {
+            Some(p) => p,
+            None => return false,
+        };
+        proof {
+            assert(self.arenas@[p as int].view() == self.view().arenas[p as int]);
+        }
+        match find(&self.arenas[p].held, page.offset) {
+            Some(k) => {
+                let h = self.arenas[p].held[k];
+                h.bytes == page.bytes && hold_is_live(h.hold, block)
+            },
+            None => false,
+        }
+    }
+
+    /// Takes every output queued, in the order the ledger produced them.
+    pub fn drain(&mut self) -> (outputs: Vec<Output>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        let mut outputs: Vec<Output> = Vec::new();
+        while self.outputs.len() > 0
+            invariant
+                self.wf(),
+            decreases self.outputs.view().len(),
+        {
+            let ghost pre = self.view();
+            if let Some(output) = self.outputs.pop_front() {
+                outputs.push(output);
+            }
+            proof {
+                lemma_inv_kept(pre, self.view());
+            }
+        }
+        outputs
     }
 
     /// The queue pair whose allocator answers for these arenas.
@@ -7702,6 +7866,23 @@ impl Machine for Arenas {
 
 // What an output states, and the responses made by consuming it. None of these constructs an
 // effect, or a response other than the one its output answers.
+
+impl Demand {
+    /// The demand as the queue pair's allocator is asked it (`storage::Demand`): without the
+    /// block, which is the ledger's.
+    pub fn stated(&self) -> crate::storage::Demand {
+        crate::storage::Demand {
+            owner: self.owner,
+            context: self.context,
+            position: self.position,
+            arena: self.arena,
+            bytes: self.bytes,
+            align: self.align,
+            optional: self.optional,
+            copy_of: self.copy_of,
+        }
+    }
+}
 
 impl Allocate {
     /// The question's number, which its answer carries.

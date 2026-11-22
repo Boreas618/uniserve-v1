@@ -10,7 +10,7 @@
 use vstd::prelude::*;
 
 use crate::key::Key;
-use crate::storage::{Cause, Completion, GroupId, Medium, OwnerId, RequestId, Stamps};
+use crate::storage::{Cause, Completion, GroupId, Medium, OwnerId, Page, RequestId, Stamps};
 
 use super::util::{
     bytes32_eq, div_ceil_u64, medium_eq, sat_add_u32,
@@ -61,13 +61,11 @@ impl BufferPool {
                     0 <= r <= copies@[i as int].reads@.len(),
                 decreases copies@[i as int].reads@.len() - r,
             {
-                self.touch(copies[i].reads[r]);
                 r = r + 1;
             }
             if self.live(client, &copies[i]) {
                 self.own_block(copies[i].write);
             }
-            self.touch(copies[i].write);
             i = i + 1;
         }
         self.copies_insert(task, copies);
@@ -276,23 +274,37 @@ impl BufferPool {
             Some(bid) => bid,
             None => return Err(Cause::Key),
         };
-        let region = self.block_region(source);
-        let size = self.block_units(source);
-
-        let mut skip: Vec<BlockId> = Vec::new();
-        skip.push(source);
-        let evicted = match self.room(queue, region, 1, size, skip.as_slice()) {
-            Some(keys) => keys,
-            None => return Ok(Some(Completion::Full { region })),
-        };
-        let mut blocks = self.obtain(region, class, 1, size, evicted.as_slice(), Validity::NOWHERE);
-        let write = match blocks.pop() {
-            Some(bid) => bid,
-            None => return Err(Cause::Size),
-        };
-
         let from = self.block_stated(source);
-        let to = self.block_stated(write);
+        let mut stated_keys: Vec<Key> = Vec::new();
+        stated_keys.push(key);
+        let completion = Completion::Copy {
+            group,
+            keys: stated_keys,
+            from,
+            to: Vec::new(),
+            encodings: None,
+            parts: Vec::new(),
+        };
+
+        // The clone is a new page set of the class, each page copying the cached block's page at
+        // its index: the copy is stated once its group's allocator placed it.
+        let mut asked: Vec<Option<Vec<Page>>> = Vec::new();
+        asked.push(Some(self.block_stated(source)));
+        let (blocks, effects) = match self.alloc_pages(
+            queue,
+            id,
+            (owner, group, class, at),
+            &asked,
+            super::pages::Continuation::Copy { completion },
+        ) {
+            Some(asked) => asked,
+            None => return Err(Cause::Class),
+        };
+        if blocks.len() == 0 {
+            self.apply(effects);
+            return Err(Cause::Size);
+        }
+        let write = blocks[0];
         let target = Target::Owner {
             owner,
             class,
@@ -314,17 +326,8 @@ impl BufferPool {
         let mut copies: Vec<Copy> = Vec::new();
         copies.push(copy);
         self.hold_copies((queue, id), copies);
-        let mut stated_keys: Vec<Key> = Vec::new();
-        stated_keys.push(key);
-        Ok(Some(Completion::Copy {
-            group,
-            keys: stated_keys,
-            from,
-            to,
-            evicted,
-            encodings: None,
-            parts: Vec::new(),
-        }))
+        self.apply(effects);
+        Ok(None)
     }
 
     /// Whether something fills one of the memories `memory` of the block: a
@@ -502,45 +505,160 @@ impl BufferPool {
             si = si + 1;
         }
 
-        let fixed_size = match self.class(client, class) {
-            Ok(c) => c.units,
+        let paged = match self.class(client, class) {
+            Ok(c) => c.context.is_some(),
             Err(e) => return Err(e),
         };
-        let size = if fixed_size > 0 {
-            fixed_size
-        } else {
-            let host0 = sources[0].1;
-            let hreg = self.block_region(host0) as usize;
-            if hreg >= self.regions.len() || (region as usize) >= self.regions.len() {
-                return Err(Cause::Class);
-            }
-            let dest_part = self.regions[region as usize].part_bytes;
-            if dest_part == 0 {
-                return Err(Cause::Size);
-            }
-            let hpart = self.regions[hreg].part_bytes;
-            let hunits = self.block_units(host0) as u64;
-            let bytes = match super::util::checked_mul_u64(hunits, hpart) {
-                Some(b) => b,
-                None => return Err(Cause::Size),
-            };
-            let sz = div_ceil_u64(bytes, dest_part);
-            if sz > u32::MAX as u64 {
-                return Err(Cause::Size);
-            }
-            sz as u32
-        };
-
-        let evicted = match self.room(queue, region, new_count, size, skip.as_slice()) {
-            Some(keys) => keys,
-            None => return Ok(Some(Completion::Full { region })),
-        };
-        let blocks = self.obtain(region, class, new_count, size, evicted.as_slice(), Validity::NOWHERE);
-
-        let mut from: Vec<crate::storage::Run> = Vec::new();
-        let mut to: Vec<crate::storage::Run> = Vec::new();
-        let mut copies: Vec<Copy> = Vec::new();
+        // What the copies read, as the completion states it, and for each new block the places
+        // of the host copy it copies page by page.
+        let mut from: Vec<Page> = Vec::new();
         let mut stated: Vec<Key> = Vec::with_capacity(sources.len());
+        let mut asked: Vec<Option<Vec<Page>>> = Vec::new();
+        let mut si2: usize = 0;
+        while si2 < sources.len()
+            invariant
+                self.inv(),
+                0 <= si2 <= sources@.len(),
+            decreases sources@.len() - si2,
+        {
+            let (key, host_id, fills) = sources[si2];
+            stated.push(key);
+            let places = self.block_stated(host_id);
+            let mut r1: usize = 0;
+            while r1 < places.len()
+                invariant
+                    0 <= r1 <= places@.len(),
+                decreases places@.len() - r1,
+            {
+                from.push(places[r1]);
+                r1 = r1 + 1;
+            }
+            if fills.is_none() {
+                asked.push(self.split_place(&places, client, class));
+            }
+            si2 = si2 + 1;
+        }
+
+        // A context class's new blocks are pages its group's allocator places: the copies are
+        // stated once they are placed.
+        if new_count > 0 && paged {
+            let completion = Completion::Copy { group, keys: stated, from, to: Vec::new(), encodings, parts: Vec::new() };
+            let (blocks, effects) = match self.alloc_pages(
+                queue,
+                id,
+                (owner, group, class, at),
+                &asked,
+                super::pages::Continuation::Copy { completion },
+            ) {
+                Some(asked) => asked,
+                None => return Err(Cause::Class),
+            };
+            let copies = self.load_copies(&sources, &blocks, (owner, class, at), memory);
+            self.hold_copies((queue, id), copies);
+            self.apply(effects);
+            return Ok(None);
+        }
+
+        // Any other class's new blocks are units of its region, as long as its free runs hold
+        // them.
+        let mut blocks: Vec<BlockId> = Vec::new();
+        if new_count > 0 {
+            let fixed_size = match self.class(client, class) {
+                Ok(c) => c.units,
+                Err(e) => return Err(e),
+            };
+            let size = if fixed_size > 0 {
+                fixed_size
+            } else {
+                let host0 = sources[0].1;
+                let hreg = self.block_region(host0) as usize;
+                if hreg >= self.regions.len() || (region as usize) >= self.regions.len() {
+                    return Err(Cause::Class);
+                }
+                let dest_part = self.regions[region as usize].part_bytes;
+                if dest_part == 0 {
+                    return Err(Cause::Size);
+                }
+                let hpart = self.regions[hreg].part_bytes;
+                let hunits = self.block_units(host0) as u64;
+                let bytes = match super::util::checked_mul_u64(hunits, hpart) {
+                    Some(b) => b,
+                    None => return Err(Cause::Size),
+                };
+                let sz = div_ceil_u64(bytes, dest_part);
+                if sz > u32::MAX as u64 {
+                    return Err(Cause::Size);
+                }
+                sz as u32
+            };
+            blocks = self.obtain(region, class, new_count, size, Validity::NOWHERE);
+            if blocks.len() < new_count as usize {
+                let mut b: usize = 0;
+                while b < blocks.len()
+                    invariant
+                        self.inv(),
+                        super::keeps_outputs(*old(self), *self),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                        0 <= b <= blocks@.len(),
+                    decreases blocks@.len() - b,
+                {
+                    self.reclaim(blocks[b]);
+                    b = b + 1;
+                }
+                return Ok(Some(Completion::Shortage { owner: Some(owner) }));
+            }
+        }
+        let copies = self.load_copies(&sources, &blocks, (owner, class, at), memory);
+        let mut to: Vec<Page> = Vec::new();
+        let mut c: usize = 0;
+        while c < copies.len()
+            invariant
+                self.inv(),
+                0 <= c <= copies@.len(),
+            decreases copies@.len() - c,
+        {
+            let places = self.block_stated(copies[c].write);
+            let mut r2: usize = 0;
+            while r2 < places.len()
+                invariant
+                    0 <= r2 <= places@.len(),
+                decreases places@.len() - r2,
+            {
+                to.push(places[r2]);
+                r2 = r2 + 1;
+            }
+            c = c + 1;
+        }
+        self.hold_copies((queue, id), copies);
+        Ok(Some(Completion::Copy {
+            group,
+            keys: stated,
+            from,
+            to,
+            encodings,
+            parts: Vec::new(),
+        }))
+    }
+
+    /// The copies of a load: one per source, in order, each writing the device block it fills or
+    /// the next of `blocks`, and holding the host copy it reads.
+    fn load_copies(
+        &mut self,
+        sources: &Vec<(Key, BlockId, Option<BlockId>)>,
+        blocks: &Vec<BlockId>,
+        (owner, class, at): (OwnerId, u8, u32),
+        memory: Memories,
+    ) -> (copies: Vec<Copy>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut copies: Vec<Copy> = Vec::new();
         let mut bi: usize = 0;
         let mut idx: usize = 0;
         while idx < sources.len()
@@ -554,7 +672,6 @@ impl BufferPool {
             decreases sources@.len() - idx,
         {
             let (key, host_id, fills) = sources[idx];
-            stated.push(key);
             let fill = fills.is_some();
             let write_id = match fills {
                 Some(fid) => {
@@ -570,26 +687,6 @@ impl BufferPool {
                     bid
                 }
             };
-            let hruns = self.block_stated(host_id);
-            let mut r1: usize = 0;
-            while r1 < hruns.len()
-                invariant
-                    0 <= r1 <= hruns@.len(),
-                decreases hruns@.len() - r1,
-            {
-                from.push(hruns[r1]);
-                r1 = r1 + 1;
-            }
-            let wruns = self.block_stated(write_id);
-            let mut r2: usize = 0;
-            while r2 < wruns.len()
-                invariant
-                    0 <= r2 <= wruns@.len(),
-                decreases wruns@.len() - r2,
-            {
-                to.push(wruns[r2]);
-                r2 = r2 + 1;
-            }
             self.retain_block(host_id);
             let mut reads: Vec<BlockId> = Vec::new();
             reads.push(host_id);
@@ -610,29 +707,7 @@ impl BufferPool {
             });
             idx = idx + 1;
         }
-        // Any unused newly obtained blocks (cannot happen when `room` succeeded, but safe):
-        while bi < blocks.len()
-            invariant
-                self.inv(),
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                0 <= bi <= blocks@.len(),
-            decreases blocks@.len() - bi,
-        {
-            self.reclaim(blocks[bi]);
-            bi = bi + 1;
-        }
-        self.hold_copies((queue, id), copies);
-        Ok(Some(Completion::Copy {
-            group,
-            keys: stated,
-            from,
-            to,
-            evicted,
-            encodings,
-            parts: Vec::new(),
-        }))
+        copies
     }
 
     pub(crate) fn store(
@@ -775,14 +850,27 @@ impl BufferPool {
             fi = fi + 1;
         }
 
-        let evicted = match self.room(queue, region, new_count, size, skip.as_slice()) {
-            Some(keys) => keys,
-            None => return Ok(Some(Completion::Full { region })),
-        };
-        let blocks = self.obtain(region, class, new_count, size, evicted.as_slice(), Validity::NOWHERE);
+        // A host copy takes units of the class's host region, as long as its free runs hold them.
+        let blocks = self.obtain(region, class, new_count, size, Validity::NOWHERE);
+        if blocks.len() < new_count as usize {
+            let mut b: usize = 0;
+            while b < blocks.len()
+                invariant
+                    self.inv(),
+                    super::keeps_outputs(*old(self), *self),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    0 <= b <= blocks@.len(),
+                decreases blocks@.len() - b,
+            {
+                self.reclaim(blocks[b]);
+                b = b + 1;
+            }
+            return Ok(Some(Completion::Shortage { owner: None }));
+        }
 
-        let mut from: Vec<crate::storage::Run> = Vec::new();
-        let mut to: Vec<crate::storage::Run> = Vec::new();
+        let mut from: Vec<Page> = Vec::new();
+        let mut to: Vec<Page> = Vec::new();
         let mut copies: Vec<Copy> = Vec::new();
         let mut written: Vec<u64> = Vec::new();
         let mut stated: Vec<Key> = Vec::with_capacity(filtered.len());
@@ -866,7 +954,6 @@ impl BufferPool {
             keys: stated,
             from,
             to,
-            evicted,
             encodings: None,
             parts: written,
         }))
@@ -917,18 +1004,11 @@ impl BufferPool {
             return Err(Cause::Size);
         }
 
-        let mut skip: Vec<BlockId> = Vec::new();
-        skip.push(slot);
-        let evicted = match self.room(queue, region, 1, units, skip.as_slice()) {
-            Some(keys) => keys,
-            None => return Ok(Some(Completion::Full { region })),
-        };
         let parts = self.parts(client, group, trajectory);
-        let mut blocks =
-            self.obtain(region, trajectory, 1, units, evicted.as_slice(), Validity::NOWHERE);
+        let mut blocks = self.obtain(region, trajectory, 1, units, Validity::NOWHERE);
         let write = match blocks.pop() {
             Some(bid) => bid,
-            None => return Err(Cause::Size),
+            None => return Ok(Some(Completion::Shortage { owner: Some(owner) })),
         };
 
         let from = self.block_stated(slot);
@@ -957,7 +1037,6 @@ impl BufferPool {
             keys: stated_keys,
             from,
             to,
-            evicted,
             encodings: None,
             parts: stated_parts,
         }))
@@ -1032,7 +1111,6 @@ impl BufferPool {
             keys: stated_keys,
             from,
             to,
-            evicted: Vec::new(),
             encodings,
             parts: Vec::new(),
         }))

@@ -1,0 +1,1611 @@
+//! The pages of the pool's context classes: one arena ledger ([`arena::Arenas`]) per queue pair that
+//! owns arenas, the questions they put to that queue pair's allocator, and the blocks they place.
+//!
+//! A class the session declares with a [`Context`] holds its blocks as pages of the device arena
+//! of its owner's group (an arena region of the layout), placed by the arena's allocator: the
+//! pool derives each step's demands from the classes' page shapes ([`BufferPool::grow`]), asks
+//! the queue pair's ledger, and records the pages each `Place` names in the blocks of the page
+//! set it placed. The ledger checks every offset and move against I1, keeps bytes a page left
+//! until their readers' stamps, and moves a page only after its writers and frees the source
+//! only after its readers ([`super::arena`]).
+//!
+//! # Composition
+//!
+//! | Pool | Ledger of a queue pair |
+//! | --- | --- |
+//! | `Grow` | [`arena::Input::Step`]: one page set per item, the pages of the blocks the item's owner does not hold yet, placed whole or not at all |
+//! | an answer made by consuming [`Allocate`] or [`Migrate`], a move's end by consuming [`Move`] | the ledger's own [`arena::Allocate::answer`], [`arena::Migrate::answer`], [`arena::Move::finished`] |
+//! | the drop of a paged block's last reference ([`BufferPool::reclaim`]) | [`arena::Input::Release`] of its pages, its readers having ended |
+//! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
+//! | `Instance` | [`arena::Input::Instance`] |
+//! | `Resize` | [`arena::Input::Resize`], with the arena region's units |
+//!
+//! The ledger's `Place` records the pages in their blocks and completes the `Grow` item with
+//! [`Completion::Place`]; `Repointed` repoints a block's record; `Shortage` gives up the set's
+//! blocks and completes the item with [`Completion::Shortage`]. `Allocate`, `Migrate` and `Move`
+//! leave as tokens ([`Output::Allocate`], [`Output::Migrate`], [`Output::Move`]); `Deallocate`
+//! leaves as [`Output::Freed`] and `Refused` as [`Output::Refused`].
+//!
+//! # Only the pool makes effects
+//!
+//! A token's fields are private and it has no public constructor and no `Clone`; a backend
+//! answers a question only by consuming it, so an answer always names the queue pair whose
+//! allocator was asked, and a reply that names no held token cannot become an input:
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::buffer_pool::{Answer, Input};
+//! let forged = Input::Answer(Answer { owner: (1, 0), input: todo!(), vacated: Vec::new() });
+//! ```
+
+use vstd::prelude::*;
+
+use crate::storage::{Completion, Context, GroupId, Location, OwnerId, Page, RequestId, Stamps};
+
+use crate::machine::Machine;
+
+use super::arena;
+use super::machine::Output;
+#[cfg(verus_keep_ghost)]
+use super::keeps_outputs;
+use super::{
+    BlockId, BufferPool, ClientId, Held, QueueId, Taken, Validity, table_get, table_insert,
+    table_remove,
+};
+use crate::storage::Cause;
+
+verus! {
+
+/// Where a block of a context class lies: in the arenas of the ledger of queue pair `ledger`, in
+/// the arena region `arena`, asked as page set `set`; its pages, in the order of its class's page
+/// shapes, are there once the set is placed (empty before), each a place in the arena or, after
+/// a move to a tier, the tier.
+#[derive(Debug)]
+// NAME-PENDING: `Paged`; `PageTable` (Linux mm page tables; vLLM `block_table`), `Mapping` (Linux `struct address_space` `mapping`).
+pub(crate) struct Paged {
+    pub(crate) ledger: QueueId,
+    pub(crate) arena: u8,
+    pub(crate) set: usize,
+    pub(crate) pages: Vec<Location>,
+}
+
+/// A page set a ledger was asked to place, and what its placement completes. It holds one
+/// reference to each of its blocks until it is placed or short.
+// NAME-PENDING: `Placing`; `PendingFault` (the fault an L4 pager has not yet resolved, Liedtke 1995), `Outstanding` (NVMe outstanding commands, NVM Express Base Specification).
+pub(crate) struct Placing {
+    /// The queue pair and the request whose completion waits for it.
+    pub(crate) queue: QueueId,
+    pub(crate) request: RequestId,
+    pub(crate) owner: OwnerId,
+    /// Its blocks in demand order: the block, its class, its position and its number of pages.
+    pub(crate) blocks: Vec<(BlockId, u8, u32, u32)>,
+    pub(crate) then: Continuation,
+}
+
+/// The continuation of a page set's placement: what its request does once the set is placed.
+pub(crate) enum Continuation {
+    /// A `Grow` item: the owner's contexts reach position `through`, and its table holds the
+    /// set's blocks.
+    Grow { through: u32 },
+    /// The copies of the request into the set's blocks: their `Copy` completion, whose places to
+    /// write the placement states.
+    Copy { completion: Completion },
+    /// A task of the request that writes the set's blocks: it starts once they are placed.
+    Task,
+}
+
+/// What a ledger's output asks of the pool itself: the outputs the pool carries out are
+/// forwarded to its backend as they leave the ledger.
+// NAME-PENDING: `Effect` (algebraic effects and handlers, Plotkin and Pretnar, ESOP 2009); `Upcall` (Clark, SOSP 1985).
+pub(crate) enum Effect {
+    /// The page set `set` is placed at `pages`, in demand order.
+    Placed { set: usize, pages: Vec<Page> },
+    /// A page of page set `set` moved from `from` to `to`.
+    Repointed { set: usize, from: Page, to: Location },
+    /// The page sets of `demands` found no room.
+    Short { demands: Vec<arena::Demand> },
+}
+
+/// The question `allocate`, put to a queue pair's allocator. Answering it consumes it
+/// ([`Allocate::answer`]).
+#[derive(Debug, PartialEq, Eq)]
+// NAME-PENDING: `Allocate` (Linux mm `alloc_pages`; the allocator's `allocate`); `FaultQuestion` (L4 pager protocol).
+pub struct Allocate(arena::Allocate);
+
+/// The question `migrate`, put to a queue pair's allocator. Answering it consumes it
+/// ([`Migrate::answer`]).
+#[derive(Debug, PartialEq, Eq)]
+// NAME-PENDING: `Migrate` (Linux mm/migrate.c `migrate_pages`); `Compact` (Linux mm/compaction.c).
+pub struct Migrate(arena::Migrate);
+
+/// A copy of a page to `to`, then the repointing of the tables that name it; reporting its end
+/// consumes it ([`Move::finished`]).
+#[derive(Debug, PartialEq, Eq)]
+// NAME-PENDING: `Move`; `Migration` (Linux mm/migrate.c, `struct migration_target_control`).
+pub struct Move {
+    owner: QueueId,
+    inner: arena::Move,
+}
+
+/// An allocator's answer or a move's end, made only by consuming the token it answers, for the
+/// queue pair whose ledger asked. `vacated` are the places a page passes through within one
+/// answer's moves ([`Migrate::answer`]): never written, they return to the allocator at once.
+#[derive(Debug, PartialEq, Eq)]
+// NAME-PENDING: `Answer`; `Reply` (seL4 reply capability, `seL4_Reply`; L4 IPC reply, Liedtke 1995).
+pub struct Answer {
+    owner: QueueId,
+    input: arena::Input,
+    vacated: Vec<Page>,
+}
+
+impl Answer {
+    pub closed spec fn spec_owner(&self) -> QueueId {
+        self.owner
+    }
+}
+
+/// A context class as a `Grow` derives its demands: its number, how it grows, its page shapes
+/// `(bytes, alignment)`, and the arena region of the step's group.
+// NAME-PENDING: `Shape` (NumPy `ndarray.shape`); `KVCacheSpec` (vLLM v1).
+pub(crate) struct Shape {
+    pub(crate) class: u8,
+    pub(crate) context: Context,
+    pub(crate) pages: Vec<(u64, u64)>,
+    pub(crate) region: u8,
+}
+
+/// Whether `location` is the place `page`.
+fn at_place(location: Location, page: Page) -> bool {
+    match location {
+        Location::Page(p) => p.arena == page.arena && p.offset == page.offset && p.bytes == page.bytes,
+        Location::Tier(_) => false,
+    }
+}
+
+/// A copy of a list of page shapes.
+fn copy_shapes(pages: &Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(pages.len());
+    let mut i: usize = 0;
+    while i < pages.len()
+        invariant
+            0 <= i <= pages@.len(),
+        decreases pages@.len() - i,
+    {
+        out.push(pages[i]);
+        i = i + 1;
+    }
+    out
+}
+
+/// The blocks `[held, need)` an appended context of `positions` positions a block lacks up to
+/// position `through`, given the last position it holds.
+fn appended(last: Option<u32>, positions: u32, through: u32) -> (u64, u64) {
+    let held: u64 = match last {
+        Some(p) => p as u64 + 1,
+        None => 0,
+    };
+    if positions == 0 {
+        return (held, held);
+    }
+    let need = (through as u64 + positions as u64 - 1) / (positions as u64);
+    (held, need)
+}
+
+/// The bytes of one block of `pages`, saturating.
+fn block_bytes(pages: &Vec<(u64, u64)>) -> u64 {
+    let mut total: u64 = 0;
+    let mut i: usize = 0;
+    while i < pages.len()
+        invariant
+            0 <= i <= pages@.len(),
+        decreases pages@.len() - i,
+    {
+        total = if total <= u64::MAX - pages[i].0 { total + pages[i].0 } else { u64::MAX };
+        i = i + 1;
+    }
+    total
+}
+
+/// The highest position a position-sorted table holds, if any.
+fn last_position(table: &Vec<(u32, Held)>) -> Option<u32> {
+    if table.len() == 0 {
+        None
+    } else {
+        Some(table[table.len() - 1].0)
+    }
+}
+
+impl BufferPool {
+    /// The ledger of queue pair `queue`, if it owns arenas.
+    pub(crate) fn ledger_find(&self, queue: QueueId) -> (res: Option<usize>)
+        requires
+            self.ledgers.wf(),
+        ensures
+            match res {
+                Some(idx) => idx < self.ledgers.keys_spec().len(),
+                None => true,
+            },
+    {
+        self.ledgers.find(&queue)
+    }
+
+    /// The bytes of arena region `region`: its units, of its part bytes each (offsets are in one
+    /// rank's part, shared by every rank of the group).
+    pub(crate) fn arena_bytes(&self, region: u8) -> u64 {
+        let r = region as usize;
+        if r < self.regions.len() {
+            super::util::sat_mul_u64(self.regions[r].units() as u64, self.regions[r].part_bytes)
+        } else {
+            0
+        }
+    }
+
+    /// Gives `input` to the ledger of `queue` and drains it: what leaves for the backend is
+    /// queued, and what concerns the pool's records is returned. Nothing when `queue` owns no
+    /// arenas.
+    pub(crate) fn ledger_take(&mut self, queue: QueueId, input: arena::Input) -> (effects: Vec<Effect>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let mut effects: Vec<Effect> = Vec::new();
+        if self.ledger_find(queue).is_none() {
+            return effects;
+        }
+        let mut ledger = match self.ledgers.remove(&queue) {
+            Some(l) => l,
+            None => return effects,
+        };
+        let ghost taken = ledger;
+        proof {
+            assert(old(self).ledgers.dom_spec().contains(queue));
+            assert(taken == old(self).ledgers.map_view()[queue]);
+        }
+        ledger.take(input);
+        let mut outputs = ledger.drain();
+        let _ = self.ledgers.insert(queue, ledger);
+        proof {
+            assert forall|q: QueueId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                if q != queue {
+                    assert(old(self).ledgers.dom_spec().contains(q));
+                }
+            };
+        }
+        let mut forward: Vec<Output> = Vec::new();
+        while outputs.len() > 0
+            decreases outputs@.len(),
+        {
+            match outputs.remove(0) {
+                arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate(q))),
+                arena::Output::Migrate(q) => forward.push(Output::Migrate(Migrate(q))),
+                arena::Output::Move(m) => forward.push(Output::Move(Move { owner: queue, inner: m })),
+                arena::Output::Deallocate(d) => forward.push(Output::Freed { queue, pages: d.into_pages() }),
+                arena::Output::Refused(r) => forward.push(Output::Refused { queue, count: r.counted() }),
+                arena::Output::Place(pl) => {
+                    let (set, pages) = pl.into_parts();
+                    effects.push(Effect::Placed { set, pages });
+                }
+                arena::Output::Repointed(r) => {
+                    let (set, from, to) = r.into_parts();
+                    effects.push(Effect::Repointed { set, from, to });
+                }
+                arena::Output::Shortage(sh) => effects.push(Effect::Short { demands: sh.into_unplaced() }),
+            }
+        }
+        self.ask(forward);
+        effects
+    }
+
+    /// Queues `outputs` for the backend after those already queued.
+    fn ask(&mut self, outputs: Vec<Output>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let mut rest = outputs;
+        while rest.len() > 0
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.blocks@ == old(self).blocks@,
+            decreases rest@.len(),
+        {
+            let output = rest.remove(0);
+            self.asked.push_back(output);
+        }
+    }
+
+    /// Carries the effects of a ledger's outputs out on the pool's records.
+    pub(crate) fn apply(&mut self, effects: Vec<Effect>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut rest = effects;
+        while rest.len() > 0
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+            decreases rest@.len(),
+        {
+            match rest.remove(0) {
+                Effect::Placed { set, pages } => self.placed(set, pages),
+                Effect::Repointed { set, from, to } => self.repointed(set, from, to),
+                Effect::Short { demands } => self.short(demands),
+            }
+        }
+    }
+
+    /// The page set `set` is placed: each of its blocks takes its pages, in demand order, and
+    /// the set's request is completed with the blocks its owner still holds. A set the pool does
+    /// not wait for is ignored.
+    fn placed(&mut self, set: usize, pages: Vec<Page>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let placing = match self.placing.remove(&(set as u64)) {
+            Some(p) => p,
+            None => return,
+        };
+        let mut stated: Vec<(u8, u32, Vec<Page>)> = Vec::new();
+        let mut at: usize = 0;
+        let mut i: usize = 0;
+        while i < placing.blocks.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= i <= placing.blocks@.len(),
+            decreases placing.blocks@.len() - i,
+        {
+            let (bid, class, position, count) = placing.blocks[i];
+            let mut own: Vec<Page> = Vec::new();
+            let mut k: u32 = 0;
+            while k < count && at < pages.len()
+                invariant
+                    0 <= k <= count,
+                decreases count - k,
+            {
+                own.push(pages[at]);
+                at = at + 1;
+                k = k + 1;
+            }
+            self.set_block_pages(bid, &own);
+            // Only the placement references a block its holder gave up before it was placed.
+            if self.block_refs(bid) > 1 {
+                stated.push((class, position, own));
+            }
+            self.reclaim(bid);
+            i = i + 1;
+        }
+        let task = (placing.queue, placing.request);
+        match placing.then {
+            Continuation::Grow { through } => {
+                self.complete(task.0, task.1, Completion::Place { owner: placing.owner, through, blocks: stated });
+            }
+            Continuation::Copy { completion } => {
+                let completion = self.written_to(task, completion);
+                self.complete(task.0, task.1, completion);
+            }
+            Continuation::Task => {
+                // The task starts once the last of its page sets is placed, if it still copies.
+                if self.copies_find(task).is_some() && !self.waits_placing(task) {
+                    self.begin_span(task);
+                    self.started.push_back(task);
+                }
+            }
+        }
+    }
+
+    /// Opens the handoff span of task `task`, if it has a trace: the bytes its copies write, on
+    /// every rank (a page states one rank's part).
+    pub(crate) fn begin_span(&mut self, task: (QueueId, RequestId))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let trace = match self.traces_get(task) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut bytes: u64 = 0;
+        if let Some(idx) = self.copies_find(task) {
+            let copies = self.copies.val_at(idx);
+            let mut i: usize = 0;
+            while i < copies.len()
+                invariant
+                    self.inv(),
+                    0 <= i <= copies@.len(),
+                decreases copies@.len() - i,
+            {
+                let places = self.block_stated(copies[i].write);
+                let mut k: usize = 0;
+                while k < places.len()
+                    invariant
+                        0 <= k <= places@.len(),
+                    decreases places@.len() - k,
+                {
+                    let region = places[k].arena as usize;
+                    let ranks = if region < self.regions.len() && self.regions[region].part_bytes > 0 {
+                        self.regions[region].unit_bytes / self.regions[region].part_bytes
+                    } else {
+                        1
+                    };
+                    bytes = super::util::sat_add_u64(bytes, super::util::sat_mul_u64(places[k].bytes, ranks));
+                    k = k + 1;
+                }
+                i = i + 1;
+            }
+        }
+        self.spans.push_back(super::SpanEvent::Begin { trace, bytes });
+    }
+
+    /// Whether a page set of task `task` is still to be placed.
+    fn waits_placing(&self, task: (QueueId, RequestId)) -> bool
+        requires
+            self.inv(),
+    {
+        let mut i: usize = 0;
+        while i < self.placing.len()
+            invariant
+                self.inv(),
+                0 <= i,
+            decreases self.placing.keys_spec().len() - i,
+        {
+            let placing = self.placing.val_at(i);
+            if placing.queue == task.0 && placing.request == task.1 {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// The `Copy` completion of task `task` with the places its copies write, in their order.
+    fn written_to(&self, task: (QueueId, RequestId), completion: Completion) -> Completion
+        requires
+            self.inv(),
+    {
+        let mut to: Vec<Page> = Vec::new();
+        if let Some(idx) = self.copies_find(task) {
+            let copies = self.copies.val_at(idx);
+            let mut i: usize = 0;
+            while i < copies.len()
+                invariant
+                    self.inv(),
+                    0 <= i <= copies@.len(),
+                decreases copies@.len() - i,
+            {
+                let places = self.block_stated(copies[i].write);
+                let mut k: usize = 0;
+                while k < places.len()
+                    invariant
+                        0 <= k <= places@.len(),
+                    decreases places@.len() - k,
+                {
+                    to.push(places[k]);
+                    k = k + 1;
+                }
+                i = i + 1;
+            }
+        }
+        match completion {
+            Completion::Copy { group, keys, from, encodings, parts, .. } => {
+                Completion::Copy { group, keys, from, to, encodings, parts }
+            }
+            other => other,
+        }
+    }
+
+    /// Records `pages` as the pages of paged block `bid`, and indexes them.
+    fn set_block_pages(&mut self, bid: BlockId, pages: &Vec<Page>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).blocks@.len() == old(self).blocks@.len(),
+    {
+        if bid >= self.blocks.len() {
+            return;
+        }
+        let mut located: Vec<Location> = Vec::with_capacity(pages.len());
+        let mut i: usize = 0;
+        while i < pages.len()
+            invariant
+                0 <= i <= pages@.len(),
+            decreases pages@.len() - i,
+        {
+            located.push(Location::Page(pages[i]));
+            i = i + 1;
+        }
+        let mut slot = self.blocks[bid].take();
+        if let Some(mut b) = slot {
+            if let Some(mut paged) = b.paged {
+                paged.pages = located;
+                b.paged = Some(paged);
+            }
+            slot = Some(b);
+        }
+        self.blocks.set(bid, slot);
+        let mut k: usize = 0;
+        while k < pages.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@ == old(self).regions@,
+                self.groups == old(self).groups,
+                self.blocks@.len() == old(self).blocks@.len(),
+                0 <= k <= pages@.len(),
+            decreases pages@.len() - k,
+        {
+            let _ = self.places.insert((pages[k].arena, pages[k].offset), bid as u64);
+            k = k + 1;
+        }
+    }
+
+    /// A page of page set `set` moved from `from` to `to`: the block that held it there holds it
+    /// at `to` from now on.
+    fn repointed(&mut self, set: usize, from: Page, to: Location)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let bid = match self.places.remove(&(from.arena, from.offset)) {
+            Some(b) => b as usize,
+            None => return,
+        };
+        if bid >= self.blocks.len() {
+            return;
+        }
+        let mut slot = self.blocks[bid].take();
+        if let Some(mut b) = slot {
+            if let Some(mut paged) = b.paged {
+                if paged.set == set {
+                    let mut i: usize = 0;
+                    while i < paged.pages.len()
+                        invariant
+                            0 <= i <= paged.pages@.len(),
+                        decreases paged.pages@.len() - i,
+                    {
+                        if at_place(paged.pages[i], from) {
+                            paged.pages.set(i, to);
+                        }
+                        i = i + 1;
+                    }
+                    if let Location::Page(q) = to {
+                        let _ = self.places.insert((q.arena, q.offset), bid as u64);
+                    }
+                }
+                b.paged = Some(paged);
+            }
+            slot = Some(b);
+        }
+        self.blocks.set(bid, slot);
+    }
+
+    /// The page sets of `demands` found no room: their blocks are given up, and their requests
+    /// complete short.
+    fn short(&mut self, demands: Vec<arena::Demand>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut i: usize = 0;
+        while i < demands.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= i <= demands@.len(),
+            decreases demands@.len() - i,
+        {
+            // The demands of a set are listed one after another: the first of them gives it up.
+            if let Some(placing) = self.placing.remove(&(demands[i].block as u64)) {
+                let client = placing.queue.0;
+                let task = (placing.queue, placing.request);
+                let growing = match placing.then {
+                    Continuation::Grow { .. } => true,
+                    _ => false,
+                };
+                // A request that copies into the set gives its copies up, and with them what they
+                // read and write; a task that would write them never starts. A request asked for
+                // several sets responds once, at its first set short.
+                let mut answered = growing;
+                if !growing {
+                    if let Some(copies) = self.copies_remove(task) {
+                        answered = true;
+                        let mut rest = copies;
+                        while rest.len() > 0
+                            invariant
+                                self.inv(),
+                                keeps_outputs(*old(self), *self),
+                                self.now == old(self).now,
+                                self.regions@.len() == old(self).regions@.len(),
+                            decreases rest@.len(),
+                        {
+                            let copy = rest.remove(0);
+                            self.drop_copy(client, copy);
+                        }
+                    }
+                    if self.imports_remove(task).is_some() {
+                        let _ = self.responses_remove(task);
+                        if let Some(oidx) = self.owners_find(client, placing.owner) {
+                            self.owner_set_moving(oidx, false);
+                        }
+                    }
+                }
+                let mut k: usize = 0;
+                while k < placing.blocks.len()
+                    invariant
+                        self.inv(),
+                        keeps_outputs(*old(self), *self),
+                        self.now == old(self).now,
+                        self.regions@.len() == old(self).regions@.len(),
+                        0 <= k <= placing.blocks@.len(),
+                    decreases placing.blocks@.len() - k,
+                {
+                    let (bid, class, position, _) = placing.blocks[k];
+                    if growing {
+                        self.unlist(client, placing.owner, class, position, bid);
+                    }
+                    self.reclaim(bid);
+                    k = k + 1;
+                }
+                if answered {
+                    self.complete(placing.queue, placing.request, Completion::Shortage { owner: Some(placing.owner) });
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    /// Takes private block `bid` out of the owner's table at `(class, position)`, where it still
+    /// is, and drops the table's reference to it.
+    fn unlist(&mut self, client: ClientId, owner: OwnerId, class: u8, position: u32, bid: BlockId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let oidx = match self.owners_find(client, owner) {
+            Some(i) => i,
+            None => return,
+        };
+        let listed = if (class as usize) < self.owners.val_at(oidx).tables.len() {
+            match table_get(&self.owners.val_at(oidx).tables[class as usize], position) {
+                Some(Held::Private(b)) => b == bid,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !listed {
+            return;
+        }
+        let mut found = super::Owner { group: GroupId(0), slot: 0, tables: Vec::new(), moving: false };
+        self.owners.swap_val(oidx, &mut found);
+        let _ = table_remove(&mut found.tables[class as usize], position);
+        self.owners.swap_val(oidx, &mut found);
+        self.disown_block(bid);
+        self.reclaim(bid);
+    }
+
+    /// The context classes of session `client` with the arena region of group `group` each:
+    /// `None` when a context class has no single region on the group, or its region is not an
+    /// arena of the queue pair's ledger.
+    fn shapes(&self, queue: QueueId, group: GroupId) -> (res: Option<Vec<Shape>>)
+        requires
+            self.inv(),
+    {
+        let client = queue.0;
+        let lidx = self.ledger_find(queue)?;
+        let cidx = self.classes_find(client)?;
+        let classes = &self.classes.val_at(cidx).0;
+        let mut out: Vec<Shape> = Vec::new();
+        let mut c: usize = 0;
+        while c < classes.len() && c < 256
+            invariant
+                self.inv(),
+                0 <= c,
+                lidx < self.ledgers.keys_spec().len(),
+            decreases classes@.len() - c,
+        {
+            if let Some(context) = classes[c].context {
+                let region = match self.region(client, group, c as u8) {
+                    Ok(r) => r,
+                    Err(_) => return None,
+                };
+                if !self.ledgers.val_at(lidx).holds_arena(region as u32) || classes[c].pages.len() == 0 {
+                    return None;
+                }
+                out.push(Shape { class: c as u8, context, pages: copy_shapes(&classes[c].pages), region });
+            }
+            c = c + 1;
+        }
+        Some(out)
+    }
+
+    /// `Grow`: the step of `group` whose batch `stamp` writes the pages its items need. Every
+    /// item's owner must be attached to the group and settled, and need no more bytes than its
+    /// arena holds; then each item becomes one page set of the blocks its owner does not hold up
+    /// to its positions (an appended context's blocks past the last it holds, an overwritten
+    /// context's one block), asked of the queue pair's ledger in item order, each placed whole or
+    /// not at all. An item that needs no block is placed at once.
+    pub(crate) fn grow(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        group: GroupId,
+        stamp: u64,
+        items: &[(OwnerId, u32)],
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        if self.groups_find(client, group).is_none() {
+            return Err(Cause::Group);
+        }
+        let shapes = match self.shapes(queue, group) {
+            Some(s) => s,
+            None => return Err(Cause::Class),
+        };
+        // Every item is checked before anything changes.
+        let mut v: usize = 0;
+        while v < items.len()
+            invariant
+                self.inv(),
+                0 <= v <= items@.len(),
+            decreases items@.len() - v,
+        {
+            let (owner, through) = items[v];
+            let oidx = match self.settled(client, owner) {
+                Ok(i) => i,
+                Err(cause) => return Err(cause),
+            };
+            if self.owners.val_at(oidx).group != group {
+                return Err(Cause::Group);
+            }
+            let mut s: usize = 0;
+            while s < shapes.len()
+                invariant
+                    self.inv(),
+                    0 <= s <= shapes@.len(),
+                    oidx < self.owners.keys_spec().len(),
+                decreases shapes@.len() - s,
+            {
+                let shape = &shapes[s];
+                let (held, need) = if (shape.class as usize) < self.owners.val_at(oidx).tables.len() {
+                    let table = &self.owners.val_at(oidx).tables[shape.class as usize];
+                    match shape.context {
+                        Context::Appended { positions } => appended(last_position(table), positions, through),
+                        Context::Overwritten => {
+                            if table_get(table, 0).is_some() { (0, 0) } else { (0, 1) }
+                        }
+                    }
+                } else {
+                    (0, 0)
+                };
+                if let Context::Appended { .. } = shape.context {
+                    let bytes = block_bytes(&shape.pages);
+                    let fits = if bytes > 0 { self.arena_bytes(shape.region) / bytes } else { u64::MAX };
+                    if need > held && need - held > fits {
+                        return Err(Cause::Size);
+                    }
+                }
+                // A position a copy writes for is not grown into (R1).
+                if need > held {
+                    if need > u32::MAX as u64
+                        || !self.free_positions(client, owner, shape.class, held as u32, (need - held) as u32)
+                    {
+                        return Err(Cause::Position);
+                    }
+                }
+                s = s + 1;
+            }
+            v = v + 1;
+        }
+
+        let mut demands: Vec<arena::Demand> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= i <= items@.len(),
+            decreases items@.len() - i,
+        {
+            let (owner, through) = items[i];
+            let set = self.next_set;
+            self.next_set = if self.next_set < usize::MAX { self.next_set + 1 } else { 0 };
+            let blocks = self.grow_item(queue, owner, group, &shapes, set, through, &mut demands);
+            if blocks.len() == 0 {
+                self.complete(queue, id, Completion::Place { owner, through, blocks: Vec::new() });
+            } else {
+                let then = Continuation::Grow { through };
+                let _ = self.placing.insert(set as u64, Placing { queue, request: id, owner, blocks, then });
+            }
+            i = i + 1;
+        }
+        if demands.len() > 0 {
+            let effects = self.ledger_take(queue, arena::Input::Step { stamp: (client, group, stamp), demands });
+            self.apply(effects);
+        }
+        Ok(None)
+    }
+
+    /// The blocks one `Grow` item makes for `owner` up to `through`, each listed private in the
+    /// owner's table and held by the placement too; their demands are appended to `demands` as
+    /// page set `set`.
+    fn grow_item(
+        &mut self,
+        queue: QueueId,
+        owner: OwnerId,
+        group: GroupId,
+        shapes: &Vec<Shape>,
+        set: usize,
+        through: u32,
+        demands: &mut Vec<arena::Demand>,
+    ) -> (blocks: Vec<(BlockId, u8, u32, u32)>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let mut blocks: Vec<(BlockId, u8, u32, u32)> = Vec::new();
+        let memory = self.memory(client, group);
+        let mut s: usize = 0;
+        while s < shapes.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= s <= shapes@.len(),
+            decreases shapes@.len() - s,
+        {
+            let shape = &shapes[s];
+            let class = shape.class;
+            let region = shape.region;
+            let pages = &shape.pages;
+            let oidx = match self.owners_find(client, owner) {
+                Some(i) => i,
+                None => return blocks,
+            };
+            let (first, end) = if (class as usize) < self.owners.val_at(oidx).tables.len() {
+                let table = &self.owners.val_at(oidx).tables[class as usize];
+                match shape.context {
+                    Context::Appended { positions } => appended(last_position(table), positions, through),
+                    Context::Overwritten => {
+                        if table_get(table, 0).is_some() { (0, 0) } else { (0, 1) }
+                    }
+                }
+            } else {
+                (0, 0)
+            };
+            let valid = Validity::In(self.lies_in(region, memory));
+            let mut position = first;
+            while position < end && position <= u32::MAX as u64
+                invariant
+                    self.inv(),
+                    keeps_outputs(*old(self), *self),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                decreases end - position,
+            {
+                let paged = Paged { ledger: queue, arena: region, set, pages: Vec::new() };
+                // The owner's table and the placement each hold the block.
+                let bid = self.alloc_paged_block(class, valid, paged);
+                if let Some(oidx) = self.owners_find(client, owner) {
+                    let mut found = super::Owner { group: GroupId(0), slot: 0, tables: Vec::new(), moving: false };
+                    self.owners.swap_val(oidx, &mut found);
+                    if (class as usize) < found.tables.len() {
+                        let _ = table_insert(&mut found.tables[class as usize], position as u32, Held::Private(bid));
+                    }
+                    self.owners.swap_val(oidx, &mut found);
+                }
+                let mut k: usize = 0;
+                while k < pages.len()
+                    invariant
+                        0 <= k <= pages@.len(),
+                    decreases pages@.len() - k,
+                {
+                    demands.push(arena::Demand {
+                        block: set,
+                        owner,
+                        context: class as u32,
+                        position: through,
+                        arena: region as u32,
+                        bytes: pages[k].0,
+                        align: pages[k].1,
+                        optional: false,
+                        copy_of: None,
+                    });
+                    k = k + 1;
+                }
+                blocks.push((bid, class, position as u32, pages.len() as u32));
+                position = position + 1;
+            }
+            s = s + 1;
+        }
+        blocks
+    }
+
+    /// The ledger that holds arena region `region`, if any.
+    pub(crate) fn arena_ledger(&self, region: u8) -> (res: Option<usize>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(idx) => idx < self.ledgers.keys_spec().len(),
+                None => true,
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.ledgers.len()
+            invariant
+                self.inv(),
+                0 <= i,
+            decreases self.ledgers.keys_spec().len() - i,
+        {
+            if self.ledgers.val_at(i).holds_arena(region as u32) {
+                return Some(i);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
+    /// It grows as far as its memory space's quota holds; an arena of a ledger shrinks only once
+    /// no page reaches past the new end, any other region gives up its free units past it. The
+    /// response states the bytes it takes now. Only the queue pair whose ledger holds an arena
+    /// resizes it.
+    pub(crate) fn resize(&mut self, queue: QueueId, arena: u32, bytes: u64) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        if arena > 255 || (arena as usize) >= self.regions.len() {
+            return Err(Cause::Class);
+        }
+        let region = arena as u8;
+        let part = self.regions[region as usize].part_bytes;
+        if part == 0 || bytes % part != 0 || bytes / part > u32::MAX as u64 {
+            return Err(Cause::Size);
+        }
+        let wanted = (bytes / part) as u32;
+        let owner = self.arena_ledger(region);
+        if let Some(lidx) = owner {
+            if *self.ledgers.key_at(lidx) != queue {
+                return Err(Cause::Class);
+            }
+        }
+        let now = self.regions[region as usize].units();
+        if wanted > now {
+            let _ = self.grow_region_from_quota(region, wanted - now);
+            if owner.is_some() {
+                let grown = self.arena_bytes(region);
+                let effects = self.ledger_take(queue, arena::Input::Resize { arena, bytes: grown });
+                self.apply(effects);
+            }
+        } else if wanted < now {
+            let end = self.regions[region as usize].tail_of(wanted);
+            match owner {
+                Some(_) => {
+                    let effects = self.ledger_take(queue, arena::Input::Resize { arena, bytes });
+                    self.apply(effects);
+                    let taken = match self.ledger_find(queue) {
+                        Some(lidx) => self.ledgers.val_at(lidx).arena_bytes(arena),
+                        None => None,
+                    };
+                    if taken == Some(bytes) {
+                        self.shrink_region_to_quota(region, end);
+                    }
+                }
+                None => self.shrink_region_to_quota(region, end),
+            }
+        }
+        Ok(Some(Completion::Resized { bytes: self.arena_bytes(region) }))
+    }
+
+    /// New paged blocks of context class `class` for request `request` of queue pair `queue`,
+    /// for `owner` of group `group`: one for each entry of `sources`, each page copying the place
+    /// its entry names (none when the bytes come from elsewhere), asked of the queue pair's ledger
+    /// as one page set placed whole or not at all, whose placement completes the request as `then`
+    /// states. Each block is held by the caller and by the placement. `None`, with nothing asked,
+    /// when the class has no arena on the group; otherwise the blocks, and the effects of the
+    /// ledger's outputs for the caller to carry out once it holds them.
+    pub(crate) fn alloc_pages(
+        &mut self,
+        queue: QueueId,
+        request: RequestId,
+        (owner, group, class, at): (OwnerId, GroupId, u8, u32),
+        sources: &Vec<Option<Vec<Page>>>,
+        then: Continuation,
+    ) -> (res: Option<(Vec<BlockId>, Vec<Effect>)>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let shapes = match self.shapes(queue, group) {
+            Some(s) => s,
+            None => return None,
+        };
+        let mut found: Option<usize> = None;
+        let mut s: usize = 0;
+        while s < shapes.len()
+            invariant
+                0 <= s <= shapes@.len(),
+                match found {
+                    Some(f) => f < shapes@.len(),
+                    None => true,
+                },
+            decreases shapes@.len() - s,
+        {
+            if shapes[s].class == class {
+                found = Some(s);
+            }
+            s = s + 1;
+        }
+        let shape = match found {
+            Some(s) => &shapes[s],
+            None => return None,
+        };
+        let set = self.next_set;
+        self.next_set = if self.next_set < usize::MAX { self.next_set + 1 } else { 0 };
+        let valid = Validity::In(self.lies_in(shape.region, self.memory(client, group)));
+        let mut blocks: Vec<BlockId> = Vec::new();
+        let mut listed: Vec<(BlockId, u8, u32, u32)> = Vec::new();
+        let mut demands: Vec<arena::Demand> = Vec::new();
+        let mut b: usize = 0;
+        while b < sources.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= b <= sources@.len(),
+            decreases sources@.len() - b,
+        {
+            let paged = Paged { ledger: queue, arena: shape.region, set, pages: Vec::new() };
+            let bid = self.alloc_paged_block(class, valid, paged);
+            // The caller holds the block with no ownership of its own: a copy's write.
+            self.disown_block(bid);
+            let mut k: usize = 0;
+            while k < shape.pages.len()
+                invariant
+                    0 <= k <= shape.pages@.len(),
+                    b < sources@.len(),
+                decreases shape.pages@.len() - k,
+            {
+                let copy_of = match &sources[b] {
+                    Some(places) if k < places.len() => Some(Location::Page(places[k])),
+                    _ => None,
+                };
+                demands.push(arena::Demand {
+                    block: set,
+                    owner,
+                    context: class as u32,
+                    position: at,
+                    arena: shape.region as u32,
+                    bytes: shape.pages[k].0,
+                    align: shape.pages[k].1,
+                    optional: false,
+                    copy_of,
+                });
+                k = k + 1;
+            }
+            blocks.push(bid);
+            listed.push((bid, class, at, shape.pages.len() as u32));
+            b = b + 1;
+        }
+        let _ = self.placing.insert(set as u64, Placing { queue, request, owner, blocks: listed, then });
+        let effects = self.ledger_take(queue, arena::Input::Step { stamp: (client, group, 0), demands });
+        Some((blocks, effects))
+    }
+
+    /// Whether class `class` of session `client` holds its blocks as pages: a class of a context
+    /// the model declares.
+    pub(crate) fn paged_class(&self, client: ClientId, class: u8) -> bool
+        requires
+            self.inv(),
+    {
+        match self.class(client, class) {
+            Ok(c) => c.context.is_some(),
+            Err(_) => false,
+        }
+    }
+
+    /// Drops one reference to each block of `lists`.
+    pub(crate) fn reclaim_all(&mut self, lists: Vec<Vec<BlockId>>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut i: usize = 0;
+        while i < lists.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= i <= lists@.len(),
+            decreases lists@.len() - i,
+        {
+            let mut k: usize = 0;
+            while k < lists[i].len()
+                invariant
+                    self.inv(),
+                    keeps_outputs(*old(self), *self),
+                    self.now == old(self).now,
+                    self.regions@.len() == old(self).regions@.len(),
+                    0 <= i < lists@.len(),
+                    0 <= k <= lists@[i as int]@.len(),
+                decreases lists@[i as int]@.len() - k,
+            {
+                self.reclaim(lists[i][k]);
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+    }
+
+    /// The places of the pages of a block of context class `class` of session `client`, one
+    /// after another in the one place `places` names (a host copy holds a block's pages in their
+    /// order): `None` unless `places` is one place that holds them all.
+    pub(crate) fn split_place(&self, places: &Vec<Page>, client: ClientId, class: u8) -> Option<Vec<Page>>
+        requires
+            self.inv(),
+    {
+        if places.len() != 1 {
+            return None;
+        }
+        let whole = places[0];
+        let found = match self.class(client, class) {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        let mut out: Vec<Page> = Vec::with_capacity(found.pages.len());
+        let mut used: u64 = 0;
+        let mut i: usize = 0;
+        while i < found.pages.len()
+            invariant
+                0 <= i <= found.pages@.len(),
+                used <= whole.bytes,
+            decreases found.pages@.len() - i,
+        {
+            let bytes = found.pages[i].0;
+            if bytes > whole.bytes - used || whole.offset > u64::MAX - used {
+                return None;
+            }
+            out.push(Page { arena: whole.arena, offset: whole.offset + used, bytes });
+            used = used + bytes;
+            i = i + 1;
+        }
+        Some(out)
+    }
+
+    /// The end of an allocator's question or of a move, made by consuming its token: given to
+    /// the ledger of the queue pair whose allocator was asked.
+    pub fn answered(&mut self, answer: Answer)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let effects = self.ledger_take(answer.owner, answer.input);
+        self.apply(effects);
+        if answer.vacated.len() > 0 {
+            let mut freed: Vec<Output> = Vec::new();
+            freed.push(Output::Freed { queue: answer.owner, pages: answer.vacated });
+            self.ask(freed);
+        }
+        self.settle();
+    }
+
+    /// `Instance`: a new allocator instance answers the queue pair from now on.
+    pub(crate) fn instance(&mut self, queue: QueueId) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        if self.ledger_find(queue).is_none() {
+            return Err(Cause::Group);
+        }
+        let effects = self.ledger_take(queue, arena::Input::Instance);
+        self.apply(effects);
+        Ok(Some(Completion::Done))
+    }
+
+    /// Gives up the pages of paged block `block` to its ledger: its last reference is gone, and
+    /// every step that may read it ended (the pool waited for their stamps), so its bytes are
+    /// due at the ledger's next `Advance`.
+    pub(crate) fn release_pages(&mut self, paged: Option<Paged>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        if let Some(paged) = paged {
+            let mut pages: Vec<Page> = Vec::new();
+            let mut i: usize = 0;
+            while i < paged.pages.len()
+                invariant
+                    self.inv(),
+                    keeps_outputs(*old(self), *self),
+                    self.now == old(self).now,
+                    self.regions@ == old(self).regions@,
+                    self.groups == old(self).groups,
+                    self.blocks@ == old(self).blocks@,
+                    0 <= i <= paged.pages@.len(),
+                decreases paged.pages@.len() - i,
+            {
+                if let Location::Page(p) = paged.pages[i] {
+                    pages.push(p);
+                    let _ = self.places.remove(&(p.arena, p.offset));
+                }
+                i = i + 1;
+            }
+            if pages.len() > 0 {
+                // A release makes no placement, move end or shortage.
+                let _ = self.ledger_take(
+                    paged.ledger,
+                    arena::Input::Release { block: paged.set, pages, after: Vec::new() },
+                );
+            }
+        }
+    }
+
+    /// Gives every ledger the `completed` word of group `(client, group)`: retired bytes whose
+    /// readers it reaches return, a shortage episode waiting for them asks again, and a ledger
+    /// with no question open asks for the moves its allocator wants on its own.
+    pub(crate) fn advance_ledgers(&mut self, client: ClientId, group: GroupId, completed: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut queues: Vec<QueueId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.ledgers.len()
+            invariant
+                self.inv(),
+                0 <= i,
+            decreases self.ledgers.keys_spec().len() - i,
+        {
+            queues.push(*self.ledgers.key_at(i));
+            i = i + 1;
+        }
+        let mut k: usize = 0;
+        while k < queues.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= k <= queues@.len(),
+            decreases queues@.len() - k,
+        {
+            let effects = self.ledger_take(queues[k], arena::Input::Advance { client, group, completed });
+            self.apply(effects);
+            k = k + 1;
+        }
+        self.retire_ledgers(None);
+    }
+
+    /// The ledgers that leave: of a closed session, or of `client` as its session closes, each
+    /// once it holds nothing. A closed session's ledger outlives it while blocks of its arenas
+    /// are held (cached or pinned by other sessions), so that their release still returns their
+    /// bytes; its frees go to no allocator.
+    pub(crate) fn retire_ledgers(&mut self, client: Option<ClientId>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut queues: Vec<QueueId> = Vec::new();
+        let mut q: usize = 0;
+        while q < self.ledgers.len()
+            invariant
+                self.inv(),
+                0 <= q,
+            decreases self.ledgers.keys_spec().len() - q,
+        {
+            let queue = *self.ledgers.key_at(q);
+            let closed = match client {
+                Some(c) => queue.0 == c,
+                None => self.sessions_find(queue.0).is_none(),
+            };
+            if closed && self.ledgers.val_at(q).holds_nothing() {
+                queues.push(queue);
+            }
+            q = q + 1;
+        }
+        let mut r: usize = 0;
+        while r < queues.len()
+            invariant
+                self.inv(),
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= r <= queues@.len(),
+            decreases queues@.len() - r,
+        {
+            let _ = self.ledgers.remove(&queues[r]);
+            r = r + 1;
+        }
+    }
+}
+
+} // verus!
+
+impl Allocate {
+    /// The queue pair whose allocator is asked.
+    pub fn owner(&self) -> QueueId {
+        self.0.owner()
+    }
+
+    /// The question's number, which the allocator's answer names.
+    pub fn id(&self) -> u64 {
+        self.0.id()
+    }
+
+    /// The pages asked, in order.
+    pub fn demands(&self) -> &[arena::Demand] {
+        self.0.demands()
+    }
+
+    /// Every place the queue pair's arenas hold, for an allocator instance that answers its first
+    /// question.
+    pub fn held(&self) -> Option<&[Page]> {
+        self.0.held()
+    }
+
+    /// The question as its queue-pair completion states it.
+    pub fn stated(&self) -> Completion {
+        Completion::Ask {
+            question: self.id(),
+            migrate: false,
+            demands: self.demands().iter().map(arena::Demand::stated).collect(),
+            held: self.held().map(<[Page]>::to_vec),
+        }
+    }
+
+    /// The allocator's offsets for the demands, in order: answering consumes the question.
+    pub fn answer(self, offsets: Vec<Option<u64>>) -> super::Input {
+        let owner = self.owner();
+        super::Input::Answer(Answer {
+            owner,
+            input: self.0.answer(offsets),
+            vacated: Vec::new(),
+        })
+    }
+}
+
+impl Migrate {
+    /// The queue pair whose allocator is asked.
+    pub fn owner(&self) -> QueueId {
+        self.0.owner()
+    }
+
+    /// The question's number, which the allocator's answer names.
+    pub fn id(&self) -> u64 {
+        self.0.id()
+    }
+
+    /// The pages `allocate` left without room; none when the allocator is asked at a step's end.
+    pub fn unplaced(&self) -> &[arena::Demand] {
+        self.0.unplaced()
+    }
+
+    /// The question as its queue-pair completion states it.
+    pub fn stated(&self) -> Completion {
+        Completion::Ask {
+            question: self.id(),
+            migrate: true,
+            demands: self.unplaced().iter().map(arena::Demand::stated).collect(),
+            held: None,
+        }
+    }
+
+    /// The allocator's moves, in the order it wants them carried out: answering consumes the
+    /// question. The moves are composed before the ledger checks them ([`composed`]).
+    pub fn answer(self, moves: Vec<(Page, Location)>) -> super::Input {
+        let owner = self.owner();
+        let (copies, vacated) = composed(moves);
+        super::Input::Answer(Answer {
+            owner,
+            input: self.0.answer(copies),
+            vacated,
+        })
+    }
+}
+
+/// The moves of one answer as copies, and the places they vacate on the way: a move of a page
+/// that an earlier move of the answer brings to its place continues that move, so the page is
+/// copied once, from its first place to its last, and a page brought back to its first place is
+/// not copied. The allocator states its moves in the order it wants them carried out, each from
+/// where the moves before it left the page; the ledger moves a page in flight no further, so a
+/// later move of a page that is still arriving at its place becomes part of the move that brings
+/// it there. The places the page passes through are never written: the allocator, which takes
+/// back the source of every move it named, takes them back at once.
+fn composed(moves: Vec<(Page, Location)>) -> (Vec<(Page, Location)>, Vec<Page>) {
+    // The moves so far, in order, and the index of the move that brings a page to each place.
+    let mut copies: Vec<Option<(Page, Location)>> = Vec::with_capacity(moves.len());
+    let mut vacated: Vec<Page> = Vec::new();
+    let mut arriving: std::collections::BTreeMap<(u32, u64, u64), usize> = std::collections::BTreeMap::new();
+    for (page, to) in moves {
+        let at = (page.arena, page.offset, page.bytes);
+        // A place arriving names the move that is still bringing its page there.
+        match arriving.remove(&at).and_then(|index| copies[index].map(|(first, _)| (index, first))) {
+            Some((index, first)) => {
+                vacated.push(page);
+                if to == Location::Page(first) {
+                    copies[index] = None;
+                } else {
+                    copies[index] = Some((first, to));
+                    if let Location::Page(last) = to {
+                        arriving.insert((last.arena, last.offset, last.bytes), index);
+                    }
+                }
+            }
+            None => {
+                if let Location::Page(last) = to {
+                    arriving.insert((last.arena, last.offset, last.bytes), copies.len());
+                }
+                copies.push(Some((page, to)));
+            }
+        }
+    }
+    (copies.into_iter().flatten().collect(), vacated)
+}
+
+impl Move {
+    /// The queue pair whose allocator named the move.
+    pub fn owner(&self) -> QueueId {
+        self.owner
+    }
+
+    /// The move's number, which its end names.
+    pub fn id(&self) -> u64 {
+        self.inner.id()
+    }
+
+    /// The page that moves.
+    pub fn page(&self) -> Page {
+        self.inner.page()
+    }
+
+    /// Where it goes.
+    pub fn to(&self) -> Location {
+        self.inner.to()
+    }
+
+    /// The batches of the owner's session stated to write the page when the move was accepted:
+    /// the copy starts after them.
+    pub fn after(&self) -> Stamps {
+        self.inner
+            .after()
+            .iter()
+            .filter(|stamp| stamp.0 == self.owner.0)
+            .map(|stamp| (stamp.1, stamp.2))
+            .collect()
+    }
+
+    /// The move as its queue-pair completion states it.
+    pub fn stated(&self) -> Completion {
+        Completion::Move {
+            id: self.id(),
+            page: self.page(),
+            to: self.to(),
+            after: self.after(),
+        }
+    }
+
+    /// The move ended, `ok` when it was carried out, with `after` the stamps of the last batches
+    /// of the owner's session launched with the page's old place: reporting consumes the move.
+    pub fn finished(self, ok: bool, after: Stamps) -> super::Input {
+        let owner = self.owner;
+        let after = after
+            .into_iter()
+            .map(|(group, sequence)| (owner.0, group, sequence))
+            .collect();
+        super::Input::Answer(Answer {
+            owner,
+            input: self.inner.finished(ok, after),
+            vacated: Vec::new(),
+        })
+    }
+}

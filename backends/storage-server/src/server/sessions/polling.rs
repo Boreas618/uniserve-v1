@@ -37,9 +37,7 @@
 //! pool the host's monotonic clock; write the completions, a completion
 //! that finds no room staying pending in order (the scheduler keeps room for
 //! everything outstanding, so that is the engine's fault and never a reason
-//! to wait); write each region's three capacity words for each queue pair
-//! when they changed, ringing the scheduler's doorbell if it waits for them;
-//! and send the tasks to start and to stop. A completion
+//! to wait); and send the tasks to start and to stop. A completion
 //! longer than a ring holds is responded to with `Refused { cause: Request }`: only a
 //! `List` of a cache too large for the ring comes to that, and it changed
 //! nothing. A queue pair whose indices the engine broke is served no more.
@@ -165,10 +163,6 @@ pub(super) struct Copy {
     /// The memories it writes into.
     pub(super) to: Memories,
 }
-
-/// The three capacity words of a region for a queue pair: `available`,
-/// `retiring`, `evictable` ([`BufferPool::capacity`]).
-type Capacity = (u32, u32, u32);
 
 /// What sends the main loop notices and wakes it: the buffer pool's
 /// thread, and the helpers that talk to other hosts for its tasks.
@@ -372,9 +366,6 @@ struct Queue {
     /// Per group of the scheduler, its id, the register of its `completed`
     /// word and the value last read there.
     completed: Vec<(GroupId, usize, u64)>,
-    /// Per region the scheduler uses, its number, the register of its first
-    /// capacity word and the words last written there.
-    capacity: Vec<(u8, usize, Option<Capacity>)>,
     /// Completions that found no room, as records, in order.
     pending: VecDeque<Vec<u8>>,
     /// The engine broke the ring's indices: the queue is served no more.
@@ -395,7 +386,6 @@ struct Handoff<P> {
 struct QueueHandoff {
     queue: QueueId,
     completed: Vec<(GroupId, u64)>,
-    capacity: Vec<(u8, u64)>,
     pending: Vec<Vec<u8>>,
     broken: bool,
 }
@@ -629,31 +619,8 @@ impl Deployment {
         for (queue, served) in &mut self.queues {
             served.flush(deployment, *queue);
         }
-        if self.dirty {
-            self.dirty = false;
-            for (queue, served) in &mut self.queues {
-                let mut written = false;
-                for (region, register, last) in &mut served.capacity {
-                    let words = self.pool.capacity(*queue, *region);
-                    if *last != Some(words) {
-                        let (available, retiring, evictable) = words;
-                        for (offset, word) in
-                            [available, retiring, evictable].into_iter().enumerate()
-                        {
-                            let register = served.pair.register(*register + offset);
-                            register.store(u64::from(word), Ordering::Release);
-                        }
-                        *last = Some(words);
-                        written = true;
-                    }
-                }
-                // A scheduler asleep while a request waits for units wakes to
-                // read them.
-                if written {
-                    served.pair.notify_registers();
-                }
-            }
-        }
+        // The pool keeps no capacity words: what changed reaches the schedulers as completions.
+        self.dirty = false;
 
         let mut notices = Vec::new();
         while let Some(span) = self.pool.next_span() {
@@ -693,9 +660,13 @@ impl Deployment {
                 work,
             });
         }
-        let named = |runs: Vec<storage::runtime::Run>| -> Vec<NamedRun> {
-            runs.into_iter()
-                .map(|(region, first, count)| (pool.region_name(region).to_owned(), first, count))
+        let named = |places: Vec<storage::runtime::Page>| -> Vec<NamedRun> {
+            places
+                .into_iter()
+                .map(|place| {
+                    let (region, first, count) = pool.units_of(place);
+                    (region.to_owned(), first, count)
+                })
                 .collect()
         };
         // The memories and the host parts of a validity; none for a slot row, whose units exist
@@ -951,9 +922,7 @@ impl Pools {
     /// ([`BufferPool::admit`]), one of the sessions its epoch may have
     /// (an engine and its standby each open one), and a queue pair per
     /// scheduler, whose registers hold the `completed` word of each of its
-    /// groups, in the order the scheduler lists them, then the three
-    /// capacity words of each region its groups and its classes name, by the
-    /// region's number. Returns the session's number in the pool, the
+    /// groups, in the order the scheduler lists them. Returns the session's number in the pool, the
     /// response and the queue pairs' descriptors ([`QueueDescriptors`]), in
     /// order.
     ///
@@ -980,34 +949,13 @@ impl Pools {
         hosted.next += 1;
         hosted.dirty = true;
 
-        // The regions every scheduler uses: its groups' and every class's host region.
-        let number = |index: u8| regions.get(usize::from(index)).map(|(number, _)| *number);
-        let hosts: BTreeSet<u8> = open
-            .classes
-            .iter()
-            .filter_map(|class| class.host.and_then(|(region, _)| number(region)))
-            .collect();
         let mut registers = Vec::with_capacity(open.schedulers.len());
         let mut descriptors = Vec::with_capacity(open.schedulers.len() * QueueDescriptors::COUNT);
         let mut queues = Vec::with_capacity(open.schedulers.len());
         for (index, groups) in open.schedulers.iter().enumerate() {
-            let mut used = hosts.clone();
-            for group in open
-                .groups
-                .iter()
-                .filter(|group| groups.contains(&group.id))
-            {
-                let named = group.regions.iter().flatten().chain([&group.slots]);
-                used.extend(named.filter_map(|region| number(*region)));
-            }
             let completed: Vec<u32> = (0..groups.len() as u32).collect();
-            let capacity: Vec<(u8, u32)> = used
-                .iter()
-                .enumerate()
-                .map(|(order, region)| (*region, groups.len() as u32 + 3 * order as u32))
-                .collect();
             let made =
-                QueuePair::create(RING_BYTES, groups.len() + 3 * used.len()).and_then(|pair| {
+                QueuePair::create(RING_BYTES, groups.len()).and_then(|pair| {
                     let descriptors = pair.duplicate()?;
                     Ok((pair, descriptors))
                 });
@@ -1030,18 +978,11 @@ impl Pools {
                         .zip(&completed)
                         .map(|(group, register)| (*group, *register as usize, 0))
                         .collect(),
-                    capacity: capacity
-                        .iter()
-                        .map(|(region, register)| (*region, *register as usize, None))
-                        .collect(),
                     pending: VecDeque::new(),
                     broken: false,
                 },
             ));
-            registers.push(Registers {
-                completed,
-                capacity,
-            });
+            registers.push(Registers { completed });
         }
         hosted.queues.extend(queues);
         let segments = regions
@@ -1308,11 +1249,6 @@ impl Pools {
                         .iter()
                         .map(|(group, register, _)| (*group, *register as u64))
                         .collect(),
-                    capacity: served
-                        .capacity
-                        .iter()
-                        .map(|(region, register, _)| (*region, *register as u64))
-                        .collect(),
                     pending: served.pending.iter().cloned().collect(),
                     broken: served.broken,
                 });
@@ -1378,11 +1314,6 @@ impl Pools {
                             .completed
                             .into_iter()
                             .map(|(group, register)| (group, register as usize, 0))
-                            .collect(),
-                        capacity: queue
-                            .capacity
-                            .into_iter()
-                            .map(|(region, register)| (region, register as usize, None))
                             .collect(),
                         pending: queue.pending.into(),
                         broken: queue.broken,

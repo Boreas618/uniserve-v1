@@ -20,14 +20,15 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use crate::storage::spec_encode_completion;
 use crate::storage::{
-    Class, Completion, GroupId, Lender, Medium, OwnerId, RequestId, Segment, Segments,
-    TransportCode,
+    Class, Completion, Context, GroupId, Lender, Location, Medium, OwnerId, RequestId, Segment,
+    Segments, TransportCode,
 };
 
 #[cfg(verus_keep_ghost)]
 use super::blocks_disjoint;
 use super::lends::Import;
 use super::machine::{Output, SpanEvent};
+use super::pages::Paged;
 use super::region::{Region, Run, runs_overlap};
 use super::util::{Queue, clone_vec_vec_u8, push_u64};
 #[cfg(verus_keep_ghost)]
@@ -69,7 +70,8 @@ pub enum ImageMedium {
     Remote,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageClass {
@@ -77,6 +79,23 @@ pub struct ImageClass {
     pub host: Option<(u8, u32)>,
     pub tensors: [u8; 32],
     pub encoding: [u8; 32],
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub context: Option<Context>,
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub pages: Vec<(u64, u64)>,
+}
+
+/// Where a paged block's pages lie: the queue pair of its ledger, its arena region, its page
+/// set, and its pages.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct ImagePaged {
+    pub ledger: QueueId,
+    pub arena: u8,
+    pub set: u64,
+    pub pages: Vec<Location>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,7 +142,6 @@ pub struct ImageRegion {
     pub units: u32,
     pub span: (u32, u32),
     pub returned: Vec<u32>,
-    pub orders: Vec<(QueueId, Vec<ImageKey>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,12 +158,15 @@ pub enum ImageValidity {
     In(ImageMemories),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct ImageBlock {
     pub class: Option<u8>,
     pub runs: Vec<ImageRun>,
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub paged: Option<ImagePaged>,
     pub valid: ImageValidity,
 }
 
@@ -313,7 +334,6 @@ pub struct ImageImport {
     pub lender: ImageLender,
     pub push: bool,
     pub transport: ImageTransportCode,
-    pub evicted: Vec<ImageKey>,
 }
 
 /// Complete portable snapshot of a [`BufferPool`]. Maps keyed by more than a number are lists of
@@ -355,8 +375,7 @@ pub struct PoolImage {
 // The state an image states, and the state of a pool
 // -------------------------------------------------------------------------
 
-/// What a region is, without the counts the pool derives from its holders (`free_units`,
-/// `evictable`, `retiring`, and the units of each installed order).
+/// What a region is, without the count the pool derives from its runs (`free_units`).
 pub ghost struct RegionState {
     pub id: u8,
     pub name: Seq<char>,
@@ -371,14 +390,14 @@ pub ghost struct RegionState {
     pub units: u32,
     pub span: (u32, u32),
     pub returned: Seq<u32>,
-    pub orders: Seq<(QueueId, Seq<Key>)>,
 }
 
 /// What a block is, without the counts the pool derives from its holders (`cached`, `owned`,
-/// `counted`, `refs`).
+/// `refs`).
 pub ghost struct BlockState {
     pub class: Option<u8>,
     pub runs: Seq<ImageRun>,
+    pub paged: Option<(QueueId, u8, usize, Seq<Location>)>,
     pub valid: Validity,
 }
 
@@ -458,7 +477,6 @@ pub ghost struct ImportState {
     pub lender: OwnerId,
     pub push: bool,
     pub transport: TransportCode,
-    pub evicted: Seq<Key>,
 }
 
 /// The state of a pool: its tables, regions, blocks, queues and words, without the counts the
@@ -467,7 +485,7 @@ pub ghost struct ImportState {
 /// It is the abstraction a restart in place hands over: an image states it
 /// ([`PoolImage::state`]) and [`BufferPool::from_image`] restores it.
 pub ghost struct PoolState {
-    pub classes: Map<ClientId, (Seq<Class>, u8)>,
+    pub classes: Map<ClientId, (Seq<ClassState>, u8)>,
     pub regions: Seq<RegionState>,
     pub spaces: Seq<Seq<char>>,
     pub memories: Seq<(Seq<char>, Option<u32>)>,
@@ -479,7 +497,6 @@ pub ghost struct PoolState {
     pub groups: Map<(ClientId, GroupId), GroupState>,
     pub copies: Map<(QueueId, RequestId), Seq<CopyState>>,
     pub responses: Map<(QueueId, RequestId), Seq<Key>>,
-    pub evictions: Map<(QueueId, RequestId), Seq<Key>>,
     pub sessions: Map<ClientId, u64>,
     pub trial: Map<u64, bool>,
     pub numbers: Map<QueueId, (u64, u64)>,
@@ -540,8 +557,43 @@ pub open(crate) spec fn validity_of(v: ImageValidity) -> Validity {
     }
 }
 
-pub open(crate) spec fn class_of(c: ImageClass) -> Class {
-    Class { units: c.units, host: c.host, tensors: c.tensors, encoding: c.encoding }
+/// A class as the state an image states it: its page shapes as a sequence.
+pub ghost struct ClassState {
+    pub units: u32,
+    pub host: Option<(u8, u32)>,
+    pub tensors: [u8; 32],
+    pub encoding: [u8; 32],
+    pub context: Option<Context>,
+    pub pages: Seq<(u64, u64)>,
+}
+
+pub open(crate) spec fn class_of(c: ImageClass) -> ClassState {
+    ClassState {
+        units: c.units,
+        host: c.host,
+        tensors: c.tensors,
+        encoding: c.encoding,
+        context: c.context,
+        pages: c.pages@,
+    }
+}
+
+pub open(crate) spec fn class_state(c: Class) -> ClassState {
+    ClassState {
+        units: c.units,
+        host: c.host,
+        tensors: c.tensors,
+        encoding: c.encoding,
+        context: c.context,
+        pages: c.pages@,
+    }
+}
+
+pub open(crate) spec fn paged_of(p: Option<ImagePaged>) -> Option<(QueueId, u8, usize, Seq<Location>)> {
+    match p {
+        Some(q) => Some((q.ledger, q.arena, q.set as usize, q.pages@)),
+        None => None,
+    }
 }
 
 pub open(crate) spec fn held_of(h: ImageHeld) -> (bool, usize) {
@@ -579,14 +631,13 @@ impl ImageRegion {
             units: self.units,
             span: self.span,
             returned: self.returned@,
-            orders: self.orders@.map_values(|o: (QueueId, Vec<ImageKey>)| (o.0, keys_of(o.1@))),
         }
     }
 }
 
 impl ImageBlock {
     pub open(crate) spec fn state(&self) -> BlockState {
-        BlockState { class: self.class, runs: self.runs@, valid: validity_of(self.valid) }
+        BlockState { class: self.class, runs: self.runs@, paged: paged_of(self.paged), valid: validity_of(self.valid) }
     }
 }
 
@@ -703,7 +754,6 @@ impl ImageImport {
             lender: OwnerId(self.lender.owner),
             push: self.push,
             transport: TransportCode(self.transport.0),
-            evicted: keys_of(self.evicted@),
         }
     }
 }
@@ -711,7 +761,7 @@ impl ImageImport {
 /// The tables, sequences and words an image states, each in the terms of [`PoolState`]: a
 /// table as its list of pairs in the image's order.
 impl PoolImage {
-    pub open(crate) spec fn classes_pairs(&self) -> Seq<(ClientId, (Seq<Class>, u8))> {
+    pub open(crate) spec fn classes_pairs(&self) -> Seq<(ClientId, (Seq<ClassState>, u8))> {
         self.classes@.map_values(
             |c: (ClientId, Vec<ImageClass>, u8)| (c.0, (c.1@.map_values(|k: ImageClass| class_of(k)), c.2)),
         )
@@ -816,7 +866,6 @@ impl PoolImage {
             groups: pairs_map(self.groups_pairs()),
             copies: pairs_map(self.copies_pairs()),
             responses: pairs_map(self.responses_pairs()),
-            evictions: Map::empty(),
             sessions: pairs_map(self.sessions@),
             trial: pairs_map(self.trial@),
             numbers: pairs_map(self.numbers@),
@@ -866,14 +915,25 @@ impl Region {
             units: self.units,
             span: self.span,
             returned: self.returned@,
-            orders: self.orders@.map_values(|o: ((u32, u16), Vec<Key>)| (o.0, o.1@)),
         }
+    }
+}
+
+pub(crate) open spec fn paged_state(p: Option<Paged>) -> Option<(QueueId, u8, usize, Seq<Location>)> {
+    match p {
+        Some(q) => Some((q.ledger, q.arena, q.set, q.pages@)),
+        None => None,
     }
 }
 
 impl Block {
     pub(crate) open spec fn state(&self) -> BlockState {
-        BlockState { class: self.class, runs: self.runs@.map_values(|r: Run| r.state()), valid: self.valid }
+        BlockState {
+            class: self.class,
+            runs: self.runs@.map_values(|r: Run| r.state()),
+            paged: paged_state(self.paged),
+            valid: self.valid,
+        }
     }
 }
 
@@ -998,7 +1058,6 @@ impl Import {
             lender: self.lender.owner,
             push: self.push,
             transport: self.transport,
-            evicted: self.evicted@,
         }
     }
 }
@@ -1018,8 +1077,8 @@ pub(crate) open spec fn regions_state(regions: Seq<Region>) -> Seq<RegionState> 
     regions.map_values(|r: Region| r.state())
 }
 
-pub(crate) open spec fn classes_state(m: Map<ClientId, (Vec<Class>, u8)>) -> Map<ClientId, (Seq<Class>, u8)> {
-    m.map_values(|v: (Vec<Class>, u8)| (v.0@, v.1))
+pub(crate) open spec fn classes_state(m: Map<ClientId, (Vec<Class>, u8)>) -> Map<ClientId, (Seq<ClassState>, u8)> {
+    m.map_values(|v: (Vec<Class>, u8)| (v.0@.map_values(|c: Class| class_state(c)), v.1))
 }
 
 pub(crate) open spec fn cache_state(m: Map<Key, Entry>) -> Map<Key, EntryState> {
@@ -1096,7 +1155,6 @@ impl BufferPool {
             groups: groups_state(self.groups.map_view()),
             copies: copies_state(self.copies.map_view()),
             responses: keys_table_state(self.responses.map_view()),
-            evictions: keys_table_state(self.evictions.map_view()),
             sessions: self.sessions.map_view(),
             trial: self.trial.map_view(),
             numbers: self.numbers.map_view(),
@@ -1115,8 +1173,8 @@ impl BufferPool {
         }
     }
 
-    /// Two pools that differ at most in the counts derived from their holders and in
-    /// `touched` have the same state.
+    /// Two pools that differ at most in the counts derived from their holders have the same
+    /// state.
     pub open(crate) spec fn same_state_as(&self, other: &BufferPool) -> bool {
         &&& blocks_state(self.blocks@) == blocks_state(other.blocks@)
         &&& self.blocks@.len() == other.blocks@.len()
@@ -1131,7 +1189,6 @@ impl BufferPool {
         &&& self.groups == other.groups
         &&& self.copies == other.copies
         &&& self.responses == other.responses
-        &&& self.evictions == other.evictions
         &&& self.sessions == other.sessions
         &&& self.trial == other.trial
         &&& self.numbers == other.numbers
@@ -1151,8 +1208,7 @@ impl BufferPool {
 }
 
 /// Two pools that differ at most in the counts derived from their holders (a block's `cached`,
-/// `owned`, `counted` and `refs`, a region's `free_units`, `evictable`, `retiring` and the units
-/// of its installed orders) and in `touched`.
+/// `owned` and `refs`, a region's `free_units`).
 pub open(crate) spec fn same_state(a: BufferPool, b: BufferPool) -> bool {
     a.same_state_as(&b)
 }
@@ -1343,21 +1399,81 @@ fn deadline_from_image(d: ImageDeadline) -> (res: Deadline)
 
 fn classes_from_image(v: &Vec<ImageClass>) -> (res: Vec<Class>)
     ensures
-        res@ =~= v@.map_values(|k: ImageClass| class_of(k)),
+        res@.map_values(|c: Class| class_state(c)) =~= v@.map_values(|k: ImageClass| class_of(k)),
 {
     let mut out: Vec<Class> = Vec::with_capacity(v.len());
     let mut i: usize = 0;
     while i < v.len()
         invariant
             0 <= i <= v@.len(),
-            out@ =~= v@.map_values(|k: ImageClass| class_of(k)).subrange(0, i as int),
+            out@.map_values(|c: Class| class_state(c)) =~= v@.map_values(|k: ImageClass| class_of(k)).subrange(0, i as int),
         decreases v@.len() - i,
     {
-        let c = v[i];
-        out.push(Class { units: c.units, host: c.host, tensors: c.tensors, encoding: c.encoding });
+        let c = &v[i];
+        let class = Class {
+            units: c.units,
+            host: c.host,
+            tensors: c.tensors,
+            encoding: c.encoding,
+            context: c.context,
+            pages: super::util::clone_shapes(&c.pages),
+        };
+        let ghost before = out@;
+        out.push(class);
+        proof {
+            assert(out@ =~= before.push(class));
+            assert(class_state(class) == class_of(v@[i as int]));
+            assert(out@.map_values(|c: Class| class_state(c))
+                =~= before.map_values(|c: Class| class_state(c)).push(class_state(class)));
+            assert(v@.map_values(|k: ImageClass| class_of(k)).subrange(0, i as int + 1)
+                =~= v@.map_values(|k: ImageClass| class_of(k)).subrange(0, i as int).push(class_of(v@[i as int])));
+        }
         i = i + 1;
     }
+    proof {
+        assert(v@.map_values(|k: ImageClass| class_of(k)).subrange(0, v@.len() as int)
+            =~= v@.map_values(|k: ImageClass| class_of(k)));
+    }
     out
+}
+
+fn locations_from_image(v: &Vec<Location>) -> (res: Vec<Location>)
+    ensures
+        res@ == v@,
+{
+    let mut out: Vec<Location> = Vec::with_capacity(v.len());
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            out@ == v@.subrange(0, i as int),
+        decreases v@.len() - i,
+    {
+        out.push(v[i]);
+        proof {
+            assert(out@ =~= v@.subrange(0, i as int + 1));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(v@.subrange(0, v@.len() as int) =~= v@);
+    }
+    out
+}
+
+fn paged_from_image(p: &Option<ImagePaged>) -> (res: Option<Paged>)
+    ensures
+        paged_state(res) == paged_of(*p),
+{
+    match p {
+        Some(q) => Some(Paged {
+            ledger: q.ledger,
+            arena: q.arena,
+            set: q.set as usize,
+            pages: locations_from_image(&q.pages),
+        }),
+        None => None,
+    }
 }
 
 fn segments_from_image(v: &Vec<(ImageSegment, u32, u32)>) -> (res: Segments)
@@ -1407,26 +1523,6 @@ fn region_from_image(r: &ImageRegion, index: usize) -> (res: Result<Region, Stri
     }
     let free = runs_from_image(&r.free);
     let outside = runs_from_image(&r.outside);
-    let mut orders: Vec<((u32, u16), Vec<Key>)> = Vec::with_capacity(r.orders.len());
-    let mut i: usize = 0;
-    while i < r.orders.len()
-        invariant
-            0 <= i <= r.orders@.len(),
-            orders@.map_values(|o: ((u32, u16), Vec<Key>)| (o.0, o.1@)) =~= r.orders@.map_values(
-                |o: (QueueId, Vec<ImageKey>)| (o.0, keys_of(o.1@)),
-            ).subrange(0, i as int),
-        decreases r.orders@.len() - i,
-    {
-        let order = (r.orders[i].0, keys_from_image(&r.orders[i].1));
-        let ghost before = orders@;
-        orders.push(order);
-        proof {
-            assert(orders@ =~= before.push(order));
-            let image_orders = r.orders@.map_values(|o: (QueueId, Vec<ImageKey>)| (o.0, keys_of(o.1@)));
-            assert(image_orders.subrange(0, i + 1) =~= image_orders.subrange(0, i as int).push(image_orders[i as int]));
-        }
-        i = i + 1;
-    }
     let returned = r.returned.clone();
     match Region::from_image(
         r.id,
@@ -1442,13 +1538,11 @@ fn region_from_image(r: &ImageRegion, index: usize) -> (res: Result<Region, Stri
         r.units,
         r.span,
         returned,
-        orders,
     ) {
         Some(region) => {
             proof {
                 assert(region.state().free =~= r.state().free);
                 assert(region.state().outside =~= r.state().outside);
-                assert(region.state().orders =~= r.state().orders);
                 assert(region.state() == r.state());
             }
             Ok(region)
@@ -1800,7 +1894,6 @@ fn import_from_image(i: &ImageImport) -> (res: Import)
         lender: Lender { endpoint, session: i.lender.session, owner: OwnerId(i.lender.owner) },
         push: i.push,
         transport: TransportCode(i.transport.0),
-        evicted: keys_from_image(&i.evicted),
     }
 }
 
@@ -2082,7 +2175,7 @@ fn classes_table_from_image(image: &PoolImage) -> (res: DenseMap<ClientId, (Vec<
         let value = (classes, image.classes[i].2);
         let key = image.classes[i].0;
         let ghost before = map.map_view();
-        let ghost projected = (value.0@, value.1);
+        let ghost projected = (value.0@.map_values(|c: Class| class_state(c)), value.1);
         let _ = map.insert(key, value);
         proof {
             lemma_pairs_map_push(image.classes_pairs(), i as int);
@@ -2499,7 +2592,8 @@ impl BufferPool {
             decreases num_blocks - i,
         {
             let ib = &image.blocks[i];
-            let block = Block::new(ib.class, runs_from_image(&ib.runs), validity_from_image(ib.valid), 0, 1);
+            let mut block = Block::new(ib.class, runs_from_image(&ib.runs), validity_from_image(ib.valid), 0, 1);
+            block.paged = paged_from_image(&ib.paged);
             proof {
                 assert(block.state().runs =~= ib.state().runs);
             }
@@ -2680,7 +2774,6 @@ impl BufferPool {
             groups,
             copies,
             responses,
-            evictions: DenseMap::new(),
             sessions,
             trial,
             numbers,
@@ -2693,7 +2786,11 @@ impl BufferPool {
             lends,
             imports,
             borrows,
-            touched: Vec::new(),
+            ledgers: DenseMap::new(),
+            placing: DenseMap::new(),
+            places: DenseMap::new(),
+            next_set: 0,
+            asked: FifoQueue::new(),
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
             traces: DenseMap::new(),
@@ -2708,7 +2805,6 @@ impl BufferPool {
             assert(image.completions_records().subrange(0, image.completions@.len() as int) =~= image.completions_records());
             assert(image.started_tasks().subrange(0, image.started@.len() as int) =~= image.started_tasks());
             assert(image.stopped_tasks().subrange(0, image.stopped@.len() as int) =~= image.stopped_tasks());
-            assert(keys_table_state(pool.evictions.map_view()) =~= Map::empty());
             assert(pool.state() == image.state());
             assert(pool.inv());
         }
@@ -2847,11 +2943,6 @@ fn to_image_region(r: &Region) -> ImageRegion {
         units: r.units(),
         span: r.span(),
         returned: r.returned_slice().to_vec(),
-        orders: r
-            .orders_slice()
-            .iter()
-            .map(|(q, ks)| (*q, ks.iter().copied().map(to_image_key).collect()))
-            .collect(),
     }
 }
 
@@ -2886,6 +2977,12 @@ impl BufferPool {
                         count: r.count(),
                     })
                     .collect(),
+                paged: block.paged.as_ref().map(|paged| ImagePaged {
+                    ledger: paged.ledger,
+                    arena: paged.arena,
+                    set: paged.set as u64,
+                    pages: paged.pages.clone(),
+                }),
                 valid: to_image_validity(block.valid),
             });
         }
@@ -3114,6 +3211,8 @@ impl BufferPool {
                                 host: c.host,
                                 tensors: c.tensors,
                                 encoding: c.encoding,
+                                context: c.context,
+                                pages: c.pages.clone(),
                             })
                             .collect(),
                         *traj,
@@ -3194,7 +3293,6 @@ impl BufferPool {
                             },
                             push: imp.push,
                             transport: ImageTransportCode(imp.transport.0),
-                            evicted: imp.evicted.iter().copied().map(to_image_key).collect(),
                         },
                     )
                 })
