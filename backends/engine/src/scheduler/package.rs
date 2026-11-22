@@ -243,24 +243,56 @@ impl Schedule {
         })
     }
 
-    /// The schedule of `module` over `builtins`, a generation's modules, serves from the next
-    /// step on; the serving one is kept until [`Schedule::commit`] or [`Schedule::rollback`].
+    /// What a schedule of this scheduler is instantiated over ([`Preparation`]), which another
+    /// thread instantiates a schedule with while this one serves.
+    pub(crate) fn preparation(&self) -> Preparation {
+        Preparation {
+            records: self.records.clone(),
+            fuel: self.fuel,
+            checkpoint: self.checkpoint.clone(),
+            drafts: self.drafts,
+        }
+    }
+
+    /// The schedule `prepared` serves from the next step on; the serving one is kept until
+    /// [`Schedule::commit`] or [`Schedule::rollback`]. The switch instantiates nothing: the
+    /// schedule was instantiated over this scheduler's records beside serving
+    /// ([`Preparation::prepare`]). It takes this scheduler's fuel, and its model is opened again
+    /// only when the checkpoint or the drafts this scheduler asks changed since its preparation.
     ///
     /// # Errors
     ///
-    /// The new registry's fault; the serving schedule is then untouched.
-    pub(crate) fn switch(&mut self, builtins: Module, module: Option<Module>) -> Result<(), Fault> {
-        let mut next = served(
-            (builtins, module),
-            &self.records,
-            self.fuel,
-            self.checkpoint.as_ref(),
-            self.drafts,
-        )?;
+    /// The serving schedule's state does not save, the switched one does not restore it, the
+    /// model's refusal when it is opened again, or the mount point refuses; the serving schedule
+    /// is then untouched.
+    pub(crate) fn switch(&mut self, prepared: Prepared) -> Result<(), Fault> {
+        let Prepared {
+            served: mut next,
+            checkpoint,
+            drafts,
+        } = prepared;
+        let same_checkpoint = match (&checkpoint, &self.checkpoint) {
+            (None, None) => true,
+            (Some(prepared), Some(asked)) => Arc::ptr_eq(prepared, asked),
+            _ => false,
+        };
+        if !same_checkpoint || drafts != self.drafts {
+            next.model = match &self.checkpoint {
+                Some(checkpoint) => opened(
+                    &next.builtins,
+                    next.module.as_ref(),
+                    checkpoint,
+                    self.drafts,
+                )?,
+                None => None,
+            };
+        }
+        next.registry.set_fuel(self.fuel);
         next.side = self.side();
 
         // The serving schedule's soft state, taken over by the one that replaces it before it
-        // serves: a failure of either refuses the switch, the serving schedule untouched.
+        // serves: a failure of either refuses the switch, the serving schedule untouched. It is
+        // taken at the switch, the one step boundary where it is the serving schedule's last.
         let state = self.decide(|schedule| schedule.save())?;
         called(&mut next.registry, |schedule| schedule.restore(state))?;
 
@@ -645,6 +677,63 @@ fn refused(refusal: evoserve_core::ledger::Refusal) -> Fault {
     Fault::Package(registry::Error::Ended(format!(
         "the schedule's mount point refused: {refusal:?}"
     )))
+}
+
+/// What a scheduler's schedule is instantiated over: the records every call reads its requests
+/// through, the fuel of each call, and the checkpoint and drafts of the model it asks. A
+/// scheduler hands it out ([`Schedule::preparation`]) so that a schedule is instantiated on
+/// another thread, beside serving, and the scheduler's switch to it instantiates nothing.
+#[derive(Clone)]
+pub struct Preparation {
+    records: Records,
+    fuel: u64,
+    checkpoint: Option<Arc<nn::Checkpoint>>,
+    drafts: u32,
+}
+
+impl Preparation {
+    /// The schedule of `module`, a generation's deployment's module, over `builtins`, its
+    /// built-in packages' module, instantiated over the scheduler's records with its `main`s
+    /// run, and the model it asks opened: what the scheduler switches to ([`Schedule::switch`]).
+    ///
+    /// # Errors
+    ///
+    /// A module's `main` fails or registers what does not link, or the model does not open.
+    pub(crate) fn prepare(
+        &self,
+        builtins: Module,
+        module: Option<Module>,
+    ) -> Result<Prepared, Fault> {
+        let served = served(
+            (builtins, module),
+            &self.records,
+            self.fuel,
+            self.checkpoint.as_ref(),
+            self.drafts,
+        )?;
+        Ok(Prepared {
+            served,
+            checkpoint: self.checkpoint.clone(),
+            drafts: self.drafts,
+        })
+    }
+}
+
+/// A schedule instantiated beside serving for one scheduler ([`Preparation::prepare`]), with
+/// the checkpoint and the drafts its model was opened for.
+pub struct Prepared {
+    served: Served,
+    checkpoint: Option<Arc<nn::Checkpoint>>,
+    drafts: u32,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Prepared")
+            .field("drafts", &self.drafts)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The model of `module` for `checkpoint` as [`Next`] opens it, or the one of the built-in
