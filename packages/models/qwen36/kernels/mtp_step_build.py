@@ -11,7 +11,6 @@ def compile(request):
     )
     if kernel_name == "evoserve_mtp_prepare":
         signature = {
-            "ids": "*u32",
             "positions": "*i32",
             "offsets": "*u32",
             "lengths": "*u32",
@@ -19,6 +18,7 @@ def compile(request):
             "tables": "*u32",
             "writable": "*u32",
             "chosen": "*u32",
+            "logits": "*u32",
             "commit": "*u32",
             "following": "*u32",
             "next_ids": "*u32",
@@ -37,6 +37,7 @@ def compile(request):
             "pos_axes": "i32",
             "drafts": "i32",
             "is_verify": "i32",
+            "logits_count": "i32",
         }
         warps = 4
     elif kernel_name == "evoserve_mtp_pack_proposal":

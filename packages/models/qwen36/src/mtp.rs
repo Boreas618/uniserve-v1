@@ -226,15 +226,20 @@ impl Mtp {
     }
 
     /// Runs the MTP entry pass over the step's hidden states followed by `self.drafts - 1`
-    /// chained draft steps, returning the `[rows, drafts]` [`Proposal`]. `following` is the token
-    /// after each token where the step does not choose it (`Batch::following`), which the entry
-    /// at a prompt chunk's last position embeds; `chosen_or_committed` the tokens the step chose,
-    /// or committed in a verification.
+    /// chained draft steps, returning the `[rows, drafts]` [`Proposal`].
+    ///
+    /// The entry at a position embeds the token after it: `following[t]` where the step states
+    /// it (`Batch::following`: the next staged token of a prompt chunk, or the prompt token after
+    /// a chunk that does not end the prompt), else the step's own choice after token `t`. That is
+    /// `chosen_or_committed[t]` in a verification (`commit` bound: the committed token after each
+    /// position, `[tokens]`), and otherwise `chosen_or_committed[l]` for the logits row `l` of
+    /// token `t` (`logits`, `Batch::logits`: the sampling tokens in increasing order, then the
+    /// shape's padding rows).
     #[allow(clippy::too_many_arguments)]
     pub fn propose(
         &self,
         target: &Qwen36,
-        (ids, following): (&Tensor, &Tensor),
+        (following, logits): (&Tensor, &Tensor),
         positions: &Tensor,
         entry_rope: (&Tensor, &Tensor),
         offsets: &Tensor,
@@ -243,7 +248,7 @@ impl Mtp {
         commit: Option<&Tensor>,
         context: &mut Context,
     ) -> Result<Proposal> {
-        let tokens = ids.len();
+        let tokens = following.len();
         let rows = offsets.len().saturating_sub(1);
         let pos_shape = positions.shape();
         let pos_axes = if pos_shape.len() == 2 { pos_shape[0] } else { 1 };
@@ -282,8 +287,9 @@ impl Mtp {
         let mut chain_lens = Tensor::temporary(&[chain_steps.max(1), rows], DType::U32);
         let mut chain_slots = Tensor::temporary(&[chain_steps.max(1), rows], DType::U32);
 
+        // A forward reads no commit flags: the kernel reads the operand only in a verification.
         let is_verify = commit.is_some();
-        let commit_arg = commit.unwrap_or(ids);
+        let commit_arg = commit.unwrap_or(following);
         let prep_module = compute::module(
             MTP_STEP_CUDA,
             &[("KERNEL", Value::Text("evoserve_mtp_prepare"))],
@@ -292,7 +298,6 @@ impl Mtp {
             &prep_module,
             Grid::linear(rows.max(1)),
             &mut [
-                Arg::Read(ids),
                 Arg::Read(positions),
                 Arg::Read(offsets),
                 Arg::Read(&lengths),
@@ -300,6 +305,7 @@ impl Mtp {
                 Arg::Read(&tables),
                 Arg::Read(&writable),
                 Arg::Read(chosen_or_committed),
+                Arg::Read(logits),
                 Arg::Read(commit_arg),
                 Arg::Read(following),
                 Arg::Write(&mut next_ids),
@@ -318,6 +324,7 @@ impl Mtp {
                 Arg::from(pos_axes),
                 Arg::from(self.drafts),
                 Arg::from(usize::from(is_verify)),
+                Arg::from(logits.len()),
             ],
         )?;
         drop((lengths, queries, tables, writable));
