@@ -156,3 +156,36 @@ chat_template_kwargs = { enable_thinking = false }
 [benchmarks.c256-split.metrics]
 output_throughput = "higher"
 "tpot_ms.p50" = "lower"
+
+# A slice of the treatment's path, run before the formal points to prove the setup (the servers'
+# start, the cut decodes' graphs, the harness's reading): 64 prompts at 64 streams. Its result is
+# no measurement of the protocol.
+[benchmarks.slice-split]
+server = "split"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_MICROBATCHES_WORK}/prompts.jsonl"
+
+[benchmarks.slice-split.load]
+num_prompts = 64
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 8
+seed = 42
+request_timeout_s = 3600.0
+
+[benchmarks.slice-split.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+max_tokens = 512
+stream = true
+
+[benchmarks.slice-split.sampling.extra_body]
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.slice-split.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
