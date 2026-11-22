@@ -575,9 +575,6 @@ impl Forward for StepRunner {
             token_blocks: token_blocks.clone(),
             parents: Some(parents.clone()),
             draws: Some(draws.clone()),
-            accept_rates: (stride > 1)
-                .then(|| self.column(Column::AcceptRates, stride - 1))
-                .transpose()?,
             following: Some(following.clone()),
         };
         batch.check()?;

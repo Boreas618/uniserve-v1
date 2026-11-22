@@ -121,8 +121,8 @@ use crate::worker::{Error, Result, Worker};
 pub(crate) const KV_POOL: &str = "kv";
 
 /// What a load of the served model reads: which checkpoint, which expert sits in which slot, the
-/// drafts it serves, and the packages whose modules compute it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// drafts it serves and the rule it accepts them by, and the packages whose modules compute it.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Target {
     /// The checkpoint's directory.
     pub checkpoint: PathBuf,
@@ -133,6 +133,10 @@ pub(crate) struct Target {
     /// drafter for drafts above zero, and a model whose state holds a window per request sizes
     /// it by them.
     pub drafts: u32,
+    /// The rule by which the model accepts its drafts (`speculative_config.rejection_sample_method`
+    /// and `synthetic_acceptance_length`): the model reads its acceptance rates when it opens, so
+    /// a rule of its own is another load.
+    pub rejection_sampling: (proto::config::RejectionSampleMethod, Option<f32>),
     /// The deployment's root package whose module's model the rank loads; `None` for the
     /// engine's own family.
     pub package: Option<proto::config::Package>,
@@ -152,6 +156,10 @@ impl Target {
             checkpoint: PathBuf::from(&config.model.model),
             experts,
             drafts: config.speculative.num_draft_tokens,
+            rejection_sampling: (
+                config.speculative.rejection_sample_method,
+                config.speculative.synthetic_acceptance_length,
+            ),
             package: config.package.clone(),
             builtins: config.builtins.clone(),
         }

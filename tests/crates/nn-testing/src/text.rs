@@ -62,7 +62,6 @@ pub fn batch(
         parents: None,
         draws: None,
         following: None,
-        accept_rates: None,
     }
 }
 

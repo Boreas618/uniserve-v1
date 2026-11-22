@@ -302,17 +302,19 @@ pub struct SpeculativeConfig {
     #[reload(generation)]
     pub num_draft_tokens: u32,
     /// How a verification decides which drafts stand (vLLM's
-    /// `rejection_sample_method`). The rule is a device column of every
-    /// verification, so a change takes effect at each scheduler's next step
-    /// without capturing a graph.
-    #[reload(step)]
+    /// `rejection_sample_method`). The model reads the rule when it opens
+    /// (its acceptance rates, [`SpeculativeConfig::synthetic_conditional_rates`]),
+    /// so a change is a kernel generation whose model opens with the new
+    /// rule and whose graphs are captured for it.
+    #[reload(generation)]
     pub rejection_sample_method: RejectionSampleMethod,
     /// The mean tokens a verification commits under synthetic rejection
     /// sampling, in `[1, num_draft_tokens + 1]` (vLLM's
     /// `synthetic_acceptance_length`): resolved to vLLM's minimum-variance
     /// per-offset acceptance rates ([`SpeculativeConfig::synthetic_conditional_rates`]).
-    /// Stated exactly when `rejection_sample_method` is `"synthetic"`.
-    #[reload(step)]
+    /// Stated exactly when `rejection_sample_method` is `"synthetic"`. Read
+    /// when the model opens, as the method is: a change is a kernel generation.
+    #[reload(generation)]
     pub synthetic_acceptance_length: Option<f32>,
 }
 

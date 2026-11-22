@@ -132,10 +132,6 @@ pub struct TokenBatch {
     /// the device, a prompt's last token). Produced by `prepare_inputs` and lent to
     /// `Model::forward` as `Batch::following`.
     pub following: Option<Tensor>,
-    /// `[stride − 1]` F32: the conditional acceptance rate of a proposed token at each depth of
-    /// a batch laid out at a stride above one (`< 0` for standard token-equality acceptance),
-    /// lent to models through `compute::accept_rates()`.
-    pub accept_rates: Option<Tensor>,
 }
 
 /// Staged content-keyed context fields lent to a step (`TokenBatch::content`): each declared
@@ -449,7 +445,6 @@ impl TokenBatch {
                 .as_ref()
                 .map(|draws| draws.narrow(1, start, tokens)?.contiguous())
                 .transpose()?,
-            accept_rates: self.accept_rates.clone(),
         })
     }
 
@@ -722,7 +717,6 @@ mod tests {
             parents: None,
             draws: None,
             following: None,
-            accept_rates: None,
         }
     }
 

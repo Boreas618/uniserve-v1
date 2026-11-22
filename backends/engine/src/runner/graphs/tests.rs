@@ -215,7 +215,6 @@ impl Forward for TinyRunner {
             parents: None,
             draws: None,
             following: None,
-            accept_rates: None,
         };
         batch.check()?;
 

@@ -547,11 +547,6 @@ pub fn token_history(width: usize, fill: usize) -> Result<u32> {
     Proxy::<dyn DeviceObject>::startup()?.token_history(count(width)?, count(fill)?)
 }
 
-/// The handle of the step's `[drafts]` F32 acceptance rates tensor, 0 when none is lent.
-pub fn accept_rates() -> Result<u32> {
-    Proxy::<dyn DeviceObject>::startup()?.accept_rates()
-}
-
 /// Starts [`all_to_all`] beside the forward, returning a work handle for [`wait`].
 pub fn start_all_to_all(axis: Axis, send: u32, receive: u32) -> Result<u32> {
     Proxy::<dyn TensorObject>::new(receive).start_all_to_all_into(axis.code(), send)

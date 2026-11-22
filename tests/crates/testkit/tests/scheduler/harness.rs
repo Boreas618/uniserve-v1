@@ -725,7 +725,6 @@ impl Deployment {
             lease: proto::config::DEFAULT_LEASE,
             boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
             state_interval: proto::config::DEFAULT_STATE_INTERVAL,
-            synthetic_conditional_rates: Vec::new(),
         }
     }
 }

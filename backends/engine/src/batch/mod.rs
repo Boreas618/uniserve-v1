@@ -446,8 +446,7 @@ mod image_bytes {
 /// start, which the device does not read).
 ///
 /// Beside them a batch states values of the whole batch, which follow none of the counts: the page
-/// size, the bound on a sequence's keys, and the synthetic acceptance rates a progress step of
-/// more than one token a row accepts its proposals at.
+/// size and the bound on a sequence's keys.
 ///
 /// The scheduler that fills these columns and the runner that stages them both read this, so the
 /// rule is stated once; [`Batch::check`] enforces it before a launch.
@@ -519,12 +518,6 @@ pub struct Columns {
     /// however it is chunked (vLLM's alignment). A batch that names one is served by
     /// [`StepMode::PREFILL_SCORED`].
     pub targets: Vec<i32>,
-    /// The conditional acceptance rate of each proposed token's depth under synthetic rejection
-    /// sampling (`speculative_config.rejection_sample_method`), as of the batch's revision; empty
-    /// under the standard method. A model's acceptance reads them from a device column lent to a
-    /// progress step of more than one token a row, with each token's acceptance draw, so every
-    /// rank of the group decides alike and a change of method or rates needs no graph.
-    pub synthetic_conditional_rates: Vec<f32>,
 }
 
 /// The row columns of one token batch: plain host vectors in the layout of the device views a

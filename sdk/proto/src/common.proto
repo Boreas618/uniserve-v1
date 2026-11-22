@@ -52,6 +52,12 @@ message GraphOptions {
   // (`proto::config::Package::kernels`).
   repeated KernelSource package_kernels = 12;
   repeated KernelSource builtins_kernels = 13;
+  // How a verification accepts its drafts (vLLM's
+  // `speculative_config.rejection_sample_method`): 0 for `standard`, 1 for
+  // `synthetic`, with the mean tokens it commits under it
+  // (`synthetic_acceptance_length`). The model reads them when it opens.
+  uint32 rejection_sample_method = 14;
+  optional float synthetic_acceptance_length = 15;
 }
 
 // One file of a package's kernel sources: the package's name, the file's path in

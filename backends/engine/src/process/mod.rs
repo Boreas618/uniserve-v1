@@ -2177,9 +2177,10 @@ impl MainProcess {
         if stated == self.options {
             return Ok(None);
         }
-        // Only the buckets, the candidates and the drafts shape the runners: options that differ
-        // in their modules alone keep every runner's shape and graphs, and capture again only the
-        // buckets whose launches the generation's model changes.
+        // Only the buckets, the candidates, the drafts and the acceptance rule the model opens
+        // with shape the runners: options that differ in their modules alone keep every runner's
+        // shape and graphs, and capture again only the buckets whose launches the generation's
+        // model changes.
         let reshapes = stated.reshapes(&self.options);
         let engine = self
             .engine
