@@ -14,10 +14,12 @@ use std::num::NonZeroU32;
 use evoserve_core::connections::{
     Connections, Input as ConnInput, Output as ConnOutput, recorded,
 };
-use evoserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
+use evoserve_core::contexts::{
+    ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput,
+};
 use evoserve_core::device_storage::{
-    DeviceStorage, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity, Refusal,
-    TensorAccess,
+    DeviceStorage, Done as DsDone, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity,
+    Put, Refusal, TensorAccess,
 };
 use evoserve_core::handles::{Access, Extent, Handles};
 use evoserve_core::ledger::Term;
@@ -29,7 +31,7 @@ use evoserve_core::scheduler::{
     Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput, Output as SchedOutput,
     Scheduler,
 };
-use evoserve_core::{Fault, Machine};
+use evoserve_core::{Fault, Key, Machine};
 
 /// An answer of a scheduler's step decision.
 type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
@@ -132,11 +134,11 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
     // takes over seamlessly.
     let mut registry: Registry<&'static str> = Registry::new();
     registry
-.register("Schedule", "schedule", "builtin/arrival")
-.unwrap();
+        .register("Schedule", "schedule", "builtin/arrival")
+        .unwrap();
     registry
-.register("Schedule", "schedule", "deploy/faulty-sched")
-.unwrap();
+        .register("Schedule", "schedule", "deploy/faulty-sched")
+        .unwrap();
     registry.seal();
     assert_eq!(
         registry.resolve("Schedule", "schedule"),
@@ -240,10 +242,7 @@ fn case5_handle_boundary_blocks_readonly_wrong_interface_alias_and_dangling() {
         handles.check(view, "Tensor", Access::Read),
         Err(Fault::Stale(view))
     );
-    assert_eq!(
-        handles.check(weight, "Tensor", Access::Read),
-        Ok(&"w_qkv")
-    );
+    assert_eq!(handles.check(weight, "Tensor", Access::Read), Ok(&"w_qkv"));
 }
 
 #[test]
@@ -256,8 +255,8 @@ fn case5_trial_rollback_and_post_commit_unregister_preserve_registry_safety() {
     let mut candidate = Registry::new();
     candidate.register("Model", "qwen36", "base").unwrap();
     candidate
-.register("Model", "qwen36", "faulty-trial")
-.unwrap();
+        .register("Model", "qwen36", "faulty-trial")
+        .unwrap();
     candidate.seal();
 
     binding.prepare(candidate);
@@ -422,8 +421,8 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     assert_eq!(exec.next(), Some(ExecutorOutput::WordAdvanced { word: 1 }));
     exec.check().unwrap();
 
-    // 5. DeviceStorage rejects stale claims, foreign deployment writes, and quota overruns.
-    let mut ds = DeviceStorage::new([0]);
+    // 5. DeviceStorage refuses stale claims, reads of exclusive tensors, and quota overruns.
+    let mut ds = DeviceStorage::new(vec![0]);
     ds.take(DsInput::HeadConnect {
         head: 1,
         deployment: 1,
@@ -431,37 +430,53 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
     ds.take(DsInput::Claim {
         head: 1,
         claimant: 0,
-        scopes: BTreeSet::from([1]),
+        scopes: vec![1],
         epoch: 1,
-        retire: BTreeSet::new(),
+        retire: vec![],
+        secret: 7,
     });
-    ds.take(DsInput::LaunchProc {
-        proc_id: 10,
-        identity: ProcIdentity {
-            deployment: 1,
-            scope: 1,
-            generation: 1,
-        },
-        epoch: 1,
-        claim: 1,
-    });
-    ds.take(DsInput::ConnectProc { proc_id: 10 });
+    for (proc_id, token) in [(10, Some(7)), (11, Some(8))] {
+        ds.take(DsInput::LaunchProc {
+            proc_id,
+            identity: ProcIdentity {
+                deployment: 1,
+                scope: 1,
+                generation: 1,
+            },
+            epoch: 1,
+            token,
+        });
+        ds.take(DsInput::ConnectProc { proc_id });
+    }
     ds.take(DsInput::Reserve {
         proc_id: 10,
         gpu: 0,
         limit: Some(100),
-        items: BTreeMap::from([(1, 60)]),
+        items: vec![(1, 60)],
     });
     while ds.next().is_some() {}
 
-    // Over-quota Put refused without mutating state.
-    ds.take(DsInput::Put {
-        proc_id: 10,
-        key: 1,
-        access: TensorAccess::Private,
-        storage: 1,
+    // A process that stated a stale token holds no epoch.
+    ds.take(DsInput::Allocate {
+        proc_id: 11,
         location: 0,
-        size: 50,
+        bytes: 10,
+        tag: 0,
+    });
+    assert_eq!(
+        ds.next(),
+        Some(DsOutput::Refused {
+            reason: Refusal::UnheldEpoch
+        })
+    );
+
+    // An allocation past the quota is refused without mutating state.
+    let before = ds.image();
+    ds.take(DsInput::Allocate {
+        proc_id: 10,
+        location: 0,
+        bytes: 50,
+        tag: 1,
     });
     assert_eq!(
         ds.next(),
@@ -469,19 +484,37 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
             reason: Refusal::QuotaExceeded
         })
     );
-    // Valid exclusive Put succeeds, then Read-mode Get on exclusive tensor is refused.
+    assert_eq!(ds.image(), before);
+
+    // An allocation within the quota holds an exclusive tensor, which a read is refused.
+    ds.take(DsInput::Allocate {
+        proc_id: 10,
+        location: 0,
+        bytes: 40,
+        tag: 2,
+    });
+    let Some(DsOutput::Allocate(allocate)) = ds.next() else {
+        panic!("an allocation");
+    };
+    let storage = allocate.storage();
+    ds.take(allocate.done(40));
+    assert!(matches!(ds.next(), Some(DsOutput::Granting(_))));
     ds.take(DsInput::Put {
         proc_id: 10,
-        key: 1,
-        access: TensorAccess::Private,
-        storage: 1,
-        location: 0,
-        size: 40,
+        tensors: vec![Put {
+            key: Key([1; 32]),
+            access: TensorAccess::Private,
+            storage,
+            offset: 0,
+            len: 40,
+            meta: Vec::new(),
+        }],
     });
-    assert_eq!(ds.next(), Some(DsOutput::Admitted));
+    assert_eq!(ds.next(), Some(DsOutput::Done(DsDone::Put)));
     ds.take(DsInput::Get {
         proc_id: 10,
-        keys: vec![(1, 0)],
+        keys: vec![Key([1; 32])],
+        at: vec![],
         mode: GetMode::Read,
     });
     assert_eq!(
@@ -490,5 +523,4 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
             reason: Refusal::ExclusiveReadForbidden
         })
     );
-    ds.check().unwrap();
 }

@@ -1,0 +1,1913 @@
+//! The processes' steps: launching, connecting, closing, dying, being fenced, reserving, the
+//! Transfer Server's reservations, and forgetting what nothing refers to.
+
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use super::actions::*;
+#[cfg(verus_keep_ghost)]
+use super::ledger::*;
+use super::ops::*;
+use super::retention::*;
+use super::spec::*;
+use super::types::*;
+
+verus! {
+
+broadcast use {
+    vstd::set_lib::group_set_lib_default,
+    vstd::seq_lib::group_seq_properties,
+};
+
+/// Tensor `t` once process `p` is out: it is no longer its writer, a standby or a past writer.
+pub(crate) open spec fn unfence(t: SpecTensor, p: ProcId) -> SpecTensor {
+    SpecTensor {
+        writer: if t.writer == Some(p) { None } else { t.writer },
+        standby: t.standby.remove(p),
+        wrote: t.wrote.remove(p),
+        ..t
+    }
+}
+
+/// Copies a reservation's items.
+pub(crate) fn clone_items(src: &Vec<(ItemId, u64)>) -> (res: Vec<(ItemId, u64)>)
+    ensures
+        res@ =~= src@,
+{
+    let mut out: Vec<(ItemId, u64)> = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+            out@.len() == i,
+            forall|j: int| 0 <= j < i ==> out@[j] == src@[j],
+        decreases src@.len() - i,
+    {
+        out.push(src[i]);
+        i += 1;
+    }
+    out
+}
+
+impl DeviceStorage {
+    pub(crate) fn merge_disconnected_lost(
+        procs: &Vec<(ProcId, ProcState)>,
+        proc_id: ProcId,
+        retainer: Retainer,
+        old_res: &Vec<((LocationId, ItemId), u64)>,
+        init_lost: Vec<((LocationId, ItemId), u64)>,
+        _pre_procs: Ghost<Map<ProcId, SpecProc>>,
+    ) -> (res: Vec<((LocationId, ItemId), u64)>)
+        requires
+            kv_unique(procs@),
+            forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+            slot_map_wf(old_res@),
+            slot_map_wf(init_lost@),
+            _pre_procs@.dom() =~= kv_dom(procs@),
+            forall|q: ProcId| _pre_procs@.contains_key(q) && q != proc_id ==>
+                _pre_procs@[q] == kv_map(procs@)[q].spec_view(),
+        ensures
+            slot_map_wf(res@),
+            forall|slot: (LocationId, ItemId)| #[trigger] map_slot_bytes(slot_map_view(res@), slot) == {
+                let another = exists|q: ProcId|
+                    #[trigger] _pre_procs@.contains_key(q)
+                    && q != proc_id
+                    && _pre_procs@[q].lifecycle == ProcLifecycle::Connected
+                    && (_pre_procs@[q].identity.deployment, _pre_procs@[q].identity.scope, _pre_procs@[q].epoch) == retainer
+                    && map_slot_bytes(_pre_procs@[q].reservations, slot) > 0;
+                let cur = map_slot_bytes(slot_map_view(init_lost@), slot);
+                let old_b = map_slot_bytes(slot_map_view(old_res@), slot);
+                if !another && old_b > cur { old_b } else { cur }
+            },
+    {
+        let ghost pre_lost_view = slot_map_view(init_lost@);
+        let mut new_lost_map = init_lost;
+        let mut ri: usize = 0;
+        while ri < old_res.len()
+            invariant
+                0 <= ri <= old_res@.len(),
+                kv_unique(procs@),
+                forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+                slot_map_wf(old_res@),
+                slot_map_wf(new_lost_map@),
+                _pre_procs@.dom() =~= kv_dom(procs@),
+                forall|q: ProcId| _pre_procs@.contains_key(q) && q != proc_id ==>
+                    _pre_procs@[q] == kv_map(procs@)[q].spec_view(),
+                forall|slot: (LocationId, ItemId)| #[trigger] map_slot_bytes(slot_map_view(new_lost_map@), slot) == {
+                    let another = exists|q: ProcId|
+                        #[trigger] _pre_procs@.contains_key(q)
+                        && q != proc_id
+                        && _pre_procs@[q].lifecycle == ProcLifecycle::Connected
+                        && (_pre_procs@[q].identity.deployment, _pre_procs@[q].identity.scope, _pre_procs@[q].epoch) == retainer
+                        && map_slot_bytes(_pre_procs@[q].reservations, slot) > 0;
+                    let cur = map_slot_bytes(pre_lost_view, slot);
+                    if exists|m: int| 0 <= m < ri && (#[trigger] old_res@[m]).0 == slot {
+                        let old_b = map_slot_bytes(slot_map_view(old_res@), slot);
+                        if !another && old_b > cur { old_b } else { cur }
+                    } else {
+                        cur
+                    }
+                },
+            decreases old_res@.len() - ri,
+        {
+            let (slot, bytes) = old_res[ri];
+            let mut another_holds = false;
+            let mut qi: usize = 0;
+            while qi < procs.len()
+                invariant
+                    0 <= qi <= procs@.len(),
+                    kv_unique(procs@),
+                    forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+                    another_holds <==> exists|j: int| 0 <= j < qi
+                        && procs@[j].0 != proc_id
+                        && procs@[j].1.lifecycle == ProcLifecycle::Connected
+                        && (procs@[j].1.identity.deployment, procs@[j].1.identity.scope, procs@[j].1.epoch) == retainer
+                        && map_slot_bytes(slot_map_view(procs@[j].1.reservations@), slot) > 0,
+                decreases procs@.len() - qi,
+            {
+                let qid = procs[qi].0;
+                let qst = &procs[qi].1;
+                if qid != proc_id
+                    && matches!(qst.lifecycle, ProcLifecycle::Connected)
+                    && qst.identity.deployment == retainer.0
+                    && qst.identity.scope == retainer.1
+                    && qst.epoch == retainer.2
+                    && slot_map_get(&qst.reservations, slot) > 0
+                {
+                    another_holds = true;
+                }
+                qi += 1;
+            }
+            proof {
+                lemma_kv_dom_finite(procs@);
+                lemma_kv_dom_finite(old_res@);
+                assert(another_holds <==> exists|q: ProcId|
+                    #[trigger] _pre_procs@.contains_key(q)
+                    && q != proc_id
+                    && _pre_procs@[q].lifecycle == ProcLifecycle::Connected
+                    && (_pre_procs@[q].identity.deployment, _pre_procs@[q].identity.scope, _pre_procs@[q].epoch) == retainer
+                    && map_slot_bytes(_pre_procs@[q].reservations, slot) > 0) by {
+                    if another_holds {
+                        let j = choose|j: int| 0 <= j < procs@.len()
+                            && procs@[j].0 != proc_id
+                            && procs@[j].1.lifecycle == ProcLifecycle::Connected
+                            && (procs@[j].1.identity.deployment, procs@[j].1.identity.scope, procs@[j].1.epoch) == retainer
+                            && map_slot_bytes(slot_map_view(procs@[j].1.reservations@), slot) > 0;
+                        let q = procs@[j].0;
+                        assert(_pre_procs@.contains_key(q));
+                    }
+                    if exists|q: ProcId|
+                        #[trigger] _pre_procs@.contains_key(q)
+                        && q != proc_id
+                        && _pre_procs@[q].lifecycle == ProcLifecycle::Connected
+                        && (_pre_procs@[q].identity.deployment, _pre_procs@[q].identity.scope, _pre_procs@[q].epoch) == retainer
+                        && map_slot_bytes(_pre_procs@[q].reservations, slot) > 0
+                    {
+                        let q = choose|q: ProcId|
+                            #[trigger] _pre_procs@.contains_key(q)
+                            && q != proc_id
+                            && _pre_procs@[q].lifecycle == ProcLifecycle::Connected
+                            && (_pre_procs@[q].identity.deployment, _pre_procs@[q].identity.scope, _pre_procs@[q].epoch) == retainer
+                            && map_slot_bytes(_pre_procs@[q].reservations, slot) > 0;
+                        let j = choose|j: int| 0 <= j < procs@.len() && procs@[j].0 == q;
+                        assert(procs@[j].0 == q);
+                    }
+                };
+                assert(forall|m: int| 0 <= m < ri ==> old_res@[m].0 != slot);
+                assert(map_slot_bytes(slot_map_view(new_lost_map@), slot) == map_slot_bytes(pre_lost_view, slot));
+                assert(map_slot_bytes(slot_map_view(old_res@), slot) == bytes as nat);
+            }
+            let ghost pre_map_view = slot_map_view(new_lost_map@);
+            if !another_holds {
+                let cur = slot_map_get(&new_lost_map, slot);
+                if bytes > cur {
+                    slot_map_set(&mut new_lost_map, slot, bytes);
+                }
+            }
+            proof {
+                assert forall|sl: (LocationId, ItemId)| #[trigger] map_slot_bytes(slot_map_view(new_lost_map@), sl) == {
+                    let another = exists|q: ProcId|
+                        #[trigger] _pre_procs@.contains_key(q)
+                        && q != proc_id
+                        && _pre_procs@[q].lifecycle == ProcLifecycle::Connected
+                        && (_pre_procs@[q].identity.deployment, _pre_procs@[q].identity.scope, _pre_procs@[q].epoch) == retainer
+                        && map_slot_bytes(_pre_procs@[q].reservations, sl) > 0;
+                    let cur = map_slot_bytes(pre_lost_view, sl);
+                    if exists|m: int| 0 <= m < ri + 1 && (#[trigger] old_res@[m]).0 == sl {
+                        let old_b = map_slot_bytes(slot_map_view(old_res@), sl);
+                        if !another && old_b > cur { old_b } else { cur }
+                    } else {
+                        cur
+                    }
+                } by {
+                    if sl == slot {
+                        assert(old_res@[ri as int].0 == sl);
+                    } else {
+                        assert(map_slot_bytes(slot_map_view(new_lost_map@), sl) == map_slot_bytes(pre_map_view, sl));
+                    }
+                };
+            }
+            ri += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(old_res@);
+            assert forall|slot: (LocationId, ItemId)| #[trigger] map_slot_bytes(slot_map_view(new_lost_map@), slot) == {
+                let another = exists|q: ProcId|
+                    #[trigger] _pre_procs@.contains_key(q)
+                    && q != proc_id
+                    && _pre_procs@[q].lifecycle == ProcLifecycle::Connected
+                    && (_pre_procs@[q].identity.deployment, _pre_procs@[q].identity.scope, _pre_procs@[q].epoch) == retainer
+                    && map_slot_bytes(_pre_procs@[q].reservations, slot) > 0;
+                let cur = map_slot_bytes(pre_lost_view, slot);
+                let old_b = map_slot_bytes(slot_map_view(old_res@), slot);
+                if !another && old_b > cur { old_b } else { cur }
+            } by {
+                if !(exists|m: int| 0 <= m < old_res@.len() && (#[trigger] old_res@[m]).0 == slot) {
+                    assert(!slot_map_view(old_res@).contains_key(slot));
+                    assert(map_slot_bytes(slot_map_view(old_res@), slot) == 0);
+                }
+            };
+        }
+        new_lost_map
+    }
+
+
+    /// Closes `proc_id`'s connection (`spec_close_proc`): what it reserved ends, kept for its
+    /// relaunch where its epoch serves.
+    pub(crate) fn close_proc(&mut self, proc_id: ProcId)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+            old(self).spec_view().is_connected(proc_id),
+        ensures
+            final(self).wf_struct(),
+            final(self).spec_view().spec_inv(),
+            spec_close_proc(old(self).spec_view(), final(self).spec_view(), proc_id),
+            final(self).queued() == old(self).queued(),
+    {
+        let p_idx = match self.find_proc(proc_id) {
+            Some(i) => i,
+            None => {
+                proof { assert(false); }
+                return;
+            }
+        };
+        let st_id = self.procs[p_idx].1.identity;
+        let st_ep = self.procs[p_idx].1.epoch;
+        let retainer: Retainer = (st_id.deployment, st_id.scope, st_ep);
+        let old_res = clone_slot_map(&self.procs[p_idx].1.reservations);
+        self.procs[p_idx].1.lifecycle = ProcLifecycle::Closed;
+        self.procs[p_idx].1.reservations = Vec::new();
+        proof {
+            lemma_kv_field_update(old(self).procs@, self.procs@, p_idx as int);
+        }
+
+        let dep_holds_ep = match self.find_dep(retainer.0) {
+            Some(d_idx) => set_u64_contains(&self.deployments[d_idx].1.epochs, retainer.2),
+            None => false,
+        };
+        let keep = dep_holds_ep && !set_de_contains(&self.weights_only, (retainer.0, retainer.2));
+        let ghost mut final_lost_seq: Seq<((LocationId, ItemId), u64)> = Seq::empty();
+        if keep {
+            let init_lost: Vec<((LocationId, ItemId), u64)> = match self.find_lost(retainer) {
+                Some(l_idx) => clone_slot_map(&self.lost[l_idx].1),
+                None => Vec::new(),
+            };
+            proof {
+                lemma_kv_dom_finite(old(self).procs@);
+                lemma_kv_dom_finite(self.procs@);
+            }
+            let new_lost_map = Self::merge_disconnected_lost(
+                &self.procs,
+                proc_id,
+                retainer,
+                &old_res,
+                init_lost,
+                Ghost(old(self).spec_view().procs),
+            );
+            proof { final_lost_seq = new_lost_map@; }
+            if !new_lost_map.is_empty() {
+                match self.find_lost(retainer) {
+                    Some(l_idx) => {
+                        let ghost pre_l = self.lost@;
+                        self.lost.set(l_idx, (retainer, new_lost_map));
+                        proof { lemma_kv_update_at(pre_l, l_idx as int, new_lost_map); }
+                    }
+                    None => {
+                        let ghost pre_l = self.lost@;
+                        self.lost.push((retainer, new_lost_map));
+                        proof {
+                            lemma_kv_dom_finite(pre_l);
+                            lemma_kv_push_fresh(pre_l, retainer, new_lost_map);
+                        }
+                    }
+                }
+            } else if let Some(l_idx) = self.find_lost(retainer) {
+                let ghost pre_l = self.lost@;
+                self.lost.remove(l_idx);
+                proof { lemma_kv_remove_at(pre_l, l_idx as int); }
+            }
+        }
+        proof {
+            lemma_kv_dom_finite(old(self).procs@);
+            lemma_kv_dom_finite(self.procs@);
+            lemma_kv_dom_finite(old(self).lost@);
+            lemma_kv_dom_finite(self.lost@);
+            lemma_kv_dom_finite(old_res@);
+            assert(slot_map_view(self.procs@[p_idx as int].1.reservations@) =~= Map::empty()) by {
+                lemma_kv_dom_finite(self.procs@[p_idx as int].1.reservations@);
+            };
+            assert(self.spec_view().procs =~= old(self).spec_view().procs.insert(
+                proc_id,
+                SpecProc { lifecycle: ProcLifecycle::Closed, reservations: Map::empty(), ..old(self).spec_view().procs[proc_id] },
+            ));
+            assert(spec_close_proc(old(self).spec_view(), self.spec_view(), proc_id)) by {
+                let pre_s = old(self).spec_view();
+                let post_s = self.spec_view();
+                lemma_kv_dom_finite(old(self).deployments@);
+                assert(keep == (pre_s.dep_of(retainer.0).epochs.contains(retainer.2)
+                    && !pre_s.weights_only.contains((retainer.0, retainer.2))));
+                assert(post_s.tasks =~= Map::new(
+                    pre_s.tasks.dom(),
+                    |t: u64| if pre_s.tasks[t].owner_proc == Some(proc_id)
+                        && (pre_s.tasks[t].st == SpecTaskState::Run || pre_s.tasks[t].st == SpecTaskState::Lost)
+                    {
+                        SpecTask { cancel: true, ..pre_s.tasks[t] }
+                    } else {
+                        pre_s.tasks[t]
+                    }));
+                let st = pre_s.procs[proc_id];
+                let old_lost = if pre_s.lost.contains_key(retainer) { pre_s.lost[retainer] } else { Map::empty() };
+                let expected = spec_disconnect_lost_entry(pre_s, proc_id);
+                if keep {
+                    assert(slot_map_view(final_lost_seq) =~= expected) by {
+                        assert forall|sl: (LocationId, ItemId)|
+                            slot_map_view(final_lost_seq).contains_key(sl) <==> expected.contains_key(sl)
+                        by {
+                            let v = map_slot_bytes(slot_map_view(final_lost_seq), sl);
+                            assert(v == spec_disconnect_lost_slot(pre_s, proc_id, sl));
+                            if slot_map_view(final_lost_seq).contains_key(sl) {
+                                assert(v > 0);
+                                assert(old_lost.dom().contains(sl) || st.reservations.dom().contains(sl));
+                            }
+                            if expected.contains_key(sl) {
+                                assert(v > 0);
+                            }
+                        };
+                        assert forall|sl: (LocationId, ItemId)| expected.contains_key(sl) implies
+                            slot_map_view(final_lost_seq)[sl] == expected[sl]
+                        by {
+                            assert(map_slot_bytes(slot_map_view(final_lost_seq), sl) == spec_disconnect_lost_slot(pre_s, proc_id, sl));
+                        };
+                    };
+                    if expected.dom().is_empty() {
+                        assert(final_lost_seq.len() == 0) by {
+                            if final_lost_seq.len() > 0 {
+                                lemma_kv_dom_finite(final_lost_seq);
+                                assert(slot_map_view(final_lost_seq).contains_key(final_lost_seq[0].0));
+                            }
+                        };
+                        assert(!post_s.lost.contains_key(retainer));
+                        assert(post_s.lost =~= pre_s.lost.remove(retainer));
+                    } else {
+                        assert(final_lost_seq.len() > 0) by {
+                            let sl = expected.dom().choose();
+                            assert(slot_map_view(final_lost_seq).contains_key(sl));
+                        };
+                        assert(post_s.lost.contains_key(retainer));
+                        assert(post_s.lost[retainer] =~= expected);
+                        assert(post_s.lost =~= pre_s.lost.insert(retainer, expected));
+                    }
+                } else {
+                    assert(post_s.lost == pre_s.lost);
+                }
+            };
+            lemma_step_close_preserves(old(self).spec_view(), self.spec_view(), proc_id);
+        }
+    }
+
+
+    pub(crate) fn apply_slot_vec(
+        base: &Vec<((LocationId, ItemId), u64)>,
+        gpu: LocationId,
+        items: &Vec<(ItemId, u64)>,
+    ) -> (res: Vec<((LocationId, ItemId), u64)>)
+        requires
+            slot_map_wf(base@),
+            kv_unique(items@),
+        ensures
+            slot_map_wf(res@),
+            slot_map_view(res@) =~= apply_slot_updates(slot_map_view(base@), gpu, item_map_nat_view(items@)),
+    {
+        let mut out = clone_slot_map(base);
+        let mut i: usize = 0;
+        while i < items.len()
+            invariant
+                0 <= i <= items@.len(),
+                slot_map_wf(base@),
+                kv_unique(items@),
+                slot_map_wf(out@),
+                forall|slot: (LocationId, ItemId)| #[trigger] map_slot_bytes(slot_map_view(out@), slot) == (
+                    if slot.0 == gpu && exists|j: int| 0 <= j < i && (#[trigger] items@[j]).0 == slot.1 {
+                        let j = choose|j: int| 0 <= j < i && items@[j].0 == slot.1;
+                        items@[j].1 as nat
+                    } else {
+                        map_slot_bytes(slot_map_view(base@), slot)
+                    }
+                ),
+            decreases items@.len() - i,
+        {
+            let (it, b) = items[i];
+            let ghost pre_out_view = slot_map_view(out@);
+            slot_map_set(&mut out, (gpu, it), b);
+            proof {
+                assert forall|slot: (LocationId, ItemId)| #[trigger] map_slot_bytes(slot_map_view(out@), slot) == (
+                    if slot.0 == gpu && exists|j: int| 0 <= j < i + 1 && (#[trigger] items@[j]).0 == slot.1 {
+                        let j = choose|j: int| 0 <= j < i + 1 && items@[j].0 == slot.1;
+                        items@[j].1 as nat
+                    } else {
+                        map_slot_bytes(slot_map_view(base@), slot)
+                    }
+                ) by {
+                    if slot == (gpu, it) {
+                        assert(items@[i as int].0 == slot.1);
+                        let j = choose|j: int| 0 <= j < i + 1 && items@[j].0 == slot.1;
+                        assert(j == i as int);
+                    } else {
+                        assert(map_slot_bytes(slot_map_view(out@), slot) == map_slot_bytes(pre_out_view, slot));
+                        if slot.0 == gpu && exists|j: int| 0 <= j < i + 1 && items@[j].0 == slot.1 {
+                            let j1 = choose|j: int| 0 <= j < i + 1 && items@[j].0 == slot.1;
+                            assert(j1 < i as int);
+                            let j2 = choose|j: int| 0 <= j < i && items@[j].0 == slot.1;
+                            assert(j1 == j2);
+                        }
+                    }
+                };
+            }
+            i += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(base@);
+            lemma_kv_dom_finite(items@);
+            lemma_kv_dom_finite(out@);
+            let target = apply_slot_updates(slot_map_view(base@), gpu, item_map_nat_view(items@));
+            assert(slot_map_view(out@).dom() =~= target.dom()) by {
+                assert forall|slot: (LocationId, ItemId)|
+                    slot_map_view(out@).contains_key(slot) <==> target.contains_key(slot)
+                by {
+                    if slot.0 == gpu && item_map_nat_view(items@).contains_key(slot.1) {
+                        let j = choose|j: int| 0 <= j < items@.len() && items@[j].0 == slot.1;
+                        assert(map_slot_bytes(slot_map_view(out@), slot) == items@[j].1 as nat);
+                        assert(item_map_nat_view(items@).dom().map(|x: ItemId| (gpu, x)).contains(slot));
+                    }
+                };
+            };
+            assert forall|slot: (LocationId, ItemId)| target.contains_key(slot) implies
+                slot_map_view(out@)[slot] == target[slot]
+            by {
+                if slot.0 == gpu && item_map_nat_view(items@).contains_key(slot.1) {
+                    let j = choose|j: int| 0 <= j < items@.len() && items@[j].0 == slot.1;
+                    assert(map_slot_bytes(slot_map_view(out@), slot) == items@[j].1 as nat);
+                } else {
+                    assert(!(slot.0 == gpu && exists|j: int| 0 <= j < items@.len() && items@[j].0 == slot.1));
+                    assert(map_slot_bytes(slot_map_view(out@), slot) == map_slot_bytes(slot_map_view(base@), slot));
+                }
+            };
+        }
+        out
+    }
+
+    pub(crate) open spec fn spec_procs_map(procs: Seq<(ProcId, ProcState)>) -> Map<ProcId, SpecProc> {
+        Map::new(kv_map(procs).dom(), |p: ProcId| kv_map(procs)[p].spec_view())
+    }
+
+    pub(crate) open spec fn spec_limits_map(
+        limits: Seq<((DeploymentId, LocationId, EpochId), u64)>,
+    ) -> Map<(DeploymentId, LocationId, EpochId), nat> {
+        Map::new(kv_map(limits).dom(), |k: (DeploymentId, LocationId, EpochId)| kv_map(limits)[k] as nat)
+    }
+
+    pub(crate) open spec fn spec_lost_map(
+        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+    ) -> Map<Retainer, Map<(LocationId, ItemId), nat>> {
+        Map::new(kv_map(lost).dom(), |r: Retainer| slot_map_view(kv_map(lost)[r]@))
+    }
+
+    pub(crate) fn clone_procs_with_res(
+        procs: &Vec<(ProcId, ProcState)>,
+        p_idx: usize,
+        new_res: Vec<((LocationId, ItemId), u64)>,
+    ) -> (res: Vec<(ProcId, ProcState)>)
+        requires
+            kv_unique(procs@),
+            forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
+            (p_idx as int) < procs@.len(),
+            slot_map_wf(new_res@),
+        ensures
+            kv_unique(res@),
+            forall|i: int| 0 <= i < res@.len() ==> res@[i].1.wf(),
+            Self::spec_procs_map(res@) == Self::spec_procs_map(procs@).insert(
+                procs@[p_idx as int].0,
+                SpecProc {
+                    reservations: slot_map_view(new_res@),
+                    ..procs@[p_idx as int].1.spec_view()
+                },
+            ),
+            slot_map_view(new_res@).dom().finite(),
+    {
+        let mut out: Vec<(ProcId, ProcState)> = Vec::new();
+        let mut i: usize = 0;
+        let mut opt_res = Some(new_res);
+        while i < procs.len()
+            invariant
+                0 <= i <= procs@.len(),
+                kv_unique(procs@),
+                forall|j: int| 0 <= j < procs@.len() ==> procs@[j].1.wf(),
+                (p_idx as int) < procs@.len(),
+                i <= p_idx ==> opt_res.is_some() && slot_map_wf(opt_res.unwrap()@) && opt_res.unwrap()@ == new_res@,
+                out@.len() == i,
+                forall|j: int| 0 <= j < i ==> out@[j].0 == procs@[j].0,
+                forall|j: int| 0 <= j < i && j != p_idx as int ==>
+                    out@[j].1.spec_view() == procs@[j].1.spec_view(),
+                i > p_idx ==> out@[p_idx as int].1.spec_view() == (SpecProc {
+                    reservations: slot_map_view(new_res@),
+                    ..procs@[p_idx as int].1.spec_view()
+                }),
+                forall|j: int| 0 <= j < i ==> out@[j].1.wf(),
+            decreases procs@.len() - i,
+        {
+            let pid = procs[i].0;
+            let st = &procs[i].1;
+            let r_map = if i == p_idx {
+                match opt_res.take() {
+                    Some(v) => v,
+                    None => {
+                        proof { assert(false); }
+                        Vec::new()
+                    }
+                }
+            } else {
+                clone_slot_map(&st.reservations)
+            };
+            out.push((pid, ProcState {
+                identity: st.identity,
+                lifecycle: st.lifecycle,
+                epoch: st.epoch,
+                claim: st.claim,
+                alive: st.alive,
+                shoot: st.shoot,
+                reservations: r_map,
+            }));
+            i += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(procs@);
+            lemma_kv_dom_finite(out@);
+            lemma_kv_dom_finite(new_res@);
+            let pre_m = Self::spec_procs_map(procs@);
+            let post_m = Self::spec_procs_map(out@);
+            let pid0 = procs@[p_idx as int].0;
+            let exp_m = pre_m.insert(
+                pid0,
+                SpecProc {
+                    reservations: slot_map_view(new_res@),
+                    ..procs@[p_idx as int].1.spec_view()
+                },
+            );
+            assert(post_m =~= exp_m) by {
+                assert forall|p: ProcId| post_m.contains_key(p) <==> exp_m.contains_key(p) by {
+                    if post_m.contains_key(p) {
+                        let j = choose|j: int| 0 <= j < out@.len() && out@[j].0 == p;
+                        assert(procs@[j].0 == p);
+                    }
+                    if exp_m.contains_key(p) {
+                        if p == pid0 {
+                            assert(out@[p_idx as int].0 == p);
+                        } else {
+                            let j = choose|j: int| 0 <= j < procs@.len() && procs@[j].0 == p;
+                            assert(out@[j].0 == p);
+                        }
+                    }
+                };
+                assert forall|p: ProcId| post_m.contains_key(p) implies post_m[p] == exp_m[p] by {
+                    let j = choose|j: int| 0 <= j < out@.len() && out@[j].0 == p;
+                    assert(kv_map(out@)[p] == out@[j].1);
+                    assert(kv_map(procs@)[p] == procs@[j].1);
+                    if p == pid0 {
+                        assert(j == p_idx as int);
+                    } else {
+                        assert(j != p_idx as int);
+                    }
+                };
+            };
+        }
+        out
+    }
+
+    pub(crate) fn build_reserve_limits(
+        limits: &Vec<((DeploymentId, LocationId, EpochId), u64)>,
+        d: DeploymentId,
+        gpu: LocationId,
+        ep: EpochId,
+        limit: Option<u64>,
+    ) -> (res: Vec<((DeploymentId, LocationId, EpochId), u64)>)
+        requires
+            kv_unique(limits@),
+            forall|j: int| 0 <= j < limits@.len() ==> limits@[j].1 > 0,
+        ensures
+            kv_unique(res@),
+            forall|j: int| 0 <= j < res@.len() ==> res@[j].1 > 0,
+            Self::spec_limits_map(res@) == match limit {
+                Some(nv) if nv > 0 => Self::spec_limits_map(limits@).insert((d, gpu, ep), nv as nat),
+                _ => Self::spec_limits_map(limits@),
+            },
+    {
+        let mut limits1: Vec<((DeploymentId, LocationId, EpochId), u64)> = Vec::new();
+        let mut li: usize = 0;
+        let mut lim_found = false;
+        while li < limits.len()
+            invariant
+                0 <= li <= limits@.len(),
+                kv_unique(limits@),
+                forall|j: int| 0 <= j < limits@.len() ==> limits@[j].1 > 0,
+                kv_unique(limits1@),
+                forall|j: int| 0 <= j < limits1@.len() ==> limits1@[j].1 > 0,
+                lim_found <==> exists|j: int| 0 <= j < li && limits@[j].0 == (d, gpu, ep),
+                forall|k: (DeploymentId, LocationId, EpochId)| kv_dom(limits1@).contains(k) <==>
+                    exists|j: int| 0 <= j < li && limits@[j].0 == k,
+                forall|k: (DeploymentId, LocationId, EpochId)| kv_dom(limits1@).contains(k) ==>
+                    kv_map(limits1@)[k] == (
+                        if k == (d, gpu, ep) && matches!(limit, Some(v) if v > 0) {
+                            limit.unwrap()
+                        } else {
+                            kv_map(limits@)[k]
+                        }),
+            decreases limits@.len() - li,
+        {
+            let (k, v) = limits[li];
+            let next_v = if k.0 == d && k.1 == gpu && k.2 == ep {
+                lim_found = true;
+                match limit {
+                    Some(nv) if nv > 0 => nv,
+                    _ => v,
+                }
+            } else {
+                v
+            };
+            proof {
+                lemma_kv_dom_finite(limits1@);
+                lemma_kv_dom_finite(limits@);
+                assert(!kv_dom(limits1@).contains(k));
+            }
+            let ghost pre_l = limits1@;
+            limits1.push((k, next_v));
+            proof { lemma_kv_push_fresh(pre_l, k, next_v); }
+            li += 1;
+        }
+        if !lim_found {
+            if let Some(nv) = limit {
+                if nv > 0 {
+                    proof { lemma_kv_dom_finite(limits1@); }
+                    let ghost pre_l = limits1@;
+                    limits1.push(((d, gpu, ep), nv));
+                    proof { lemma_kv_push_fresh(pre_l, (d, gpu, ep), nv); }
+                }
+            }
+        }
+        proof {
+            lemma_kv_dom_finite(limits@);
+            lemma_kv_dom_finite(limits1@);
+            assert(Self::spec_limits_map(limits1@) =~= match limit {
+                Some(nv) if nv > 0 => Self::spec_limits_map(limits@).insert((d, gpu, ep), nv as nat),
+                _ => Self::spec_limits_map(limits@),
+            });
+        }
+        limits1
+    }
+
+    pub(crate) fn build_reserve_lost(
+        lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        retainer: Retainer,
+        gpu: LocationId,
+        items: &Vec<(ItemId, u64)>,
+    ) -> (res: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>)
+        requires
+            kv_unique(lost@),
+            forall|j: int| 0 <= j < lost@.len() ==> slot_map_wf(lost@[j].1@) && lost@[j].1@.len() > 0,
+            kv_unique(items@),
+        ensures
+            kv_unique(res@),
+            forall|j: int| 0 <= j < res@.len() ==> slot_map_wf(res@[j].1@) && res@[j].1@.len() > 0,
+            Self::spec_lost_map(res@) == {
+                let pre_m = Self::spec_lost_map(lost@);
+                if pre_m.contains_key(retainer) {
+                    let kept = spec_reserve_lost_kept(pre_m[retainer], gpu, item_map_nat_view(items@));
+                    if kept.dom().is_empty() { pre_m.remove(retainer) } else { pre_m.insert(retainer, kept) }
+                } else {
+                    pre_m
+                }
+            },
+            forall|r: Retainer| #[trigger] Self::spec_lost_map(res@).contains_key(r) ==> {
+                &&& Self::spec_lost_map(res@)[r].dom().finite()
+                &&& forall|slot: (LocationId, ItemId)|
+                    #[trigger] Self::spec_lost_map(res@)[r].contains_key(slot)
+                        ==> Self::spec_lost_map(res@)[r][slot] > 0
+            },
+    {
+        let mut lost1: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)> = Vec::new();
+        let mut oi: usize = 0;
+        while oi < lost.len()
+            invariant
+                0 <= oi <= lost@.len(),
+                kv_unique(lost@),
+                forall|j: int| 0 <= j < lost@.len() ==> slot_map_wf(lost@[j].1@) && lost@[j].1@.len() > 0,
+                kv_unique(items@),
+                kv_unique(lost1@),
+                forall|j: int| 0 <= j < lost1@.len() ==> slot_map_wf(lost1@[j].1@) && lost1@[j].1@.len() > 0,
+                forall|r: Retainer| kv_dom(lost1@).contains(r) <==> (
+                    exists|j: int| 0 <= j < oi && lost@[j].0 == r && (
+                        r != retainer
+                        || !spec_reserve_lost_kept(slot_map_view(lost@[j].1@), gpu, item_map_nat_view(items@)).dom().is_empty()
+                    )
+                ),
+                forall|r: Retainer| kv_dom(lost1@).contains(r) ==>
+                    slot_map_view(kv_map(lost1@)[r]@) =~= (
+                        if r == retainer {
+                            spec_reserve_lost_kept(slot_map_view(kv_map(lost@)[r]@), gpu, item_map_nat_view(items@))
+                        } else {
+                            slot_map_view(kv_map(lost@)[r]@)
+                        }),
+            decreases lost@.len() - oi,
+        {
+            let r = lost[oi].0;
+            if r.0 == retainer.0 && r.1 == retainer.1 && r.2 == retainer.2 {
+                let src = &lost[oi].1;
+                let mut kept_slots: Vec<((LocationId, ItemId), u64)> = Vec::new();
+                let mut si: usize = 0;
+                while si < src.len()
+                    invariant
+                        0 <= si <= src@.len(),
+                        slot_map_wf(src@),
+                        kv_unique(items@),
+                        slot_map_wf(kept_slots@),
+                        forall|slot: (LocationId, ItemId)| kv_dom(kept_slots@).contains(slot) <==> (
+                            exists|m: int| 0 <= m < si && src@[m].0 == slot
+                                && !(slot.0 == gpu && item_map_nat_view(items@).contains_key(slot.1))
+                        ),
+                        forall|slot: (LocationId, ItemId)| kv_dom(kept_slots@).contains(slot) ==>
+                            kv_map(kept_slots@)[slot] == kv_map(src@)[slot],
+                    decreases src@.len() - si,
+                {
+                    let (slot, b) = src[si];
+                    let mut in_items = false;
+                    let mut ii: usize = 0;
+                    while ii < items.len()
+                        invariant
+                            0 <= ii <= items@.len(),
+                            in_items <==> exists|m: int| 0 <= m < ii && items@[m].0 == slot.1,
+                        decreases items@.len() - ii,
+                    {
+                        if items[ii].0 == slot.1 {
+                            in_items = true;
+                        }
+                        ii += 1;
+                    }
+                    proof {
+                        lemma_kv_dom_finite(items@);
+                        if in_items {
+                            let m = choose|m: int| 0 <= m < items@.len() && items@[m].0 == slot.1;
+                            assert(kv_dom(items@).contains(slot.1));
+                        }
+                        if item_map_nat_view(items@).contains_key(slot.1) {
+                            let m = choose|m: int| 0 <= m < items@.len() && items@[m].0 == slot.1;
+                            assert(in_items);
+                        }
+                        assert(in_items <==> item_map_nat_view(items@).contains_key(slot.1));
+                    }
+                    if !(slot.0 == gpu && in_items) {
+                        proof {
+                            lemma_kv_dom_finite(kept_slots@);
+                            lemma_kv_dom_finite(src@);
+                            assert(!kv_dom(kept_slots@).contains(slot));
+                        }
+                        let ghost pre_ks = kept_slots@;
+                        kept_slots.push((slot, b));
+                        proof { lemma_kv_push_fresh(pre_ks, slot, b); }
+                    }
+                    si += 1;
+                }
+                proof {
+                    lemma_kv_dom_finite(src@);
+                    lemma_kv_dom_finite(kept_slots@);
+                    lemma_kv_dom_finite(lost@);
+                    lemma_kv_dom_finite(lost1@);
+                    assert(slot_map_view(kept_slots@) =~= spec_reserve_lost_kept(slot_map_view(src@), gpu, item_map_nat_view(items@)));
+                }
+                if !kept_slots.is_empty() {
+                    proof {
+                        lemma_kv_dom_finite(kept_slots@);
+                        assert(slot_map_view(kept_slots@).contains_key(kept_slots@[0].0));
+                    }
+                    let ghost pre_l = lost1@;
+                    lost1.push((r, kept_slots));
+                    proof { lemma_kv_push_fresh(pre_l, r, kept_slots); }
+                } else {
+                    proof {
+                        assert(slot_map_view(kept_slots@).dom() =~= Set::empty());
+                    }
+                }
+            } else {
+                let copy = clone_slot_map(&lost[oi].1);
+                proof {
+                    lemma_kv_dom_finite(lost@);
+                    lemma_kv_dom_finite(lost1@);
+                    assert(!kv_dom(lost1@).contains(r));
+                }
+                let ghost pre_l = lost1@;
+                lost1.push((r, copy));
+                proof { lemma_kv_push_fresh(pre_l, r, copy); }
+            }
+            oi += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(lost@);
+            lemma_kv_dom_finite(lost1@);
+            let pre_m = Self::spec_lost_map(lost@);
+            let exp_m = if pre_m.contains_key(retainer) {
+                let kept = spec_reserve_lost_kept(pre_m[retainer], gpu, item_map_nat_view(items@));
+                if kept.dom().is_empty() { pre_m.remove(retainer) } else { pre_m.insert(retainer, kept) }
+            } else {
+                pre_m
+            };
+            assert(Self::spec_lost_map(lost1@) =~= exp_m);
+            assert forall|r: Retainer| #[trigger] Self::spec_lost_map(lost1@).contains_key(r) implies {
+                &&& Self::spec_lost_map(lost1@)[r].dom().finite()
+                &&& forall|slot: (LocationId, ItemId)|
+                    #[trigger] Self::spec_lost_map(lost1@)[r].contains_key(slot)
+                        ==> Self::spec_lost_map(lost1@)[r][slot] > 0
+            } by {
+                let j = choose|j: int| 0 <= j < lost1@.len() && lost1@[j].0 == r;
+                lemma_kv_dom_finite(lost1@[j].1@);
+            };
+        }
+        lost1
+    }
+
+    pub(crate) fn has_positive_item(items: &Vec<(ItemId, u64)>) -> (res: bool)
+        requires
+            kv_unique(items@),
+        ensures
+            res <==> exists|it: ItemId|
+                #[trigger] item_map_nat_view(items@).contains_key(it)
+                && item_map_nat_view(items@)[it] > 0,
+            item_map_nat_view(items@).dom().finite(),
+    {
+        let mut any_pos = false;
+        let mut ii: usize = 0;
+        while ii < items.len()
+            invariant
+                0 <= ii <= items@.len(),
+                any_pos <==> exists|m: int| 0 <= m < ii && items@[m].1 > 0,
+            decreases items@.len() - ii,
+        {
+            if items[ii].1 > 0 {
+                any_pos = true;
+            }
+            ii += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(items@);
+            let g_items = item_map_nat_view(items@);
+            if any_pos {
+                let m = choose|m: int| 0 <= m < items@.len() && items@[m].1 > 0;
+                assert(g_items.contains_key(items@[m].0) && g_items[items@[m].0] == items@[m].1 as nat);
+            }
+            if exists|it: ItemId| #[trigger] g_items.contains_key(it) && g_items[it] > 0 {
+                let it = choose|it: ItemId| #[trigger] g_items.contains_key(it) && g_items[it] > 0;
+                let m = choose|m: int| 0 <= m < items@.len() && items@[m].0 == it;
+                assert(items@[m].1 > 0);
+            }
+        }
+        any_pos
+    }
+
+
+    pub(crate) fn do_reserve(
+        &mut self,
+        proc_id: ProcId,
+        gpu: LocationId,
+        limit: Option<u64>,
+        items_in: &Vec<(ItemId, u64)>,
+    )
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::Reserve { proc_id, gpu, limit, items: *items_in }),
+    {
+        if items_repeat(items_in) {
+            self.refuse(Refusal::Repeated);
+            return;
+        }
+        let items = clone_items(items_in);
+        let ghost g_items = item_map_nat_view(items@);
+        let ghost g_lim = match limit { Some(v) => Some(v as nat), None => None };
+
+        if !self.is_connected(proc_id) {
+            self.refuse(Refusal::UnknownProcess);
+            return;
+        }
+        if !self.is_current(proc_id) {
+            self.refuse(Refusal::StaleClaim);
+            return;
+        }
+        let p_idx = match self.find_proc(proc_id) {
+            Some(i) => i,
+            None => {
+                proof { assert(false); }
+                return;
+            }
+        };
+        let d = self.procs[p_idx].1.identity.deployment;
+        let scope = self.procs[p_idx].1.identity.scope;
+        let ep = self.procs[p_idx].1.epoch;
+        let retainer: Retainer = (d, scope, ep);
+
+        let limits1 = Self::build_reserve_limits(&self.limits, d, gpu, ep, limit);
+        let new_res = Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, &items);
+        let procs1 = Self::clone_procs_with_res(&self.procs, p_idx, new_res);
+        let lost1 = Self::build_reserve_lost(&self.lost, retainer, gpu, &items);
+
+        let ghost cand_spec = DeviceStorageSpec {
+            limits: Self::spec_limits_map(limits1@),
+            procs: Self::spec_procs_map(procs1@),
+            lost: Self::spec_lost_map(lost1@),
+            ..self.spec_view()
+        };
+        proof {
+            let pre_s = self.spec_view();
+            assert(Self::spec_limits_map(self.limits@) =~= pre_s.limits);
+            assert(Self::spec_procs_map(self.procs@) =~= pre_s.procs);
+            assert(Self::spec_lost_map(self.lost@) =~= pre_s.lost);
+            assert(pre_s.deployments.contains_key(d)) by {
+                if !pre_s.deployments.contains_key(d) {
+                    assert(pre_s.dep_of(d).claim == 0);
+                }
+            };
+            assert(cand_spec.proc_inv());
+            assert(cand_spec.dep_and_quota_inv());
+        }
+
+        if let Some(lim) = Self::limit_in(&limits1, d, gpu) {
+            match self.usage_checked_with(d, gpu, &procs1, &lost1, &self.ts_reservations, Ghost(cand_spec)) {
+                Some(u1) if u1 <= lim => {}
+                _ => {
+                    self.refuse(Refusal::QuotaExceeded);
+                    return;
+                }
+            }
+        }
+
+        self.limits = limits1;
+        self.procs = procs1;
+        self.lost = lost1;
+        let any_pos = Self::has_positive_item(&items);
+        if any_pos {
+            set_de_remove(&mut self.weights_only, (d, ep));
+        }
+        self.respond(Done::Reserved { gpu, deployment: Some(d) });
+        proof {
+            let pre_s = old(self).spec_view();
+            let post_s = self.spec_view();
+            assert(post_s.limits =~= cand_spec.limits);
+            assert(post_s.procs =~= cand_spec.procs);
+            assert(post_s.lost =~= cand_spec.lost);
+            assert(post_s.usage(d, gpu) == cand_spec.usage(d, gpu)) by {
+                assert(post_s.storages_of(d, gpu) =~= cand_spec.storages_of(d, gpu));
+                assert forall|sc: ScopeId, e0: EpochId, it: ItemId|
+                    post_s.worker_res_values(d, gpu, sc, e0, it) =~= cand_spec.worker_res_values(d, gpu, sc, e0, it)
+                by {};
+                lemma_same_usage_if_same_res_and_sto(cand_spec, post_s, d, gpu);
+            };
+            assert(post_s.fits(d, gpu));
+            assert(spec_reserve(pre_s, post_s, proc_id, gpu, g_lim, g_items));
+            lemma_step_reserve_preserves(pre_s, post_s, proc_id, gpu, g_lim, g_items);
+            lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    pub(crate) fn do_ts_reserve(&mut self, gpu: LocationId, items_in: &Vec<(ItemId, u64)>)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::TransferServerReserve { gpu, items: *items_in }),
+    {
+        if items_repeat(items_in) {
+            self.refuse(Refusal::Repeated);
+            return;
+        }
+        let items = clone_items(items_in);
+        let ghost g_items = item_map_nat_view(items@);
+        let ts1 = Self::apply_slot_vec(&self.ts_reservations, gpu, &items);
+
+        let ghost res1_map = slot_map_view(ts1@);
+        let ghost cand_spec = DeviceStorageSpec {
+            ts: SpecTs {
+                up: ts1@.len() > 0,
+                conn: ts1@.len() > 0,
+                alive: ts1@.len() > 0,
+                res: res1_map,
+            },
+            ..self.spec_view()
+        };
+        proof {
+            lemma_kv_dom_finite(ts1@);
+            assert(cand_spec.proc_inv());
+            assert(cand_spec.dep_and_quota_inv());
+        }
+
+        let mut di: usize = 0;
+        while di < self.deployments.len()
+            invariant
+                0 <= di <= self.deployments@.len(),
+                self.wf_struct() && self.spec_view().spec_inv(),
+                self.spec_view() == old(self).spec_view(),
+                self.deployments@ == old(self).deployments@,
+                self.procs@ == old(self).procs@,
+                self.lost@ == old(self).lost@,
+                self.tensors == old(self).tensors,
+                self.storages == old(self).storages,
+                self.limits@ == old(self).limits@,
+                self.heads@ == old(self).heads@,
+                self.weights_only@ == old(self).weights_only@,
+                self.ts_reservations@ == old(self).ts_reservations@,
+                self.gpu_locations@ == old(self).gpu_locations@,
+                self.outputs == old(self).outputs,
+                slot_map_wf(ts1@),
+                cand_spec == (DeviceStorageSpec {
+                    ts: SpecTs {
+                        up: ts1@.len() > 0,
+                        conn: ts1@.len() > 0,
+                        alive: ts1@.len() > 0,
+                        res: res1_map,
+                    },
+                    ..old(self).spec_view()
+                }),
+                res1_map == slot_map_view(ts1@),
+                res1_map == apply_slot_updates(old(self).spec_view().ts.res, gpu, item_map_nat_view(items@)),
+                cand_spec.proc_inv(),
+                cand_spec.dep_and_quota_inv(),
+                forall|j: int| 0 <= j < di ==> cand_spec.fits(self.deployments@[j].0, gpu),
+            decreases self.deployments@.len() - di,
+        {
+            let d = self.deployments[di].0;
+            if let Some(lim) = self.limit(d, gpu) {
+                match self.usage_checked_with(d, gpu, &self.procs, &self.lost, &ts1, Ghost(cand_spec)) {
+                    Some(u1) if u1 <= lim => {}
+                    _ => {
+                        self.refuse(Refusal::QuotaExceeded);
+                        return;
+                    }
+                }
+            }
+            di += 1;
+        }
+        self.ts_reservations = ts1;
+        self.respond(Done::Reserved { gpu, deployment: None });
+        proof {
+            lemma_kv_dom_finite(self.deployments@);
+            lemma_kv_dom_finite(self.ts_reservations@);
+            lemma_kv_dom_finite(items@);
+            assert(self.spec_view() == cand_spec);
+            assert forall|d: DeploymentId| self.spec_view().fits(d, gpu) by {
+                assert forall|e: EpochId|
+                    #[trigger] self.spec_view().limits.contains_key((d, gpu, e))
+                    && self.spec_view().limits[(d, gpu, e)] > 0
+                implies self.spec_view().usage(d, gpu) <= self.spec_view().limits[(d, gpu, e)] by {
+                    assert(self.spec_view().deployments.contains_key(d));
+                    let j = choose|j: int| 0 <= j < self.deployments@.len() && self.deployments@[j].0 == d;
+                    assert(cand_spec.fits(self.deployments@[j].0, gpu));
+                };
+            };
+            assert(res1_map.dom().is_empty() <==> self.ts_reservations@.len() == 0) by {
+                if self.ts_reservations@.len() > 0 {
+                    assert(res1_map.dom().contains(self.ts_reservations@[0].0));
+                }
+            };
+            assert(spec_ts_reserve(old(self).spec_view(), self.spec_view(), gpu, g_items));
+            lemma_step_ts_reserve_or_reset_preserves(old(self).spec_view(), self.spec_view());
+            lemma_effects_quiet(old(self).spec_view(), self.spec_view(), appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    pub(crate) fn do_ts_reset(&mut self)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::TransferServerReset),
+    {
+        self.ts_reservations.clear();
+        proof {
+            lemma_kv_dom_finite(self.ts_reservations@);
+            assert(slot_map_view(self.ts_reservations@) =~= Map::empty());
+            let pre_s = old(self).spec_view();
+            let post_s = self.spec_view();
+            assert(post_s.tasks =~= Map::new(
+                pre_s.tasks.dom(),
+                |t: u64| SpecTask {
+                    inflight: false,
+                    st: if pre_s.tasks[t].st == SpecTaskState::Run || pre_s.tasks[t].st == SpecTaskState::Lost {
+                        SpecTaskState::Done
+                    } else {
+                        pre_s.tasks[t].st
+                    },
+                    ..pre_s.tasks[t]
+                },
+            ));
+            assert(spec_ts_reset(pre_s, post_s));
+            lemma_step_ts_reserve_or_reset_preserves(pre_s, post_s);
+            lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    /// The claim a process states, resolved: the deployment's current claim when `token` is its
+    /// token, 0 (no claim) otherwise.
+    pub(crate) fn resolve_claim(&self, d: DeploymentId, token: Option<u128>) -> (res: u64)
+        requires
+            self.wf_struct(),
+        ensures
+            res as nat <= self.spec_view().dep_of(d).claim,
+            res == 0 || res as nat == self.spec_view().dep_of(d).claim,
+    {
+        match self.find_dep(d) {
+            Some(idx) => {
+                let dep = &self.deployments[idx].1;
+                match token {
+                    Some(t) if dep.claim > 0 && t == dep.secret => dep.claim,
+                    _ => 0,
+                }
+            }
+            None => 0,
+        }
+    }
+
+    pub(crate) fn do_launch_proc(&mut self, proc_id: ProcId, identity: ProcIdentity, epoch: EpochId, token: Option<u128>)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::LaunchProc { proc_id, identity, epoch, token }),
+    {
+        if self.find_proc(proc_id).is_some() {
+            proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), Seq::empty()); }
+            return;
+        }
+        let claim = self.resolve_claim(identity.deployment, token);
+        let _ = self.ensure_deployment(identity.deployment);
+        let pst = ProcState {
+            identity,
+            lifecycle: ProcLifecycle::Launched,
+            epoch,
+            claim,
+            alive: true,
+            shoot: ShootState::None,
+            reservations: Vec::new(),
+        };
+        let ghost pre_procs = self.procs@;
+        self.procs.push((proc_id, pst));
+        proof {
+            lemma_kv_dom_finite(pre_procs);
+            lemma_kv_push_fresh(pre_procs, proc_id, pst);
+            lemma_kv_dom_finite(pst.reservations@);
+            assert(slot_map_view(pst.reservations@) =~= Map::empty());
+            let pre = old(self).spec_view();
+            let post = self.spec_view();
+            assert(post.procs =~= pre.procs.insert(
+                proc_id,
+                SpecProc {
+                    identity,
+                    lifecycle: ProcLifecycle::Launched,
+                    epoch,
+                    claim: claim as nat,
+                    alive: true,
+                    shoot: ShootState::None,
+                    reservations: Map::empty(),
+                },
+            ));
+            assert(spec_launch_proc(pre, post, proc_id, identity, epoch, claim as nat));
+            lemma_step_misc_preserves(pre, post);
+            lemma_effects_quiet(pre, post, appended(old(self).queued(), self.queued()));
+            // The step `spec_take` names quantifies over the claim with the input's fields as
+            // arguments: state the witness through those fields.
+            let input = Input::LaunchProc { proc_id, identity, epoch, token };
+            match input {
+                Input::LaunchProc { proc_id: p, identity: id, epoch: e, .. } => {
+                    assert(spec_launch_proc(pre, post, p, id, e, claim as nat));
+                }
+                _ => {}
+            }
+            assert(spec_take(pre, post, input));
+        }
+    }
+
+    pub(crate) fn do_connect_proc(&mut self, proc_id: ProcId)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::ConnectProc { proc_id }),
+    {
+        let idx = match self.find_proc(proc_id) {
+            Some(i) => i,
+            None => {
+                proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), Seq::empty()); }
+                return;
+            }
+        };
+        if matches!(self.procs[idx].1.lifecycle, ProcLifecycle::Launched) && self.procs[idx].1.alive {
+            self.procs[idx].1.lifecycle = ProcLifecycle::Connected;
+            proof {
+                lemma_kv_field_update(old(self).procs@, self.procs@, idx as int);
+                let pre = old(self).spec_view();
+                let post = self.spec_view();
+                assert(post.procs =~= pre.procs.insert(
+                    proc_id,
+                    SpecProc { lifecycle: ProcLifecycle::Connected, ..pre.procs[proc_id] },
+                ));
+                assert(spec_connect_proc(pre, post, proc_id));
+                lemma_step_misc_preserves(pre, post);
+            }
+        }
+        proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), appended(old(self).queued(), self.queued())); }
+    }
+
+    pub(crate) fn do_proc_died(&mut self, proc_id: ProcId)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::ProcDied { proc_id }),
+    {
+        let idx = match self.find_proc(proc_id) {
+            Some(i) => i,
+            None => {
+                proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), Seq::empty()); }
+                return;
+            }
+        };
+        self.procs[idx].1.alive = false;
+        proof {
+            lemma_kv_field_update(old(self).procs@, self.procs@, idx as int);
+            let pre = old(self).spec_view();
+            let post = self.spec_view();
+            assert(post.procs =~= pre.procs.insert(proc_id, SpecProc { alive: false, ..pre.procs[proc_id] }));
+            assert(spec_proc_died(pre, post, proc_id));
+            lemma_step_misc_preserves(pre, post);
+            lemma_effects_quiet(pre, post, appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    /// Frees every allocation `p` was granted and did not put (`spec_drop_allocated`); returns
+    /// them.
+    pub(crate) fn drop_allocated(&mut self, p: ProcId) -> (released: Vec<StorageId>)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            final(self).wf_struct(),
+            final(self).spec_view() == (DeviceStorageSpec {
+                storages: spec_drop_allocated(old(self).spec_view().storages, p),
+                ..old(self).spec_view()
+            }),
+            released_ok(old(self).spec_view(), final(self).spec_view(), released@, 0),
+            final(self).same_small(old(self)),
+    {
+        let ghost pre = old(self).spec_view();
+        // The pending allocations, as a list: freeing one changes the index.
+        let mut pend: Vec<StorageId> = Vec::new();
+        let mut i: usize = 0;
+        proof { self.pending.lemma_wf_facts(); }
+        while i < self.pending.len()
+            invariant
+                self.wf_struct(),
+                self == old(self),
+                0 <= i <= self.pending.keys_spec().len(),
+                pend@ =~= self.pending.keys_spec().subrange(0, i as int),
+            decreases self.pending.keys_spec().len() - i,
+        {
+            pend.push(*self.pending.key_at(i));
+            i += 1;
+        }
+        proof {
+            self.pending.lemma_wf_facts();
+            assert(pend@ =~= self.pending.keys_spec());
+        }
+        let ghost target = spec_drop_allocated(pre.storages, p);
+        let mut released: Vec<StorageId> = Vec::new();
+        let mut j: usize = 0;
+        while j < pend.len()
+            invariant
+                self.wf_struct(),
+                0 <= j <= pend@.len(),
+                pend@ == old(self).pending.keys_spec(),
+                seq_unique(pend@),
+                pre == old(self).spec_view(),
+                pre.spec_inv(),
+                self.spec_view() == (DeviceStorageSpec { storages: self.spec_view().storages, ..pre }),
+                forall|s: StorageId| #[trigger] self.spec_view().storages.contains_key(s) <==> (
+                    pre.storages.contains_key(s) && !(
+                        pre.storages[s].state == StorageState::Allocated(StorageHolder::Proc(p))
+                        && exists|m: int| 0 <= m < j && pend@[m] == s)),
+                forall|s: StorageId| #[trigger] self.spec_view().storages.contains_key(s) ==>
+                    self.spec_view().storages[s] == pre.storages[s],
+                released_ok(pre, self.spec_view(), released@, 0),
+                self.same_small(old(self)),
+            decreases pend@.len() - j,
+        {
+            let s = pend[j];
+            let doomed = match self.storages.get(&s) {
+                Some(rec) => match rec.state {
+                    StorageState::Allocated(StorageHolder::Proc(q)) => q == p,
+                    _ => false,
+                },
+                None => false,
+            };
+            let ghost before = self.spec_view();
+            let ghost rel_before = released@;
+            proof {
+                assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
+            }
+            if doomed {
+                proof {
+                    // No tensor lies in a pending allocation: every tensor's storage is retained.
+                    let mem = members_view(self.storages);
+                    assert forall|x: TensorId| !mem[s].contains(x) by {
+                        if mem[s].contains(x) {
+                            assert(mem.contains_key(s));
+                            assert(pre.tensors.contains_key(x) && pre.tensors[x].storage == s);
+                        }
+                    };
+                    assert(mem[s] =~= Set::empty());
+                }
+                self.remove_storage(s);
+                released.push(s);
+                proof {
+                    lemma_released_step(pre, before, self.spec_view(), rel_before, released@, 0, Some(s));
+                }
+            }
+            proof {
+                let cur = self.spec_view();
+                assert forall|t: StorageId| #[trigger] cur.storages.contains_key(t) <==> (
+                    pre.storages.contains_key(t) && !(
+                        pre.storages[t].state == StorageState::Allocated(StorageHolder::Proc(p))
+                        && exists|m: int| 0 <= m < j + 1 && pend@[m] == t)) by {
+                    if t == s {
+                        if pre.storages.contains_key(t) && pre.storages[t].state == StorageState::Allocated(StorageHolder::Proc(p)) {
+                            assert(pend@[j as int] == t);
+                        }
+                    } else if exists|m: int| 0 <= m < j + 1 && pend@[m] == t {
+                        let m = choose|m: int| 0 <= m < j + 1 && pend@[m] == t;
+                        assert(m < j);
+                    }
+                };
+            }
+            j += 1;
+        }
+        proof {
+            let cur = self.spec_view();
+            assert(cur.storages =~= target) by {
+                assert forall|s: StorageId| #[trigger] cur.storages.contains_key(s) <==> target.contains_key(s) by {
+                    if pre.storages.contains_key(s) && pre.storages[s].state == StorageState::Allocated(StorageHolder::Proc(p)) {
+                        assert(old(self).pending.dom_spec().contains(s));
+                        assert(old(self).pending.keys_spec().contains(s));
+                        let m = choose|m: int| 0 <= m < pend@.len() && pend@[m] == s;
+                    }
+                };
+            };
+        }
+        released
+    }
+
+    pub(crate) fn do_disconnect_proc(&mut self, proc_id: ProcId)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::DisconnectProc { proc_id }),
+    {
+        if !self.is_connected(proc_id) {
+            proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), Seq::empty()); }
+            return;
+        }
+        let released = self.drop_allocated(proc_id);
+        let ghost mid = self.spec_view();
+        proof {
+            lemma_drop_allocated_preserves(old(self).spec_view(), proc_id);
+        }
+        self.close_proc(proc_id);
+        let ghost rel = released@;
+        let ghost q0 = self.queued();
+        self.respond(Done::Released);
+        let ghost q1 = self.queued();
+        self.release(released);
+        proof {
+            assert(q0 == old(self).queued());
+            lemma_grew_trans(q0, q1, self.queued());
+            let pre = old(self).spec_view();
+            let post = self.spec_view();
+            assert(spec_close_proc(mid, post, proc_id));
+            assert(mid == (DeviceStorageSpec { storages: spec_drop_allocated(pre.storages, proc_id), ..pre }));
+            assert(spec_disconnect_proc(pre, post, proc_id));
+            lemma_step_disconnect_preserves(pre, post, proc_id);
+            assert(post.storages == mid.storages);
+            assert(released_ok(pre, post, rel, 0));
+            assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) implies pre.storages.contains_key(s) by {
+                assert(mid.storages.contains_key(s));
+            };
+            assert forall|p: ProcId| !newly_killing(pre, post, p) by {
+                if post.procs.contains_key(p) && p != proc_id {
+                    assert(post.procs[p] == pre.procs[p]);
+                }
+            };
+            let out = appended(old(self).queued(), self.queued());
+            assert(out =~= appended(q0, q1) + appended(q1, self.queued()));
+            assert(appended(q0, q1) == seq![Output::Done(Done::Released)]);
+            assert(out[0] == Output::Done(Done::Released));
+            if rel.len() == 0 {
+                assert(out.len() == 1);
+            } else {
+                assert(out.len() == 2);
+                assert(match out[1] {
+                    Output::Release(r) => r.storages@ == rel,
+                    _ => false,
+                });
+            }
+            lemma_effects_released(pre, post, pre, rel, out);
+        }
+    }
+
+    /// The fence of `f.proc_id` ended: the process is out (its access ends with it) or kept its
+    /// GPU (every request that waits for it is refused from now on).
+    pub(crate) fn do_fenced(&mut self, f: Fenced)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::Fenced(f)),
+    {
+        let p = f.proc_id;
+        let idx = match self.find_proc(p) {
+            Some(i) => i,
+            None => {
+                self.refuse(Refusal::Unanswered);
+                return;
+            }
+        };
+        if !matches!(self.procs[idx].1.shoot, ShootState::Killing) {
+            self.refuse(Refusal::Unanswered);
+            return;
+        }
+        if !f.exited {
+            self.procs[idx].1.shoot = ShootState::Failed;
+            proof {
+                lemma_kv_field_update(old(self).procs@, self.procs@, idx as int);
+                let pre = old(self).spec_view();
+                let post = self.spec_view();
+                assert(post.procs =~= pre.procs.insert(p, SpecProc { shoot: ShootState::Failed, ..pre.procs[p] }));
+                assert(spec_shoot_failed(pre, post, p));
+                lemma_step_shoot_failed_preserves(pre, post, p);
+                lemma_effects_quiet(pre, post, appended(old(self).queued(), self.queued()));
+            }
+            return;
+        }
+        self.procs[idx].1.alive = false;
+        self.procs[idx].1.shoot = ShootState::Done;
+        let ghost mid = DeviceStorageSpec {
+            procs: old(self).spec_view().procs.insert(p, SpecProc { alive: false, ..old(self).spec_view().procs[p] }),
+            ..old(self).spec_view()
+        };
+        proof {
+            lemma_kv_field_update(old(self).procs@, self.procs@, idx as int);
+            assert(spec_proc_died(old(self).spec_view(), mid, p));
+            assert(self.spec_view().procs =~= mid.procs.insert(p, SpecProc { shoot: ShootState::Done, ..mid.procs[p] }));
+        }
+        let ghost after_procs = self.spec_view();
+        // Every tensor that names the process stops naming it.
+        let ids = index_snapshot(&self.refs, p);
+        let mut i: usize = 0;
+        while i < ids.len()
+            invariant
+                self.wf_struct(),
+                0 <= i <= ids@.len(),
+                seq_unique(ids@),
+                forall|x: TensorId| #[trigger] ids@.contains(x) <==> (
+                    after_procs.tensors.contains_key(x) && tensor_refers(after_procs.tensors[x], p)),
+                self.spec_view() == (DeviceStorageSpec { tensors: self.spec_view().tensors, ..after_procs }),
+                self.spec_view().tensors.dom() == after_procs.tensors.dom(),
+                forall|x: TensorId| #[trigger] self.spec_view().tensors.contains_key(x) ==>
+                    self.spec_view().tensors[x] == (if exists|m: int| 0 <= m < i && ids@[m] == x {
+                        unfence(after_procs.tensors[x], p)
+                    } else {
+                        after_procs.tensors[x]
+                    }),
+                self.same_small_but_procs(old(self)),
+                self.queued() == old(self).queued(),
+            decreases ids@.len() - i,
+        {
+            let x = ids[i];
+            proof {
+                assert(ids@.contains(x));
+                assert(!(exists|m: int| 0 <= m < i && ids@[m] == x)) by {
+                    if exists|m: int| 0 <= m < i && ids@[m] == x {
+                        let m = choose|m: int| 0 <= m < i && ids@[m] == x;
+                        assert(ids@[m] == ids@[i as int]);
+                    }
+                };
+                assert(self.spec_view().tensors.contains_key(x));
+            }
+            let mut t = self.remove_tensor(x);
+            if t.writer == Some(p) {
+                t.writer = None;
+            }
+            set_u64_remove(&mut t.standby, p);
+            set_u64_remove(&mut t.wrote, p);
+            proof {
+                assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
+                assert(t.spec_view() == unfence(after_procs.tensors[x], p));
+            }
+            self.insert_tensor(x, t);
+            proof {
+                let cur = self.spec_view();
+                assert forall|y: TensorId| #[trigger] cur.tensors.contains_key(y) implies
+                    cur.tensors[y] == (if exists|m: int| 0 <= m < i + 1 && ids@[m] == y {
+                        unfence(after_procs.tensors[y], p)
+                    } else {
+                        after_procs.tensors[y]
+                    }) by {
+                    if y == x {
+                        assert(ids@[i as int] == y);
+                    } else if exists|m: int| 0 <= m < i + 1 && ids@[m] == y {
+                        let m = choose|m: int| 0 <= m < i + 1 && ids@[m] == y;
+                        assert(m < i);
+                    }
+                };
+                assert(cur.tensors.dom() =~= after_procs.tensors.dom());
+            }
+            i += 1;
+        }
+        proof {
+            let pre = old(self).spec_view();
+            let post = self.spec_view();
+            assert(post.tensors =~= Map::new(
+                mid.tensors.dom(),
+                |id: (TensorKey, LocationId)| SpecTensor {
+                    writer: if mid.tensors[id].writer == Some(p) { None } else { mid.tensors[id].writer },
+                    standby: mid.tensors[id].standby.remove(p),
+                    wrote: mid.tensors[id].wrote.remove(p),
+                    ..mid.tensors[id]
+                },
+            )) by {
+                assert forall|y: TensorId| #[trigger] post.tensors.contains_key(y) implies post.tensors[y] == (SpecTensor {
+                    writer: if mid.tensors[y].writer == Some(p) { None } else { mid.tensors[y].writer },
+                    standby: mid.tensors[y].standby.remove(p),
+                    wrote: mid.tensors[y].wrote.remove(p),
+                    ..mid.tensors[y]
+                }) by {
+                    if ids@.contains(y) {
+                        let m = choose|m: int| 0 <= m < ids@.len() && ids@[m] == y;
+                    } else {
+                        assert(!tensor_refers(mid.tensors[y], p));
+                        assert(mid.tensors[y].standby.remove(p) =~= mid.tensors[y].standby);
+                        assert(mid.tensors[y].wrote.remove(p) =~= mid.tensors[y].wrote);
+                    }
+                };
+            };
+            assert(spec_shoot_done(mid, post, p));
+            assert(spec_fenced(pre, post, p));
+            lemma_step_fenced_preserves(pre, post, p);
+            lemma_effects_quiet(pre, post, appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    /// Forgets every process and head nothing refers to any more.
+    pub(crate) fn do_prune(&mut self)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::Prune),
+    {
+        let ghost pre = old(self).spec_view();
+        let mut kept: Vec<(ProcId, ProcState)> = Vec::new();
+        let ghost mut forgotten: Set<ProcId> = Set::empty();
+        let mut i: usize = 0;
+        proof {
+            lemma_kv_dom_finite(self.procs@);
+        }
+        while i < self.procs.len()
+            invariant
+                self.wf_struct(),
+                self == old(self),
+                pre == old(self).spec_view(),
+                pre.spec_inv(),
+                0 <= i <= self.procs@.len(),
+                kv_unique(kept@),
+                forall|k: int| 0 <= k < kept@.len() ==> kept@[k].1.wf(),
+                forall|q: ProcId| #[trigger] kv_map(kept@).contains_key(q) <==> (
+                    (exists|j: int| 0 <= j < i && self.procs@[j].0 == q) && !forgotten.contains(q)),
+                forall|q: ProcId| #[trigger] kv_map(kept@).contains_key(q) ==>
+                    pre.procs.contains_key(q) && kv_map(kept@)[q].spec_view() == pre.procs[q],
+                forall|q: ProcId| #[trigger] forgotten.contains(q) ==> spec_forgettable_proc(pre, q)
+                    && (exists|j: int| 0 <= j < i && self.procs@[j].0 == q),
+            decreases self.procs@.len() - i,
+        {
+            let p = self.procs[i].0;
+            proof {
+                lemma_kv_dom_finite(self.procs@);
+                assert(pre.procs.contains_key(p) && pre.procs[p] == self.procs@[i as int].1.spec_view());
+            }
+            let closed = matches!(self.procs[i].1.lifecycle, ProcLifecycle::Closed);
+            let killing = matches!(self.procs[i].1.shoot, ShootState::Killing);
+            if closed && !killing && !self.refers_any(p) {
+                proof {
+                    forgotten = forgotten.insert(p);
+                    assert(spec_forgettable_proc(pre, p));
+                    assert(0 <= i < i + 1 && self.procs@[i as int].0 == p);
+                    assert forall|q: ProcId| #[trigger] kv_map(kept@).contains_key(q) <==> (
+                        (exists|j: int| 0 <= j < i + 1 && self.procs@[j].0 == q) && !forgotten.contains(q)) by {
+                        if exists|j: int| 0 <= j < i + 1 && self.procs@[j].0 == q {
+                            let j = choose|j: int| 0 <= j < i + 1 && self.procs@[j].0 == q;
+                            if j == i {
+                                assert(forgotten.contains(q));
+                            }
+                        }
+                    };
+                }
+            } else {
+                let src = &self.procs[i].1;
+                let st = ProcState {
+                    identity: src.identity,
+                    lifecycle: src.lifecycle,
+                    epoch: src.epoch,
+                    claim: src.claim,
+                    alive: src.alive,
+                    shoot: src.shoot,
+                    reservations: clone_slot_map(&src.reservations),
+                };
+                proof {
+                    lemma_kv_dom_finite(kept@);
+                    assert(!kv_dom(kept@).contains(p)) by {
+                        if kv_map(kept@).contains_key(p) {
+                            let j = choose|j: int| 0 <= j < i && self.procs@[j].0 == p;
+                            assert(self.procs@[j].0 == self.procs@[i as int].0);
+                        }
+                    };
+                    assert(st.spec_view() == pre.procs[p]);
+                    assert(!forgotten.contains(p)) by {
+                        if forgotten.contains(p) {
+                            let j = choose|j: int| 0 <= j < i && self.procs@[j].0 == p;
+                            assert(self.procs@[j].0 == self.procs@[i as int].0);
+                        }
+                    };
+                }
+                let ghost before = kept@;
+                kept.push((p, st));
+                proof {
+                    lemma_kv_push_fresh(before, p, st);
+                    assert forall|q: ProcId| #[trigger] kv_map(kept@).contains_key(q) <==> (
+                        (exists|j: int| 0 <= j < i + 1 && self.procs@[j].0 == q) && !forgotten.contains(q)) by {
+                        if q == p {
+                            assert(0 <= i < i + 1 && self.procs@[i as int].0 == q);
+                        } else {
+                            assert(kv_map(kept@).contains_key(q) <==> kv_map(before).contains_key(q));
+                            if exists|j: int| 0 <= j < i + 1 && self.procs@[j].0 == q {
+                                let j = choose|j: int| 0 <= j < i + 1 && self.procs@[j].0 == q;
+                                assert(j != i);
+                            }
+                        }
+                    };
+                    assert forall|k: int| 0 <= k < kept@.len() implies kept@[k].1.wf() by {
+                        if k < before.len() {
+                            assert(kept@[k] == before[k]);
+                        }
+                    };
+                }
+            }
+            i += 1;
+        }
+        proof {
+            // Every process is kept or forgotten.
+            assert forall|q: ProcId| #[trigger] kv_map(kept@).contains_key(q) <==> (
+                pre.procs.contains_key(q) && !forgotten.contains(q)) by {
+                if pre.procs.contains_key(q) {
+                    let ks = self.procs@.map_values(|e: (ProcId, ProcState)| e.0);
+                    assert(kv_dom(self.procs@).contains(q));
+                    assert(ks.contains(q));
+                    let j = choose|j: int| 0 <= j < ks.len() && #[trigger] ks[j] == q;
+                    assert(self.procs@[j].0 == q);
+                }
+                if exists|j: int| 0 <= j < i && self.procs@[j].0 == q {
+                    let j = choose|j: int| 0 <= j < i && self.procs@[j].0 == q;
+                    assert(kv_dom(self.procs@).contains(self.procs@[j].0));
+                }
+            };
+        }
+        self.procs = kept;
+        proof {
+            let mid = self.spec_view();
+            lemma_kv_dom_finite(self.procs@);
+            assert(mid.procs =~= pre.procs.remove_keys(forgotten));
+        }
+        let ghost mid_procs = self.spec_view().procs;
+        let mut kept_heads: Vec<(HeadId, (DeploymentId, bool))> = Vec::new();
+        let ghost mut gone_heads: Set<HeadId> = Set::empty();
+        let mut h: usize = 0;
+        while h < self.heads.len()
+            invariant
+                self.wf_struct(),
+                pre == old(self).spec_view(),
+                0 <= h <= self.heads@.len(),
+                self.heads@ == old(self).heads@,
+                pre.heads == kv_map(self.heads@),
+                kv_unique(self.heads@),
+                kv_unique(kept_heads@),
+                forall|q: HeadId| #[trigger] kv_map(kept_heads@).contains_key(q) <==> (
+                    (exists|j: int| 0 <= j < h && self.heads@[j].0 == q) && !gone_heads.contains(q)),
+                forall|q: HeadId| #[trigger] kv_map(kept_heads@).contains_key(q) ==> kv_map(kept_heads@)[q] == kv_map(self.heads@)[q],
+                forall|q: HeadId| #[trigger] gone_heads.contains(q) ==> spec_forgettable_head(pre, q)
+                    && (exists|j: int| 0 <= j < h && self.heads@[j].0 == q),
+                self.spec_view().deployments == pre.deployments,
+                self.spec_view().sessions == pre.sessions,
+                self.spec_view().procs == mid_procs,
+                self.queued() == old(self).queued(),
+                self.deployments@ == old(self).deployments@,
+                self.sessions@ == old(self).sessions@,
+                self.limits@ == old(self).limits@,
+                self.lost@ == old(self).lost@,
+                self.weights_only@ == old(self).weights_only@,
+                self.ts_reservations@ == old(self).ts_reservations@,
+                self.gpu_locations@ == old(self).gpu_locations@,
+                self.tensors == old(self).tensors,
+                self.storages == old(self).storages,
+            decreases self.heads@.len() - h,
+        {
+            let (hid, (hd, connected)) = self.heads[h];
+            let forgettable = !connected && !self.heads_any(hid) && !self.opened_any(hid);
+            proof {
+                lemma_kv_dom_finite(self.heads@);
+                assert(pre.heads.contains_key(hid) && pre.heads[hid] == (hd, connected));
+            }
+            if forgettable {
+                proof {
+                    gone_heads = gone_heads.insert(hid);
+                    assert(spec_forgettable_head(pre, hid));
+                    assert(0 <= h < h + 1 && self.heads@[h as int].0 == hid);
+                    assert forall|q: HeadId| #[trigger] kv_map(kept_heads@).contains_key(q) <==> (
+                        (exists|j: int| 0 <= j < h + 1 && self.heads@[j].0 == q) && !gone_heads.contains(q)) by {
+                        if exists|j: int| 0 <= j < h + 1 && self.heads@[j].0 == q {
+                            let j = choose|j: int| 0 <= j < h + 1 && self.heads@[j].0 == q;
+                            if j == h {
+                                assert(gone_heads.contains(q));
+                            }
+                        }
+                    };
+                }
+            } else {
+                proof {
+                    lemma_kv_dom_finite(kept_heads@);
+                    assert(!kv_dom(kept_heads@).contains(hid)) by {
+                        if kv_map(kept_heads@).contains_key(hid) {
+                            let j = choose|j: int| 0 <= j < h && self.heads@[j].0 == hid;
+                            assert(self.heads@[j].0 == self.heads@[h as int].0);
+                        }
+                    };
+                    assert(!gone_heads.contains(hid)) by {
+                        if gone_heads.contains(hid) {
+                            let j = choose|j: int| 0 <= j < h && self.heads@[j].0 == hid;
+                            assert(self.heads@[j].0 == self.heads@[h as int].0);
+                        }
+                    };
+                }
+                let ghost before = kept_heads@;
+                kept_heads.push((hid, (hd, connected)));
+                proof {
+                    lemma_kv_push_fresh(before, hid, (hd, connected));
+                    assert forall|q: HeadId| #[trigger] kv_map(kept_heads@).contains_key(q) <==> (
+                        (exists|j: int| 0 <= j < h + 1 && self.heads@[j].0 == q) && !gone_heads.contains(q)) by {
+                        if q == hid {
+                            assert(0 <= h < h + 1 && self.heads@[h as int].0 == q);
+                        } else {
+                            assert(kv_map(kept_heads@).contains_key(q) <==> kv_map(before).contains_key(q));
+                            if exists|j: int| 0 <= j < h + 1 && self.heads@[j].0 == q {
+                                let j = choose|j: int| 0 <= j < h + 1 && self.heads@[j].0 == q;
+                                assert(j != h);
+                            }
+                        }
+                    };
+                }
+            }
+            h += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(self.heads@);
+            assert forall|q: HeadId| #[trigger] kv_map(kept_heads@).contains_key(q) <==> (
+                pre.heads.contains_key(q) && !gone_heads.contains(q)) by {
+                if pre.heads.contains_key(q) {
+                    let ks = self.heads@.map_values(|e: (HeadId, (DeploymentId, bool))| e.0);
+                    assert(kv_dom(self.heads@).contains(q));
+                    assert(ks.contains(q));
+                    let j = choose|j: int| 0 <= j < ks.len() && #[trigger] ks[j] == q;
+                    assert(self.heads@[j].0 == q);
+                }
+                if exists|j: int| 0 <= j < h && self.heads@[j].0 == q {
+                    let j = choose|j: int| 0 <= j < h && self.heads@[j].0 == q;
+                    assert(kv_dom(self.heads@).contains(self.heads@[j].0));
+                }
+            };
+        }
+        self.heads = kept_heads;
+        proof {
+            let post = self.spec_view();
+            lemma_kv_dom_finite(self.heads@);
+            assert(post.procs =~= pre.procs.remove_keys(forgotten));
+            assert(post.heads =~= pre.heads.remove_keys(gone_heads));
+            assert(post == (DeviceStorageSpec { procs: post.procs, heads: post.heads, ..pre }));
+            assert(spec_prune(pre, post, forgotten, gone_heads));
+            lemma_step_prune_preserves(pre, post, forgotten, gone_heads);
+            assert(appended(old(self).queued(), self.queued()) =~= Seq::<Output>::empty());
+            assert forall|p: ProcId| !newly_killing(pre, post, p) by {
+                if post.procs.contains_key(p) {
+                    assert(post.procs[p] == pre.procs[p]);
+                }
+            };
+            lemma_effects_quiet(pre, post, appended(old(self).queued(), self.queued()));
+        }
+    }
+
+    /// Whether `h` is the head of a deployment.
+    pub(crate) fn heads_any(&self, h: HeadId) -> (res: bool)
+        requires
+            self.wf_struct(),
+        ensures
+            !res ==> forall|d: DeploymentId| #[trigger] self.spec_view().deployments.contains_key(d) ==>
+                self.spec_view().deployments[d].head != Some(h),
+    {
+        let mut i: usize = 0;
+        while i < self.deployments.len()
+            invariant
+                self.wf_struct(),
+                0 <= i <= self.deployments@.len(),
+                forall|j: int| 0 <= j < i ==> self.deployments@[j].1.head != Some(h),
+            decreases self.deployments@.len() - i,
+        {
+            if self.deployments[i].1.head == Some(h) {
+                return true;
+            }
+            i += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(self.deployments@);
+            assert forall|d: DeploymentId| #[trigger] self.spec_view().deployments.contains_key(d) implies
+                self.spec_view().deployments[d].head != Some(h) by {
+                let j = choose|j: int| 0 <= j < self.deployments@.len() && self.deployments@[j].0 == d;
+            };
+        }
+        false
+    }
+
+    /// Whether `h` opened a session that has not closed.
+    pub(crate) fn opened_any(&self, h: HeadId) -> (res: bool)
+        requires
+            self.wf_struct(),
+        ensures
+            !res ==> forall|k: SessionId| #[trigger] self.spec_view().sessions.contains_key(k) ==>
+                self.spec_view().sessions[k].0 != h,
+    {
+        let mut i: usize = 0;
+        while i < self.sessions.len()
+            invariant
+                self.wf_struct(),
+                0 <= i <= self.sessions@.len(),
+                forall|j: int| 0 <= j < i ==> self.sessions@[j].1.0 != h,
+            decreases self.sessions@.len() - i,
+        {
+            if self.sessions[i].1.0 == h {
+                return true;
+            }
+            i += 1;
+        }
+        proof {
+            lemma_kv_dom_finite(self.sessions@);
+            assert forall|k: SessionId| #[trigger] self.spec_view().sessions.contains_key(k) implies
+                self.spec_view().sessions[k].0 != h by {
+                let j = choose|j: int| 0 <= j < self.sessions@.len() && self.sessions@[j].0 == k;
+            };
+        }
+        false
+    }
+
+}
+
+} // verus!
