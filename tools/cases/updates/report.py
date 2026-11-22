@@ -5,20 +5,18 @@
 scheduler or kernel point (`requests.jsonl`, `timeline.json`, `summary.json`,
 and each cycle's `E3-CYCLE` line, which the harness keeps as the change's
 output) and the control bundles, and writes the point's metrics and loss
-checks (protocol.md sections 4, 5 and 7) as JSON and Markdown:
+checks (protocol.md sections 4, 5, 7 and 12) as JSON and Markdown:
 
-- per cycle and side (switch, rollback): the window, the client gap, the
-  engine gap and their reference values, and whether the window's spans cover
-  it;
+- per cycle and side (switch, rollback): the window, the client gap and its
+  reference, the command's latency;
 - per side: median, p90 and max of each metric over the cycles, and the
-  steady-state gap distributions;
+  steady-state distribution of the gaps between token arrivals;
 - the loss checks: every request complete, 256 tokens streamed and counted,
   agreement with the controls (exact and by vLLM's near-tie rule), and every
   update ended as the protocol states.
 
 Times are nanoseconds of the host's `CLOCK_REALTIME`: the harness's run clock
-plus the timeline's `clock_offset` for client times, the store's own times for
-events and spans.
+plus the timeline's `clock_offset` for client times.
 """
 
 from __future__ import annotations
@@ -46,6 +44,14 @@ OUTPUT_TOKENS = 256
 
 SIDES = ("switch", "rollback")
 
+#: The per-side metrics, in the tables' order.
+METRICS = (
+    "client_gap_ms",
+    "reference_client_gap_ms",
+    "window_ms",
+    "command_ms",
+)
+
 
 def percentile(values: list[float], fraction: float) -> float | None:
     """The `fraction` quantile by linear interpolation between order
@@ -60,7 +66,7 @@ def percentile(values: list[float], fraction: float) -> float | None:
     return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
 
 
-def summary(values: list[float]) -> dict[str, Any]:
+def summary(values: list[float | None]) -> dict[str, Any]:
     present = [value for value in values if value is not None]
     return {
         "n": len(present),
@@ -119,54 +125,18 @@ def near_tie_mismatch(
     return None
 
 
-def first_outputs(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def first_outputs(
+    records: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
     """Each row's first successful output with tokens, in send order."""
     outputs: dict[str, dict[str, Any]] = {}
-    for record in sorted(
+    ordered = sorted(
         records, key=lambda item: item.get("client_send_time") or 0
-    ):
+    )
+    for record in ordered:
         if record.get("success") and record.get("token_ids"):
             outputs.setdefault(row_of(record), record)
     return outputs
-
-
-def longest_gap(
-    starts_ends: list[tuple[int, int]], low: int, high: int
-) -> int | None:
-    """The longest gap between consecutive intervals of a sorted, merged list
-    (`(start, end)` pairs) that intersects `[low, high]`; `None` when the
-    intervals do not reach past both edges (the window is not covered).
-    """  # noqa: D205
-    if not starts_ends or starts_ends[0][0] > low or starts_ends[-1][1] < high:
-        return None
-    longest = 0
-    for (_, end), (start, _) in zip(starts_ends, starts_ends[1:], strict=False):
-        # The idle interval (end, start) meets the window.
-        if end <= high and start >= low:
-            longest = max(longest, start - end)
-    return longest
-
-
-def merged(intervals: list[list[int]]) -> list[tuple[int, int]]:
-    """Overlapping or touching intervals joined, in start order."""
-    out: list[list[int]] = []
-    for start, end in sorted(intervals):
-        if out and start <= out[-1][1]:
-            out[-1][1] = max(out[-1][1], end)
-        else:
-            out.append([start, end])
-    return [(start, end) for start, end in out]
-
-
-def launches(spans: dict[str, list[list[int]]]) -> list[tuple[int, int]]:
-    """The union of every worker's launch spans: the times the GPU replayed a
-    batch.
-    """  # noqa: D205
-    union: list[list[int]] = []
-    for track, intervals in spans.items():
-        if track.startswith("launch@"):
-            union.extend(intervals)
-    return merged(union)
 
 
 def client_gap(arrivals: list[int], low: int, high: int) -> int | None:
@@ -187,7 +157,7 @@ def ms(value: int | None) -> float | None:
 
 
 def cycles_of(timeline: dict[str, Any]) -> list[dict[str, Any]]:
-    """Each change's cycle line, with the change's name and harness times."""
+    """Each change's cycle line, with the change's name and harness error."""
     cycles = []
     for change in timeline.get("changes", []):
         output = change.get("output") or ""
@@ -203,9 +173,26 @@ def cycles_of(timeline: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def window_of(cycle: dict[str, Any], side: str) -> tuple[int, int] | None:
-    part = cycle.get(side) or {}
-    window = part.get("window")
+    window = (cycle.get(side) or {}).get("window")
     return (int(window[0]), int(window[1])) if window else None
+
+
+def command_ms(cycle: dict[str, Any], side: str) -> float | None:
+    """The operator's wait for the side: a scheduler command's whole life;
+    for the kernel's switch, from the command's start to its `trial` line;
+    for the kernel's rollback, its window (the command ends at the
+    interrupt).
+    """  # noqa: D205
+    part = cycle.get(side) or {}
+    if "spawned" in part and "ended" in part:
+        return ms(int(part["ended"]) - int(part["spawned"]))
+    command = cycle.get("command") or {}
+    window = window_of(cycle, side)
+    if window is None:
+        return None
+    if side == "switch" and "spawned" in command:
+        return ms(window[1] - int(command["spawned"]))
+    return ms(window[1] - window[0])
 
 
 def cycle_span(cycle: dict[str, Any]) -> tuple[int, int]:
@@ -215,27 +202,19 @@ def cycle_span(cycle: dict[str, Any]) -> tuple[int, int]:
         window = window_of(cycle, side)
         if window:
             ends.append(window[1])
+        part = cycle.get(side) or {}
+        if part.get("ended"):
+            ends.append(int(part["ended"]))
     command = cycle.get("command") or {}
     if command.get("ended"):
         ends.append(int(command["ended"]))
-    for side in SIDES:
-        ended = (cycle.get(side) or {}).get("window")
-        if ended:
-            ends.append(int(ended[1]))
     return int(cycle["issued"]), max(ends)
-
-
-def reference_spans(cycle: dict[str, Any]) -> dict[str, list[list[int]]]:
-    """The spans of the cycle's reference window: `cycle.py` reads them with
-    the switch's, from before the first command to the switch's end.
-    """  # noqa: D205
-    switch = cycle.get("switch") or {}
-    return switch.get("spans") or {}
 
 
 def measure_cycles(
     cycles: list[dict[str, Any]], arrivals: list[int]
 ) -> list[dict[str, Any]]:
+    """Each cycle's windows, client gaps and their references."""
     rows = []
     for cycle in cycles:
         row: dict[str, Any] = {
@@ -244,7 +223,6 @@ def measure_cycles(
             "harness_error": cycle.get("harness_error"),
         }
         issued = int(cycle["issued"]) if cycle.get("issued") else None
-        reference_launches = launches(reference_spans(cycle))
         for side in SIDES:
             window = window_of(cycle, side)
             if window is None or issued is None:
@@ -254,22 +232,14 @@ def measure_cycles(
             length = high - low
             reference_high = issued - REFERENCE_GAP_NS
             reference_low = reference_high - min(length, REFERENCE_NS)
-            side_launches = launches(cycle[side].get("spans") or {})
-            engine = longest_gap(side_launches, low, high)
-            reference_engine = longest_gap(
-                reference_launches, reference_low, reference_high
-            )
             row[side] = {
                 "window": [low, high],
                 "window_ms": ms(length),
                 "client_gap_ms": ms(client_gap(arrivals, low, high)),
-                "engine_gap_ms": ms(engine),
                 "reference_client_gap_ms": ms(
                     client_gap(arrivals, reference_low, reference_high)
                 ),
-                "reference_engine_gap_ms": ms(reference_engine),
-                "covered": engine is not None and reference_engine is not None,
-                "switch_ms": cycle[side].get("switch_ms"),
+                "command_ms": command_ms(cycle, side),
             }
         rows.append(row)
     return rows
@@ -277,9 +247,10 @@ def measure_cycles(
 
 def steady_gaps(
     arrivals: list[int], cycles: list[dict[str, Any]]
-) -> dict[str, dict[str, Any]]:
-    """The distributions of the gaps outside every cycle: client arrival gaps
-    over the whole run, engine launch gaps over the reference windows' spans.
+) -> dict[str, Any]:
+    """The distribution of the gaps between consecutive token arrivals
+    outside every cycle (from 1 s before its first command to 1 s after its
+    end).
     """  # noqa: D205
     spans = [cycle_span(cycle) for cycle in cycles if cycle.get("issued")]
     excluded = [
@@ -289,33 +260,17 @@ def steady_gaps(
     def outside(low: int, high: int) -> bool:
         return all(high < start or low > end for start, end in excluded)
 
-    client = [
+    gaps = [
         (second - first) / 1e6
         for first, second in zip(arrivals, arrivals[1:], strict=False)
         if outside(first, second)
     ]
-    engine: list[float] = []
-    for cycle in cycles:
-        merged_launches = launches(reference_spans(cycle))
-        engine += [
-            (start - end) / 1e6
-            for (_, end), (start, _) in zip(
-                merged_launches, merged_launches[1:], strict=False
-            )
-            if outside(end, start)
-        ]
-
-    def described(values: list[float]) -> dict[str, Any]:
-        return {
-            "n": len(values),
-            "p50": percentile(values, 0.5),
-            "p99": percentile(values, 0.99),
-            "max": max(values) if values else None,
-        }
-
     return {
-        "client_gap_ms": described(client),
-        "engine_gap_ms": described(engine),
+        "n": len(gaps),
+        "p50": percentile(gaps, 0.5),
+        "p99": percentile(gaps, 0.99),
+        "p999": percentile(gaps, 0.999),
+        "max": max(gaps) if gaps else None,
     }
 
 
@@ -329,7 +284,8 @@ def loss_checks(
     """The loss criteria of protocol.md section 7."""
     incomplete, miscounted = [], []
     for record in records:
-        if not record.get("success") or record.get("finish_reason") != "length":
+        finished = record.get("finish_reason") == "length"
+        if not record.get("success") or not finished:
             incomplete.append(
                 {
                     "request": record.get("request_id"),
@@ -362,10 +318,8 @@ def loss_checks(
     trials = []
     if kind == "kernel":
         for cycle in cycles:
-            switch, rollback = (
-                window_of(cycle, "switch"),
-                window_of(cycle, "rollback"),
-            )
+            switch = window_of(cycle, "switch")
+            rollback = window_of(cycle, "rollback")
             if switch:
                 trials.append(
                     (switch[0], rollback[1] if rollback else switch[1])
@@ -459,19 +413,9 @@ def cell(value: Any) -> str:
     return "—" if value is None else f"{value:.2f}"
 
 
-#: The metrics of the per-side table, in its order.
-METRICS = (
-    "client_gap_ms",
-    "engine_gap_ms",
-    "window_ms",
-    "reference_client_gap_ms",
-    "reference_engine_gap_ms",
-)
-
 #: The per-cycle table's columns.
 CYCLE_HEADER = (
-    "| Cycle | Side | Window ms | Client gap ms | Engine gap ms "
-    "| Ref client ms | Ref engine ms | Covered |"
+    "| Cycle | Side | Client gap ms | Reference ms | Window ms | Command ms |"
 )
 
 
@@ -497,15 +441,13 @@ def markdown(result: dict[str, Any]) -> str:
                 f"{cell(stats['max'])} |"
             )
 
-    client = result["steady_state"]["client_gap_ms"]
-    engine = result["steady_state"]["engine_gap_ms"]
+    steady = result["steady_state_client_gap_ms"]
     lines += [
         "",
-        "Steady state outside every cycle (ms): client arrival gaps "
-        f"p50 {cell(client['p50'])}, p99 {cell(client['p99'])}, "
-        f"max {cell(client['max'])} (n {client['n']}); engine launch gaps "
-        f"p50 {cell(engine['p50'])}, p99 {cell(engine['p99'])}, "
-        f"max {cell(engine['max'])} (n {engine['n']}).",
+        "Gaps between consecutive token arrivals outside every cycle (ms): "
+        f"p50 {cell(steady['p50'])}, p99 {cell(steady['p99'])}, "
+        f"p99.9 {cell(steady['p999'])}, max {cell(steady['max'])} "
+        f"(n {steady['n']}).",
         "",
         "## Loss",
         "",
@@ -532,22 +474,17 @@ def markdown(result: dict[str, Any]) -> str:
             f"{consistency['agree_by_near_tie_rule']} by the near-tie rule."
         )
 
-    lines += ["", "## Cycles", "", CYCLE_HEADER, "| --- " * 8 + "|"]
+    lines += ["", "## Cycles", "", CYCLE_HEADER, "| --- " * 6 + "|"]
     for row in result["cycles"]:
         for side in SIDES:
             part = row.get(side)
             if not part:
-                lines.append(
-                    f"| {row['name']} | {side} |" + " — |" * 5 + " no |"
-                )
+                lines.append(f"| {row['name']} | {side} |" + " — |" * 4)
                 continue
-            values = [part[metric] for metric in METRICS]
-            ordered = [values[2], values[0], values[1], values[3], values[4]]
-            covered = "yes" if part["covered"] else "no"
             lines.append(
                 f"| {row['name']} | {side} | "
-                + " | ".join(cell(value) for value in ordered)
-                + f" | {covered} |"
+                + " | ".join(cell(part[metric]) for metric in METRICS)
+                + " |"
             )
     return "\n".join(lines) + "\n"
 
@@ -568,7 +505,7 @@ def main() -> None:
     offset = float(timeline["clock_offset"])
     cycles = cycles_of(timeline)
     kind = next(
-        (cycle.get("kind") for cycle in cycles if cycle.get("kind")), "unknown"
+        (cycle["kind"] for cycle in cycles if cycle.get("kind")), "unknown"
     )
 
     arrivals = sorted(
@@ -583,23 +520,13 @@ def main() -> None:
             metric: summary(
                 [row[side][metric] if row.get(side) else None for row in rows]
             )
-            for metric in (
-                "window_ms",
-                "client_gap_ms",
-                "engine_gap_ms",
-                "reference_client_gap_ms",
-                "reference_engine_gap_ms",
-            )
+            for metric in METRICS
         }
         for side in SIDES
     }
-    controls = {
-        "base": read_jsonl(args.control_base.resolve() / "requests.jsonl")
-    }
+    controls = {"base": read_jsonl(args.control_base / "requests.jsonl")}
     if args.control_kernel:
-        controls["kernel"] = read_jsonl(
-            args.control_kernel.resolve() / "requests.jsonl"
-        )
+        controls["kernel"] = read_jsonl(args.control_kernel / "requests.jsonl")
 
     result = {
         "point": bundle.name,
@@ -607,11 +534,13 @@ def main() -> None:
         "kind": kind,
         "harness_valid": bool(harness.get("validation", {}).get("valid")),
         "cycles_measured": len(rows),
-        "every_window_covered": all(
-            row[side] and row[side]["covered"] for row in rows for side in SIDES
+        "every_window_measured": all(
+            row[side] and row[side]["client_gap_ms"] is not None
+            for row in rows
+            for side in SIDES
         ),
         "summary": summaries,
-        "steady_state": steady_gaps(arrivals, cycles),
+        "steady_state_client_gap_ms": steady_gaps(arrivals, cycles),
         "loss": loss_checks(records, offset, cycles, kind, controls),
         "control_consistency": control_consistency(controls["base"]),
         "cycles": rows,
