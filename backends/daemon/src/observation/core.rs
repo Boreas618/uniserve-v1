@@ -189,6 +189,11 @@ impl Core {
         id
     }
 
+    /// The id of the last event appended, `0` before the first.
+    pub(super) fn last_event(&self) -> u64 {
+        *self.appended.borrow()
+    }
+
     pub(super) fn forget(&self, revision: u64) {
         self.stats
             .lock()

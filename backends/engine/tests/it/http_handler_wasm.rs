@@ -19,7 +19,7 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
     // An admin request's statement fetches `stats` rows through cursors: the cursor's first
     // fetch reads the one row, its next none.
     let fetched = std::sync::atomic::AtomicBool::new(false);
-    let fetch_stats = move |_cursor: u32, _names: &[String]| {
+    let fetch = move |_table: &str, _cursor: u32, _names: &[String]| {
         let row = br#"[{"time":1795678971000000000,"name":"request_success_total","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
         let done = fetched.swap(true, std::sync::atomic::Ordering::Relaxed);
         Ok(if done { b"[]".to_vec() } else { row.to_vec() })
@@ -33,7 +33,7 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
             capabilities: b"{}".to_vec(),
             stats_json: br#"[{"time":1795678971000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1},{"time":1795678974000000000,"name":"inter_token_latency_seconds","instrument":"histogram","labels":{},"value":0.0137,"histogram":{"count":212,"sum":2.904,"min":0.013,"max":0.029,"buckets":[{"lower":0.012,"upper":0.0131,"count":1},{"lower":0.0131,"upper":0.0143,"count":211}]},"revision":1}]"#.to_vec(),
             events_json: br#"[{"id":1,"kind":"step","message":"ok"}]"#.to_vec(),
-            fetch_stats: Some(std::sync::Arc::new(fetch_stats)),
+            fetch: Some(std::sync::Arc::new(fetch)),
             ..HandlerContext::default()
         },
     )

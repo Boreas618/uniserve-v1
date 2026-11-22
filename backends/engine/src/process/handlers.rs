@@ -38,16 +38,17 @@ pub struct HandlerContext {
     pub stats_json: Vec<u8>,
     pub events_json: Vec<u8>,
     pub generation_config: Vec<u8>,
-    // NAME-PENDING: `fetch_stats`.
-    /// Reads the next rows of a cursor over the observation store's `stats`
-    /// (`ObservationObject::fetch_stats`): given the cursor's number and the metrics its first
-    /// fetch declares it over, a JSON array of rows, empty once the cursor read every row, or why
-    /// they could not be read. `None` for a request that reads no `stats`.
+    // NAME-PENDING: `fetch`.
+    /// Reads the next rows of a cursor over one of the observation store's tables
+    /// (`ObservationObject::fetch_stats`, `ObservationObject::fetch_events`): given the table,
+    /// the cursor's number and the metrics or event kinds its first fetch declares it over, a
+    /// JSON array of rows, empty once the cursor read every row, or why they could not be read.
+    /// `None` for a request that reads no table.
     #[expect(
         clippy::type_complexity,
         reason = "one callable the host object calls, its signature that of the interface method"
     )]
-    pub fetch_stats: Option<Arc<dyn Fn(u32, &[String]) -> Result<Vec<u8>, String> + Send + Sync>>,
+    pub fetch: Option<Arc<dyn Fn(&str, u32, &[String]) -> Result<Vec<u8>, String> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for HandlerContext {
@@ -58,7 +59,7 @@ impl std::fmt::Debug for HandlerContext {
             .field("stats_json", &self.stats_json.len())
             .field("events_json", &self.events_json.len())
             .field("generation_config", &self.generation_config.len())
-            .field("fetch_stats", &self.fetch_stats.is_some())
+            .field("fetch", &self.fetch.is_some())
             .finish()
     }
 }
@@ -83,6 +84,23 @@ impl HandlerHostObject for SharedContext {
     }
 }
 
+impl SharedContext {
+    /// The next rows of cursor `cursor` over `table`, through the request's fetch.
+    fn fetch(&self, table: &str, cursor: u32, filter: &[String]) -> evoserve::Result<Vec<u8>> {
+        let ctx = self.context.load();
+        let Some(fetch) = &ctx.fetch else {
+            return Err(evoserve::Error::new(
+                "this request reads no table of the observation store",
+            ));
+        };
+        let rows = fetch(table, cursor, filter).map_err(evoserve::Error::new)?;
+        // Each batch of rows is input the handler's call processes: its budget bounds the work
+        // between two batches, so a statement over a table of any size runs to its end.
+        registry::rearm_budget();
+        Ok(rows)
+    }
+}
+
 impl ObservationObject for SharedContext {
     fn stats_snapshot(&self, names: &[String]) -> evoserve::Result<Vec<u8>> {
         let ctx = self.context.load();
@@ -96,17 +114,11 @@ impl ObservationObject for SharedContext {
     }
 
     fn fetch_stats(&self, cursor: u32, names: &[String]) -> evoserve::Result<Vec<u8>> {
-        let ctx = self.context.load();
-        let Some(fetch) = &ctx.fetch_stats else {
-            return Err(evoserve::Error::new(
-                "this request reads no `stats` of the observation store",
-            ));
-        };
-        let rows = fetch(cursor, names).map_err(evoserve::Error::new)?;
-        // Each batch of rows is input the handler's call processes: its budget bounds the work
-        // between two batches, so a statement over a table of any size runs to its end.
-        registry::rearm_budget();
-        Ok(rows)
+        self.fetch("stats", cursor, names)
+    }
+
+    fn fetch_events(&self, cursor: u32, kinds: &[String]) -> evoserve::Result<Vec<u8>> {
+        self.fetch("events", cursor, kinds)
     }
 
     fn events_snapshot(
@@ -322,7 +334,12 @@ pub(crate) fn filter_stats_json(data: &[u8], names: &[String]) -> Vec<u8> {
 
 /// Filters a serialized `events` JSON array in native Rust by `after_id`, `kinds`, and `limit`
 /// before crossing into wasm linear memory.
-fn filter_events_json(data: &[u8], kinds: &[String], after_id: u64, limit: u32) -> Vec<u8> {
+pub(crate) fn filter_events_json(
+    data: &[u8],
+    kinds: &[String],
+    after_id: u64,
+    limit: u32,
+) -> Vec<u8> {
     let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else {
         return data.to_vec();
     };

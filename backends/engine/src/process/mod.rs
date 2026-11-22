@@ -1003,66 +1003,77 @@ impl MainProcess {
         // The id the command's response names: the `HandleBytes`' own until its handler fetches,
         // then that of the `FetchResponse` that answered the handler's last fetch.
         let reply_to = Arc::new(AtomicU64::new(req.id));
-        // An admin request's handler reads `stats` from the daemon a message of rows at a time:
-        // each fetch reports a `Fetch` as the response to the command `reply_to` names, waits on
-        // the handler's thread for the `FetchResponse` that answers it, and makes that response
-        // the command the handler's next response answers.
+        // An admin request's handler reads the store's tables from the daemon a message of rows
+        // at a time: each fetch reports a `Fetch` as the response to the command `reply_to`
+        // names, waits on the handler's thread for the `FetchResponse` that answers it, and makes
+        // that response the command the handler's next response answers.
         #[expect(
             clippy::type_complexity,
-            reason = "the callable `HandlerContext::fetch_stats` holds"
+            reason = "the callable `HandlerContext::fetch` holds"
         )]
-        let fetch_stats: Option<
-            Arc<dyn Fn(u32, &[String]) -> std::result::Result<Vec<u8>, String> + Send + Sync>,
+        let fetch: Option<
+            Arc<dyn Fn(&str, u32, &[String]) -> std::result::Result<Vec<u8>, String> + Send + Sync>,
         > = if !req.is_admin {
             None
         } else if agreed.0 >= proto::FETCH {
             let fetches = Arc::clone(&self.fetches);
             let control = self.completed.0.clone();
             let reply_to = Arc::clone(&reply_to);
-            Some(Arc::new(move |cursor: u32, names: &[String]| {
-                let asked = reply_to.load(Ordering::Acquire);
-                let (answer, answered) = crossbeam_channel::bounded(1);
-                // Registered before the fetch is sent, so a response that arrives at once finds
-                // it.
-                service::lock(&fetches).insert(asked, (front, answer));
-                let fetch = wire::Fetch {
-                    cursor,
-                    names: names.to_vec(),
-                };
-                let sent = control.send(Completed::Operated {
-                    front,
-                    id: asked,
-                    result: Ok(Some(wire::operated::Reports::Fetch(fetch))),
-                });
-                if sent.is_err() {
-                    service::lock(&fetches).remove(&asked);
-                    return Err("the engine's control thread ended".to_owned());
-                }
-                let response = answered.recv().map_err(|_| {
-                    "the daemon's link closed before it answered the fetch".to_owned()
-                })?;
-                reply_to.store(response.id, Ordering::Release);
-                if response.error.is_empty() {
-                    Ok(response.rows)
-                } else {
-                    Err(response.error)
-                }
-            }))
+            Some(Arc::new(
+                move |table: &str, cursor: u32, names: &[String]| {
+                    let asked = reply_to.load(Ordering::Acquire);
+                    let (answer, answered) = crossbeam_channel::bounded(1);
+                    // Registered before the fetch is sent, so a response that arrives at once finds
+                    // it.
+                    service::lock(&fetches).insert(asked, (front, answer));
+                    let fetch = wire::Fetch {
+                        cursor,
+                        names: names.to_vec(),
+                        table: table.to_owned(),
+                    };
+                    let sent = control.send(Completed::Operated {
+                        front,
+                        id: asked,
+                        result: Ok(Some(wire::operated::Reports::Fetch(fetch))),
+                    });
+                    if sent.is_err() {
+                        service::lock(&fetches).remove(&asked);
+                        return Err("the engine's control thread ended".to_owned());
+                    }
+                    let response = answered.recv().map_err(|_| {
+                        "the daemon's link closed before it answered the fetch".to_owned()
+                    })?;
+                    reply_to.store(response.id, Ordering::Release);
+                    if response.error.is_empty() {
+                        Ok(response.rows)
+                    } else {
+                        Err(response.error)
+                    }
+                },
+            ))
         } else {
-            // A daemon of an earlier interface hands the table whole within the request: each
-            // cursor's first fetch reads the rows of its metrics, and its next none.
-            let table = std::mem::take(&mut req.stats_json);
+            // A daemon of an earlier interface hands the tables whole within the request: each
+            // cursor's first fetch reads the rows its filter admits, and its next none.
+            let stats = std::mem::take(&mut req.stats_json);
+            let events = std::mem::take(&mut req.events_json);
             let read = std::sync::Mutex::new(std::collections::BTreeSet::new());
-            Some(Arc::new(move |cursor: u32, names: &[String]| {
-                if !service::lock(&read).insert(cursor) || table.is_empty() {
-                    return Ok(b"[]".to_vec());
-                }
-                Ok(if names.is_empty() {
-                    table.clone()
-                } else {
-                    handlers::filter_stats_json(&table, names)
-                })
-            }))
+            Some(Arc::new(
+                move |table: &str, cursor: u32, filter: &[String]| {
+                    let rows = match table {
+                        "stats" => &stats,
+                        "events" => &events,
+                        other => return Err(format!("the request carries no table `{other}`")),
+                    };
+                    if !service::lock(&read).insert(cursor) || rows.is_empty() {
+                        return Ok(b"[]".to_vec());
+                    }
+                    Ok(match (table, filter.is_empty()) {
+                        (_, true) => rows.clone(),
+                        ("stats", false) => handlers::filter_stats_json(rows, filter),
+                        _ => handlers::filter_events_json(rows, filter, 0, 0),
+                    })
+                },
+            ))
         };
         let job_reply_to = Arc::clone(&reply_to);
         let job: Job = Box::new(move || {
@@ -1072,7 +1083,7 @@ impl MainProcess {
                     capabilities: req.capabilities,
                     stats_json: req.stats_json,
                     events_json: req.events_json,
-                    fetch_stats,
+                    fetch,
                     generation_config: chat.generation_config().to_vec(),
                 };
                 let policy = handlers::RequestPolicy {

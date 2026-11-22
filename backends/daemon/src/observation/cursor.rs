@@ -1,59 +1,113 @@
-//! Cursors over the `stats` table: its rows read a bounded batch at a time, so a reader in
+//! Cursors over the observation tables: their rows read a bounded batch at a time, so a reader in
 //! another process takes a table of any size a message at a time (`proto::FETCH_MAX_BYTES`)
 //! while the table goes on taking writes.
 //!
-//! A cursor is declared over the series its metrics hold at that moment, and reads them one
-//! after another. Each series is read whole under one hold of the table's lock, at the moment
-//! the cursor reaches it, as the series' one timeline without overlap (`stats` module
+//! A cursor over `stats` is declared over the series its metrics hold at that moment, and reads
+//! them one after another. Each series is read whole under one hold of the table's lock, at the
+//! moment the cursor reaches it, as the series' one timeline without overlap (`stats` module
 //! documentation): a sum over a cursor counts every write the series held then exactly once,
-//! whichever batch its rows land in. A series' rows a batch has no room for wait in the cursor
-//! for the next batch; the table's lock is never held across batches.
+//! whichever batch its rows land in.
+//!
+//! A cursor over `events` is declared over the events of its kinds appended up to that moment,
+//! and reads them in append order, the ones the table no longer retains when the cursor reaches
+//! them left out; the spans the deployment's processes hold, which are rows of the table but no
+//! entries of the store (`spans` module), are read once at the declaration, when its kinds admit
+//! them, and follow the stored events.
+//!
+//! The rows a batch has no room for wait in the cursor for the next batch; a table's lock is
+//! never held across batches.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::core::Core;
+use super::events::Event;
 use super::stats::Labels;
-use super::write_stat_row_json;
+use super::{event_row, write_stat_row_json};
 
 // NAME-PENDING: `Cursor`, `Cursor::fetch`.
-/// A cursor over the `stats` rows of a set of series ([`super::Store::cursor`]).
+/// A cursor over the rows of an observation table ([`super::Store::cursor`]).
 pub struct Cursor {
     core: Arc<Core>,
-    /// The series the cursor has not read yet, by name, label set and revision.
-    series: std::vec::IntoIter<(String, Labels, u64)>,
-    /// The JSON text of the rows of the series read last that no batch took yet, back to back,
-    /// with where each row ends in it.
+    source: Source,
+    /// The JSON text of the rows read last that no batch took yet, back to back, with where each
+    /// row ends in it.
     rest: Vec<u8>,
     ends: VecDeque<usize>,
     /// Where the first row no batch took starts in `rest`.
     start: usize,
 }
 
+/// What a cursor reads next.
+enum Source {
+    /// The `stats` series it has not read yet, by name, label set and revision.
+    Stats(std::vec::IntoIter<(String, Labels, u64)>),
+    /// The `events`: the stored ones of `kinds` (every kind when empty) after `after` up to
+    /// `until`, then `spans`.
+    Events {
+        kinds: Vec<String>,
+        after: u64,
+        until: u64,
+        spans: std::vec::IntoIter<Event>,
+    },
+}
+
 impl std::fmt::Debug for Cursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let table = match &self.source {
+            Source::Stats(_) => "stats",
+            Source::Events { .. } => "events",
+        };
         f.debug_struct("Cursor")
-            .field("series", &self.series.len())
+            .field("table", &table)
             .field("rows", &self.ends.len())
             .finish_non_exhaustive()
     }
 }
 
+/// The stored events a cursor reads under one hold of the table's lock: as many as a batch of
+/// [`proto::FETCH_MAX_BYTES`] holds of rows a few hundred bytes long, so the lock is held briefly.
+const EVENTS_PER_READ: usize = 4096;
+
 impl Cursor {
     /// A cursor over the rows of `series` in `core`'s `stats` table, read in that order.
-    pub(super) fn new(core: Arc<Core>, series: Vec<(String, Labels, u64)>) -> Self {
+    pub(super) fn stats(core: Arc<Core>, series: Vec<(String, Labels, u64)>) -> Self {
+        Self::over(core, Source::Stats(series.into_iter()))
+    }
+
+    /// A cursor over `core`'s stored events of `kinds` (every kind when empty) up to the event
+    /// `until`, then `spans`.
+    pub(super) fn events(
+        core: Arc<Core>,
+        kinds: Vec<String>,
+        until: u64,
+        spans: Vec<Event>,
+    ) -> Self {
+        Self::over(
+            core,
+            Source::Events {
+                kinds,
+                after: 0,
+                until,
+                spans: spans.into_iter(),
+            },
+        )
+    }
+
+    fn over(core: Arc<Core>, source: Source) -> Self {
         Self {
             core,
-            series: series.into_iter(),
+            source,
             rest: Vec::new(),
             ends: VecDeque::new(),
             start: 0,
         }
     }
 
-    /// The cursor's next rows as a JSON array of at most `max_bytes`, in the schema of
-    /// `Store::stats_snapshot_json`; an empty array once it read every row. A row longer than
-    /// `max_bytes` goes alone, so every fetch before the last moves the cursor on.
+    /// The cursor's next rows as a JSON array of at most `max_bytes`, in the schema of the table's
+    /// snapshot (`Store::stats_snapshot_json`, `Store::events_snapshot_json`); an empty array once
+    /// it read every row. A row longer than `max_bytes` goes alone, so every fetch before the last
+    /// moves the cursor on.
     pub fn fetch(&mut self, max_bytes: usize) -> Vec<u8> {
         let mut batch = Vec::with_capacity(max_bytes.min(1 << 20));
         batch.push(b'[');
@@ -76,22 +130,72 @@ impl Cursor {
             }
             self.rest.clear();
             self.start = 0;
-
-            let Some((name, labels, revision)) = self.series.next() else {
+            if !self.read() {
                 break;
-            };
-            let (rest, ends) = (&mut self.rest, &mut self.ends);
-            self.core
-                .read_series((&name, &labels, revision), |instrument, bucket| {
-                    // Each row is written alone; the batch places the separators.
-                    let mut alone = true;
-                    write_stat_row_json(
-                        rest, &mut alone, &name, instrument, &labels, revision, bucket,
-                    );
-                    ends.push_back(rest.len());
-                });
+            }
         }
         batch.push(b']');
         batch
+    }
+
+    /// Reads the next rows into `rest`: one `stats` series whole, or the next stored events, or
+    /// the spans. Returns `false` once nothing is left.
+    fn read(&mut self) -> bool {
+        let (rest, ends) = (&mut self.rest, &mut self.ends);
+        match &mut self.source {
+            Source::Stats(series) => {
+                let Some((name, labels, revision)) = series.next() else {
+                    return false;
+                };
+                self.core
+                    .read_series((&name, &labels, revision), |instrument, bucket| {
+                        // Each row is written alone; the batch places the separators.
+                        let mut alone = true;
+                        write_stat_row_json(
+                            rest, &mut alone, &name, instrument, &labels, revision, bucket,
+                        );
+                        ends.push_back(rest.len());
+                    });
+                true
+            }
+            Source::Events {
+                kinds,
+                after,
+                until,
+                spans,
+            } => {
+                let admits = |event: &Event| {
+                    kinds.is_empty() || kinds.iter().any(|k| k == event.kind.as_str())
+                };
+                let mut read = false;
+                self.core.read_events(|table| {
+                    for event in table
+                        .after(*after)
+                        .take_while(|event| event.id <= *until)
+                        .take(EVENTS_PER_READ)
+                    {
+                        *after = event.id;
+                        read = true;
+                        if admits(event) {
+                            let _ = serde_json::to_writer(&mut *rest, &event_row(event.clone()));
+                            ends.push_back(rest.len());
+                        }
+                    }
+                });
+                if read {
+                    return true;
+                }
+                // The stored events are read: the spans follow, a read's worth at a time.
+                let mut any = false;
+                for event in spans.by_ref().take(EVENTS_PER_READ) {
+                    any = true;
+                    if admits(&event) {
+                        let _ = serde_json::to_writer(&mut *rest, &event_row(event));
+                        ends.push_back(rest.len());
+                    }
+                }
+                any
+            }
+        }
     }
 }

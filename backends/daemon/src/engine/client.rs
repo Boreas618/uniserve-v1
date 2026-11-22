@@ -1593,11 +1593,13 @@ async fn fetch_session(
     // The handler's cursors, by the numbers it gave them; they end with the exchange.
     let mut cursors: HashMap<u32, Cursor> = HashMap::new();
     loop {
-        let (rows, error) = match &store {
-            Some(store) => {
-                let mut cursor = cursors
-                    .remove(&fetch.cursor)
-                    .unwrap_or_else(|| store.cursor(&fetch.names));
+        let declared = match (&store, cursors.remove(&fetch.cursor)) {
+            (_, Some(cursor)) => Ok(cursor),
+            (Some(store), None) => store.cursor(&fetch.table, &fetch.names).await,
+            (None, None) => Err("this request reads no observation store".to_owned()),
+        };
+        let (rows, error) = match declared {
+            Ok(mut cursor) => {
                 let (cursor, rows) = tokio::task::spawn_blocking(move || {
                     let rows = cursor.fetch(proto::FETCH_MAX_BYTES);
                     (cursor, rows)
@@ -1607,10 +1609,7 @@ async fn fetch_session(
                 cursors.insert(fetch.cursor, cursor);
                 (rows, String::new())
             }
-            None => (
-                Vec::new(),
-                "this request reads no observation store".to_owned(),
-            ),
+            Err(error) => (Vec::new(), error),
         };
         let answered = correlation_id;
         let response = shared
@@ -2639,9 +2638,10 @@ mod tests {
         answering.join().unwrap();
     }
 
-    /// An admin request's handler reads the store's `stats` through its cursors: each fetch
+    /// An admin request's handler reads the store's tables through its cursors: each fetch
     /// answers the command whose response it was with the cursor's next rows, a cursor declared at
-    /// its first fetch over the metrics it names and read on until it answers none. The exchange
+    /// its first fetch over the table and the metrics or event kinds it names, and read on until
+    /// it answers none. The exchange
     /// runs to the handler's response even when the caller stopped waiting for it, so the
     /// engine's handler is never left waiting for a fetch.
     #[tokio::test]
@@ -2657,6 +2657,22 @@ mod tests {
             for index in 0..series {
                 let labels = [("index".to_owned(), index.to_string())].into();
                 store.add(name, &labels, 1, 1.0).unwrap();
+            }
+        }
+        // Three log events, a revision event among them.
+        for n in 0..3 {
+            let fields = [("n".to_owned(), n.to_string().into())]
+                .into_iter()
+                .collect();
+            store.append(crate::observation::Kind::Log, Default::default(), fields, 1);
+            if n == 1 {
+                let none = crate::observation::Fields::new();
+                store.append(
+                    crate::observation::Kind::Revision,
+                    Default::default(),
+                    none,
+                    1,
+                );
             }
         }
 
@@ -2682,12 +2698,13 @@ mod tests {
                 })
                 .unwrap();
         }
-        /// Fetches every row of cursor `cursor` over `names`, its first fetch the response to
-        /// command `asked`, which then names the command the next response answers.
+        /// Fetches every row of cursor `cursor` over `table` and `names`, its first fetch the
+        /// response to command `asked`, which then names the command the next response answers.
         fn read(
             engine: &mut Connection,
             asked: &mut u64,
             cursor: u32,
+            table: &str,
             names: &[&str],
         ) -> Vec<serde_json::Value> {
             let mut rows = Vec::new();
@@ -2695,6 +2712,7 @@ mod tests {
                 let fetch = wire::Fetch {
                     cursor,
                     names: names.iter().map(ToString::to_string).collect(),
+                    table: table.to_owned(),
                 };
                 respond(engine, *asked, wire::operated::Reports::Fetch(fetch));
                 let wire::engine_command::Kind::FetchResponse(response) = command(engine) else {
@@ -2718,8 +2736,9 @@ mod tests {
                 panic!("the engine receives the request first");
             };
             let mut asked = handle.id;
-            let named = read(&mut engine, &mut asked, 0, &["a_total"]);
-            let every = read(&mut engine, &mut asked, 1, &[]);
+            let named = read(&mut engine, &mut asked, 0, "stats", &["a_total"]);
+            let every = read(&mut engine, &mut asked, 1, "stats", &[]);
+            let logs = read(&mut engine, &mut asked, 2, "events", &["log"]);
             let handled = wire::HandledBytes {
                 response: b"read".to_vec(),
                 ..wire::HandledBytes::default()
@@ -2729,7 +2748,7 @@ mod tests {
                 asked,
                 wire::operated::Reports::HandledBytes(handled),
             );
-            (named, every)
+            (named, every, logs)
         });
         // The caller stops waiting as soon as the request went out.
         let request = client.operate(EngineOp::HandleBytes {
@@ -2752,7 +2771,7 @@ mod tests {
             "the caller left before the handler responded"
         );
 
-        let (named, every) = tokio::time::timeout(
+        let (named, every, logs) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             tokio::task::spawn_blocking(move || answering.join().unwrap()),
         )
@@ -2772,6 +2791,14 @@ mod tests {
             names(&every),
             ["a_total", "a_total", "a_total", "b_total", "b_total"]
         );
+        let sequence: Vec<&str> = logs
+            .iter()
+            .map(|row| {
+                assert_eq!(row["kind"], "log");
+                row["fields"]["n"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(sequence, ["0", "1", "2"]);
     }
 
     /// An engine's report of what it serves leaves out none of what the request interface

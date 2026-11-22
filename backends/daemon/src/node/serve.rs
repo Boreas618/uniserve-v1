@@ -1227,9 +1227,9 @@ impl Node {
                             let capabilities = Vec::new();
                             // Only `/admin*` requests accepted on the admin Unix socket read the
                             // store, and only the tables their statement reads. Their handler
-                            // fetches `stats` a message of rows at a time; an engine of an earlier
-                            // interface takes the table whole within the request, which a table
-                            // larger than a message cannot cross.
+                            // fetches the tables' rows a message at a time; an engine of an
+                            // earlier interface takes them whole within the request, which a
+                            // table larger than a message cannot cross.
                             let reads = is_admin_route.then(|| admin_reads(&input));
                             let fetches = target
                                 .interface()
@@ -1261,7 +1261,9 @@ impl Node {
                                 capabilities,
                                 stats_json,
                                 store,
-                                events: reads.map(|reads| reads.events),
+                                // An engine that fetches reads `events` through its cursors
+                                // too; one of an earlier interface takes them with the request.
+                                events: reads.filter(|_| !fetches).map(|reads| reads.events),
                                 slots,
                                 input,
                             }
@@ -2488,13 +2490,12 @@ fn percent_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// What an admin request reads of the deployment's observation store. The store is the daemon's
-/// and the request's handler runs in the engine: the `events` rows the handler may read cross
-/// with the request, in its one `HandleBytes` message of the request interface (64 MiB at most),
-/// so rows a request cannot read are not sent. Its handler fetches `stats` a message of rows at a
-/// time (`proto::FETCH`); an engine of an earlier interface takes `stats` within the request too,
-/// whole, which a store that outgrew a message cannot send (each routed expert of each layer
-/// writes a row a second).
+/// What an admin request reads of the deployment's observation store, as an engine of an
+/// interface before `proto::FETCH` takes it: the store is the daemon's and the request's handler
+/// runs in the engine, so the rows the handler may read cross with the request, in its one
+/// `HandleBytes` message of the request interface (64 MiB at most), and rows a request cannot
+/// read are not sent. An engine of `proto::FETCH` or later fetches the rows of both tables
+/// through cursors, a message at a time, and takes none with the request.
 struct AdminReads {
     /// Whether the request may read the `stats` table: what an engine of an interface before
     /// `proto::FETCH` is handed.
