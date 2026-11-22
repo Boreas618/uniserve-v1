@@ -754,6 +754,24 @@ impl Forward for StepRunner {
         Ok(outputs)
     }
 
+    /// The paired forward [`Runner::prepare_shadow_inputs`] prepares of `bucket`: a verification
+    /// over its requests' own blocks, any other step over the scratch page set, which a runner
+    /// lent none, or a member of an expert union, never pairs.
+    fn paired_forwards(&self, bucket: &Bucket) -> Result<()> {
+        let verify = bucket.is_verify();
+        if self.union.is_some() || bucket.is_expert_join() || !verify && self.scratch.is_empty() {
+            return Ok(());
+        }
+
+        // The forward reads the flags the shadow inputs set, and leaves them as a step's.
+        self.verification.set(verify);
+        self.paired.set(!verify);
+        let computed = self.forward(bucket);
+        self.verification.set(false);
+        self.paired.set(false);
+        computed.map(drop)
+    }
+
     fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
         if !self.buckets.contains(bucket) {
             return Err(Error::Invariant(format!(

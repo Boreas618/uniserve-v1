@@ -55,6 +55,12 @@ pub(super) struct State {
     pub(super) stamp: Option<u64>,
     /// The launch table of each profiled bucket.
     pub(super) profiles: HashMap<Bucket, Table>,
+    /// The launch table of each profiled bucket's paired forwards ([`Forward::paired_forwards`]):
+    /// kernels a generation's shadow pass launches beside the bucket's own, which no graph
+    /// captures.
+    ///
+    /// [`Forward::paired_forwards`]: crate::runner::Forward::paired_forwards
+    pub(super) paired: HashMap<Bucket, Table>,
     /// Distinct `(dtype, merged_rank)` layouts written during profiling, used to compile and load
     /// the `difference` + `fill` kernels shadow comparisons invoke on those outputs.
     pub(super) written_layouts: std::collections::HashSet<(tensor::DType, usize)>,
@@ -1227,6 +1233,7 @@ impl State {
             update: Update::Steady,
             stamp: None,
             profiles: HashMap::new(),
+            paired: HashMap::new(),
             written_layouts: std::collections::HashSet::new(),
             shadows: HashMap::new(),
             inputs: HashMap::new(),

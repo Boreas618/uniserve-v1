@@ -42,6 +42,12 @@ own, so a case states them in the package it starts with.
   every changed call by both sides within the update's tolerance, the
   update commits, and every response holds to its prompt's first by vLLM's
   near-tie rule.
+- A kernel generation of a deployment that keeps a recurrent state and
+  speculates nothing pairs its prompts and decodes: Qwen3.6 without drafts
+  gains the same kernel package while requests run; each paired forward
+  copies its rows' live states into the scratch page set before it advances
+  them there, the generation holds every module its paired forwards launch,
+  and the update commits with every response held to its prompt's first.
 """
 
 from __future__ import annotations
@@ -1774,14 +1780,15 @@ def test_step_options_change_with_no_new_process(deployments: Deployments):
 SPECULATED_DRAFTS = 3
 
 #: The largest relative difference a compared call may show: the documented
-#: default of ``worker_config.compare_tolerance``, which the speculating
-#: deployment states so that the case holds each pair to what it serves by.
+#: default of ``worker_config.compare_tolerance``, which a kernel generation
+#: case's deployment states so that the case holds each pair to what it
+#: serves by.
 COMPARE_TOLERANCE = 1.6e-2
 
-#: The prompts of the speculating deployment's closed loop, one request in
-#: flight each, so that verifications of eight rows run while the generation
+#: The prompts of a kernel generation case's closed loop, one request in
+#: flight each, so that steps of eight rows run while the generation
 #: prepares, and the tokens each response generates.
-SPECULATED_PROMPTS = (
+GENERATION_PROMPTS = (
     "Explain what a KV cache is in two sentences.",
     "Name three prime numbers above one hundred.",
     "Write one sentence about the sea.",
@@ -1791,7 +1798,7 @@ SPECULATED_PROMPTS = (
     "Translate 'good morning' into French.",
     "List two uses of a thermometer.",
 )
-SPECULATED_TOKENS = 96
+GENERATION_TOKENS = 96
 
 #: The ``main`` of the speculating deployment, and of its next package, which
 #: also registers the kernel package ``chunked-rms-norm`` for every
@@ -1868,7 +1875,7 @@ class _Loop:
 
     def _run(self, prompt: str) -> None:
         request = {
-            **_request(self.name, prompt, SPECULATED_TOKENS),
+            **_request(self.name, prompt, GENERATION_TOKENS),
             "logprobs": True,
             "top_logprobs": 5,
         }
@@ -1890,6 +1897,100 @@ class _Loop:
         self._stop.set()
         for thread in self._threads:
             thread.join()
+
+
+def _kernel_generation(
+    deployments: Deployments, repository: Path, name: str, options: Config
+) -> tuple[dict[str, Any], list[dict[str, int]]]:
+    """Serve Qwen3.6 as its model package with `options` and, while a closed
+    loop of greedy requests runs, apply the same package with the kernel
+    package ``chunked-rms-norm`` registered beside the model.
+
+    Holds what every such update states: it is a generation and commits, no
+    request fails, requests keep completing on the new kernel after the
+    commit, every response of a prompt holds to its first by vLLM's near-tie
+    rule, the covered function was computed by both sides against the
+    base's kernel, and every pair lies within the update's tolerance.
+    Returns the update's record and the paired forwards the engine logged.
+    """  # noqa: D205
+    serving = {
+        "evoserve": {"path": str(packages.package_dir(repository, "evoserve"))},
+        "qwen36": {"path": str(packages.package_dir(repository, "qwen36"))},
+    }
+    with deployments.serve(
+        options, name=name, dependencies=serving, main=QWEN36_MAIN
+    ) as server:
+        assert server.package is not None
+        loop = _Loop(server.base_url, name, GENERATION_PROMPTS)
+        try:
+            loop.served(len(GENERATION_PROMPTS))
+
+            # The next package: the same options, the kernel package among
+            # its dependencies and registered beside the model.
+            current = admin.current(server).config
+            packages.write(
+                server.package,
+                current,
+                dependencies={
+                    **serving,
+                    "chunked-rms-norm": {
+                        "path": str(
+                            packages.package_dir(repository, "chunked-rms-norm")
+                        )
+                    },
+                },
+                main=CHUNKED_MAIN,
+            )
+            record = admin.revision(admin.run(server))
+
+            # Requests keep completing on the new kernel after the commit.
+            committed = loop.completed
+            loop.served(committed + len(GENERATION_PROMPTS))
+        finally:
+            loop.stop()
+        assert server.log_path is not None
+        log = ESCAPES.sub("", server.log_path.read_text(errors="replace"))
+
+    pairs = [match.groupdict() for match in COMPARED.finditer(log)]
+    paired = [
+        {key: int(value) for key, value in match.groupdict().items()}
+        for match in PAIRED.finditer(log)
+    ]
+    (deployments.directory / "compared.json").write_text(
+        json.dumps(
+            {"paired": paired, "pairs": pairs, "responses": loop.responses},
+            default=sorted,
+            indent=1,
+        )
+    )
+    assert not loop.failures, loop.failures
+    assert record["effect"] == "generation", record
+    assert loop.completed >= committed + len(GENERATION_PROMPTS)
+
+    # Every response of a prompt is its first one's greedy response up to the
+    # near-tie rule: the batches a closed loop forms differ in rows, and
+    # buckets of other rows reduce in another order.
+    for prompt, responses in loop.responses.items():
+        for index, response in enumerate(responses[1:], start=1):
+            chat.assert_logprobs_close(
+                responses[0], response, f"{prompt!r} {index}"
+            )
+
+    # The covered function was computed by both sides, against the base's
+    # kernel, since the serving module registers none at it; and every pair
+    # the update compared lies within its tolerance.
+    covered = [
+        pair
+        for pair in pairs
+        if pair["function"].split("/")[0] == CHUNKED_FUNCTION
+    ]
+    functions = sorted({pair["function"] for pair in pairs})
+    assert covered, f"no {CHUNKED_FUNCTION} call was compared, only {functions}"
+    assert {pair["reference"] for pair in covered} == {"base"}, covered
+    for pair in pairs:
+        assert float(pair["difference"]) <= COMPARE_TOLERANCE, pair
+
+    return record, paired
 
 
 @pytest.mark.model("qwen3.6")
@@ -1923,68 +2024,7 @@ def test_a_speculating_deployments_kernel_generation_pairs_its_verifications(
             "worker_config": {"compare_tolerance": COMPARE_TOLERANCE},
         },
     )
-    serving = {
-        "evoserve": {"path": str(packages.package_dir(repository, "evoserve"))},
-        "qwen36": {"path": str(packages.package_dir(repository, "qwen36"))},
-    }
-    with deployments.serve(
-        options, name=name, dependencies=serving, main=QWEN36_MAIN
-    ) as server:
-        assert server.package is not None
-        loop = _Loop(server.base_url, name, SPECULATED_PROMPTS)
-        try:
-            loop.served(len(SPECULATED_PROMPTS))
-
-            # The next package: the same options, the kernel package among
-            # its dependencies and registered beside the model.
-            current = admin.current(server).config
-            packages.write(
-                server.package,
-                current,
-                dependencies={
-                    **serving,
-                    "chunked-rms-norm": {
-                        "path": str(
-                            packages.package_dir(repository, "chunked-rms-norm")
-                        )
-                    },
-                },
-                main=CHUNKED_MAIN,
-            )
-            record = admin.revision(admin.run(server))
-
-            # Requests keep completing on the new kernel after the commit.
-            committed = loop.completed
-            loop.served(committed + len(SPECULATED_PROMPTS))
-        finally:
-            loop.stop()
-        assert server.log_path is not None
-        log = ESCAPES.sub("", server.log_path.read_text(errors="replace"))
-
-    pairs = [match.groupdict() for match in COMPARED.finditer(log)]
-    paired = [
-        {key: int(value) for key, value in match.groupdict().items()}
-        for match in PAIRED.finditer(log)
-    ]
-    (deployments.directory / "compared.json").write_text(
-        json.dumps(
-            {"paired": paired, "pairs": pairs, "responses": loop.responses},
-            default=sorted,
-            indent=1,
-        )
-    )
-    assert not loop.failures, loop.failures
-    assert record["effect"] == "generation", record
-    assert loop.completed >= committed + len(SPECULATED_PROMPTS)
-
-    # Every response of a prompt is its first one's greedy response up to the
-    # near-tie rule: the batches a closed loop forms differ in rows, and
-    # buckets of other rows reduce in another order.
-    for prompt, responses in loop.responses.items():
-        for index, response in enumerate(responses[1:], start=1):
-            chat.assert_logprobs_close(
-                responses[0], response, f"{prompt!r} {index}"
-            )
+    _, paired = _kernel_generation(deployments, repository, name, options)
 
     # A paired forward computed a verification: a batch whose rows each take
     # the request's token and its drafts (the verification's stride), with
@@ -1997,16 +2037,37 @@ def test_a_speculating_deployments_kernel_generation_pairs_its_verifications(
     ]
     assert verifications, paired
 
-    # The covered function was computed by both sides, against the base's
-    # kernel, since the serving module registers none at it; and every pair
-    # the update compared lies within its tolerance.
-    covered = [
-        pair
-        for pair in pairs
-        if pair["function"].split("/")[0] == CHUNKED_FUNCTION
-    ]
-    functions = sorted({pair["function"] for pair in pairs})
-    assert covered, f"no {CHUNKED_FUNCTION} call was compared, only {functions}"
-    assert {pair["reference"] for pair in covered} == {"base"}, covered
-    for pair in pairs:
-        assert float(pair["difference"]) <= COMPARE_TOLERANCE, pair
+
+@pytest.mark.model("qwen3.6")
+def test_a_recurrent_deployments_kernel_generation_pairs_its_steps(
+    deployments: Deployments, repository: Path
+):
+    """A kernel generation of a deployment that keeps a recurrent state and
+    speculates nothing pairs its prompts and decodes, and the requests go on
+    as they would.
+
+    Qwen3.6 serves as its model package without drafts, so its prompts and
+    decodes are paired over the scratch page set: a paired forward copies
+    each row's live recurrent state into the row's block of the set, a copy
+    no serving step makes, and advances the state there. While a closed loop
+    of greedy requests runs, the package gains the kernel package
+    ``chunked-rms-norm``. The generation holds every module its paired
+    forwards launch, so they compute each call of the changed function by
+    both sides within the update's tolerance; the update commits, no request
+    fails, requests keep completing on the new kernel, and every response of
+    a prompt holds to its first by vLLM's near-tie rule: pairing a step left
+    the live states as they were.
+    """  # noqa: D205
+    name = "qwen36-live-recurrent"
+    options = merged(
+        OPTIONS,
+        {
+            "model": CHECKPOINTS["qwen3.6"].model,
+            "served_model_name": name,
+            "worker_config": {"compare_tolerance": COMPARE_TOLERANCE},
+        },
+    )
+    _, paired = _kernel_generation(deployments, repository, name, options)
+
+    # A paired forward of a served step compared calls in it.
+    assert [forward for forward in paired if forward["calls"] > 0], paired

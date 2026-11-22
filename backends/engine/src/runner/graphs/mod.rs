@@ -127,9 +127,9 @@ type Recorded = Vec<(Cow<'static, str>, String, String, u64, u64)>;
 type Copies = Vec<(u64, u64, u64)>;
 
 /// What a profile run found of each bucket it ran ([`Graphs::profile_run`]): its launch table,
-/// the most one paired call of it carves from a shadow region, and the values area its input
-/// copies take, with the furthest byte of the allocator's region and of the input buffer any of
-/// its forwards reached. A rank's start runs one profile pass, over graphs that hold no device,
+/// the launch table of its paired forwards ([`Forward::paired_forwards`]), the most one paired
+/// call of it carves from a shadow region, and the values area its input copies take, with the
+/// furthest byte of the allocator's region and of the input buffer any of its forwards reached. A rank's start runs one profile pass, over graphs that hold no device,
 /// its buckets shared among instances of the runner ([`Graphs::profile_buckets`]); the serving
 /// graphs of its runners take its result ([`Graphs::adopt_profiles`]) instead of profiling
 /// again, and every forward instance beside them reads it ([`Graphs::beside`],
@@ -137,6 +137,7 @@ type Copies = Vec<(u64, u64, u64)>;
 #[derive(Clone, Debug, Default)]
 pub struct Profiles {
     tables: std::collections::HashMap<Bucket, Table>,
+    paired: std::collections::HashMap<Bucket, Table>,
     written_layouts: std::collections::HashSet<(DType, usize)>,
     shadows: std::collections::HashMap<Bucket, u64>,
     inputs: std::collections::HashMap<Bucket, u64>,
@@ -192,6 +193,24 @@ pub trait Forward: Send {
     ///
     /// What the model refuses, or a bucket this runner does not state.
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>>;
+
+    /// Computes, under the context installed on the thread, every paired forward of `bucket`
+    /// a generation's shadow pass may run (`Runner::prepare_shadow_inputs`), over the runner's
+    /// input tensors as they stand, and discards the outputs. A paired forward may launch
+    /// kernels the bucket's step does not, such as the copy of each row's live recurrent state
+    /// into the block it advances in its place; a profile run records these launches beside the
+    /// step's ([`Graphs::keys`]), so every generation loads the modules its shadow pass
+    /// launches. Like [`Forward::forward`], its launches follow from the bucket alone.
+    ///
+    /// The default computes none: the runner's paired forward of a bucket is its step's forward.
+    ///
+    /// # Errors
+    ///
+    /// What [`Forward::forward`] refuses.
+    fn paired_forwards(&self, bucket: &Bucket) -> Result<()> {
+        let _ = bucket;
+        Ok(())
+    }
 
     /// Writes into `columns`, the bytes of the runner's input tensors in the layout of their
     /// device block, the inputs of an idle step of `bucket`: rows that address no slot, page,
@@ -624,8 +643,9 @@ impl Graphs {
     }
 
     /// Runs the forward of every bucket `runner` states, the captured ones and the eager ones
-    /// ([`Forward::eager_buckets`]), under the meta context and keeps each bucket's launch
-    /// table and the most one paired call of it carves from a shadow region.
+    /// ([`Forward::eager_buckets`]), and its paired forwards ([`Forward::paired_forwards`]),
+    /// under the meta context and keeps each bucket's launch table, its paired forwards' and the
+    /// most one paired call of it carves from a shadow region.
     ///
     /// # Errors
     ///
@@ -653,14 +673,47 @@ impl Graphs {
         Ok(())
     }
 
-    /// Profiles `bucket`: its forward under the meta profile context, whose launch table and
-    /// largest paired call ([`shadowed`]) these graphs keep.
+    /// Profiles `bucket`: its forward and its paired forwards under the meta profile context,
+    /// whose launch tables and largest paired call ([`shadowed`]) these graphs keep. The tensors
+    /// either writes are the ones a shadow pass compares, so both state the layouts of the
+    /// differences it computes ([`Graphs::written_layouts`]).
     fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Table> {
         let (table, _, copies, shadow) = self.meta_forward(&self.profile, runner, bucket, true)?;
-        let written = self.profile.take_written_layouts();
+        let mut written = self.profile.take_written_layouts();
+        let paired = self.paired_launches(&self.profile, runner, bucket)?;
+        written.extend(self.profile.take_written_layouts());
 
         self.keep_profile(bucket, &table, &copies, shadow);
-        self.state.borrow_mut().written_layouts.extend(written);
+        let mut state = self.state.borrow_mut();
+        state.paired.insert(bucket.clone(), paired);
+        state.written_layouts.extend(written);
+        Ok(table)
+    }
+
+    /// The launch table of `bucket`'s paired forwards ([`Forward::paired_forwards`]) under
+    /// `context`, a meta context, which records it. Their input copies are a step's of the
+    /// bucket and are not kept.
+    ///
+    /// # Errors
+    ///
+    /// What a paired forward refuses.
+    fn paired_launches(
+        &self,
+        context: &Context,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+    ) -> Result<Table> {
+        context.reset();
+        context.record_launches();
+
+        let paired = {
+            let _guard = context.enter();
+            runner.paired_forwards(bucket)
+        };
+
+        let (table, _, _) = shadowed(context.take_launches());
+        context.take_input_copies();
+        paired?;
         Ok(table)
     }
 
@@ -672,6 +725,7 @@ impl Graphs {
 
         Profiles {
             tables: state.profiles.clone(),
+            paired: state.paired.clone(),
             written_layouts: state.written_layouts.clone(),
             shadows: state.shadows.clone(),
             inputs: state.inputs.clone(),
@@ -696,6 +750,12 @@ impl Graphs {
         state.profiles.extend(
             profiles
                 .tables
+                .iter()
+                .map(|(bucket, table)| (bucket.clone(), table.clone())),
+        );
+        state.paired.extend(
+            profiles
+                .paired
                 .iter()
                 .map(|(bucket, table)| (bucket.clone(), table.clone())),
         );
@@ -730,7 +790,9 @@ impl Graphs {
     /// context whose allocations take the addresses a capture of these graphs takes, from the
     /// allocator region's start and without its end, with no input buffer lent, so its copies are
     /// counted and none is written. The bucket's profile is kept as a profile run keeps it, so a
-    /// capture of it here checks against it. These graphs are a capture instance's
+    /// capture of it here checks against it, with the launches of its paired forwards under
+    /// `kernels` ([`Graphs::keys`]), whose allocations the furthest byte counts too: a shadow
+    /// pass computes them over the runner's region. These graphs are a capture instance's
     /// ([`Graphs::beside`]): their input tensors lie at the runner's, so the launches are those of
     /// a graph the runner replays, while the forward fits the region ([`Graphs::holds`]).
     ///
@@ -754,8 +816,13 @@ impl Graphs {
         context.set_axes(self.splits()?)?;
         context.set_kernels(Arc::clone(kernels));
         let (table, prints, copies, shadow) = self.meta_forward(&context, runner, bucket, true)?;
+        let paired = self.paired_launches(&context, runner, bucket)?;
 
         self.keep_profile(bucket, &table, &copies, shadow);
+        self.state
+            .borrow_mut()
+            .paired
+            .insert(bucket.clone(), paired);
         let launches = Launches {
             table,
             prints,
@@ -831,13 +898,16 @@ impl Graphs {
     }
 
     /// The kernels the profiled buckets launch, as `(operator, key)`: what the engine resolves
-    /// for a generation these graphs serve.
+    /// for a generation these graphs serve. A bucket's paired forwards are among them
+    /// ([`Forward::paired_forwards`]): a generation's shadow pass computes them under the
+    /// generation it prepares, and a trial's under the generations it judges.
     pub fn keys(&self) -> BTreeSet<(Cow<'static, str>, String)> {
         let state = self.state.borrow();
 
         state
             .profiles
             .values()
+            .chain(state.paired.values())
             .flatten()
             .filter(|(operator, _, _)| operator.as_ref() != BREAK)
             .map(|(operator, key, _)| (operator.clone(), key.clone()))
