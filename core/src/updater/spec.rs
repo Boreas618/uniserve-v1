@@ -2484,6 +2484,380 @@ pub(super) proof fn lemma_step_rev_actions(pre: SpecState, post: SpecState)
     };
 }
 
+/// A world switching a bucket once every rank installed its next generation keeps the invariant
+/// (`Convergence.tla` `SwitchBucket`).
+proof fn lemma_step_env_switch_bucket(pre: SpecState, post: SpecState)
+    requires
+        spec_inv(pre),
+        spec_env_switch_bucket(pre, post),
+    ensures
+        spec_inv(post),
+{
+    let (w0, b0) = choose|w: nat, b: nat|
+        pre.worlds.contains(w) && pre.buckets.contains(b)
+        && pre.eng_gst[w] == GenState::Switching
+        && !pre.switching[w].contains(b)
+        && (forall|r: nat| pre.launches.contains(r) && pre.head_of[r] == w
+            ==> pre.installed[r].contains((b, pre.eng_next[w])))
+        && post.switching == pre.switching.insert(w, pre.switching[w].insert(b))
+        && post.stream == pre.stream.insert(w, pre.stream[w].push(StreamJob::Bucket { bucket: b, generation: pre.eng_next[w] }));
+    let old_st = pre.stream[w0];
+    let job = StreamJob::Bucket { bucket: b0, generation: pre.eng_next[w0] };
+    let new_st = old_st.push(job);
+    assert(spec_world_stream_inv(pre, w0));
+    lemma_graph_at_prefix(old_st, job, old_st.len(), pre.buckets);
+    lemma_released_at_prefix(old_st, job, old_st.len());
+    lemma_released_at_step(new_st, old_st.len());
+    assert forall|l: nat| post.launches.contains(l) implies {
+        post.graph[l] == spec_graph_at(post.stream[post.head_of[l]], post.pos[l], post.buckets)
+        && post.released[l] == spec_released_at(post.stream[post.head_of[l]], post.pos[l])
+    } by {
+        if post.head_of[l] == w0 {
+            lemma_graph_at_prefix(old_st, job, pre.pos[l], pre.buckets);
+            lemma_released_at_prefix(old_st, job, pre.pos[l]);
+        }
+    };
+    assert forall|x: BatchRun| #[trigger] post.ran.contains(x) implies {
+        post.worlds.contains(x.world)
+        && x.index < post.stream[x.world].len()
+        && match post.stream[x.world][x.index as int] {
+            StreamJob::Batch { bucket } =>
+                post.buckets.contains(bucket)
+                && x.generation == spec_graph_at(post.stream[x.world], x.index, post.buckets)[bucket],
+            _ => false,
+        }
+    } by {
+        if x.world == w0 {
+            lemma_graph_at_prefix(old_st, job, x.index, pre.buckets);
+        }
+    };
+    assert forall|w: nat| post.worlds.contains(w) implies spec_world_stream_inv(post, w) by {
+        assert(spec_world_stream_inv(pre, w));
+        if w == w0 {
+            assert forall|k: nat, b: nat|
+                #![trigger spec_graph_at(new_st, k, post.buckets)[b]]
+                k <= new_st.len() && post.buckets.contains(b) implies {
+                    let g = spec_graph_at(new_st, k, post.buckets)[b];
+                    !spec_released_at(new_st, k).contains(g)
+                    && forall|r: nat| post.launches.contains(r) && post.head_of[r] == w0
+                        ==> post.installed[r].contains((b, g))
+                } by {
+                if k <= old_st.len() {
+                    lemma_graph_at_prefix(old_st, job, k, pre.buckets);
+                    lemma_released_at_prefix(old_st, job, k);
+                } else {
+                    assert(k == old_st.len() + 1);
+                    assert(spec_released_at(new_st, k) =~= spec_released_at(old_st, old_st.len()));
+                    if b == b0 {
+                        assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_next[w0]);
+                    } else {
+                        assert(spec_graph_at(new_st, k, post.buckets)[b] == spec_graph_at(old_st, old_st.len(), pre.buckets)[b]);
+                    }
+                }
+            };
+            if post.rolled_at[w0] != 0 {
+                assert forall|k: nat, b: nat| post.rolled_at[w0] <= k <= new_st.len() && post.buckets.contains(b)
+                    implies !post.rolled_gens.contains(spec_graph_at(new_st, k, post.buckets)[b])
+                by {
+                    if k <= old_st.len() {
+                        lemma_graph_at_prefix(old_st, job, k, pre.buckets);
+                    } else {
+                        assert(k == old_st.len() + 1);
+                        if b == b0 {
+                            assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_next[w0]);
+                        } else {
+                            assert(spec_graph_at(new_st, k, post.buckets)[b] == spec_graph_at(old_st, old_st.len(), pre.buckets)[b]);
+                        }
+                    }
+                };
+            }
+        }
+    };
+}
+
+/// A world committing after `CommitDecided` keeps the invariant (`Convergence.tla` `Receive`
+/// Commit).
+proof fn lemma_step_env_commit_world(pre: SpecState, post: SpecState)
+    requires
+        spec_inv(pre),
+        spec_env_commit_world(pre, post),
+    ensures
+        spec_inv(post),
+{
+    let w0 = choose|w: nat| {
+        pre.worlds.contains(w) && pre.eng_gst[w] == GenState::Trial && spec_commit_decided(pre)
+        && post.eng_gst == pre.eng_gst.insert(w, GenState::Steady)
+        && post.eng_gen == pre.eng_gen.insert(w, pre.eng_next[w])
+        && post.eng_next == pre.eng_next.insert(w, 0)
+        && post.stream == pre.stream.insert(w, pre.stream[w].push(StreamJob::Release { generation: pre.eng_gen[w] }))
+    };
+    let old_st = pre.stream[w0];
+    let job = StreamJob::Release { generation: pre.eng_gen[w0] };
+    let new_st = old_st.push(job);
+    assert(spec_world_stream_inv(pre, w0));
+    lemma_graph_at_prefix(old_st, job, old_st.len(), pre.buckets);
+    lemma_released_at_prefix(old_st, job, old_st.len());
+    lemma_released_at_step(new_st, old_st.len());
+    assert forall|l: nat| post.launches.contains(l) implies {
+        post.graph[l] == spec_graph_at(post.stream[post.head_of[l]], post.pos[l], post.buckets)
+        && post.released[l] == spec_released_at(post.stream[post.head_of[l]], post.pos[l])
+    } by {
+        if post.head_of[l] == w0 {
+            lemma_graph_at_prefix(old_st, job, pre.pos[l], pre.buckets);
+            lemma_released_at_prefix(old_st, job, pre.pos[l]);
+        }
+    };
+    assert forall|x: BatchRun| #[trigger] post.ran.contains(x) implies {
+        post.worlds.contains(x.world)
+        && x.index < post.stream[x.world].len()
+        && match post.stream[x.world][x.index as int] {
+            StreamJob::Batch { bucket } =>
+                post.buckets.contains(bucket)
+                && x.generation == spec_graph_at(post.stream[x.world], x.index, post.buckets)[bucket],
+            _ => false,
+        }
+    } by {
+        if x.world == w0 {
+            lemma_graph_at_prefix(old_st, job, x.index, pre.buckets);
+        }
+    };
+    assert forall|w: nat| post.worlds.contains(w) implies spec_world_stream_inv(post, w) by {
+        assert(spec_world_stream_inv(pre, w));
+        if w == w0 {
+            assert forall|k: nat, b: nat|
+                #![trigger spec_graph_at(new_st, k, post.buckets)[b]]
+                k <= new_st.len() && post.buckets.contains(b) implies {
+                    let g = spec_graph_at(new_st, k, post.buckets)[b];
+                    !spec_released_at(new_st, k).contains(g)
+                    && forall|r: nat| post.launches.contains(r) && post.head_of[r] == w0
+                        ==> post.installed[r].contains((b, g))
+                } by {
+                if k <= old_st.len() {
+                    lemma_graph_at_prefix(old_st, job, k, pre.buckets);
+                    lemma_released_at_prefix(old_st, job, k);
+                } else {
+                    assert(k == old_st.len() + 1);
+                    assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_next[w0]);
+                    assert(pre.eng_gen[w0] < pre.eng_next[w0]);
+                    assert(spec_released_at(new_st, k) =~= spec_released_at(old_st, old_st.len()).insert(pre.eng_gen[w0]));
+                }
+            };
+            if post.rolled_at[w0] != 0 {
+                assert forall|k: nat, b: nat| post.rolled_at[w0] <= k <= new_st.len() && post.buckets.contains(b)
+                    implies !post.rolled_gens.contains(spec_graph_at(new_st, k, post.buckets)[b])
+                by {
+                    if k <= old_st.len() {
+                        lemma_graph_at_prefix(old_st, job, k, pre.buckets);
+                    } else {
+                        assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_next[w0]);
+                    }
+                };
+            }
+        }
+    };
+}
+
+/// A world rolling back a generation keeps the invariant (`Convergence.tla` `Receive` Rollback).
+proof fn lemma_step_env_rollback_world(pre: SpecState, post: SpecState)
+    requires
+        spec_inv(pre),
+        spec_env_rollback_world(pre, post),
+    ensures
+        spec_inv(post),
+{
+    let w0 = choose|w: nat| {
+        pre.worlds.contains(w)
+        && (pre.eng_gst[w] == GenState::Switching || pre.eng_gst[w] == GenState::Trial)
+        && post.eng_gst == pre.eng_gst.insert(w, GenState::Steady)
+        && post.eng_next == pre.eng_next.insert(w, 0)
+        && post.stream == pre.stream.insert(
+            w,
+            pre.stream[w].push(StreamJob::Rollback { generation: pre.eng_next[w], kept: pre.eng_gen[w] }),
+        )
+    };
+    let old_st = pre.stream[w0];
+    let job = StreamJob::Rollback { generation: pre.eng_next[w0], kept: pre.eng_gen[w0] };
+    let new_st = old_st.push(job);
+    assert(spec_world_stream_inv(pre, w0));
+    lemma_graph_at_prefix(old_st, job, old_st.len(), pre.buckets);
+    lemma_released_at_prefix(old_st, job, old_st.len());
+    lemma_released_at_step(new_st, old_st.len());
+    assert forall|l: nat| post.launches.contains(l) implies {
+        post.graph[l] == spec_graph_at(post.stream[post.head_of[l]], post.pos[l], post.buckets)
+        && post.released[l] == spec_released_at(post.stream[post.head_of[l]], post.pos[l])
+    } by {
+        if post.head_of[l] == w0 {
+            lemma_graph_at_prefix(old_st, job, pre.pos[l], pre.buckets);
+            lemma_released_at_prefix(old_st, job, pre.pos[l]);
+        }
+    };
+    assert forall|x: BatchRun| #[trigger] post.ran.contains(x) implies {
+        post.worlds.contains(x.world)
+        && x.index < post.stream[x.world].len()
+        && match post.stream[x.world][x.index as int] {
+            StreamJob::Batch { bucket } =>
+                post.buckets.contains(bucket)
+                && x.generation == spec_graph_at(post.stream[x.world], x.index, post.buckets)[bucket],
+            _ => false,
+        }
+    } by {
+        if x.world == w0 {
+            lemma_graph_at_prefix(old_st, job, x.index, pre.buckets);
+        }
+    };
+    assert forall|w: nat| post.worlds.contains(w) implies spec_world_stream_inv(post, w) by {
+        assert(spec_world_stream_inv(pre, w));
+        if w == w0 {
+            assert forall|k: nat, b: nat|
+                #![trigger spec_graph_at(new_st, k, post.buckets)[b]]
+                k <= new_st.len() && post.buckets.contains(b) implies {
+                    let g = spec_graph_at(new_st, k, post.buckets)[b];
+                    !spec_released_at(new_st, k).contains(g)
+                    && forall|r: nat| post.launches.contains(r) && post.head_of[r] == w0
+                        ==> post.installed[r].contains((b, g))
+                } by {
+                if k <= old_st.len() {
+                    lemma_graph_at_prefix(old_st, job, k, pre.buckets);
+                    lemma_released_at_prefix(old_st, job, k);
+                } else {
+                    assert(k == old_st.len() + 1);
+                    assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_gen[w0]);
+                    assert(pre.eng_gen[w0] < pre.eng_next[w0]);
+                    assert(spec_released_at(new_st, k) =~= spec_released_at(old_st, old_st.len()).insert(pre.eng_next[w0]));
+                }
+            };
+            if post.rolled_at[w0] != 0 {
+                assert forall|k: nat, b: nat| post.rolled_at[w0] <= k <= new_st.len() && post.buckets.contains(b)
+                    implies !post.rolled_gens.contains(spec_graph_at(new_st, k, post.buckets)[b])
+                by {
+                    if k <= old_st.len() {
+                        lemma_graph_at_prefix(old_st, job, k, pre.buckets);
+                    } else {
+                        assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_gen[w0]);
+                    }
+                };
+            }
+        }
+    };
+}
+
+/// The scheduler appending a batch to a world stream keeps the invariant (`Convergence.tla`
+/// `Batch`).
+proof fn lemma_step_env_batch(pre: SpecState, post: SpecState)
+    requires
+        spec_inv(pre),
+        spec_env_batch(pre, post),
+    ensures
+        spec_inv(post),
+{
+    let (w0, b0) = choose|w: nat, b: nat| {
+        pre.worlds.contains(w) && pre.buckets.contains(b)
+        && post.stream == pre.stream.insert(w, pre.stream[w].push(StreamJob::Batch { bucket: b }))
+    };
+    let old_st = pre.stream[w0];
+    let job = StreamJob::Batch { bucket: b0 };
+    let new_st = old_st.push(job);
+    assert(spec_world_stream_inv(pre, w0));
+    lemma_graph_at_prefix(old_st, job, old_st.len(), pre.buckets);
+    lemma_released_at_prefix(old_st, job, old_st.len());
+    lemma_released_at_step(new_st, old_st.len());
+    assert forall|l: nat| post.launches.contains(l) implies {
+        post.graph[l] == spec_graph_at(post.stream[post.head_of[l]], post.pos[l], post.buckets)
+        && post.released[l] == spec_released_at(post.stream[post.head_of[l]], post.pos[l])
+    } by {
+        if post.head_of[l] == w0 {
+            lemma_graph_at_prefix(old_st, job, pre.pos[l], pre.buckets);
+            lemma_released_at_prefix(old_st, job, pre.pos[l]);
+        }
+    };
+    assert forall|x: BatchRun| #[trigger] post.ran.contains(x) implies {
+        post.worlds.contains(x.world)
+        && x.index < post.stream[x.world].len()
+        && match post.stream[x.world][x.index as int] {
+            StreamJob::Batch { bucket } =>
+                post.buckets.contains(bucket)
+                && x.generation == spec_graph_at(post.stream[x.world], x.index, post.buckets)[bucket],
+            _ => false,
+        }
+    } by {
+        if x.world == w0 {
+            lemma_graph_at_prefix(old_st, job, x.index, pre.buckets);
+        }
+    };
+    assert forall|w: nat| post.worlds.contains(w) implies spec_world_stream_inv(post, w) by {
+        assert(spec_world_stream_inv(pre, w));
+        if w == w0 {
+            assert forall|k: nat, b: nat|
+                #![trigger spec_graph_at(new_st, k, post.buckets)[b]]
+                k <= new_st.len() && post.buckets.contains(b) implies {
+                    let g = spec_graph_at(new_st, k, post.buckets)[b];
+                    !spec_released_at(new_st, k).contains(g)
+                    && forall|r: nat| post.launches.contains(r) && post.head_of[r] == w0
+                        ==> post.installed[r].contains((b, g))
+                } by {
+                if k <= old_st.len() {
+                    lemma_graph_at_prefix(old_st, job, k, pre.buckets);
+                    lemma_released_at_prefix(old_st, job, k);
+                } else {
+                    assert(spec_graph_at(new_st, k, post.buckets) =~= spec_graph_at(old_st, old_st.len(), pre.buckets));
+                    assert(spec_released_at(new_st, k) =~= spec_released_at(old_st, old_st.len()));
+                }
+            };
+            if post.rolled_at[w0] != 0 {
+                assert forall|k: nat, b: nat| post.rolled_at[w0] <= k <= new_st.len() && post.buckets.contains(b)
+                    implies !post.rolled_gens.contains(spec_graph_at(new_st, k, post.buckets)[b])
+                by {
+                    if k <= old_st.len() {
+                        lemma_graph_at_prefix(old_st, job, k, pre.buckets);
+                    } else {
+                        assert(spec_graph_at(new_st, k, post.buckets) =~= spec_graph_at(old_st, old_st.len(), pre.buckets));
+                    }
+                };
+            }
+        }
+    };
+}
+
+/// A rank executing the next job of its world's stream keeps the invariant (`Convergence.tla`
+/// `Run`).
+proof fn lemma_step_env_run(pre: SpecState, post: SpecState)
+    requires
+        spec_inv(pre),
+        spec_env_run(pre, post),
+    ensures
+        spec_inv(post),
+{
+    // spec_env_run
+    let r0 = choose|r: nat| pre.launches.contains(r) && spec_env_run_rank(pre, post, r);
+    let w = pre.head_of[r0];
+    let i = pre.pos[r0];
+    let st = pre.stream[w];
+    assert(spec_world_stream_inv(pre, w));
+    lemma_released_at_step(st, i);
+    assert(post.graph[r0] =~= spec_graph_at(st, i + 1, pre.buckets));
+    assert(post.released[r0] =~= spec_released_at(st, i + 1));
+    match st[i as int] {
+        StreamJob::Batch { bucket } => {
+            assert(pre.buckets.contains(bucket));
+            let g = pre.graph[r0][bucket];
+            assert(g == spec_graph_at(st, i, pre.buckets)[bucket]);
+            assert(pre.installed[r0].contains((bucket, g)));
+            assert(!spec_released_at(st, i).contains(g));
+            assert(!pre.released[r0].contains(g));
+            assert(!post.misrun);
+        }
+        _ => {}
+    }
+    assert forall|w1: nat| post.worlds.contains(w1) implies spec_world_stream_inv(post, w1) by {
+        assert(spec_world_stream_inv(pre, w1));
+    };
+}
+
+/// Every environment action on the generation streams keeps the invariant.
+///
+/// Each action that edits a world's stream is proved by its own lemma in its own query: proved
+/// together, the stream, graph and released-set reasoning of all of them shares one search whose
+/// cost depends on the queries the solver ran before it.
 pub(super) proof fn lemma_step_env_stream_actions(pre: SpecState, post: SpecState)
     requires
         spec_inv(pre),
@@ -2528,325 +2902,15 @@ pub(super) proof fn lemma_step_env_stream_actions(pre: SpecState, post: SpecStat
             assert(spec_world_stream_inv(pre, w));
         };
     } else if spec_env_switch_bucket(pre, post) {
-        let (w0, b0) = choose|w: nat, b: nat|
-            pre.worlds.contains(w) && pre.buckets.contains(b)
-            && pre.eng_gst[w] == GenState::Switching
-            && !pre.switching[w].contains(b)
-            && (forall|r: nat| pre.launches.contains(r) && pre.head_of[r] == w
-                ==> pre.installed[r].contains((b, pre.eng_next[w])))
-            && post.switching == pre.switching.insert(w, pre.switching[w].insert(b))
-            && post.stream == pre.stream.insert(w, pre.stream[w].push(StreamJob::Bucket { bucket: b, generation: pre.eng_next[w] }));
-        let old_st = pre.stream[w0];
-        let job = StreamJob::Bucket { bucket: b0, generation: pre.eng_next[w0] };
-        let new_st = old_st.push(job);
-        assert(spec_world_stream_inv(pre, w0));
-        lemma_graph_at_prefix(old_st, job, old_st.len(), pre.buckets);
-        lemma_released_at_prefix(old_st, job, old_st.len());
-        lemma_released_at_step(new_st, old_st.len());
-        assert forall|l: nat| post.launches.contains(l) implies {
-            post.graph[l] == spec_graph_at(post.stream[post.head_of[l]], post.pos[l], post.buckets)
-            && post.released[l] == spec_released_at(post.stream[post.head_of[l]], post.pos[l])
-        } by {
-            if post.head_of[l] == w0 {
-                lemma_graph_at_prefix(old_st, job, pre.pos[l], pre.buckets);
-                lemma_released_at_prefix(old_st, job, pre.pos[l]);
-            }
-        };
-        assert forall|x: BatchRun| #[trigger] post.ran.contains(x) implies {
-            post.worlds.contains(x.world)
-            && x.index < post.stream[x.world].len()
-            && match post.stream[x.world][x.index as int] {
-                StreamJob::Batch { bucket } =>
-                    post.buckets.contains(bucket)
-                    && x.generation == spec_graph_at(post.stream[x.world], x.index, post.buckets)[bucket],
-                _ => false,
-            }
-        } by {
-            if x.world == w0 {
-                lemma_graph_at_prefix(old_st, job, x.index, pre.buckets);
-            }
-        };
-        assert forall|w: nat| post.worlds.contains(w) implies spec_world_stream_inv(post, w) by {
-            assert(spec_world_stream_inv(pre, w));
-            if w == w0 {
-                assert forall|k: nat, b: nat|
-                    #![trigger spec_graph_at(new_st, k, post.buckets)[b]]
-                    k <= new_st.len() && post.buckets.contains(b) implies {
-                        let g = spec_graph_at(new_st, k, post.buckets)[b];
-                        !spec_released_at(new_st, k).contains(g)
-                        && forall|r: nat| post.launches.contains(r) && post.head_of[r] == w0
-                            ==> post.installed[r].contains((b, g))
-                    } by {
-                    if k <= old_st.len() {
-                        lemma_graph_at_prefix(old_st, job, k, pre.buckets);
-                        lemma_released_at_prefix(old_st, job, k);
-                    } else {
-                        assert(k == old_st.len() + 1);
-                        assert(spec_released_at(new_st, k) =~= spec_released_at(old_st, old_st.len()));
-                        if b == b0 {
-                            assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_next[w0]);
-                        } else {
-                            assert(spec_graph_at(new_st, k, post.buckets)[b] == spec_graph_at(old_st, old_st.len(), pre.buckets)[b]);
-                        }
-                    }
-                };
-                if post.rolled_at[w0] != 0 {
-                    assert forall|k: nat, b: nat| post.rolled_at[w0] <= k <= new_st.len() && post.buckets.contains(b)
-                        implies !post.rolled_gens.contains(spec_graph_at(new_st, k, post.buckets)[b])
-                    by {
-                        if k <= old_st.len() {
-                            lemma_graph_at_prefix(old_st, job, k, pre.buckets);
-                        } else {
-                            assert(k == old_st.len() + 1);
-                            if b == b0 {
-                                assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_next[w0]);
-                            } else {
-                                assert(spec_graph_at(new_st, k, post.buckets)[b] == spec_graph_at(old_st, old_st.len(), pre.buckets)[b]);
-                            }
-                        }
-                    };
-                }
-            }
-        };
+        lemma_step_env_switch_bucket(pre, post);
     } else if spec_env_commit_world(pre, post) {
-        let w0 = choose|w: nat| {
-            pre.worlds.contains(w) && pre.eng_gst[w] == GenState::Trial && spec_commit_decided(pre)
-            && post.eng_gst == pre.eng_gst.insert(w, GenState::Steady)
-            && post.eng_gen == pre.eng_gen.insert(w, pre.eng_next[w])
-            && post.eng_next == pre.eng_next.insert(w, 0)
-            && post.stream == pre.stream.insert(w, pre.stream[w].push(StreamJob::Release { generation: pre.eng_gen[w] }))
-        };
-        let old_st = pre.stream[w0];
-        let job = StreamJob::Release { generation: pre.eng_gen[w0] };
-        let new_st = old_st.push(job);
-        assert(spec_world_stream_inv(pre, w0));
-        lemma_graph_at_prefix(old_st, job, old_st.len(), pre.buckets);
-        lemma_released_at_prefix(old_st, job, old_st.len());
-        lemma_released_at_step(new_st, old_st.len());
-        assert forall|l: nat| post.launches.contains(l) implies {
-            post.graph[l] == spec_graph_at(post.stream[post.head_of[l]], post.pos[l], post.buckets)
-            && post.released[l] == spec_released_at(post.stream[post.head_of[l]], post.pos[l])
-        } by {
-            if post.head_of[l] == w0 {
-                lemma_graph_at_prefix(old_st, job, pre.pos[l], pre.buckets);
-                lemma_released_at_prefix(old_st, job, pre.pos[l]);
-            }
-        };
-        assert forall|x: BatchRun| #[trigger] post.ran.contains(x) implies {
-            post.worlds.contains(x.world)
-            && x.index < post.stream[x.world].len()
-            && match post.stream[x.world][x.index as int] {
-                StreamJob::Batch { bucket } =>
-                    post.buckets.contains(bucket)
-                    && x.generation == spec_graph_at(post.stream[x.world], x.index, post.buckets)[bucket],
-                _ => false,
-            }
-        } by {
-            if x.world == w0 {
-                lemma_graph_at_prefix(old_st, job, x.index, pre.buckets);
-            }
-        };
-        assert forall|w: nat| post.worlds.contains(w) implies spec_world_stream_inv(post, w) by {
-            assert(spec_world_stream_inv(pre, w));
-            if w == w0 {
-                assert forall|k: nat, b: nat|
-                    #![trigger spec_graph_at(new_st, k, post.buckets)[b]]
-                    k <= new_st.len() && post.buckets.contains(b) implies {
-                        let g = spec_graph_at(new_st, k, post.buckets)[b];
-                        !spec_released_at(new_st, k).contains(g)
-                        && forall|r: nat| post.launches.contains(r) && post.head_of[r] == w0
-                            ==> post.installed[r].contains((b, g))
-                    } by {
-                    if k <= old_st.len() {
-                        lemma_graph_at_prefix(old_st, job, k, pre.buckets);
-                        lemma_released_at_prefix(old_st, job, k);
-                    } else {
-                        assert(k == old_st.len() + 1);
-                        assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_next[w0]);
-                        assert(pre.eng_gen[w0] < pre.eng_next[w0]);
-                        assert(spec_released_at(new_st, k) =~= spec_released_at(old_st, old_st.len()).insert(pre.eng_gen[w0]));
-                    }
-                };
-                if post.rolled_at[w0] != 0 {
-                    assert forall|k: nat, b: nat| post.rolled_at[w0] <= k <= new_st.len() && post.buckets.contains(b)
-                        implies !post.rolled_gens.contains(spec_graph_at(new_st, k, post.buckets)[b])
-                    by {
-                        if k <= old_st.len() {
-                            lemma_graph_at_prefix(old_st, job, k, pre.buckets);
-                        } else {
-                            assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_next[w0]);
-                        }
-                    };
-                }
-            }
-        };
+        lemma_step_env_commit_world(pre, post);
     } else if spec_env_rollback_world(pre, post) {
-        let w0 = choose|w: nat| {
-            pre.worlds.contains(w)
-            && (pre.eng_gst[w] == GenState::Switching || pre.eng_gst[w] == GenState::Trial)
-            && post.eng_gst == pre.eng_gst.insert(w, GenState::Steady)
-            && post.eng_next == pre.eng_next.insert(w, 0)
-            && post.stream == pre.stream.insert(
-                w,
-                pre.stream[w].push(StreamJob::Rollback { generation: pre.eng_next[w], kept: pre.eng_gen[w] }),
-            )
-        };
-        let old_st = pre.stream[w0];
-        let job = StreamJob::Rollback { generation: pre.eng_next[w0], kept: pre.eng_gen[w0] };
-        let new_st = old_st.push(job);
-        assert(spec_world_stream_inv(pre, w0));
-        lemma_graph_at_prefix(old_st, job, old_st.len(), pre.buckets);
-        lemma_released_at_prefix(old_st, job, old_st.len());
-        lemma_released_at_step(new_st, old_st.len());
-        assert forall|l: nat| post.launches.contains(l) implies {
-            post.graph[l] == spec_graph_at(post.stream[post.head_of[l]], post.pos[l], post.buckets)
-            && post.released[l] == spec_released_at(post.stream[post.head_of[l]], post.pos[l])
-        } by {
-            if post.head_of[l] == w0 {
-                lemma_graph_at_prefix(old_st, job, pre.pos[l], pre.buckets);
-                lemma_released_at_prefix(old_st, job, pre.pos[l]);
-            }
-        };
-        assert forall|x: BatchRun| #[trigger] post.ran.contains(x) implies {
-            post.worlds.contains(x.world)
-            && x.index < post.stream[x.world].len()
-            && match post.stream[x.world][x.index as int] {
-                StreamJob::Batch { bucket } =>
-                    post.buckets.contains(bucket)
-                    && x.generation == spec_graph_at(post.stream[x.world], x.index, post.buckets)[bucket],
-                _ => false,
-            }
-        } by {
-            if x.world == w0 {
-                lemma_graph_at_prefix(old_st, job, x.index, pre.buckets);
-            }
-        };
-        assert forall|w: nat| post.worlds.contains(w) implies spec_world_stream_inv(post, w) by {
-            assert(spec_world_stream_inv(pre, w));
-            if w == w0 {
-                assert forall|k: nat, b: nat|
-                    #![trigger spec_graph_at(new_st, k, post.buckets)[b]]
-                    k <= new_st.len() && post.buckets.contains(b) implies {
-                        let g = spec_graph_at(new_st, k, post.buckets)[b];
-                        !spec_released_at(new_st, k).contains(g)
-                        && forall|r: nat| post.launches.contains(r) && post.head_of[r] == w0
-                            ==> post.installed[r].contains((b, g))
-                    } by {
-                    if k <= old_st.len() {
-                        lemma_graph_at_prefix(old_st, job, k, pre.buckets);
-                        lemma_released_at_prefix(old_st, job, k);
-                    } else {
-                        assert(k == old_st.len() + 1);
-                        assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_gen[w0]);
-                        assert(pre.eng_gen[w0] < pre.eng_next[w0]);
-                        assert(spec_released_at(new_st, k) =~= spec_released_at(old_st, old_st.len()).insert(pre.eng_next[w0]));
-                    }
-                };
-                if post.rolled_at[w0] != 0 {
-                    assert forall|k: nat, b: nat| post.rolled_at[w0] <= k <= new_st.len() && post.buckets.contains(b)
-                        implies !post.rolled_gens.contains(spec_graph_at(new_st, k, post.buckets)[b])
-                    by {
-                        if k <= old_st.len() {
-                            lemma_graph_at_prefix(old_st, job, k, pre.buckets);
-                        } else {
-                            assert(spec_graph_at(new_st, k, post.buckets)[b] == pre.eng_gen[w0]);
-                        }
-                    };
-                }
-            }
-        };
+        lemma_step_env_rollback_world(pre, post);
     } else if spec_env_batch(pre, post) {
-        let (w0, b0) = choose|w: nat, b: nat| {
-            pre.worlds.contains(w) && pre.buckets.contains(b)
-            && post.stream == pre.stream.insert(w, pre.stream[w].push(StreamJob::Batch { bucket: b }))
-        };
-        let old_st = pre.stream[w0];
-        let job = StreamJob::Batch { bucket: b0 };
-        let new_st = old_st.push(job);
-        assert(spec_world_stream_inv(pre, w0));
-        lemma_graph_at_prefix(old_st, job, old_st.len(), pre.buckets);
-        lemma_released_at_prefix(old_st, job, old_st.len());
-        lemma_released_at_step(new_st, old_st.len());
-        assert forall|l: nat| post.launches.contains(l) implies {
-            post.graph[l] == spec_graph_at(post.stream[post.head_of[l]], post.pos[l], post.buckets)
-            && post.released[l] == spec_released_at(post.stream[post.head_of[l]], post.pos[l])
-        } by {
-            if post.head_of[l] == w0 {
-                lemma_graph_at_prefix(old_st, job, pre.pos[l], pre.buckets);
-                lemma_released_at_prefix(old_st, job, pre.pos[l]);
-            }
-        };
-        assert forall|x: BatchRun| #[trigger] post.ran.contains(x) implies {
-            post.worlds.contains(x.world)
-            && x.index < post.stream[x.world].len()
-            && match post.stream[x.world][x.index as int] {
-                StreamJob::Batch { bucket } =>
-                    post.buckets.contains(bucket)
-                    && x.generation == spec_graph_at(post.stream[x.world], x.index, post.buckets)[bucket],
-                _ => false,
-            }
-        } by {
-            if x.world == w0 {
-                lemma_graph_at_prefix(old_st, job, x.index, pre.buckets);
-            }
-        };
-        assert forall|w: nat| post.worlds.contains(w) implies spec_world_stream_inv(post, w) by {
-            assert(spec_world_stream_inv(pre, w));
-            if w == w0 {
-                assert forall|k: nat, b: nat|
-                    #![trigger spec_graph_at(new_st, k, post.buckets)[b]]
-                    k <= new_st.len() && post.buckets.contains(b) implies {
-                        let g = spec_graph_at(new_st, k, post.buckets)[b];
-                        !spec_released_at(new_st, k).contains(g)
-                        && forall|r: nat| post.launches.contains(r) && post.head_of[r] == w0
-                            ==> post.installed[r].contains((b, g))
-                    } by {
-                    if k <= old_st.len() {
-                        lemma_graph_at_prefix(old_st, job, k, pre.buckets);
-                        lemma_released_at_prefix(old_st, job, k);
-                    } else {
-                        assert(spec_graph_at(new_st, k, post.buckets) =~= spec_graph_at(old_st, old_st.len(), pre.buckets));
-                        assert(spec_released_at(new_st, k) =~= spec_released_at(old_st, old_st.len()));
-                    }
-                };
-                if post.rolled_at[w0] != 0 {
-                    assert forall|k: nat, b: nat| post.rolled_at[w0] <= k <= new_st.len() && post.buckets.contains(b)
-                        implies !post.rolled_gens.contains(spec_graph_at(new_st, k, post.buckets)[b])
-                    by {
-                        if k <= old_st.len() {
-                            lemma_graph_at_prefix(old_st, job, k, pre.buckets);
-                        } else {
-                            assert(spec_graph_at(new_st, k, post.buckets) =~= spec_graph_at(old_st, old_st.len(), pre.buckets));
-                        }
-                    };
-                }
-            }
-        };
-    } else {
-        // spec_env_run
-        let r0 = choose|r: nat| pre.launches.contains(r) && spec_env_run_rank(pre, post, r);
-        let w = pre.head_of[r0];
-        let i = pre.pos[r0];
-        let st = pre.stream[w];
-        assert(spec_world_stream_inv(pre, w));
-        lemma_released_at_step(st, i);
-        assert(post.graph[r0] =~= spec_graph_at(st, i + 1, pre.buckets));
-        assert(post.released[r0] =~= spec_released_at(st, i + 1));
-        match st[i as int] {
-            StreamJob::Batch { bucket } => {
-                assert(pre.buckets.contains(bucket));
-                let g = pre.graph[r0][bucket];
-                assert(g == spec_graph_at(st, i, pre.buckets)[bucket]);
-                assert(pre.installed[r0].contains((bucket, g)));
-                assert(!spec_released_at(st, i).contains(g));
-                assert(!pre.released[r0].contains(g));
-                assert(!post.misrun);
-            }
-            _ => {}
-        }
-        assert forall|w1: nat| post.worlds.contains(w1) implies spec_world_stream_inv(post, w1) by {
-            assert(spec_world_stream_inv(pre, w1));
-        };
+        lemma_step_env_batch(pre, post);
+    } else if spec_env_run(pre, post) {
+        lemma_step_env_run(pre, post);
     }
 }
 
