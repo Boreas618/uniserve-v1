@@ -4,8 +4,8 @@
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the configurations it is checked in, the hazards that violate it,
 # and its status: proved (TLAPS, under the assumptions `assumes` names, `proof/RevisionsProof.tla`
-# for C1 and `proof/ConvergenceProof.tla` for C2, C3, and E1 to E4, `log.md` entry 15) or checked
-# (TLC on the configurations named, every one searched completely, `log.md` entries 12 and 14).
+# for C1 and `proof/ActionProperties.tla` for E1, E2 and E4, `log.md` entry 20) or checked (TLC on the configurations named, every one searched
+# completely, `log.md` entry 19).
 
 [[property]]
 id = "C1"
@@ -31,11 +31,9 @@ statement = """One batch runs one generation's graphs on every rank, on graphs t
 no batch runs a generation after a rollback of it, and no request computes on a rolled-back \
 target after the rollback ended; the earlier graphs are released only after the commit."""
 formulas = ["OneGeneration", "HeldGraphs", "NoNewAfterRollback", "ReleasedAfterCommit"]
-configurations = ["MC_Generation", "MC_GenerationWake", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+configurations = ["MC_Generation", "MC_GenerationWake", "MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_Recovery"]
 violated_by = ["PerRankSwitch", "RollbackPerRank", "UninstalledSwitch", "ReleaseAtSwitch", "EarlyRolledBack"]
-status = "proved"
-assumes = ["Design", "Sizes"]
-proof = "proof/ConvergenceProof.tla"
+status = "checked"
 
 [[property]]
 id = "C3"
@@ -44,13 +42,24 @@ name = "Faithful blocks"
 kind = "safety"
 statement = """Every block a request reads holds what its key names, the data plane's D1, through \
 epoch switches per replica, role switches, drains that migrate and give memory back, and the \
-retirement of an epoch's storage; a request under way holds its page in its epoch's storage."""
+retirement of an epoch's storage; a request under way holds its page in its epoch's storage, \
+and no claim or retention reclaims the storage of an engine whose stop ended without proof."""
 formulas = ["Faithful", "Holding"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
-violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush"]
-status = "proved"
-assumes = ["Design", "Sizes"]
-proof = "proof/ConvergenceProof.tla"
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_Recovery"]
+violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush", "ReclaimUnproven", "RetainUnproven"]
+status = "checked"
+
+[[property]]
+id = "C4"
+file = "ConvergenceSafety.tla"
+name = "Routed to a started epoch"
+kind = "action"
+statement = """Requests are routed only to an epoch an engine of which started: a target that \
+reported serving, a previous engine serving again, or a replica's engine a recovery started."""
+formulas = ["RoutedStarted"]
+configurations = ["MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_Recovery"]
+violated_by = ["ServeUnstarted"]
+status = "checked"
 
 # The guarantees the data plane's model assumes of convergence (specs/kv-data-plane.md §5).
 
@@ -64,8 +73,8 @@ formulas = ["RoleOnly"]
 configurations = ["MC_Replicas"]
 violated_by = ["RoleFlush"]
 status = "proved"
-assumes = ["Design", "Sizes"]
-proof = "proof/ConvergenceProof.tla"
+assumes = ["Design"]
+proof = "proof/ActionProperties.tla"
 
 [[property]]
 id = "E2"
@@ -75,11 +84,11 @@ kind = "action"
 statement = """A replica's switch to another epoch changes the epoch its new requests go to and \
 moves no page: the epochs of a replica share its pages through its Storage Server."""
 formulas = ["SwitchMovesNoBlock"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_Recovery"]
 violated_by = []
 status = "proved"
-assumes = ["Design", "Sizes"]
-proof = "proof/ConvergenceProof.tla"
+assumes = ["Design"]
+proof = "proof/ActionProperties.tla"
 
 [[property]]
 id = "E3"
@@ -88,11 +97,9 @@ name = "A request keeps its epochs"
 kind = "action"
 statement = "A request under way keeps the epoch it was routed to; one that migrates arrives again as a new request."
 formulas = ["KeptEpoch"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_Recovery"]
 violated_by = ["Rebind"]
-status = "proved"
-assumes = ["Design", "Sizes"]
-proof = "proof/ConvergenceProof.tla"
+status = "checked"
 
 [[property]]
 id = "E4"
@@ -102,8 +109,8 @@ kind = "action"
 statement = """Replicas switch one at a time, each following the routed epoch on its own, and no \
 switch waits for the data plane: replicas of two seeds serve together."""
 formulas = ["OneAtATime"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_Recovery"]
 violated_by = []
 status = "proved"
-assumes = ["Design", "Sizes"]
-proof = "proof/ConvergenceProof.tla"
+assumes = ["Design"]
+proof = "proof/ActionProperties.tla"
