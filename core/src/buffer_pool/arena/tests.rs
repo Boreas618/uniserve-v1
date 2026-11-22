@@ -615,3 +615,99 @@ fn a_wrong_allocator_costs_room_and_never_a_page() {
     println!("steps {steps}, refusals {}", arenas.refusals());
     assert!(arenas.refusals() > 0);
 }
+
+#[test]
+fn migrate_is_asked_for_the_pages_without_room_and_allocate_again_for_their_block() {
+    let mut arenas = ledger(16384, 0);
+    place(
+        &mut arenas,
+        1,
+        vec![demand(1, DEVICE, 8192, 4096)],
+        vec![Some(0)],
+    );
+
+    // Block 2's first page finds a place and its second none: the block is undone, `migrate` is
+    // asked for the second page alone, and `allocate` for both again once the move is done.
+    let asked = vec![demand(2, DEVICE, 4096, 4096), demand(2, DEVICE, 8192, 4096)];
+    let mut outputs = place(&mut arenas, 2, asked.clone(), vec![Some(8192), None]).into_iter();
+    let Some(Output::Deallocate(undone)) = outputs.next() else {
+        panic!("the placed page of an undone block is given back");
+    };
+    assert_eq!(
+        undone.pages(),
+        [Page {
+            arena: DEVICE,
+            offset: 8192,
+            bytes: 4096
+        }]
+    );
+    let Some(Output::Migrate(question)) = outputs.next() else {
+        panic!("the shortage asks migrate");
+    };
+    assert_eq!(question.unplaced(), &asked[1..]);
+
+    // The allocator moves block 1's page up; once the move ended and its source's readers did,
+    // the block is asked for again whole.
+    let source = Page {
+        arena: DEVICE,
+        offset: 0,
+        bytes: 8192,
+    };
+    let to = Page {
+        arena: DEVICE,
+        offset: 8192,
+        bytes: 8192,
+    };
+    arenas.take(question.answer(vec![(source, Location::Page(to))]));
+    let Some(Output::Move(moved)) = arenas.next() else {
+        panic!("the move is accepted");
+    };
+    arenas.take(moved.finished(true, vec![stamp(2)]));
+    assert!(matches!(drain(&mut arenas)[..], [Output::Repointed(_)]));
+    arenas.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 2,
+    });
+    let mut outputs = drain(&mut arenas).into_iter();
+    let Some(Output::Deallocate(freed)) = outputs.next() else {
+        panic!("the source returns once its readers ended");
+    };
+    assert_eq!(freed.pages(), [source]);
+    let Some(Output::Allocate(again)) = outputs.next() else {
+        panic!("the block is asked for again");
+    };
+    assert_eq!(again.demands(), &asked[..]);
+}
+
+#[test]
+fn an_arena_grows_freely_and_shrinks_only_past_what_it_holds() {
+    let mut arenas = ledger(8192, 0);
+    place(
+        &mut arenas,
+        1,
+        vec![demand(1, DEVICE, 4096, 4096)],
+        vec![Some(4096)],
+    );
+    let bytes = |arenas: &Arenas| arenas.arenas()[0].bytes();
+
+    arenas.take(Input::Resize {
+        arena: DEVICE,
+        bytes: 1 << 20,
+    });
+    assert_eq!(bytes(&arenas), 1 << 20);
+
+    // The page ends at byte 8192: a shrink below it changes nothing, one to it is taken.
+    arenas.take(Input::Resize {
+        arena: DEVICE,
+        bytes: 4096,
+    });
+    assert_eq!(bytes(&arenas), 1 << 20);
+    arenas.take(Input::Resize {
+        arena: DEVICE,
+        bytes: 8192,
+    });
+    assert_eq!(bytes(&arenas), 8192);
+    assert!(drain(&mut arenas).is_empty());
+    assert_apart(&arenas);
+}
