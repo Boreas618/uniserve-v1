@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use proto::process::{self, command};
+use proto::process;
 
 /// Where a trace's records go.
 #[derive(Debug)]
@@ -136,29 +136,4 @@ pub(crate) fn scopes(scopes: &[process::Scope]) -> Value {
     names.sort();
     names.dedup();
     json!(names)
-}
-
-/// A command to the engine of launch generation `launch` as the model states it.
-pub(crate) fn command_of(launch: u64, command: &process::Command) -> Value {
-    match &command.kind {
-        Some(command::Kind::Prepare(_)) => json!({"k": "prepare", "to": launch}),
-        Some(command::Kind::Switch(switch)) => {
-            json!({"k": "switch", "to": launch, "g": switch.generation})
-        }
-        Some(command::Kind::Commit(_)) => json!({"k": "commit", "to": launch}),
-        Some(command::Kind::Rollback(_)) => json!({"k": "rollback", "to": launch}),
-        Some(command::Kind::Promote(promote)) => json!({
-            "k": "promote", "to": launch, "recompute": promote.recompute, "grow": promote.grow,
-        }),
-        Some(command::Kind::Drain(drain)) => json!({
-            "k": "drain", "to": launch, "epoch": drain.epoch, "shrink": drain.shrink,
-            "complete": drain.complete,
-        }),
-        Some(command::Kind::Grow(_)) => json!({"k": "grow", "to": launch}),
-        Some(command::Kind::Room(room)) => json!({
-            "k": "room", "to": launch, "id": room.id, "refused": !room.refused.is_empty(),
-        }),
-        Some(command::Kind::Pause(_)) => json!({"k": "pause", "to": launch}),
-        None => json!({"k": "none", "to": launch}),
-    }
 }

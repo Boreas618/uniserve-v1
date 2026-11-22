@@ -174,15 +174,15 @@ pub(super) fn answer(
             Err(Unstarted::Refused(reason)) => spawn.refused(reason, now_ns),
             Err(Unstarted::Lost(reason)) => spawn.lost(reason, now_ns),
         },
-        Awaited::Claim(claim) => match processes.claimed(&claim, reply) {
+        Awaited::Claim(claim) => match Processes::claimed(reply) {
             Ok(()) => claim.claimed(now_ns),
             Err(reason) => claim.refused(reason, now_ns),
         },
-        Awaited::Publish(publish) => match processes.published(&publish, reply) {
+        Awaited::Publish(publish) => match Processes::published(reply) {
             Ok(()) => publish.published(now_ns),
             Err(reason) => publish.failed(reason, now_ns),
         },
-        Awaited::Keep(keep) => match processes.kept(&keep, reply) {
+        Awaited::Keep(keep) => match Processes::kept(reply) {
             Ok(kept) => keep.kept(kept.moved_bytes, kept.refused, now_ns),
             Err(reason) => keep.failed(reason, now_ns),
         },

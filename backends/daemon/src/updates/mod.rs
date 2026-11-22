@@ -298,24 +298,37 @@ impl Updater {
     }
 
     /// Has the machine take `input` and every input its outputs end at once, carrying out each
-    /// output in order.
-    fn drive(&self, state: &mut State, input: core::Input) -> Driven {
+    /// output in order; the trace records `input` as `record`.
+    fn drive(&self, state: &mut State, input: core::Input, record: Value) -> Driven {
         let mut driven = Driven::default();
-        self.take(state, input, &mut driven);
+        self.take(state, input, Some(record), &mut driven);
         driven
     }
 
     /// Has the machine take `input`, and carries out what it gives; an output whose end is known
     /// at once (a request that could not be sent, a command that reached no engine) gives its
-    /// end to the machine in turn.
-    fn take(&self, state: &mut State, input: core::Input, driven: &mut Driven) {
-        let mut inputs = std::collections::VecDeque::from([input]);
-        while let Some(input) = inputs.pop_front() {
+    /// end to the machine in turn. The trace records each input as one transition once its
+    /// outputs were carried out: `input` as `record` (with `None`, only when it changed the
+    /// updater or gave an output), and each end known at once as the end it is.
+    fn take(&self, state: &mut State, input: core::Input, record: Option<Value>, driven: &mut Driven) {
+        let mut inputs = std::collections::VecDeque::from([(input, record)]);
+        while let Some((input, record)) = inputs.pop_front() {
+            let before = (record.is_none() && self.trace.get().is_some()).then(|| self.model(state));
             state.core.take(input);
             while let Some(output) = state.core.next() {
                 if let Some(ended) = self.perform(state, output, driven) {
-                    inputs.push_back(ended);
+                    let ended_record = update::done_json(&ended);
+                    inputs.push_back((ended, Some(ended_record)));
                 }
+            }
+            match (record, before) {
+                (Some(record), _) => self.record(state, record),
+                (None, Some(before)) => {
+                    if state.processes.journaled() || before != self.model(state) {
+                        self.record(state, json!({"k": "advance", "events": []}));
+                    }
+                }
+                (None, None) => {}
             }
         }
     }
@@ -328,6 +341,10 @@ impl Updater {
         driven: &mut Driven,
     ) -> Option<core::Input> {
         let (now, now_ns) = (Instant::now(), self.now_ns());
+        // The trace states every effect as the updater gave it, with its ticket.
+        if let Some(effect) = update::output_json(&output) {
+            state.processes.note(|| effect);
+        }
         let sent = match output {
             core::Output::Adopt {
                 host,
@@ -427,30 +444,16 @@ impl Updater {
                 return None;
             }
             core::Output::Program(program) => {
-                state.processes.note(|| {
-                    json!({
-                        "k": "program",
-                        "launch": program.launch(),
-                        "build": program.builds(),
-                        "restore": program.restores(),
-                    })
-                });
                 state.programs.push(program);
                 driven.program = true;
                 return None;
             }
             core::Output::Restart(restart) => {
-                state.processes.note(|| {
-                    json!({"k": "restart", "replica": restart.replica(), "epoch": restart.epoch()})
-                });
                 state.restarts.push(restart);
                 driven.restart = true;
                 return None;
             }
             core::Output::AskRoom(room) => {
-                state
-                    .processes
-                    .note(|| json!({"k": "room_wanted", "launch": room.launch(), "id": room.id()}));
                 driven.rooms.push(room);
                 return None;
             }
@@ -629,8 +632,8 @@ impl Updater {
             match effects::answer(&mut state.processes, awaiting, reply.as_ref(), now, now_ns) {
                 effects::Sent::Awaiting(next) => state.awaiting.push(next),
                 effects::Sent::Ended(input) => {
-                    self.take(state, input, driven);
-                    self.record(state, json!({"k": "done"}));
+                    let record = update::done_json(&input);
+                    self.take(state, input, Some(record), driven);
                 }
             }
         }
@@ -728,6 +731,11 @@ impl Updater {
         json!({
             "active": state.core.is_active(),
             "u": u,
+            "asked": state.core.asked(),
+            "ticket": state.core.next_ticket(),
+            "cont": update::continuation_json(state.core.continuation_model().as_ref()),
+            "retention": update::retention_json(state.core.retention_model().as_ref()),
+            "refusals": state.core.refusals(),
             "ended": state
                 .core
                 .ended_updates()
@@ -780,8 +788,9 @@ impl Updater {
     pub(crate) fn done(&self, ended: impl FnOnce(u64) -> core::Input) {
         let mut state = self.lock();
         let now_ns = self.now_ns();
-        let driven = self.drive(&mut state, ended(now_ns));
-        self.record(&mut state, json!({"k": "done"}));
+        let input = ended(now_ns);
+        let record = update::done_json(&input);
+        let driven = self.drive(&mut state, input, record);
         self.publish(&state, driven, now_ns);
     }
 
@@ -833,8 +842,9 @@ impl Updater {
         let mut state = self.lock();
         state.interfaces.insert(launch, interface);
         let now_ns = self.now_ns();
-        let driven = self.drive(&mut state, restart.started(launch, now_ns));
-        self.record(&mut state, json!({"k": "done"}));
+        let input = restart.started(launch, now_ns);
+        let record = update::done_json(&input);
+        let driven = self.drive(&mut state, input, record);
         self.publish(&state, driven, now_ns);
     }
 
@@ -859,8 +869,8 @@ impl Updater {
                 group: group.to_owned(),
                 launch,
             },
+            json!({"k": "stop_engine", "launch": launch}),
         );
-        self.record(&mut state, json!({"k": "stop_engine", "launch": launch}));
         self.publish(&state, driven, now_ns);
     }
 
@@ -881,7 +891,13 @@ impl Updater {
         let mut state = self.lock();
         state.retained = Some(retained);
         let now_ns = self.now_ns();
-        let record = json!({"k": "retain", "epochs": epochs});
+        let record = json!({
+            "k": "retain",
+            "engines": engines.iter().map(|(_, launch)| launch).collect::<Vec<_>>(),
+            "reaped": ended,
+            "epochs": epochs,
+            "hosts": hosts,
+        });
         let driven = self.drive(
             &mut state,
             core::Input::Retain {
@@ -890,8 +906,8 @@ impl Updater {
                 epochs,
                 hosts,
             },
+            record,
         );
-        self.record(&mut state, record);
         self.publish(&state, driven, now_ns);
         end
     }
@@ -927,7 +943,7 @@ impl Updater {
             state.configs.insert(epoch, record.config.clone());
         }
         state.payload = Some(payload);
-        let driven = self.drive(&mut state, core::Input::Apply { spec, now_ns });
+        let driven = self.drive(&mut state, core::Input::Apply { spec, now_ns }, input_json);
         if driven.refused_in_progress {
             state.payload = None;
             return Err(UpdateError::InProgress);
@@ -943,7 +959,6 @@ impl Updater {
                     .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
             })
             .ok_or(UpdateError::InProgress)?;
-        self.record(&mut state, input_json);
         self.publish(&state, driven, now_ns);
         Ok(report)
     }
@@ -973,11 +988,9 @@ impl Updater {
                 events: core_events,
                 now_ns,
             },
+            input_json,
             &mut driven,
         );
-        if let Some(input_json) = input_json {
-            self.record(&mut state, input_json);
-        }
         self.publish(&state, driven, now_ns);
     }
 
@@ -996,14 +1009,13 @@ impl Updater {
             return None;
         }
         let now_ns = self.now_ns();
-        let driven = self.drive(&mut state, core::Input::Commit { now_ns });
+        let driven = self.drive(&mut state, core::Input::Commit { now_ns }, json!({"k": "commit"}));
         let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
             state
                 .core
                 .snapshot()
                 .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
         })?;
-        self.record(&mut state, json!({"k": "commit"}));
         self.publish(&state, driven, now_ns);
         Some(report)
     }
@@ -1022,6 +1034,7 @@ impl Updater {
                 failure: failure_to_core(failure),
                 now_ns,
             },
+            json!({"k": "rollback"}),
         );
         let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
             state
@@ -1029,7 +1042,6 @@ impl Updater {
                 .snapshot()
                 .map(|s| snapshot_to_report(&s, now_ns, state.build_fallback()))
         })?;
-        self.record(&mut state, json!({"k": "rollback"}));
         self.publish(&state, driven, now_ns);
         Some(report)
     }
@@ -1067,8 +1079,8 @@ impl Updater {
                 failure: failure_to_core(failure.clone()),
                 now_ns,
             },
+            json!({"k": "threshold"}),
         );
-        self.record(&mut state, json!({"k": "threshold"}));
         self.publish(&state, driven, now_ns);
         Some(failure)
     }
@@ -1090,8 +1102,7 @@ impl Updater {
         {
             return;
         }
-        let driven = self.drive(&mut state, core::Input::Tick { now_ns });
-        self.record(&mut state, json!({"k": "commit"}));
+        let driven = self.drive(&mut state, core::Input::Tick { now_ns }, json!({"k": "commit"}));
         self.publish(&state, driven, now_ns);
     }
 
@@ -1107,8 +1118,7 @@ impl Updater {
             .checked_add(Duration::from_nanos(switch_ns))
             .unwrap_or(self.origin);
         state.trial = Some(begin(switch));
-        let driven = self.drive(&mut state, core::Input::BeginTrial);
-        self.record(&mut state, json!({"k": "begin_trial"}));
+        let driven = self.drive(&mut state, core::Input::BeginTrial, json!({"k": "begin_trial"}));
         self.publish(&state, driven, self.now_ns());
         true
     }
@@ -1148,9 +1158,6 @@ impl Updater {
                 launch: generation,
                 program,
             },
-        );
-        self.record(
-            &mut state,
             json!({"k": "promote", "host": host, "launch": generation, "program": program}),
         );
         self.publish(&state, driven, now_ns);
@@ -1202,14 +1209,15 @@ impl Updater {
             });
             state.unavailable.insert(mark.digest.clone(), mark);
         }
+        let record = update::adopt_json(&core_records, &core_marks);
         let driven = self.drive(
             &mut state,
             core::Input::Adopt {
                 records: core_records,
                 unavailable: core_marks,
             },
+            record,
         );
-        self.record(&mut state, json!({"k": "adopt"}));
         self.publish(&state, driven, now_ns);
     }
 
