@@ -124,7 +124,9 @@ pub enum EngineOp {
     /// change.
     ApplyProgram(Program),
     /// Evaluates registered wasm `Controller` packages with current options, optional active
-    /// update trial context, and time-series snapshot.
+    /// update trial context, and time-series snapshot: with a trial every controller (an
+    /// update's judgment), without one the controllers whose period has elapsed at `now_ns`
+    /// (nanoseconds since the UNIX epoch).
     TuneControllers {
         options: Vec<u8>,
         trial: Option<Vec<u8>>,
@@ -210,9 +212,12 @@ pub enum EngineReply {
         swapped: bool,
         built: Built,
     },
+    /// What the controllers a [`EngineOp::TuneControllers`] asked answered: each one's key and
+    /// the postcard-encoded `evoserve::options::Options` it returned (`None` changes nothing), in
+    /// key order, and when the next controller is due on the clock of the call's `now_ns`.
     ControllerDecision {
-        controller: String,
-        proposed: Option<Vec<u8>>,
+        answers: Vec<(String, Option<Vec<u8>>)>,
+        next_ns: Option<u64>,
     },
     /// The slots, by their index in the [`EngineOp::Route`] that asked, the request's prompt and
     /// its tokens are computed on; `None` when the schedule placed it nowhere.
@@ -1330,9 +1335,28 @@ impl EngineClient {
             .await?
         {
             Some(wire::operated::Reports::ControllerDecision(decision)) => {
+                // An engine of a version before `CONTROLLER_ANSWERS` names the first controller
+                // that returned options, and no other answer.
+                if self
+                    .interface()
+                    .is_some_and(|version| version < proto::CONTROLLER_ANSWERS)
+                {
+                    let answers = (!decision.controller.is_empty())
+                        .then_some((decision.controller, decision.proposed))
+                        .into_iter()
+                        .collect();
+                    return Ok(EngineReply::ControllerDecision {
+                        answers,
+                        next_ns: None,
+                    });
+                }
                 Ok(EngineReply::ControllerDecision {
-                    controller: decision.controller,
-                    proposed: decision.proposed,
+                    answers: decision
+                        .answers
+                        .into_iter()
+                        .map(|answer| (answer.controller, answer.proposed))
+                        .collect(),
+                    next_ns: decision.next_ns,
                 })
             }
             other => Err(unexpected("tune_controllers", other)),

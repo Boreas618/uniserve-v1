@@ -25,7 +25,9 @@ use crate::connections::command::{self, CommandService};
 use crate::connections::listener::{Listener, ListenerHandoff};
 use crate::connections::ready::{Ready, create_instance};
 use crate::connections::{ByteDecision, ConnectionManager, Consumer};
+use crate::engine::client::{EngineOp, EngineReply};
 use crate::leader::{DeploymentSpans, Leader};
+use crate::updates::observe::{controller_options, tuned_config};
 use crate::observation::Kind;
 use crate::observation::format;
 use crate::observation::record::{self, Recorder};
@@ -44,6 +46,18 @@ const OPERATOR: &str = "operator";
 
 /// Why a change ended when the command that submitted it ended first.
 const INTERRUPTED: &str = "the command that submitted the change ended before it converged";
+
+/// How long the controllers' periodic call waits after one it could not make: no engine serves,
+/// an update is in flight, or the call failed.
+const CONTROL_RETRY: Duration = Duration::from_secs(1);
+
+/// Nanoseconds since the UNIX epoch now: the base's clock, which the controllers' periods are
+/// kept on.
+fn unix_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+}
 
 enum Serving {
     Idle,
@@ -1142,6 +1156,7 @@ impl Node {
         let status_stop = token.child_token();
         status::watch(&leader, self.recorder.clone(), &status_stop);
         leader.spawn_room_maker(&token);
+        tokio::spawn(Arc::clone(&self).control(Arc::clone(&leader), status_stop.clone()));
         self.recorder
             .store()
             .read_spans(Some(Arc::new(DeploymentSpans(Arc::downgrade(&leader)))));
@@ -1780,6 +1795,135 @@ impl Node {
         self.recorder.store().read_spans(None);
         info!(deployment = name, "the node serves no deployment");
         ended
+    }
+
+    /// Calls the deployment's controllers every period while the deployment serves, until
+    /// `stop`, and submits what each returns ([`Self::submit_tuned`]).
+    ///
+    /// The engine keeps each controller's period, asks the ones due at the call's instant and
+    /// names when the next is due, which is when this calls again. No call is made while an
+    /// update is in flight, so a controller's next call reads what its own update did, and the
+    /// answers of one call are submitted one after another, each after the previous ended.
+    async fn control(self: Arc<Self>, leader: Arc<Leader>, stop: CancellationToken) {
+        let mut wait = Duration::ZERO;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = CONTROL_RETRY;
+            if leader.update_in_flight() {
+                continue;
+            }
+            let Some(client) = leader.any_client() else {
+                continue;
+            };
+            // An engine of a version before `CONTROLLER_ANSWERS` keeps no periods and answers
+            // only the first controller's options: the periodic calls wait for an engine of
+            // this image.
+            if client
+                .interface()
+                .is_some_and(|version| version < proto::CONTROLLER_ANSWERS)
+            {
+                continue;
+            }
+
+            let config = leader.serving_config();
+            let read = controller_options(&config, &config.update_config.rollback, None);
+            let options = match evoserve::abi::encode(&read) {
+                Ok(options) => options,
+                Err(error) => {
+                    warn!("the controllers' options do not encode: {error}");
+                    continue;
+                }
+            };
+            let reply = client
+                .operate(EngineOp::TuneControllers {
+                    options,
+                    trial: None,
+                    now_ns: unix_nanos(),
+                    series: Vec::new(),
+                })
+                .await;
+            let (answers, next_ns) = match reply {
+                Ok(EngineReply::ControllerDecision { answers, next_ns }) => (answers, next_ns),
+                Ok(other) => {
+                    warn!(
+                        ?other,
+                        "the engine answered the controllers' call otherwise"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "the controllers were not called");
+                    continue;
+                }
+            };
+
+            for (controller, proposed) in answers {
+                let Some(proposed) = proposed else {
+                    continue;
+                };
+                match evoserve::abi::decode::<evoserve::options::Options>(&proposed) {
+                    Ok(proposed) if proposed != read => {
+                        self.submit_tuned(&controller, &read, &proposed).await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!(controller, "a controller's options do not decode: {error}")
+                    }
+                }
+            }
+            if let Some(next_ns) = next_ns {
+                wait = Duration::from_nanos(next_ns.saturating_sub(unix_nanos()));
+            }
+        }
+    }
+
+    /// Submits the options `proposed` a controller named `controller` returned when called with
+    /// `read`, as the next package: the serving revision's package with the options the
+    /// controller changed ([`tuned_config`]), on trial as any update, its revision naming the
+    /// controller as its submitter. An answer the configuration cannot state, or a change the
+    /// deployment refuses, writes no revision and is logged; so is a revision applied meanwhile,
+    /// which the controller reads at its next call.
+    async fn submit_tuned(
+        &self,
+        controller: &str,
+        read: &evoserve::options::Options,
+        proposed: &evoserve::options::Options,
+    ) {
+        let next = (|| -> Result<(u64, Package)> {
+            let current = self
+                .revisions
+                .current()?
+                .context("the deployment has no revision")?;
+            let (serving, _) = self.revisions.load(current)?;
+            let config =
+                tuned_config(&serving.config, read, proposed).map_err(anyhow::Error::msg)?;
+            Ok((current, crate::package::with_config(&serving, config)?))
+        })();
+        let (current, package) = match next {
+            Ok(next) => next,
+            Err(error) => {
+                warn!(
+                    controller,
+                    "a controller's options are not submitted: {error:#}"
+                );
+                return;
+            }
+        };
+        match Box::pin(self.apply(package, controller, Some(current), false, None)).await {
+            Ok(record) => info!(
+                controller,
+                revision = record.revision,
+                result = ?record.result,
+                "a controller's options were applied"
+            ),
+            Err(error) => warn!(
+                controller,
+                "a controller's options were not applied: {}", error.message
+            ),
+        }
     }
 
     async fn apply(

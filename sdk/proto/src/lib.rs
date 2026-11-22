@@ -91,7 +91,8 @@ pub mod handoff {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, FETCH);
+pub const ENGINE_INTERFACE: service::Versions =
+    service::Versions::new(IMAGE, CONTROLLER_ANSWERS);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -129,6 +130,14 @@ pub const SUBSCRIPTIONS: u32 = 19;
 /// tables (`HandleBytes::stats_json`, `HandleBytes::events_json`), and a response longer than a
 /// message is refused.
 pub const FETCH: u32 = 20;
+
+/// The version of the engine interface in which `TuneControllers` answers with what every
+/// controller it asked returned (`ControllerDecision::answers`) and when the next is due
+/// (`ControllerDecision::next_ns`), and asks, without a trial, only the controllers whose period
+/// has elapsed. An engine whose connection agreed on an earlier version asks every controller
+/// and answers with the first one, in key order, that returned options
+/// (`ControllerDecision::controller`, `proposed`).
+pub const CONTROLLER_ANSWERS: u32 = 21;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
