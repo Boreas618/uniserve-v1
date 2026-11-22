@@ -2,7 +2,8 @@
 //!
 //! - `Toy` (`ToyForCausalLM`): a model of one appended context whose `forward` calls the
 //!   operator `double` and the base's `sample`, and whose function `trap` panics and `spin`
-//!   never returns.
+//!   never returns; `media_once` calls the base's media service once before forwarding, and
+//!   `media_spin` calls it without end.
 //! - Two kernels of `double`, at `double` and at the narrower `double/fast`: each calls a
 //!   different kernel of the base, so a test sees which one a call resolved to.
 //! - `Fifo`: a schedule that takes every waiting request whole into group 0, through the
@@ -148,6 +149,14 @@ impl Model for Toy {
                 register::schedule(Fifo);
                 unreachable!("registering after main must fault with Sealed");
             }
+            // One call of the base's media service, then the forward as usual.
+            "media_once" => {
+                let _ = evoserve::media::probe("image", &[]);
+            }
+            // Calls of the base's media service for as long as the call is let run.
+            "media_spin" => loop {
+                let _ = evoserve::media::probe("image", &[]);
+            },
             _ => {}
         }
 

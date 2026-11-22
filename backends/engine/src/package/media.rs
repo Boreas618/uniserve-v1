@@ -7,7 +7,11 @@
 //!
 //! The extents a package passes are its own, so every result is sized with checked arithmetic
 //! and refused before the host does the work when it exceeds [`PACKAGE_BYTES`], the most a
-//! package's linear memory can receive.
+//! package's linear memory can receive. Each call is bounded in time too (an FFmpeg call by the
+//! media child's deadline, a resize by its bounded raster), and the processors and handlers are
+//! lent this object as a charged service (`registry::Objects::register_charged_service`), so the
+//! time of all a package's calls counts against its call's deadline: a package cannot keep the
+//! host working on its behalf beyond its deadline by calling repeatedly.
 
 use std::io::Write;
 use std::time::Duration;

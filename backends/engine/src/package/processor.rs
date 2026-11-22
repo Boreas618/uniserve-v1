@@ -73,7 +73,8 @@ impl Modules {
 
 /// The media backend each processor instance is lent as the base's `Media` object: a service
 /// made per instance. The engine lends its media child's ([`HostMedia`]), the process boundary
-/// where the client's containers are probed and decoded.
+/// where the client's containers are probed and decoded. It is lent as a charged service, so the
+/// time its calls take counts against the deadline of the call into the processor.
 pub(crate) type Media = Arc<dyn Fn() -> Box<dyn MediaObject> + Send + Sync>;
 
 /// The processors of one checkpoint, by the generation whose modules register them.
@@ -143,7 +144,7 @@ impl Processors {
         };
         let mut objects = Objects::new();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
-        objects.register_service::<dyn MediaObject>((self.media)(), Access::Read);
+        objects.register_charged_service::<dyn MediaObject>((self.media)(), Access::Read);
         let mut registry = Registry::with_builtins(
             &pool.builtins,
             pool.package.as_ref(),
@@ -257,7 +258,7 @@ impl Pool {
     fn open(&self) -> Result<Instance, String> {
         let mut objects = Objects::new();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
-        objects.register_service::<dyn MediaObject>((self.media)(), Access::Read);
+        objects.register_charged_service::<dyn MediaObject>((self.media)(), Access::Read);
         let mut registry = Registry::with_builtins(
             &self.builtins,
             self.package.as_ref(),
