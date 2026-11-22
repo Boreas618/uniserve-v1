@@ -271,14 +271,254 @@ undocumented_unsafe_blocks = "deny"
 
 [workspace.lints.rust]
 # No crate may use `unsafe` unless it is a backend crate: the native code that calls the operating
-# system, a device driver, a vendor library or a package's module (`specs/core.md` §1). A backend
-# crate states its own `[lints]` table, which repeats this one without `unsafe_code`; every other
-# crate, a new one included, inherits the ban.
+# system, a device driver, a vendor library or a package's module (`[workspace.metadata.rules]`).
+# A backend crate states its own `[lints]` table, which repeats this one without `unsafe_code`;
+# every other crate, a new one included, inherits the ban.
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
 # A module's device slice is built with `--cfg evoserve_slice="device"` (`registry::Module::build`).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
+
+# The layer rules of the base, which `just rules` checks (`tools/ownership/rules.py`). Every crate
+# of the served system other than a backend forbids `unsafe` (the `unsafe_code` lint above),
+# depends on neither `platform` (the device boundary) nor `wasmtime` (the module runtime) directly
+# (`deny.toml`), and has a `clippy.toml` that disallows every method and type listed here. A
+# backend is a crate whose job is performing outputs: the core decides, and backends carry out.
+[workspace.metadata.rules]
+# Clock reads, files, sockets, processes and threads, which only a backend performs, and the type
+# inspection that would let generic code tell its type parameters apart, which a decision lent as
+# candidates must not.
+disallowed-methods = [
+    "std::time::Instant::now",
+    "std::time::SystemTime::now",
+    "std::fs::read",
+    "std::fs::read_to_string",
+    "std::fs::write",
+    "std::fs::read_dir",
+    "std::fs::create_dir_all",
+    "std::fs::remove_file",
+    "std::process::Command::new",
+    "std::thread::spawn",
+    "std::thread::scope",
+    "std::any::TypeId::of",
+    "std::any::type_name",
+    "std::any::type_name_of_val",
+]
+disallowed-types = [
+    "std::time::Instant",
+    "std::time::SystemTime",
+    "std::fs::File",
+    "std::fs::OpenOptions",
+    "std::net::TcpStream",
+    "std::net::TcpListener",
+    "std::net::UdpSocket",
+    "std::os::unix::net::UnixStream",
+    "std::os::unix::net::UnixListener",
+    "std::os::unix::net::UnixDatagram",
+    "std::thread::Builder",
+]
+
+# Every workspace member's class, by what the crate is for.
+[workspace.metadata.rules.classes]
+# The verified ledger: the authoritative record of every resource, which performs nothing.
+ledger = ["evoserve-core"]
+# The interface packages are written against and the wire formats between processes, with their
+# derive macros.
+interface = ["evoserve", "evoserve-macros", "proto", "proto-derive"]
+# The crates whose job is performing outputs: the device boundary (`platform`), the module runtime
+# (`registry`), the Storage Server and its client's transfers (`storage-server`, `storage`), the
+# descriptors, sockets, signals, memory files and mappings every process uses (`service`), and
+# the work each runs in a child process of its own: codecs (`media`), kernel and module builds
+# (`compile`) and checkpoint downloads (`download`).
+backend = [
+    "platform",
+    "registry",
+    "storage-server",
+    "storage",
+    "service",
+    "media",
+    "compile",
+    "download",
+]
+# Tensors, operators and layers: computation over storage a backend owns, through its safe API.
+numerics = ["tensor", "ops", "ops-derive", "nn"]
+# The `main` of each process and its glue. The engine and the daemon are wiring once the parts of
+# them that perform outputs are backends of their own.
+wiring = ["evoserve-cli", "engine", "daemon"]
+# Packages and deployment packages, which the base compiles from source and loads as modules.
+plugin = [
+    "evoserve-builtins",
+    "layers",
+    "bands",
+    "slab",
+    "chat",
+    "agreement",
+    "chunk",
+    "layout",
+    "trial",
+    "accept",
+    "builtin-kernels",
+    "deepseek-v41",
+    "minimax-h3",
+    "qwen3",
+    "qwen3-vl",
+    "qwen36",
+    "qwen4-exp",
+    "latency",
+    "request-probes",
+    "step-probes",
+    "dynamo",
+    "http-api",
+    "kv-events",
+    "openai",
+    "sql-query",
+    "telemetry",
+    "graph-runner",
+    "arrival",
+    "cache-aware",
+    "chunked-prefill",
+    "deadline",
+    "disaggregation",
+    "pd-schedule",
+    "prefill-share",
+    "priority",
+    "reclaim",
+    "shortest-first",
+    "speculation",
+    "chunked-gated-delta",
+    "chunked-rms-norm",
+    "f16-weights",
+    "mock",
+    "registry-deployment",
+    "testkit-deployment",
+]
+# Outside the served system, so no rule constrains them; no crate of the served system ships one.
+# The measurement tools run a deployment from processes of their own, as its clients and operator
+# do, and measuring is reading the clock and starting processes.
+tool = ["eval", "profile"]
+# The test harnesses and fixtures, linked only into tests.
+test = ["testkit", "nn-testing", "evoserve-testing", "ownership-defects"]
+
+# The crates that break a rule today, and what keeps each from it. A crate that comes to hold a
+# rule leaves its list in the same change; a crate that breaks a rule it is not listed for fails
+# the check.
+[[workspace.metadata.rules.pending.unsafe]]
+crates = ["engine", "daemon"]
+reason = "performs outputs itself: the engine allocates, copies and launches on devices and maps host memory, the daemon supervises processes, passes descriptors and executes its next image; each is wiring once those parts are backends"
+
+[[workspace.metadata.rules.pending.unsafe]]
+crates = ["evoserve"]
+reason = "the guest half of the module boundary: the imports and exports of `abi.rs`, `base.rs` and `entropy.rs`, and objects whose handles cross the boundary as addresses (`register.rs`, `wire/interface.rs`, `kernel.rs`, `runtime/processor.rs`), which a per-instance handle table replaces"
+
+[[workspace.metadata.rules.pending.unsafe]]
+crates = ["ops"]
+reason = "allocates and launches on devices through the raw API of `platform` (`context.rs`, `kernel.rs`, `backend.rs`, `moe/exchange/`)"
+
+[[workspace.metadata.rules.pending.unsafe]]
+crates = ["tensor"]
+reason = "the SIMD intrinsics of its CPU kernels (`cpu/`) and raw strided views of host storage (`cpu_backend/`)"
+
+[[workspace.metadata.rules.pending.unsafe]]
+crates = ["nn"]
+reason = "maps checkpoint shards itself (`load/shards.rs`)"
+
+[[workspace.metadata.rules.pending.unsafe]]
+crates = ["proto"]
+reason = "creates, seals and maps memory files itself (`shared_memory.rs`, `media.rs`)"
+
+[[workspace.metadata.rules.pending.unsafe]]
+crates = ["evoserve-cli"]
+reason = "defines NVTX's injection symbol, takes its readiness descriptor and restores signal dispositions itself (`main.rs`, `serve.rs`)"
+
+[[workspace.metadata.rules.pending.wrappers]]
+crates = ["engine"]
+reason = "reaches devices itself, until the parts of it that perform outputs are backends"
+
+[[workspace.metadata.rules.pending.wrappers]]
+crates = ["ops"]
+reason = "allocates and launches on devices through the raw API of `platform`"
+
+[[workspace.metadata.rules.pending.wrappers]]
+crates = ["evoserve-cli"]
+reason = "defines NVTX's injection symbol as the CUPTI entry of `platform`"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = ["engine", "daemon"]
+reason = "performs outputs itself, until those parts are backends"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = ["evoserve-cli"]
+reason = "connects to the daemon's command socket (`serve.rs`, `stats.rs`)"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = ["evoserve"]
+reason = "checks the objects whose handles cross the module boundary as addresses by their `type_name` (`register.rs`, `kernel.rs`)"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = ["proto"]
+reason = "holds and writes memory files (`shared_memory.rs`, `media.rs`), and its tests read configuration files"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = ["nn"]
+reason = "opens and reads checkpoint files (`load/`)"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = ["ops"]
+reason = "reads the compile cache's files and the clock (`dispatch.rs`, `context.rs`)"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = ["tensor"]
+reason = "starts the threads of its CPU executor (`cpu_backend/executor.rs`)"
+
+[[workspace.metadata.rules.pending.disallowed]]
+crates = [
+    "evoserve-builtins",
+    "layers",
+    "bands",
+    "slab",
+    "chat",
+    "agreement",
+    "chunk",
+    "layout",
+    "trial",
+    "accept",
+    "builtin-kernels",
+    "deepseek-v41",
+    "minimax-h3",
+    "qwen3",
+    "qwen3-vl",
+    "qwen36",
+    "qwen4-exp",
+    "latency",
+    "request-probes",
+    "step-probes",
+    "dynamo",
+    "http-api",
+    "kv-events",
+    "openai",
+    "sql-query",
+    "telemetry",
+    "graph-runner",
+    "arrival",
+    "cache-aware",
+    "chunked-prefill",
+    "deadline",
+    "disaggregation",
+    "pd-schedule",
+    "prefill-share",
+    "priority",
+    "reclaim",
+    "shortest-first",
+    "speculation",
+    "chunked-gated-delta",
+    "chunked-rms-norm",
+    "f16-weights",
+    "mock",
+    "registry-deployment",
+    "testkit-deployment",
+]
+reason = "no plugin crate has its `clippy.toml` yet"
 
 [profile.dev]
 panic = "abort"
