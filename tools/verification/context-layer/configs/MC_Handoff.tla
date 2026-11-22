@@ -9,7 +9,7 @@ MCContexts == {"kv", "gdn"}
 MCKind == [c \in {"kv", "gdn"} |-> IF c = "kv" THEN "append" ELSE "overwrite"]
 MCWindow == [c \in {"kv", "gdn"} |-> 0]
 MCContent == [c \in {"kv", "gdn"} |-> FALSE]
-MCCap == [g \in {"g1", "g2"} |-> 5]
+MCAhead == [c \in {"kv", "gdn"} |-> 0]
+MCAfter == [c \in {"kv", "gdn"} |-> 0]
 MCHome == [r \in {"r1"} |-> "g1"]
-Symmetry == Permutations(Blocks)
 ============================================================

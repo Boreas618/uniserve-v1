@@ -1,1982 +1,1376 @@
 ----------------------------- MODULE ContextStep2 -----------------------------
 (***************************************************************************)
-(* Inductive step of IndInv for Commit(r)                                  *)
-(* (multi-step in-flight queue model).                                     *)
+(* Inductive step of IndInv for Commit(r): the oldest step in flight lands *)
+(* and the request commits the positions that stood.                      *)
 (***************************************************************************)
 EXTENDS ContextProof
 
 USE Assumptions DEF Design, Sizes
 
+-----------------------------------------------------------------------------
+(* The operators of Commit(r) as module-level operators of r and of the    *)
+(* snapshots `snaps` the base asks for. They are written as the action     *)
+(* writes its LET definitions, hazard tests included, so that CommitAction *)
+(* is a matter of unfolding; CmDesign removes the hazard tests.            *)
+
+CmS(r) == Head(steps[r])
+CmRest(r) == Tail(steps[r])
+CmG(r) == grp[r]
+CmM(r) == CmS(r).m
+CmR2(r) == CmS(r).out
+CmKept(r) == IF "CommitAll" \in Hazards THEN CmS(r).top ELSE CmM(r)
+CmResv(r, c) ==
+    CmKept(r) + SumBounds(CmRest(r))
+    + (IF CmRest(r) # <<>> \/ "AheadKept" \in Hazards THEN Ahead[c] ELSE 0)
+CmWritten(r, c) ==
+    Max({CmKept(r)} \cup {CmRest(r)[j].top + Ahead[c] :
+                             j \in {j \in 1 .. Len(CmRest(r)) : CmRest(r)[j].fwd}})
+CmPassed(r, c, k) ==
+    Window[c] > 0
+    /\ "WindowLate" \notin Hazards
+    /\ k * B <= CmKept(r) - Window[c] + (IF "WindowEarly" \in Hazards THEN 1 ELSE 0)
+CmDropped(r, c, k) ==
+    /\ c \in Appended
+    /\ tab[r][c][k] = Own
+    /\ ((k - 1) * B >= CmResv(r, c) \/ CmPassed(r, c, k))
+CmUnheld(r, c, k) == c \in Appended /\ IsRef(tab[r][c][k]) /\ CmPassed(r, c, k)
+CmFull(r, c, k) ==
+    /\ c \in Appended
+    /\ tab[r][c][k] = Own
+    /\ k * B <= CmKept(r)
+    /\ ~CmPassed(r, c, k)
+    /\ "KeepFilled" \notin Hazards
+CmPubKey(r, c, k) == BlockKey(ver, c, CmR2(r), k)
+CmDup(r, c, k) == CmFull(r, c, k) /\ Found(CmG(r), CmPubKey(r, c, k))
+CmFresh(r) == {x \in Appended \X Indices : CmFull(r, x[1], x[2]) /\ ~CmDup(r, x[1], x[2])}
+CmClear(r, c, k, j) ==
+    /\ (k - 1) * B + j > CmWritten(r, c)
+    /\ (k - 1) * B + j <= CmS(r).top + Ahead[c]
+CmReach(r) == IF "SnapshotDraft" \in Hazards THEN CmS(r).top ELSE CmM(r)
+CmBoundary(r) ==
+    IF (CmReach(r) \div B) * B > CmS(r).base THEN (CmReach(r) \div B) * B ELSE 0
+CmNewTab(r, c, k) ==
+    IF CmDropped(r, c, k) \/ CmUnheld(r, c, k) THEN None
+    ELSE IF CmFull(r, c, k) THEN Ref(CmPubKey(r, c, k))
+    ELSE tab[r][c][k]
+CmDone(r) == Len(CmR2(r)) >= MaxLen
+CmSnapKey(r, c) == SnapKey(ver, c, CmS(r).inputs, CmBoundary(r))
+CmNewSnaps(r, snaps) == {c \in snaps : ~Found(CmG(r), CmSnapKey(r, c))}
+CmT(r, snaps) ==
+    [c \in Contexts |-> [k \in Indices |->
+        IF c \in snaps /\ k * B = CmBoundary(r) THEN Ref(CmSnapKey(r, c))
+        ELSE IF c \in Appended THEN CmNewTab(r, c, k)
+        ELSE tab[r][c][k]]]
+CmPval(r, snaps) ==
+    [c \in Contexts |-> [k \in Indices |->
+        IF CmT(r, snaps)[c][k] # Own THEN Blank
+        ELSE [j \in Slots |-> IF CmClear(r, c, k, j) THEN Nothing ELSE pval[r][c][k][j]]]]
+CmPubs(r) == {<<CmG(r), CmPubKey(r, x[1], x[2]), pval[r][x[1]][x[2]]>> : x \in CmFresh(r)}
+CmSnapVal(r, c) ==
+    [j \in Slots |-> IF j = 1 THEN StateAt(ver, c, CmS(r).inputs, CmBoundary(r)) ELSE Nothing]
+CmSnaps(r, snaps) == {<<CmG(r), CmSnapKey(r, c), CmSnapVal(r, c)>> : c \in CmNewSnaps(r, snaps)}
+CmPubKeys(r) == {CmPubKey(r, x[1], x[2]) : x \in CmFresh(r)}
+CmSnapKeys(r, snaps) == {CmSnapKey(r, c) : c \in CmNewSnaps(r, snaps)}
+
+(* What Commit(r) does, over the operators above.                          *)
+LEMMA CommitAction ==
+  ASSUME NEW r \in Requests, Commit(r)
+  PROVE  /\ phase[r] = "running" /\ steps[r] # <<>> /\ CmS(r).fwd
+         /\ \E snaps \in SUBSET Overwritten :
+               /\ CmBoundary(r) > 0 \/ snaps = {}
+               /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, snaps)
+               /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, snaps)
+               /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, snaps)]
+               /\ pval' = [pval EXCEPT ![r] = IF CmDone(r) THEN BlankTab ELSE CmPval(r, snaps)]
+               /\ live' = [live EXCEPT ![r] = IF CmDone(r) THEN NoLive ELSE live[r]]
+               /\ lval' = [lval EXCEPT ![r] = IF CmDone(r) THEN NoVal ELSE lval[r]]
+         /\ phase' = [phase EXCEPT ![r] = IF CmDone(r) THEN "done" ELSE "running"]
+         /\ rec' = [rec EXCEPT ![r] = CmR2(r)]
+         /\ n' = [n EXCEPT ![r] = IF CmDone(r) THEN 0 ELSE CmKept(r)]
+         /\ steps' = [steps EXCEPT ![r] = IF CmDone(r) THEN <<>> ELSE CmRest(r)]
+         /\ ever' = ever \cup {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
+         /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
+  BY ONLY Commit(r), Zenon
+     DEF Commit, CmS, CmRest, CmG, CmM, CmR2, CmKept, CmResv, CmWritten, CmPassed,
+         CmDropped, CmUnheld, CmFull, CmPubKey, CmDup, CmFresh, CmClear, CmReach,
+         CmBoundary, CmNewTab, CmDone, CmSnapKey, CmNewSnaps, CmT, CmPval, CmPubs,
+         CmSnapVal, CmSnaps, CmPubKeys, CmSnapKeys
+
+(* Under the design no hazard is on.                                       *)
+LEMMA CmDesign ==
+  ASSUME NEW r
+  PROVE  /\ CmKept(r) = CmM(r)
+         /\ CmReach(r) = CmM(r)
+         /\ CmBoundary(r) = IF (CmM(r) \div B) * B > CmS(r).base THEN (CmM(r) \div B) * B ELSE 0
+         /\ \A c : CmResv(r, c) =
+                     CmM(r) + SumBounds(CmRest(r)) + (IF CmRest(r) # <<>> THEN Ahead[c] ELSE 0)
+         /\ \A c : CmWritten(r, c) =
+                     Max({CmM(r)} \cup {CmRest(r)[j].top + Ahead[c] :
+                                           j \in {j \in 1 .. Len(CmRest(r)) : CmRest(r)[j].fwd}})
+  <1>1. CmKept(r) = CmM(r)
+    BY DEF CmKept
+  <1>2. CmReach(r) = CmM(r)
+    BY DEF CmReach
+  <1>3. CmBoundary(r) = IF (CmM(r) \div B) * B > CmS(r).base THEN (CmM(r) \div B) * B ELSE 0
+    BY <1>2 DEF CmBoundary
+  <1>4. \A c : CmResv(r, c) =
+                 CmM(r) + SumBounds(CmRest(r)) + (IF CmRest(r) # <<>> THEN Ahead[c] ELSE 0)
+    BY <1>1 DEF CmResv
+  <1>5. \A c : CmWritten(r, c) =
+                 Max({CmM(r)} \cup {CmRest(r)[j].top + Ahead[c] :
+                                       j \in {j \in 1 .. Len(CmRest(r)) : CmRest(r)[j].fwd}})
+    BY <1>1 DEF CmWritten
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5
+
+LEMMA CmPassedEq ==
+  ASSUME NEW r, NEW c \in Contexts, NEW k, CmM(r) \in Nat
+  PROVE  CmPassed(r, c, k) <=> (Window[c] > 0 /\ k * B <= CmM(r) - Window[c])
+  <1>1. CmKept(r) = CmM(r) /\ Window[c] \in Nat
+    BY CmDesign
+  <1>2. "WindowLate" \notin Hazards /\ "WindowEarly" \notin Hazards
+    BY Assumptions DEF Design
+  <1> QED
+    BY <1>1, <1>2 DEF CmPassed
+
+-----------------------------------------------------------------------------
+(* The landed step: the head of the steps in flight, which ran from the    *)
+(* committed positions and left a prefix of the device's progress.         *)
+
+CmHeadFacts(r) ==
+    /\ r \in Running
+    /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat /\ Len(steps[r]) >= 1
+    /\ CmS(r) = steps[r][1] /\ CmS(r) \in StepRec
+    /\ CmRest(r) \in Seq(StepRec) /\ Len(CmRest(r)) = Len(steps[r]) - 1 /\ Len(CmRest(r)) \in Nat
+    /\ Len(CmRest(r)) <= MaxInFlight
+    /\ \A j \in 1 .. Len(CmRest(r)) : CmRest(r)[j] = steps[r][j + 1]
+    /\ SumBounds(CmRest(r)) \in Nat
+    /\ n[r] \in Nat /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ n[r] < Len(rec[r])
+    /\ CmS(r).bound \in Nat /\ CmS(r).base = n[r]
+    /\ CmS(r).top = n[r] + CmS(r).bound
+    /\ Upper(r) \in Nat /\ Upper(r) <= MaxLen
+    /\ Upper(r) = n[r] + CmS(r).bound + SumBounds(CmRest(r))
+    /\ CmS(r).inputs \in Seq(Vocab) /\ Len(CmS(r).inputs) = CmS(r).top
+    /\ CmM(r) \in Nat /\ n[r] < CmM(r) /\ CmM(r) <= CmS(r).top /\ CmM(r) <= MaxLen
+    /\ CmR2(r) \in Seq(Vocab) /\ Len(CmR2(r)) \in Nat /\ CmM(r) < Len(CmR2(r))
+    /\ Len(rec[r]) <= Len(CmR2(r)) /\ Prefix(CmR2(r), Len(rec[r])) = rec[r]
+    /\ Prefix(CmR2(r), CmM(r)) = Prefix(CmS(r).inputs, CmM(r))
+    /\ \A p \in (Len(rec[r]) + 1) .. Len(CmR2(r)) :
+           CmR2(r)[p] = NextToken(Prefix(CmR2(r), p - 1))
+    /\ LastRan(r) \in 1 .. Len(steps[r])
+    /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+    /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab)
+    /\ CmM(r) <= DevN(r) /\ DevN(r) < Len(DevRec(r))
+    /\ Len(CmR2(r)) <= Len(DevRec(r)) /\ Prefix(DevRec(r), Len(CmR2(r))) = CmR2(r)
+    /\ MaxLen \in Nat /\ B \in Nat /\ B >= 1 /\ ver \in Nat
+
+LEMMA CommitHead ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd
+  PROVE  CmHeadFacts(r)
+  <1>0. TypeInv /\ ReqInv /\ StepInv
+    BY DEF IndInv
+  <1>1. r \in Running
+    BY DEF Running
+  <1>2. /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat /\ Len(steps[r]) <= MaxInFlight
+        /\ n[r] \in Nat /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat
+    BY <1>0, ReqTypes
+  <1>3. Len(steps[r]) >= 1
+    BY <1>2, EmptySeq
+  <1>4. /\ CmS(r) = steps[r][1] /\ CmS(r) \in StepRec
+        /\ CmRest(r) \in Seq(StepRec) /\ Len(CmRest(r)) = Len(steps[r]) - 1
+        /\ \A j \in 1 .. Len(CmRest(r)) : CmRest(r)[j] = steps[r][j + 1]
+    <2>1. /\ Head(steps[r]) \in StepRec /\ Tail(steps[r]) \in Seq(StepRec)
+          /\ Len(Tail(steps[r])) = Len(steps[r]) - 1
+          /\ \A i \in 1 .. Len(Tail(steps[r])) : Tail(steps[r])[i] = steps[r][i + 1]
+      BY <1>2, HeadTailProperties
+    <2>2. Head(steps[r]) = steps[r][1]
+      BY DEF Head
+    <2> QED
+      BY <2>1, <2>2 DEF CmS, CmRest
+  <1>5. Len(CmRest(r)) \in Nat /\ Len(CmRest(r)) <= MaxInFlight
+    BY <1>2, <1>3, <1>4
+  <1>6. SumBounds(steps[r]) = CmS(r).bound + SumBounds(CmRest(r)) /\ SumBounds(CmRest(r)) \in Nat
+    <2>1. SumBounds(steps[r]) = Head(steps[r]).bound + SumBounds(Tail(steps[r]))
+      BY <1>2, SumBoundsTail
+    <2>2. SumBounds(Tail(steps[r])) \in Nat
+      BY <1>4, SumBoundsNat DEF CmRest
+    <2> QED
+      BY <2>1, <2>2 DEF CmS, CmRest
+  <1>7. n[r] < Len(rec[r]) /\ Upper(r) <= MaxLen
+    BY <1>0, <1>1 DEF ReqInv
+  <1>8. Upper(r) \in Nat /\ Upper(r) = n[r] + CmS(r).bound + SumBounds(CmRest(r))
+    <2>1. Upper(r) \in Nat
+      BY <1>0, UpperProps
+    <2>2. CmS(r).bound \in Nat
+      BY <1>4 DEF StepRec
+    <2> QED
+      BY <1>2, <1>6, <2>1, <2>2 DEF Upper
+  <1>9. /\ CmS(r).base = n[r]
+        /\ CmS(r).top = CmS(r).base + CmS(r).bound
+        /\ CmS(r).base < CmM(r) /\ CmM(r) <= CmS(r).top
+        /\ Len(CmS(r).inputs) = CmS(r).top
+        /\ Len(CmR2(r)) >= Len(rec[r])
+        /\ CmM(r) < Len(CmR2(r))
+        /\ Prefix(CmR2(r), Len(rec[r])) = rec[r]
+        /\ Prefix(CmR2(r), CmM(r)) = Prefix(CmS(r).inputs, CmM(r))
+        /\ \A p \in (Len(rec[r]) + 1) .. Len(CmR2(r)) :
+               CmR2(r)[p] = NextToken(Prefix(CmR2(r), p - 1))
+    <2>1. 1 \in 1 .. Len(steps[r]) /\ steps[r][1].fwd
+      BY <1>3, <1>4
+    <2>2. LET t == steps[r][1] IN
+          /\ t.base = n[r]
+          /\ t.top = t.base + t.bound
+          /\ t.base < t.m /\ t.m <= t.top
+          /\ Len(t.inputs) = t.top
+          /\ Len(t.out) >= Len(rec[r])
+          /\ t.m < Len(t.out)
+          /\ Prefix(t.out, Len(rec[r])) = rec[r]
+          /\ Prefix(t.out, t.m) = Prefix(t.inputs, t.m)
+          /\ \A p \in (Len(rec[r]) + 1) .. Len(t.out) :
+                 t.out[p] = NextToken(Prefix(t.out, p - 1))
+      BY <1>0, <1>1, <2>1 DEF StepInv
+    <2> QED
+      BY <1>4, <2>2 DEF CmM, CmR2
+  <1>10. /\ CmS(r).bound \in 1 .. MaxBound /\ CmS(r).inputs \in Seq(Vocab)
+         /\ CmR2(r) \in Seq(Vocab) /\ CmM(r) \in 0 .. MaxLen /\ CmS(r).top \in 0 .. MaxLen
+    BY <1>4 DEF StepRec, CmM, CmR2
+  <1>11. Len(CmR2(r)) \in Nat
+    BY <1>10, LenProperties
+  <1>12. /\ LastRan(r) \in 1 .. Len(steps[r])
+         /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+    <2>1. /\ LastRan(r) \in 0 .. Len(steps[r])
+          /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+      BY <1>0, <1>1, RanPrefix
+    <2>2. 1 \in 1 .. Len(steps[r]) /\ steps[r][1].fwd
+      BY <1>3, <1>4
+    <2> QED
+      BY <2>1, <2>2
+  <1>13. DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab) /\ DevN(r) < Len(DevRec(r))
+    BY <1>0, <1>1, RanStepBounds
+  <1>14. CmM(r) <= DevN(r) /\ Len(CmR2(r)) <= Len(DevRec(r))
+         /\ Prefix(DevRec(r), Len(CmR2(r))) = CmR2(r)
+    <2>1. 1 \in 1 .. LastRan(r)
+      BY <1>12
+    <2>2. /\ steps[r][1].m <= DevN(r)
+          /\ Len(steps[r][1].out) <= Len(DevRec(r))
+          /\ Prefix(DevRec(r), Len(steps[r][1].out)) = steps[r][1].out
+      BY <1>0, <1>1, <2>1, RanDev
+    <2> QED
+      BY <1>4, <2>2 DEF CmM, CmR2
+  <1>15. MaxLen \in Nat /\ B \in Nat /\ B >= 1 /\ ver \in Nat
+    BY <1>0 DEF TypeInv
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12,
+       <1>13, <1>14, <1>15 DEF CmHeadFacts
+
+LEMMA PredIndex ==
+  ASSUME NEW lr \in Nat, NEW L \in Nat, NEW M \in Nat, 2 <= lr, lr <= L, M = L - 1
+  PROVE  lr - 1 \in 1 .. M /\ (lr - 1) + 1 = lr
+  OBVIOUS
+
+(* What the steps that stay in flight and the ones that ran have written: *)
+(* through the device's progress at least.                                 *)
+LEMMA CommitWritten ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd,
+         NEW c \in Contexts
+  PROVE  CmWritten(r, c) \in Nat /\ CmM(r) <= CmWritten(r, c) /\ DevN(r) <= CmWritten(r, c)
+  <1>1. CmHeadFacts(r)
+    BY CommitHead
+  <1>2. Ahead[c] \in Nat
+    BY MaxAheadProps
+  <1> DEFINE rest == CmRest(r)
+             Rset == {j \in 1 .. Len(rest) : rest[j].fwd}
+             Tset == {rest[j].top + Ahead[c] : j \in Rset}
+             W == {CmM(r)} \cup Tset
+  <1>3. CmWritten(r, c) = Max(W)
+    BY CmDesign
+  <1>4. IsFiniteSet(W) /\ W \in SUBSET Nat /\ W # {}
+    <2>1. Len(rest) \in Nat /\ rest \in Seq(StepRec)
+      BY <1>1 DEF CmHeadFacts
+    <2>2. IsFiniteSet(1 .. Len(rest))
+      BY <2>1, FS_Interval
+    <2>3. IsFiniteSet(Rset)
+      BY <2>2, FS_Subset
+    <2>4. IsFiniteSet(Tset)
+      BY <2>3, FS_Image
+    <2>5. \A j \in Rset : rest[j].top + Ahead[c] \in Nat
+      <3> SUFFICES ASSUME NEW j \in Rset PROVE rest[j].top + Ahead[c] \in Nat
+        OBVIOUS
+      <3>1. j \in 1 .. Len(rest)
+        OBVIOUS
+      <3>2. rest[j] \in StepRec
+        BY <2>1, <3>1, ElementOfSeq
+      <3> QED
+        BY <1>2, <3>2 DEF StepRec
+    <2>6. IsFiniteSet({CmM(r)})
+      BY FS_Singleton
+    <2>7. IsFiniteSet(W)
+      BY <2>4, <2>6, FS_Union
+    <2>8. CmM(r) \in Nat
+      BY <1>1 DEF CmHeadFacts
+    <2> QED
+      BY <2>5, <2>7, <2>8
+  <1>5. Max(W) \in W /\ \A y \in W : y <= Max(W)
+    BY <1>4, FiniteMaxProp
+  <1>6. DevN(r) <= Max(W)
+    <2>1. CASE LastRan(r) = 1
+      <3>1. DevN(r) = steps[r][1].m
+        BY <2>1 DEF DevN
+      <3>2. DevN(r) = CmM(r)
+        BY <1>1, <3>1 DEF CmHeadFacts, CmM
+      <3> QED
+        BY <1>5, <3>2
+    <2>2. CASE LastRan(r) # 1
+      <3> DEFINE j0 == LastRan(r) - 1
+      <3>1. /\ LastRan(r) \in 1 .. Len(steps[r]) /\ Len(rest) = Len(steps[r]) - 1
+            /\ Len(steps[r]) \in Nat /\ Len(rest) \in Nat
+            /\ \A j \in 1 .. Len(rest) : rest[j] = steps[r][j + 1]
+        BY <1>1 DEF CmHeadFacts
+      <3>2. j0 \in 1 .. Len(rest) /\ j0 + 1 = LastRan(r)
+        <4>1. LastRan(r) \in Nat /\ 2 <= LastRan(r) /\ LastRan(r) <= Len(steps[r])
+          BY <2>2, <3>1
+        <4>2. LastRan(r) - 1 \in 1 .. Len(rest) /\ (LastRan(r) - 1) + 1 = LastRan(r)
+          BY <3>1, <4>1, PredIndex
+        <4> QED
+          BY <4>2
+      <3>3. rest[j0] = steps[r][LastRan(r)]
+        BY <3>1, <3>2
+      <3>4. steps[r][LastRan(r)].fwd
+        BY <1>1, <3>1 DEF CmHeadFacts
+      <3>5. j0 \in Rset /\ rest[j0].top + Ahead[c] \in W
+        BY <3>2, <3>3, <3>4
+      <3>6. DevN(r) = steps[r][LastRan(r)].m
+        BY <2>2, <3>1 DEF DevN
+      <3>7. steps[r][LastRan(r)].m <= steps[r][LastRan(r)].top
+        <4>1. TypeInv /\ ReqInv /\ StepInv /\ r \in Running
+          BY <1>1 DEF IndInv, CmHeadFacts
+        <4>2. LastRan(r) \in 1 .. LastRan(r)
+          BY <3>1
+        <4> QED
+          BY <4>1, <4>2, RanStepBounds
+      <3>8. steps[r][LastRan(r)] \in StepRec
+        BY <1>1, <3>1, ElementOfSeq DEF CmHeadFacts
+      <3>9. rest[j0].top + Ahead[c] <= Max(W)
+        BY <1>5, <3>5
+      <3> QED
+        BY <1>2, <1>4, <1>5, <3>3, <3>6, <3>7, <3>8, <3>9 DEF StepRec
+    <2> QED
+      BY <2>1, <2>2
+  <1>7. CmM(r) <= Max(W)
+    BY <1>5
+  <1> QED
+    BY <1>3, <1>4, <1>5, <1>6, <1>7
+
+(* The reservation of the steps that stay: within the request's before.    *)
+LEMMA CommitResv ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd,
+         NEW c \in Contexts
+  PROVE  /\ CmResv(r, c) \in Nat /\ CmM(r) <= CmResv(r, c) /\ CmResv(r, c) <= UpperC(r, c)
+         /\ UpperC(r, c) \in Nat
+  <1>1. CmHeadFacts(r)
+    BY CommitHead
+  <1>2. Ahead[c] \in Nat
+    BY MaxAheadProps
+  <1>3. CmResv(r, c) = CmM(r) + SumBounds(CmRest(r)) + (IF CmRest(r) # <<>> THEN Ahead[c] ELSE 0)
+    BY CmDesign
+  <1>4. UpperC(r, c) = Upper(r) + Ahead[c]
+    BY DEF UpperC
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4 DEF CmHeadFacts
+
+(* The snapshot boundary: a committed block boundary, over the record.     *)
+LEMMA CommitBoundary ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd
+  PROVE  /\ CmBoundary(r) \in Nat /\ CmBoundary(r) <= CmM(r)
+         /\ CmBoundary(r) > 0 =>
+              Prefix(CmS(r).inputs, CmBoundary(r)) = Prefix(CmR2(r), CmBoundary(r))
+  <1>1. CmHeadFacts(r)
+    BY CommitHead
+  <1>2. CmBoundary(r) = IF (CmM(r) \div B) * B > CmS(r).base THEN (CmM(r) \div B) * B ELSE 0
+    BY CmDesign
+  <1>3. (CmM(r) \div B) * B \in Nat /\ (CmM(r) \div B) * B <= CmM(r)
+    <2>1. CmM(r) \in Nat /\ B \in Nat /\ B >= 1
+      BY <1>1 DEF CmHeadFacts
+    <2>2. (CmM(r) \div B) * B \in Nat /\ CmM(r) % B \in Nat
+          /\ (CmM(r) \div B) * B + (CmM(r) % B) = CmM(r)
+      BY <2>1, DivModDef
+    <2> QED
+      BY <2>1, <2>2
+  <1>4. CmBoundary(r) \in Nat /\ CmBoundary(r) <= CmM(r)
+    BY <1>1, <1>2, <1>3 DEF CmHeadFacts
+  <1>5. ASSUME CmBoundary(r) > 0
+        PROVE  Prefix(CmS(r).inputs, CmBoundary(r)) = Prefix(CmR2(r), CmBoundary(r))
+    <2> DEFINE b == CmBoundary(r)
+               m == CmM(r)
+    <2>1. b \in Nat /\ b <= m /\ m \in Nat /\ m <= Len(CmS(r).inputs) /\ m <= Len(CmR2(r))
+          /\ CmS(r).inputs \in Seq(Vocab) /\ CmR2(r) \in Seq(Vocab)
+      BY <1>1, <1>4 DEF CmHeadFacts
+    <2>2. Prefix(Prefix(CmS(r).inputs, m), b) = Prefix(CmS(r).inputs, b)
+      BY <2>1, PrefixOfPrefix
+    <2>3. Prefix(Prefix(CmR2(r), m), b) = Prefix(CmR2(r), b)
+      BY <2>1, PrefixOfPrefix
+    <2>4. Prefix(CmR2(r), m) = Prefix(CmS(r).inputs, m)
+      BY <1>1 DEF CmHeadFacts
+    <2> QED
+      BY <2>2, <2>3, <2>4
+  <1> QED
+    BY <1>4, <1>5
+
+(* The device's progress stays where the steps that ran left it.          *)
+LEMMA CommitDev ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd,
+         n'[r] = CmM(r), rec'[r] = CmR2(r), steps'[r] = CmRest(r)
+  PROVE  /\ Upper(r)' = CmM(r) + SumBounds(CmRest(r))
+         /\ \A c \in Contexts : UpperC(r, c)' = CmResv(r, c)
+         /\ DevN(r)' = DevN(r) /\ DevRec(r)' = DevRec(r)
+  <1>1. CmHeadFacts(r)
+    BY CommitHead
+  <1>2. Upper(r)' = CmM(r) + SumBounds(CmRest(r))
+    BY DEF Upper
+  <1>3. \A c \in Contexts : UpperC(r, c)' = CmResv(r, c)
+    <2>1. \A c : CmResv(r, c) =
+                   CmM(r) + SumBounds(CmRest(r)) + (IF CmRest(r) # <<>> THEN Ahead[c] ELSE 0)
+      BY CmDesign
+    <2> QED
+      BY <1>2, <2>1 DEF UpperC
+  <1>4. Ran(r)' = 1 .. (LastRan(r) - 1)
+    <2>1. Ran(r)' = {i \in 1 .. Len(CmRest(r)) : CmRest(r)[i].fwd}
+      BY DEF Ran
+    <2>2. \A i \in 1 .. Len(CmRest(r)) : CmRest(r)[i].fwd <=> i <= LastRan(r) - 1
+      <3> SUFFICES ASSUME NEW i \in 1 .. Len(CmRest(r))
+                   PROVE  CmRest(r)[i].fwd <=> i <= LastRan(r) - 1
+        OBVIOUS
+      <3>1. i + 1 \in 1 .. Len(steps[r]) /\ CmRest(r)[i] = steps[r][i + 1]
+        BY <1>1 DEF CmHeadFacts
+      <3> QED
+        BY <1>1, <3>1 DEF CmHeadFacts
+    <2>3. /\ LastRan(r) - 1 <= Len(CmRest(r)) /\ LastRan(r) \in Nat /\ LastRan(r) >= 1
+          /\ Len(CmRest(r)) \in Nat
+      BY <1>1 DEF CmHeadFacts
+    <2>4. \A i : i \in Ran(r)' <=> i \in 1 .. (LastRan(r) - 1)
+      BY <2>1, <2>2, <2>3
+    <2> QED
+      BY <2>4
+  <1>5. DevN(r)' = DevN(r) /\ DevRec(r)' = DevRec(r)
+    <2>1. CASE LastRan(r) = 1
+      <3>1. Ran(r)' = {}
+        BY <1>4, <2>1
+      <3>2. LastRan(r)' = 0
+        BY <3>1 DEF LastRan
+      <3>3. DevN(r)' = n'[r] /\ DevRec(r)' = rec'[r]
+        BY <3>2 DEF DevN, DevRec
+      <3>4. DevN(r) = steps[r][1].m /\ DevRec(r) = steps[r][1].out
+        BY <2>1 DEF DevN, DevRec
+      <3>5. CmM(r) = steps[r][1].m /\ CmR2(r) = steps[r][1].out
+        BY <1>1 DEF CmHeadFacts, CmM, CmR2
+      <3> QED
+        BY <3>3, <3>4, <3>5
+    <2>2. CASE LastRan(r) # 1
+      <3>1. LastRan(r) - 1 \in Nat /\ LastRan(r) - 1 >= 1
+        BY <1>1, <2>2 DEF CmHeadFacts
+      <3>2. Ran(r)' # {} /\ Max(Ran(r)') = LastRan(r) - 1
+        BY <1>4, <3>1, MaxInterval
+      <3>3. LastRan(r)' = LastRan(r) - 1
+        BY <3>2 DEF LastRan
+      <3>4. LastRan(r) - 1 \in 1 .. Len(CmRest(r))
+            /\ CmRest(r)[LastRan(r) - 1] = steps[r][LastRan(r)]
+        <4>1. /\ LastRan(r) \in 1 .. Len(steps[r]) /\ Len(steps[r]) \in Nat
+              /\ Len(CmRest(r)) = Len(steps[r]) - 1
+              /\ \A j \in 1 .. Len(CmRest(r)) : CmRest(r)[j] = steps[r][j + 1]
+          BY <1>1 DEF CmHeadFacts
+        <4>2. LastRan(r) - 1 \in 1 .. Len(CmRest(r)) /\ (LastRan(r) - 1) + 1 = LastRan(r)
+          BY <3>1, <4>1
+        <4> QED
+          BY <4>1, <4>2
+      <3>5. DevN(r)' = CmRest(r)[LastRan(r) - 1].m /\ DevRec(r)' = CmRest(r)[LastRan(r) - 1].out
+        BY <3>1, <3>3 DEF DevN, DevRec
+      <3>6. DevN(r) = steps[r][LastRan(r)].m /\ DevRec(r) = steps[r][LastRan(r)].out
+        <4>1. LastRan(r) # 0
+          BY <1>1 DEF CmHeadFacts
+        <4> QED
+          BY <4>1 DEF DevN, DevRec
+      <3> QED
+        BY <3>4, <3>5, <3>6
+    <2> QED
+      BY <2>1, <2>2
+  <1> QED
+    BY <1>2, <1>3, <1>5
+
+-----------------------------------------------------------------------------
+(* The cells the landed step leaves.                                       *)
+
+LEMMA CommitCell ==
+  ASSUME NEW r, NEW snaps \in SUBSET Overwritten, NEW c \in Appended, NEW k \in Indices
+  PROVE  CmT(r, snaps)[c][k] = CmNewTab(r, c, k)
+  <1>1. c \in Contexts /\ c \notin snaps
+    BY AppendedDisjointOverwritten DEF Appended
+  <1> QED
+    BY <1>1 DEF CmT
+
+LEMMA CommitCellOw ==
+  ASSUME NEW r, NEW snaps \in SUBSET Overwritten, NEW c \in Overwritten, NEW k \in Indices
+  PROVE  CmT(r, snaps)[c][k] =
+           IF c \in snaps /\ k * B = CmBoundary(r) THEN Ref(CmSnapKey(r, c)) ELSE tab[r][c][k]
+  <1>1. c \in Contexts /\ c \notin Appended
+    BY AppendedDisjointOverwritten DEF Overwritten
+  <1> QED
+    BY <1>1 DEF CmT
+
+LEMMA NewTabCases ==
+  ASSUME NEW r, NEW c \in Appended, NEW k
+  PROVE  /\ CmNewTab(r, c, k) = Own =>
+               (tab[r][c][k] = Own /\ ~CmDropped(r, c, k) /\ ~CmFull(r, c, k))
+         /\ IsRef(CmNewTab(r, c, k)) =>
+               \/ (CmFull(r, c, k) /\ CmNewTab(r, c, k) = Ref(CmPubKey(r, c, k)))
+               \/ (IsRef(tab[r][c][k]) /\ ~CmPassed(r, c, k) /\ CmNewTab(r, c, k) = tab[r][c][k])
+         /\ CmNewTab(r, c, k) = None =>
+               (tab[r][c][k] = None \/ CmDropped(r, c, k) \/ CmUnheld(r, c, k))
+         /\ (~CmDropped(r, c, k) /\ ~CmUnheld(r, c, k) /\ ~CmFull(r, c, k)) =>
+               CmNewTab(r, c, k) = tab[r][c][k]
+  <1>1. /\ None # Own /\ ~IsRef(None) /\ ~IsRef(Own)
+        /\ IsRef(Ref(CmPubKey(r, c, k))) /\ Ref(CmPubKey(r, c, k)) # Own
+        /\ Ref(CmPubKey(r, c, k)) # None
+    BY CellProps
+  <1> QED
+    BY <1>1 DEF CmNewTab, CmUnheld
+
+LEMMA PubEntry ==
+  ASSUME NEW r, NEW c \in Appended, NEW k \in Indices, CmFull(r, c, k), ~CmDup(r, c, k)
+  PROVE  /\ <<c, k>> \in CmFresh(r)
+         /\ <<CmG(r), CmPubKey(r, c, k), pval[r][c][k]>> \in CmPubs(r)
+         /\ CmPubKey(r, c, k) \in CmPubKeys(r)
+  <1>1. <<c, k>> \in Appended \X Indices /\ <<c, k>>[1] = c /\ <<c, k>>[2] = k
+    OBVIOUS
+  <1>2. <<c, k>> \in CmFresh(r)
+    BY <1>1 DEF CmFresh
+  <1> QED
+    BY <1>1, <1>2 DEF CmPubs, CmPubKeys
+
+(* KeyContent of a block key is a function on Slots.                        *)
+LEMMA BlockKeyFcn ==
+  ASSUME NEW v, NEW c \in Contexts, NEW s, NEW k
+  PROVE  KeyContent(BlockKey(v, c, s, k)) = [j \in Slots |-> KeyContent(BlockKey(v, c, s, k))[j]]
+  <1>1. CASE ByContent[c]
+    <2>1. BlockKey(v, c, s, k) = <<KeyVersion(v), c, "content", SubSeq(s, (k - 1) * B + 1, k * B)>>
+      BY <1>1 DEF BlockKey
+    <2> QED
+      BY <2>1 DEF KeyContent
+  <1>2. CASE ~ByContent[c]
+    <2>1. BlockKey(v, c, s, k) = <<KeyVersion(v), c, "prefix", Prefix(s, k * B + KeyAfter(c))>>
+      BY <1>2 DEF BlockKey
+    <2> QED
+      BY <2>1 DEF KeyContent
+  <1> QED
+    BY <1>1, <1>2
+
+(* A block the step filled holds what its key names.                        *)
+LEMMA PubKeyed ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd,
+         NEW c \in Appended, NEW k \in Indices, CmFull(r, c, k)
+  PROVE  pval[r][c][k] = KeyContent(CmPubKey(r, c, k))
+  <1>1. CmHeadFacts(r)
+    BY CommitHead
+  <1>2. tab[r][c][k] = Own /\ k * B <= CmM(r)
+    BY CmDesign DEF CmFull
+  <1>3. /\ B \in Nat /\ B >= 1 /\ k \in Nat /\ k >= 1 /\ c \in Contexts
+        /\ After[c] \in Nat /\ After[c] <= 1 /\ ver \in Nat
+    BY <1>1, AfterProps DEF CmHeadFacts, Indices, Appended
+  <1>4. k * B + After[c] <= Len(CmR2(r))
+    BY <1>1, <1>2, <1>3 DEF CmHeadFacts
+  <1>5. \A j \in Slots :
+          KeyContent(BlockKey(ver, c, CmR2(r), k))[j] = PosContent(ver, c, CmR2(r), (k - 1) * B + j)
+    BY <1>1, <1>3, <1>4, BlockKeyContent DEF CmHeadFacts
+  <1>6. \A j \in Slots : pval[r][c][k][j] = PosContent(ver, c, CmR2(r), (k - 1) * B + j)
+    <2> SUFFICES ASSUME NEW j \in Slots
+                 PROVE  pval[r][c][k][j] = PosContent(ver, c, CmR2(r), (k - 1) * B + j)
+      OBVIOUS
+    <2> DEFINE p == (k - 1) * B + j
+    <2>1. p \in Nat /\ p >= 1 /\ BlockOf(p) = k /\ SlotOf(p) = j
+      BY BlockSlotUnique
+    <2>2. p <= k * B
+      <3>1. j \in Nat /\ j <= B
+        BY DEF Slots
+      <3>2. (k - 1) * B \in Nat /\ k * B = (k - 1) * B + B
+        BY <1>3, MulSub1
+      <3> QED
+        BY <3>1, <3>2
+    <2>3. p \in 1 .. DevN(r) /\ p + After[c] <= Len(CmR2(r))
+      BY <1>1, <1>2, <1>3, <2>1, <2>2 DEF CmHeadFacts
+    <2>4. pval[r][c][BlockOf(p)][SlotOf(p)] = PosContent(ver, c, DevRec(r), p)
+      <3>1. OwnInv /\ r \in Running
+        BY <1>1 DEF IndInv, CmHeadFacts
+      <3> QED
+        BY <1>2, <2>1, <2>3, <3>1 DEF OwnInv
+    <2>5. PosContent(ver, c, CmR2(r), p) = PosContent(ver, c, DevRec(r), p)
+      BY <1>1, <1>3, <2>1, <2>3, PosContentExtend DEF CmHeadFacts
+    <2> QED
+      BY <2>1, <2>4, <2>5
+  <1>7. pval[r][c][k] \in [Slots -> Val]
+    <2>1. pval[r] \in [Contexts -> [Indices -> [Slots -> Val]]]
+      BY ReqTypes DEF IndInv
+    <2> QED
+      BY <1>3, <2>1
+  <1>8. KeyContent(BlockKey(ver, c, CmR2(r), k))
+          = [j \in Slots |-> KeyContent(BlockKey(ver, c, CmR2(r), k))[j]]
+    BY <1>3, BlockKeyFcn
+  <1> QED
+    BY <1>5, <1>6, <1>7, <1>8 DEF CmPubKey
+
+(* The tokens a published key names are some the step committed.           *)
+LEMMA PubKeyEver ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd,
+         NEW c \in Appended, NEW k \in Indices, CmFull(r, c, k)
+  PROVE  CmPubKey(r, c, k)[3] \in {"prefix", "snapshot"} =>
+           CmPubKey(r, c, k)[4] \in {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
+  <1>1. CmHeadFacts(r)
+    BY CommitHead
+  <1>2. k * B <= CmM(r)
+    BY CmDesign DEF CmFull
+  <1>3. /\ B \in Nat /\ B >= 1 /\ k \in Nat /\ k >= 1 /\ c \in Contexts
+        /\ After[c] \in Nat /\ After[c] <= 1 /\ CmM(r) \in Nat
+    BY <1>1, AfterProps DEF CmHeadFacts, Indices, Appended
+  <1>4. k * B \in Nat /\ k * B >= 1
+    <2>1. (k - 1) * B \in Nat /\ k * B = (k - 1) * B + B
+      BY <1>3, MulSub1
+    <2> QED
+      BY <1>3, <2>1
+  <1>5. CASE ByContent[c]
+    <2>1. CmPubKey(r, c, k)[3] = "content"
+      BY <1>5 DEF CmPubKey, BlockKey
+    <2> QED
+      BY <2>1
+  <1>6. CASE ~ByContent[c]
+    <2>1. CmPubKey(r, c, k)[4] = Prefix(CmR2(r), k * B + After[c])
+      BY <1>6, KeyAfterDesign DEF CmPubKey, BlockKey
+    <2>2. k * B + After[c] \in 1 .. (CmM(r) + 1)
+      BY <1>2, <1>3, <1>4
+    <2> QED
+      BY <2>1, <2>2
+  <1> QED
+    BY <1>5, <1>6
+
+LEMMA SnapKeyEver ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd,
+         NEW c, CmBoundary(r) > 0
+  PROVE  CmSnapKey(r, c)[4] \in {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
+  <1>1. CmHeadFacts(r)
+    BY CommitHead
+  <1>2. /\ CmBoundary(r) \in Nat /\ CmBoundary(r) <= CmM(r)
+        /\ Prefix(CmS(r).inputs, CmBoundary(r)) = Prefix(CmR2(r), CmBoundary(r))
+    BY CommitBoundary
+  <1>3. CmSnapKey(r, c)[4] = Prefix(CmS(r).inputs, CmBoundary(r))
+    <2>1. SnapKey(ver, c, CmS(r).inputs, CmBoundary(r))
+            = <<ver, c, "snapshot", Prefix(CmS(r).inputs, CmBoundary(r))>>
+      BY SnapKeyContent
+    <2> QED
+      BY <2>1 DEF CmSnapKey
+  <1>4. CmBoundary(r) \in 1 .. (CmM(r) + 1)
+    BY <1>1, <1>2 DEF CmHeadFacts
+  <1> QED
+    BY <1>2, <1>3, <1>4
+
+LEMMA CommitTType ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", steps[r] # <<>>, CmS(r).fwd,
+         NEW snaps \in SUBSET Overwritten
+  PROVE  CmT(r, snaps) \in [Contexts -> [Indices -> Cell]]
+  <1>1. tab[r] \in [Contexts -> [Indices -> Cell]]
+    BY ReqTypes DEF IndInv
+  <1>2. /\ ver \in Nat /\ CmS(r).inputs \in Seq(Vocab) /\ CmR2(r) \in Seq(Vocab)
+        /\ CmBoundary(r) \in Nat
+    <2>1. CmHeadFacts(r)
+      BY CommitHead
+    <2>2. CmBoundary(r) \in Nat
+      BY CommitBoundary
+    <2> QED
+      BY <2>1, <2>2 DEF CmHeadFacts
+  <1>3. \A c \in Contexts, k \in Indices : CmT(r, snaps)[c][k] \in Cell
+    <2> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices
+                 PROVE  CmT(r, snaps)[c][k] \in Cell
+      OBVIOUS
+    <2>1. Ref(CmSnapKey(r, c)) \in Cell
+      BY <1>2, CellProps DEF CmSnapKey
+    <2>2. k \in Nat
+      BY DEF Indices
+    <2>3. c \in Appended => CmNewTab(r, c, k) \in Cell
+      <3>1. Ref(CmPubKey(r, c, k)) \in Cell
+        BY <1>2, <2>2, CellProps DEF CmPubKey
+      <3>2. None \in Cell /\ tab[r][c][k] \in Cell
+        BY <1>1, CellProps
+      <3> QED
+        BY <3>1, <3>2 DEF CmNewTab
+    <2>4. tab[r][c][k] \in Cell
+      BY <1>1
+    <2> QED
+      BY <2>1, <2>3, <2>4 DEF CmT
+  <1> QED
+    BY <1>3 DEF CmT
+
+LEMMA CommitPType ==
+  ASSUME IndInv, NEW r \in Requests, NEW snaps
+  PROVE  CmPval(r, snaps) \in [Contexts -> [Indices -> [Slots -> Val]]]
+  <1>1. pval[r] \in [Contexts -> [Indices -> [Slots -> Val]]]
+    BY ReqTypes DEF IndInv
+  <1>2. Blank \in [Slots -> Val] /\ Nothing \in Val
+    BY ValProps
+  <1>3. ASSUME NEW c \in Contexts, NEW k \in Indices
+        PROVE  [j \in Slots |-> IF CmClear(r, c, k, j) THEN Nothing ELSE pval[r][c][k][j]]
+                 \in [Slots -> Val]
+    <2>1. \A j \in Slots : pval[r][c][k][j] \in Val
+      BY <1>1
+    <2> QED
+      BY <1>2, <2>1
+  <1>4. \A c \in Contexts, k \in Indices : CmPval(r, snaps)[c][k] \in [Slots -> Val]
+    BY <1>2, <1>3 DEF CmPval
+  <1> QED
+    BY <1>4 DEF CmPval
+
+-----------------------------------------------------------------------------
+(* Commit keeps IndInv.                                                    *)
+
 THEOREM StepCommit ==
   ASSUME IndInv, NEW r \in Requests, Commit(r)
   PROVE  IndInv'
-  <1>0. TypeInv /\ BlockInv /\ ReqInv /\ StepInv /\ ContentInv /\ RetainedInv /\ PrivUnique /\ Bounded
+  <1>0. TypeInv /\ CatalogInv /\ ReqInv /\ IsoInv /\ StepInv
     BY DEF IndInv
-  <1>0f. FcnInv
-    BY DEF IndInv
-  <1> USE <1>0 DEF TypeInv
-  <1> DEFINE s == Head(steps[r])
-             rest == Tail(steps[r])
-             g == grp[r]
-             m == s.m
-             r2 == s.out
-             reserved == m + SumBounds(rest)
-             written == Max({m} \cup {rest[j].top : j \in {j \in 1 .. Len(rest) : rest[j].fwd}})
-             dropped(c, k) ==
-               /\ c \in Appended
-               /\ tab[r][c][k] # None
-               /\ bstate[tab[r][c][k]] = "private"
-               /\ \/ (k - 1) * B >= reserved
-                  \/ /\ Window[c] > 0
-                     /\ k * B <= m - Window[c]
-             unheld(c, k) ==
-               /\ c \in Appended
-               /\ tab[r][c][k] # None
-               /\ Window[c] > 0
-               /\ k * B <= m - Window[c]
-             full(c, k) ==
-               /\ c \in Appended
-               /\ tab[r][c][k] # None
-               /\ bstate[tab[r][c][k]] = "private"
-               /\ k * B <= m
-               /\ ~unheld(c, k)
-             pubKey(c, k) == BlockKey(ver, c, r2, k)
-             dup(c, k) == full(c, k) /\ Found(g, pubKey(c, k))
-             freed == {tab[r][x[1]][x[2]] : x \in Appended \X Indices}
-                        \cap {b \in Blocks : \E c \in Appended, k \in Indices :
-                                  tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))}
-             published == {tab[r][x[1]][x[2]] : x \in Appended \X Indices}
-                        \cap {b \in Blocks : \E c \in Appended, k \in Indices :
-                                  tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)}
-             keyOf(b) == LET x == CHOOSE x \in Appended \X Indices : tab[r][x[1]][x[2]] = b
-                         IN pubKey(x[1], x[2])
-             clear(b, j) == \E c \in Appended, k \in Indices :
-                                tab[r][c][k] = b /\ (k - 1) * B + j > written /\ (k - 1) * B + j <= s.top
-             boundary == IF (m \div B) * B > s.base THEN (m \div B) * B ELSE 0
-             newTab(c, k) ==
-               IF dropped(c, k) \/ unheld(c, k) THEN None
-               ELSE IF dup(c, k) THEN TheBlock(g, pubKey(c, k))
-               ELSE tab[r][c][k]
-             done == Len(r2) >= MaxLen
-  <1> HIDE DEF boundary, done, freed, published, reserved, written
-  <1>1. /\ phase[r] = "running" /\ r \in Running /\ steps[r] # <<>> /\ s.fwd
-        /\ phase' = [phase EXCEPT ![r] = IF done THEN "done" ELSE "running"]
-        /\ rec' = [rec EXCEPT ![r] = r2]
-        /\ n' = [n EXCEPT ![r] = IF done THEN 0 ELSE m]
-        /\ steps' = [steps EXCEPT ![r] = IF done THEN <<>> ELSE rest]
-        /\ ever' = ever \cup {Prefix(r2, i) : i \in 1 .. m}
-        /\ UNCHANGED <<grp, ver, faults, moves, preempts>>
-    <2>1. "CommitAll" \notin Hazards /\ "WindowEarly" \notin Hazards /\ "SnapshotDraft" \notin Hazards
-      BY ONLY Assumptions DEF Design
-    <2>2. /\ phase[r] = "running" /\ steps[r] # <<>> /\ s.fwd
-          /\ phase' = [phase EXCEPT ![r] = IF done THEN "done" ELSE "running"]
-          /\ rec' = [rec EXCEPT ![r] = r2]
-          /\ n' = [n EXCEPT ![r] = IF done THEN 0 ELSE (IF "CommitAll" \in Hazards THEN s.top ELSE m)]
-          /\ steps' = [steps EXCEPT ![r] = IF done THEN <<>> ELSE rest]
-          /\ ever' = ever \cup {Prefix(r2, i) : i \in 1 .. m}
-          /\ UNCHANGED <<grp, ver, faults, moves, preempts>>
-      BY ONLY Commit(r), Zenon DEF Commit, done
-    <2> QED
-      BY ONLY <2>1, <2>2 DEF Running
-  <1>1a. /\ \A b : b \in freed <=>
-               b \in Blocks /\ \E c \in Appended, k \in Indices :
-                 tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))
-         /\ \A b : b \in published <=>
-               b \in Blocks /\ \E c \in Appended, k \in Indices :
-                 tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-    <2>1. \A b : b \in freed <=>
-            b \in Blocks /\ \E c \in Appended, k \in Indices :
-              tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))
-      <3> SUFFICES ASSUME NEW b
-                   PROVE  b \in freed <=>
-                          b \in Blocks /\ \E c \in Appended, k \in Indices :
-                            tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))
-        OBVIOUS
-      <3>1. b \in freed =>
-              b \in Blocks /\ \E c \in Appended, k \in Indices :
-                tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))
-        BY DEF freed
-      <3>2. (b \in Blocks /\ \E c \in Appended, k \in Indices :
-              tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))) => b \in freed
-        <4> SUFFICES ASSUME b \in Blocks,
-                            \E c \in Appended, k \in Indices :
-                              tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))
-                     PROVE  b \in freed
-          OBVIOUS
-        <4>1. PICK c \in Appended, k \in Indices : tab[r][c][k] = b /\ (dropped(c, k) \/ dup(c, k))
-          OBVIOUS
-        <4>2. <<c, k>> \in Appended \X Indices /\ tab[r][<<c, k>>[1]][<<c, k>>[2]] = b
-          BY <4>1
-        <4> QED
-          BY <4>1, <4>2 DEF freed
-      <3> QED
-        BY <3>1, <3>2
-    <2>2. \A b : b \in published <=>
-            b \in Blocks /\ \E c \in Appended, k \in Indices :
-              tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-      <3> SUFFICES ASSUME NEW b
-                   PROVE  b \in published <=>
-                          b \in Blocks /\ \E c \in Appended, k \in Indices :
-                            tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-        OBVIOUS
-      <3>1. b \in published =>
-              b \in Blocks /\ \E c \in Appended, k \in Indices :
-                tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-        BY DEF published
-      <3>2. (b \in Blocks /\ \E c \in Appended, k \in Indices :
-              tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)) => b \in published
-        <4> SUFFICES ASSUME b \in Blocks,
-                            \E c \in Appended, k \in Indices :
-                              tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-                     PROVE  b \in published
-          OBVIOUS
-        <4>1. PICK c \in Appended, k \in Indices : tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-          OBVIOUS
-        <4>2. <<c, k>> \in Appended \X Indices /\ tab[r][<<c, k>>[1]][<<c, k>>[2]] = b
-          BY <4>1
-        <4> QED
-          BY <4>1, <4>2 DEF published
-      <3> QED
-        BY <3>1, <3>2
-    <2> QED
-      BY <2>1, <2>2
-  (* Arithmetic, sequence, queue-tail, written, and boundary facts. *)
-  <1>4. /\ s = steps[r][1] /\ s \in StepRec /\ rest \in Seq(StepRec)
-        /\ Len(steps[r]) \in Nat /\ Len(steps[r]) >= 1 /\ Len(rest) = Len(steps[r]) - 1
-        /\ Len(rest) <= MaxInFlight
-        /\ (\A j \in 1 .. Len(rest) : rest[j] = steps[r][j + 1])
-        /\ SumBounds(steps[r]) = s.bound + SumBounds(rest) /\ SumBounds(rest) \in Nat
-        /\ s.base = n[r] /\ n[r] \in Nat /\ s.bound \in Nat /\ s.bound >= 1
-        /\ s.top = n[r] + s.bound /\ s.base < s.top /\ s.top <= Upper(r) /\ s.top <= MaxLen
-        /\ s.inputs \in Seq(Vocab) /\ Len(s.inputs) = s.top
-        /\ s.base < m /\ n[r] < m /\ m <= s.top /\ m <= MaxLen /\ m \in 0 .. MaxLen /\ m \in Nat
-        /\ Upper(r) \in Nat /\ Upper(r) <= MaxLen
-        /\ reserved \in Nat /\ m <= reserved /\ reserved <= Upper(r) /\ reserved <= MaxLen
-        /\ LastRan(r) \in 1 .. Len(steps[r])
-        /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab) /\ m <= DevN(r)
-        /\ written \in Nat /\ m <= written /\ DevN(r) <= written
-        /\ boundary \in 0 .. MaxLen /\ done \in BOOLEAN
-        /\ r2 \in Seq(Vocab) /\ Len(r2) >= 1 /\ m < Len(r2)
-        /\ (~done => /\ Len(r2) <= MaxLen /\ m < MaxLen
-                     /\ Upper(r)' = reserved
-                     /\ LastRan(r)' = LastRan(r) - 1
-                     /\ DevN(r)' = DevN(r)
-                     /\ DevRec(r)' = DevRec(r))
-        /\ Prefix(r2, m) = Prefix(s.inputs, m)
-        /\ Len(r2) <= Len(DevRec(r)) /\ Prefix(DevRec(r), Len(r2)) = r2
-        /\ \A i \in 1 .. m :
-              /\ r2[i] = s.inputs[i] /\ Prefix(r2, i) = Prefix(s.inputs, i)
-              /\ DevRec(r)[i] = r2[i] /\ Prefix(DevRec(r), i) = Prefix(r2, i)
-        /\ boundary > 0 =>
-              /\ boundary = (m \div B) * B
-              /\ boundary >= B /\ boundary <= m /\ boundary % B = 0
-              /\ Prefix(s.inputs, boundary) = Prefix(r2, boundary)
-              /\ Prefix(s.inputs, boundary) \in ever'
-    <2>1. /\ s = steps[r][1] /\ s \in StepRec /\ rest \in Seq(StepRec)
-          /\ Len(steps[r]) \in Nat /\ Len(steps[r]) >= 1 /\ Len(rest) = Len(steps[r]) - 1
-          /\ Len(rest) <= MaxInFlight
-          /\ (\A j \in 1 .. Len(rest) : rest[j] = steps[r][j + 1])
-          /\ SumBounds(steps[r]) = s.bound + SumBounds(rest) /\ SumBounds(rest) \in Nat
-          /\ SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat /\ Upper(r) <= MaxLen
-      BY <1>1, LenProperties, HeadTailProperties, EmptySeq, SumBoundsTail, SumBoundsNat, UpperProps DEF ReqInv
-    <2>2. /\ s.base = n[r] /\ n[r] \in Nat /\ s.bound \in Nat /\ s.bound >= 1
-          /\ s.top = n[r] + s.bound /\ s.base < s.top /\ s.top <= Upper(r) /\ s.top <= MaxLen
-          /\ s.inputs \in Seq(Vocab) /\ Len(s.inputs) = s.top
-          /\ s.base < m /\ m <= s.top /\ m <= MaxLen /\ m \in 0 .. MaxLen /\ m \in Nat
-          /\ r2 \in Seq(Vocab) /\ Len(r2) >= 1 /\ m < Len(r2)
-          /\ Prefix(r2, m) = Prefix(s.inputs, m)
-          /\ LastRan(r) \in 1 .. Len(steps[r])
-          /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab)
-      <3>1. 1 \in Ran(r) /\ LastRan(r) \in 1 .. Len(steps[r])
-        BY <1>1, <2>1, RanPrefix DEF Ran
-      <3>2. s.base = n[r] /\ s.top = s.base + s.bound /\ s.base < m /\ m <= s.top
-            /\ Len(s.inputs) = s.top /\ Len(r2) >= Len(rec[r]) /\ m < Len(r2)
-            /\ Prefix(r2, m) = Prefix(s.inputs, m)
-        BY <1>1, <2>1 DEF StepInv
-      <3>3. s.top <= Upper(r) /\ s.top <= MaxLen /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab)
-        BY <1>1, <3>1, RanStepBounds
-      <3> QED
-        BY <2>1, <3>1, <3>2, <3>3, LenProperties DEF StepRec
-    <2>3. reserved \in Nat /\ m <= reserved /\ reserved <= Upper(r) /\ reserved <= MaxLen
-      BY <2>1, <2>2 DEF reserved, Upper
-    <2>4. Len(r2) <= Len(DevRec(r)) /\ Prefix(DevRec(r), Len(r2)) = r2 /\ m <= DevN(r)
-      <3>1. 1 \in 1 .. LastRan(r) /\ LastRan(r) \in 1 .. LastRan(r)
-        BY <2>2
-      <3>2. Len(r2) <= Len(steps[r][LastRan(r)].out)
-            /\ Prefix(steps[r][LastRan(r)].out, Len(r2)) = r2
-        BY <1>1, <2>1, <3>1, RanPrefixAgree
-      <3>3. DevRec(r) = steps[r][LastRan(r)].out /\ DevN(r) = steps[r][LastRan(r)].m
-        BY <2>2 DEF DevRec, DevN
-      <3>4. m <= DevN(r)
-        <4>1. CASE LastRan(r) = 1
-          BY <2>1, <2>2, <3>3, <4>1
-        <4>2. CASE LastRan(r) > 1
-          <5> DEFINE Q(q) == q \in 1 .. LastRan(r) => m <= steps[r][q].m
-          <5>1. Q(0)
-            OBVIOUS
-          <5>2. \A q \in Nat : Q(q) => Q(q + 1)
-            <6> SUFFICES ASSUME NEW q \in Nat, Q(q), q + 1 \in 1 .. LastRan(r)
-                         PROVE  m <= steps[r][q + 1].m
-              BY DEF Q
-            <6>1. CASE q = 0
-              BY <2>1, <2>2, <6>1
-            <6>2. CASE q > 0
-              <7>1. q \in 1 .. LastRan(r) /\ q + 1 \in 1 .. Len(steps[r]) /\ (q + 1) - 1 = q
-                    /\ steps[r][q + 1].fwd /\ steps[r][q] \in StepRec /\ steps[r][q + 1] \in StepRec
-                BY <1>1, <2>1, <2>2, <6>2, RanPrefix, ElementOfSeq
-              <7>2. m <= steps[r][q].m /\ steps[r][q + 1].base = steps[r][q].m
-                    /\ steps[r][q + 1].base < steps[r][q + 1].m
-                BY <1>1, <7>1 DEF Q, StepInv
-              <7> QED
-                BY <2>2, <7>1, <7>2 DEF StepRec
-            <6> QED
-              BY <6>1, <6>2
-          <5>3. HIDE DEF Q
-          <5>4. \A q \in Nat : Q(q)
-            BY ONLY <5>1, <5>2, NI!NatInduction
-          <5> QED
-            BY <2>2, <3>3, <5>4 DEF Q
-        <4> QED
-          BY <2>2, <4>1, <4>2
-      <3> QED
-        BY <3>2, <3>3, <3>4
-    <2>5. written \in Nat /\ m <= written /\ DevN(r) <= written
-      <3> DEFINE Rset == {j \in 1 .. Len(rest) : rest[j].fwd}
-                 Tset == {rest[j].top : j \in Rset}
-                 W == {m} \cup Tset
-      <3>1. IsFiniteSet(Rset) /\ IsFiniteSet(Tset) /\ Tset \subseteq Nat
-        <4>1. IsFiniteSet(1 .. Len(rest))
-          BY <2>1, FS_Interval
-        <4>2. IsFiniteSet(Rset)
-          BY <4>1, FS_Subset
-        <4>3. IsFiniteSet(Tset)
-          BY <4>2, FS_Image
-        <4>4. \A j \in Rset : rest[j] \in StepRec /\ rest[j].top \in Nat
-          BY <2>1, ElementOfSeq DEF StepRec
-        <4> QED
-          BY <4>2, <4>3, <4>4
-      <3>2. IsFiniteSet(W) /\ W \in SUBSET Nat /\ W # {}
-        BY <2>2, <3>1, FS_Singleton, FS_Union
-      <3>3. written = Max(W) /\ written \in W /\ \A y \in W : y <= written
-        BY <3>2, FiniteMaxProp DEF written
-      <3>4. written \in Nat /\ m <= written
-        BY <2>2, <3>2, <3>3
-      <3>5. DevN(r) <= written
-        <4>1. CASE LastRan(r) = 1
-          BY <2>1, <3>4, <4>1 DEF DevN
-        <4>2. CASE LastRan(r) > 1
-          <5> DEFINE j0 == LastRan(r) - 1
-          <5>1. j0 \in 1 .. Len(rest) /\ j0 + 1 = LastRan(r) /\ rest[j0] = steps[r][LastRan(r)]
-            BY <2>1, <2>2, <4>2
-          <5>2. rest[j0].fwd /\ j0 \in Rset /\ rest[j0].top \in W
-            BY <1>1, <2>2, <5>1, RanPrefix
-          <5>3. DevN(r) = rest[j0].m /\ rest[j0].m <= rest[j0].top /\ rest[j0].top <= written
-            BY <1>1, <2>2, <3>3, <4>2, <5>1, <5>2, RanStepBounds DEF DevN
-          <5>4. rest[j0].top \in Nat /\ DevN(r) \in Nat
-            BY <2>2, <3>1, <5>2
-          <5> QED
-            BY ONLY <3>4, <5>3, <5>4
-        <4> QED
-          BY <2>2, <4>1, <4>2
-      <3> QED
-        BY <3>4, <3>5
-    <2>6. \A i \in 1 .. m :
-            /\ r2[i] = s.inputs[i] /\ Prefix(r2, i) = Prefix(s.inputs, i)
-            /\ DevRec(r)[i] = r2[i] /\ Prefix(DevRec(r), i) = Prefix(r2, i)
-      <3> SUFFICES ASSUME NEW i \in 1 .. m
-                   PROVE  /\ r2[i] = s.inputs[i] /\ Prefix(r2, i) = Prefix(s.inputs, i)
-                          /\ DevRec(r)[i] = r2[i] /\ Prefix(DevRec(r), i) = Prefix(r2, i)
-        OBVIOUS
-      <3>1. i \in Nat /\ i <= m /\ i <= Len(r2) /\ Len(r2) \in Nat /\ Len(DevRec(r)) \in Nat
-        BY <2>2, <2>4, LenProperties
-      <3>2. r2[i] = s.inputs[i] /\ Prefix(r2, i) = Prefix(s.inputs, i)
-        BY <2>2, <3>1, PrefixAgree
-      <3>3. DevRec(r)[i] = r2[i] /\ Prefix(DevRec(r), i) = Prefix(r2, i)
-        <4>1. Prefix(r2, Len(r2)) = r2
-          BY <2>2, PrefixFull
-        <4>2. Prefix(DevRec(r), Len(r2)) = Prefix(r2, Len(r2))
-          BY <2>4, <4>1
-        <4>3. i \in 1 .. Len(r2)
-          BY <3>1
-        <4> QED
-          BY <2>2, <2>4, <3>1, <4>2, <4>3, PrefixAgree
-      <3> QED
-        BY <3>2, <3>3
-    <2>7. ~done => /\ Len(r2) <= MaxLen /\ m < MaxLen
-                   /\ Upper(r)' = reserved
-                   /\ LastRan(r)' = LastRan(r) - 1
-                   /\ DevN(r)' = DevN(r)
-                   /\ DevRec(r)' = DevRec(r)
-      <3> SUFFICES ASSUME ~done
-                   PROVE  /\ Len(r2) <= MaxLen /\ m < MaxLen
-                          /\ Upper(r)' = reserved
-                          /\ LastRan(r)' = LastRan(r) - 1
-                          /\ DevN(r)' = DevN(r)
-                          /\ DevRec(r)' = DevRec(r)
-        OBVIOUS
-      <3>1. Len(r2) <= MaxLen /\ m < MaxLen /\ n'[r] = m /\ rec'[r] = r2 /\ steps'[r] = rest
-            /\ Upper(r)' = reserved
-        BY <1>1, <2>2 DEF done, Upper, reserved
-      <3>2. Ran(r)' = 1 .. (LastRan(r) - 1)
-        <4>1. \A q \in 1 .. Len(steps[r]) : steps[r][q].fwd <=> q <= LastRan(r)
-          BY <1>1, RanPrefix
-        <4> QED
-          BY <2>1, <2>2, <3>1, <4>1 DEF Ran
-      <3>3. CASE LastRan(r) = 1
-        <4>1. Ran(r)' = {} /\ LastRan(r)' = 0
-          BY <3>2, <3>3 DEF LastRan
-        <4>2. DevN(r)' = m /\ DevRec(r)' = r2 /\ DevN(r) = m /\ DevRec(r) = r2
-          BY <2>1, <3>1, <3>3, <4>1 DEF DevN, DevRec
-        <4> QED
-          BY <3>1, <3>3, <4>1, <4>2
-      <3>4. CASE LastRan(r) > 1
-        <4>1. LastRan(r) - 1 \in Nat /\ LastRan(r) - 1 >= 1 /\ 1 \in Ran(r)' /\ Ran(r)' # {}
-          BY <2>2, <3>2, <3>4
-        <4>2. LastRan(r)' = LastRan(r) - 1
-          BY <3>2, <4>1, MaxInterval DEF LastRan
-        <4>3. LastRan(r) - 1 \in 1 .. Len(rest) /\ rest[LastRan(r) - 1] = steps[r][LastRan(r)]
-          BY <2>1, <2>2, <3>4
-        <4> QED
-          BY <2>2, <3>1, <3>4, <4>1, <4>2, <4>3 DEF DevN, DevRec
-      <3> QED
-        BY <2>2, <3>3, <3>4
-    <2>8. /\ boundary \in 0 .. MaxLen
-          /\ boundary > 0 =>
-              /\ boundary = (m \div B) * B
-              /\ boundary >= B /\ boundary <= m /\ boundary % B = 0
-              /\ Prefix(s.inputs, boundary) = Prefix(r2, boundary)
-              /\ Prefix(s.inputs, boundary) \in ever'
-      <3>0. m \in Nat /\ B \in Nat /\ B >= 1
-        BY <2>2, Assumptions DEF Sizes
-      <3>1. (m \div B) \in Nat /\ (m % B) \in 0 .. (B - 1) /\ (m \div B) * B \in Nat
-            /\ (m \div B) * B + (m % B) = m
-        BY ONLY <3>0, DivModDef
-      <3>2. boundary \in 0 .. MaxLen
-        BY <2>2, <3>1 DEF boundary
-      <3>3. ASSUME boundary > 0
-            PROVE  /\ boundary = (m \div B) * B
-                   /\ boundary >= B /\ boundary <= m /\ boundary % B = 0
-                   /\ Prefix(s.inputs, boundary) = Prefix(r2, boundary)
-                   /\ Prefix(s.inputs, boundary) \in ever'
-        <4>1. boundary = (m \div B) * B /\ (m \div B) * B > s.base
-          BY <3>3 DEF boundary
-        <4>2. m \div B >= 1
-          <5> SUFFICES ASSUME m \div B = 0 PROVE FALSE
-            BY <3>1
-          <5> QED
-            BY <2>2, <3>1, <4>1
-        <4>3. boundary >= B /\ boundary <= m
-          BY <2>2, <3>1, <4>1, <4>2, MulSub1
-        <4>4. boundary % B = 0
-          <5>1. 0 \in 0 .. (B - 1) /\ boundary = (m \div B) * B + 0
-            BY <3>1, <4>1
-          <5> QED
-            BY <3>1, <4>1, <5>1, DivModUnique
-        <4>5a. boundary \in 1 .. m
-          BY ONLY <3>0, <3>1, <4>1, <4>3
-        <4>5. Prefix(s.inputs, boundary) = Prefix(r2, boundary) /\ boundary \in 1 .. m
-          BY ONLY <2>6, <4>5a
-        <4> QED
-          BY <1>1, <4>1, <4>3, <4>4, <4>5
-      <3> QED
-        BY <3>2, <3>3
-    <2>9. done \in BOOLEAN
-      BY DEF done
-    <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9
+  <1>R. RInv(r)
+    BY IndInvRInv
+  <1>1. /\ phase[r] = "running" /\ steps[r] # <<>> /\ CmS(r).fwd
+        /\ phase' = [phase EXCEPT ![r] = IF CmDone(r) THEN "done" ELSE "running"]
+        /\ rec' = [rec EXCEPT ![r] = CmR2(r)]
+        /\ n' = [n EXCEPT ![r] = IF CmDone(r) THEN 0 ELSE CmKept(r)]
+        /\ steps' = [steps EXCEPT ![r] = IF CmDone(r) THEN <<>> ELSE CmRest(r)]
+        /\ ever' = ever \cup {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
+        /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
+    BY CommitAction
   <1>2. PICK snaps \in SUBSET Overwritten :
-          LET newSnaps == {c \in snaps : ~Found(g, SnapKey(ver, c, s.inputs, boundary))} IN
-          /\ boundary > 0 \/ snaps = {}
-          /\ Room(g, Cardinality(newSnaps))
-          /\ \E f \in [newSnaps -> FreeBlocks \ freed] :
-              /\ Injective(f)
-              /\ LET snapBlock(c) == IF c \in newSnaps THEN f[c]
-                                     ELSE TheBlock(g, SnapKey(ver, c, s.inputs, boundary))
-                     isSnap(b) == \E c \in newSnaps : f[c] = b
-                     snapOf(b) == CHOOSE c \in newSnaps : f[c] = b
-                     t == [c \in Contexts |-> [k \in Indices |->
-                             IF c \in snaps /\ k * B = boundary THEN snapBlock(c)
-                             ELSE IF c \in Appended THEN newTab(c, k)
-                             ELSE tab[r][c][k]]]
-                     ownFreed == IF done THEN (freed \cup PrivateOf(r)) \ published ELSE freed
-                 IN
-                 /\ bstate' = [b \in Blocks |->
-                       IF isSnap(b) THEN "shared"
-                       ELSE IF b \in ownFreed THEN "free"
-                       ELSE IF b \in published THEN "shared"
-                       ELSE bstate[b]]
-                 /\ bkey' = [b \in Blocks |->
-                       IF isSnap(b) THEN SnapKey(ver, snapOf(b), s.inputs, boundary)
-                       ELSE IF b \in ownFreed THEN Nothing
-                       ELSE IF b \in published THEN keyOf(b)
-                       ELSE bkey[b]]
-                 /\ bval' = [b \in Blocks |->
-                       IF isSnap(b)
-                       THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, snapOf(b), s.inputs, boundary) ELSE Nothing]
-                       ELSE IF b \in ownFreed THEN Blank
-                       ELSE [j \in Slots |-> IF clear(b, j) THEN Nothing ELSE bval[b][j]]]
-                 /\ bgrp' = [b \in Blocks |->
-                       IF isSnap(b) THEN g ELSE IF b \in ownFreed THEN None ELSE bgrp[b]]
-                 /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
-                 /\ live' = [live EXCEPT ![r] = IF done THEN NoLive ELSE live[r]]
-    <2>1. "CommitAll" \notin Hazards /\ "WindowEarly" \notin Hazards /\ "SnapshotDraft" \notin Hazards
-      BY ONLY Assumptions DEF Design
-    <2>2a. LET kept_c == IF "CommitAll" \in Hazards THEN s.top ELSE m
-               reserved_c == kept_c + SumBounds(rest)
-               written_c == Max({kept_c} \cup {rest[j].top : j \in {j \in 1 .. Len(rest) : rest[j].fwd}})
-               dropped_c(c, k) ==
-                 /\ c \in Appended
-                 /\ tab[r][c][k] # None
-                 /\ bstate[tab[r][c][k]] = "private"
-                 /\ \/ (k - 1) * B >= reserved_c
-                    \/ /\ Window[c] > 0
-                       /\ k * B <= kept_c - Window[c] + (IF "WindowEarly" \in Hazards THEN 1 ELSE 0)
-               unheld_c(c, k) ==
-                 /\ c \in Appended
-                 /\ tab[r][c][k] # None
-                 /\ Window[c] > 0
-                 /\ k * B <= kept_c - Window[c] + (IF "WindowEarly" \in Hazards THEN 1 ELSE 0)
-               full_c(c, k) ==
-                 /\ c \in Appended
-                 /\ tab[r][c][k] # None
-                 /\ bstate[tab[r][c][k]] = "private"
-                 /\ k * B <= kept_c
-                 /\ ~unheld_c(c, k)
-               dup_c(c, k) == full_c(c, k) /\ Found(g, pubKey(c, k))
-               freed_c == {tab[r][x[1]][x[2]] : x \in Appended \X Indices}
-                            \cap {b \in Blocks : \E c \in Appended, k \in Indices :
-                                      tab[r][c][k] = b /\ (dropped_c(c, k) \/ dup_c(c, k))}
-               published_c == {tab[r][x[1]][x[2]] : x \in Appended \X Indices}
-                            \cap {b \in Blocks : \E c \in Appended, k \in Indices :
-                                      tab[r][c][k] = b /\ full_c(c, k) /\ ~dup_c(c, k)}
-               clear_c(b, j) == \E c \in Appended, k \in Indices :
-                                  tab[r][c][k] = b /\ (k - 1) * B + j > written_c /\ (k - 1) * B + j <= s.top
-               reach_c == IF "SnapshotDraft" \in Hazards THEN s.top ELSE m
-               boundary_c == IF (reach_c \div B) * B > s.base THEN (reach_c \div B) * B ELSE 0
-               newTab_c(c, k) ==
-                 IF dropped_c(c, k) \/ unheld_c(c, k) THEN None
-                 ELSE IF dup_c(c, k) THEN TheBlock(g, pubKey(c, k))
-                 ELSE tab[r][c][k]
-           IN
-           \E snaps \in SUBSET Overwritten :
-             LET newSnaps == {c \in snaps : ~Found(g, SnapKey(ver, c, s.inputs, boundary_c))} IN
-             /\ boundary_c > 0 \/ snaps = {}
-             /\ Room(g, Cardinality(newSnaps))
-             /\ \E f \in [newSnaps -> FreeBlocks \ freed_c] :
-                 /\ Injective(f)
-                 /\ LET snapBlock(c) == IF c \in newSnaps THEN f[c]
-                                        ELSE TheBlock(g, SnapKey(ver, c, s.inputs, boundary_c))
-                        isSnap(b) == \E c \in newSnaps : f[c] = b
-                        snapOf(b) == CHOOSE c \in newSnaps : f[c] = b
-                        t == [c \in Contexts |-> [k \in Indices |->
-                                IF c \in snaps /\ k * B = boundary_c THEN snapBlock(c)
-                                ELSE IF c \in Appended THEN newTab_c(c, k)
-                                ELSE tab[r][c][k]]]
-                        ownFreed == IF done THEN (freed_c \cup PrivateOf(r)) \ published_c ELSE freed_c
-                    IN
-                    /\ bstate' = [b \in Blocks |->
-                          IF isSnap(b) THEN "shared"
-                          ELSE IF b \in ownFreed THEN "free"
-                          ELSE IF b \in published_c THEN "shared"
-                          ELSE bstate[b]]
-                    /\ bkey' = [b \in Blocks |->
-                          IF isSnap(b) THEN SnapKey(ver, snapOf(b), s.inputs, boundary_c)
-                          ELSE IF b \in ownFreed THEN Nothing
-                          ELSE IF b \in published_c THEN keyOf(b)
-                          ELSE bkey[b]]
-                    /\ bval' = [b \in Blocks |->
-                          IF isSnap(b)
-                          THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, snapOf(b), s.inputs, boundary_c) ELSE Nothing]
-                          ELSE IF b \in ownFreed THEN Blank
-                          ELSE [j \in Slots |-> IF clear_c(b, j) THEN Nothing ELSE bval[b][j]]]
-                    /\ bgrp' = [b \in Blocks |->
-                          IF isSnap(b) THEN g ELSE IF b \in ownFreed THEN None ELSE bgrp[b]]
-                    /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
-                    /\ live' = [live EXCEPT ![r] = IF done THEN NoLive ELSE live[r]]
-      BY ONLY Commit(r), Zenon DEF Commit, done
-    <2> DEFINE kept_c == IF "CommitAll" \in Hazards THEN s.top ELSE m
-               reserved_c == kept_c + SumBounds(rest)
-               written_c == Max({kept_c} \cup {rest[j].top : j \in {j \in 1 .. Len(rest) : rest[j].fwd}})
-               reach_c == IF "SnapshotDraft" \in Hazards THEN s.top ELSE m
-               boundary_c == IF (reach_c \div B) * B > s.base THEN (reach_c \div B) * B ELSE 0
-               dropped_c(c, k) ==
-                 /\ c \in Appended
-                 /\ tab[r][c][k] # None
-                 /\ bstate[tab[r][c][k]] = "private"
-                 /\ \/ (k - 1) * B >= reserved_c
-                    \/ /\ Window[c] > 0
-                       /\ k * B <= kept_c - Window[c] + (IF "WindowEarly" \in Hazards THEN 1 ELSE 0)
-               unheld_c(c, k) ==
-                 /\ c \in Appended
-                 /\ tab[r][c][k] # None
-                 /\ Window[c] > 0
-                 /\ k * B <= kept_c - Window[c] + (IF "WindowEarly" \in Hazards THEN 1 ELSE 0)
-               full_c(c, k) ==
-                 /\ c \in Appended
-                 /\ tab[r][c][k] # None
-                 /\ bstate[tab[r][c][k]] = "private"
-                 /\ k * B <= kept_c
-                 /\ ~unheld_c(c, k)
-               dup_c(c, k) == full_c(c, k) /\ Found(g, pubKey(c, k))
-               freed_c == {tab[r][x[1]][x[2]] : x \in Appended \X Indices}
-                            \cap {b \in Blocks : \E c \in Appended, k \in Indices :
-                                      tab[r][c][k] = b /\ (dropped_c(c, k) \/ dup_c(c, k))}
-               published_c == {tab[r][x[1]][x[2]] : x \in Appended \X Indices}
-                            \cap {b \in Blocks : \E c \in Appended, k \in Indices :
-                                      tab[r][c][k] = b /\ full_c(c, k) /\ ~dup_c(c, k)}
-               clear_c(b, j) == \E c \in Appended, k \in Indices :
-                                  tab[r][c][k] = b /\ (k - 1) * B + j > written_c /\ (k - 1) * B + j <= s.top
-               newTab_c(c, k) ==
-                 IF dropped_c(c, k) \/ unheld_c(c, k) THEN None
-                 ELSE IF dup_c(c, k) THEN TheBlock(g, pubKey(c, k))
-                 ELSE tab[r][c][k]
-    <2>2. PICK snaps \in SUBSET Overwritten :
-            LET newSnaps == {c \in snaps : ~Found(g, SnapKey(ver, c, s.inputs, boundary_c))} IN
-            /\ boundary_c > 0 \/ snaps = {}
-            /\ Room(g, Cardinality(newSnaps))
-            /\ \E f \in [newSnaps -> FreeBlocks \ freed_c] :
-                /\ Injective(f)
-                /\ LET snapBlock(c) == IF c \in newSnaps THEN f[c]
-                                       ELSE TheBlock(g, SnapKey(ver, c, s.inputs, boundary_c))
-                       isSnap(b) == \E c \in newSnaps : f[c] = b
-                       snapOf(b) == CHOOSE c \in newSnaps : f[c] = b
-                       t == [c \in Contexts |-> [k \in Indices |->
-                               IF c \in snaps /\ k * B = boundary_c THEN snapBlock(c)
-                               ELSE IF c \in Appended THEN newTab_c(c, k)
-                               ELSE tab[r][c][k]]]
-                       ownFreed == IF done THEN (freed_c \cup PrivateOf(r)) \ published_c ELSE freed_c
-                   IN
-                   /\ bstate' = [b \in Blocks |->
-                         IF isSnap(b) THEN "shared"
-                         ELSE IF b \in ownFreed THEN "free"
-                         ELSE IF b \in published_c THEN "shared"
-                         ELSE bstate[b]]
-                   /\ bkey' = [b \in Blocks |->
-                         IF isSnap(b) THEN SnapKey(ver, snapOf(b), s.inputs, boundary_c)
-                         ELSE IF b \in ownFreed THEN Nothing
-                         ELSE IF b \in published_c THEN keyOf(b)
-                         ELSE bkey[b]]
-                   /\ bval' = [b \in Blocks |->
-                         IF isSnap(b)
-                         THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, snapOf(b), s.inputs, boundary_c) ELSE Nothing]
-                         ELSE IF b \in ownFreed THEN Blank
-                         ELSE [j \in Slots |-> IF clear_c(b, j) THEN Nothing ELSE bval[b][j]]]
-                   /\ bgrp' = [b \in Blocks |->
-                         IF isSnap(b) THEN g ELSE IF b \in ownFreed THEN None ELSE bgrp[b]]
-                   /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
-                   /\ live' = [live EXCEPT ![r] = IF done THEN NoLive ELSE live[r]]
-      BY ONLY <2>2a, Zenon
-    <2>3. /\ kept_c = m /\ reserved_c = reserved /\ written_c = written
-          /\ reach_c = m /\ boundary_c = boundary
-          /\ \A c \in Appended, k \in Indices :
-                /\ (dropped_c(c, k) <=> dropped(c, k))
-                /\ (unheld_c(c, k) <=> unheld(c, k))
-                /\ (full_c(c, k) <=> full(c, k))
-                /\ (dup_c(c, k) <=> dup(c, k))
-                /\ newTab_c(c, k) = newTab(c, k)
-          /\ freed_c = freed /\ published_c = published
-          /\ \A b \in Blocks, j \in Slots : clear_c(b, j) <=> clear(b, j)
-      <3>1. kept_c = m /\ reserved_c = reserved /\ written_c = written
-            /\ reach_c = m /\ boundary_c = boundary
-        BY ONLY <2>1 DEF reserved, written, boundary
-      <3>2. \A c \in Appended, k \in Indices :
-              /\ (dropped_c(c, k) <=> dropped(c, k))
-              /\ (unheld_c(c, k) <=> unheld(c, k))
-              /\ (full_c(c, k) <=> full(c, k))
-              /\ (dup_c(c, k) <=> dup(c, k))
-              /\ newTab_c(c, k) = newTab(c, k)
-        <4>1. m \in Nat /\ \A c \in Appended : Window[c] \in Nat
-          BY ONLY <1>4, Assumptions DEF Sizes, Appended
-        <4> QED
-          BY ONLY <2>1, <3>1, <4>1
-      <3>3. freed_c = freed /\ published_c = published
-        BY ONLY <3>2 DEF freed, published
-      <3>4. \A b \in Blocks, j \in Slots : clear_c(b, j) <=> clear(b, j)
-        BY ONLY <3>1
-      <3> QED
-        BY ONLY <3>1, <3>2, <3>3, <3>4
-    <2>4. PICK f \in [{c \in snaps : ~Found(g, SnapKey(ver, c, s.inputs, boundary_c))} -> FreeBlocks \ freed_c] :
-            /\ Injective(f)
-            /\ LET newSnaps == {c \in snaps : ~Found(g, SnapKey(ver, c, s.inputs, boundary_c))}
-                   snapBlock(c) == IF c \in newSnaps THEN f[c]
-                                   ELSE TheBlock(g, SnapKey(ver, c, s.inputs, boundary_c))
-                   isSnap(b) == \E c \in newSnaps : f[c] = b
-                   snapOf(b) == CHOOSE c \in newSnaps : f[c] = b
-                   t == [c \in Contexts |-> [k \in Indices |->
-                           IF c \in snaps /\ k * B = boundary_c THEN snapBlock(c)
-                           ELSE IF c \in Appended THEN newTab_c(c, k)
-                           ELSE tab[r][c][k]]]
-                   ownFreed == IF done THEN (freed_c \cup PrivateOf(r)) \ published_c ELSE freed_c
-               IN
-               /\ bstate' = [b \in Blocks |->
-                     IF isSnap(b) THEN "shared"
-                     ELSE IF b \in ownFreed THEN "free"
-                     ELSE IF b \in published_c THEN "shared"
-                     ELSE bstate[b]]
-               /\ bkey' = [b \in Blocks |->
-                     IF isSnap(b) THEN SnapKey(ver, snapOf(b), s.inputs, boundary_c)
-                     ELSE IF b \in ownFreed THEN Nothing
-                     ELSE IF b \in published_c THEN keyOf(b)
-                     ELSE bkey[b]]
-               /\ bval' = [b \in Blocks |->
-                     IF isSnap(b)
-                     THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, snapOf(b), s.inputs, boundary_c) ELSE Nothing]
-                     ELSE IF b \in ownFreed THEN Blank
-                     ELSE [j \in Slots |-> IF clear_c(b, j) THEN Nothing ELSE bval[b][j]]]
-               /\ bgrp' = [b \in Blocks |->
-                     IF isSnap(b) THEN g ELSE IF b \in ownFreed THEN None ELSE bgrp[b]]
-               /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
-               /\ live' = [live EXCEPT ![r] = IF done THEN NoLive ELSE live[r]]
-      BY ONLY <2>2, Zenon
-    <2> DEFINE ns_c == {c \in snaps : ~Found(g, SnapKey(ver, c, s.inputs, boundary))}
-               newSnaps_c == {c \in snaps : ~Found(g, SnapKey(ver, c, s.inputs, boundary_c))}
-               sb_c(c) == IF c \in ns_c THEN f[c] ELSE TheBlock(g, SnapKey(ver, c, s.inputs, boundary))
-               is_c(b) == \E c \in ns_c : f[c] = b
-               so_c(b) == CHOOSE c \in ns_c : f[c] = b
-               t_c == [c \in Contexts |-> [k \in Indices |->
-                         IF c \in snaps /\ k * B = boundary THEN sb_c(c)
-                         ELSE IF c \in Appended THEN newTab(c, k)
-                         ELSE tab[r][c][k]]]
-               of_c == IF done THEN (freed \cup PrivateOf(r)) \ published ELSE freed
-               of_orig == IF done THEN (freed_c \cup PrivateOf(r)) \ published_c ELSE freed_c
-    <2>4a. ns_c = newSnaps_c /\ of_c = of_orig
-      BY ONLY <2>3
-    <2>4b. \A b : is_c(b) <=> (\E c \in newSnaps_c : f[c] = b)
-      BY ONLY <2>4a
-    <2>4c. \A b : so_c(b) = (CHOOSE c \in newSnaps_c : f[c] = b)
-      BY ONLY <2>4a, Zenon
-    <2>5a. /\ boundary > 0 \/ snaps = {}
-           /\ Room(g, Cardinality(ns_c))
-           /\ f \in [ns_c -> FreeBlocks \ freed]
-           /\ Injective(f)
-      BY ONLY <2>2, <2>3, <2>4, <2>4a
-    <2>5b. /\ bstate' = [b \in Blocks |->
-                 IF is_c(b) THEN "shared"
-                 ELSE IF b \in of_c THEN "free"
-                 ELSE IF b \in published THEN "shared"
-                 ELSE bstate[b]]
-           /\ bgrp' = [b \in Blocks |->
-                 IF is_c(b) THEN g ELSE IF b \in of_c THEN None ELSE bgrp[b]]
-      BY ONLY <2>3, <2>4, <2>4a, <2>4b
-    <2>5c. bkey' = [b \in Blocks |->
-                 IF is_c(b) THEN SnapKey(ver, so_c(b), s.inputs, boundary)
-                 ELSE IF b \in of_c THEN Nothing
-                 ELSE IF b \in published THEN keyOf(b)
-                 ELSE bkey[b]]
-      <3> DEFINE Fk(b) ==
-                   IF (\E c \in newSnaps_c : f[c] = b) THEN SnapKey(ver, CHOOSE c \in newSnaps_c : f[c] = b, s.inputs, boundary_c)
-                   ELSE IF b \in of_orig THEN Nothing
-                   ELSE IF b \in published_c THEN keyOf(b)
-                   ELSE bkey[b]
-                 Gk(b) ==
-                   IF is_c(b) THEN SnapKey(ver, so_c(b), s.inputs, boundary)
-                   ELSE IF b \in of_c THEN Nothing
-                   ELSE IF b \in published THEN keyOf(b)
-                   ELSE bkey[b]
-      <3>1. bkey' = [b \in Blocks |-> Fk(b)]
-        BY ONLY <2>4, Zenon
-      <3>2. \A b \in Blocks : Fk(b) = Gk(b)
-        <4> SUFFICES ASSUME NEW b \in Blocks PROVE Fk(b) = Gk(b)
-          OBVIOUS
-        <4>1. CASE is_c(b)
-          BY ONLY <4>1, <2>3, <2>4b, <2>4c
-        <4>2. CASE ~is_c(b) /\ b \in of_c
-          BY ONLY <4>2, <2>4a, <2>4b
-        <4>3. CASE ~is_c(b) /\ b \notin of_c
-          BY ONLY <4>3, <2>3, <2>4a, <2>4b
-        <4> QED
-          BY ONLY <4>1, <4>2, <4>3
-      <3> HIDE DEF Fk, Gk
-      <3>3. bkey' = [b \in Blocks |-> Gk(b)]
-        BY ONLY <3>1, <3>2
-      <3> QED
-        BY ONLY <3>3 DEF Gk
-    <2>5d. bval' = [b \in Blocks |->
-                 IF is_c(b)
-                 THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, so_c(b), s.inputs, boundary) ELSE Nothing]
-                 ELSE IF b \in of_c THEN Blank
-                 ELSE [j \in Slots |-> IF clear(b, j) THEN Nothing ELSE bval[b][j]]]
-      <3> DEFINE Fv(b) ==
-                   IF (\E c \in newSnaps_c : f[c] = b)
-                   THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, CHOOSE c \in newSnaps_c : f[c] = b, s.inputs, boundary_c) ELSE Nothing]
-                   ELSE IF b \in of_orig THEN Blank
-                   ELSE [j \in Slots |-> IF clear_c(b, j) THEN Nothing ELSE bval[b][j]]
-                 Gv(b) ==
-                   IF is_c(b)
-                   THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, so_c(b), s.inputs, boundary) ELSE Nothing]
-                   ELSE IF b \in of_c THEN Blank
-                   ELSE [j \in Slots |-> IF clear(b, j) THEN Nothing ELSE bval[b][j]]
-      <3>1. bval' = [b \in Blocks |-> Fv(b)]
-        BY ONLY <2>4, Zenon
-      <3>2. \A b \in Blocks : Fv(b) = Gv(b)
-        <4> SUFFICES ASSUME NEW b \in Blocks PROVE Fv(b) = Gv(b)
-          OBVIOUS
-        <4>1. CASE is_c(b)
-          BY ONLY <4>1, <2>3, <2>4b, <2>4c
-        <4>2. CASE ~is_c(b) /\ b \in of_c
-          BY ONLY <4>2, <2>4a, <2>4b
-        <4>3. CASE ~is_c(b) /\ b \notin of_c
-          <5>1. \A j \in Slots : clear_c(b, j) <=> clear(b, j)
-            BY <2>3
-          <5> QED
-            BY ONLY <4>3, <2>4a, <2>4b, <5>1
-        <4> QED
-          BY ONLY <4>1, <4>2, <4>3
-      <3> HIDE DEF Fv, Gv
-      <3>3. bval' = [b \in Blocks |-> Gv(b)]
-        BY ONLY <3>1, <3>2
-      <3> QED
-        BY ONLY <3>3 DEF Gv
-    <2>5e. /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t_c]
-           /\ live' = [live EXCEPT ![r] = IF done THEN NoLive ELSE live[r]]
-      BY ONLY <2>3, <2>4, <2>4a
-    <2> QED
-      BY <2>2, <2>4, <2>5a, <2>5b, <2>5c, <2>5d, <2>5e
-  <1> DEFINE newSnaps == {c \in snaps : ~Found(g, SnapKey(ver, c, s.inputs, boundary))}
-  <1>3. PICK f \in [newSnaps -> FreeBlocks \ freed] :
-          /\ Injective(f)
-          /\ LET snapBlock(c) == IF c \in newSnaps THEN f[c]
-                                 ELSE TheBlock(g, SnapKey(ver, c, s.inputs, boundary))
-                 isSnap(b) == \E c \in newSnaps : f[c] = b
-                 snapOf(b) == CHOOSE c \in newSnaps : f[c] = b
-                 t == [c \in Contexts |-> [k \in Indices |->
-                         IF c \in snaps /\ k * B = boundary THEN snapBlock(c)
-                         ELSE IF c \in Appended THEN newTab(c, k)
-                         ELSE tab[r][c][k]]]
-                 ownFreed == IF done THEN (freed \cup PrivateOf(r)) \ published ELSE freed
-             IN
-             /\ bstate' = [b \in Blocks |->
-                   IF isSnap(b) THEN "shared"
-                   ELSE IF b \in ownFreed THEN "free"
-                   ELSE IF b \in published THEN "shared"
-                   ELSE bstate[b]]
-             /\ bkey' = [b \in Blocks |->
-                   IF isSnap(b) THEN SnapKey(ver, snapOf(b), s.inputs, boundary)
-                   ELSE IF b \in ownFreed THEN Nothing
-                   ELSE IF b \in published THEN keyOf(b)
-                   ELSE bkey[b]]
-             /\ bval' = [b \in Blocks |->
-                   IF isSnap(b)
-                   THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, snapOf(b), s.inputs, boundary) ELSE Nothing]
-                   ELSE IF b \in ownFreed THEN Blank
-                   ELSE [j \in Slots |-> IF clear(b, j) THEN Nothing ELSE bval[b][j]]]
-             /\ bgrp' = [b \in Blocks |->
-                   IF isSnap(b) THEN g ELSE IF b \in ownFreed THEN None ELSE bgrp[b]]
-             /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
-             /\ live' = [live EXCEPT ![r] = IF done THEN NoLive ELSE live[r]]
-    BY ONLY <1>2
-  <1> DEFINE snapBlock(c) == IF c \in newSnaps THEN f[c]
-                             ELSE TheBlock(g, SnapKey(ver, c, s.inputs, boundary))
-             isSnap(b) == \E c \in newSnaps : f[c] = b
-             snapOf(b) == CHOOSE c \in newSnaps : f[c] = b
-             t == [c \in Contexts |-> [k \in Indices |->
-                     IF c \in snaps /\ k * B = boundary THEN snapBlock(c)
-                     ELSE IF c \in Appended THEN newTab(c, k)
-                     ELSE tab[r][c][k]]]
-             ownFreed == IF done THEN (freed \cup PrivateOf(r)) \ published ELSE freed
-  <1> HIDE DEF t
-  <1>3b. /\ boundary > 0 \/ snaps = {}
-         /\ Room(g, Cardinality(newSnaps))
-    BY ONLY <1>2
-  <1>3a. /\ f \in [newSnaps -> FreeBlocks \ freed]
-         /\ Injective(f)
-         /\ bstate' = [b \in Blocks |->
-               IF isSnap(b) THEN "shared"
-               ELSE IF b \in ownFreed THEN "free"
-               ELSE IF b \in published THEN "shared"
-               ELSE bstate[b]]
-         /\ bkey' = [b \in Blocks |->
-               IF isSnap(b) THEN SnapKey(ver, snapOf(b), s.inputs, boundary)
-               ELSE IF b \in ownFreed THEN Nothing
-               ELSE IF b \in published THEN keyOf(b)
-               ELSE bkey[b]]
-         /\ bval' = [b \in Blocks |->
-               IF isSnap(b)
-               THEN [j \in Slots |-> IF j = 1 THEN StateAt(ver, snapOf(b), s.inputs, boundary) ELSE Nothing]
-               ELSE IF b \in ownFreed THEN Blank
-               ELSE [j \in Slots |-> IF clear(b, j) THEN Nothing ELSE bval[b][j]]]
-         /\ bgrp' = [b \in Blocks |->
-               IF isSnap(b) THEN g ELSE IF b \in ownFreed THEN None ELSE bgrp[b]]
-         /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
-         /\ live' = [live EXCEPT ![r] = IF done THEN NoLive ELSE live[r]]
-    BY ONLY <1>3 DEF t
-  (* Disjointness of block categories in Commit. *)
-  <1>5. /\ \A b \in Blocks : isSnap(b) => bstate[b] = "free"
-        /\ \A b \in Blocks : b \in ownFreed => bstate[b] = "private" /\ Holds(r, b)
-        /\ \A b \in Blocks : b \in published => bstate[b] = "private" /\ Holds(r, b)
-        /\ \A b \in Blocks, j \in Slots : clear(b, j) => bstate[b] = "private" /\ Holds(r, b)
-        /\ \A b \in Blocks : ~(b \in ownFreed /\ b \in published)
-        /\ \A b \in Blocks, j \in Slots : ~(b \in published /\ clear(b, j))
-    <2>1. \A b \in Blocks : isSnap(b) => bstate[b] = "free"
-      BY <1>3a DEF FreeBlocks
-    <2>2. \A b \in Blocks : b \in freed => bstate[b] = "private" /\ Holds(r, b)
-      BY <1>1a DEF Holds, Appended
-    <2>3. \A b \in Blocks : b \in PrivateOf(r) => bstate[b] = "private" /\ Holds(r, b)
-      BY HoldsInHeld DEF PrivateOf
-    <2>4. \A b \in Blocks : b \in ownFreed => bstate[b] = "private" /\ Holds(r, b)
-      BY <2>2, <2>3
-    <2>5. \A b \in Blocks : b \in published => bstate[b] = "private" /\ Holds(r, b)
-      BY <1>1a DEF Holds, Appended
-    <2>6. \A b \in Blocks, j \in Slots : clear(b, j) => bstate[b] = "private" /\ Holds(r, b)
-      <3> SUFFICES ASSUME NEW b \in Blocks, NEW j \in Slots, clear(b, j)
-                   PROVE  bstate[b] = "private" /\ Holds(r, b)
-        OBVIOUS
-      <3>1. PICK c \in Appended, k \in Indices : tab[r][c][k] = b /\ (k - 1) * B + j > written
-        OBVIOUS
-      <3>1a. B \in Nat /\ (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B /\ j \in Nat /\ j <= B
-        BY <3>1, Assumptions, MulSub1 DEF Sizes, Slots, Indices
-      <3>1b. written \in Nat /\ m \in Nat /\ n[r] \in Nat /\ s.base = n[r] /\ s.base < m /\ m <= written
-        BY <1>4
-      <3>2. k * B > n[r]
-        BY ONLY <3>1, <3>1a, <3>1b
-      <3>3. bstate[b] = "private"
-        BY <1>1, <3>1, <3>2 DEF ReqInv
-      <3>4. Holds(r, b)
-        BY <3>1 DEF Holds, Appended
-      <3> QED
-        BY <3>3, <3>4
-    <2>7. \A b \in Blocks : ~(b \in ownFreed /\ b \in published)
-      <3> SUFFICES ASSUME NEW b \in Blocks, b \in ownFreed, b \in published PROVE FALSE
-        OBVIOUS
-      <3>1. ~done /\ b \in freed
-        OBVIOUS
-      <3>2. PICK c1 \in Appended, k1 \in Indices : tab[r][c1][k1] = b /\ full(c1, k1) /\ ~dup(c1, k1)
-        BY <1>1a
-      <3>3. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b /\ (dropped(c2, k2) \/ dup(c2, k2))
-        BY <1>1a, <3>1
-      <3>4. c1 = c2 /\ k1 = k2
-        BY <3>2, <3>3 DEF PrivUnique
-      <3>5. (k1 - 1) * B \in Nat /\ reserved \in Nat /\ (k1 - 1) * B < reserved
-        BY <1>4, <3>2, Assumptions, MulSub1 DEF Sizes, Indices
-      <3>6. ~dropped(c1, k1)
-        BY <3>2, <3>5
-      <3> QED
-        BY <3>2, <3>3, <3>4, <3>6
-    <2>8. \A b \in Blocks, j \in Slots : ~(b \in published /\ clear(b, j))
-      <3> SUFFICES ASSUME NEW b \in Blocks, NEW j \in Slots, b \in published, clear(b, j) PROVE FALSE
-        OBVIOUS
-      <3>1. PICK c1 \in Appended, k1 \in Indices : tab[r][c1][k1] = b /\ full(c1, k1)
-        BY <1>1a
-      <3>2. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b /\ (k2 - 1) * B + j > written
-        OBVIOUS
-      <3>3. c1 = c2 /\ k1 = k2
-        BY <3>1, <3>2 DEF PrivUnique
-      <3>4. (k1 - 1) * B \in Nat /\ k1 * B \in Nat /\ j \in Nat /\ (k1 - 1) * B + j <= k1 * B
-            /\ m \in Nat /\ written \in Nat /\ m <= written
-        BY <1>4, <3>1, Assumptions, MulSub1 DEF Sizes, Slots, Indices
-      <3> QED
-        BY ONLY <3>1, <3>2, <3>3, <3>4
-    <2> QED
-      BY <2>1, <2>4, <2>5, <2>6, <2>7, <2>8
-  (* Blocks not free and not private-of-r are completely untouched. *)
-  <1>6. \A b \in Blocks : (bstate[b] # "free" /\ ~(bstate[b] = "private" /\ Holds(r, b))) =>
-          bstate'[b] = bstate[b] /\ bkey'[b] = bkey[b] /\ bval'[b] = bval[b] /\ bgrp'[b] = bgrp[b]
-    <2> SUFFICES ASSUME NEW b \in Blocks, bstate[b] # "free", ~(bstate[b] = "private" /\ Holds(r, b))
-                 PROVE  bstate'[b] = bstate[b] /\ bkey'[b] = bkey[b] /\ bval'[b] = bval[b] /\ bgrp'[b] = bgrp[b]
-      OBVIOUS
-    <2>1. ~isSnap(b) /\ b \notin ownFreed /\ b \notin published /\ \A j \in Slots : ~clear(b, j)
-      BY <1>5
-    <2> QED
-      BY <1>0f, <1>3a, <2>1 DEF FcnInv
-  (* Published blocks have valid key (including Prefix \in ever') and matching content. *)
-  <1>7. \A b \in Blocks : b \in published =>
-          \E c \in Appended, k \in Indices :
-            /\ tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-            /\ keyOf(b) = pubKey(c, k)
-            /\ ValidKeyAt(pubKey(c, k), ver', ever')
-            /\ bval'[b] = KeyContent(pubKey(c, k))
-            /\ bgrp'[b] = g
-    <2> SUFFICES ASSUME NEW b \in Blocks, b \in published
-                 PROVE  \E c \in Appended, k \in Indices :
-                          /\ tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-                          /\ keyOf(b) = pubKey(c, k)
-                          /\ ValidKeyAt(pubKey(c, k), ver', ever')
-                          /\ bval'[b] = KeyContent(pubKey(c, k))
-                          /\ bgrp'[b] = g
-      OBVIOUS
-    <2>1. PICK c \in Appended, k \in Indices : tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-      BY <1>1a
-    <2>2. \A x \in Appended \X Indices : tab[r][x[1]][x[2]] = b => x = <<c, k>>
-      <3> SUFFICES ASSUME NEW x \in Appended \X Indices, tab[r][x[1]][x[2]] = b PROVE x = <<c, k>>
-        OBVIOUS
-      <3>1. x[1] = c /\ x[2] = k
-        BY <2>1 DEF PrivUnique
-      <3> QED
-        BY <3>1
-    <2>3. keyOf(b) = pubKey(c, k)
-      <3>1. (CHOOSE x \in Appended \X Indices : tab[r][x[1]][x[2]] = b) = <<c, k>>
-        BY <2>1, <2>2
-      <3> QED
-        BY <3>1
-    <2>4. k * B \in 1 .. m /\ k * B <= Len(r2) /\ Prefix(r2, k * B) \in ever'
-      <3>1. k \in Nat /\ k >= 1 /\ k * B \in Nat /\ k * B >= B
-        BY <2>1, MulSub1 DEF Indices
-      <3>2. k * B \in 1 .. m /\ k * B <= Len(r2)
-        BY <1>4, <2>1, <3>1
-      <3> QED
-        BY <1>1, <3>2
-    <2>5. ValidKeyAt(pubKey(c, k), ver', ever')
-          /\ \A j \in Slots : KeyContent(pubKey(c, k))[j] = PosContent(ver, c, r2, (k - 1) * B + j)
-      <3>1. ver' = ver /\ ver \in Nat /\ ver \in 1 .. ver' /\ r2 \in Seq(Vocab)
-        BY <1>1, <1>4
-      <3>2. ValidKeyAt(pubKey(c, k), ver', ever')
-        BY <2>1, <2>4, <3>1, BlockKeyValid
-      <3>3. \A j \in Slots : KeyContent(pubKey(c, k))[j] = PosContent(ver, c, r2, (k - 1) * B + j)
-        BY <2>1, <2>4, <3>1, BlockKeyContent
-      <3> QED
-        BY <3>2, <3>3
-    <2>6. bval'[b] = bval[b] /\ bgrp'[b] = g
-      <3>1. ~isSnap(b) /\ b \notin ownFreed /\ \A j \in Slots : ~clear(b, j)
-        BY <1>5
-      <3>2. bgrp[b] = g
-        BY <1>1, <2>1 DEF ReqInv
-      <3> QED
-        BY <1>0f, <1>3a, <3>1, <3>2 DEF FcnInv
-    <2>7. \A j \in Slots : bval'[b][j] = KeyContent(pubKey(c, k))[j]
-      <3> SUFFICES ASSUME NEW j \in Slots PROVE bval'[b][j] = KeyContent(pubKey(c, k))[j]
-        OBVIOUS
-      <3> DEFINE i == (k - 1) * B + j
-      <3>1. i \in Nat /\ i >= 1 /\ i <= m /\ i \in 1 .. m /\ i \in 1 .. DevN(r)
-            /\ BlockOf(i) = k /\ SlotOf(i) = j
-        BY <1>4, <2>1, BlockSlotUnique, MulSub1 DEF Slots, Indices
-      <3>2. bval[b][j] = PosContent(ver, c, DevRec(r), i)
-        BY <1>1, <2>1, <3>1 DEF ContentInv
-      <3>3. PosContent(ver, c, DevRec(r), i) = PosContent(ver, c, r2, i)
-        BY <1>4, <3>1 DEF PosContent
-      <3> QED
-        BY <2>5, <2>6, <3>2, <3>3
-    <2>8. KeyContent(pubKey(c, k)) = [j \in Slots |-> KeyContent(pubKey(c, k))[j]]
-      <3>1. pubKey(c, k)[3] \in {"content", "prefix"}
-        BY KeyVersionDesign DEF BlockKey
-      <3> QED
-        BY <3>1 DEF KeyContent
-    <2>9. bval'[b] = KeyContent(pubKey(c, k))
-      BY <1>0f, <2>6, <2>7, <2>8 DEF FcnInv
-    <2> QED
-      BY <2>1, <2>3, <2>5, <2>6, <2>9
-  (* Snapshot blocks have valid key and matching content. *)
-  <1>8. \A c \in newSnaps :
-          /\ f[c] \in Blocks /\ f[c] # None
-          /\ bstate[f[c]] = "free"
-          /\ snapOf(f[c]) = c
-          /\ bstate'[f[c]] = "shared"
-          /\ bgrp'[f[c]] = g
-          /\ bkey'[f[c]] = SnapKey(ver, c, s.inputs, boundary)
-          /\ ValidKeyAt(bkey'[f[c]], ver', ever')
-          /\ bval'[f[c]] = KeyContent(bkey'[f[c]])
-    <2> SUFFICES ASSUME NEW c \in newSnaps
-                 PROVE  /\ f[c] \in Blocks /\ f[c] # None
-                        /\ bstate[f[c]] = "free"
-                        /\ snapOf(f[c]) = c
-                        /\ bstate'[f[c]] = "shared"
-                        /\ bgrp'[f[c]] = g
-                        /\ bkey'[f[c]] = SnapKey(ver, c, s.inputs, boundary)
-                        /\ ValidKeyAt(bkey'[f[c]], ver', ever')
-                        /\ bval'[f[c]] = KeyContent(bkey'[f[c]])
-      OBVIOUS
-    <2>1. f[c] \in FreeBlocks /\ f[c] \in Blocks /\ bstate[f[c]] = "free"
-      BY <1>3a DEF FreeBlocks
-    <2>2. \A c2 \in newSnaps : f[c2] = f[c] => c2 = c
-      BY <1>3a DEF Injective
-    <2>3. snapOf(f[c]) = c
-      BY <2>2
-    <2>4. boundary > 0 /\ boundary >= B /\ boundary % B = 0 /\ boundary <= Len(s.inputs)
-          /\ Prefix(s.inputs, boundary) \in ever'
-      BY <1>3b, <1>4
-    <2>5. ValidKeyAt(SnapKey(ver, c, s.inputs, boundary), ver', ever')
-          /\ KeyContent(SnapKey(ver, c, s.inputs, boundary))
-               = [j \in Slots |-> IF j = 1 THEN StateAt(ver, c, s.inputs, boundary) ELSE Nothing]
-      <3>1. ver' = ver /\ ver \in Nat /\ ver \in 1 .. ver' /\ c \in Overwritten
-        BY <1>1
-      <3> QED
-        BY <1>4, <2>4, <3>1, SnapKeyContent
-    <2>6. /\ isSnap(f[c])
-          /\ bstate'[f[c]] = "shared"
-          /\ bgrp'[f[c]] = g
-          /\ bkey'[f[c]] = SnapKey(ver, c, s.inputs, boundary)
-          /\ bval'[f[c]] = [j \in Slots |-> IF j = 1 THEN StateAt(ver, c, s.inputs, boundary) ELSE Nothing]
-      BY <1>3a, <2>1, <2>3
-    <2> QED
-      BY <2>1, <2>3, <2>5, <2>6
-  <1>9. TypeInv'
-    <2>1. \A c \in Contexts, k \in Indices : t[c][k] \in Blocks \cup {None}
-      <3> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices PROVE t[c][k] \in Blocks \cup {None}
-        OBVIOUS
-      <3>1. CASE c \in snaps /\ k * B = boundary
-        <4>1. CASE c \in newSnaps
-          BY <3>1, <4>1, <1>8 DEF t
-        <4>2. CASE c \notin newSnaps
-          <5>1. Found(g, SnapKey(ver, c, s.inputs, boundary))
-            BY <3>1, <4>2
-          <5> QED
-            BY <3>1, <4>2, <5>1, TheBlockProps DEF t
-        <4> QED
-          BY <4>1, <4>2
-      <3>2. CASE ~(c \in snaps /\ k * B = boundary) /\ c \in Appended
-        <4>1. CASE dropped(c, k) \/ unheld(c, k)
-          BY <3>2, <4>1 DEF t
-        <4>2. CASE ~(dropped(c, k) \/ unheld(c, k)) /\ dup(c, k)
-          BY <3>2, <4>2, TheBlockProps DEF t
-        <4>3. CASE ~(dropped(c, k) \/ unheld(c, k)) /\ ~dup(c, k)
-          BY <3>2, <4>3 DEF t
-        <4> QED
-          BY <4>1, <4>2, <4>3
-      <3>3. CASE ~(c \in snaps /\ k * B = boundary) /\ c \notin Appended
-        BY <3>3 DEF t
-      <3> QED
-        BY <3>1, <3>2, <3>3
-    <2>2. ever' \subseteq Seq(Vocab)
-      <3>1. \A i \in 1 .. m : Prefix(r2, i) \in Seq(Vocab)
-        <4> SUFFICES ASSUME NEW i \in 1 .. m PROVE Prefix(r2, i) \in Seq(Vocab)
-          OBVIOUS
-        <4>1. i \in Nat /\ i <= Len(r2)
-          BY <1>4
-        <4> QED
-          BY <1>4, <4>1, PrefixProps
-      <3> QED
-        BY <1>1, <3>1
-    <2>3. /\ phase' \in [Requests -> {"waiting", "running", "done"}]
+               /\ CmBoundary(r) > 0 \/ snaps = {}
+               /\ shared' = shared \cup CmPubs(r) \cup CmSnaps(r, snaps)
+               /\ pubs' = pubs \cup CmPubKeys(r) \cup CmSnapKeys(r, snaps)
+               /\ tab' = [tab EXCEPT ![r] = IF CmDone(r) THEN Empty ELSE CmT(r, snaps)]
+               /\ pval' = [pval EXCEPT ![r] = IF CmDone(r) THEN BlankTab ELSE CmPval(r, snaps)]
+               /\ live' = [live EXCEPT ![r] = IF CmDone(r) THEN NoLive ELSE live[r]]
+               /\ lval' = [lval EXCEPT ![r] = IF CmDone(r) THEN NoVal ELSE lval[r]]
+    BY CommitAction
+  <1>3. CmHeadFacts(r)
+    BY <1>1, CommitHead
+  <1>4. CmKept(r) = CmM(r)
+    BY CmDesign
+  <1>5. RunI(r)
+    BY <1>R, <1>1 DEF RInv
+  (* The types. *)
+  <1>T. TypeInv'
+    <2>1. (IF CmDone(r) THEN Empty ELSE CmT(r, snaps)) \in [Contexts -> [Indices -> Cell]]
+      BY <1>1, CommitTType, EmptyProps
+    <2>2. (IF CmDone(r) THEN BlankTab ELSE CmPval(r, snaps))
+            \in [Contexts -> [Indices -> [Slots -> Val]]]
+      BY CommitPType, ValProps
+    <2>3. /\ (IF CmDone(r) THEN NoLive ELSE live[r]) \in [Contexts -> BOOLEAN]
+          /\ (IF CmDone(r) THEN NoVal ELSE lval[r]) \in [Contexts -> Val]
+      BY <1>0, ReqTypes, EmptyProps, ValProps
+    <2>4. /\ (IF CmDone(r) THEN <<>> ELSE CmRest(r)) \in Seq(StepRec)
+          /\ Len(IF CmDone(r) THEN <<>> ELSE CmRest(r)) <= MaxInFlight
+      BY <1>3, EmptySeq, Assumptions DEF CmHeadFacts, Sizes
+    <2>5. /\ CmR2(r) \in Seq(Vocab) /\ Len(CmR2(r)) >= 1
+          /\ (~CmDone(r) => Len(CmR2(r)) <= MaxLen)
+      BY <1>3 DEF CmHeadFacts, CmDone
+    <2>6. (IF CmDone(r) THEN 0 ELSE CmKept(r)) \in 0 .. MaxLen
+      BY <1>3, <1>4 DEF CmHeadFacts
+    <2>7. /\ phase' \in [Requests -> {"waiting", "running", "done", "free"}]
           /\ rec' \in [Requests -> Seq(Vocab)]
-          /\ \A x \in Requests : Len(rec'[x]) >= 1
-          /\ \A x \in Requests : phase'[x] # "done" => Len(rec'[x]) <= MaxLen
           /\ n' \in [Requests -> 0 .. MaxLen]
-          /\ tab' \in [Requests -> [Contexts -> [Indices -> Blocks \cup {None}]]]
-          /\ live' \in [Requests -> [Contexts -> Blocks \cup {None}]]
-          /\ steps' \in [Requests -> Seq(StepRec)]
-          /\ \A x \in Requests : Len(steps'[x]) <= MaxInFlight
-          /\ bstate' \in [Blocks -> {"free", "private", "shared"}]
-          /\ DOMAIN bkey' = Blocks /\ DOMAIN bval' = Blocks
-          /\ \A b \in Blocks : DOMAIN bval'[b] = Slots
-          /\ bgrp' \in [Blocks -> Groups \cup {None}]
-      <3>1. /\ phase' \in [Requests -> {"waiting", "running", "done"}]
-            /\ rec' \in [Requests -> Seq(Vocab)]
-            /\ \A x \in Requests : Len(rec'[x]) >= 1
-            /\ \A x \in Requests : phase'[x] # "done" => Len(rec'[x]) <= MaxLen
-            /\ n' \in [Requests -> 0 .. MaxLen]
-        <4>0. 0 \in 0 .. MaxLen
-          BY ONLY Assumptions DEF Sizes
-        <4>1. phase' \in [Requests -> {"waiting", "running", "done"}]
-              /\ (\A x \in Requests : phase'[x] # "done" => Len(rec'[x]) <= MaxLen)
-              /\ n' \in [Requests -> 0 .. MaxLen]
-          BY <1>1, <1>4, <4>0 DEF TypeInv
-        <4>2. rec' \in [Requests -> Seq(Vocab)] /\ (\A x \in Requests : Len(rec'[x]) >= 1)
-          BY <1>1, <1>4 DEF TypeInv
+          /\ grp' \in [Requests -> Groups]
+      BY <1>0, <1>1, <2>5, <2>6 DEF TypeInv
+    <2>8. \A x \in Requests :
+            /\ Len(rec'[x]) >= 1
+            /\ phase'[x] \in {"waiting", "running"} => Len(rec'[x]) <= MaxLen
+      <3> SUFFICES ASSUME NEW x \in Requests
+                   PROVE  /\ Len(rec'[x]) >= 1
+                          /\ phase'[x] \in {"waiting", "running"} => Len(rec'[x]) <= MaxLen
+        OBVIOUS
+      <3>1. CASE x = r
+        <4>1. rec'[r] = CmR2(r) /\ phase'[r] = IF CmDone(r) THEN "done" ELSE "running"
+          BY <1>0, <1>1 DEF TypeInv
         <4> QED
-          BY ONLY <4>1, <4>2
-      <3>2. /\ t \in [Contexts -> [Indices -> Blocks \cup {None}]]
-            /\ Empty \in [Contexts -> [Indices -> Blocks \cup {None}]]
-            /\ NoLive \in [Contexts -> Blocks \cup {None}]
-        BY <2>1 DEF t, Empty, NoLive
-      <3>3. /\ tab' \in [Requests -> [Contexts -> [Indices -> Blocks \cup {None}]]]
-            /\ live' \in [Requests -> [Contexts -> Blocks \cup {None}]]
-            /\ steps' \in [Requests -> Seq(StepRec)]
-            /\ \A x \in Requests : Len(steps'[x]) <= MaxInFlight
-        <4>1. <<>> \in Seq(StepRec) /\ Len(<<>>) = 0 /\ 0 <= MaxInFlight
-          BY EmptySeq, Assumptions DEF Sizes
-        <4>2. tab' \in [Requests -> [Contexts -> [Indices -> Blocks \cup {None}]]]
-              /\ live' \in [Requests -> [Contexts -> Blocks \cup {None}]]
-          BY <1>1, <1>3a, <3>2 DEF TypeInv
-        <4>3. steps' \in [Requests -> Seq(StepRec)]
-              /\ \A x \in Requests : Len(steps'[x]) <= MaxInFlight
-          BY <1>1, <1>3a, <1>4, <4>1 DEF TypeInv
+          BY <2>5, <3>1, <4>1
+      <3>2. CASE x # r
+        <4>1. rec'[x] = rec[x] /\ phase'[x] = phase[x]
+          BY <1>0, <1>1, <3>2 DEF TypeInv
         <4> QED
-          BY ONLY <4>2, <4>3
-      <3>4. /\ bstate' \in [Blocks -> {"free", "private", "shared"}]
-            /\ DOMAIN bkey' = Blocks /\ DOMAIN bval' = Blocks
-            /\ \A b \in Blocks : DOMAIN bval'[b] = Slots
-            /\ bgrp' \in [Blocks -> Groups \cup {None}]
-        BY <1>3a DEF Blank
-      <3> QED
-        BY ONLY <3>1, <3>3, <3>4
-    <2> QED
-      BY <1>1, <2>2, <2>3 DEF TypeInv
-  <1>10. BlockInv'
-    <2> SUFFICES ASSUME NEW b \in Blocks
-                 PROVE  /\ bstate'[b] = "free" => bgrp'[b] = None /\ bkey'[b] = Nothing /\ bval'[b] = Blank
-                        /\ bstate'[b] # "free" => bgrp'[b] \in Groups
-                        /\ bstate'[b] = "private" => bkey'[b] = Nothing
-                        /\ bstate'[b] = "shared" => ValidKeyAt(bkey'[b], ver', ever') /\ bval'[b] = KeyContent(bkey'[b])
-      BY DEF BlockInv, ValidKey, ValidKeyAt
-    <2>1. CASE isSnap(b)
-      <3>1. PICK c \in newSnaps : f[c] = b
-        BY <2>1
-      <3> QED
-        BY <3>1, <1>8
-    <2>2. CASE ~isSnap(b) /\ b \in ownFreed
-      BY <2>2, <1>3a
-    <2>3. CASE ~isSnap(b) /\ b \notin ownFreed /\ b \in published
-      <3>1. PICK c \in Appended, k \in Indices :
-              /\ tab[r][c][k] = b /\ full(c, k) /\ ~dup(c, k)
-              /\ keyOf(b) = pubKey(c, k)
-              /\ ValidKeyAt(pubKey(c, k), ver', ever')
-              /\ bval'[b] = KeyContent(pubKey(c, k))
-              /\ bgrp'[b] = g
-        BY <2>3, <1>7
-      <3>2. bstate'[b] = "shared" /\ bkey'[b] = keyOf(b)
-        BY <2>3, <1>3a
+          BY <1>0, <4>1 DEF TypeInv
       <3> QED
         BY <3>1, <3>2
-    <2>4. CASE ~isSnap(b) /\ b \notin ownFreed /\ b \notin published
-      <3>1. bstate'[b] = bstate[b] /\ bkey'[b] = bkey[b] /\ bgrp'[b] = bgrp[b]
-        BY <2>4, <1>3a
-      <3>2. bstate[b] # "private" => bval'[b] = bval[b]
-        BY <2>4, <1>0f, <1>3a, <1>5 DEF FcnInv
-      <3>3. bstate[b] = "shared" => ValidKeyAt(bkey[b], ver', ever')
-        BY <1>1 DEF BlockInv, ValidKey, ValidKeyAt
-      <3> QED
-        BY <2>4, <3>1, <3>2, <3>3 DEF BlockInv
+    <2>9. /\ tab' \in [Requests -> [Contexts -> [Indices -> Cell]]]
+          /\ live' \in [Requests -> [Contexts -> BOOLEAN]]
+          /\ pval' \in [Requests -> [Contexts -> [Indices -> [Slots -> Val]]]]
+          /\ lval' \in [Requests -> [Contexts -> Val]]
+      BY <1>0, <1>2, <2>1, <2>2, <2>3 DEF TypeInv
+    <2>10. /\ steps' \in [Requests -> Seq(StepRec)]
+           /\ \A x \in Requests : Len(steps'[x]) <= MaxInFlight
+      BY <1>0, <1>1, <2>4 DEF TypeInv
+    <2>11. /\ ver' \in 1 .. MaxVersions /\ faults' \in 0 .. MaxFaults /\ moves' \in 0 .. MaxMoves
+           /\ preempts' \in 0 .. MaxPreempts /\ forgets' \in 0 .. MaxForgets
+      BY <1>0, <1>1 DEF TypeInv
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4
-  <1>11. ReqInv'
-    <2> SUFFICES ASSUME NEW x \in Requests
-                 PROVE  /\ phase'[x] # "running" =>
-                              n'[x] = 0 /\ steps'[x] = <<>> /\ tab'[x] = Empty /\ live'[x] = NoLive
-                        /\ phase'[x] = "running" =>
-                              /\ n'[x] < Len(rec'[x])
-                              /\ n'[x] < MaxLen
-                              /\ Upper(x)' <= MaxLen
-                              /\ \A c \in Appended : live'[x][c] = None
-                              /\ \A c \in Overwritten :
-                                    /\ live'[x][c] \in Blocks
-                                    /\ bstate'[live'[x][c]] = "private"
-                                    /\ bgrp'[live'[x][c]] = grp'[x]
-                                    /\ \A k \in Indices :
-                                          tab'[x][c][k] # None =>
-                                              bstate'[tab'[x][c][k]] = "shared" /\ bgrp'[tab'[x][c][k]] = grp'[x]
-                              /\ \A c \in Appended, k \in Indices :
-                                    tab'[x][c][k] # None =>
-                                        /\ bstate'[tab'[x][c][k]] # "free"
-                                        /\ bgrp'[tab'[x][c][k]] = grp'[x]
-                                        /\ (k - 1) * B < Upper(x)'
-                                        /\ k * B > n'[x] => bstate'[tab'[x][c][k]] = "private"
-      BY DEF ReqInv
-    <2>1. CASE x = r /\ done
-      BY <2>1, <1>1, <1>3a
-    <2>2. CASE x = r /\ ~done
-      <3>1. phase'[r] = "running" /\ n'[r] = m /\ steps'[r] = rest /\ grp'[r] = g
-            /\ n'[r] < Len(rec'[r]) /\ n'[r] < MaxLen /\ Upper(r)' = reserved /\ Upper(r)' <= MaxLen
-            /\ tab'[r] = t /\ live'[r] = live[r]
-        BY <2>2, <1>1, <1>3a, <1>4
-      <3>2. \A c \in Overwritten :
-              /\ live'[r][c] \in Blocks /\ bstate'[live'[r][c]] = "private" /\ bgrp'[live'[r][c]] = g
-              /\ \A k \in Indices : tab'[r][c][k] # None =>
-                    bstate'[tab'[r][c][k]] = "shared" /\ bgrp'[tab'[r][c][k]] = g
-        <4> SUFFICES ASSUME NEW c \in Overwritten
-                     PROVE  /\ live[r][c] \in Blocks /\ bstate'[live[r][c]] = "private" /\ bgrp'[live[r][c]] = g
-                            /\ \A k \in Indices : t[c][k] # None =>
-                                  bstate'[t[c][k]] = "shared" /\ bgrp'[t[c][k]] = g
-          BY <3>1
-        <4>1. live[r][c] \in Blocks /\ bstate[live[r][c]] = "private" /\ bgrp[live[r][c]] = g
-          BY <1>1 DEF ReqInv
-        <4>2. ~isSnap(live[r][c]) /\ live[r][c] \notin ownFreed /\ live[r][c] \notin published
-          <5>1. ~isSnap(live[r][c])
-            BY <4>1, <1>5
-          <5>2. live[r][c] \notin freed
-            <6> SUFFICES ASSUME live[r][c] \in freed PROVE FALSE
-              OBVIOUS
-            <6>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = live[r][c]
-              BY <1>1a
-            <6> QED
-              BY <4>1, <6>1 DEF PrivUnique, Appended
-          <5>3. live[r][c] \notin ownFreed
-            BY <2>2, <5>2
-          <5>4. live[r][c] \notin published
-            <6> SUFFICES ASSUME live[r][c] \in published PROVE FALSE
-              OBVIOUS
-            <6>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = live[r][c]
-              BY <1>1a
-            <6> QED
-              BY <4>1, <6>1 DEF PrivUnique, Appended
-          <5> QED
-            BY <5>1, <5>3, <5>4
-        <4>3. bstate'[live[r][c]] = "private" /\ bgrp'[live[r][c]] = g
-          BY <1>3a, <4>1, <4>2
-        <4>4. \A k \in Indices : t[c][k] # None => bstate'[t[c][k]] = "shared" /\ bgrp'[t[c][k]] = g
-          <5> SUFFICES ASSUME NEW k \in Indices, t[c][k] # None
-                       PROVE  bstate'[t[c][k]] = "shared" /\ bgrp'[t[c][k]] = g
-            OBVIOUS
-          <5>1. CASE c \in snaps /\ k * B = boundary
-            <6>1. CASE c \in newSnaps
-              BY <5>1, <6>1, <1>8 DEF t, Overwritten
-            <6>2. CASE c \notin newSnaps
-              <7>1. Found(g, SnapKey(ver, c, s.inputs, boundary))
-                BY <5>1, <6>2
-              <7>2. t[c][k] = TheBlock(g, SnapKey(ver, c, s.inputs, boundary))
-                BY <5>1, <6>2 DEF t, Overwritten
-              <7>3. t[c][k] \in Blocks /\ bstate[t[c][k]] = "shared" /\ bgrp[t[c][k]] = g
-                BY <7>1, <7>2, TheBlockProps
-              <7> QED
-                BY <7>3, <1>6
-            <6> QED
-              BY <6>1, <6>2
-          <5>2. CASE ~(c \in snaps /\ k * B = boundary)
-            <6>1. t[c][k] = tab[r][c][k]
-              BY <5>2, AppendedDisjointOverwritten DEF t, Overwritten
-            <6>2. tab[r][c][k] \in Blocks /\ bstate[tab[r][c][k]] = "shared" /\ bgrp[tab[r][c][k]] = g
-              BY <1>1, <6>1 DEF ReqInv, Overwritten
-            <6> QED
-              BY <6>1, <6>2, <1>6
-          <5> QED
-            BY <5>1, <5>2
+      BY <2>7, <2>8, <2>9, <2>10, <2>11 DEF TypeInv
+  (* The catalogue. *)
+  <1>C. CatalogInv'
+    <2>0. /\ ever \subseteq ever'
+          /\ {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)} \subseteq ever'
+      BY <1>1
+    <2>1. \A x \in CmFresh(r) :
+            /\ x[1] \in Appended /\ x[2] \in Indices /\ CmFull(r, x[1], x[2])
+            /\ pval[r][x[1]][x[2]] = KeyContent(CmPubKey(r, x[1], x[2]))
+            /\ CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot"} =>
+                 CmPubKey(r, x[1], x[2])[4] \in ever'
+      <3> SUFFICES ASSUME NEW x \in CmFresh(r)
+                   PROVE  /\ x[1] \in Appended /\ x[2] \in Indices /\ CmFull(r, x[1], x[2])
+                          /\ pval[r][x[1]][x[2]] = KeyContent(CmPubKey(r, x[1], x[2]))
+                          /\ CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot"} =>
+                               CmPubKey(r, x[1], x[2])[4] \in ever'
+        OBVIOUS
+      <3>1. x[1] \in Appended /\ x[2] \in Indices /\ CmFull(r, x[1], x[2])
+        BY DEF CmFresh
+      <3>2. pval[r][x[1]][x[2]] = KeyContent(CmPubKey(r, x[1], x[2]))
+        BY <1>1, <3>1, PubKeyed
+      <3>3. CmPubKey(r, x[1], x[2])[3] \in {"prefix", "snapshot"} =>
+              CmPubKey(r, x[1], x[2])[4] \in {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
+        BY <1>1, <3>1, PubKeyEver
+      <3> QED
+        BY <2>0, <3>1, <3>2, <3>3
+    <2>2. \A c \in CmNewSnaps(r, snaps) :
+            /\ KeyContent(CmSnapKey(r, c)) = CmSnapVal(r, c)
+            /\ CmSnapKey(r, c)[4] \in ever'
+      <3> SUFFICES ASSUME NEW c \in CmNewSnaps(r, snaps)
+                   PROVE  /\ KeyContent(CmSnapKey(r, c)) = CmSnapVal(r, c)
+                          /\ CmSnapKey(r, c)[4] \in ever'
+        OBVIOUS
+      <3>1. KeyContent(CmSnapKey(r, c)) = CmSnapVal(r, c)
+        BY SnapKeyContent DEF CmSnapKey, CmSnapVal
+      <3>2. CmBoundary(r) > 0
+        <4>1. snaps # {}
+          BY DEF CmNewSnaps
         <4> QED
-          BY <4>1, <4>3, <4>4
-      <3>3. \A c \in Appended, k \in Indices :
-              t[c][k] # None =>
-                /\ bstate'[t[c][k]] # "free"
-                /\ bgrp'[t[c][k]] = g
-                /\ (k - 1) * B < reserved
-                /\ (k * B > m => bstate'[t[c][k]] = "private")
-        <4> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, t[c][k] # None
-                     PROVE  /\ bstate'[t[c][k]] # "free"
-                            /\ bgrp'[t[c][k]] = g
-                            /\ (k - 1) * B < reserved
-                            /\ (k * B > m => bstate'[t[c][k]] = "private")
+          BY <1>2, <4>1
+      <3>3. CmSnapKey(r, c)[4] \in {Prefix(CmR2(r), i) : i \in 1 .. (CmM(r) + 1)}
+        BY <1>1, <3>2, SnapKeyEver
+      <3> QED
+        BY <2>0, <3>1, <3>3
+    <2>3. Keyed'
+      <3> SUFFICES ASSUME NEW e \in shared' PROVE e[3] = KeyContent(e[2])
+        BY DEF Keyed
+      <3>1. CASE e \in shared
+        BY <1>0, <3>1 DEF CatalogInv, Keyed
+      <3>2. CASE e \in CmPubs(r)
+        <4>1. PICK x \in CmFresh(r) : e = <<CmG(r), CmPubKey(r, x[1], x[2]), pval[r][x[1]][x[2]]>>
+          BY <3>2 DEF CmPubs
+        <4> QED
+          BY <2>1, <4>1
+      <3>3. CASE e \in CmSnaps(r, snaps)
+        <4>1. PICK c \in CmNewSnaps(r, snaps) : e = <<CmG(r), CmSnapKey(r, c), CmSnapVal(r, c)>>
+          BY <3>3 DEF CmSnaps
+        <4> QED
+          BY <2>2, <4>1
+      <3> QED
+        BY <1>2, <3>1, <3>2, <3>3
+    <2>4. Published'
+      <3> SUFFICES ASSUME NEW e \in shared', e[2][3] \in {"prefix", "snapshot"}
+                   PROVE  e[2][4] \in ever'
+        BY DEF Published
+      <3>1. CASE e \in shared
+        BY <1>0, <2>0, <3>1 DEF CatalogInv, Published
+      <3>2. CASE e \in CmPubs(r)
+        <4>1. PICK x \in CmFresh(r) : e = <<CmG(r), CmPubKey(r, x[1], x[2]), pval[r][x[1]][x[2]]>>
+          BY <3>2 DEF CmPubs
+        <4> QED
+          BY <2>1, <4>1
+      <3>3. CASE e \in CmSnaps(r, snaps)
+        <4>1. PICK c \in CmNewSnaps(r, snaps) : e = <<CmG(r), CmSnapKey(r, c), CmSnapVal(r, c)>>
+          BY <3>3 DEF CmSnaps
+        <4> QED
+          BY <2>2, <4>1
+      <3> QED
+        BY <1>2, <3>1, <3>2, <3>3
+    <2>5. \A key \in pubs' : key[3] \in {"prefix", "snapshot"} => key[4] \in ever'
+      <3> SUFFICES ASSUME NEW key \in pubs', key[3] \in {"prefix", "snapshot"}
+                   PROVE  key[4] \in ever'
+        OBVIOUS
+      <3>1. CASE key \in pubs
+        BY <1>0, <2>0, <3>1 DEF CatalogInv
+      <3>2. CASE key \in CmPubKeys(r)
+        <4>1. PICK x \in CmFresh(r) : key = CmPubKey(r, x[1], x[2])
+          BY <3>2 DEF CmPubKeys
+        <4> QED
+          BY <2>1, <4>1
+      <3>3. CASE key \in CmSnapKeys(r, snaps)
+        <4>1. PICK c \in CmNewSnaps(r, snaps) : key = CmSnapKey(r, c)
+          BY <3>3 DEF CmSnapKeys
+        <4> QED
+          BY <2>2, <4>1
+      <3> QED
+        BY <1>2, <3>1, <3>2, <3>3
+    <2> QED
+      BY <2>3, <2>4, <2>5 DEF CatalogInv
+  (* The landed request when it reaches its length: it ends and holds nothing. *)
+  <1>D. ASSUME CmDone(r) PROVE RInv(r)'
+    <2>0. /\ phase'[r] = "done" /\ n'[r] = 0 /\ steps'[r] = <<>> /\ tab'[r] = Empty
+          /\ live'[r] = NoLive /\ pval'[r] = BlankTab /\ lval'[r] = NoVal
+      BY <1>0, <1>1, <1>2, <1>D DEF TypeInv
+    <2>1. ReqI(r)'
+      BY <2>0 DEF ReqI
+    <2>2. IsoI(r)'
+      <3>1. \A c \in Contexts, k \in Indices : tab'[r][c][k] = None /\ pval'[r][c][k] = Blank
+        BY <2>0, EmptyProps
+      <3> QED
+        BY <3>1, CellProps DEF IsoI
+    <2> QED
+      BY <2>0, <2>1, <2>2 DEF RInv
+  (* The landed request when it continues. *)
+  <1>N. ASSUME ~CmDone(r) PROVE RInv(r)'
+    <2>0. /\ phase'[r] = "running" /\ n'[r] = CmM(r) /\ rec'[r] = CmR2(r) /\ steps'[r] = CmRest(r)
+          /\ tab'[r] = CmT(r, snaps) /\ pval'[r] = CmPval(r, snaps)
+          /\ live'[r] = live[r] /\ lval'[r] = lval[r] /\ grp'[r] = grp[r] /\ ver' = ver
+      BY <1>0, <1>1, <1>2, <1>4, <1>N DEF TypeInv
+    <2>1. /\ Upper(r)' = CmM(r) + SumBounds(CmRest(r))
+          /\ \A c \in Contexts : UpperC(r, c)' = CmResv(r, c)
+          /\ DevN(r)' = DevN(r) /\ DevRec(r)' = DevRec(r)
+      BY <1>1, <2>0, CommitDev
+    <2>2. ReqI(r)'
+      <3>1. CmM(r) < Len(CmR2(r)) /\ CmM(r) + SumBounds(CmRest(r)) <= MaxLen
+        BY <1>3 DEF CmHeadFacts
+      <3>2. live[r] = [c \in Contexts |-> c \in Overwritten] /\ \A c \in Appended : lval[r][c] = Nothing
+        BY <1>R, <1>1 DEF RInv, ReqI
+      <3>3. \A c \in Overwritten, k \in Indices : CmT(r, snaps)[c][k] # Own
+        <4> SUFFICES ASSUME NEW c \in Overwritten, NEW k \in Indices
+                     PROVE  CmT(r, snaps)[c][k] # Own
           OBVIOUS
-        <4>1. c \notin snaps /\ t[c][k] = newTab(c, k)
-          BY AppendedDisjointOverwritten DEF t, Appended
-        <4>2. ~dropped(c, k) /\ ~unheld(c, k) /\ tab[r][c][k] # None
-          BY <4>1
-        <4>3. tab[r][c][k] \in Blocks /\ bstate[tab[r][c][k]] # "free" /\ bgrp[tab[r][c][k]] = g
-          BY <1>1, <4>2 DEF ReqInv, Appended
-        <4>4. (k - 1) * B < reserved
-          <5> SUFFICES ASSUME (k - 1) * B >= reserved PROVE FALSE
-            BY <1>4, Assumptions, MulSub1 DEF Sizes, Indices
-          <5>1. k * B > n[r]
-            BY <1>4, MulSub1 DEF Indices
-          <5>2. bstate[tab[r][c][k]] = "private"
-            BY <1>1, <4>2, <5>1 DEF ReqInv
-          <5>3. dropped(c, k)
-            BY <4>2, <5>2
-          <5> QED
-            BY <4>2, <5>3
-        <4>5. CASE dup(c, k)
-          <5>1. k * B <= m /\ Found(g, pubKey(c, k)) /\ t[c][k] = TheBlock(g, pubKey(c, k))
-            BY <4>1, <4>2, <4>5
-          <5>2. t[c][k] \in Blocks /\ bstate[t[c][k]] = "shared" /\ bgrp[t[c][k]] = g
-            BY <5>1, TheBlockProps
-          <5>3. ~(k * B > m)
-            BY <1>4, <5>1, Assumptions, MulNonNeg DEF Sizes, Indices
-          <5> QED
-            BY <4>4, <5>2, <5>3, <1>6
-        <4>6. CASE ~dup(c, k)
-          <5> DEFINE b == tab[r][c][k]
-          <5>1. t[c][k] = b
-            BY <4>1, <4>2, <4>6
-          <5>2. ~isSnap(b) /\ b \notin ownFreed
-            <6>1. ~isSnap(b)
-              BY <4>3, <1>5
-            <6>2. b \notin freed
-              <7> SUFFICES ASSUME b \in freed PROVE FALSE
-                OBVIOUS
-              <7>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b /\ (dropped(c2, k2) \/ dup(c2, k2))
-                BY <1>1a
-              <7>2. bstate[b] = "private"
-                BY <7>1
-              <7>3. c2 = c /\ k2 = k
-                BY <4>2, <7>1, <7>2 DEF PrivUnique
-              <7> QED
-                BY <4>2, <4>6, <7>1, <7>3
+        <4>1. tab[r][c][k] # Own
+          BY <1>R, <1>1 DEF RInv, ReqI
+        <4>2. Ref(CmSnapKey(r, c)) # Own
+          BY CellProps
+        <4> QED
+          BY <4>1, <4>2, CommitCellOw
+      <3> QED
+        BY <2>0, <2>1, <3>1, <3>2, <3>3 DEF ReqI
+    <2>3. IsoI(r)'
+      <3>1. \A c \in Contexts, k \in Indices :
+              CmT(r, snaps)[c][k] # Own => CmPval(r, snaps)[c][k] = Blank
+        BY DEF CmPval
+      <3>2. \A c \in Contexts, k \in Indices :
+              IsRef(CmT(r, snaps)[c][k]) => Known(shared', grp[r], KeyOf(CmT(r, snaps)[c][k]))
+        <4> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices, IsRef(CmT(r, snaps)[c][k])
+                     PROVE  Known(shared', grp[r], KeyOf(CmT(r, snaps)[c][k]))
+          OBVIOUS
+        <4>0. shared \subseteq shared' /\ CmPubs(r) \subseteq shared'
+              /\ CmSnaps(r, snaps) \subseteq shared'
+          BY <1>2
+        <4>1. \A key : Known(shared, grp[r], key) => Known(shared', grp[r], key)
+          BY <4>0 DEF Known
+        <4>2. CASE c \in Overwritten /\ c \in snaps /\ k * B = CmBoundary(r)
+          <5>1. CmT(r, snaps)[c][k] = Ref(CmSnapKey(r, c))
+            BY <4>2, CommitCellOw
+          <5>2. KeyOf(CmT(r, snaps)[c][k]) = CmSnapKey(r, c)
+            BY <5>1, CellProps
+          <5>3. CASE Found(grp[r], CmSnapKey(r, c))
+            BY <4>1, <5>2, <5>3, FoundKnown
+          <5>4. CASE ~Found(grp[r], CmSnapKey(r, c))
+            <6>1. c \in CmNewSnaps(r, snaps)
+              BY <4>2, <5>4 DEF CmNewSnaps, CmG
+            <6>2. <<grp[r], CmSnapKey(r, c), CmSnapVal(r, c)>> \in shared'
+              BY <4>0, <6>1 DEF CmSnaps, CmG
             <6> QED
-              BY <2>2, <6>1, <6>2
-          <5>3. CASE b \in published
-            <6>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b /\ full(c2, k2)
-              BY <1>1a, <5>3
-            <6>2. c2 = c /\ k2 = k /\ k * B <= m
-              BY <4>2, <6>1 DEF PrivUnique
-            <6>3. ~(k * B > m)
-              BY <1>4, <6>2, Assumptions, MulNonNeg DEF Sizes, Indices
-            <6> QED
-              BY <1>3a, <4>3, <4>4, <5>1, <5>2, <5>3, <6>3
-          <5>4. CASE b \notin published
-            <6>1. bstate'[b] = bstate[b] /\ bgrp'[b] = g
-              BY <1>3a, <4>3, <5>2, <5>4
-            <6>2. k * B > m => bstate[b] = "private"
-              <7> SUFFICES ASSUME k * B > m PROVE bstate[b] = "private"
-                OBVIOUS
-              <7>1. k * B \in Nat /\ m \in Nat /\ n[r] \in Nat /\ k * B > n[r]
-                <8>1. k \in Nat /\ B \in Nat
-                  BY ONLY <4>1, Assumptions DEF Sizes, Indices
-                <8>2. k * B \in Nat
-                  BY ONLY <8>1, MulNonNeg
-                <8> QED
-                  BY <1>4, <8>2
-              <7> QED
-                BY <1>1, <4>2, <7>1 DEF ReqInv
-            <6> QED
-              BY <4>3, <4>4, <5>1, <6>1, <6>2
+              BY <5>2, <6>2 DEF Known
           <5> QED
             BY <5>3, <5>4
-        <4> QED
-          BY <4>5, <4>6
-      <3> QED
-        BY <2>2, <1>1, <3>1, <3>2, <3>3 DEF ReqInv
-    <2>3. CASE x # r
-      <3>1. phase'[x] = phase[x] /\ n'[x] = n[x] /\ grp'[x] = grp[x] /\ rec'[x] = rec[x]
-            /\ tab'[x] = tab[x] /\ live'[x] = live[x] /\ steps'[x] = steps[x] /\ Upper(x)' = Upper(x)
-        BY <2>3, <1>1, <1>3a DEF Upper
-      <3>2. \A b \in Blocks : Holds(x, b) =>
-              bstate'[b] = bstate[b] /\ bgrp'[b] = bgrp[b]
-        <4> SUFFICES ASSUME NEW b \in Blocks, Holds(x, b)
-                     PROVE  bstate'[b] = bstate[b] /\ bgrp'[b] = bgrp[b]
-          OBVIOUS
-        <4>1. phase[x] = "running"
-          BY DEF Holds, ReqInv, Empty, NoLive
-        <4>2. bstate[b] # "free"
-          <5>1. \A c \in Contexts : c \in Appended \/ c \in Overwritten
-            BY AppendedDisjointOverwritten
+        <4>3. CASE c \in Overwritten /\ ~(c \in snaps /\ k * B = CmBoundary(r))
+          <5>1. CmT(r, snaps)[c][k] = tab[r][c][k]
+            BY <4>3, CommitCellOw
+          <5>2. Found(grp[r], KeyOf(tab[r][c][k]))
+            BY <1>R, <5>1 DEF RInv, IsoI
           <5> QED
-            BY <4>1, <5>1 DEF Holds, ReqInv
-        <4>3. ~(bstate[b] = "private" /\ Holds(r, b))
-          BY <2>3 DEF PrivUnique
-        <4> QED
-          BY <4>2, <4>3, <1>6
-      <3>3. /\ \A c \in Contexts, k \in Indices : tab[x][c][k] # None =>
-                  tab[x][c][k] \in Blocks /\ Holds(x, tab[x][c][k])
-            /\ \A c \in Overwritten : live[x][c] # None =>
-                  live[x][c] \in Blocks /\ Holds(x, live[x][c])
-        <4>1. \A c \in Contexts, k \in Indices : tab[x][c][k] # None =>
-                tab[x][c][k] \in Blocks /\ Holds(x, tab[x][c][k])
-          BY DEF Holds, TypeInv
-        <4>2. \A c \in Overwritten : live[x][c] # None =>
-                live[x][c] \in Blocks /\ Holds(x, live[x][c])
-          BY DEF Holds, TypeInv, Overwritten
-        <4> QED
-          BY ONLY <4>1, <4>2
-      <3> QED
-        BY <2>3, <3>1, <3>2, <3>3 DEF ReqInv, Appended, Overwritten
-    <2> QED
-      BY <2>1, <2>2, <2>3
-  <1>12. StepInv'
-    <2> SUFFICES ASSUME NEW x \in Running'
-                 PROVE  /\ \A c \in Appended, k \in StepIndices(n'[x], Upper(x)') :
-                              tab'[x][c][k] # None /\ bstate'[tab'[x][c][k]] = "private"
-                        /\ \A i0, j \in 1 .. Len(steps'[x]) :
-                              (j < i0 /\ steps'[x][i0].fwd) => steps'[x][j].fwd
-                        /\ \A j \in 1 .. Len(steps'[x]) :
-                              /\ \A c \in Appended, k \in StepIndices(n'[x], n'[x] + SumBounds(SubSeq(steps'[x], 1, j))) :
-                                    steps'[x][j].blk[c][k] = tab'[x][c][k]
-                              /\ steps'[x][j].fwd =>
-                                    LET st == steps'[x][j]
-                                        prevN == IF j = 1 THEN n'[x] ELSE steps'[x][j - 1].m
-                                        prevRec == IF j = 1 THEN rec'[x] ELSE steps'[x][j - 1].out
-                                    IN
-                                    /\ st.base = prevN
-                                    /\ st.top = st.base + st.bound
-                                    /\ st.base < st.m /\ st.m <= st.top
-                                    /\ Len(st.inputs) = st.top
-                                    /\ Len(st.out) >= Len(prevRec)
-                                    /\ st.m < Len(st.out)
-                                    /\ Prefix(st.out, Len(prevRec)) = prevRec
-                                    /\ Prefix(st.out, st.m) = Prefix(st.inputs, st.m)
-                                    /\ \A p \in (Len(prevRec) + 1) .. Len(st.out) :
-                                           st.out[p] = NextToken(Prefix(st.out, p - 1))
-      BY DEF StepInv
-    <2>1. CASE x = r
-      <3>1. ~done /\ n'[r] = m /\ rec'[r] = r2 /\ steps'[r] = rest /\ tab'[r] = t /\ Upper(r)' = reserved
-        BY <1>1, <1>3a, <1>4, <2>1 DEF Running
-      <3>2. \A c \in Appended, k \in StepIndices(m, reserved) :
-              t[c][k] = tab[r][c][k] /\ t[c][k] # None /\ bstate'[t[c][k]] = "private"
-        <4> SUFFICES ASSUME NEW c \in Appended, NEW k \in StepIndices(m, reserved)
-                     PROVE  t[c][k] = tab[r][c][k] /\ t[c][k] # None /\ bstate'[t[c][k]] = "private"
-          OBVIOUS
-        <4>1. k \in Indices /\ (k - 1) * B < reserved /\ k * B > m
-              /\ k \in StepIndices(n[r], Upper(r))
-          <5>1. k \in Indices /\ (k - 1) * B < reserved /\ k * B > m
-            BY DEF StepIndices
-          <5>2. k \in StepIndices(n[r], Upper(r))
-            BY <1>4, StepIndicesMono
-          <5> QED
-            BY <5>1, <5>2
-        <4> DEFINE b == tab[r][c][k]
-        <4>2. b # None /\ b \in Blocks /\ bstate[b] = "private"
-          BY <1>1, <4>1 DEF StepInv, Appended
-        <4>3. ~unheld(c, k) /\ ~dropped(c, k) /\ ~full(c, k) /\ ~dup(c, k)
-          <5>1. (k - 1) * B \in Nat /\ k * B \in Nat /\ Window[c] \in Nat
-            BY <4>1, Assumptions, MulSub1 DEF Sizes, Indices, Appended
-          <5> QED
-            BY <1>4, <4>1, <5>1
-        <4>4. t[c][k] = b
-          BY <4>1, <4>3, AppendedDisjointOverwritten DEF t, Appended
-        <4>5. ~isSnap(b) /\ b \notin ownFreed /\ b \notin published
-          <5>1. ~isSnap(b)
-            BY <4>2, <1>5
-          <5>2. b \notin freed
-            <6> SUFFICES ASSUME b \in freed PROVE FALSE
-              OBVIOUS
-            <6>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b /\ (dropped(c2, k2) \/ dup(c2, k2))
-              BY <1>1a
-            <6>2. c2 = c /\ k2 = k
-              BY <4>1, <4>2, <6>1 DEF PrivUnique
-            <6> QED
-              BY <4>3, <6>1, <6>2
-          <5>3. b \notin published
-            <6> SUFFICES ASSUME b \in published PROVE FALSE
-              OBVIOUS
-            <6>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b /\ full(c2, k2)
-              BY <1>1a
-            <6>2. c2 = c /\ k2 = k
-              BY <4>1, <4>2, <6>1 DEF PrivUnique
-            <6> QED
-              BY <4>3, <6>1, <6>2
-          <5> QED
-            BY <3>1, <5>1, <5>2, <5>3
-        <4> QED
-          BY <1>3a, <4>2, <4>4, <4>5
-      <3>3. \A i0, j \in 1 .. Len(rest) : (j < i0 /\ rest[i0].fwd) => rest[j].fwd
-        <4> SUFFICES ASSUME NEW i0 \in 1 .. Len(rest), NEW j \in 1 .. Len(rest), j < i0, rest[i0].fwd
-                     PROVE  rest[j].fwd
-          OBVIOUS
-        <4>1. j + 1 \in 1 .. Len(steps[r]) /\ i0 + 1 \in 1 .. Len(steps[r]) /\ j + 1 < i0 + 1
-              /\ rest[i0] = steps[r][i0 + 1] /\ rest[j] = steps[r][j + 1]
-          BY <1>4
-        <4> QED
-          BY <1>1, <4>1 DEF StepInv
-      <3>4. \A j \in 1 .. Len(rest) :
-              /\ \A c \in Appended, k \in StepIndices(m, m + SumBounds(SubSeq(rest, 1, j))) :
-                    rest[j].blk[c][k] = t[c][k]
-              /\ rest[j].fwd =>
-                    LET st == rest[j]
-                        prevN == IF j = 1 THEN m ELSE rest[j - 1].m
-                        prevRec == IF j = 1 THEN r2 ELSE rest[j - 1].out
-                    IN
-                    /\ st.base = prevN
-                    /\ st.top = st.base + st.bound
-                    /\ st.base < st.m /\ st.m <= st.top
-                    /\ Len(st.inputs) = st.top
-                    /\ Len(st.out) >= Len(prevRec)
-                    /\ st.m < Len(st.out)
-                    /\ Prefix(st.out, Len(prevRec)) = prevRec
-                    /\ Prefix(st.out, st.m) = Prefix(st.inputs, st.m)
-                    /\ \A p \in (Len(prevRec) + 1) .. Len(st.out) :
-                           st.out[p] = NextToken(Prefix(st.out, p - 1))
-        <4> SUFFICES ASSUME NEW j \in 1 .. Len(rest)
-                     PROVE  /\ \A c \in Appended, k \in StepIndices(m, m + SumBounds(SubSeq(rest, 1, j))) :
-                                  rest[j].blk[c][k] = t[c][k]
-                            /\ rest[j].fwd =>
-                                  LET st == rest[j]
-                                      prevN == IF j = 1 THEN m ELSE rest[j - 1].m
-                                      prevRec == IF j = 1 THEN r2 ELSE rest[j - 1].out
-                                  IN
-                                  /\ st.base = prevN
-                                  /\ st.top = st.base + st.bound
-                                  /\ st.base < st.m /\ st.m <= st.top
-                                  /\ Len(st.inputs) = st.top
-                                  /\ Len(st.out) >= Len(prevRec)
-                                  /\ st.m < Len(st.out)
-                                  /\ Prefix(st.out, Len(prevRec)) = prevRec
-                                  /\ Prefix(st.out, st.m) = Prefix(st.inputs, st.m)
-                                  /\ \A p \in (Len(prevRec) + 1) .. Len(st.out) :
-                                         st.out[p] = NextToken(Prefix(st.out, p - 1))
-          OBVIOUS
-        <4>1. j + 1 \in 1 .. Len(steps[r]) /\ j + 1 # 1 /\ (j + 1) - 1 = j
-              /\ rest[j] = steps[r][j + 1]
-          BY <1>4
-        <4>2. \A c \in Appended, k \in StepIndices(m, m + SumBounds(SubSeq(rest, 1, j))) :
-                rest[j].blk[c][k] = t[c][k]
-          <5> SUFFICES ASSUME NEW c \in Appended,
-                              NEW k \in StepIndices(m, m + SumBounds(SubSeq(rest, 1, j)))
-                       PROVE  rest[j].blk[c][k] = t[c][k]
-            OBVIOUS
-          <5>1. j \in 0 .. Len(rest)
-            BY <1>4
-          <5>2. SumBounds(SubSeq(rest, 1, j)) \in Nat
-                /\ SumBounds(SubSeq(rest, 1, j)) <= SumBounds(rest)
-            BY <1>4, <5>1, SumBoundsPrefixLe
-          <5>3. SumBounds(SubSeq(steps[r], 1, j + 1)) = s.bound + SumBounds(SubSeq(rest, 1, j))
-            BY <1>1, <1>4, <5>1, SumBoundsTailPrefix
-          <5>4. k \in StepIndices(m, reserved)
-                /\ k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j + 1)))
-            <6>1. n[r] \in Nat /\ m \in Nat /\ reserved \in Nat /\ n[r] <= m /\ m <= m
-                  /\ m + SumBounds(SubSeq(rest, 1, j)) \in Nat
-                  /\ m + SumBounds(SubSeq(rest, 1, j)) <= reserved
-                  /\ n[r] + SumBounds(SubSeq(steps[r], 1, j + 1)) \in Nat
-                  /\ m + SumBounds(SubSeq(rest, 1, j)) <= n[r] + SumBounds(SubSeq(steps[r], 1, j + 1))
-              BY <1>4, <5>2, <5>3 DEF reserved
-            <6>2. k \in StepIndices(m, reserved)
-              BY <6>1, StepIndicesMono
-            <6>3. k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j + 1)))
-              BY <6>1, StepIndicesMono
-            <6> QED
-              BY ONLY <6>2, <6>3
-          <5>5. steps[r][j + 1].blk[c][k] = tab[r][c][k]
-            BY <1>1, <4>1, <5>4 DEF StepInv
-          <5> QED
-            BY <3>2, <4>1, <5>4, <5>5
-        <4>3. (IF j = 1 THEN m ELSE rest[j - 1].m) = steps[r][j].m
-              /\ (IF j = 1 THEN r2 ELSE rest[j - 1].out) = steps[r][j].out
-          <5>1. CASE j = 1
-            BY <1>4, <5>1
-          <5>2. CASE j # 1
-            <6>1. j - 1 \in 1 .. Len(rest) /\ (j - 1) + 1 = j /\ rest[j - 1] = steps[r][j]
-              BY <1>4, <5>2
-            <6> QED
-              BY <5>2, <6>1
-          <5> QED
-            BY <5>1, <5>2
-        <4> QED
-          BY <1>1, <4>1, <4>2, <4>3 DEF StepInv
-      <3> QED
-        BY <2>1, <3>1, <3>2, <3>3, <3>4
-    <2>2. CASE x # r
-      <3>1. x \in Running /\ n'[x] = n[x] /\ rec'[x] = rec[x] /\ tab'[x] = tab[x]
-            /\ steps'[x] = steps[x] /\ Upper(x)' = Upper(x)
-        BY <1>1, <1>3a, <2>2 DEF Running, Upper
-      <3>2. \A c \in Appended, k \in StepIndices(n[x], Upper(x)) :
-              tab[x][c][k] # None /\ bstate'[tab[x][c][k]] = "private"
-        <4> SUFFICES ASSUME NEW c \in Appended, NEW k \in StepIndices(n[x], Upper(x))
-                     PROVE  tab[x][c][k] # None /\ bstate'[tab[x][c][k]] = "private"
-          OBVIOUS
-        <4>1a. tab[x][c][k] # None /\ bstate[tab[x][c][k]] = "private"
-          BY <3>1 DEF StepInv
-        <4>1. tab[x][c][k] # None /\ tab[x][c][k] \in Blocks /\ bstate[tab[x][c][k]] = "private"
-              /\ Holds(x, tab[x][c][k])
-          BY <3>1, <4>1a DEF StepIndices, Holds, Appended, Running, TypeInv
-        <4>2. ~Holds(r, tab[x][c][k])
-          BY <2>2, <3>1, <4>1 DEF PrivUnique, Running
-        <4> QED
-          BY <1>6, <4>1, <4>2
-      <3> QED
-        BY <3>1, <3>2 DEF StepInv
-    <2> QED
-      BY <2>1, <2>2
-  <1>13. ContentInv'
-    <2> SUFFICES ASSUME NEW x \in Running'
-                 PROVE  /\ \A c \in Appended, i \in 1 .. DevN(x)' :
-                              tab'[x][c][BlockOf(i)] # None =>
-                                  bval'[tab'[x][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver', c, DevRec(x)', i)
-                        /\ \A c \in Overwritten :
-                              bval'[live'[x][c]][1] = StateAt(ver', c, DevRec(x)', DevN(x)')
-      BY DEF ContentInv
-    <2>1. CASE x = r
-      <3>1. ~done /\ n'[r] = m /\ rec'[r] = r2 /\ steps'[r] = rest /\ ver' = ver
-            /\ tab'[r] = t /\ live'[r] = live[r]
-            /\ DevN(r)' = DevN(r) /\ DevRec(r)' = DevRec(r)
-        BY <2>1, <1>1, <1>3a, <1>4 DEF Running
-      <3>2. \A c \in Appended, i \in 1 .. DevN(r) :
-              t[c][BlockOf(i)] # None =>
-                bval'[t[c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
-        <4> SUFFICES ASSUME NEW c \in Appended, NEW i \in 1 .. DevN(r), t[c][BlockOf(i)] # None
-                     PROVE  bval'[t[c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
-          OBVIOUS
-        <4> DEFINE k == BlockOf(i)
-                   j == SlotOf(i)
-        <4>1. i \in Nat /\ i >= 1 /\ i <= MaxLen
-          BY <1>4
-        <4>2. k \in Indices /\ j \in Slots /\ (k - 1) * B + j = i
-          BY <4>1, BlockSlotProps
-        <4>3. c \notin snaps /\ t[c][k] = newTab(c, k) /\ ~dropped(c, k) /\ ~unheld(c, k)
-          BY <4>2, AppendedDisjointOverwritten DEF t, Appended
-        <4>4. CASE dup(c, k)
-          <5> DEFINE b == TheBlock(g, pubKey(c, k))
-          <5>1. t[c][k] = b /\ Found(g, pubKey(c, k)) /\ k * B <= m
-            BY <4>3, <4>4
-          <5>2. b \in Blocks /\ bstate[b] = "shared" /\ bval[b] = KeyContent(pubKey(c, k))
-            BY <5>1, TheBlockProps
-          <5>3. bval'[b] = bval[b]
-            BY <5>2, <1>6
-          <5>4. k * B \in Nat /\ k * B <= Len(r2) /\ i \in 1 .. m
-            <6>1. k \in Nat /\ B \in Nat /\ m \in Nat /\ Len(r2) \in Nat /\ m < Len(r2)
-                  /\ (k - 1) * B + j <= k * B
-              BY ONLY <1>4, <4>2, Assumptions, LenProperties, MulSub1 DEF Sizes, Indices, Slots
-            <6>2. k * B \in Nat
-              BY ONLY <6>1, MulNonNeg
-            <6> QED
-              BY ONLY <4>1, <4>2, <5>1, <6>1, <6>2
-          <5>5. KeyContent(pubKey(c, k))[j] = PosContent(ver, c, r2, i)
-            BY <1>4, <4>2, <5>4, BlockKeyContent
-          <5>6. PosContent(ver, c, r2, i) = PosContent(ver, c, DevRec(r), i)
-            BY <1>4, <5>4 DEF PosContent
-          <5> QED
-            BY <5>1, <5>2, <5>3, <5>5, <5>6
-        <4>5. CASE ~dup(c, k)
-          <5> DEFINE b == tab[r][c][k]
-          <5>1. t[c][k] = b /\ b # None /\ b \in Blocks /\ bstate[b] # "free"
-            BY <4>3, <4>5, <4>2, <1>1 DEF ReqInv, Appended
-          <5>2. ~isSnap(b) /\ b \notin ownFreed
-            <6>1. ~isSnap(b)
-              BY <5>1, <1>5
-            <6>2. b \notin freed
-              <7> SUFFICES ASSUME b \in freed PROVE FALSE
-                OBVIOUS
-              <7>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b /\ (dropped(c2, k2) \/ dup(c2, k2))
-                BY <1>1a
-              <7>2. bstate[b] = "private" /\ c2 = c /\ k2 = k
-                BY <4>2, <5>1, <7>1 DEF PrivUnique
+            BY <4>1, <5>1, <5>2, FoundKnown
+        <4>4. CASE c \in Appended
+          <5>1. CmT(r, snaps)[c][k] = CmNewTab(r, c, k)
+            BY <4>4, CommitCell
+          <5>2. CASE CmFull(r, c, k) /\ CmNewTab(r, c, k) = Ref(CmPubKey(r, c, k))
+            <6>1. KeyOf(CmT(r, snaps)[c][k]) = CmPubKey(r, c, k)
+              BY <5>1, <5>2, CellProps
+            <6>2. CASE CmDup(r, c, k)
+              <7>1. Found(grp[r], CmPubKey(r, c, k))
+                BY <6>2 DEF CmDup, CmG
               <7> QED
-                BY <4>3, <4>5, <7>1, <7>2
+                BY <4>1, <6>1, <7>1, FoundKnown
+            <6>3. CASE ~CmDup(r, c, k)
+              <7>1. <<CmG(r), CmPubKey(r, c, k), pval[r][c][k]>> \in CmPubs(r)
+                BY <4>4, <5>2, <6>3, PubEntry
+              <7> QED
+                BY <4>0, <6>1, <7>1 DEF Known, CmG
             <6> QED
-              BY <3>1, <6>1, <6>2
-          <5>3. ~clear(b, j)
-            <6> SUFFICES ASSUME clear(b, j) PROVE FALSE
-              OBVIOUS
-            <6>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b /\ (k2 - 1) * B + j > written
-              OBVIOUS
-            <6>2. bstate[b] = "private"
-              BY <4>2, <5>1, <1>5
-            <6>3. c2 = c /\ k2 = k
-              BY <4>2, <5>1, <6>1, <6>2 DEF PrivUnique
-            <6>4. i > written /\ DevN(r) \in Nat /\ i <= DevN(r) /\ DevN(r) <= written /\ written \in Nat
-              BY <1>4, <4>1, <4>2, <6>1, <6>3
+              BY <6>2, <6>3
+          <5>3. CASE IsRef(tab[r][c][k]) /\ CmNewTab(r, c, k) = tab[r][c][k]
+            <6>1. Found(grp[r], KeyOf(tab[r][c][k]))
+              BY <1>R, <5>3 DEF RInv, IsoI
             <6> QED
-              BY ONLY <4>1, <6>4
-          <5>4. bval'[b][j] = bval[b][j]
-            BY <1>3a, <4>2, <5>1, <5>2, <5>3
+              BY <4>1, <5>1, <5>3, <6>1, FoundKnown
           <5> QED
-            BY <1>1, <5>1, <5>4 DEF ContentInv
+            BY <4>4, <5>1, <5>2, <5>3, NewTabCases
         <4> QED
-          BY <4>4, <4>5
-      <3>3. \A c \in Overwritten : bval'[live[r][c]][1] = StateAt(ver, c, DevRec(r), DevN(r))
-        <4> SUFFICES ASSUME NEW c \in Overwritten
-                     PROVE  bval'[live[r][c]][1] = StateAt(ver, c, DevRec(r), DevN(r))
-          OBVIOUS
-        <4> DEFINE b == live[r][c]
-        <4>1. b \in Blocks /\ bstate[b] = "private" /\ 1 \in Slots
-          BY <1>1 DEF ReqInv, Slots
-        <4>2. ~isSnap(b) /\ b \notin ownFreed /\ ~clear(b, 1)
-          <5>1. ~isSnap(b)
-            BY <4>1, <1>5
-          <5>2. b \notin freed
-            <6> SUFFICES ASSUME b \in freed PROVE FALSE
-              OBVIOUS
-            <6>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b
-              BY <1>1a
-            <6> QED
-              BY <4>1, <6>1 DEF PrivUnique, Appended
-          <5>3. ~clear(b, 1)
-            <6> SUFFICES ASSUME clear(b, 1) PROVE FALSE
-              OBVIOUS
-            <6>1. PICK c2 \in Appended, k2 \in Indices : tab[r][c2][k2] = b
-              OBVIOUS
-            <6> QED
-              BY <4>1, <6>1 DEF PrivUnique, Appended
-          <5> QED
-            BY <3>1, <5>1, <5>2, <5>3
-        <4>3. bval'[b][1] = bval[b][1]
-          BY <1>3a, <4>1, <4>2
-        <4> QED
-          BY <1>1, <4>3 DEF ContentInv
+          BY <4>2, <4>3, <4>4, AppendedDisjointOverwritten
       <3> QED
-        BY <2>1, <3>1, <3>2, <3>3
-    <2>2. CASE x # r
-      <3>1. x \in Running /\ x \in Requests /\ ver' = ver
-            /\ n'[x] = n[x] /\ rec'[x] = rec[x] /\ tab'[x] = tab[x] /\ live'[x] = live[x]
-            /\ steps'[x] = steps[x] /\ DevN(x)' = DevN(x) /\ DevRec(x)' = DevRec(x)
-            /\ DevN(x) \in 0 .. MaxLen
-        BY <2>2, <1>1, <1>3a, RanStepBounds DEF Running, DevN, DevRec, LastRan, Ran
-      <3>2. \A b \in Blocks : Holds(x, b) => bval'[b] = bval[b]
-        <4> SUFFICES ASSUME NEW b \in Blocks, Holds(x, b) PROVE bval'[b] = bval[b]
+        BY <2>0, <3>1, <3>2 DEF IsoI, Found, Lookup, Known
+    <2>4. StepI(r)'
+      <3>0. \A j \in 1 .. Len(CmRest(r)) :
+              /\ j + 1 \in 1 .. Len(steps[r]) /\ CmRest(r)[j] = steps[r][j + 1]
+        BY <1>3 DEF CmHeadFacts
+      <3>1. \A i, j \in 1 .. Len(steps'[r]) : (j < i /\ steps'[r][i].fwd) => steps'[r][j].fwd
+        <4> SUFFICES ASSUME NEW i \in 1 .. Len(CmRest(r)), NEW j \in 1 .. Len(CmRest(r)),
+                            j < i, CmRest(r)[i].fwd
+                     PROVE  CmRest(r)[j].fwd
+          BY <2>0
+        <4>1. /\ i + 1 \in 1 .. Len(steps[r]) /\ j + 1 \in 1 .. Len(steps[r])
+              /\ j + 1 < i + 1 /\ steps[r][i + 1].fwd
+          BY <3>0
+        <4> QED
+          BY <1>5, <3>0, <4>1 DEF RunI, StepI
+      <3>2. \A j \in 1 .. Len(steps'[r]) : steps'[r][j].fwd => steps'[r][j].placed
+        BY <2>0, <1>5, <3>0 DEF RunI, StepI
+      <3>3. \A j \in 1 .. Len(steps'[r]) :
+              steps'[r][j].fwd =>
+                  LET t == steps'[r][j]
+                      prevN == IF j = 1 THEN n'[r] ELSE steps'[r][j - 1].m
+                      prevRec == IF j = 1 THEN rec'[r] ELSE steps'[r][j - 1].out
+                  IN
+                  /\ t.base = prevN
+                  /\ t.top = t.base + t.bound
+                  /\ t.base < t.m /\ t.m <= t.top
+                  /\ Len(t.inputs) = t.top
+                  /\ Len(t.out) >= Len(prevRec)
+                  /\ t.m < Len(t.out)
+                  /\ Prefix(t.out, Len(prevRec)) = prevRec
+                  /\ Prefix(t.out, t.m) = Prefix(t.inputs, t.m)
+                  /\ \A p \in (Len(prevRec) + 1) .. Len(t.out) :
+                         t.out[p] = NextToken(Prefix(t.out, p - 1))
+        <4> SUFFICES ASSUME NEW j \in 1 .. Len(steps'[r]), steps'[r][j].fwd
+                     PROVE  LET t == steps'[r][j]
+                                prevN == IF j = 1 THEN n'[r] ELSE steps'[r][j - 1].m
+                                prevRec == IF j = 1 THEN rec'[r] ELSE steps'[r][j - 1].out
+                            IN
+                            /\ t.base = prevN
+                            /\ t.top = t.base + t.bound
+                            /\ t.base < t.m /\ t.m <= t.top
+                            /\ Len(t.inputs) = t.top
+                            /\ Len(t.out) >= Len(prevRec)
+                            /\ t.m < Len(t.out)
+                            /\ Prefix(t.out, Len(prevRec)) = prevRec
+                            /\ Prefix(t.out, t.m) = Prefix(t.inputs, t.m)
+                            /\ \A p \in (Len(prevRec) + 1) .. Len(t.out) :
+                                   t.out[p] = NextToken(Prefix(t.out, p - 1))
           OBVIOUS
-        <4>1. bstate[b] # "free"
-          <5>1. \A c \in Contexts : c \in Appended \/ c \in Overwritten
-            BY AppendedDisjointOverwritten
+        <4>1. /\ j \in 1 .. Len(CmRest(r)) /\ steps'[r][j] = steps[r][j + 1]
+              /\ j + 1 \in 1 .. Len(steps[r]) /\ steps[r][j + 1].fwd
+              /\ j + 1 # 1 /\ (j + 1) - 1 = j
+          BY <2>0, <3>0
+        <4>2. /\ (IF j = 1 THEN n'[r] ELSE steps'[r][j - 1].m) = steps[r][j].m
+              /\ (IF j = 1 THEN rec'[r] ELSE steps'[r][j - 1].out) = steps[r][j].out
+          <5>1. CASE j = 1
+            BY <1>3, <2>0, <5>1 DEF CmHeadFacts, CmM, CmR2
+          <5>2. CASE j # 1
+            <6>0. Len(CmRest(r)) \in Nat
+              BY <1>3 DEF CmHeadFacts
+            <6>1. j - 1 \in 1 .. Len(CmRest(r)) /\ (j - 1) + 1 = j
+              BY <4>1, <5>2, <6>0
+            <6> QED
+              BY <2>0, <3>0, <5>2, <6>1
           <5> QED
-            BY <3>1, <5>1 DEF Running, Holds, ReqInv
-        <4>2. ~(bstate[b] = "private" /\ Holds(r, b))
-          BY <2>2, <3>1 DEF PrivUnique
+            BY <5>1, <5>2
+        <4>3. LET s == steps[r][j + 1] IN
+              /\ s.base = steps[r][j].m
+              /\ s.top = s.base + s.bound
+              /\ s.base < s.m /\ s.m <= s.top
+              /\ Len(s.inputs) = s.top
+              /\ Len(s.out) >= Len(steps[r][j].out)
+              /\ s.m < Len(s.out)
+              /\ Prefix(s.out, Len(steps[r][j].out)) = steps[r][j].out
+              /\ Prefix(s.out, s.m) = Prefix(s.inputs, s.m)
+              /\ \A p \in (Len(steps[r][j].out) + 1) .. Len(s.out) :
+                     s.out[p] = NextToken(Prefix(s.out, p - 1))
+          BY <1>5, <4>1 DEF RunI, StepI
         <4> QED
-          BY <4>1, <4>2, <1>6
-      <3>3. \A c \in Appended, i \in 1 .. DevN(x) :
-              tab[x][c][BlockOf(i)] # None => bval'[tab[x][c][BlockOf(i)]] = bval[tab[x][c][BlockOf(i)]]
-        <4> SUFFICES ASSUME NEW c \in Appended, NEW i \in 1 .. DevN(x), tab[x][c][BlockOf(i)] # None
-                     PROVE  bval'[tab[x][c][BlockOf(i)]] = bval[tab[x][c][BlockOf(i)]]
-          OBVIOUS
-        <4>0. i \in Nat /\ i >= 1 /\ i <= MaxLen
-          BY ONLY <3>1, Assumptions DEF Sizes
-        <4>1. BlockOf(i) \in Indices
-          BY ONLY <4>0, BlockSlotProps
-        <4>2. tab[x][c][BlockOf(i)] \in Blocks /\ Holds(x, tab[x][c][BlockOf(i)])
-          BY <3>1, <4>1 DEF Holds, Appended
-        <4> QED
-          BY <3>2, <4>2
-      <3>4. \A c \in Overwritten : bval'[live[x][c]] = bval[live[x][c]]
-        <4> SUFFICES ASSUME NEW c \in Overwritten PROVE bval'[live[x][c]] = bval[live[x][c]]
-          OBVIOUS
-        <4>1. live[x][c] \in Blocks /\ Holds(x, live[x][c])
-          BY <3>1 DEF ReqInv, Running, Holds, Overwritten
-        <4> QED
-          BY <3>2, <4>1
+          BY <4>1, <4>2, <4>3
       <3> QED
-        BY <2>2, <3>1, <3>3, <3>4 DEF ContentInv
-    <2> QED
-      BY <2>1, <2>2
-  <1>14. RetainedInv'
-    <2> SUFFICES ASSUME NEW x \in Running', NEW c \in Appended, NEW i \in 1 .. n'[x], Reads(x, c, i)'
-                 PROVE  tab'[x][c][BlockOf(i)] # None
-      BY DEF RetainedInv
-    <2>1. CASE x = r
+        BY <3>1, <3>2, <3>3 DEF StepI
+    <2>5. ResI(r)'
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in StepIndices(n'[r], UpperC(r, c)')
+                   PROVE  tab'[r][c][k] = Own
+        BY DEF ResI
+      <3>1. c \in Contexts
+        BY DEF Appended
+      <3>2. /\ CmResv(r, c) \in Nat /\ CmM(r) <= CmResv(r, c) /\ CmResv(r, c) <= UpperC(r, c)
+            /\ UpperC(r, c) \in Nat
+        BY <1>1, <3>1, CommitResv
+      <3>3. k \in StepIndices(CmM(r), CmResv(r, c))
+        BY <2>0, <2>1, <3>1
+      <3>4. k \in StepIndices(n[r], UpperC(r, c))
+        <4>1. n[r] \in Nat /\ CmM(r) \in Nat /\ n[r] <= CmM(r)
+          BY <1>3 DEF CmHeadFacts
+        <4> QED
+          BY <3>2, <3>3, <4>1, StepIndicesMono
+      <3>5. tab[r][c][k] = Own
+        BY <1>5, <3>4 DEF RunI, ResI
+      <3>6. /\ k \in Indices /\ k \in Nat /\ (k - 1) * B < CmResv(r, c) /\ k * B > CmM(r)
+        BY <3>3 DEF StepIndices, Indices
+      <3>7. ~CmPassed(r, c, k)
+        <4>1. CmM(r) \in Nat /\ Window[c] \in Nat
+          BY <1>3, <3>1 DEF CmHeadFacts
+        <4>2. CmPassed(r, c, k) <=> (Window[c] > 0 /\ k * B <= CmM(r) - Window[c])
+          BY <3>1, <4>1, CmPassedEq
+        <4>3. B \in Nat /\ k * B \in Int
+          BY <3>6
+        <4> QED
+          BY <3>6, <4>1, <4>2, <4>3
+      <3>8. ~CmDropped(r, c, k) /\ ~CmUnheld(r, c, k) /\ ~CmFull(r, c, k)
+        <4>1. ~IsRef(Own)
+          BY CellProps
+        <4>2. (k - 1) * B \in Int /\ CmResv(r, c) \in Int /\ k * B \in Int /\ CmM(r) \in Int
+          BY <3>2, <3>6, <1>3 DEF CmHeadFacts
+        <4> QED
+          BY <1>4, <3>5, <3>6, <3>7, <4>1, <4>2 DEF CmDropped, CmUnheld, CmFull
+      <3>9. CmNewTab(r, c, k) = Own
+        BY <3>5, <3>8, NewTabCases
+      <3> QED
+        BY <2>0, <3>6, <3>9, CommitCell
+    <2>6. OwnBI(r)'
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
+                   PROVE  (k - 1) * B < UpperC(r, c)'
+        BY DEF OwnBI
+      <3>1. c \in Contexts
+        BY DEF Appended
+      <3>2. CmNewTab(r, c, k) = Own
+        BY <2>0, CommitCell
+      <3>3. ~CmDropped(r, c, k) /\ tab[r][c][k] = Own
+        BY <3>2, NewTabCases
+      <3>4. ~((k - 1) * B >= CmResv(r, c))
+        BY <3>3 DEF CmDropped
+      <3>5. CmResv(r, c) \in Nat /\ (k - 1) * B \in Int
+        <4>1. k \in Nat
+          BY DEF Indices
+        <4> QED
+          BY <1>1, <3>1, <4>1, CommitResv
+      <3> QED
+        BY <2>1, <3>1, <3>4, <3>5
+    <2>7. RefI(r)'
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, IsRef(tab'[r][c][k])
+                   PROVE  /\ k * B <= n'[r]
+                          /\ KeyOf(tab'[r][c][k]) = BlockKey(ver', c, rec'[r], k)
+        BY DEF RefI
+      <3>1. tab'[r][c][k] = CmNewTab(r, c, k)
+        BY <2>0, CommitCell
+      <3>2. CASE CmFull(r, c, k) /\ CmNewTab(r, c, k) = Ref(CmPubKey(r, c, k))
+        <4>1. k * B <= CmM(r)
+          BY <1>4, <3>2 DEF CmFull
+        <4>2. KeyOf(Ref(CmPubKey(r, c, k))) = CmPubKey(r, c, k)
+          BY CellProps
+        <4> QED
+          BY <2>0, <3>1, <3>2, <4>1, <4>2 DEF CmPubKey
+      <3>3. CASE IsRef(tab[r][c][k]) /\ CmNewTab(r, c, k) = tab[r][c][k]
+        <4>1. k * B <= n[r] /\ KeyOf(tab[r][c][k]) = BlockKey(ver, c, rec[r], k)
+          BY <1>5, <3>3 DEF RunI, RefI
+        <4>2. /\ c \in Contexts /\ k \in Nat /\ k >= 1 /\ B \in Nat
+              /\ After[c] \in Nat /\ After[c] <= 1
+          BY AfterProps DEF Appended, Indices
+        <4>3. /\ rec[r] \in Seq(Vocab) /\ CmR2(r) \in Seq(Vocab)
+              /\ k * B + After[c] <= Len(rec[r])
+              /\ Len(rec[r]) <= Len(CmR2(r)) /\ Prefix(CmR2(r), Len(rec[r])) = rec[r]
+              /\ n[r] < CmM(r)
+          BY <1>3, <4>1, <4>2 DEF CmHeadFacts
+        <4>4. BlockKey(ver, c, rec[r], k) = BlockKey(ver, c, CmR2(r), k)
+          BY <4>2, <4>3, BlockKeyExtend
+        <4>5. k * B \in Int /\ n[r] \in Int /\ CmM(r) \in Int
+          BY <1>3, <4>2 DEF CmHeadFacts
+        <4> QED
+          BY <2>0, <3>1, <3>3, <4>1, <4>3, <4>4, <4>5
+      <3> QED
+        BY <3>1, <3>2, <3>3, NewTabCases
+    <2>8. OwnI(r)'
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW i \in 1 .. DevN(r)',
+                          tab'[r][c][BlockOf(i)] = Own
+                   PROVE  pval'[r][c][BlockOf(i)][SlotOf(i)] = PosContent(ver', c, DevRec(r)', i)
+        BY DEF OwnI
+      <3>1. i \in 1 .. DevN(r) /\ i \in Nat /\ i >= 1 /\ i <= MaxLen
+        BY <1>3, <2>1 DEF CmHeadFacts
       <3> DEFINE k == BlockOf(i)
-      <3>1. ~done /\ n'[r] = m /\ i \in 1 .. m /\ i <= MaxLen /\ i >= 1 /\ i \in Nat /\ tab'[r] = t
-        BY <2>1, <1>1, <1>3a, <1>4 DEF Running
-      <3>2. k \in Indices /\ (k - 1) * B < i /\ i <= k * B
-        BY <3>1, BlockSlotProps
-      <3>3. tab[r][c][k] # None
+                 j == SlotOf(i)
+      <3>2. k \in Indices /\ j \in Slots /\ (k - 1) * B + j = i
+        <4>1. MaxAhead \in Nat
+          BY MaxAheadProps
+        <4>2. i <= MaxLen + MaxAhead
+          BY <1>3, <3>1, <4>1 DEF CmHeadFacts
+        <4> QED
+          BY <3>1, <4>2, BlockSlotProps
+      <3>3. CmNewTab(r, c, k) = Own /\ CmT(r, snaps)[c][k] = Own
+        BY <2>0, <3>2, CommitCell
+      <3>4. tab[r][c][k] = Own
+        BY <3>3, NewTabCases
+      <3>5. CmPval(r, snaps)[c][k][j]
+              = IF CmClear(r, c, k, j) THEN Nothing ELSE pval[r][c][k][j]
+        BY <3>2, <3>3 DEF CmPval, Appended
+      <3>6. ~CmClear(r, c, k, j)
+        <4>1. c \in Contexts
+          BY DEF Appended
+        <4>2. CmWritten(r, c) \in Nat /\ DevN(r) <= CmWritten(r, c)
+          BY <1>1, <4>1, CommitWritten
+        <4>3. DevN(r) \in Nat /\ i \in Nat /\ i <= DevN(r)
+          BY <1>3, <3>1 DEF CmHeadFacts
+        <4> QED
+          BY <3>2, <4>2, <4>3 DEF CmClear
+      <3>7. pval[r][c][k][j] = PosContent(ver, c, DevRec(r), i)
+        BY <1>5, <3>1, <3>4 DEF RunI, OwnI
+      <3> QED
+        BY <2>0, <2>1, <3>5, <3>6, <3>7
+    <2>9. LiveI(r)'
+      BY <1>5, <2>0, <2>1 DEF RunI, LiveI
+    <2>10. RetI(r)'
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW i \in 1 .. n'[r], Reads(r, c, i)'
+                   PROVE  tab'[r][c][BlockOf(i)] # None
+        BY DEF RetI
+      <3>1. /\ c \in Contexts /\ Window[c] \in Nat
+            /\ i \in 1 .. CmM(r) /\ i \in Nat /\ i >= 1 /\ i <= MaxLen
+            /\ (Window[c] = 0 \/ i > CmM(r) - Window[c])
+        BY <1>3, <2>0 DEF Reads, Appended, CmHeadFacts
+      <3> DEFINE k == BlockOf(i)
+      <3>2. k \in Indices /\ k \in Nat /\ (k - 1) * B < i /\ i <= k * B
+        <4>1. MaxAhead \in Nat
+          BY MaxAheadProps
+        <4>2. i <= MaxLen + MaxAhead
+          BY <1>3, <3>1, <4>1 DEF CmHeadFacts
+        <4> QED
+          BY <3>1, <4>2, BlockSlotProps DEF Indices
+      <3>3. /\ CmResv(r, c) \in Nat /\ CmM(r) <= CmResv(r, c) /\ CmResv(r, c) <= UpperC(r, c)
+            /\ UpperC(r, c) \in Nat
+        BY <1>1, <3>1, CommitResv
+      <3>4. tab[r][c][k] # None
         <4>1. CASE i <= n[r]
           <5>1. Reads(r, c, i)
-            <6>0. \A c0 \in Appended : Window[c0] \in Nat
-              BY ONLY Assumptions DEF Sizes, Appended
-            <6>1. m \in Nat /\ n[r] \in Nat /\ Window[c] \in Nat /\ i \in Nat
-              BY <1>4, <3>1, <6>0
+            <6>1. n[r] \in Nat /\ n[r] < CmM(r) /\ CmM(r) \in Nat
+              BY <1>3 DEF CmHeadFacts
             <6> QED
-              BY <2>1, <1>4, <3>1, <4>1, <6>1 DEF Reads
+              BY <3>1, <4>1, <6>1 DEF Reads
+          <5>2. i \in 1 .. n[r]
+            BY <3>1, <4>1
           <5> QED
-            BY <1>1, <1>4, <4>1, <5>1 DEF RetainedInv
+            BY <1>5, <5>1, <5>2 DEF RunI, RetI
         <4>2. CASE ~(i <= n[r])
-          <5>1. i \in (n[r] + 1) .. Upper(r) /\ Upper(r) \in 0 .. MaxLen
-            BY <1>4, <3>1, <4>2
-          <5>2. k \in StepIndices(n[r], Upper(r))
-            BY <5>1, StepIndicesMem
+          <5>1. n[r] \in Nat /\ B \in Nat /\ (k - 1) * B \in Int /\ k * B \in Int
+                /\ CmM(r) \in Nat /\ i <= CmM(r)
+            BY <1>3, <3>1, <3>2 DEF CmHeadFacts
+          <5>2. (k - 1) * B < UpperC(r, c) /\ k * B > n[r]
+            <6>1. i \in Nat /\ n[r] < i /\ i <= k * B /\ (k - 1) * B < i
+              BY <3>1, <3>2, <4>2, <5>1
+            <6>2. i <= UpperC(r, c) /\ UpperC(r, c) \in Nat
+              BY <3>3, <5>1, <6>1
+            <6> QED
+              BY ONLY <5>1, <6>1, <6>2
+          <5>3. k \in StepIndices(n[r], UpperC(r, c))
+            BY <3>2, <5>2 DEF StepIndices
+          <5>4. tab[r][c][k] = Own
+            BY <1>5, <5>3 DEF RunI, ResI
           <5> QED
-            BY <1>1, <5>2 DEF StepInv
+            BY <5>4, CellProps
         <4> QED
           BY <4>1, <4>2
-      <3>4. ~unheld(c, k) /\ ~dropped(c, k)
-        <4>0. \A c0 \in Appended : Window[c0] \in Nat
-          BY ONLY Assumptions DEF Sizes, Appended
-        <4>0a. k \in Nat /\ k >= 1 /\ B \in Nat
-          BY ONLY <3>2, Assumptions DEF Sizes, Indices
-        <4>0b. (k - 1) * B \in Nat /\ k * B \in Nat
-          BY ONLY <4>0a, MulSub1
-        <4>1. Window[c] > 0 => k * B > m - Window[c]
-          BY <2>1, <1>4, <3>1, <3>2, <4>0, <4>0b DEF Reads
-        <4>2. (k - 1) * B < reserved
-          BY ONLY <1>4, <3>1, <3>2, <4>0b
-        <4> QED
-          BY <1>1, <1>4, <4>0, <4>0b, <4>1, <4>2, Assumptions DEF Design
-      <3>5. t[c][k] = IF dup(c, k) THEN TheBlock(g, pubKey(c, k)) ELSE tab[r][c][k]
-        BY <3>2, <3>4, AppendedDisjointOverwritten DEF t, Appended
-      <3>6. CASE dup(c, k)
-        <4>1. TheBlock(g, pubKey(c, k)) \in Blocks
-          BY <3>6, TheBlockProps
-        <4> QED
-          BY <2>1, <3>1, <3>5, <3>6, <4>1
-      <3>7. CASE ~dup(c, k)
-        BY <2>1, <3>1, <3>3, <3>5, <3>7
-      <3> QED
-        BY <3>6, <3>7
-    <2>2. CASE x # r
-      <3>1. x \in Running /\ n'[x] = n[x] /\ tab'[x] = tab[x]
-        BY <2>2, <1>1, <1>3a DEF Running
-      <3> QED
-        BY <2>2, <3>1 DEF RetainedInv, Reads
-    <2> QED
-      BY <2>1, <2>2
-  <1>15. PrivUnique'
-    <2>1. \A b \in Blocks : bstate'[b] = "private" =>
-            /\ bstate[b] = "private"
-            /\ ~isSnap(b) /\ b \notin ownFreed /\ b \notin published
-      BY <1>3a, <1>5
-    <2>2. \A x \in Requests : x # r => \A b \in Blocks : Holds(x, b)' <=> Holds(x, b)
-      BY <1>3a DEF Holds
-    <2>3. \A b \in Blocks : (bstate'[b] = "private" /\ Holds(r, b)') => Holds(r, b)
-      <3> SUFFICES ASSUME NEW b \in Blocks, bstate'[b] = "private", Holds(r, b)'
-                   PROVE  Holds(r, b)
-        OBVIOUS
-      <3>1. ~done
-        BY <1>3a DEF Holds, Empty, NoLive
-      <3>2. CASE \E c \in Contexts, k \in Indices : t[c][k] = b
-        <4>1. PICK c \in Contexts, k \in Indices : t[c][k] = b
+      <3>5. ~CmPassed(r, c, k)
+        <4>1. CmM(r) \in Nat
+          BY <1>3 DEF CmHeadFacts
+        <4>2. CmPassed(r, c, k) <=> (Window[c] > 0 /\ k * B <= CmM(r) - Window[c])
+          BY <3>1, <4>1, CmPassedEq
+        <4>3. B \in Nat /\ k * B \in Int
           BY <3>2
-        <4>2. ~(c \in snaps /\ k * B = boundary)
-          <5> SUFFICES ASSUME c \in snaps /\ k * B = boundary PROVE FALSE
-            OBVIOUS
-          <5>1. CASE c \in newSnaps
-            BY <4>1, <5>1, <1>8 DEF t
-          <5>2. CASE c \notin newSnaps
-            <6>1. Found(g, SnapKey(ver, c, s.inputs, boundary))
-              BY <5>2
-            <6>2. b = TheBlock(g, SnapKey(ver, c, s.inputs, boundary))
-              BY <4>1, <5>2 DEF t
-            <6>3. bstate[b] = "shared"
-              BY <6>1, <6>2, TheBlockProps
-            <6> QED
-              BY <6>3, <2>1
-          <5> QED
-            BY <5>1, <5>2
-        <4>3. CASE c \in Appended
-          <5>1. t[c][k] = newTab(c, k)
-            BY <4>2, <4>3 DEF t
-          <5>2. ~dropped(c, k) /\ ~unheld(c, k)
-            BY <4>1, <5>1
-          <5>3. ~dup(c, k)
-            <6> SUFFICES ASSUME dup(c, k) PROVE FALSE
-              OBVIOUS
-            <6>1. b = TheBlock(g, pubKey(c, k)) /\ Found(g, pubKey(c, k))
-              BY <4>1, <5>1, <5>2
-            <6>2. bstate[b] = "shared"
-              BY <6>1, TheBlockProps
-            <6> QED
-              BY <6>2, <2>1
-          <5>4. tab[r][c][k] = b
-            BY <4>1, <5>1, <5>2, <5>3
-          <5> QED
-            BY <5>4 DEF Holds
-        <4>4. CASE c \notin Appended
-          <5>1. tab[r][c][k] = b
-            BY <4>1, <4>2, <4>4 DEF t
-          <5> QED
-            BY <5>1 DEF Holds
         <4> QED
-          BY <4>3, <4>4
-      <3>3. CASE \E c \in Contexts : live'[r][c] = b
-        BY <3>1, <3>3, <1>3a DEF Holds
+          BY <3>1, <3>2, <4>1, <4>2, <4>3
+      <3>6. ~CmDropped(r, c, k) /\ ~CmUnheld(r, c, k)
+        <4>1. (k - 1) * B \in Int /\ CmM(r) \in Nat /\ i <= CmM(r)
+          BY <1>3, <3>1, <3>2 DEF CmHeadFacts
+        <4>2. (k - 1) * B < CmResv(r, c)
+          BY <3>1, <3>2, <3>3, <4>1
+        <4>3. ~((k - 1) * B >= CmResv(r, c))
+          BY <3>3, <4>1, <4>2
+        <4> QED
+          BY <3>5, <4>3 DEF CmDropped, CmUnheld
+      <3>7. CmNewTab(r, c, k) # None
+        BY <3>4, <3>6, NewTabCases
       <3> QED
-        BY <3>1, <3>2, <3>3, <1>3a DEF Holds
-    <2>4. \A b \in Blocks : bstate'[b] = "private" =>
-            \A r1, r2 \in Requests : Holds(r1, b)' /\ Holds(r2, b)' => r1 = r2
-      BY <2>1, <2>2, <2>3 DEF PrivUnique
-    <2>5. \A x \in Requests :
-            /\ \A c1, c2 \in Appended, k1, k2 \in Indices :
-                  tab'[x][c1][k1] # None /\ tab'[x][c1][k1] = tab'[x][c2][k2]
-                      /\ bstate'[tab'[x][c1][k1]] = "private"
-                      => c1 = c2 /\ k1 = k2
-            /\ \A c1, c2 \in Overwritten :
-                  live'[x][c1] # None /\ live'[x][c1] = live'[x][c2] => c1 = c2
-            /\ \A c1 \in Overwritten, c2 \in Contexts, k0 \in Indices :
-                  live'[x][c1] # None => live'[x][c1] # tab'[x][c2][k0]
-      <3> SUFFICES ASSUME NEW x \in Requests
-                   PROVE  /\ \A c1, c2 \in Appended, k1, k2 \in Indices :
-                                tab'[x][c1][k1] # None /\ tab'[x][c1][k1] = tab'[x][c2][k2]
-                                    /\ bstate'[tab'[x][c1][k1]] = "private"
-                                    => c1 = c2 /\ k1 = k2
-                          /\ \A c1, c2 \in Overwritten :
-                                live'[x][c1] # None /\ live'[x][c1] = live'[x][c2] => c1 = c2
-                          /\ \A c1 \in Overwritten, c2 \in Contexts, k0 \in Indices :
-                                live'[x][c1] # None => live'[x][c1] # tab'[x][c2][k0]
-        OBVIOUS
-      <3>1. CASE x = r /\ done
-        <4>1. tab'[r] = Empty /\ live'[r] = NoLive
-          BY <3>1, <1>3a DEF TypeInv
-        <4>2. (\A c \in Contexts, k \in Indices : Empty[c][k] = None)
-              /\ (\A c \in Contexts : NoLive[c] = None)
-          BY ONLY DEF Empty, NoLive
-        <4> QED
-          BY ONLY <3>1, <4>1, <4>2 DEF Appended, Overwritten
-      <3>2. CASE x = r /\ ~done
-        <4>1. \A c \in Contexts, k \in Indices :
-                t[c][k] # None /\ bstate'[t[c][k]] = "private" => t[c][k] = tab[r][c][k] /\ bstate[tab[r][c][k]] = "private"
-          <5> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices,
-                              t[c][k] # None, bstate'[t[c][k]] = "private"
-                       PROVE  t[c][k] = tab[r][c][k] /\ bstate[tab[r][c][k]] = "private"
-            OBVIOUS
-          <5>1. t[c][k] \in Blocks
-            BY <1>9, <3>2, <1>3a DEF TypeInv
-          <5>2. bstate[t[c][k]] = "private"
-            BY <5>1, <2>1
-          <5>3. ~(c \in snaps /\ k * B = boundary)
-            <6> SUFFICES ASSUME c \in snaps /\ k * B = boundary PROVE FALSE
-              OBVIOUS
-            <6>1. CASE c \in newSnaps
-              BY <6>1, <1>8 DEF t
-            <6>2. CASE c \notin newSnaps
-              <7>1. Found(g, SnapKey(ver, c, s.inputs, boundary))
-                BY <6>2
-              <7>2. t[c][k] = TheBlock(g, SnapKey(ver, c, s.inputs, boundary))
-                BY <6>2 DEF t
-              <7> QED
-                BY <7>1, <7>2, <5>2, TheBlockProps
-            <6> QED
-              BY <6>1, <6>2
-          <5>4. CASE c \in Appended
-            <6>1. t[c][k] = newTab(c, k) /\ ~dropped(c, k) /\ ~unheld(c, k)
-              BY <5>3, <5>4 DEF t
-            <6>2. ~dup(c, k)
-              <7> SUFFICES ASSUME dup(c, k) PROVE FALSE
-                OBVIOUS
-              <7>1. Found(g, pubKey(c, k)) /\ t[c][k] = TheBlock(g, pubKey(c, k))
-                BY <6>1
-              <7> QED
-                BY <7>1, <5>2, TheBlockProps
-            <6> QED
-              BY <5>2, <6>1, <6>2
-          <5>5. CASE c \notin Appended
-            BY <5>2, <5>3, <5>5 DEF t
-          <5> QED
-            BY <5>4, <5>5
-        <4>2. \A c1, c2 \in Appended, k1, k2 \in Indices :
-                t[c1][k1] # None /\ t[c1][k1] = t[c2][k2] /\ bstate'[t[c1][k1]] = "private"
-                  => c1 = c2 /\ k1 = k2
-          BY <4>1 DEF PrivUnique, Appended
-        <4>3. \A c1 \in Overwritten, c2 \in Contexts, k0 \in Indices :
-                live[r][c1] # None => live[r][c1] # t[c2][k0]
-          <5> SUFFICES ASSUME NEW c1 \in Overwritten, NEW c2 \in Contexts, NEW k0 \in Indices,
-                              live[r][c1] # None, live[r][c1] = t[c2][k0]
-                       PROVE  FALSE
-            OBVIOUS
-          <5>1. bstate'[live[r][c1]] = "private"
-            BY <1>11, <3>2, <1>1, <1>3a DEF ReqInv
-          <5>2. t[c2][k0] = tab[r][c2][k0]
-            BY <4>1, <5>1
-          <5> QED
-            BY <5>2 DEF PrivUnique
-        <4> QED
-          BY <3>2, <1>3a, <4>2, <4>3 DEF PrivUnique
-      <3>3. CASE x # r
-        <4>1. tab'[x] = tab[x] /\ live'[x] = live[x]
-          BY <3>3, <1>3a
-        <4>2. \A c1 \in Appended, k1 \in Indices :
-                tab[x][c1][k1] # None /\ bstate'[tab[x][c1][k1]] = "private"
-                  => bstate[tab[x][c1][k1]] = "private"
-          BY <2>1 DEF Appended
-        <4> QED
-          BY <3>3, <4>1, <4>2 DEF PrivUnique
+        BY <2>0, <3>2, <3>7, CommitCell
+    (* What the kept positions fill is published, and what the window      *)
+    (* passed is dropped, so no private block lies below the committed     *)
+    (* positions and no held block lies outside the window.                *)
+    <2>11. FillI(r)'
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
+                   PROVE  k * B > n'[r]
+        BY DEF FillI
+      <3>1. /\ c \in Contexts /\ k \in Nat /\ B \in Nat /\ k * B \in Int /\ CmM(r) \in Nat
+        BY <1>3 DEF Appended, Indices, CmHeadFacts
+      <3>2. CmNewTab(r, c, k) = Own
+        BY <2>0, CommitCell
+      <3>3. tab[r][c][k] = Own /\ ~CmDropped(r, c, k) /\ ~CmFull(r, c, k)
+        BY <3>2, NewTabCases
+      <3>4. ~CmPassed(r, c, k)
+        BY <3>3 DEF CmDropped
+      <3>5. "KeepFilled" \notin Hazards
+        BY Assumptions DEF Design
+      <3>6. ~(k * B <= CmKept(r))
+        BY <3>3, <3>4, <3>5 DEF CmFull
       <3> QED
-        BY <3>1, <3>2, <3>3
+        BY <1>4, <2>0, <3>1, <3>6
+    <2>12. WinI(r)'
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] # None
+                   PROVE  Window[c] = 0 \/ k * B > n'[r] - Window[c]
+        BY DEF WinI
+      <3>1. /\ c \in Contexts /\ Window[c] \in Nat /\ k \in Nat /\ B \in Nat /\ k * B \in Int
+            /\ CmM(r) \in Nat
+        BY <1>3 DEF Appended, Indices, CmHeadFacts
+      <3>2. CmNewTab(r, c, k) # None /\ CmNewTab(r, c, k) \in Cell
+        <4>1. tab'[r][c][k] = CmNewTab(r, c, k)
+          BY <2>0, CommitCell
+        <4>2. tab'[r][c][k] \in Cell
+          BY <1>T, <3>1 DEF TypeInv
+        <4> QED
+          BY <4>1, <4>2
+      <3>3. ~CmPassed(r, c, k)
+        <4>1. CASE CmNewTab(r, c, k) = Own
+          <5>1. tab[r][c][k] = Own /\ ~CmDropped(r, c, k)
+            BY <4>1, NewTabCases
+          <5> QED
+            BY <5>1 DEF CmDropped
+        <4>2. CASE IsRef(CmNewTab(r, c, k))
+          <5>1. CmFull(r, c, k) \/ ~CmPassed(r, c, k)
+            BY <4>2, NewTabCases
+          <5> QED
+            BY <5>1 DEF CmFull
+        <4> QED
+          BY <3>2, <4>1, <4>2, CellProps
+      <3>4. CmPassed(r, c, k) <=> (Window[c] > 0 /\ k * B <= CmM(r) - Window[c])
+        BY <3>1, CmPassedEq
+      <3> QED
+        BY <2>0, <3>1, <3>3, <3>4
     <2> QED
-      BY <2>4, <2>5 DEF PrivUnique
-  <1>16. Bounded'
-    <2> SUFFICES ASSUME NEW g0 \in Groups PROVE Used(g0)' <= Cap[g0]
-      BY DEF Bounded
-    <2> DEFINE U1 == {b \in Blocks : bstate[b] # "free" /\ bgrp[b] = g0}
-               U2 == {b \in Blocks : bstate'[b] # "free" /\ bgrp'[b] = g0}
-    <2>0. /\ g0 \in Groups
-          /\ IsFiniteSet(U1) /\ IsFiniteSet(U2)
-          /\ Used(g0) \in Nat /\ Used(g0)' \in Nat /\ Cap[g0] \in Nat
-      <3>1. IsFiniteSet(U1) /\ IsFiniteSet(U2)
-        BY FS_Subset
-      <3> QED
-        BY <1>9, <3>1, FS_CardinalityType DEF Used, TypeInv
-    <2>1. IsFiniteSet(newSnaps)
-      BY AppendedDisjointOverwritten, FS_Subset
-    <2>2. CASE g0 = g
-      <3> DEFINE Im == {f[c] : c \in newSnaps}
-      <3>1. U2 \subseteq U1 \cup Im
-        BY <1>3a, <1>5, <2>2
-      <3>2. f \in [newSnaps -> Blocks]
-        <4>1. \A c \in newSnaps : f[c] \in Blocks
-          BY <1>8
-        <4> QED
-          BY <1>3, <4>1
-      <3>3a. IsFiniteSet(Im) /\ Cardinality(Im) <= Cardinality(newSnaps)
-        BY ONLY <2>1, <3>2, CardImageBound
-      <3>3b. IsFiniteSet(U1 \cup Im) /\ Cardinality(U1 \cup Im) <= Cardinality(U1) + Cardinality(Im)
-        BY ONLY <2>0, <3>3a, CardUnionBound
-      <3>3c. Cardinality(U2) <= Cardinality(U1 \cup Im)
-        BY ONLY <3>1, <3>3b, FS_Subset
-      <3>3d. Cardinality(U1) \in Nat /\ Cardinality(U2) \in Nat /\ Cardinality(Im) \in Nat
-             /\ Cardinality(newSnaps) \in Nat /\ Cardinality(U1 \cup Im) \in Nat
-        BY ONLY <2>0, <2>1, <3>3a, <3>3b, FS_CardinalityType
-      <3>3e. Cardinality(U2) <= Cardinality(U1) + Cardinality(newSnaps)
-        BY ONLY <3>3a, <3>3b, <3>3c, <3>3d
-      <3>3. Used(g0)' <= Used(g) + Cardinality(newSnaps)
-        BY ONLY <2>2, <3>3e DEF Used
-      <3>4. Used(g) + Cardinality(newSnaps) <= Cap[g]
-        BY <1>3b DEF Room
-      <3> QED
-        BY ONLY <2>0, <2>2, <3>3, <3>3d, <3>4
-    <2>3. CASE g0 # g
-      <3>1. U2 \subseteq U1
-        BY <1>3a, <1>5, <2>3
-      <3>2. Used(g0)' <= Used(g0)
-        BY ONLY <2>0, <3>1, FS_Subset DEF Used
-      <3>3. Used(g0) <= Cap[g0]
-        BY ONLY <1>0, <2>0 DEF Bounded
-      <3> QED
-        BY ONLY <2>0, <3>2, <3>3
+      BY <2>0, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11, <2>12
+         DEF RInv, RunI
+  (* Every other request keeps its part. *)
+  <1>O. \A x \in Requests \ {r} : RInv(x)'
+    <2>1. \A x \in Requests \ {r} :
+            /\ phase'[x] = phase[x] /\ rec'[x] = rec[x] /\ n'[x] = n[x] /\ grp'[x] = grp[x]
+            /\ tab'[x] = tab[x] /\ live'[x] = live[x] /\ pval'[x] = pval[x]
+            /\ lval'[x] = lval[x] /\ steps'[x] = steps[x]
+      BY <1>0, <1>1, <1>2 DEF TypeInv
+    <2>2. ver' = ver /\ shared \subseteq shared'
+      BY <1>1, <1>2
     <2> QED
-      BY <2>2, <2>3
-  <1>17. FcnInv'
-    BY ONLY <1>0f, <1>1, <1>3a DEF FcnInv, Blank
+      BY <2>1, <2>2, OthersFrame
   <1> QED
-    BY <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16, <1>17 DEF IndInv
+    <2>1. RInv(r)'
+      BY <1>D, <1>N
+    <2>2. \A x \in Requests : RInv(x)'
+      BY <2>1, <1>O
+    <2> QED
+      BY <1>T, <1>C, <2>2, RInvIndInvPrime
 
 =============================================================================

@@ -21,5 +21,9 @@ NoOverlapped == "overlapped" \notin seen      \* a step is given while another i
 NoBehind == "behind" \notin seen              \* a step runs from progress behind the bound its reservation assumed
 NoLandedBehind == "landedBehind" \notin seen  \* a step lands while the one behind it already ran
 NoDiscarded == "discarded" \notin seen        \* a request ends with steps in flight
+NoWithdrawn == "withdrawn" \notin seen        \* the newest step is withdrawn before it runs
+NoShort == "short" \notin seen                \* the pool cannot place a reservation
+NoLearned == "learned" \notin seen            \* the pool states a shared block the layer did not know
+NoReused == "reused" \notin seen              \* a request arrives in the slot of a forgotten one
 
 =============================================================================

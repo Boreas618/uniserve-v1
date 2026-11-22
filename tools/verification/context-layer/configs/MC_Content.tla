@@ -9,7 +9,7 @@ MCContexts == {"enc"}
 MCKind == [c \in {"enc"} |-> "append"]
 MCWindow == [c \in {"enc"} |-> 0]
 MCContent == [c \in {"enc"} |-> TRUE]
-MCCap == [g \in {"g1"} |-> 4]
+MCAhead == [c \in {"enc"} |-> 0]
+MCAfter == [c \in {"enc"} |-> 0]
 MCHome == [r \in {"r1", "r2"} |-> "g1"]
-Symmetry == Permutations(Blocks)
 ============================================================

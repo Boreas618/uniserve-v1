@@ -1,7 +1,7 @@
 ----------------------------- MODULE ContextProof -----------------------------
 (***************************************************************************)
 (* Shared lemmas, initiation (Init => IndInv), and safety implication      *)
-(* (IndInv => Safety) for Contexts.tla (multi-step in-flight queue model). *)
+(* (IndInv => Safety) for Contexts.tla.                                    *)
 (***************************************************************************)
 EXTENDS ContextInductive, Integers, FiniteSetTheorems, SequenceTheorems, TLAPS
 
@@ -132,39 +132,139 @@ LEMMA DivMono ==
   <1> QED
     BY <1>3 DEF q1, q2
 
+LEMMA MulLe ==
+  ASSUME NEW a \in Nat, NEW b \in Nat, a <= b, NEW d \in Nat
+  PROVE  a * d <= b * d /\ a * d \in Nat /\ b * d \in Nat
+  <1>1. b - a \in Nat /\ (b - a) * d \in Nat /\ b * d = a * d + (b - a) * d
+    OBVIOUS
+  <1> QED
+    BY <1>1
+
+LEMMA FiniteMaxProp ==
+  ASSUME NEW S \in SUBSET Nat, IsFiniteSet(S), S # {}
+  PROVE  Max(S) \in S /\ \A y \in S : y <= Max(S)
+  <1> DEFINE P(T) == (T # {}) => \E m \in T : \A y \in T : y <= m
+  <1>1. P({})
+    OBVIOUS
+  <1>2. ASSUME NEW T \in SUBSET S, IsFiniteSet(T), P(T), NEW x \in S \ T
+        PROVE  P(T \cup {x})
+    <2>1. x \in Nat
+      OBVIOUS
+    <2>2. CASE T = {}
+      BY <2>1, <2>2
+    <2>3. CASE T # {}
+      <3>1. PICK m \in T : \A y \in T : y <= m
+        BY <1>2, <2>3
+      <3>2. m \in Nat
+        BY <3>1
+      <3>3. CASE x <= m
+        BY <2>1, <3>1, <3>2, <3>3
+      <3>4. CASE ~(x <= m)
+        BY <2>1, <3>1, <3>2, <3>4
+      <3> QED
+        BY <3>3, <3>4
+    <2> QED
+      BY <2>2, <2>3
+  <1> HIDE DEF P
+  <1>3. P(S)
+    BY <1>1, <1>2, FS_Induction, IsaM("blast")
+  <1>4. \E m \in S : \A y \in S : y <= m
+    BY <1>3 DEF P
+  <1> QED
+    BY <1>4 DEF Max
+
+LEMMA FiniteMinProp ==
+  ASSUME NEW S \in SUBSET Nat, IsFiniteSet(S), S # {}
+  PROVE  Least(S) \in S /\ \A y \in S : Least(S) <= y
+  <1> DEFINE P(T) == (T # {}) => \E m \in T : \A y \in T : m <= y
+  <1>1. P({})
+    OBVIOUS
+  <1>2. ASSUME NEW T \in SUBSET S, IsFiniteSet(T), P(T), NEW x \in S \ T
+        PROVE  P(T \cup {x})
+    <2>1. x \in Nat
+      OBVIOUS
+    <2>2. CASE T = {}
+      BY <2>1, <2>2
+    <2>3. CASE T # {}
+      <3>1. PICK m \in T : \A y \in T : m <= y
+        BY <1>2, <2>3
+      <3>2. m \in Nat
+        BY <3>1
+      <3>3. CASE m <= x
+        BY <2>1, <3>1, <3>2, <3>3
+      <3>4. CASE ~(m <= x)
+        BY <2>1, <3>1, <3>2, <3>4
+      <3> QED
+        BY <3>3, <3>4
+    <2> QED
+      BY <2>2, <2>3
+  <1> HIDE DEF P
+  <1>3. P(S)
+    BY <1>1, <1>2, FS_Induction, IsaM("blast")
+  <1>4. \E m \in S : \A y \in S : m <= y
+    BY <1>3 DEF P
+  <1> QED
+    BY <1>4 DEF Least
+
+(* The largest `ahead` a context declares bounds the positions past        *)
+(* MaxLen a step's drafter chain writes.                                   *)
+LEMMA MaxAheadProps ==
+  /\ MaxAhead \in Nat
+  /\ \A c \in Contexts : Ahead[c] \in Nat /\ Ahead[c] <= MaxAhead
+  <1> DEFINE S == {0} \cup {Ahead[c] : c \in Contexts}
+  <1>1. S \in SUBSET Nat /\ S # {}
+    BY Assumptions DEF Sizes
+  <1>2. IsFiniteSet(S)
+    <2>1. IsFiniteSet({Ahead[c] : c \in Contexts})
+      BY Assumptions, FS_Image DEF Sizes
+    <2>2. IsFiniteSet({0})
+      BY FS_Singleton
+    <2> QED
+      BY <2>1, <2>2, FS_Union
+  <1>3. Max(S) \in S /\ \A y \in S : y <= Max(S)
+    BY <1>1, <1>2, FiniteMaxProp
+  <1>4. MaxAhead = Max(S)
+    BY DEF MaxAhead
+  <1> QED
+    BY <1>1, <1>3, <1>4, Assumptions DEF Sizes
+
 LEMMA BlockSlotProps ==
-  ASSUME NEW i \in Nat, i >= 1, i <= MaxLen
+  ASSUME NEW i \in Nat, i >= 1, i <= MaxLen + MaxAhead
   PROVE  /\ BlockOf(i) \in Indices
          /\ SlotOf(i) \in Slots
          /\ (BlockOf(i) - 1) * B + SlotOf(i) = i
          /\ (BlockOf(i) - 1) * B < i
          /\ i <= BlockOf(i) * B
-  <1>1. B \in Nat /\ B >= 1 /\ MaxLen \in Nat /\ MaxLen >= 1
-    BY Assumptions DEF Sizes
-  <1>2. i - 1 \in Nat /\ MaxLen - 1 \in Nat /\ i - 1 <= MaxLen - 1
+  <1> DEFINE X == MaxLen + MaxAhead
+  <1>1. B \in Nat /\ B >= 1 /\ X \in Nat /\ X >= 1
+    BY Assumptions, MaxAheadProps DEF Sizes
+  <1>2. i - 1 \in Nat /\ X - 1 \in Nat /\ i - 1 <= X - 1
     BY <1>1
   <1>3. (i - 1) \div B \in Nat /\ (i - 1) % B \in 0 .. (B - 1) /\ (i - 1) % B \in Nat
         /\ ((i - 1) \div B) * B \in Nat
         /\ ((i - 1) \div B) * B + ((i - 1) % B) = i - 1
     BY <1>1, <1>2, DivModDef
-  <1>4. ((i - 1) \div B) <= (MaxLen - 1) \div B
+  <1>4. ((i - 1) \div B) <= (X - 1) \div B
     BY <1>1, <1>2, DivMono
-  <1>5. (MaxLen + B - 1) \div B = ((MaxLen - 1) \div B) + 1
-    <2> DEFINE q == (MaxLen - 1) \div B
-               r == (MaxLen - 1) % B
-    <2>1. q \in Nat /\ r \in 0 .. (B - 1) /\ r \in Nat /\ q * B \in Nat /\ MaxLen - 1 = q * B + r
+  <1>5. (X + B - 1) \div B = ((X - 1) \div B) + 1
+    <2> DEFINE q == (X - 1) \div B
+               r == (X - 1) % B
+    <2>1. q \in Nat /\ r \in 0 .. (B - 1) /\ r \in Nat /\ q * B \in Nat /\ X - 1 = q * B + r
       BY <1>1, <1>2, DivModDef
     <2> HIDE DEF q, r
     <2>2. (q + 1) * B = q * B + B /\ (q + 1) * B \in Nat
       BY <1>1, <2>1, MulStep1
-    <2>3. MaxLen + B - 1 \in Nat /\ q + 1 \in Nat /\ MaxLen + B - 1 = (q + 1) * B + r
+    <2>3. X + B - 1 \in Nat /\ q + 1 \in Nat /\ X + B - 1 = (q + 1) * B + r
       BY <1>1, <2>1, <2>2
-    <2>4. (MaxLen + B - 1) \div B = q + 1
+    <2>4. (X + B - 1) \div B = q + 1
       BY <1>1, <2>1, <2>3, DivModUnique
     <2> QED
       BY <2>4 DEF q
   <1>6. BlockOf(i) \in Indices
-    BY <1>1, <1>3, <1>4, <1>5 DEF BlockOf, Indices
+    <2>1. Indices = 1 .. ((X + B - 1) \div B)
+      BY DEF Indices
+    <2> QED
+      BY <1>1, <1>3, <1>4, <1>5, <2>1 DEF BlockOf
   <1>7. SlotOf(i) \in Slots /\ SlotOf(i) \in Nat /\ 1 <= SlotOf(i) /\ SlotOf(i) <= B
     BY <1>1, <1>3 DEF SlotOf, Slots
   <1>8. (BlockOf(i) - 1) * B + SlotOf(i) = i
@@ -187,7 +287,6 @@ LEMMA BlockSlotProps ==
       BY <1>1, <1>7, <1>8, <2>2
   <1> QED
     BY <1>6, <1>7, <1>8, <1>9
-
 LEMMA BlockSlotUnique ==
   ASSUME NEW k \in Indices, NEW j \in Slots
   PROVE  LET i == (k - 1) * B + j IN
@@ -207,12 +306,12 @@ LEMMA BlockSlotUnique ==
     BY <1>1, <1>3, <1>4 DEF BlockOf, SlotOf
 
 LEMMA StepIndicesMem ==
-  ASSUME NEW base \in 0 .. MaxLen, NEW top \in 0 .. MaxLen,
+  ASSUME NEW base \in Nat, NEW top \in Nat, top <= MaxLen + MaxAhead,
          NEW i \in (base + 1) .. top
   PROVE  BlockOf(i) \in StepIndices(base, top)
-  <1>1. B \in Nat /\ B >= 1 /\ MaxLen \in Nat /\ MaxLen >= 1 /\ base \in Nat /\ top \in Nat
-    BY Assumptions DEF Sizes
-  <1>2. i \in Nat /\ i >= 1 /\ i <= MaxLen /\ base < i /\ i <= top
+  <1>1. B \in Nat /\ B >= 1 /\ MaxLen \in Nat /\ MaxLen >= 1 /\ MaxAhead \in Nat
+    BY Assumptions, MaxAheadProps DEF Sizes
+  <1>2. i \in Nat /\ i >= 1 /\ i <= MaxLen + MaxAhead /\ base < i /\ i <= top
     BY <1>1
   <1>3. BlockOf(i) \in Indices /\ (BlockOf(i) - 1) * B < i /\ i <= BlockOf(i) * B
     BY <1>2, BlockSlotProps
@@ -226,7 +325,7 @@ LEMMA StepIndicesMem ==
     BY <1>3, <1>6 DEF StepIndices
 
 LEMMA IndexPosInStep ==
-  ASSUME NEW base \in 0 .. MaxLen, NEW top \in 0 .. MaxLen,
+  ASSUME NEW base \in Nat, NEW top \in Nat,
          NEW k \in Indices, NEW j \in Slots,
          (k - 1) * B + j > base, (k - 1) * B + j <= top
   PROVE  k \in StepIndices(base, top)
@@ -257,6 +356,67 @@ LEMMA StepIndicesMono ==
   <1> QED
     BY <1>1, <1>3 DEF StepIndices
 
+(* A block boundary d: no block straddles it, and every position through   *)
+(* it lies in a block that ends by d.                                      *)
+LEMMA StepIndicesBoundary ==
+  ASSUME NEW d \in Nat, d % B = 0
+  PROVE  StepIndices(d, d) = {}
+  <1>1. B \in Nat /\ B >= 1
+    BY Assumptions DEF Sizes
+  <1> DEFINE q == d \div B
+  <1>2. q \in Nat /\ q * B \in Nat /\ q * B = d
+    BY <1>1, DivModDef
+  <1> HIDE DEF q
+  <1> SUFFICES ASSUME NEW k \in StepIndices(d, d) PROVE FALSE
+    OBVIOUS
+  <1>3. k \in Nat /\ k >= 1 /\ k - 1 \in Nat /\ (k - 1) * B < d /\ k * B > d
+    BY DEF StepIndices, Indices
+  <1>4. CASE k <= q
+    <2>1. k * B <= q * B
+      BY <1>1, <1>2, <1>3, <1>4, MulLe
+    <2> QED
+      BY <1>1, <1>2, <1>3, <2>1
+  <1>5. CASE k > q
+    <2>1. q <= k - 1
+      BY <1>2, <1>3, <1>5
+    <2>2. q * B <= (k - 1) * B
+      BY <1>1, <1>2, <1>3, <2>1, MulLe
+    <2> QED
+      BY <1>1, <1>2, <1>3, <2>2
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5
+
+LEMMA BlockOfBoundary ==
+  ASSUME NEW d \in Nat, d % B = 0, NEW i \in 1 .. d
+  PROVE  BlockOf(i) * B <= d
+  <1>1. B \in Nat /\ B >= 1 /\ i \in Nat /\ i >= 1
+    BY Assumptions DEF Sizes
+  <1> DEFINE q == d \div B
+             k == BlockOf(i)
+  <1>2. q \in Nat /\ q * B \in Nat /\ q * B = d
+    BY <1>1, DivModDef
+  <1>3. k \in Nat /\ k >= 1 /\ k - 1 \in Nat /\ (k - 1) * B < i
+    <2>1. (i - 1) \div B \in Nat /\ ((i - 1) \div B) * B \in Nat
+          /\ ((i - 1) \div B) * B + ((i - 1) % B) = i - 1 /\ (i - 1) % B \in Nat
+      BY <1>1, DivModDef
+    <2>2. k - 1 = (i - 1) \div B
+      BY <2>1 DEF BlockOf
+    <2> QED
+      BY <2>1, <2>2 DEF BlockOf
+  <1> HIDE DEF q, k
+  <1>4. k <= q
+    <2> SUFFICES ASSUME k > q PROVE FALSE
+      BY <1>2, <1>3
+    <2>1. q <= k - 1
+      BY <1>2, <1>3
+    <2>2. q * B <= (k - 1) * B
+      BY <1>1, <1>2, <1>3, <2>1, MulLe
+    <2> QED
+      BY <1>1, <1>2, <1>3, <2>2
+  <1>5. k * B <= q * B
+    BY <1>1, <1>2, <1>3, <1>4, MulLe
+  <1> QED
+    BY <1>2, <1>5 DEF k
 -----------------------------------------------------------------------------
 (* Sequence, Prefix, and SubSeq lemmas.                                    *)
 
@@ -328,7 +488,7 @@ LEMMA PrefixFull ==
     BY <1>2, SeqEqual
 
 LEMMA SubSeqBlockProps ==
-  ASSUME NEW s \in Seq(Vocab), NEW k \in Indices, k * B <= Len(s)
+  ASSUME NEW s \in Seq(Vocab), NEW k \in Nat, k >= 1, k * B <= Len(s)
   PROVE  /\ SubSeq(s, (k - 1) * B + 1, k * B) \in Seq(Vocab)
          /\ Len(SubSeq(s, (k - 1) * B + 1, k * B)) = B
          /\ \A j \in Slots : SubSeq(s, (k - 1) * B + 1, k * B)[j] = s[(k - 1) * B + j]
@@ -823,6 +983,35 @@ LEMMA SumBoundsTailPrefix ==
   <1> QED
     BY <1>1, <1>2, <1>3
 
+(* The types of one request's variables.                                   *)
+LEMMA ReqTypes ==
+  ASSUME TypeInv, NEW r \in Requests
+  PROVE  /\ phase[r] \in {"waiting", "running", "done", "free"}
+         /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ Len(rec[r]) >= 1
+         /\ n[r] \in 0 .. MaxLen /\ n[r] \in Nat
+         /\ grp[r] \in Groups
+         /\ tab[r] \in [Contexts -> [Indices -> Cell]]
+         /\ live[r] \in [Contexts -> BOOLEAN]
+         /\ pval[r] \in [Contexts -> [Indices -> [Slots -> Val]]]
+         /\ lval[r] \in [Contexts -> Val]
+         /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat /\ Len(steps[r]) <= MaxInFlight
+  <1>1. /\ phase[r] \in {"waiting", "running", "done", "free"}
+        /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) >= 1
+        /\ n[r] \in 0 .. MaxLen
+        /\ grp[r] \in Groups
+    BY DEF TypeInv
+  <1>2. /\ tab[r] \in [Contexts -> [Indices -> Cell]]
+        /\ live[r] \in [Contexts -> BOOLEAN]
+        /\ pval[r] \in [Contexts -> [Indices -> [Slots -> Val]]]
+        /\ lval[r] \in [Contexts -> Val]
+    BY DEF TypeInv
+  <1>3. steps[r] \in Seq(StepRec) /\ Len(steps[r]) <= MaxInFlight
+    BY DEF TypeInv
+  <1>4. Len(rec[r]) \in Nat /\ Len(steps[r]) \in Nat /\ n[r] \in Nat
+    BY <1>1, <1>3, LenProperties
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4
+
 LEMMA UpperProps ==
   ASSUME TypeInv, NEW r \in Requests
   PROVE  /\ SumBounds(steps[r]) \in Nat
@@ -839,130 +1028,7 @@ LEMMA UpperProps ==
     BY <1>1, <1>2, <1>3 DEF Upper
 
 -----------------------------------------------------------------------------
-(* Finite set and cardinality helpers.                                     *)
-
-LEMMA AtMostOne ==
-  ASSUME NEW S, IsFiniteSet(S), \A x, y \in S : x = y
-  PROVE  Cardinality(S) <= 1
-  <1>1. CASE S = {}
-    BY <1>1, FS_EmptySet
-  <1>2. CASE S # {}
-    <2>1. PICK a \in S : TRUE
-      BY <1>2
-    <2>2. S = {a}
-      BY <2>1
-    <2>3. Cardinality({a}) = 1
-      BY FS_Singleton
-    <2> QED
-      BY <2>2, <2>3
-  <1> QED
-    BY <1>1, <1>2
-
-LEMMA CardImageBound ==
-  ASSUME NEW A, NEW Bset, IsFiniteSet(A), NEW f \in [A -> Bset]
-  PROVE  LET Im == {f[x] : x \in A} IN
-         /\ IsFiniteSet(Im)
-         /\ Cardinality(Im) <= Cardinality(A)
-  <1> DEFINE Op(x) == f[x]
-  <1>1. IsFiniteSet({Op(x) : x \in A}) /\ Cardinality({Op(x) : x \in A}) <= Cardinality(A)
-    BY FS_Image
-  <1> QED
-    BY <1>1
-
-LEMMA CardSubsetBound ==
-  ASSUME NEW S, NEW T, IsFiniteSet(T), S \subseteq T
-  PROVE  IsFiniteSet(S) /\ Cardinality(S) <= Cardinality(T)
-  BY FS_Subset
-
-LEMMA CardUnionBound ==
-  ASSUME NEW S, NEW T, IsFiniteSet(S), IsFiniteSet(T)
-  PROVE  IsFiniteSet(S \cup T) /\ Cardinality(S \cup T) <= Cardinality(S) + Cardinality(T)
-  <1>1. IsFiniteSet(S \cup T)
-        /\ Cardinality(S \cup T) = Cardinality(S) + Cardinality(T) - Cardinality(S \cap T)
-    BY FS_Union
-  <1>2. IsFiniteSet(S \cap T)
-    BY FS_Subset
-  <1>3. Cardinality(S \cap T) \in Nat /\ Cardinality(S \cup T) \in Nat
-        /\ Cardinality(S) \in Nat /\ Cardinality(T) \in Nat
-    BY <1>1, <1>2, FS_CardinalityType
-  <1> QED
-    BY <1>1, <1>3
-
-LEMMA UsedMonotone ==
-  ASSUME NEW bs1 \in [Blocks -> {"free", "private", "shared"}],
-         NEW bg1 \in [Blocks -> Groups \cup {None}],
-         NEW bs2 \in [Blocks -> {"free", "private", "shared"}],
-         NEW bg2 \in [Blocks -> Groups \cup {None}],
-         NEW g \in Groups,
-         {b \in Blocks : bs2[b] # "free" /\ bg2[b] = g}
-           \subseteq {b \in Blocks : bs1[b] # "free" /\ bg1[b] = g}
-  PROVE  Cardinality({b \in Blocks : bs2[b] # "free" /\ bg2[b] = g})
-           <= Cardinality({b \in Blocks : bs1[b] # "free" /\ bg1[b] = g})
-  <1>1. IsFiniteSet({b \in Blocks : bs1[b] # "free" /\ bg1[b] = g})
-    BY Assumptions, FS_Subset DEF Sizes
-  <1> QED
-    BY <1>1, FS_Subset
-
-LEMMA UsedGrowBound ==
-  ASSUME NEW bs1 \in [Blocks -> {"free", "private", "shared"}],
-         NEW bg1 \in [Blocks -> Groups \cup {None}],
-         NEW bs2 \in [Blocks -> {"free", "private", "shared"}],
-         NEW bg2 \in [Blocks -> Groups \cup {None}],
-         NEW g \in Groups, NEW A, IsFiniteSet(A), NEW f \in [A -> Blocks],
-         {b \in Blocks : bs2[b] # "free" /\ bg2[b] = g}
-           \subseteq {b \in Blocks : bs1[b] # "free" /\ bg1[b] = g} \cup {f[x] : x \in A}
-  PROVE  Cardinality({b \in Blocks : bs2[b] # "free" /\ bg2[b] = g})
-           <= Cardinality({b \in Blocks : bs1[b] # "free" /\ bg1[b] = g}) + Cardinality(A)
-  <1> DEFINE U1 == {b \in Blocks : bs1[b] # "free" /\ bg1[b] = g}
-             U2 == {b \in Blocks : bs2[b] # "free" /\ bg2[b] = g}
-             Im == {f[x] : x \in A}
-  <1>1. IsFiniteSet(U1) /\ IsFiniteSet(Im) /\ Cardinality(Im) <= Cardinality(A)
-    BY Assumptions, FS_Subset, CardImageBound DEF Sizes
-  <1>2. IsFiniteSet(U1 \cup Im) /\ Cardinality(U1 \cup Im) <= Cardinality(U1) + Cardinality(Im)
-    BY <1>1, CardUnionBound
-  <1>3. Cardinality(U2) <= Cardinality(U1 \cup Im)
-    BY <1>2, FS_Subset
-  <1>4. Cardinality(U1) \in Nat /\ Cardinality(U2) \in Nat /\ Cardinality(Im) \in Nat
-        /\ Cardinality(A) \in Nat /\ Cardinality(U1 \cup Im) \in Nat
-    BY <1>1, <1>2, Assumptions, FS_Subset, FS_CardinalityType DEF Sizes
-  <1> QED
-    BY <1>1, <1>2, <1>3, <1>4
-
-LEMMA FiniteMaxProp ==
-  ASSUME NEW S \in SUBSET Nat, IsFiniteSet(S), S # {}
-  PROVE  Max(S) \in S /\ \A y \in S : y <= Max(S)
-  <1> DEFINE P(T) == (T # {}) => \E m \in T : \A y \in T : y <= m
-  <1>1. P({})
-    OBVIOUS
-  <1>2. ASSUME NEW T \in SUBSET S, IsFiniteSet(T), P(T), NEW x \in S \ T
-        PROVE  P(T \cup {x})
-    <2>1. x \in Nat
-      OBVIOUS
-    <2>2. CASE T = {}
-      BY <2>1, <2>2
-    <2>3. CASE T # {}
-      <3>1. PICK m \in T : \A y \in T : y <= m
-        BY <1>2, <2>3
-      <3>2. m \in Nat
-        BY <3>1
-      <3>3. CASE x <= m
-        BY <2>1, <3>1, <3>2, <3>3
-      <3>4. CASE ~(x <= m)
-        BY <2>1, <3>1, <3>2, <3>4
-      <3> QED
-        BY <3>3, <3>4
-    <2> QED
-      BY <2>2, <2>3
-  <1> HIDE DEF P
-  <1>3. P(S)
-    BY <1>1, <1>2, FS_Induction, IsaM("blast")
-  <1>4. \E m \in S : \A y \in S : y <= m
-    BY <1>3 DEF P
-  <1> QED
-    BY <1>4 DEF Max
-
------------------------------------------------------------------------------
-(* Ran, LastRan, DevN, DevRec, and PartialBlockReserved lemmas.            *)
+(* Ran, LastRan, DevN, and DevRec lemmas.                                 *)
 
 LEMMA MaxInterval ==
   ASSUME NEW k \in Nat, k >= 1
@@ -1045,13 +1111,27 @@ LEMMA RanStepBounds ==
          /\ (LastRan(r) > 0 => DevN(r) <= n[r] + SumBounds(SubSeq(steps[r], 1, LastRan(r))))
          /\ Len(rec[r]) <= Len(DevRec(r))
          /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+  <1>1a. r \in Requests /\ phase[r] = "running"
+    BY DEF Running
+  <1>1b. n[r] \in 0 .. MaxLen /\ n[r] \in Nat /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat
+         /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
+    BY <1>1a, ReqTypes
+  <1>1c. n[r] < Len(rec[r]) /\ Upper(r) <= MaxLen
+    BY <1>1a DEF ReqInv
+  <1>1d. SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat
+    BY <1>1a, UpperProps
+  <1>1e. MaxLen \in Nat
+    BY Assumptions DEF Sizes
+  <1>1f. LastRan(r) \in 0 .. Len(steps[r])
+         /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+    BY RanPrefix
   <1>1. r \in Requests /\ phase[r] = "running" /\ n[r] \in 0 .. MaxLen /\ n[r] \in Nat
         /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ n[r] < Len(rec[r])
         /\ SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat /\ Upper(r) <= MaxLen /\ MaxLen \in Nat
         /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
         /\ LastRan(r) \in 0 .. Len(steps[r])
         /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
-    BY RanPrefix, UpperProps, LenProperties, Assumptions DEF Running, TypeInv, ReqInv, Sizes
+    BY ONLY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f
   <1> DEFINE P(j) ==
         j \in 1 .. LastRan(r) =>
           /\ n[r] <= steps[r][j].base
@@ -1212,66 +1292,72 @@ LEMMA RanPrefixAgree ==
     BY ONLY <1>3, <1>4, NI!NatInduction
   <1> QED
     BY <1>1, <1>6 DEF P
-
-LEMMA PartialBlockReserved ==
-  ASSUME TypeInv, ReqInv, RetainedInv, NEW r \in Running,
-         NEW c \in Appended, NEW k \in StepIndices(n[r], n[r])
-  PROVE  tab[r][c][k] # None /\ bstate[tab[r][c][k]] = "private"
-  <1>1. r \in Requests /\ phase[r] = "running" /\ n[r] \in Nat
-        /\ B \in Nat /\ B >= 1 /\ k \in Indices /\ k \in Nat /\ k >= 1
-        /\ (k - 1) * B < n[r] /\ k * B > n[r]
-        /\ Window[c] \in Nat
-    BY Assumptions DEF Running, TypeInv, Sizes, StepIndices, Indices, Appended
-  <1>2. (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B
-    BY <1>1, MulSub1
-  <1>3. n[r] >= 1 /\ n[r] \in 1 .. n[r]
-    BY <1>1, <1>2
-  <1>4. BlockOf(n[r]) = k
-    <2>1. n[r] - (k - 1) * B \in Slots
-      BY <1>1, <1>2 DEF Slots
-    <2>2. (k - 1) * B + (n[r] - (k - 1) * B) = n[r]
-      BY <1>1, <1>2
+LEMMA RanMono ==
+  ASSUME TypeInv, ReqInv, StepInv, NEW r \in Running,
+         NEW j1 \in 1 .. LastRan(r), NEW j2 \in j1 .. LastRan(r)
+  PROVE  steps[r][j1].m <= steps[r][j2].m
+  <1>1. r \in Requests /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
+        /\ LastRan(r) \in 0 .. Len(steps[r])
+        /\ \A i \in 1 .. Len(steps[r]) : steps[r][i].fwd <=> i <= LastRan(r)
+    BY RanPrefix, LenProperties DEF Running, TypeInv
+  <1>2. j1 \in 1 .. Len(steps[r]) /\ steps[r][j1] \in StepRec /\ steps[r][j1].m \in Nat
+    BY <1>1, ElementOfSeq DEF StepRec
+  <1> DEFINE P(k) == k \in j1 .. LastRan(r) => steps[r][j1].m <= steps[r][k].m
+  <1>3. P(0)
+    OBVIOUS
+  <1>4. \A k \in Nat : P(k) => P(k + 1)
+    <2> SUFFICES ASSUME NEW k \in Nat, P(k), k + 1 \in j1 .. LastRan(r)
+                 PROVE  steps[r][j1].m <= steps[r][k + 1].m
+      BY DEF P
+    <2>1. CASE k + 1 = j1
+      BY <1>2, <2>1
+    <2>2. CASE k + 1 > j1
+      <3>1. k \in j1 .. LastRan(r) /\ k \in 1 .. Len(steps[r]) /\ k + 1 \in 1 .. Len(steps[r])
+            /\ k + 1 # 1 /\ (k + 1) - 1 = k /\ steps[r][k + 1].fwd
+        BY <1>1, <2>2
+      <3>2. steps[r][k] \in StepRec /\ steps[r][k].m \in Nat
+            /\ steps[r][k + 1] \in StepRec /\ steps[r][k + 1].m \in Nat
+        BY <1>1, <3>1, ElementOfSeq DEF StepRec
+      <3>3. steps[r][j1].m <= steps[r][k].m
+        BY <3>1 DEF P
+      <3>4. steps[r][k + 1].base = steps[r][k].m /\ steps[r][k + 1].base < steps[r][k + 1].m
+        BY <3>1 DEF StepInv
+      <3> QED
+        BY <1>2, <3>2, <3>3, <3>4
     <2> QED
-      BY <1>1, <2>1, <2>2, BlockSlotUnique
-  <1>5. Reads(r, c, n[r])
-    BY <1>1 DEF Reads
-  <1>6. tab[r][c][k] # None
-    BY <1>3, <1>4, <1>5 DEF RetainedInv
+      BY <1>1, <2>1, <2>2
+  <1>5. HIDE DEF P
+  <1>6. \A k \in Nat : P(k)
+    BY ONLY <1>3, <1>4, NI!NatInduction
   <1> QED
-    BY <1>1, <1>6 DEF ReqInv
+    BY <1>1, <1>6 DEF P
 
-LEMMA PartialBlockReservedPrime ==
-  ASSUME TypeInv', ReqInv', RetainedInv', NEW r \in Running',
-         NEW c \in Appended, NEW k \in StepIndices(n'[r], n'[r])
-  PROVE  tab'[r][c][k] # None /\ bstate'[tab'[r][c][k]] = "private"
-  <1>1. r \in Requests /\ phase'[r] = "running" /\ n'[r] \in Nat
-        /\ B \in Nat /\ B >= 1 /\ k \in Indices /\ k \in Nat /\ k >= 1
-        /\ (k - 1) * B < n'[r] /\ k * B > n'[r]
-        /\ Window[c] \in Nat
-    BY Assumptions DEF Running, TypeInv, Sizes, StepIndices, Indices, Appended
-  <1>2. (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B
-    BY <1>1, MulSub1
-  <1>3. n'[r] >= 1 /\ n'[r] \in 1 .. n'[r]
-    BY <1>1, <1>2
-  <1>4. BlockOf(n'[r]) = k
-    <2>1. n'[r] - (k - 1) * B \in Slots
-      BY <1>1, <1>2 DEF Slots
-    <2>2. (k - 1) * B + (n'[r] - (k - 1) * B) = n'[r]
-      BY <1>1, <1>2
-    <2> QED
-      BY <1>1, <2>1, <2>2, BlockSlotUnique
-  <1>5. Reads(r, c, n[r])'
-    BY <1>1 DEF Reads
-  <1>6. tab'[r][c][k] # None
-    BY <1>3, <1>4, <1>5 DEF RetainedInv, Reads
+(* Every step that ran left a prefix of the device's progress.             *)
+LEMMA RanDev ==
+  ASSUME TypeInv, ReqInv, StepInv, NEW r \in Running, NEW j \in 1 .. LastRan(r)
+  PROVE  /\ steps[r][j].m <= DevN(r)
+         /\ Len(steps[r][j].out) <= Len(DevRec(r))
+         /\ Prefix(DevRec(r), Len(steps[r][j].out)) = steps[r][j].out
+  <1>1. LastRan(r) \in 0 .. Len(steps[r]) /\ LastRan(r) # 0
+    BY RanPrefix
+  <1>2. DevN(r) = steps[r][LastRan(r)].m /\ DevRec(r) = steps[r][LastRan(r)].out
+    BY <1>1 DEF DevN, DevRec
+  <1>3. LastRan(r) \in j .. LastRan(r)
+    BY <1>1
   <1> QED
-    BY <1>1, <1>6 DEF ReqInv
+    BY <1>2, <1>3, RanMono, RanPrefixAgree
 
 -----------------------------------------------------------------------------
-(* Keys, contents, and non-Nothing lemmas.                                 *)
+(* Keys, contents, cells, and values.                                      *)
 
 LEMMA KeyVersionDesign == \A v : KeyVersion(v) = v
   BY Assumptions DEF KeyVersion, Design
+
+LEMMA KeyAfterDesign == \A c : KeyAfter(c) = After[c]
+  BY Assumptions DEF KeyAfter, Design
+
+LEMMA AfterProps == \A c \in Contexts : After[c] \in Nat /\ After[c] <= 1
+  BY Assumptions DEF Sizes
 
 LEMMA ContentNotNothing ==
   /\ \A v, c, s, i : PosContent(v, c, s, i) # Nothing
@@ -1285,20 +1371,41 @@ LEMMA ContentNotNothing ==
   <1> QED
     BY <1>1, <1>2, <1>3
 
+(* A position's content over a record is its content over every record     *)
+(* extending it, once the record holds the tokens it depends on.           *)
+LEMMA PosContentExtend ==
+  ASSUME NEW v, NEW c \in Contexts, NEW s1 \in Seq(Vocab), NEW s2 \in Seq(Vocab),
+         NEW i \in Nat, i >= 1, i + After[c] <= Len(s1),
+         Len(s1) <= Len(s2), Prefix(s2, Len(s1)) = s1
+  PROVE  PosContent(v, c, s1, i) = PosContent(v, c, s2, i)
+  <1>1. After[c] \in Nat /\ Len(s1) \in Nat
+    BY AfterProps, LenProperties
+  <1>2. i + After[c] \in Nat /\ i <= Len(s1)
+    BY <1>1
+  <1>3. Prefix(Prefix(s2, Len(s1)), i + After[c]) = Prefix(s2, i + After[c])
+    BY <1>1, <1>2, PrefixOfPrefix
+  <1>4. \A p \in 1 .. Len(s1) : Prefix(s2, Len(s1))[p] = s2[p]
+    BY <1>1, PrefixProps
+  <1>5. Prefix(s1, i + After[c]) = Prefix(s2, i + After[c]) /\ s1[i] = s2[i]
+    BY <1>2, <1>3, <1>4
+  <1> QED
+    BY <1>5 DEF PosContent
+
 LEMMA BlockKeyContent ==
-  ASSUME NEW v, NEW c \in Appended, NEW s \in Seq(Vocab),
-         NEW k \in Indices, k * B <= Len(s)
+  ASSUME NEW v, NEW c \in Contexts, NEW s \in Seq(Vocab),
+         NEW k \in Nat, k >= 1, k * B + After[c] <= Len(s)
   PROVE  \A j \in Slots :
            KeyContent(BlockKey(v, c, s, k))[j] = PosContent(v, c, s, (k - 1) * B + j)
-  <1>1. B \in Nat /\ B >= 1 /\ k \in Nat /\ k >= 1 /\ k - 1 \in Nat /\ ByContent[c] \in BOOLEAN
-    BY Assumptions DEF Sizes, Indices, Appended
+  <1>1. B \in Nat /\ B >= 1 /\ k - 1 \in Nat /\ ByContent[c] \in BOOLEAN /\ After[c] \in Nat
+        /\ (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B /\ k * B <= Len(s)
+    BY Assumptions, MulSub1, AfterProps DEF Sizes
   <1>2. CASE ByContent[c]
     <2> DEFINE x == SubSeq(s, (k - 1) * B + 1, k * B)
                key == BlockKey(v, c, s, k)
     <2>1. key = <<v, c, "content", x>>
       BY <1>2, KeyVersionDesign DEF BlockKey
     <2>2. x \in Seq(Vocab) /\ Len(x) = B /\ \A j \in Slots : x[j] = s[(k - 1) * B + j]
-      BY SubSeqBlockProps
+      BY <1>1, SubSeqBlockProps
     <2>3. SUFFICES ASSUME NEW j \in Slots
                    PROVE  KeyContent(key)[j] = PosContent(v, c, s, (k - 1) * B + j)
       OBVIOUS
@@ -1309,161 +1416,252 @@ LEMMA BlockKeyContent ==
     <2> QED
       BY <2>2, <2>4, <2>5
   <1>3. CASE ~ByContent[c]
-    <2> DEFINE x == Prefix(s, k * B)
+    <2> DEFINE a == After[c]
+               x == Prefix(s, k * B + a)
                key == BlockKey(v, c, s, k)
     <2>1. key = <<v, c, "prefix", x>>
-      BY <1>3, KeyVersionDesign DEF BlockKey
-    <2>2. x \in Seq(Vocab) /\ Len(x) = k * B
+      BY <1>3, KeyVersionDesign, KeyAfterDesign DEF BlockKey
+    <2>2. x \in Seq(Vocab) /\ Len(x) = k * B + a
       BY <1>1, PrefixProps
     <2>3. SUFFICES ASSUME NEW j \in Slots
                    PROVE  KeyContent(key)[j] = PosContent(v, c, s, (k - 1) * B + j)
       OBVIOUS
     <2>4. j \in Nat /\ j >= 1 /\ j <= B
       BY <1>1 DEF Slots
-    <2>5. Len(x) - B + j = (k - 1) * B + j
+    <2>5. Len(x) - B + j = (k - 1) * B + j + a
       BY <1>1, <2>2, <2>4
-    <2>6. Prefix(x, (k - 1) * B + j) = Prefix(s, (k - 1) * B + j)
+    <2>6. Prefix(x, (k - 1) * B + j + a) = Prefix(s, (k - 1) * B + j + a)
       BY <1>1, <2>4, PrefixOfPrefix
     <2>7. KeyContent(key)[j] = <<v, c, Prefix(x, Len(x) - B + j)>>
       BY <2>1 DEF KeyContent
-    <2>8. PosContent(v, c, s, (k - 1) * B + j) = <<v, c, Prefix(s, (k - 1) * B + j)>>
+    <2>8. PosContent(v, c, s, (k - 1) * B + j) = <<v, c, Prefix(s, (k - 1) * B + j + a)>>
       BY <1>3 DEF PosContent
     <2> QED
       BY <2>5, <2>6, <2>7, <2>8
   <1> QED
-    BY <1>1, <1>2, <1>3
+    BY <1>2, <1>3
 
-LEMMA BlockKeyValid ==
-  ASSUME NEW v_max \in Nat, NEW v \in 1 .. v_max, NEW ev,
-         NEW c \in Appended, NEW s \in Seq(Vocab),
-         NEW k \in Indices, k * B <= Len(s),
-         ~ByContent[c] => Prefix(s, k * B) \in ev
-  PROVE  ValidKeyAt(BlockKey(v, c, s, k), v_max, ev)
-  <1>1. B \in Nat /\ B >= 1 /\ k \in Nat /\ k >= 1 /\ k - 1 \in Nat /\ ByContent[c] \in BOOLEAN
-    BY Assumptions DEF Sizes, Indices, Appended
-  <1>2. CASE ByContent[c]
-    <2> DEFINE x == SubSeq(s, (k - 1) * B + 1, k * B)
-               key == BlockKey(v, c, s, k)
-    <2>1. key = <<v, c, "content", x>>
-      BY <1>2, KeyVersionDesign DEF BlockKey
-    <2>2. x \in Seq(Vocab) /\ Len(x) = B
-      BY SubSeqBlockProps
+(* A block's key over a record is its key over every record extending it, *)
+(* once the record holds the tokens the key covers.                        *)
+LEMMA BlockKeyExtend ==
+  ASSUME NEW v, NEW c \in Contexts, NEW s1 \in Seq(Vocab), NEW s2 \in Seq(Vocab),
+         NEW k \in Nat, k >= 1, k * B + After[c] <= Len(s1),
+         Len(s1) <= Len(s2), Prefix(s2, Len(s1)) = s1
+  PROVE  BlockKey(v, c, s1, k) = BlockKey(v, c, s2, k)
+  <1>1. B \in Nat /\ B >= 1 /\ (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B
+        /\ After[c] \in Nat /\ Len(s1) \in Nat /\ Len(s2) \in Nat /\ k * B <= Len(s1)
+        /\ k * B <= Len(s2) /\ k * B + After[c] <= Len(s2)
+    BY Assumptions, MulSub1, AfterProps, LenProperties DEF Sizes
+  <1>2. \A p \in 1 .. Len(s1) : s1[p] = s2[p]
+    <2>1. \A p \in 1 .. Len(s1) : Prefix(s2, Len(s1))[p] = s2[p]
+      BY <1>1, PrefixProps
     <2> QED
-      BY <1>2, <2>1, <2>2 DEF ValidKeyAt, Appended
-  <1>3. CASE ~ByContent[c]
-    <2> DEFINE x == Prefix(s, k * B)
-               key == BlockKey(v, c, s, k)
-    <2>1. key = <<v, c, "prefix", x>>
-      BY <1>3, KeyVersionDesign DEF BlockKey
-    <2>2. x \in Seq(Vocab) /\ Len(x) = k * B /\ x \in ev
-      BY <1>1, <1>3, PrefixProps
-    <2>3. (k * B) >= B /\ (k * B) % B = 0
-      <3>1. (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B /\ k * B >= B
-        BY <1>1, MulSub1
-      <3>2. 0 \in 0 .. (B - 1) /\ k * B = k * B + 0
-        BY <1>1, <3>1
-      <3>3. (k * B) % B = 0
-        BY <1>1, <3>1, <3>2, DivModUnique
-      <3> QED
-        BY <3>1, <3>3
+      BY <2>1
+  <1>3. SubSeq(s1, (k - 1) * B + 1, k * B) = SubSeq(s2, (k - 1) * B + 1, k * B)
+    <2> DEFINE x1 == SubSeq(s1, (k - 1) * B + 1, k * B)
+               x2 == SubSeq(s2, (k - 1) * B + 1, k * B)
+    <2>1. x1 \in Seq(Vocab) /\ Len(x1) = B /\ \A j \in Slots : x1[j] = s1[(k - 1) * B + j]
+      BY <1>1, SubSeqBlockProps
+    <2>2. x2 \in Seq(Vocab) /\ Len(x2) = B /\ \A j \in Slots : x2[j] = s2[(k - 1) * B + j]
+      BY <1>1, SubSeqBlockProps
+    <2>3. \A j \in Slots : (k - 1) * B + j \in 1 .. Len(s1)
+      BY <1>1 DEF Slots
+    <2>4. \A j \in 1 .. Len(x1) : x1[j] = x2[j]
+      BY <1>2, <2>1, <2>2, <2>3 DEF Slots
     <2> QED
-      BY <1>3, <2>1, <2>2, <2>3 DEF ValidKeyAt, Appended
+      BY <2>1, <2>2, <2>4, SeqEqual
+  <1>4. Prefix(s1, k * B + After[c]) = Prefix(s2, k * B + After[c])
+    <2>1. Prefix(Prefix(s2, Len(s1)), k * B + After[c]) = Prefix(s2, k * B + After[c])
+      BY <1>1, PrefixOfPrefix
+    <2> QED
+      BY <2>1
   <1> QED
-    BY <1>1, <1>2, <1>3
+    BY <1>3, <1>4, KeyVersionDesign, KeyAfterDesign DEF BlockKey
 
 LEMMA SnapKeyContent ==
-  ASSUME NEW v_max \in Nat, NEW v \in 1 .. v_max, NEW ev,
-         NEW c \in Overwritten, NEW s \in Seq(Vocab),
-         NEW d \in Nat, d >= B, d % B = 0, d <= Len(s), Prefix(s, d) \in ev
-  PROVE  /\ ValidKeyAt(SnapKey(v, c, s, d), v_max, ev)
-         /\ KeyContent(SnapKey(v, c, s, d)) = [j \in Slots |-> IF j = 1 THEN StateAt(v, c, s, d) ELSE Nothing]
+  ASSUME NEW v, NEW c, NEW s, NEW d
+  PROVE  /\ SnapKey(v, c, s, d) = <<v, c, "snapshot", Prefix(s, d)>>
+         /\ KeyContent(SnapKey(v, c, s, d))
+              = [j \in Slots |-> IF j = 1 THEN StateAt(v, c, s, d) ELSE Nothing]
   <1>1. SnapKey(v, c, s, d) = <<v, c, "snapshot", Prefix(s, d)>>
     BY KeyVersionDesign DEF SnapKey
-  <1>2. Prefix(s, d) \in Seq(Vocab) /\ Len(Prefix(s, d)) = d
-    BY PrefixProps
-  <1>3. ValidKeyAt(SnapKey(v, c, s, d), v_max, ev)
-    BY <1>1, <1>2 DEF ValidKeyAt, Overwritten
-  <1>4. KeyContent(SnapKey(v, c, s, d)) = [j \in Slots |-> IF j = 1 THEN StateAt(v, c, s, d) ELSE Nothing]
+  <1> QED
     BY <1>1 DEF KeyContent, StateAt
-  <1> QED
-    BY <1>3, <1>4
 
------------------------------------------------------------------------------
-(* Helper: Holds / Held / Lookup / TheBlock consequences of IndInv.        *)
-
-LEMMA HeldDef ==
-  ASSUME NEW r \in Requests, NEW b
-  PROVE  b \in Held(r) <=> (b # None /\ Holds(r, b))
-  <1>1. b \in {tab[r][x[1]][x[2]] : x \in Contexts \X Indices}
-        <=> \E c \in Contexts, k \in Indices : tab[r][c][k] = b
-    <2>1. (b \in {tab[r][x[1]][x[2]] : x \in Contexts \X Indices})
-          => \E c \in Contexts, k \in Indices : tab[r][c][k] = b
-      <3> SUFFICES ASSUME b \in {tab[r][x[1]][x[2]] : x \in Contexts \X Indices}
-                   PROVE  \E c \in Contexts, k \in Indices : tab[r][c][k] = b
-        OBVIOUS
-      <3>1. PICK x \in Contexts \X Indices : tab[r][x[1]][x[2]] = b
-        OBVIOUS
-      <3>2. x[1] \in Contexts /\ x[2] \in Indices
-        BY <3>1
-      <3> QED
-        BY <3>1, <3>2
-    <2>2. (\E c \in Contexts, k \in Indices : tab[r][c][k] = b)
-          => b \in {tab[r][x[1]][x[2]] : x \in Contexts \X Indices}
-      <3> SUFFICES ASSUME \E c \in Contexts, k \in Indices : tab[r][c][k] = b
-                   PROVE  b \in {tab[r][x[1]][x[2]] : x \in Contexts \X Indices}
-        OBVIOUS
-      <3>1. PICK c \in Contexts, k \in Indices : tab[r][c][k] = b
-        OBVIOUS
-      <3>2. <<c, k>> \in Contexts \X Indices /\ tab[r][<<c, k>>[1]][<<c, k>>[2]] = b
-        BY <3>1
-      <3> QED
-        BY <3>2
-    <2> QED
-      BY <2>1, <2>2
-  <1>2. b \in {live[r][c] : c \in Contexts}
-        <=> \E c \in Contexts : live[r][c] = b
-    OBVIOUS
-  <1> QED
-    BY <1>1, <1>2 DEF Held, Holds
-
-LEMMA HoldsInHeld ==
-  ASSUME TypeInv, NEW r \in Requests, NEW b \in Blocks
-  PROVE  Holds(r, b) <=> b \in Held(r)
-  <1>1. b # None
-    BY Assumptions DEF Sizes
-  <1> QED
-    BY <1>1, HeldDef
-
-LEMMA TheBlockProps ==
-  ASSUME BlockInv, NEW g \in Groups, NEW key, Found(g, key)
-  PROVE  LET b == TheBlock(g, key) IN
-         /\ b \in Blocks
-         /\ bstate[b] = "shared"
-         /\ bgrp[b] = g
-         /\ bkey[b] = key
-         /\ ValidKey(key)
-         /\ bval[b] = KeyContent(key)
-  <1>1. \E b \in Lookup(g, key) : TRUE
+(* The value a group's catalogue gives a key it knows is what the key      *)
+(* names.                                                                  *)
+LEMMA ValOfKeyed ==
+  ASSUME Keyed, NEW g, NEW key, Found(g, key)
+  PROVE  ValOf(g, key) = KeyContent(key)
+  <1>1. (CHOOSE s \in Lookup(g, key) : TRUE) \in Lookup(g, key)
     BY DEF Found
-  <1>2. TheBlock(g, key) \in Lookup(g, key)
-    BY <1>1 DEF TheBlock
   <1> QED
-    BY <1>2 DEF Lookup, BlockInv
+    BY <1>1 DEF ValOf, Lookup, Keyed
+
+LEMMA CellProps ==
+  /\ None \in Cell /\ Own \in Cell /\ None # Own
+  /\ ~IsRef(None) /\ ~IsRef(Own)
+  /\ \A x \in Cell : x = None \/ x = Own \/ IsRef(x)
+  /\ \A key : IsRef(Ref(key)) /\ KeyOf(Ref(key)) = key /\ Ref(key) # None /\ Ref(key) # Own
+  /\ \A v \in Nat, c \in Contexts, s \in Seq(Vocab), k \in Nat : Ref(BlockKey(v, c, s, k)) \in Cell
+  /\ \A v \in Nat, c \in Contexts, s \in Seq(Vocab), d \in Nat : Ref(SnapKey(v, c, s, d)) \in Cell
+  <1>1. None \in Cell /\ Own \in Cell /\ None # Own /\ ~IsRef(None) /\ ~IsRef(Own)
+    BY DEF Cell, None, Own, IsRef
+  <1>2. \A x \in Cell : x = None \/ x = Own \/ IsRef(x)
+    BY DEF Cell, IsRef, Ref
+  <1>3. \A key : IsRef(Ref(key)) /\ KeyOf(Ref(key)) = key /\ Ref(key) # None /\ Ref(key) # Own
+    BY DEF IsRef, Ref, KeyOf, None, Own
+  <1>4. \A v \in Nat, c \in Contexts, s \in Seq(Vocab), k \in Nat : Ref(BlockKey(v, c, s, k)) \in Cell
+    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts, NEW s \in Seq(Vocab), NEW k \in Nat
+                 PROVE  Ref(BlockKey(v, c, s, k)) \in Cell
+      OBVIOUS
+    <2>1. <<v, c, s, k>> \in Nat \X Contexts \X Seq(Vocab) \X Nat
+      OBVIOUS
+    <2>2. BlockKey(v, c, s, k) \in Keys
+      BY <2>1 DEF Keys
+    <2> QED
+      BY <2>2 DEF Cell
+  <1>5. \A v \in Nat, c \in Contexts, s \in Seq(Vocab), d \in Nat : Ref(SnapKey(v, c, s, d)) \in Cell
+    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts, NEW s \in Seq(Vocab), NEW d \in Nat
+                 PROVE  Ref(SnapKey(v, c, s, d)) \in Cell
+      OBVIOUS
+    <2>1. <<v, c, s, d>> \in Nat \X Contexts \X Seq(Vocab) \X Nat
+      OBVIOUS
+    <2>2. SnapKey(v, c, s, d) \in Keys
+      BY <2>1 DEF Keys
+    <2> QED
+      BY <2>2 DEF Cell
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5
+
+LEMMA ValProps ==
+  /\ Nothing \in Val
+  /\ \A v \in Nat, c \in Contexts, s \in Seq(Vocab), i \in Nat : PosContent(v, c, s, i) \in Val
+  /\ \A v \in Nat, c \in Contexts : Draft(v, c) \in Val
+  /\ \A v \in Nat, c \in Contexts, s \in Seq(Vocab), d \in Nat : StateAt(v, c, s, d) \in Val
+  /\ Blank \in [Slots -> Val]
+  /\ BlankTab \in [Contexts -> [Indices -> [Slots -> Val]]]
+  /\ NoVal \in [Contexts -> Val]
+  <1>1. Nothing \in Val
+    BY DEF Val
+  <1>2. \A v \in Nat, c \in Contexts, s \in Seq(Vocab), i \in Nat : PosContent(v, c, s, i) \in Val
+    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts, NEW s \in Seq(Vocab), NEW i \in Nat
+                 PROVE  PosContent(v, c, s, i) \in Val
+      OBVIOUS
+    <2>1. <<v, c, s, i>> \in Nat \X Contexts \X Seq(Vocab) \X Nat
+      OBVIOUS
+    <2> QED
+      BY <2>1 DEF Val
+  <1>3. \A v \in Nat, c \in Contexts : Draft(v, c) \in Val
+    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts
+                 PROVE  Draft(v, c) \in Val
+      OBVIOUS
+    <2>1. <<v, c>> \in Nat \X Contexts
+      OBVIOUS
+    <2> QED
+      BY <2>1 DEF Val
+  <1>4. \A v \in Nat, c \in Contexts, s \in Seq(Vocab), d \in Nat : StateAt(v, c, s, d) \in Val
+    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts, NEW s \in Seq(Vocab), NEW d \in Nat
+                 PROVE  StateAt(v, c, s, d) \in Val
+      OBVIOUS
+    <2>1. <<v, c, s, d>> \in Nat \X Contexts \X Seq(Vocab) \X Nat
+      OBVIOUS
+    <2> QED
+      BY <2>1 DEF Val
+  <1>5. Blank \in [Slots -> Val] /\ BlankTab \in [Contexts -> [Indices -> [Slots -> Val]]]
+        /\ NoVal \in [Contexts -> Val]
+    BY <1>1 DEF Blank, BlankTab, NoVal
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5
+
+LEMMA EmptyProps ==
+  /\ Empty \in [Contexts -> [Indices -> Cell]]
+  /\ NoLive \in [Contexts -> BOOLEAN]
+  /\ \A c \in Contexts, k \in Indices : Empty[c][k] = None
+  /\ \A c \in Contexts, k \in Indices : BlankTab[c][k] = Blank
+  /\ \A c \in Contexts : NoLive[c] = FALSE /\ NoVal[c] = Nothing
+  BY CellProps DEF Empty, NoLive, BlankTab, NoVal
 
 LEMMA AppendedDisjointOverwritten ==
   /\ Appended \cap Overwritten = {}
   /\ Appended \cup Overwritten = Contexts
-  /\ IsFiniteSet(Appended)
-  /\ IsFiniteSet(Overwritten)
-  BY Assumptions, FS_Subset DEF Sizes, Appended, Overwritten
+  /\ \A c \in Contexts : c \in Appended <=> c \notin Overwritten
+  BY Assumptions DEF Sizes, Appended, Overwritten
 
-LEMMA IndicesFinite == IsFiniteSet(Indices)
-  <1>1. B \in Nat /\ B >= 1 /\ MaxLen \in Nat /\ MaxLen >= 1
+-----------------------------------------------------------------------------
+(* The content a running request's position holds through the device's    *)
+(* progress: what its record names.                                        *)
+
+LEMMA ContentHolds ==
+  ASSUME TypeInv, CatalogInv, ReqInv, IsoInv, StepInv, RefInv, OwnInv,
+         NEW r \in Running, NEW c \in Appended, NEW i \in 1 .. DevN(r),
+         tab[r][c][BlockOf(i)] # None
+  PROVE  Content(r, c, i) = PosContent(ver, c, DevRec(r), i)
+  <1>1a. r \in Requests /\ phase[r] = "running" /\ c \in Contexts
+    BY DEF Running, Appended
+  <1>1b. n[r] \in Nat /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat
+    BY <1>1a, ReqTypes
+  <1>1c. n[r] < Len(rec[r])
+    BY <1>1a DEF ReqInv
+  <1>1d. DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab)
+         /\ Len(rec[r]) <= Len(DevRec(r)) /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+    BY RanStepBounds
+  <1>1e. ver \in Nat
+    BY DEF TypeInv
+  <1>1f. MaxLen \in Nat /\ B \in Nat /\ B >= 1
     BY Assumptions DEF Sizes
-  <1>2. (MaxLen + B - 1) \div B \in Nat
+  <1>1g. After[c] \in Nat /\ After[c] <= 1
+    BY <1>1a, AfterProps
+  <1>1. /\ r \in Requests /\ phase[r] = "running" /\ c \in Contexts
+        /\ n[r] \in Nat /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ n[r] < Len(rec[r])
+        /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab)
+        /\ Len(rec[r]) <= Len(DevRec(r)) /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+        /\ ver \in Nat /\ MaxLen \in Nat /\ B \in Nat /\ B >= 1
+        /\ After[c] \in Nat /\ After[c] <= 1
+    BY ONLY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g
+  <1>2. i \in Nat /\ i >= 1 /\ i <= MaxLen
     BY <1>1
+  <1> DEFINE k == BlockOf(i)
+             j == SlotOf(i)
+             x == tab[r][c][k]
+  <1>3. k \in Indices /\ j \in Slots /\ (k - 1) * B + j = i /\ i <= k * B
+    <2>1. MaxAhead \in Nat
+      BY MaxAheadProps
+    <2>2. i <= MaxLen + MaxAhead
+      BY <1>1, <1>2, <2>1
+    <2> QED
+      BY <1>2, <2>2, BlockSlotProps
+  <1>4. x \in Cell
+    BY <1>1, <1>3 DEF TypeInv
+  <1>5. CASE x = Own
+    <2>1. Content(r, c, i) = pval[r][c][k][j]
+      BY <1>5 DEF Content
+    <2> QED
+      BY <1>5, <2>1 DEF OwnInv
+  <1>6. CASE IsRef(x)
+    <2>1. x # Own
+      BY <1>6, CellProps
+    <2>2. Content(r, c, i) = ValOf(grp[r], KeyOf(x))[j]
+      BY <1>6, <2>1 DEF Content
+    <2>3. Found(grp[r], KeyOf(x))
+      BY <1>1, <1>3, <1>6 DEF IsoInv
+    <2>4. k * B <= n[r] /\ KeyOf(x) = BlockKey(ver, c, rec[r], k)
+      BY <1>3, <1>6 DEF RefInv
+    <2>5. ValOf(grp[r], KeyOf(x)) = KeyContent(KeyOf(x))
+      BY <2>3, ValOfKeyed DEF CatalogInv
+    <2>6. k \in Nat /\ k >= 1 /\ k * B + After[c] <= Len(rec[r])
+      BY <1>1, <1>3, <2>4 DEF Indices
+    <2>7. KeyContent(BlockKey(ver, c, rec[r], k))[j] = PosContent(ver, c, rec[r], (k - 1) * B + j)
+      BY <1>1, <1>3, <2>6, BlockKeyContent
+    <2>8. PosContent(ver, c, rec[r], i) = PosContent(ver, c, DevRec(r), i)
+      <3>1. i + After[c] <= Len(rec[r])
+        BY <1>1, <1>3, <2>6
+      <3> QED
+        BY <1>1, <1>2, <3>1, PosContentExtend
+    <2> QED
+      BY <1>3, <2>2, <2>4, <2>5, <2>7, <2>8
   <1> QED
-    BY <1>2, FS_Interval DEF Indices
+    BY <1>4, <1>5, <1>6, CellProps
 
 -----------------------------------------------------------------------------
 (* Initiation: Init => IndInv.                                             *)
@@ -1471,81 +1669,65 @@ LEMMA IndicesFinite == IsFiniteSet(Indices)
 THEOREM InitInv == Init => IndInv
   <1> SUFFICES ASSUME Init PROVE IndInv
     OBVIOUS
+  <1>0. Running = {}
+    BY DEF Init, Running
   <1>1. TypeInv
-    <2>1. B \in Nat /\ B >= 1 /\ MaxLen \in Nat /\ MaxLen >= 1
-          /\ MaxBound \in Nat /\ MaxInFlight \in Nat
-          /\ MaxVersions \in Nat /\ MaxVersions >= 1
-          /\ MaxFaults \in Nat /\ MaxMoves \in Nat /\ MaxPreempts \in Nat
+    <2>1. MaxLen \in Nat /\ MaxVersions \in Nat /\ MaxVersions >= 1
+          /\ MaxFaults \in Nat /\ MaxMoves \in Nat /\ MaxPreempts \in Nat /\ MaxForgets \in Nat
+          /\ MaxInFlight \in Nat
       BY Assumptions DEF Sizes
-    <2>2. /\ phase \in [Requests -> {"waiting", "running", "done"}]
+    <2>2. /\ phase \in [Requests -> {"waiting", "running", "done", "free"}]
           /\ rec \in [Requests -> Seq(Vocab)]
           /\ \A r \in Requests : Len(rec[r]) >= 1
-          /\ \A r \in Requests : phase[r] # "done" => Len(rec[r]) <= MaxLen
+          /\ \A r \in Requests : phase[r] \in {"waiting", "running"} => Len(rec[r]) <= MaxLen
           /\ n \in [Requests -> 0 .. MaxLen]
           /\ grp \in [Requests -> Groups]
       BY <2>1, Assumptions DEF Init, Sizes
-    <2>3. /\ tab \in [Requests -> [Contexts -> [Indices -> Blocks \cup {None}]]]
-          /\ live \in [Requests -> [Contexts -> Blocks \cup {None}]]
-      BY DEF Init, NoTab, Empty, NoLive
+    <2>3. /\ tab \in [Requests -> [Contexts -> [Indices -> Cell]]]
+          /\ live \in [Requests -> [Contexts -> BOOLEAN]]
+          /\ pval \in [Requests -> [Contexts -> [Indices -> [Slots -> Val]]]]
+          /\ lval \in [Requests -> [Contexts -> Val]]
+      BY EmptyProps, ValProps DEF Init
     <2>4. /\ steps \in [Requests -> Seq(StepRec)]
           /\ \A r \in Requests : Len(steps[r]) <= MaxInFlight
       BY <2>1, EmptySeq DEF Init
-    <2>5. /\ bstate \in [Blocks -> {"free", "private", "shared"}]
-          /\ DOMAIN bkey = Blocks
-          /\ DOMAIN bval = Blocks
-          /\ \A b \in Blocks : DOMAIN bval[b] = Slots
-          /\ bgrp \in [Blocks -> Groups \cup {None}]
-          /\ ver \in 1 .. MaxVersions
+    <2>5. /\ ver \in 1 .. MaxVersions
           /\ faults \in 0 .. MaxFaults
           /\ moves \in 0 .. MaxMoves
           /\ preempts \in 0 .. MaxPreempts
-          /\ ever \subseteq Seq(Vocab)
-      BY <2>1 DEF Init, Blank
+          /\ forgets \in 0 .. MaxForgets
+      BY <2>1 DEF Init
     <2> QED
       BY <2>2, <2>3, <2>4, <2>5 DEF TypeInv
-  <1>2. BlockInv
-    BY DEF Init, BlockInv
+  <1>2. CatalogInv
+    BY DEF Init, CatalogInv, Keyed, Published
   <1>3. ReqInv
-    BY DEF Init, ReqInv, NoTab
-  <1>4. StepInv
-    BY DEF Init, StepInv, Running
-  <1>5. ContentInv
-    BY DEF Init, ContentInv, Running
-  <1>6. RetainedInv
-    BY DEF Init, RetainedInv, Running
-  <1>7. PrivUnique
-    <2>1. \A b \in Blocks : bstate[b] = "free"
+    <2>1. \A r \in Requests : phase[r] # "running" /\ n[r] = 0 /\ steps[r] = <<>>
+          /\ tab[r] = Empty /\ live[r] = NoLive /\ pval[r] = BlankTab /\ lval[r] = NoVal
       BY DEF Init
-    <2>2. \A r \in Requests, c \in Contexts : live[r][c] = None
-      BY DEF Init, NoLive
-    <2>3. \A r \in Requests, c \in Contexts, k \in Indices : tab[r][c][k] = None
-      BY DEF Init, NoTab, Empty
     <2> QED
-      BY <2>1, <2>2, <2>3 DEF PrivUnique, Appended, Overwritten
-  <1>8. Bounded
-    <2> SUFFICES ASSUME NEW g \in Groups PROVE Used(g) <= Cap[g]
-      BY DEF Bounded
-    <2>1. {b \in Blocks : bstate[b] # "free" /\ bgrp[b] = g} = {}
-      BY DEF Init
-    <2>2. Used(g) = 0
-      BY <2>1, FS_EmptySet DEF Used
-    <2>3. Cap[g] \in Nat
-      BY Assumptions DEF Sizes
+      BY <2>1 DEF ReqInv
+  <1>4. IsoInv
+    <2>1. \A r \in Requests, c \in Contexts, k \in Indices :
+            tab[r][c][k] = None /\ pval[r][c][k] = Blank
+      BY EmptyProps DEF Init
     <2> QED
-      BY <2>2, <2>3
-  <1>9. FcnInv
-    BY DEF Init, Blank, FcnInv
+      BY <2>1, CellProps DEF IsoInv
+  <1>5. /\ StepInv /\ Reserved /\ OwnBound /\ RefInv /\ OwnInv /\ LiveInv /\ RetainedInv
+        /\ Filled /\ Windowed
+    BY <1>0 DEF StepInv, Reserved, OwnBound, RefInv, OwnInv, LiveInv, RetainedInv,
+                Filled, Windowed
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
 
 -----------------------------------------------------------------------------
-(* Safety follows from IndInv (C1-C6, C9 Reserved, C10 Published, C12      *)
-(* Released, and TypeOK).                                                  *)
+(* Safety follows from IndInv.                                             *)
 
 THEOREM InvSafe == IndInv => Safety /\ TypeOK
   <1> SUFFICES ASSUME IndInv PROVE Safety /\ TypeOK
     OBVIOUS
-  <1>0. TypeInv /\ BlockInv /\ ReqInv /\ StepInv /\ ContentInv /\ RetainedInv /\ PrivUnique /\ Bounded
+  <1>0. /\ TypeInv /\ CatalogInv /\ ReqInv /\ IsoInv /\ StepInv /\ Reserved /\ OwnBound
+        /\ RefInv /\ OwnInv /\ LiveInv /\ RetainedInv /\ Filled /\ Windowed
     BY DEF IndInv
   <1>1. TypeOK
     BY <1>0 DEF TypeInv, TypeOK
@@ -1555,159 +1737,349 @@ THEOREM InvSafe == IndInv => Safety /\ TypeOK
                         /\ n[r] <= DevN(r)
                         /\ \A c \in Appended, i \in 1 .. DevN(r) :
                               (Reads(r, c, i) /\ tab[r][c][BlockOf(i)] # None)
-                                  => /\ i <= Len(DevRec(r))
-                                     /\ bval[tab[r][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
+                                  => /\ i + After[c] <= Len(DevRec(r))
+                                     /\ Content(r, c, i) = PosContent(ver, c, DevRec(r), i)
                         /\ \A c \in Overwritten :
-                              /\ live[r][c] # None
+                              /\ live[r][c]
                               /\ DevN(r) <= Len(DevRec(r))
-                              /\ bval[live[r][c]][1] = StateAt(ver, c, DevRec(r), DevN(r))
+                              /\ lval[r][c] = StateAt(ver, c, DevRec(r), DevN(r))
       BY DEF Coherent
-    <2>1. r \in Requests /\ phase[r] = "running"
-      BY DEF Running
-    <2>2. /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab) /\ Len(DevRec(r)) \in Nat
+    <2>1. /\ r \in Requests /\ phase[r] = "running"
+          /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab) /\ Len(DevRec(r)) \in Nat
           /\ n[r] <= DevN(r) /\ DevN(r) < Len(DevRec(r))
           /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
-      BY <1>0, RanStepBounds, LenProperties
-    <2>3. \A c \in Overwritten : live[r][c] # None
-      BY <1>0, <2>1, Assumptions DEF ReqInv, Sizes
-    <2>4. \A i \in 1 .. DevN(r) : i <= Len(DevRec(r))
-      BY <2>2, Assumptions DEF Sizes
+      BY <1>0, RanStepBounds, LenProperties DEF Running
+    <2>2. \A c \in Appended, i \in 1 .. DevN(r) :
+            (Reads(r, c, i) /\ tab[r][c][BlockOf(i)] # None)
+                => /\ i + After[c] <= Len(DevRec(r))
+                   /\ Content(r, c, i) = PosContent(ver, c, DevRec(r), i)
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW i \in 1 .. DevN(r),
+                          tab[r][c][BlockOf(i)] # None
+                   PROVE  /\ i + After[c] <= Len(DevRec(r))
+                          /\ Content(r, c, i) = PosContent(ver, c, DevRec(r), i)
+        OBVIOUS
+      <3>1. After[c] \in Nat /\ After[c] <= 1
+        BY AfterProps DEF Appended
+      <3>2. i + After[c] <= Len(DevRec(r))
+        BY <2>1, <3>1
+      <3> QED
+        BY <1>0, <3>2, ContentHolds
+    <2>3. \A c \in Overwritten :
+            /\ live[r][c]
+            /\ DevN(r) <= Len(DevRec(r))
+            /\ lval[r][c] = StateAt(ver, c, DevRec(r), DevN(r))
+      <3> SUFFICES ASSUME NEW c \in Overwritten
+                   PROVE  /\ live[r][c]
+                          /\ DevN(r) <= Len(DevRec(r))
+                          /\ lval[r][c] = StateAt(ver, c, DevRec(r), DevN(r))
+        OBVIOUS
+      <3>1. c \in Contexts /\ live[r] = [x \in Contexts |-> x \in Overwritten]
+        BY <1>0, <2>1 DEF ReqInv, Overwritten
+      <3> QED
+        BY <1>0, <2>1, <3>1 DEF LiveInv
     <2> QED
-      BY <1>0, <2>1, <2>2, <2>3, <2>4 DEF ContentInv
+      BY <2>1, <2>2, <2>3
   <1>3. Retained
     <2> SUFFICES ASSUME NEW r \in Running, NEW c \in Appended, NEW i \in 1 .. n[r],
                         Reads(r, c, i)
-                 PROVE  LET b == tab[r][c][BlockOf(i)] IN
-                        b # None /\ bstate[b] # "free" /\ bval[b][SlotOf(i)] # Nothing
+                 PROVE  /\ tab[r][c][BlockOf(i)] # None
+                        /\ Content(r, c, i) # Nothing
       BY DEF Retained
-    <2>1. r \in Requests /\ phase[r] = "running" /\ n[r] \in 0 .. MaxLen /\ MaxLen \in Nat
-      BY <1>0, Assumptions DEF Running, TypeInv, Sizes
-    <2>2. i \in Nat /\ i >= 1 /\ i <= MaxLen /\ i \in 1 .. DevN(r)
-      <3>1. n[r] <= DevN(r) /\ DevN(r) \in 0 .. MaxLen
-        BY <1>0, RanStepBounds
-      <3> QED
-        BY <2>1, <3>1
-    <2>3. BlockOf(i) \in Indices /\ SlotOf(i) \in Slots
-      BY <2>2, BlockSlotProps
-    <2> DEFINE b == tab[r][c][BlockOf(i)]
-    <2>4. b # None
+    <2>1. tab[r][c][BlockOf(i)] # None
       BY <1>0 DEF RetainedInv
-    <2>5. bstate[b] # "free"
-      BY <1>0, <2>1, <2>3, <2>4 DEF ReqInv
-    <2>6. bval[b][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
-      BY <1>0, <2>2, <2>4 DEF ContentInv
-    <2>7. bval[b][SlotOf(i)] # Nothing
-      BY <2>6, ContentNotNothing
+    <2>2. n[r] <= DevN(r) /\ n[r] \in Nat /\ DevN(r) \in Nat
+      BY <1>0, RanStepBounds DEF Running, TypeInv
+    <2>3. i \in 1 .. DevN(r)
+      BY <2>2
+    <2>4. Content(r, c, i) = PosContent(ver, c, DevRec(r), i)
+      BY <1>0, <2>1, <2>3, ContentHolds
     <2> QED
-      BY <2>4, <2>5, <2>7
-  <1>4. Keyed
-    BY <1>0 DEF BlockInv, Keyed
-  <1>5. Snapshotted
-    BY <1>0 DEF BlockInv, ValidKey, ValidKeyAt, Snapshotted
-  <1>6. Reserved
-    <2> SUFFICES ASSUME NEW r \in Running, NEW c \in Appended,
-                        NEW k \in StepIndices(n[r], Upper(r))
-                 PROVE  LET b == tab[r][c][k] IN
-                        b # None /\ bstate[b] = "private" /\ HoldersOf(b) = {r}
-      BY DEF Reserved
-    <2> DEFINE b == tab[r][c][k]
-    <2>1. r \in Requests /\ c \in Contexts /\ k \in Indices
-      BY DEF Running, Appended, StepIndices
-    <2>2. b # None /\ bstate[b] = "private"
-      BY <1>0 DEF StepInv
-    <2>3. b \in Blocks /\ Holds(r, b)
-      BY <1>0, <2>1, <2>2 DEF TypeInv, Holds
-    <2>4. HoldersOf(b) = {r}
-      BY <1>0, <2>1, <2>2, <2>3 DEF HoldersOf, PrivUnique
+      BY <2>1, <2>4, ContentNotNothing
+  <1>4. Keyed /\ Published /\ Snapshotted
+    BY <1>0 DEF CatalogInv, Published, Snapshotted
+  <1>5. Isolated
+    <2>1. \A r \in Requests, c \in Contexts : ~live[r][c] => lval[r][c] = Nothing
+      <3> SUFFICES ASSUME NEW r \in Requests, NEW c \in Contexts, ~live[r][c]
+                   PROVE  lval[r][c] = Nothing
+        OBVIOUS
+      <3>1. CASE phase[r] = "running"
+        <4>1. live[r] = [x \in Contexts |-> x \in Overwritten] /\ \A x \in Appended : lval[r][x] = Nothing
+          BY <1>0, <3>1 DEF ReqInv
+        <4>2. c \in Appended
+          BY <4>1, AppendedDisjointOverwritten
+        <4> QED
+          BY <4>1, <4>2
+      <3>2. CASE phase[r] # "running"
+        BY <1>0, <3>2, EmptyProps DEF ReqInv
+      <3> QED
+        BY <3>1, <3>2
     <2> QED
-      BY <2>2, <2>4
-  <1>7. Isolated
-    <2>1. \A b \in Blocks : bstate[b] = "private" => Cardinality(HoldersOf(b)) <= 1
-      <3> SUFFICES ASSUME NEW b \in Blocks, bstate[b] = "private"
-                   PROVE  Cardinality(HoldersOf(b)) <= 1
-        OBVIOUS
-      <3>1. IsFiniteSet(HoldersOf(b))
-        BY Assumptions, FS_Subset DEF Sizes, HoldersOf
-      <3>2. \A r1, r2 \in HoldersOf(b) : r1 = r2
-        BY <1>0 DEF PrivUnique, HoldersOf
+      BY <1>0, <2>1 DEF Isolated, IsoInv
+  <1>6. Placement
+    <2> SUFFICES ASSUME NEW r \in Requests, NEW j \in 1 .. Len(steps[r]), steps[r][j].fwd
+                 PROVE  steps[r][j].placed
+      BY DEF Placement
+    <2>1. CASE phase[r] = "running"
+      BY <1>0, <2>1 DEF StepInv, Running
+    <2>2. CASE phase[r] # "running"
+      <3>1. steps[r] = <<>>
+        BY <1>0, <2>2 DEF ReqInv
       <3> QED
-        BY <3>1, <3>2, AtMostOne
-    <2>2. \A r \in Requests : \A b \in Held(r) : bstate[b] # "free" /\ bgrp[b] = grp[r]
-      <3> SUFFICES ASSUME NEW r \in Requests, NEW b \in Held(r)
-                   PROVE  bstate[b] # "free" /\ bgrp[b] = grp[r]
-        OBVIOUS
-      <3>1. b # None /\ Holds(r, b)
-        BY HeldDef
-      <3>2. CASE \E c \in Contexts, k \in Indices : tab[r][c][k] = b
-        <4>1. PICK c \in Contexts, k \in Indices : tab[r][c][k] = b
-          BY <3>2
-        <4>2. phase[r] = "running"
-          BY <1>0, <3>1, <4>1 DEF ReqInv, Empty
-        <4>3. c \in Appended \/ c \in Overwritten
-          BY AppendedDisjointOverwritten
-        <4> QED
-          BY <1>0, <3>1, <4>1, <4>2, <4>3 DEF ReqInv
-      <3>3. CASE \E c \in Contexts : live[r][c] = b
-        <4>1. PICK c \in Contexts : live[r][c] = b
-          BY <3>3
-        <4>2. phase[r] = "running"
-          BY <1>0, <3>1, <4>1 DEF ReqInv, NoLive
-        <4>3. c \in Appended \/ c \in Overwritten
-          BY AppendedDisjointOverwritten
-        <4> QED
-          BY <1>0, <3>1, <4>1, <4>2, <4>3 DEF ReqInv
-      <3> QED
-        BY <3>1, <3>2, <3>3 DEF Holds
-    <2>3. \A r \in Requests : \A j \in 1 .. Len(steps[r]) :
-            \A c \in Appended, k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j))) :
-                LET b == steps[r][j].blk[c][k] IN
-                b # None => (bstate[b] = "private" /\ HoldersOf(b) = {r})
-      <3> SUFFICES ASSUME NEW r \in Requests, NEW j \in 1 .. Len(steps[r]),
-                          NEW c \in Appended,
-                          NEW k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j)))
-                   PROVE  LET b == steps[r][j].blk[c][k] IN
-                          b # None => (bstate[b] = "private" /\ HoldersOf(b) = {r})
-        OBVIOUS
-      <3>1. phase[r] = "running" /\ r \in Running
-        <4>1. steps[r] # <<>>
-          BY <1>0, EmptySeq DEF TypeInv
-        <4> QED
-          BY <1>0, <4>1 DEF ReqInv, Running
-      <3>2. steps[r][j].blk[c][k] = tab[r][c][k]
-        BY <1>0, <3>1 DEF StepInv
-      <3>3. k \in StepIndices(n[r], Upper(r))
-        <4>1. n[r] \in Nat /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
-              /\ SumBounds(steps[r]) \in Nat /\ Upper(r) \in Nat
-          BY <1>0, LenProperties, UpperProps, Assumptions DEF TypeInv, Sizes
-        <4>2. j \in 0 .. Len(steps[r])
-          BY <4>1
-        <4>3. SumBounds(SubSeq(steps[r], 1, j)) \in Nat
-              /\ SumBounds(SubSeq(steps[r], 1, j)) <= SumBounds(steps[r])
-          BY <4>1, <4>2, SumBoundsPrefixLe
-        <4>4. n[r] + SumBounds(SubSeq(steps[r], 1, j)) \in Nat
-              /\ n[r] + SumBounds(SubSeq(steps[r], 1, j)) <= Upper(r)
-          BY <4>1, <4>3 DEF Upper
-        <4> QED
-          BY <4>1, <4>4, StepIndicesMono
-      <3> QED
-        BY <1>6, <3>1, <3>2, <3>3 DEF Reserved
+        BY <3>1, EmptySeq
     <2> QED
-      BY <1>6, <2>1, <2>2, <2>3 DEF Isolated
-  <1>8. Bounded
-    BY <1>0
-  <1>9. Published
-    BY <1>0 DEF BlockInv, ValidKey, ValidKeyAt, Published
-  <1>10. Released
-    <2> SUFFICES ASSUME NEW r \in Requests, phase[r] # "running"
-                 PROVE  /\ steps[r] = <<>> \/ "PreemptStep" \in Hazards
-                        /\ \A c \in Contexts, k \in Indices :
-                               tab[r][c][k] # None => bstate[tab[r][c][k]] = "shared"
+      BY <2>1, <2>2
+  <1>7. Released
+    <2> SUFFICES ASSUME NEW r \in Requests
+                 PROVE  /\ phase[r] # "running" =>
+                              /\ steps[r] = <<>> \/ "PreemptStep" \in Hazards
+                              /\ \A c \in Contexts, k \in Indices : tab[r][c][k] # Own
+                        /\ phase[r] = "running" =>
+                              \A c \in Appended, k \in Indices :
+                                  tab[r][c][k] = Own => (k - 1) * B < UpperC(r, c)
       BY DEF Released
-    <2>1. steps[r] = <<>> /\ tab[r] = Empty
-      BY <1>0 DEF ReqInv
+    <2>1. phase[r] # "running" => steps[r] = <<>> /\ \A c \in Contexts, k \in Indices : tab[r][c][k] # Own
+      BY <1>0, EmptyProps, CellProps DEF ReqInv
+    <2>2. phase[r] = "running" =>
+            \A c \in Appended, k \in Indices : tab[r][c][k] = Own => (k - 1) * B < UpperC(r, c)
+      BY <1>0 DEF OwnBound, Running
     <2> QED
-      BY <2>1 DEF Empty
+      BY <2>1, <2>2
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Safety
+    BY <1>0, <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Safety
+
+-----------------------------------------------------------------------------
+(* The invariant per request. IndInv is TypeInv, CatalogInv, and RInv of   *)
+(* every request; RInv(r) reads only r's variables, ver, and whether the   *)
+(* catalogue knows the keys r holds. A step that changes one request keeps *)
+(* every other request's RInv by RInvFrame.                                *)
+
+ReqI(r) ==
+    /\ phase[r] # "running" =>
+          /\ n[r] = 0
+          /\ steps[r] = <<>>
+          /\ tab[r] = Empty
+          /\ live[r] = NoLive
+          /\ pval[r] = BlankTab
+          /\ lval[r] = NoVal
+    /\ phase[r] = "running" =>
+          /\ n[r] < Len(rec[r])
+          /\ Upper(r) <= MaxLen
+          /\ live[r] = [c \in Contexts |-> c \in Overwritten]
+          /\ \A c \in Appended : lval[r][c] = Nothing
+          /\ \A c \in Overwritten, k \in Indices : tab[r][c][k] # Own
+
+IsoI(r) ==
+    /\ \A c \in Contexts, k \in Indices :
+          tab[r][c][k] # Own => pval[r][c][k] = Blank
+    /\ \A c \in Contexts, k \in Indices :
+          IsRef(tab[r][c][k]) => Found(grp[r], KeyOf(tab[r][c][k]))
+
+StepI(r) ==
+    /\ \A i, j \in 1 .. Len(steps[r]) :
+          (j < i /\ steps[r][i].fwd) => steps[r][j].fwd
+    /\ \A j \in 1 .. Len(steps[r]) : steps[r][j].fwd => steps[r][j].placed
+    /\ \A j \in 1 .. Len(steps[r]) :
+          steps[r][j].fwd =>
+              LET s == steps[r][j]
+                  prevN == IF j = 1 THEN n[r] ELSE steps[r][j - 1].m
+                  prevRec == IF j = 1 THEN rec[r] ELSE steps[r][j - 1].out
+              IN
+              /\ s.base = prevN
+              /\ s.top = s.base + s.bound
+              /\ s.base < s.m /\ s.m <= s.top
+              /\ Len(s.inputs) = s.top
+              /\ Len(s.out) >= Len(prevRec)
+              /\ s.m < Len(s.out)
+              /\ Prefix(s.out, Len(prevRec)) = prevRec
+              /\ Prefix(s.out, s.m) = Prefix(s.inputs, s.m)
+              /\ \A p \in (Len(prevRec) + 1) .. Len(s.out) :
+                     s.out[p] = NextToken(Prefix(s.out, p - 1))
+
+ResI(r) ==
+    \A c \in Appended : \A k \in StepIndices(n[r], UpperC(r, c)) : tab[r][c][k] = Own
+
+OwnBI(r) ==
+    \A c \in Appended, k \in Indices :
+        tab[r][c][k] = Own => (k - 1) * B < UpperC(r, c)
+
+RefI(r) ==
+    \A c \in Appended, k \in Indices :
+        IsRef(tab[r][c][k]) =>
+            /\ k * B <= n[r]
+            /\ KeyOf(tab[r][c][k]) = BlockKey(ver, c, rec[r], k)
+
+OwnI(r) ==
+    \A c \in Appended, i \in 1 .. DevN(r) :
+        tab[r][c][BlockOf(i)] = Own =>
+            pval[r][c][BlockOf(i)][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
+
+LiveI(r) ==
+    \A c \in Overwritten : lval[r][c] = StateAt(ver, c, DevRec(r), DevN(r))
+
+RetI(r) ==
+    \A c \in Appended, i \in 1 .. n[r] :
+        Reads(r, c, i) => tab[r][c][BlockOf(i)] # None
+
+FillI(r) ==
+    \A c \in Appended, k \in Indices :
+        tab[r][c][k] = Own => k * B > n[r]
+
+WinI(r) ==
+    \A c \in Appended, k \in Indices :
+        tab[r][c][k] # None => (Window[c] = 0 \/ k * B > n[r] - Window[c])
+
+RunI(r) ==
+    /\ StepI(r) /\ ResI(r) /\ OwnBI(r) /\ RefI(r)
+    /\ OwnI(r) /\ LiveI(r) /\ RetI(r)
+    /\ FillI(r) /\ WinI(r)
+
+RInv(r) == ReqI(r) /\ IsoI(r) /\ (phase[r] = "running" => RunI(r))
+
+LEMMA IndInvRInv ==
+  ASSUME IndInv, NEW r \in Requests
+  PROVE  RInv(r)
+  <1>1. ReqI(r)
+    BY DEF IndInv, ReqInv, ReqI
+  <1>2. IsoI(r)
+    BY DEF IndInv, IsoInv, IsoI
+  <1>3. ASSUME phase[r] = "running" PROVE RunI(r)
+    <2>0. r \in Running
+      BY <1>3 DEF Running
+    <2>1. StepI(r)
+      BY <2>0 DEF IndInv, StepInv, StepI
+    <2>2. ResI(r)
+      BY <2>0 DEF IndInv, Reserved, ResI
+    <2>3. OwnBI(r)
+      BY <2>0 DEF IndInv, OwnBound, OwnBI
+    <2>4. RefI(r)
+      BY <2>0 DEF IndInv, RefInv, RefI
+    <2>5. OwnI(r)
+      BY <2>0 DEF IndInv, OwnInv, OwnI
+    <2>6. LiveI(r)
+      BY <2>0 DEF IndInv, LiveInv, LiveI
+    <2>7. RetI(r)
+      BY <2>0 DEF IndInv, RetainedInv, RetI
+    <2>8. FillI(r)
+      BY <2>0 DEF IndInv, Filled, FillI
+    <2>9. WinI(r)
+      BY <2>0 DEF IndInv, Windowed, WinI
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9 DEF RunI
+  <1> QED
+    BY <1>1, <1>2, <1>3 DEF RInv
+
+LEMMA RInvIndInvPrime ==
+  ASSUME TypeInv', CatalogInv', \A r \in Requests : RInv(r)'
+  PROVE  IndInv'
+  <1>1. ReqInv'
+    BY DEF ReqInv, RInv, ReqI
+  <1>2. IsoInv'
+    BY DEF IsoInv, RInv, IsoI
+  <1>3. \A r \in Running' : RunI(r)'
+    BY DEF Running, RInv
+  <1>4. StepInv'
+    BY <1>3 DEF StepInv, RunI, StepI
+  <1>5. Reserved'
+    BY <1>3 DEF Reserved, RunI, ResI
+  <1>6. OwnBound'
+    BY <1>3 DEF OwnBound, RunI, OwnBI
+  <1>7. RefInv'
+    BY <1>3 DEF RefInv, RunI, RefI
+  <1>8. OwnInv'
+    BY <1>3 DEF OwnInv, RunI, OwnI
+  <1>9. LiveInv'
+    BY <1>3 DEF LiveInv, RunI, LiveI
+  <1>10. RetainedInv'
+    BY <1>3 DEF RetainedInv, RunI, RetI
+  <1>11. Filled'
+    BY <1>3 DEF Filled, RunI, FillI
+  <1>12. Windowed'
+    BY <1>3 DEF Windowed, RunI, WinI
+  <1> QED
+    BY <1>1, <1>2, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF IndInv
+
+
+(* Whether a catalogue S knows key in group g; a constant operator, so     *)
+(* that what the next state's catalogue knows is Known(shared', g, key).   *)
+Known(S, g, key) == \E s \in S : s[1] = g /\ s[2] = key
+
+LEMMA FoundKnown == \A g, key : Found(g, key) <=> Known(shared, g, key)
+  BY DEF Found, Lookup, Known
+
+(* A request whose variables a step leaves alone, under the same version   *)
+(* and with the next catalogue knowing the keys it holds, keeps RInv.      *)
+LEMMA RInvFrame ==
+  ASSUME NEW x \in Requests, RInv(x),
+         phase'[x] = phase[x], rec'[x] = rec[x], n'[x] = n[x], grp'[x] = grp[x],
+         tab'[x] = tab[x], live'[x] = live[x], pval'[x] = pval[x], lval'[x] = lval[x],
+         steps'[x] = steps[x], ver' = ver,
+         \A c \in Contexts, k \in Indices :
+             IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
+  PROVE  RInv(x)'
+  <1>1. Upper(x)' = Upper(x) /\ \A c \in Contexts : UpperC(x, c)' = UpperC(x, c)
+    BY DEF Upper, UpperC
+  <1>2. Ran(x)' = Ran(x) /\ LastRan(x)' = LastRan(x)
+    BY DEF Ran, LastRan
+  <1>3. DevN(x)' = DevN(x) /\ DevRec(x)' = DevRec(x)
+    BY <1>2 DEF DevN, DevRec
+  <1>4. \A c \in Contexts, i \in Nat : Reads(x, c, i)' = Reads(x, c, i)
+    BY DEF Reads
+  <1>5. ReqI(x)'
+    BY <1>1 DEF RInv, ReqI
+  <1>6. IsoI(x)'
+    <2>1. \A c \in Contexts, k \in Indices : tab'[x][c][k] # Own => pval'[x][c][k] = Blank
+      BY DEF RInv, IsoI
+    <2>2. \A c \in Contexts, k \in Indices :
+            IsRef(tab'[x][c][k]) => Known(shared', grp'[x], KeyOf(tab'[x][c][k]))
+      OBVIOUS
+    <2> QED
+      BY <2>1, <2>2 DEF IsoI, Found, Lookup, Known
+  <1>7. ASSUME phase'[x] = "running" PROVE RunI(x)'
+    <2>0. RunI(x)
+      BY <1>7 DEF RInv
+    <2>1. StepI(x)'
+      BY <2>0 DEF RunI, StepI
+    <2>2. ResI(x)'
+      BY <1>1, <2>0 DEF RunI, ResI, Appended
+    <2>3. OwnBI(x)'
+      BY <1>1, <2>0 DEF RunI, OwnBI, Appended
+    <2>4. RefI(x)'
+      BY <2>0 DEF RunI, RefI
+    <2>5. OwnI(x)'
+      BY <1>3, <2>0 DEF RunI, OwnI
+    <2>6. LiveI(x)'
+      BY <1>3, <2>0 DEF RunI, LiveI
+    <2>7. RetI(x)'
+      <3>1. \A c \in Appended, i \in 1 .. n[x] : Reads(x, c, i)' = Reads(x, c, i)
+        BY <1>4 DEF Appended
+      <3> QED
+        BY <2>0, <3>1 DEF RunI, RetI
+    <2>8. FillI(x)' /\ WinI(x)'
+      BY <2>0 DEF RunI, FillI, WinI, Appended
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8 DEF RunI
+  <1> QED
+    BY <1>5, <1>6, <1>7 DEF RInv
+
+(* A step that changes the variables of request r alone, under the same    *)
+(* version and a catalogue that only grows, keeps every other request's    *)
+(* RInv.                                                                   *)
+LEMMA OthersFrame ==
+  ASSUME IndInv, NEW r \in Requests,
+         \A x \in Requests \ {r} :
+             /\ phase'[x] = phase[x] /\ rec'[x] = rec[x] /\ n'[x] = n[x] /\ grp'[x] = grp[x]
+             /\ tab'[x] = tab[x] /\ live'[x] = live[x] /\ pval'[x] = pval[x]
+             /\ lval'[x] = lval[x] /\ steps'[x] = steps[x],
+         ver' = ver, shared \subseteq shared'
+  PROVE  \A x \in Requests \ {r} : RInv(x)'
+  <1> SUFFICES ASSUME NEW x \in Requests \ {r} PROVE RInv(x)'
+    OBVIOUS
+  <1>1. RInv(x)
+    BY IndInvRInv
+  <1>2. \A c \in Contexts, k \in Indices :
+          IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
+    BY <1>1 DEF RInv, IsoI, Found, Lookup, Known
+  <1> QED
+    BY <1>1, <1>2, RInvFrame
 
 =============================================================================

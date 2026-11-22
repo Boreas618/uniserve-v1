@@ -10,7 +10,7 @@ MCContexts == {"kv"}
 MCKind == [c \in {"kv"} |-> "append"]
 MCWindow == [c \in {"kv"} |-> 0]
 MCContent == [c \in {"kv"} |-> FALSE]
-MCCap == [g \in {"g1"} |-> 5]
+MCAhead == [c \in {"kv"} |-> 0]
+MCAfter == [c \in {"kv"} |-> 0]
 MCHome == [r \in {"r1", "r2"} |-> "g1"]
-Symmetry == Permutations(Blocks)
 ============================================================
