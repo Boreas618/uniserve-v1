@@ -23,6 +23,13 @@
 (* (`FinishStale`), which change nothing but the count of refusals. An     *)
 (* answer of another decision is no value of this one's type, so it is no  *)
 (* action here. Each hazard is switched on by its name in `Hazards`.       *)
+(*                                                                         *)
+(* The watchdog counts a step against a request only while it is `Ready`:  *)
+(* a request stated no positions, or not stated, is no schedule's fault.   *)
+(* The base states a request from its first call on, once it runs; a       *)
+(* request that waits for its admission is judged by the base alone, by    *)
+(* the time it had room and was left out (`KvScheduler.tla` counts only    *)
+(* running requests ready).                                                *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets, SeqOps
 

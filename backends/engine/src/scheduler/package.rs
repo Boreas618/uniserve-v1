@@ -740,6 +740,23 @@ impl Scheduler {
             })
     }
 
+    /// Whether the scheduler has room to admit waiting `request` now, as it states its room to
+    /// the schedule: its running requests and admissions under way are fewer than
+    /// `max_running_requests`, and a group the schedule sees has free positions (`Group::free`)
+    /// for the request's `pending()`. Only while it has is a schedule that leaves the request out
+    /// at fault for its wait (`Scheduler::update_stats_wait`).
+    pub(super) fn admissible(&self, request: &Request) -> bool {
+        let admitted = self.running.len().saturating_add(self.admitting());
+        if admitted >= self.config.max_running_requests {
+            return false;
+        }
+
+        let pending = self.fields(request).pending;
+        self.scheduled_groups()
+            .into_iter()
+            .any(|index| self.free_positions(&self.groups[index]) >= pending)
+    }
+
     /// The step's candidates (its running requests, each on the group that holds it, then its
     /// waiting ones, each in arrival order; and its groups, numbered from zero), what they state,
     /// and what the schedule's calls are responded to from.

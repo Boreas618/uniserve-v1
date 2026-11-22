@@ -143,8 +143,7 @@ impl Scheduler {
             .generation()
             .and_then(|g| g.sampling.seed)
             .unwrap_or(0);
-        let pending = request.num_prompt_tokens.max(1);
-        self.core.on_arrive(id, &request.token_ids, seed, pending);
+        self.core.on_arrive(id, &request.token_ids, seed);
         let at = if request.resumes() {
             self.waiting
                 .iter()
@@ -239,6 +238,7 @@ impl Scheduler {
             }
         };
         let dispatched = span::now();
+        self.update_stats_wait(&work, started);
         let mut budget = (self.budget.tokens, self.budget.calls);
         let mut batches: Vec<Batch> = Vec::new();
         let mut scheduled_in_step: HashSet<(String, RequestId)> =
@@ -922,10 +922,46 @@ impl Scheduler {
         }
     }
 
-    /// Stall watchdog: when any group has room and a ready running or
-    /// waiting request has gone past `starvation_timeout` without progress, fires
-    /// `Fault::Stalled` so the schedule rolls back (on trial) or is unregistered to let
-    /// `evoserve-builtins` `arrival` take over without failing any request.
+    /// Brings the wait of every request of the waiting queue up to `now`, the step whose decision
+    /// is `work` (Linux's `update_stats_wait_start` and `update_stats_wait_end`): a request the
+    /// work names starts its wait over, as an answer that names a request resets its count of
+    /// steps passed over in the core (`evoserve_core::scheduler`); one it leaves out adds the time
+    /// since the last step to its wait if it then waited with room ([`Request::wait_start`]), and
+    /// waits on with room from now while the scheduler has room to admit it (`admissible`).
+    /// A request the scheduler had no room for, by request count or by the positions its groups
+    /// hold, adds nothing: its wait is no schedule's fault.
+    fn update_stats_wait(&mut self, work: &[package::Work], now: Instant) {
+        let named: HashSet<RequestId> = work.iter().map(|entry| entry.request).collect();
+        let waiting: Vec<(RequestId, bool)> = self
+            .waiting
+            .iter()
+            .filter_map(|id| self.requests.get(id))
+            .filter(|request| request.status == RequestStatus::Waiting)
+            .map(|request| (request.id, self.admissible(request)))
+            .collect();
+
+        for (id, admissible) in waiting {
+            let Some(request) = self.requests.get_mut(&id) else {
+                continue;
+            };
+            if named.contains(&id) {
+                request.wait_sum = Duration::ZERO;
+                request.wait_start = None;
+                continue;
+            }
+            if let Some(start) = request.wait_start {
+                let waited = now.saturating_duration_since(start);
+                request.wait_sum = request.wait_sum.saturating_add(waited);
+            }
+            request.wait_start = admissible.then_some(now);
+        }
+    }
+
+    /// Stall watchdog: when any group has room and a running request ready for a call has gone
+    /// past `starvation_timeout` without progress, or a waiting request has waited that long while
+    /// the scheduler had room to admit it and the schedule named it in no step
+    /// ([`Request::wait_sum`]), fires `Fault::Stalled` so the schedule rolls back (on trial) or is
+    /// unregistered to let `evoserve-builtins` `arrival` take over without failing any request.
     fn watch_stall(&mut self, now: Instant) -> bool {
         let timeout = self.config.starvation_timeout;
         let starved_running = self
@@ -936,15 +972,18 @@ impl Scheduler {
             .filter(|request| now.saturating_duration_since(request.last_progress) > timeout)
             .map(|request| request.id)
             .min();
-        let starved_waiting = if starved_running.is_none()
-            && self.running.len().saturating_add(self.admitting())
-                < self.config.max_running_requests
-        {
+        let starved_waiting = if starved_running.is_none() {
             self.waiting
                 .iter()
                 .filter_map(|id| self.requests.get(id))
                 .filter(|request| request.status == RequestStatus::Waiting)
-                .filter(|request| now.saturating_duration_since(request.last_progress) > timeout)
+                .filter(|request| {
+                    // Its wait up to the last step, and since then while it waits with room.
+                    let since = request
+                        .wait_start
+                        .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+                    request.wait_sum.saturating_add(since) > timeout
+                })
                 .map(|request| request.id)
                 .min()
         } else {
@@ -975,6 +1014,8 @@ impl Scheduler {
         // (including ones that were nearly at `starvation_timeout`).
         for request in self.requests.values_mut() {
             request.last_progress = now;
+            request.wait_sum = Duration::ZERO;
+            request.wait_start = None;
         }
         self.schedule_failed(super::types::Fault::Stalled(id));
         true
@@ -988,11 +1029,30 @@ impl Scheduler {
     /// requests of its owners stand (held unwritten, waiting for a release's stamps, or written
     /// and not responded to) beside the scheduler's own counts of each and the first request held,
     /// which every request behind it waits for. What the request's end with
-    /// `FinishReason::Error`, or the scheduler's failure, states nothing more of.
+    /// `FinishReason::Error`, or the scheduler's failure, states nothing more of. A request of the
+    /// waiting queue is stated by how long it waited with room and unnamed, how long since it
+    /// arrived, and the positions it states to the schedule.
     fn trace_starved(&self, id: RequestId, now: Instant) {
         let Some(request) = self.requests.get(&id) else {
             return;
         };
+        if request.queued {
+            let since = request
+                .wait_start
+                .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+            let waited = request.wait_sum.saturating_add(since);
+            tracing::warn!(
+                request = id.0,
+                waited_ms = waited.as_millis() as u64,
+                arrived_ms = now.saturating_duration_since(request.arrival).as_millis() as u64,
+                prompt = request.num_prompt_tokens,
+                running = self.running.len(),
+                admitting = self.admitting(),
+                "the starvation bound faults the schedule: it left out a waiting request it had \
+                 room to admit"
+            );
+            return;
+        }
         let owners: Vec<OwnerId> = request
             .attachments
             .iter()
@@ -1356,7 +1416,7 @@ impl Scheduler {
     }
 
     /// The admissions under way: waiting requests whose first round was submitted.
-    fn admitting(&self) -> usize {
+    pub(super) fn admitting(&self) -> usize {
         self.waiting
             .iter()
             .filter_map(|id| self.requests.get(id))

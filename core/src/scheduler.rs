@@ -28,7 +28,13 @@
 //! | A ready request is not passed over beyond the bound | `Stalled` | Every request ends |
 //!
 //! The last row is the one liveness assumption: the scheduler computes it from its own state, so a
-//! schedule that stalls is at fault as one that answers an illegal batch is.
+//! schedule that stalls is at fault as one that answers an illegal batch is. It holds a schedule
+//! at fault only for a request it could have scheduled: a step counts toward the bound only while
+//! the request is ready, and a request the base states no positions for, or does not state at all,
+//! is not. The base states a request from its first call on, once it runs: a request that waits
+//! for its admission computes nothing a step could name, and its wait is the base's to judge by
+//! the same rule, counting only the time the base had room to admit it and the schedule left it
+//! out.
 //!
 //! A request's `pending` is the bound the model stated for its next step (`Forward::positions`,
 //! given as [`Input::Demand`]). A launch consumes it whole, and the request is ready again only

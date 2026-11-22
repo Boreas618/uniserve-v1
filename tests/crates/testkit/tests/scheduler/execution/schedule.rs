@@ -258,6 +258,55 @@ fn a_prompt_named_behind_pipelined_decodes_is_computed_between_them() {
     assert_eq!(harness.failure(), None);
 }
 
+/// A waiting request whose prompt the group's free positions do not hold while another request
+/// decodes, which the schedule therefore leaves out, waits past the starvation bound without
+/// faulting the schedule: the bound counts only the time the scheduler had room to admit it.
+/// Once the running request ends and frees its positions, the schedule admits it and it runs to
+/// its end (SD §7.2 "Starvation bound").
+#[test]
+fn a_waiting_request_the_cache_cannot_hold_does_not_fault_the_schedule() {
+    let timeout = std::time::Duration::from_millis(200);
+    let mut harness = Deployment::tokens()
+        .kv_units(32)
+        .starving_after(timeout)
+        .schedule(ranked())
+        .build();
+
+    // Sixteen of the region's 32 units of four positions hold the running request's prompt, and
+    // its decodes take more of them.
+    let running = harness.submit(token(1, 64, 48));
+    harness.run_until(20, |harness| !harness.tokens(running).is_empty());
+    // Eighteen units' worth of prompt: more than the positions left free beside it.
+    let waiting = harness.submit(token(2, 72, 2));
+
+    // Steps 20 ms apart: the running request decodes well past the starvation bound.
+    let started = std::time::Instant::now();
+    harness.run_until(200, |harness| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        started.elapsed() > timeout * 3 || harness.terminal(running).is_some()
+    });
+    assert!(started.elapsed() > timeout * 3, "{}", harness.summary());
+    assert!(
+        harness.tokens(waiting).is_empty(),
+        "the cache cannot hold it"
+    );
+    assert!(
+        rolled_back(&harness).is_empty(),
+        "{:?}",
+        rolled_back(&harness)
+    );
+
+    harness.settle(400);
+    assert_eq!(harness.tokens(running).len(), 48);
+    assert_eq!(harness.tokens(waiting).len(), 2);
+    assert!(
+        rolled_back(&harness).is_empty(),
+        "{:?}",
+        rolled_back(&harness)
+    );
+    assert_eq!(harness.failure(), None);
+}
+
 /// Benchmarks the real engine scheduler thread (`engine::scheduler::Scheduler::step`) over
 /// `InProcessPool` + real `QueuePair` + built-in wasm `arrival` schedule.
 #[test]
