@@ -329,6 +329,9 @@ pub(crate) struct ShapeHost {
     load_format: String,
     quantization: evoserve::options::Quantization,
     drafts: u32,
+    /// The conditional acceptance rate of each draft depth under synthetic rejection sampling,
+    /// empty under the standard method (`Checkpoint::acceptance`).
+    acceptance_rates: Vec<f32>,
     /// Each appended context whose fields a kernel borrowed (`context_pages`).
     paged: Paged,
     rows: BTreeMap<String, (Vec<usize>, DType)>,
@@ -356,6 +359,7 @@ impl ShapeHost {
             load_format: "safetensors".to_owned(),
             quantization: evoserve::options::Quantization::default(),
             drafts: 0,
+            acceptance_rates: Vec::new(),
             paged: Paged::new(),
             rows: BTreeMap::new(),
             hidden: None,
@@ -390,6 +394,13 @@ impl ShapeHost {
     /// Sets the speculative draft count exposed through `Checkpoint::drafts`.
     pub(crate) fn with_drafts(mut self, drafts: u32) -> Self {
         self.drafts = drafts;
+        self
+    }
+
+    /// Sets the acceptance rates exposed through `Checkpoint::acceptance`: the conditional rate
+    /// of each draft depth under synthetic rejection sampling, none under the standard method.
+    pub(crate) fn with_acceptance_rates(mut self, rates: Vec<f32>) -> Self {
+        self.acceptance_rates = rates;
         self
     }
 
@@ -937,6 +948,7 @@ impl InterfaceBackend for ShapeCheckpointBackend {
             5 => ok_reply(&host.load_format),
             6 => ok_reply(&host.quantization),
             7 => ok_reply(&host.drafts),
+            8 => ok_reply(&host.acceptance_rates),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }

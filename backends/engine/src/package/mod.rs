@@ -373,9 +373,12 @@ pub(crate) fn serves(
 /// The model the deployment's `module` or the built-in packages' module `builtins` registers
 /// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
 /// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
-/// attach to, and `drafts` states how many speculative draft tokens the deployment proposes per
-/// step (`0` without speculation). Both modules are the ones of one generation's configuration
-/// (`proto::config::EngineConfig::builtins` and `package`).
+/// attach to, `drafts` states how many speculative draft tokens the deployment proposes per
+/// step (`0` without speculation) and `acceptance_rates` the conditional rate its verifications
+/// accept each draft depth at under synthetic rejection sampling (none under the standard
+/// method), which the model reads when it opens, on the meta device and on the rank alike
+/// (`Checkpoint::drafts`, `Checkpoint::acceptance`). Both modules are the ones of one
+/// generation's configuration (`proto::config::EngineConfig::builtins` and `package`).
 ///
 /// # Errors
 ///
@@ -393,7 +396,7 @@ pub(crate) fn load_with_format(
     bracketed: &[String],
     load_format: &str,
     quantization: &proto::config::Quantization,
-    drafts: u32,
+    (drafts, acceptance_rates): (u32, &[f32]),
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     if !serves_architecture(builtins, module, architecture)? {
         return Err(refused(format!(
@@ -409,6 +412,7 @@ pub(crate) fn load_with_format(
         .with_format(load_format)
         .with_quantization(quantization.clone())
         .with_drafts(drafts)
+        .with_acceptance_rates(acceptance_rates.to_vec())
         .ordered(order.clone())
         .into_objects();
     let mut shapes =
@@ -470,6 +474,7 @@ pub(crate) fn load_with_format(
     let (tensor_objects, tensor_host) = TensorHost::new(files.clone())
         .with_quantization(quantization.clone())
         .with_drafts(drafts)
+        .with_acceptance_rates(acceptance_rates.to_vec())
         .bracketing(bracketed.clone())
         .placed(mesh, order.clone())
         .into_objects();

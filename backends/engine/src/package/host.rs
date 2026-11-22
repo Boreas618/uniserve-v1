@@ -374,6 +374,7 @@ pub(super) struct Read {
     pub(super) extents: HashMap<String, (Vec<usize>, DType)>,
     pub(super) quantization: evoserve::options::Quantization,
     pub(super) drafts: u32,
+    pub(super) acceptance_rates: Vec<f32>,
 }
 
 /// A context lending's tensors in the order `evoserve::context` reads them, each read-only or
@@ -508,6 +509,9 @@ pub(crate) struct TensorHost {
     opened: HashMap<String, Tensor>,
     quantization: evoserve::options::Quantization,
     drafts: u32,
+    /// The conditional acceptance rate of each draft depth under synthetic rejection sampling,
+    /// empty under the standard method (`Checkpoint::acceptance`).
+    acceptance_rates: Vec<f32>,
     holds: HashMap<String, bool>,
     extents: HashMap<String, (Vec<usize>, DType)>,
     opening: bool,
@@ -562,6 +566,7 @@ impl TensorHost {
             opened: HashMap::new(),
             quantization: evoserve::options::Quantization::default(),
             drafts: 0,
+            acceptance_rates: Vec::new(),
             holds: HashMap::new(),
             extents: HashMap::new(),
             opening: false,
@@ -624,6 +629,13 @@ impl TensorHost {
         self
     }
 
+    /// Binds the acceptance rates exposed through `Checkpoint::acceptance`: the conditional rate
+    /// of each draft depth under synthetic rejection sampling, none under the standard method.
+    pub(crate) fn with_acceptance_rates(mut self, rates: Vec<f32>) -> Self {
+        self.acceptance_rates = rates;
+        self
+    }
+
     /// Lends `loader` for `Model::open`.
     ///
     /// # Safety
@@ -644,6 +656,7 @@ impl TensorHost {
             opened: read.tensors,
             quantization: read.quantization,
             drafts: read.drafts,
+            acceptance_rates: read.acceptance_rates,
             holds: read.holds,
             extents: read.extents,
             opening: true,
@@ -658,6 +671,7 @@ impl TensorHost {
             extents: std::mem::take(&mut self.extents),
             quantization: self.quantization.clone(),
             drafts: self.drafts,
+            acceptance_rates: std::mem::take(&mut self.acceptance_rates),
         }
     }
 
@@ -668,6 +682,7 @@ impl TensorHost {
             extents: self.extents.clone(),
             quantization: self.quantization.clone(),
             drafts: self.drafts,
+            acceptance_rates: self.acceptance_rates.clone(),
         }
     }
 
