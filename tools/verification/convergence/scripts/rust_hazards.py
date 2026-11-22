@@ -328,13 +328,15 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
                 let early_steps = self.retire_everywhere_steps(ret.as_slice());
                 let mut ei: usize = 0;
                 while ei < early_steps.len() {
-                    self.emit(Output::Claim {
+                    let ticket = self.issue();
+                    self.emit(Output::Claim(Claim {
+                        ticket,
                         host: clone_string(&early_steps[ei].host),
                         epoch: early_steps[ei].epoch,
                         scopes: clone_scopes(early_steps[ei].scopes.as_slice()),
                         retire: clone_u64_vec(early_steps[ei].retire.as_slice()),
                         release: clone_scopes(early_steps[ei].release.as_slice()),
-                    });
+                    }));
                     ei = ei + 1;
                 }
             }

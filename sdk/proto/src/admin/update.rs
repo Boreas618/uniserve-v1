@@ -103,6 +103,17 @@ pub struct EpochSwitchReport {
     pub host_refused: Vec<String>,
     /// The bytes of the previous epoch's weights moved to host storage.
     pub moved_to_host_bytes: u64,
+    /// The engines the update could not return to serving, each naming its launch generation
+    /// and why: their replicas serve nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unserved: Vec<String>,
+    /// The storage the update left held because the end of the engines that used it was not
+    /// proven, each naming its epoch and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_kept: Vec<String>,
+    /// The hosts that did not publish the committed epoch, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish_failed: Vec<String>,
 }
 
 /// An update as the operator reads it: the fields of its `log` events of source `update`, one

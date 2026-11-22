@@ -788,11 +788,12 @@ impl LeaderService {
 
         // The updater's requests: a spawn, stop or claim it asks for is executed here, by this
         // node's supervisor and claims or by a member's daemon, and the reply goes back the way
-        // it came.
+        // it came, waking the updater, which does not wait for it.
         while let Ok((request, waiter)) = self.updater.requests.try_recv() {
             match self.route(Owner::Head, Asker::Updater, &request) {
                 Some(reply) => {
                     let _ = waiter.send(reply);
+                    let _ = self.updater.wake.send(());
                 }
                 None => {
                     self.pending.insert(request.id, waiter);
@@ -1158,6 +1159,7 @@ impl LeaderService {
             Asker::Updater => {
                 if let Some(waiter) = self.pending.remove(&reply.id) {
                     let _ = waiter.send(reply);
+                    let _ = self.updater.wake.send(());
                 }
             }
             Asker::Connection(connection) => {

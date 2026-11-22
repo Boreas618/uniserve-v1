@@ -84,32 +84,7 @@ pub(crate) struct EpochSwitch {
     pub(crate) drain: Duration,
     pub(crate) complete: bool,
     pub(crate) target_layouts: Vec<proto::config::Layout>,
-    pub(crate) retire: Vec<u64>,
     pub(crate) bystanders: Vec<Node>,
-}
-
-/// A target's ask for room in its GPUs' quotas (`process::RoomWanted`), which the leader has the
-/// serving engines make (`EngineClient::reserve_storage`) and responds with
-/// [`Updater::room_made`](super::Updater::room_made).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RoomWanted {
-    pub(crate) update: u64,
-    pub(crate) host: String,
-    pub(crate) launch: u64,
-    pub(crate) id: u64,
-    pub(crate) devices: Vec<([u8; 16], u64)>,
-}
-
-impl From<core::RoomRequest> for RoomWanted {
-    fn from(req: core::RoomRequest) -> Self {
-        Self {
-            update: req.update,
-            host: req.host,
-            launch: req.launch,
-            id: req.id,
-            devices: req.devices,
-        }
-    }
 }
 
 /// Non-core daemon payload retained while an update is in flight so backend effects
@@ -117,8 +92,10 @@ impl From<core::RoomRequest> for RoomWanted {
 /// configuration objects.
 pub(crate) struct ActivePayload {
     pub(crate) target: Epoch,
-    pub(crate) serving: EpochId,
     pub(crate) launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
+    /// The target epoch of an epoch update, and its record, which the machine's records of the
+    /// epoch write in the epoch table.
+    pub(crate) target_epoch: Option<u64>,
     pub(crate) epoch_record: Option<EpochRecord>,
 }
 
@@ -193,8 +170,8 @@ impl Update {
         let trial_ns = u64::try_from(self.trial.as_nanos()).unwrap_or(u64::MAX);
         let core_nodes: Vec<core::Node> = self.nodes.iter().map(Node::to_core).collect();
 
-        let (form, launches, epoch_record) = match self.switch {
-            None => (core::UpdateForm::Generation, Vec::new(), None),
+        let (form, launches, target_epoch, epoch_record) = match self.switch {
+            None => (core::UpdateForm::Generation, Vec::new(), None, None),
             Some(switch) => {
                 let target_launches: Vec<core::TargetLaunch> = switch
                     .launches
@@ -231,12 +208,12 @@ impl Update {
                     drain_ms: u64::try_from(switch.drain.as_millis()).unwrap_or(u64::MAX),
                     complete: switch.complete,
                     target_layouts,
-                    retire: switch.retire,
                     bystanders,
                 };
                 (
                     core::UpdateForm::Epoch(Box::new(plan)),
                     switch.launches,
+                    Some(switch.epoch),
                     Some(switch.record),
                 )
             }
@@ -259,8 +236,8 @@ impl Update {
         }
         let payload = ActivePayload {
             target: self.target,
-            serving: self.serving,
             launches,
+            target_epoch,
             epoch_record,
         };
         (spec, payload, apply_json)
@@ -501,6 +478,13 @@ pub(crate) fn snapshot_to_report(
         previous_epoch_kept: snap.kept.map_or(PreviousEpoch::Parked, keep_to_previous),
         host_refused: snap.host_refused.clone(),
         moved_to_host_bytes: snap.moved_bytes,
+        unserved: snap
+            .unserved
+            .iter()
+            .map(|(launch, reason)| format!("launch generation {launch}: {reason}"))
+            .collect(),
+        storage_kept: snap.storage_kept.clone(),
+        publish_failed: snap.publish_failed.clone(),
     });
     let deadline_s = (snap.stage == core::Stage::Trial)
         .then(|| {
@@ -601,8 +585,7 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
         let mut layouts = plan.target_layouts.clone();
         layouts.sort();
         layouts.dedup();
-        let mut retire = plan.retire.clone();
-        retire.extend_from_slice(queued_retire);
+        let mut retire = queued_retire.to_vec();
         retire.sort_unstable();
         retire.dedup();
         let entries = [

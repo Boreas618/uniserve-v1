@@ -206,7 +206,6 @@ pub struct EpochPlan {
     pub drain_ms: u64,
     pub complete: bool,
     pub target_layouts: Vec<String>,
-    pub retire: Vec<u64>,
     pub bystanders: Vec<Node>,
 }
 
@@ -238,16 +237,6 @@ pub struct EpochRecord {
     pub modules: String,
     pub previous: Option<String>,
     pub generation: Option<u64>,
-}
-
-/// A target's request for GPU quota room during `Preparing`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RoomRequest {
-    pub update: u64,
-    pub host: String,
-    pub launch: u64,
-    pub id: u64,
-    pub devices: Vec<([u8; 16], u64)>,
 }
 
 /// Mark recording that a rolled-back target digest is unavailable without `force`.
@@ -344,32 +333,174 @@ pub enum EngineCommand {
     },
 }
 
-/// Synchronous reply fed back to [`Updater`] after the backend executes a request-reply [`Output`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EffectReply {
-    SourceCopied {
-        ok: bool,
-        reason: String,
-    },
-    Spawned {
-        ok: bool,
-        reason: String,
-    },
-    Claimed {
-        ok: bool,
-        reason: String,
-    },
-    WeightsKept {
-        host: String,
-        moved_bytes: u64,
-        refused: String,
-        error: Option<String>,
-    },
+/// The identity [`Updater`] gives one effect it asks for. The response made by consuming the
+/// effect carries it back, and the updater takes a response only for an identity it gave and has
+/// not yet seen answered.
+pub type Ticket = u64;
+
+/// Copy the deployment package's source onto `host`. Only [`Updater`] constructs one; its result
+/// is [`CopySource::copied`] or [`CopySource::failed`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct CopySource {
+    pub(super) ticket: Ticket,
+    pub(super) host: String,
+}
+
+/// Start target launch `index` of an epoch update on `host`. Only [`Updater`] constructs one; its
+/// result is [`Spawn::started`], [`Spawn::refused`] (the node started nothing) or [`Spawn::lost`]
+/// (whether the node started it is unknown).
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Spawn {
+    pub(super) ticket: Ticket,
+    pub(super) index: usize,
+    pub(super) host: String,
+    pub(super) group: String,
+    pub(super) rank: u32,
+    pub(super) launch: u64,
+}
+
+/// Send `command` to the engine of launch `launch` on `host`. Only [`Updater`] constructs one; a
+/// command that does not reach the engine is reported by [`Command::undelivered`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Command {
+    pub(super) host: String,
+    pub(super) launch: u64,
+    pub(super) command: EngineCommand,
+}
+
+/// Stop the engine of launch `launch` of worker group `group`. Only [`Updater`] constructs one;
+/// its result is [`Stop::exited`], once the process's node reaped it, or [`Stop::unknown`]: a stop
+/// whose end was not proven, whatever the reason, leaves the process's storage held.
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stop {
+    pub(super) ticket: Ticket,
+    pub(super) group: String,
+    pub(super) launch: u64,
+}
+
+/// Claim epoch `epoch`'s storage on `host` for `scopes`, retiring the storage of the epochs
+/// `retire` and ending the epoch's retention of the scopes `release`: the one output that
+/// reclaims storage, emitted only once the engines that used it are proven ended. Only
+/// [`Updater`] constructs one; its result is [`Claim::claimed`] or [`Claim::refused`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub(super) ticket: Ticket,
+    pub(super) host: String,
+    pub(super) epoch: u64,
+    pub(super) scopes: Vec<Scope>,
+    pub(super) retire: Vec<u64>,
+    pub(super) release: Vec<Scope>,
+}
+
+/// Publish committed epoch `epoch` on `host`. Only [`Updater`] constructs one; its result is
+/// [`Publish::published`] or [`Publish::failed`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Publish {
+    pub(super) ticket: Ticket,
+    pub(super) host: String,
+    pub(super) epoch: u64,
+}
+
+/// Keep epoch `epoch`'s weights on `host`, whose engines of the epoch were all proven ended, and
+/// release the rest of the epoch's exclusive storage there, moving the weights to host storage
+/// when `to_host`. Only [`Updater`] constructs one; its result is [`KeepWeights::kept`] or
+/// [`KeepWeights::failed`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeepWeights {
+    pub(super) ticket: Ticket,
+    pub(super) host: String,
+    pub(super) epoch: u64,
+    pub(super) to_host: bool,
+}
+
+/// Start the previous epoch's engine of launch `launch` on `host`, of the world whose scheduler
+/// node is launch `head`, again for a rollback. Only [`Updater`] constructs one; its result is
+/// [`Relaunch::started`] with the launch the engine started at, or [`Relaunch::failed`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Relaunch {
+    pub(super) ticket: Ticket,
+    pub(super) host: String,
+    pub(super) launch: u64,
+    pub(super) head: u64,
+}
+
+/// Make room in the serving engines' GPU quotas for the target of update `update`, launch
+/// `launch` on `host`, which asked for it with ask `id`, naming each GPU's identity and the bytes
+/// its quota must hold. Only [`Updater`] constructs one; its result is [`Room::made`] or
+/// [`Room::refused`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Room {
+    pub(super) ticket: Ticket,
+    pub(super) update: u64,
+    pub(super) host: String,
+    pub(super) launch: u64,
+    pub(super) id: u64,
+    pub(super) devices: Vec<([u8; 16], u64)>,
+}
+
+/// The effect a [`Done`] reports the end of, as the output it consumed named it.
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    CopySource { host: String },
+    Spawn { index: usize, host: String, launch: u64 },
+    Command { host: String, launch: u64 },
+    Stop { launch: u64 },
+    Claim { host: String, epoch: u64 },
+    Publish { host: String, epoch: u64 },
+    KeepWeights { host: String, epoch: u64 },
+    Relaunch { launch: u64 },
+    Room { update: u64, host: String, launch: u64, id: u64 },
+}
+
+/// How an effect ended, as the backend that carried it out saw it.
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The effect took place: the node did what was asked, or the process was reaped.
+    Done,
+    /// The node kept the weights, having moved `moved_bytes` to host storage; `refused` says why
+    /// it kept them on the GPUs instead, when it did.
+    Kept { moved_bytes: u64, refused: String },
+    /// The engine started again at this launch.
+    Started(u64),
+    /// The effect did not take place, for the reason stated.
+    Failed(String),
+    /// Whether the effect took place is unknown (no reply in time, a node lost): it is not taken
+    /// as done.
+    Unknown(String),
+}
+
+/// The end of one effect [`Updater`] asked for. Only the effect's own output constructs one, by
+/// being consumed (for instance [`Stop::exited`]), so a backend reports only effects it was
+/// handed, each once.
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Done {
+    pub(super) ticket: Ticket,
+    pub(super) effect: Effect,
+    pub(super) outcome: Outcome,
 }
 
 /// Every input reaching [`Updater`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Input {
+    /// Take the epochs, unavailable marks and retirements the deployment carries over: the
+    /// epoch its first launch serves, or the records a daemon's previous image held.
+    Adopt {
+        records: Vec<(u64, EpochRecord)>,
+        unavailable: Vec<UnavailableMark>,
+    },
     /// Start a new update (`UpdateSpec`) at monotonic time `now_ns`.
     Apply { spec: UpdateSpec, now_ns: u64 },
     /// Process a wake's batch of engine events at `now_ns`.
@@ -381,22 +512,8 @@ pub enum Input {
     Commit { now_ns: u64 },
     /// Roll back (or abandon before switching) the update in flight.
     Rollback { failure: Failure, now_ns: u64 },
-    /// Deliver the leader's response to a target's [`RoomRequest`].
-    RoomMade {
-        update: u64,
-        host: String,
-        launch: u64,
-        id: u64,
-        devices_desc: String,
-        made: Result<(), String>,
-        now_ns: u64,
-    },
-    /// Record that previous-epoch engine `previous` relaunched as `launch`.
-    Relaunched {
-        previous: u64,
-        launch: u64,
-        now_ns: u64,
-    },
+    /// The end of an effect the updater asked for, made by consuming its output.
+    Done { done: Done, now_ns: u64 },
     /// Mark that trial threshold observation began (only succeeds in [`Stage::Trial`]).
     BeginTrial,
     /// Roll back the trial if a threshold was crossed on update `update`.
@@ -414,8 +531,9 @@ pub enum Input {
         rank: u32,
         launch: u64,
     },
-    /// Feed back the result of the most recent request-reply [`Output`].
-    EffectReply(EffectReply),
+    /// Stop the engine of launch `launch` of worker group `group`, which the deployment serves
+    /// with no more (a replica whose engine stopped answering), outside an update.
+    StopEngine { group: String, launch: u64 },
 }
 
 /// Summary snapshot of the active update for operator status reports and model projection.
@@ -446,11 +564,22 @@ pub struct UpdateSnapshot {
     pub moved_bytes: u64,
     pub drain_ms: u64,
     pub build: Option<String>,
-    pub relaunch_due: BTreeSet<u64>,
+    /// The engines the update could not return to serving, by launch, each with why: their
+    /// replicas serve nothing.
+    pub unserved: Vec<(u64, String)>,
+    /// The storage the update left held because the end of the engines that used it was not
+    /// proven, each naming the epoch and why.
+    pub storage_kept: Vec<String>,
+    /// The hosts that did not publish the committed epoch, each with why.
+    pub publish_failed: Vec<String>,
 }
 
-/// Every action [`Updater`] asks its backend to perform.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Every action [`Updater`] asks its backend to perform. Each effect on the deployment is a type
+/// only the updater constructs ([`Spawn`], [`Command`], [`Stop`], [`Claim`], [`Publish`],
+/// [`KeepWeights`], [`Relaunch`], [`Room`], [`CopySource`]); the rest are records and notices
+/// the backend keeps.
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Output {
     /// Adopt an engine into process supervision.
     Adopt {
@@ -459,46 +588,17 @@ pub enum Output {
         rank: u32,
         launch: u64,
     },
-    /// Copy deployment package source onto `host`; expects [`EffectReply::SourceCopied`].
-    CopySource { host: String },
-    /// Spawn target launch `index` on `host`; expects [`EffectReply::Spawned`].
-    Spawn {
-        index: usize,
-        host: String,
-        group: String,
-        rank: u32,
-        launch: u64,
-    },
-    /// Send a command to an engine process.
-    Command {
-        host: String,
-        launch: u64,
-        command: EngineCommand,
-    },
-    /// Stop engine `launch` (reaping it before returning).
-    Stop { group: String, launch: u64 },
+    CopySource(CopySource),
+    Spawn(Spawn),
+    Command(Command),
+    Stop(Stop),
     /// Route new requests to `epoch`.
     Serve { epoch: u64 },
-    /// Claim `epoch` on `host` keeping `scopes`, retiring `retire`, releasing `release`;
-    /// expects [`EffectReply::Claimed`].
-    Claim {
-        host: String,
-        epoch: u64,
-        scopes: Vec<Scope>,
-        retire: Vec<u64>,
-        release: Vec<Scope>,
-    },
-    /// Publish committed `epoch` on `host`.
-    Publish { host: String, epoch: u64 },
-    /// Ask `host` to keep `epoch`'s weights (optionally moving to host storage);
-    /// expects [`EffectReply::WeightsKept`].
-    KeepWeights {
-        host: String,
-        epoch: u64,
-        to_host: bool,
-    },
-    /// Forward a target's quota room request to the leader.
-    AskRoom(RoomRequest),
+    Claim(Claim),
+    Publish(Publish),
+    KeepWeights(KeepWeights),
+    Relaunch(Relaunch),
+    AskRoom(Room),
     /// Notify that update `update` entered `stage`.
     StageEntered { update: u64, stage: Stage },
     /// Notify that generation switch moved `epoch` to trial.
@@ -724,14 +824,67 @@ pub(super) fn fmt_shared_host(host: &str, serving: u64) -> String {
     out
 }
 
-pub(super) fn fmt_room_refused(host: &str, devices_desc: &str, refused: &str) -> String {
+pub(super) fn fmt_room_refused(host: &str, refused: &str) -> String {
     let mut out = String::new();
     out.push_str("the serving epoch could not make room for the target on ");
     out.push_str(host);
-    out.push_str(" (");
-    out.push_str(devices_desc);
-    out.push_str("): ");
+    out.push_str(": ");
     out.push_str(refused);
+    out
+}
+
+pub(super) fn fmt_storage_kept(epoch: u64) -> String {
+    let mut out = String::new();
+    out.push_str("epoch ");
+    push_u64(&mut out, epoch);
+    out.push_str(": its engines were not proven ended, so its storage stays held");
+    out
+}
+
+pub(super) fn fmt_stop_unproven(launch: u64, reason: &str) -> String {
+    let mut out = String::new();
+    out.push_str("the stop of the engine of launch generation ");
+    push_u64(&mut out, launch);
+    out.push_str(" proved no end: ");
+    out.push_str(reason);
+    out
+}
+
+pub(super) fn fmt_undelivered(launch: u64, host: &str, reason: &str) -> String {
+    let mut out = String::new();
+    out.push_str("a command did not reach the engine of launch generation ");
+    push_u64(&mut out, launch);
+    out.push_str(" on ");
+    out.push_str(host);
+    out.push_str(": ");
+    out.push_str(reason);
+    out
+}
+
+/// What an effect's end states of why it did not take place, or of what the node refused.
+pub(super) fn outcome_reason(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Failed(reason) | Outcome::Unknown(reason) => reason,
+        Outcome::Kept { refused, .. } => refused,
+        Outcome::Done | Outcome::Started(_) => String::new(),
+    }
+}
+
+pub(super) fn clone_unserved(src: &[(u64, String)]) -> (res: Vec<(u64, String)>)
+    ensures
+        res@.len() == src@.len(),
+{
+    let mut out: Vec<(u64, String)> = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+            out@.len() == i,
+        decreases src@.len() - i,
+    {
+        out.push((src[i].0, clone_string(&src[i].1)));
+        i = i + 1;
+    }
     out
 }
 
@@ -743,7 +896,10 @@ pub(super) fn fmt_ended_active(number: u64) -> String {
     out
 }
 
-pub(super) fn sat_add(a: u64, b: u64) -> u64 {
+pub(super) fn sat_add(a: u64, b: u64) -> (res: u64)
+    ensures
+        res == (if a <= u64::MAX - b { (a + b) as u64 } else { u64::MAX }),
+{
     if a <= u64::MAX - b {
         a + b
     } else {
@@ -1843,6 +1999,9 @@ pub(super) fn scopes_on(nodes: &[Node], host: &str) -> Vec<Scope> {
 #[derive(Clone, Debug)]
 pub(super) struct EpochTrial {
     pub(super) plan: EpochPlan,
+    /// The epochs whose storage the update's claims retire: those earlier updates dropped once
+    /// their engines were proven ended, and the target's when the update ends without it.
+    pub(super) retire: Vec<u64>,
     pub(super) targets: Vec<Node>,
     pub(super) build: Option<String>,
     pub(super) kept: KeepPrevious,
@@ -1860,6 +2019,9 @@ pub(super) struct EpochTrial {
     pub(super) weights_kept: Vec<usize>,
     pub(super) relaunch_due: Vec<usize>,
     pub(super) claimed: bool,
+    /// The launches of the targets proven ended: their node reaped them, after a stop or as they
+    /// exited by themselves.
+    pub(super) targets_exited: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1891,6 +2053,12 @@ pub(super) struct ActiveUpdate {
     pub(super) trial_began_ns: Option<u64>,
     pub(super) uncompared: Vec<String>,
     pub(super) claim_failed: Option<String>,
+    /// The engines the update could not return to serving, by launch, each with why.
+    pub(super) unserved: Vec<(u64, String)>,
+    /// The storage the update left held for want of a proven end of its engines.
+    pub(super) storage_kept: Vec<String>,
+    /// The hosts that did not publish the committed epoch, each with why.
+    pub(super) publish_failed: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1916,6 +2084,9 @@ pub(super) enum ClaimFinish {
         epoch: u64,
         hosts: Vec<String>,
         now_ns: u64,
+        /// Whether the target epoch was claimed: an unclaimed one has no claim to retire it now,
+        /// and its storage is retired by the next epoch update's first claim instead.
+        claimed: bool,
     },
     Commit {
         released_hosts: Vec<String>,
@@ -1928,30 +2099,43 @@ pub(super) enum ClaimFinish {
     },
 }
 
-/// Pending multi-step RPC sequence awaiting synchronous [`EffectReply`]s.
+/// Pending multi-step sequence of effects, each awaiting the [`Done`] of the one in flight.
 #[derive(Clone, Debug)]
 pub(super) enum Continuation {
     CopySources {
         hosts: Vec<String>,
         next_index: usize,
         now_ns: u64,
+        /// The copy in flight.
+        ticket: Ticket,
     },
     SpawnTargets {
         next_index: usize,
         launches: Vec<TargetLaunch>,
         now_ns: u64,
+        /// The spawn in flight.
+        ticket: Ticket,
     },
     ClaimSeq {
         steps: Vec<ClaimStep>,
         cursor: usize,
         first_error: Option<String>,
         finish: ClaimFinish,
+        /// The claim in flight; none while the sequence awaits its stops.
+        ticket: Option<Ticket>,
+        /// The launches stopped ahead of the sequence, whose storage it reclaims.
+        stopped: Vec<u64>,
+        /// The stopped launches whose end is not resolved yet: the sequence starts once each was
+        /// proven ended or its stop ended without proof.
+        awaiting: Vec<u64>,
     },
 }
 
-/// Pure, deterministic updater state machine.
-#[derive(Clone, Debug)]
-pub struct Updater {
+/// The updater's phase machine: every state of the update in flight and the deployment's
+/// epochs, and the outputs one input gives, which [`Updater::take`] hands on.
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug)]
+pub struct Phases {
     pub(super) records: Vec<(u64, EpochRecord)>,
     pub(super) active: Option<ActiveUpdate>,
     pub(super) continuation: Option<Continuation>,
@@ -1959,7 +2143,23 @@ pub struct Updater {
     pub(super) unavailable: Vec<(String, UnavailableMark)>,
     pub(super) retire: Vec<u64>,
     pub(super) ended: Vec<(u64, Stage)>,
+    /// The outputs the input being taken gave, which `take` moves to the updater's queue.
     pub(super) outputs: FifoQueue<Output>,
+    /// The identities of the effects asked for whose end has not been taken.
+    pub(super) asked: Vec<Ticket>,
+    /// The identity the next effect asked for takes.
+    pub(super) next_ticket: Ticket,
+}
+
+/// Pure, deterministic updater state machine: its phase machine, and the outputs it gave that
+/// the backend has not taken yet.
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug)]
+pub struct Updater {
+    pub(super) phases: Phases,
+    pub(super) outputs: FifoQueue<Output>,
+    /// The responses taken that answered nothing the updater asked for.
+    pub(super) refused: u64,
 }
 
 impl Default for Updater {
@@ -1970,6 +2170,418 @@ impl Default for Updater {
 
 
 } // verus!
+
+// =============================================================================
+// The effects' reading accessors and the responses made by consuming them
+// =============================================================================
+
+impl Done {
+    fn of(ticket: Ticket, effect: Effect, outcome: Outcome, now_ns: u64) -> Input {
+        Input::Done {
+            done: Self {
+                ticket,
+                effect,
+                outcome,
+            },
+            now_ns,
+        }
+    }
+
+    /// The effect this reports the end of.
+    pub fn effect(&self) -> &Effect {
+        &self.effect
+    }
+
+    /// How the effect ended.
+    pub fn outcome(&self) -> &Outcome {
+        &self.outcome
+    }
+
+    /// A response rebuilt from a recorded trace, which only verification builds replay.
+    #[cfg(any(test, feature = "verification"))]
+    pub fn replayed(ticket: Ticket, effect: Effect, outcome: Outcome) -> Self {
+        Self {
+            ticket,
+            effect,
+            outcome,
+        }
+    }
+}
+
+/// Effects rebuilt from a recorded trace, which only verification builds replay against the
+/// backend that carries them out.
+#[cfg(any(test, feature = "verification"))]
+pub mod replayed {
+    use super::{Claim, Command, EngineCommand, Scope, Spawn, Stop, Ticket};
+
+    pub fn spawn(
+        ticket: Ticket,
+        index: usize,
+        host: &str,
+        group: &str,
+        rank: u32,
+        launch: u64,
+    ) -> Spawn {
+        Spawn {
+            ticket,
+            index,
+            host: host.to_owned(),
+            group: group.to_owned(),
+            rank,
+            launch,
+        }
+    }
+
+    pub fn command(host: &str, launch: u64, command: EngineCommand) -> Command {
+        Command {
+            host: host.to_owned(),
+            launch,
+            command,
+        }
+    }
+
+    pub fn stop(ticket: Ticket, group: &str, launch: u64) -> Stop {
+        Stop {
+            ticket,
+            group: group.to_owned(),
+            launch,
+        }
+    }
+
+    pub fn claim(
+        ticket: Ticket,
+        host: &str,
+        epoch: u64,
+        scopes: Vec<Scope>,
+        retire: Vec<u64>,
+        release: Vec<Scope>,
+    ) -> Claim {
+        Claim {
+            ticket,
+            host: host.to_owned(),
+            epoch,
+            scopes,
+            retire,
+            release,
+        }
+    }
+}
+
+impl CopySource {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The node holds the source, as of `now_ns`.
+    pub fn copied(self, now_ns: u64) -> Input {
+        Done::of(
+            self.ticket,
+            Effect::CopySource { host: self.host },
+            Outcome::Done,
+            now_ns,
+        )
+    }
+
+    /// The node holds no copy, for `reason`.
+    pub fn failed(self, reason: String, now_ns: u64) -> Input {
+        let outcome = Outcome::Failed(reason);
+        Done::of(
+            self.ticket,
+            Effect::CopySource { host: self.host },
+            outcome,
+            now_ns,
+        )
+    }
+}
+
+impl Spawn {
+    /// The index of the target launch in the update's plan.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn group(&self) -> &str {
+        &self.group
+    }
+
+    pub fn rank(&self) -> u32 {
+        self.rank
+    }
+
+    pub fn launch(&self) -> u64 {
+        self.launch
+    }
+
+    fn done(self, outcome: Outcome, now_ns: u64) -> Input {
+        let effect = Effect::Spawn {
+            index: self.index,
+            host: self.host,
+            launch: self.launch,
+        };
+        Done::of(self.ticket, effect, outcome, now_ns)
+    }
+
+    /// The node started the engine.
+    pub fn started(self, now_ns: u64) -> Input {
+        self.done(Outcome::Done, now_ns)
+    }
+
+    /// The node refused the spawn for `reason` and started nothing.
+    pub fn refused(self, reason: String, now_ns: u64) -> Input {
+        self.done(Outcome::Failed(reason), now_ns)
+    }
+
+    /// Whether the node started the engine is unknown, for `reason`.
+    pub fn lost(self, reason: String, now_ns: u64) -> Input {
+        self.done(Outcome::Unknown(reason), now_ns)
+    }
+}
+
+impl Command {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn launch(&self) -> u64 {
+        self.launch
+    }
+
+    pub fn command(&self) -> &EngineCommand {
+        &self.command
+    }
+
+    /// The command did not reach the engine, for `reason`.
+    pub fn undelivered(self, reason: String, now_ns: u64) -> Input {
+        let effect = Effect::Command {
+            host: self.host,
+            launch: self.launch,
+        };
+        // A command's delivery is not awaited, so it carries no identity the updater tracks: the
+        // updater checks it against the engines of its update instead.
+        Done::of(0, effect, Outcome::Failed(reason), now_ns)
+    }
+}
+
+impl Stop {
+    pub fn group(&self) -> &str {
+        &self.group
+    }
+
+    pub fn launch(&self) -> u64 {
+        self.launch
+    }
+
+    /// The process's node reaped it: nothing of it runs.
+    pub fn exited(self, now_ns: u64) -> Input {
+        Done::of(
+            self.ticket,
+            Effect::Stop {
+                launch: self.launch,
+            },
+            Outcome::Done,
+            now_ns,
+        )
+    }
+
+    /// The process was not proven ended, for `reason`: no node reaped it in time, or its node
+    /// was lost.
+    pub fn unknown(self, reason: String, now_ns: u64) -> Input {
+        let outcome = Outcome::Unknown(reason);
+        Done::of(
+            self.ticket,
+            Effect::Stop {
+                launch: self.launch,
+            },
+            outcome,
+            now_ns,
+        )
+    }
+}
+
+impl Claim {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn scopes(&self) -> &[Scope] {
+        &self.scopes
+    }
+
+    pub fn retire(&self) -> &[u64] {
+        &self.retire
+    }
+
+    pub fn release(&self) -> &[Scope] {
+        &self.release
+    }
+
+    fn done(self, outcome: Outcome, now_ns: u64) -> Input {
+        let effect = Effect::Claim {
+            host: self.host,
+            epoch: self.epoch,
+        };
+        Done::of(self.ticket, effect, outcome, now_ns)
+    }
+
+    /// The node holds the claim.
+    pub fn claimed(self, now_ns: u64) -> Input {
+        self.done(Outcome::Done, now_ns)
+    }
+
+    /// The node refused the claim for `reason`, or whether it holds it is unknown.
+    pub fn refused(self, reason: String, now_ns: u64) -> Input {
+        self.done(Outcome::Failed(reason), now_ns)
+    }
+}
+
+impl Publish {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn done(self, outcome: Outcome, now_ns: u64) -> Input {
+        let effect = Effect::Publish {
+            host: self.host,
+            epoch: self.epoch,
+        };
+        Done::of(self.ticket, effect, outcome, now_ns)
+    }
+
+    /// The node published the epoch.
+    pub fn published(self, now_ns: u64) -> Input {
+        self.done(Outcome::Done, now_ns)
+    }
+
+    /// The node did not publish it, for `reason`.
+    pub fn failed(self, reason: String, now_ns: u64) -> Input {
+        self.done(Outcome::Failed(reason), now_ns)
+    }
+}
+
+impl KeepWeights {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn to_host(&self) -> bool {
+        self.to_host
+    }
+
+    fn done(self, outcome: Outcome, now_ns: u64) -> Input {
+        let effect = Effect::KeepWeights {
+            host: self.host,
+            epoch: self.epoch,
+        };
+        Done::of(self.ticket, effect, outcome, now_ns)
+    }
+
+    /// The node kept the weights, moving `moved_bytes` to host storage; `refused` says why it
+    /// kept them on the GPUs instead, when it did.
+    pub fn kept(self, moved_bytes: u64, refused: String, now_ns: u64) -> Input {
+        self.done(
+            Outcome::Kept {
+                moved_bytes,
+                refused,
+            },
+            now_ns,
+        )
+    }
+
+    /// The node did not keep them, for `reason`.
+    pub fn failed(self, reason: String, now_ns: u64) -> Input {
+        self.done(Outcome::Failed(reason), now_ns)
+    }
+}
+
+impl Relaunch {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The launch of the previous epoch's engine to start again.
+    pub fn launch(&self) -> u64 {
+        self.launch
+    }
+
+    /// The launch of the scheduler node of the engine's world.
+    pub fn head(&self) -> u64 {
+        self.head
+    }
+
+    /// The engine started again at launch `launch`.
+    pub fn started(self, launch: u64, now_ns: u64) -> Input {
+        let effect = Effect::Relaunch {
+            launch: self.launch,
+        };
+        Done::of(self.ticket, effect, Outcome::Started(launch), now_ns)
+    }
+
+    /// The engine did not start again, for `reason`: its replica serves nothing.
+    pub fn failed(self, reason: String, now_ns: u64) -> Input {
+        let effect = Effect::Relaunch {
+            launch: self.launch,
+        };
+        Done::of(self.ticket, effect, Outcome::Failed(reason), now_ns)
+    }
+}
+
+impl Room {
+    pub fn update(&self) -> u64 {
+        self.update
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn launch(&self) -> u64 {
+        self.launch
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn devices(&self) -> &[([u8; 16], u64)] {
+        &self.devices
+    }
+
+    fn done(self, outcome: Outcome, now_ns: u64) -> Input {
+        let effect = Effect::Room {
+            update: self.update,
+            host: self.host,
+            launch: self.launch,
+            id: self.id,
+        };
+        Done::of(self.ticket, effect, outcome, now_ns)
+    }
+
+    /// The serving engines made the room.
+    pub fn made(self, now_ns: u64) -> Input {
+        self.done(Outcome::Done, now_ns)
+    }
+
+    /// The serving engines could not make the room, for `reason`.
+    pub fn refused(self, reason: String, now_ns: u64) -> Input {
+        self.done(Outcome::Failed(reason), now_ns)
+    }
+}
 
 // =============================================================================
 // Public projection helpers & daemon adapter types (outside `verus!`)
@@ -2036,17 +2648,17 @@ pub struct ActiveEpochModel {
 impl Updater {
     /// Returns all recorded epochs by number.
     pub fn epochs(&self) -> BTreeMap<u64, EpochRecord> {
-        self.records.iter().cloned().collect()
+        self.phases.records.iter().cloned().collect()
     }
 
     /// Every unavailable target mark.
     pub fn unavailable_marks(&self) -> BTreeMap<String, UnavailableMark> {
-        self.unavailable.iter().cloned().collect()
+        self.phases.unavailable.iter().cloned().collect()
     }
 
     /// Complete convergence-model view of the active update (`Updater.tla` `u`).
     pub fn active_model(&self) -> Option<ActiveModel> {
-        let u = self.active.as_ref()?;
+        let u = self.phases.active.as_ref()?;
         let epoch = match &u.form {
             ActiveForm::Generation => None,
             ActiveForm::Epoch(t) => Some(ActiveEpochModel {
@@ -2070,7 +2682,7 @@ impl Updater {
                 recompute: t.plan.recompute,
                 complete: t.plan.complete,
                 target_layouts: t.plan.target_layouts.clone(),
-                retire: t.plan.retire.clone(),
+                retire: t.retire.clone(),
                 bystanders: t.plan.bystanders.clone(),
             }),
         };

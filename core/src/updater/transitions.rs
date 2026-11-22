@@ -1,8 +1,6 @@
 //! Executable [`Updater`] transitions, [`Machine`] implementation, and concrete-to-abstract
 //! refinement proofs (`lemma_take_refines_spec_next`).
 
-use std::collections::BTreeSet;
-
 use vstd::prelude::*;
 
 use crate::collections::FifoQueue;
@@ -18,7 +16,7 @@ verus! {
 // Concrete `Updater` specification view, concrete invariant, and implementation
 // =============================================================================
 
-impl Updater {
+impl Phases {
     /// Abstract view of the current continuation.
     pub closed spec fn spec_continuation(&self) -> SpecContinuation {
         match &self.continuation {
@@ -116,7 +114,7 @@ impl Updater {
 
     /// Structural and behavioral invariant of the concrete [`Updater`].
     pub closed spec fn wf(&self) -> bool {
-        &&& self.outputs.wf()
+        &&& self.queue_wf()
         &&& records_wf(self.records@)
         &&& unavail_wf(self.unavailable@)
         &&& self.ended@.len() <= ENDED_KEPT
@@ -127,7 +125,10 @@ impl Updater {
             None => true,
             Some(Continuation::CopySources { hosts, next_index, .. }) => *next_index <= hosts@.len(),
             Some(Continuation::SpawnTargets { next_index, launches, .. }) => *next_index < launches@.len(),
-            Some(Continuation::ClaimSeq { steps, cursor, .. }) => *cursor < steps@.len(),
+            Some(Continuation::ClaimSeq { steps, cursor, ticket, awaiting, .. }) => match ticket {
+                Some(_) => *cursor < steps@.len(),
+                None => awaiting@.len() > 0,
+            },
         }
         &&& match &self.active {
             None => true,
@@ -227,11 +228,20 @@ impl Updater {
         }
     }
 
-    /// Creates an idle updater with no recorded epochs or active update.
-    pub fn new() -> (res: Self)
+    /// Every output the phase machine gave this input is one whose end it awaits, when it awaits
+    /// any: what [`Updater`]'s `spec_step` states of the outputs it appends.
+    pub closed spec fn queue_wf(&self) -> bool {
+        &&& self.outputs.wf()
+        &&& forall|i: int| 0 <= i < self.outputs.view().len()
+            ==> spec_asked_for(#[trigger] self.outputs.view()[i], self.asked@)
+    }
+
+    /// Creates an idle phase machine with no recorded epochs or active update.
+    fn new() -> (res: Self)
         ensures
             res.wf(),
             res.spec_view() == spec_updater_init(),
+            res.outputs.view().len() == 0,
     {
         let res = Self {
             records: Vec::new(),
@@ -242,6 +252,9 @@ impl Updater {
             retire: Vec::new(),
             ended: Vec::new(),
             outputs: FifoQueue::new(),
+            asked: Vec::new(),
+            // Identity 0 is the one a command's undelivery carries, which nothing awaits.
+            next_ticket: 1,
         };
         proof {
             assert(records_dom(res.records@) =~= Set::empty());
@@ -253,49 +266,180 @@ impl Updater {
         res
     }
 
-    /// Inserts or replaces an epoch record.
-    pub fn record_epoch(&mut self, epoch: u64, record: EpochRecord)
+    /// Takes the epochs `records` and the unavailable marks `marks` the deployment carries over:
+    /// the epoch its first launch serves, or what a daemon's previous image held. A record
+    /// replaces the one of its epoch; nothing else changes, and each record is given back as
+    /// [`Output::EpochRecorded`], which the backend's epoch table is written from.
+    fn adopt(&mut self, records: Vec<(u64, EpochRecord)>, marks: Vec<UnavailableMark>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            spec_updater_adopt(old(self).spec_view(), final(self).spec_view()),
     {
-        records_insert(&mut self.records, epoch, record);
+        let ghost pre = self.spec_view();
+        let mut i: usize = 0;
+        while i < records.len()
+            invariant
+                0 <= i <= records@.len(),
+                self.wf(),
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+                pre.records.dom().subset_of(records_map(self.records@).dom()),
+                pre.unavailable.subset_of(unavail_set(self.unavailable@)),
+            decreases records@.len() - i,
+        {
+            let epoch = records[i].0;
+            let record = clone_epoch_record(&records[i].1);
+            let status = record.status;
+            let generation = record.generation;
+            let ghost dom = records_dom(self.records@);
+            records_insert(&mut self.records, epoch, record);
+            proof {
+                assert(records_dom(self.records@) =~= dom.insert(epoch));
+                assert(records_map(self.records@).dom() =~= records_dom(self.records@));
+                assert(records_map(old(self).records@).dom() =~= records_dom(old(self).records@));
+            }
+            self.emit(Output::EpochRecorded {
+                epoch,
+                status,
+                generation,
+                build: None,
+            });
+            i = i + 1;
+        }
+        let mut m: usize = 0;
+        while m < marks.len()
+            invariant
+                0 <= m <= marks@.len(),
+                self.wf(),
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+                pre.records.dom().subset_of(records_map(self.records@).dom()),
+                pre.unavailable.subset_of(unavail_set(self.unavailable@)),
+            decreases marks@.len() - m,
+        {
+            let mark = clone_unavailable_mark(&marks[m]);
+            unavail_insert(&mut self.unavailable, mark);
+            m = m + 1;
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
     }
 
-    /// Seeds epochs dropped by earlier updates so the next epoch update's first claim retires them.
-    pub fn seed_retire(&mut self, epochs: &[u64])
+    /// Gives the next effect asked for its identity, which the effect's end carries back.
+    fn issue(&mut self) -> (ticket: Ticket)
+        requires
+            old(self).queue_wf(),
+        ensures
+            final(self).queue_wf(),
+            final(self).asked@.contains(ticket),
+            final(self).records == old(self).records,
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+            final(self).outputs == old(self).outputs,
+    {
+        let ticket = self.next_ticket;
+        self.next_ticket = sat_add(ticket, 1);
+        let ghost before = self.asked@;
+        self.asked.push(ticket);
+        proof {
+            assert(self.asked@[before.len() as int] == ticket);
+            assert forall|i: int| 0 <= i < self.outputs.view().len()
+                implies spec_asked_for(#[trigger] self.outputs.view()[i], self.asked@) by {
+                assert(spec_asked_for(self.outputs.view()[i], before));
+                if let Some(t) = spec_ticket(self.outputs.view()[i]) {
+                    let j = choose|j: int| 0 <= j < before.len() && before[j] == t;
+                    assert(self.asked@[j] == t);
+                }
+            };
+        }
+        ticket
+    }
+
+    /// Whether `done` answers an effect asked for and not yet answered.
+    fn awaits(&self, done: &Done) -> (res: bool)
+        ensures
+            res == spec_answers(*done, self.asked@),
+    {
+        match &done.effect {
+            Effect::Command { .. } => true,
+            _ => {
+                let mut i: usize = 0;
+                while i < self.asked.len()
+                    invariant
+                        0 <= i <= self.asked@.len(),
+                        forall|k: int| 0 <= k < i ==> self.asked@[k] != done.ticket,
+                    decreases self.asked@.len() - i,
+                {
+                    if self.asked[i] == done.ticket {
+                        proof { assert(self.asked@[i as int] == done.ticket); }
+                        return true;
+                    }
+                    i = i + 1;
+                }
+                false
+            }
+        }
+    }
+
+    /// Takes `ticket`'s effect as answered: nothing awaits it anymore. The input being taken has
+    /// given no output yet, so no output of it is left unawaited.
+    fn forget(&mut self, ticket: Ticket)
         requires
             old(self).wf(),
+            old(self).outputs.view().len() == 0,
         ensures
             final(self).wf(),
+            final(self).outputs.view().len() == 0,
+            final(self).spec_view() == old(self).spec_view(),
+            final(self).records == old(self).records,
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
     {
-        u64_vec_extend(&mut self.retire, epochs);
+        let mut found: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < self.asked.len()
+            invariant
+                0 <= i <= self.asked@.len(),
+                match found {
+                    Some(k) => k < self.asked@.len(),
+                    None => true,
+                },
+            decreases self.asked@.len() - i,
+        {
+            if self.asked[i] == ticket {
+                found = Some(i);
+                break;
+            }
+            i = i + 1;
+        }
+        if let Some(at) = found {
+            if at < self.asked.len() {
+                let _ = self.asked.remove(at);
+            }
+        }
+        proof {
+            assert(self.outputs.view().len() == 0);
+        }
     }
 
     /// Epochs queued for retirement by the next epoch update.
     pub fn retiring(&self) -> &[u64] {
         self.retire.as_slice()
-    }
-
-    /// Adopts unavailable target marks carried across daemon `exec`.
-    pub fn adopt_unavailable(&mut self, marks: Vec<UnavailableMark>)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-    {
-        let mut i: usize = 0;
-        while i < marks.len()
-            invariant
-                0 <= i <= marks@.len(),
-                self.wf(),
-            decreases marks@.len() - i,
-        {
-            let m = clone_unavailable_mark(&marks[i]);
-            unavail_insert(&mut self.unavailable, m);
-            i = i + 1;
-        }
     }
 
     /// Unavailable mark for `digest`, if any.
@@ -445,7 +589,9 @@ impl Updater {
                     moved_bytes: 0,
                     drain_ms: 0,
                     build: None,
-                    relaunch_due: BTreeSet::new(),
+                    unserved: clone_unserved(u.unserved.as_slice()),
+                    storage_kept: clone_string_vec(u.storage_kept.as_slice()),
+                    publish_failed: clone_string_vec(u.publish_failed.as_slice()),
                 }
             }
             ActiveForm::Epoch(t) => {
@@ -461,18 +607,6 @@ impl Updater {
                         break;
                     }
                     i = i + 1;
-                }
-                let mut relaunch_due: BTreeSet<u64> = BTreeSet::new();
-                let mut r: usize = 0;
-                while r < t.relaunch_due.len()
-                    invariant
-                        0 <= r <= t.relaunch_due@.len(),
-                        idx_set_wf(t.relaunch_due@, u.nodes@.len()),
-                    decreases t.relaunch_due@.len() - r,
-                {
-                    let idx = t.relaunch_due[r];
-                    relaunch_due.insert(u.nodes[idx].launch);
-                    r = r + 1;
                 }
                 UpdateSnapshot {
                     number: u.number,
@@ -500,7 +634,9 @@ impl Updater {
                     moved_bytes: t.moved_bytes,
                     drain_ms: t.plan.drain_ms,
                     build: clone_opt_string(&t.build),
-                    relaunch_due,
+                    unserved: clone_unserved(u.unserved.as_slice()),
+                    storage_kept: clone_string_vec(u.storage_kept.as_slice()),
+                    publish_failed: clone_string_vec(u.publish_failed.as_slice()),
                 }
             }
         }
@@ -608,9 +744,10 @@ impl Updater {
 
     fn emit(&mut self, output: Output)
         requires
-            old(self).outputs.wf(),
+            old(self).queue_wf(),
+            spec_asked_for(output, old(self).asked@),
         ensures
-            final(self).outputs.wf(),
+            final(self).queue_wf(),
             final(self).records == old(self).records,
             final(self).active == old(self).active,
             final(self).continuation == old(self).continuation,
@@ -618,8 +755,21 @@ impl Updater {
             final(self).unavailable == old(self).unavailable,
             final(self).retire == old(self).retire,
             final(self).ended == old(self).ended,
+            final(self).asked == old(self).asked,
+            final(self).next_ticket == old(self).next_ticket,
     {
+        let ghost before = self.outputs.view();
         self.outputs.push_back(output);
+        proof {
+            assert forall|i: int| 0 <= i < self.outputs.view().len()
+                implies spec_asked_for(#[trigger] self.outputs.view()[i], self.asked@) by {
+                if i < before.len() {
+                    assert(self.outputs.view()[i] == before[i]);
+                } else {
+                    assert(self.outputs.view()[i] == output);
+                }
+            };
+        }
     }
 
     fn active_is_ended(&self) -> (res: bool)
@@ -637,7 +787,7 @@ impl Updater {
 
     fn finish_if_ended(&mut self, now_ns: u64)
         requires
-            old(self).outputs.wf(),
+            old(self).queue_wf(),
             records_wf(old(self).records@),
             unavail_wf(old(self).unavailable@),
             old(self).ended@.len() <= ENDED_KEPT,
@@ -648,7 +798,10 @@ impl Updater {
                 None => true,
                 Some(Continuation::CopySources { hosts, next_index, .. }) => *next_index <= hosts@.len(),
                 Some(Continuation::SpawnTargets { next_index, launches, .. }) => *next_index < launches@.len(),
-                Some(Continuation::ClaimSeq { steps, cursor, .. }) => *cursor < steps@.len(),
+                Some(Continuation::ClaimSeq { steps, cursor, ticket, awaiting, .. }) => match ticket {
+                Some(_) => *cursor < steps@.len(),
+                None => awaiting@.len() > 0,
+            },
             },
             match &old(self).active {
                 None => true,
@@ -756,7 +909,7 @@ impl Updater {
         }
         let retire = match u.form {
             ActiveForm::Generation => Vec::new(),
-            ActiveForm::Epoch(t) => t.plan.retire,
+            ActiveForm::Epoch(t) => t.retire,
         };
         u64_vec_extend(&mut self.retire, retire.as_slice());
         let ghost old_ended = self.ended@;
@@ -922,9 +1075,9 @@ impl Updater {
 
     fn emit_grow_on(&mut self, hosts: &[String], engines: &[Node])
         requires
-            old(self).outputs.wf(),
+            old(self).queue_wf(),
         ensures
-            final(self).outputs.wf(),
+            final(self).queue_wf(),
             final(self).records == old(self).records,
             final(self).active == old(self).active,
             final(self).continuation == old(self).continuation,
@@ -952,7 +1105,7 @@ impl Updater {
         while hi < heads.len()
             invariant
                 0 <= hi <= heads@.len(),
-                self.outputs.wf(),
+                self.queue_wf(),
                 self.records == old(self).records,
                 self.active == old(self).active,
                 self.continuation == old(self).continuation,
@@ -967,7 +1120,7 @@ impl Updater {
             while ej < engines.len()
                 invariant
                     0 <= ej <= engines@.len(),
-                    self.outputs.wf(),
+                    self.queue_wf(),
                     self.records == old(self).records,
                     self.active == old(self).active,
                     self.continuation == old(self).continuation,
@@ -978,11 +1131,11 @@ impl Updater {
                 decreases engines@.len() - ej,
             {
                 if engines[ej].launch == head {
-                    self.emit(Output::Command {
+                    self.emit(Output::Command(Command {
                         host: clone_string(&engines[ej].host),
                         launch: head,
                         command: EngineCommand::Grow,
-                    });
+                    }));
                     break;
                 }
                 ej = ej + 1;
@@ -1111,7 +1264,7 @@ impl Updater {
     /// except possibly `u.stage.spec_ended()` while `continuation` is temporarily `None` before
     /// installing the `ClaimSeq` or settling.
     closed spec fn claim_ready_wf(&self, finish: &ClaimFinish) -> bool {
-        &&& self.outputs.wf()
+        &&& self.queue_wf()
         &&& records_wf(self.records@)
         &&& unavail_wf(self.unavailable@)
         &&& self.ended@.len() <= ENDED_KEPT
@@ -1156,11 +1309,145 @@ impl Updater {
         }
     }
 
-    fn start_claim_seq(&mut self, steps: Vec<ClaimStep>, finish: ClaimFinish)
+    /// Precondition of [`Self::abandon_claims`]: `claim_ready_wf` of an abandon's claims.
+    closed spec fn abandon_ready(&self) -> bool {
+        &&& self.queue_wf()
+        &&& records_wf(self.records@)
+        &&& unavail_wf(self.unavailable@)
+        &&& self.ended@.len() <= ENDED_KEPT
+        &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
+        &&& self.trial_observing ==> self.active.is_some()
+        &&& self.continuation.is_none()
+        &&& match &self.active {
+            None => false,
+            Some(u) => {
+                &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
+                &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
+                &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
+                &&& (self.trial_observing ==> (
+                    u.stage == Stage::Trial
+                    || (u.stage == Stage::Switching && u.back)
+                    || u.stage.spec_ended()
+                ))
+                &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
+                &&& match &u.form {
+                    ActiveForm::Generation => false,
+                    ActiveForm::Epoch(t) => {
+                        &&& t.targets@.len() <= t.plan.launches@.len()
+                        &&& idx_set_wf(t.parked@, t.targets@.len())
+                        &&& idx_set_wf(t.serving@, t.targets@.len())
+                        &&& idx_set_wf(t.target_left@, t.targets@.len())
+                        &&& idx_set_wf(t.drained@, u.nodes@.len())
+                        &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
+                        &&& idx_set_wf(t.weights_kept@, u.nodes@.len())
+                        &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                        &&& records_dom(self.records@).contains(t.plan.epoch)
+                        &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
+                        &&& !u.back && u.stage == Stage::Abandoned
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the engine of launch `launch`, a serving engine or a target of the epoch update
+    /// `u`, was proven ended: its node reaped it.
+    fn proven(u: &ActiveUpdate, launch: u64) -> bool {
+        if let ActiveForm::Epoch(t) = &u.form {
+            let mut i: usize = 0;
+            while i < u.nodes.len()
+                invariant
+                    0 <= i <= u.nodes@.len(),
+                decreases u.nodes@.len() - i,
+            {
+                if u.nodes[i].launch == launch {
+                    return idx_set_contains(&t.previous_exited, i);
+                }
+                i = i + 1;
+            }
+            let mut j: usize = 0;
+            while j < t.targets.len()
+                invariant
+                    0 <= j <= t.targets@.len(),
+                decreases t.targets@.len() - j,
+            {
+                if t.targets[j].launch == launch {
+                    return u64_vec_contains(t.targets_exited.as_slice(), launch);
+                }
+                j = j + 1;
+            }
+        }
+        false
+    }
+
+    /// The launches of `launches` the update `u` has not proven ended.
+    fn unproven(u: &ActiveUpdate, launches: &[u64]) -> Vec<u64> {
+        let mut out: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < launches.len()
+            invariant
+                0 <= i <= launches@.len(),
+            decreases launches@.len() - i,
+        {
+            if !Self::proven(u, launches[i]) {
+                out.push(launches[i]);
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// The epochs whose engines among `launches` the update `u` has not proven ended: the
+    /// epochs whose storage it does not reclaim.
+    fn unproven_epochs(u: &ActiveUpdate, launches: &[u64]) -> Vec<u64> {
+        let mut epochs: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < launches.len()
+            invariant
+                0 <= i <= launches@.len(),
+            decreases launches@.len() - i,
+        {
+            let launch = launches[i];
+            if !Self::proven(u, launch) {
+                let mut n: usize = 0;
+                while n < u.nodes.len()
+                    invariant
+                        0 <= n <= u.nodes@.len(),
+                    decreases u.nodes@.len() - n,
+                {
+                    if u.nodes[n].launch == launch {
+                        u64_set_insert_sorted(&mut epochs, u.nodes[n].epoch);
+                    }
+                    n = n + 1;
+                }
+                if let ActiveForm::Epoch(t) = &u.form {
+                    let mut j: usize = 0;
+                    while j < t.targets.len()
+                        invariant
+                            0 <= j <= t.targets@.len(),
+                        decreases t.targets@.len() - j,
+                    {
+                        if t.targets[j].launch == launch {
+                            u64_set_insert_sorted(&mut epochs, t.plan.epoch);
+                        }
+                        j = j + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        epochs
+    }
+
+    /// Starts the claim sequence `steps`, which reclaims the storage of the engines of
+    /// `stopped`, once each of them was proven ended or its stop ended without proof: until then
+    /// it awaits them as the update's continuation.
+    fn start_claim_seq(&mut self, steps: Vec<ClaimStep>, finish: ClaimFinish, stopped: Vec<u64>)
         requires
             old(self).claim_ready_wf(&finish),
         ensures
             final(self).wf(),
+            final(self).records == old(self).records,
             match (&old(self).active, &finish) {
                 (Some(u), ClaimFinish::Prepare { .. }) => {
                     &&& final(self).records == old(self).records
@@ -1178,6 +1465,17 @@ impl Updater {
                                 || final(self).spec_view().continuation == SpecContinuation::ClaimPrepare)
                             && final(self).trial_observing == old(self).trial_observing
                             && final(self).ended == old(self).ended)
+                        ||| (u.stage == Stage::Abandoned
+                            && final(self).active.is_some()
+                            && final(self).active.unwrap().number == u.number
+                            && match (&u.form, &final(self).active.unwrap().form) {
+                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                                _ => false,
+                            }
+                            && final(self).active.unwrap().stage == Stage::Abandoned
+                            && !final(self).active.unwrap().back
+                            && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
+                            && final(self).ended@ == old(self).ended@)
                         ||| (u.stage == Stage::Abandoned
                             && final(self).active.is_none()
                             && !final(self).trial_observing
@@ -1235,32 +1533,355 @@ impl Updater {
                 }
                 _ => true,
             },
+        decreases spec_finish_rank(finish), 3nat,
     {
-        if !steps.is_empty() {
-            let output = Output::Claim {
-                host: clone_string(&steps[0].host),
-                epoch: steps[0].epoch,
-                scopes: clone_scopes(steps[0].scopes.as_slice()),
-                retire: clone_u64_vec(steps[0].retire.as_slice()),
-                release: clone_scopes(steps[0].release.as_slice()),
-            };
+        let awaiting = match &self.active {
+            Some(u) => Self::unproven(u, stopped.as_slice()),
+            None => Vec::new(),
+        };
+        if awaiting.len() > 0 {
+            // The claims wait for the stops ahead of them: none goes out before the engines whose
+            // storage they reclaim are proven ended, or their stops ended without proof.
             self.continuation = Some(Continuation::ClaimSeq {
                 steps,
                 cursor: 0,
                 first_error: None,
                 finish,
+                ticket: None,
+                stopped,
+                awaiting,
             });
-            self.emit(output);
-        } else {
-            self.complete_claim_seq_ok(finish);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
         }
+        self.begin_claims(steps, finish, stopped);
     }
 
-    fn complete_claim_seq_ok(&mut self, finish: ClaimFinish)
+    /// Sends the first claim of `steps` once nothing of `stopped` is awaited: an epoch whose
+    /// engines among `stopped` were not proven ended is retired by none of the claims, and none
+    /// releases its scopes; the update reports its storage as kept.
+    fn begin_claims(&mut self, steps: Vec<ClaimStep>, finish: ClaimFinish, stopped: Vec<u64>)
         requires
             old(self).claim_ready_wf(&finish),
         ensures
             final(self).wf(),
+            final(self).records == old(self).records,
+            match (&old(self).active, &finish) {
+                (Some(u), ClaimFinish::Prepare { .. }) => {
+                    &&& final(self).records == old(self).records
+                    &&& {
+                        ||| (final(self).active.is_some()
+                            && final(self).active.unwrap().number == u.number
+                            && match (&u.form, &final(self).active.unwrap().form) {
+                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) =>
+                                    t2.plan.epoch == t1.plan.epoch && t2.targets@.len() == t1.targets@.len(),
+                                _ => false,
+                            }
+                            && final(self).active.unwrap().stage == u.stage
+                            && !final(self).active.unwrap().back
+                            && (final(self).continuation.is_none()
+                                || final(self).spec_view().continuation == SpecContinuation::ClaimPrepare)
+                            && final(self).trial_observing == old(self).trial_observing
+                            && final(self).ended == old(self).ended)
+                        ||| (u.stage == Stage::Abandoned
+                            && final(self).active.is_some()
+                            && final(self).active.unwrap().number == u.number
+                            && match (&u.form, &final(self).active.unwrap().form) {
+                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                                _ => false,
+                            }
+                            && final(self).active.unwrap().stage == Stage::Abandoned
+                            && !final(self).active.unwrap().back
+                            && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
+                            && final(self).ended@ == old(self).ended@)
+                        ||| (u.stage == Stage::Abandoned
+                            && final(self).active.is_none()
+                            && !final(self).trial_observing
+                            && final(self).continuation.is_none()
+                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+                    }
+                }
+                (Some(u), ClaimFinish::Abandon { .. }) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().stage == Stage::Abandoned
+                        && !final(self).active.unwrap().back
+                        && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+                }
+                (Some(u), ClaimFinish::Commit { .. }) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().stage == Stage::Committed
+                        && !final(self).active.unwrap().back
+                        && final(self).spec_view().continuation == SpecContinuation::ClaimCommit
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed)))
+                }
+                (Some(u), ClaimFinish::Rollback { .. }) => {
+                    ||| (final(self).active.is_some()
+                        && final(self).active.unwrap().number == u.number
+                        && match (&u.form, &final(self).active.unwrap().form) {
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                            _ => false,
+                        }
+                        && final(self).active.unwrap().stage == Stage::Switching
+                        && final(self).active.unwrap().back
+                        && final(self).spec_view().continuation == SpecContinuation::ClaimRollback
+                        && final(self).ended@ == old(self).ended@)
+                    ||| (final(self).active.is_none()
+                        && !final(self).trial_observing
+                        && final(self).continuation.is_none()
+                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack)))
+                }
+                _ => true,
+            },
+        decreases spec_finish_rank(finish), 2nat,
+    {
+        let unproven = match &self.active {
+            Some(u) => Self::unproven_epochs(u, stopped.as_slice()),
+            None => Vec::new(),
+        };
+        let mut kept: Vec<ClaimStep> = Vec::new();
+        let mut i: usize = 0;
+        while i < steps.len()
+            invariant
+                0 <= i <= steps@.len(),
+            decreases steps@.len() - i,
+        {
+            let step = &steps[i];
+            let mut retire: Vec<u64> = Vec::new();
+            let mut r: usize = 0;
+            while r < step.retire.len()
+                invariant
+                    0 <= r <= step.retire@.len(),
+                decreases step.retire@.len() - r,
+            {
+                if !u64_vec_contains(unproven.as_slice(), step.retire[r]) {
+                    retire.push(step.retire[r]);
+                }
+                r = r + 1;
+            }
+            let release = if u64_vec_contains(unproven.as_slice(), step.epoch) {
+                Vec::new()
+            } else {
+                clone_scopes(step.release.as_slice())
+            };
+            kept.push(ClaimStep {
+                host: clone_string(&step.host),
+                epoch: step.epoch,
+                scopes: clone_scopes(step.scopes.as_slice()),
+                retire,
+                release,
+                stop_on_error: step.stop_on_error,
+                batch: step.batch,
+            });
+            i = i + 1;
+        }
+        if unproven.len() > 0 {
+            if let Some(mut u) = self.active.take() {
+                let mut e: usize = 0;
+                while e < unproven.len()
+                    invariant
+                        0 <= e <= unproven@.len(),
+                    decreases unproven@.len() - e,
+                {
+                    u.storage_kept.push(fmt_storage_kept(unproven[e]));
+                    e = e + 1;
+                }
+                self.active = Some(u);
+            }
+        }
+        if kept.len() > 0 {
+            let ticket = self.issue();
+            let output = Output::Claim(Claim {
+                ticket,
+                host: clone_string(&kept[0].host),
+                epoch: kept[0].epoch,
+                scopes: clone_scopes(kept[0].scopes.as_slice()),
+                retire: clone_u64_vec(kept[0].retire.as_slice()),
+                release: clone_scopes(kept[0].release.as_slice()),
+            });
+            self.continuation = Some(Continuation::ClaimSeq {
+                steps: kept,
+                cursor: 0,
+                first_error: None,
+                finish,
+                ticket: Some(ticket),
+                stopped,
+                awaiting: Vec::new(),
+            });
+            self.emit(output);
+            proof { self.lemma_wf_implies_spec_inv(); }
+        } else {
+            self.complete_claim_seq_ok(finish, stopped);
+        }
+    }
+
+    /// Takes the ends the claim sequence in waiting awaits that are now resolved (`launch`'s
+    /// stop ended without proof, when named, and every engine proven ended), and starts its
+    /// claims once it awaits none.
+    fn resolve_stops(&mut self, dropped: Option<u64>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let waiting = match &self.continuation {
+            Some(Continuation::ClaimSeq { ticket: None, awaiting, .. }) => awaiting.len() > 0,
+            _ => false,
+        };
+        if !waiting || self.active.is_none() {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        let cont = self.continuation.take();
+        match cont {
+            Some(Continuation::ClaimSeq {
+                steps,
+                cursor,
+                first_error,
+                finish,
+                ticket,
+                stopped,
+                awaiting,
+            }) => {
+                let mut left = match &self.active {
+                    Some(u) => Self::unproven(u, awaiting.as_slice()),
+                    None => Vec::new(),
+                };
+                if let Some(launch) = dropped {
+                    let mut kept: Vec<u64> = Vec::new();
+                    let mut i: usize = 0;
+                    while i < left.len()
+                        invariant
+                            0 <= i <= left@.len(),
+                        decreases left@.len() - i,
+                    {
+                        if left[i] != launch {
+                            kept.push(left[i]);
+                        }
+                        i = i + 1;
+                    }
+                    left = kept;
+                }
+                if left.len() > 0 {
+                    self.continuation = Some(Continuation::ClaimSeq {
+                        steps,
+                        cursor,
+                        first_error,
+                        finish,
+                        ticket,
+                        stopped,
+                        awaiting: left,
+                    });
+                    proof { self.lemma_wf_implies_spec_inv(); }
+                    return;
+                }
+                self.begin_claims(steps, finish, stopped);
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+            other => {
+                self.continuation = other;
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+        }
+    }
+
+    /// Starts the claims of the abandoned epoch update in flight, once its targets are proven
+    /// ended: a claimed target epoch is retired everywhere, and an unclaimed one is retired by
+    /// the next epoch update's first claim.
+    fn abandon_claims(&mut self, now_ns: u64)
+        requires
+            old(self).abandon_ready(),
+        ensures
+            final(self).wf(),
+            final(self).records == old(self).records,
+            ({
+                let u = old(self).active.unwrap();
+                ||| (final(self).active.is_some()
+                    && final(self).active.unwrap().number == u.number
+                    && match (&u.form, &final(self).active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    }
+                    && final(self).active.unwrap().stage == Stage::Abandoned
+                    && !final(self).active.unwrap().back
+                    && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
+                    && final(self).ended@ == old(self).ended@)
+                ||| (final(self).active.is_none()
+                    && !final(self).trial_observing
+                    && final(self).continuation.is_none()
+                    && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
+            }),
+        decreases 0nat, 4nat,
+    {
+        let (epoch, claimed, hosts, launches) = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => {
+                    let mut launches: Vec<u64> = Vec::new();
+                    let mut i: usize = 0;
+                    while i < t.targets.len()
+                        invariant
+                            0 <= i <= t.targets@.len(),
+                        decreases t.targets@.len() - i,
+                    {
+                        launches.push(t.targets[i].launch);
+                        i = i + 1;
+                    }
+                    (t.plan.epoch, t.claimed, Self::node_hosts(t.targets.as_slice()), launches)
+                }
+                ActiveForm::Generation => {
+                    proof { assert(false); }
+                    return;
+                }
+            },
+            None => {
+                proof { assert(false); }
+                return;
+            }
+        };
+        let steps = if claimed {
+            let mut ret: Vec<u64> = Vec::new();
+            ret.push(epoch);
+            self.retire_everywhere_steps(ret.as_slice())
+        } else {
+            Vec::new()
+        };
+        self.start_claim_seq(
+            steps,
+            ClaimFinish::Abandon {
+                epoch,
+                hosts,
+                now_ns,
+                claimed,
+            },
+            launches,
+        );
+    }
+
+    fn complete_claim_seq_ok(&mut self, finish: ClaimFinish, stopped: Vec<u64>)
+        requires
+            old(self).claim_ready_wf(&finish),
+        ensures
+            final(self).wf(),
+            final(self).records == old(self).records,
             match (&old(self).active, &finish) {
                 (Some(u), ClaimFinish::Prepare { .. }) => {
                     &&& final(self).records == old(self).records
@@ -1277,6 +1898,17 @@ impl Updater {
                             && final(self).continuation.is_none()
                             && final(self).trial_observing == old(self).trial_observing
                             && final(self).ended == old(self).ended)
+                        ||| (u.stage == Stage::Abandoned
+                            && final(self).active.is_some()
+                            && final(self).active.unwrap().number == u.number
+                            && match (&u.form, &final(self).active.unwrap().form) {
+                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                                _ => false,
+                            }
+                            && final(self).active.unwrap().stage == Stage::Abandoned
+                            && !final(self).active.unwrap().back
+                            && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
+                            && final(self).ended@ == old(self).ended@)
                         ||| (u.stage == Stage::Abandoned
                             && final(self).active.is_none()
                             && !final(self).trial_observing
@@ -1304,6 +1936,7 @@ impl Updater {
                 }
                 _ => true,
             },
+        decreases spec_finish_rank(finish), 1nat,
     {
         match finish {
             ClaimFinish::Prepare {
@@ -1313,13 +1946,14 @@ impl Updater {
                 now_ns,
             } => {
                 if self.active_is_ended() {
-                    self.finish_if_ended(now_ns);
+                    // The update was abandoned while its target epoch was being claimed.
+                    self.abandon_claims(now_ns);
                     return;
                 }
                 if let Some(mut u) = self.active.take() {
                     if let ActiveForm::Epoch(mut t) = u.form {
                         t.claimed = true;
-                        t.plan.retire.clear();
+                        t.retire.clear();
                         u.form = ActiveForm::Epoch(t);
                     }
                     self.active = Some(u);
@@ -1329,15 +1963,36 @@ impl Updater {
                 }
             }
             ClaimFinish::Abandon {
+                epoch,
                 hosts,
                 now_ns,
-                ..
+                claimed,
             } => {
-                let nodes = match &self.active {
-                    Some(u) => clone_nodes(u.nodes.as_slice()),
-                    None => Vec::new(),
-                };
-                self.emit_grow_on(hosts.as_slice(), nodes.as_slice());
+                if claimed {
+                    let nodes = match &self.active {
+                        Some(u) => clone_nodes(u.nodes.as_slice()),
+                        None => Vec::new(),
+                    };
+                    self.emit_grow_on(hosts.as_slice(), nodes.as_slice());
+                } else {
+                    // An unclaimed target epoch is retired by the next epoch update's first
+                    // claim, once its targets are proven ended; unproven, its storage stays held.
+                    let proven = match &self.active {
+                        Some(u) => Self::unproven(u, stopped.as_slice()).len() == 0,
+                        None => false,
+                    };
+                    if let Some(mut u) = self.active.take() {
+                        if let ActiveForm::Epoch(mut t) = u.form {
+                            if proven {
+                                t.retire.push(epoch);
+                            } else {
+                                u.storage_kept.push(fmt_storage_kept(epoch));
+                            }
+                            u.form = ActiveForm::Epoch(t);
+                        }
+                        self.active = Some(u);
+                    }
+                }
                 self.finish_if_ended(now_ns);
             }
             ClaimFinish::Commit {
@@ -1363,7 +2018,7 @@ impl Updater {
         }
     }
 
-    fn complete_claim_seq(&mut self, first_error: Option<String>, finish: ClaimFinish)
+    fn complete_claim_seq(&mut self, first_error: Option<String>, finish: ClaimFinish, stopped: Vec<u64>)
         requires
             old(self).claim_ready_wf(&finish),
         ensures
@@ -1419,7 +2074,8 @@ impl Updater {
                 now_ns,
             } => {
                 if self.active_is_ended() {
-                    self.finish_if_ended(now_ns);
+                    // The update was abandoned while its target epoch was being claimed.
+                    self.abandon_claims(now_ns);
                     proof { self.lemma_wf_implies_spec_inv(); }
                     return;
                 }
@@ -1431,7 +2087,7 @@ impl Updater {
                 if let Some(mut u) = self.active.take() {
                     if let ActiveForm::Epoch(mut t) = u.form {
                         t.claimed = true;
-                        t.plan.retire.clear();
+                        t.retire.clear();
                         u.form = ActiveForm::Epoch(t);
                     }
                     self.active = Some(u);
@@ -1445,6 +2101,7 @@ impl Updater {
                 epoch,
                 hosts,
                 now_ns,
+                ..
             } => {
                 if first_error.is_none() {
                     let nodes = match &self.active {
@@ -1452,13 +2109,28 @@ impl Updater {
                         None => Vec::new(),
                     };
                     self.emit_grow_on(hosts.as_slice(), nodes.as_slice());
-                } else if let Some(mut u) = self.active.take() {
-                    u.claim_failed = first_error;
-                    if let ActiveForm::Epoch(mut t) = u.form {
-                        t.plan.retire.push(epoch);
-                        u.form = ActiveForm::Epoch(t);
+                } else {
+                    if let Some(mut u) = self.active.take() {
+                        u.claim_failed = first_error;
+                        self.active = Some(u);
                     }
-                    self.active = Some(u);
+                    // The retirement a node refused is the next epoch update's first claim's,
+                    // as long as the targets are proven ended.
+                    let proven = match &self.active {
+                        Some(u) => Self::unproven(u, stopped.as_slice()).len() == 0,
+                        None => false,
+                    };
+                    if let Some(mut u) = self.active.take() {
+                        if let ActiveForm::Epoch(mut t) = u.form {
+                            if proven {
+                                t.retire.push(epoch);
+                            } else {
+                                u.storage_kept.push(fmt_storage_kept(epoch));
+                            }
+                            u.form = ActiveForm::Epoch(t);
+                        }
+                        self.active = Some(u);
+                    }
                 }
                 self.finish_if_ended(now_ns);
                 proof { self.lemma_wf_implies_spec_inv(); }
@@ -1499,10 +2171,10 @@ impl Updater {
     /// Transitions `u.stage` to `stage`, clears `u.acknowledged`, and emits `Output::StageEntered`.
     fn set_stage_and_emit(&mut self, stage: Stage)
         requires
-            old(self).outputs.wf(),
+            old(self).queue_wf(),
             old(self).active.is_some(),
         ensures
-            final(self).outputs.wf(),
+            final(self).queue_wf(),
             final(self).records == old(self).records,
             final(self).continuation == old(self).continuation,
             final(self).trial_observing == old(self).trial_observing,
@@ -1578,12 +2250,15 @@ impl Updater {
         };
         let form = match spec.form {
             UpdateForm::Generation => ActiveForm::Generation,
-            UpdateForm::Epoch(mut plan) => {
-                u64_vec_extend(&mut plan.retire, self.retire.as_slice());
+            UpdateForm::Epoch(plan) => {
+                // The epochs earlier updates dropped, whose engines were proven ended: the
+                // update's first claim retires them.
+                let retire = clone_u64_vec(self.retire.as_slice());
                 self.retire.clear();
                 let kept = plan.keeps;
                 ActiveForm::Epoch(Box::new(EpochTrial {
                     plan: *plan,
+                    retire,
                     targets: Vec::new(),
                     build: None,
                     kept,
@@ -1601,6 +2276,7 @@ impl Updater {
                     weights_kept: Vec::new(),
                     relaunch_due: Vec::new(),
                     claimed: false,
+                    targets_exited: Vec::new(),
                 }))
             }
         };
@@ -1609,7 +2285,7 @@ impl Updater {
         while i < spec.nodes.len()
             invariant
                 0 <= i <= spec.nodes@.len(),
-                self.outputs.wf(),
+                self.queue_wf(),
                 records_wf(self.records@),
                 unavail_wf(self.unavailable@),
                 self.ended@ == old(self).ended@,
@@ -1670,6 +2346,9 @@ impl Updater {
             trial_began_ns: None,
             uncompared: Vec::new(),
             claim_failed: None,
+            unserved: Vec::new(),
+            storage_kept: Vec::new(),
+            publish_failed: Vec::new(),
         };
         self.active = Some(active);
         self.emit(Output::StageEntered {
@@ -1711,12 +2390,14 @@ impl Updater {
         };
         if !copy_hosts.is_empty() {
             let first = clone_string(&copy_hosts[0]);
+            let ticket = self.issue();
             self.continuation = Some(Continuation::CopySources {
                 hosts: copy_hosts,
                 next_index: 1,
                 now_ns,
+                ticket,
             });
-            self.emit(Output::CopySource { host: first });
+            self.emit(Output::CopySource(CopySource { ticket, host: first }));
             return;
         }
         self.send_prepare_commands();
@@ -1724,9 +2405,9 @@ impl Updater {
 
     fn send_prepare_commands(&mut self)
         requires
-            old(self).outputs.wf(),
+            old(self).queue_wf(),
         ensures
-            final(self).outputs.wf(),
+            final(self).queue_wf(),
             final(self).records == old(self).records,
             final(self).active == old(self).active,
             final(self).continuation == old(self).continuation,
@@ -1743,7 +2424,7 @@ impl Updater {
         while i < nodes.len()
             invariant
                 0 <= i <= nodes@.len(),
-                self.outputs.wf(),
+                self.queue_wf(),
                 self.records == old(self).records,
                 self.active == old(self).active,
                 self.continuation == old(self).continuation,
@@ -1753,11 +2434,11 @@ impl Updater {
                 self.ended == old(self).ended,
             decreases nodes@.len() - i,
         {
-            self.emit(Output::Command {
+            self.emit(Output::Command(Command {
                 host: clone_string(&nodes[i].host),
                 launch: nodes[i].launch,
                 command: EngineCommand::Prepare,
-            });
+            }));
             i = i + 1;
         }
     }
@@ -1801,18 +2482,21 @@ impl Updater {
             let host = clone_string(&launches[0].host);
             let rank = launches[0].rank;
             let launch = launches[0].launch;
+            let ticket = self.issue();
             self.continuation = Some(Continuation::SpawnTargets {
                 next_index: 0,
                 launches,
                 now_ns,
+                ticket,
             });
-            self.emit(Output::Spawn {
+            self.emit(Output::Spawn(Spawn {
+                ticket,
                 index: 0,
                 host,
                 group,
                 rank,
                 launch,
-            });
+            }));
         } else {
             self.claim_prepared_epoch(now_ns);
         }
@@ -1861,7 +2545,7 @@ impl Updater {
                         Self::hosts(u),
                         t.plan.epoch,
                         clone_nodes(t.targets.as_slice()),
-                        clone_u64_vec(t.plan.retire.as_slice()),
+                        clone_u64_vec(t.retire.as_slice()),
                         srv,
                     )
                 }
@@ -1885,6 +2569,7 @@ impl Updater {
                 hosts,
                 now_ns,
             },
+            Vec::new(),
         );
     }
 
@@ -1897,7 +2582,7 @@ impl Updater {
         reason: String,
     )
         requires
-            old(self).outputs.wf(),
+            old(self).queue_wf(),
             records_wf(old(self).records@),
             unavail_wf(old(self).unavailable@),
             old(self).ended@.len() <= ENDED_KEPT,
@@ -1946,12 +2631,14 @@ impl Updater {
         }
         if next_index < hosts.len() {
             let next_host = clone_string(&hosts[next_index]);
+            let ticket = self.issue();
             self.continuation = Some(Continuation::CopySources {
                 hosts,
                 next_index: next_index + 1,
                 now_ns,
+                ticket,
             });
-            self.emit(Output::CopySource { host: next_host });
+            self.emit(Output::CopySource(CopySource { ticket, host: next_host }));
         } else {
             self.send_prepare_commands();
         }
@@ -1964,10 +2651,11 @@ impl Updater {
         launches: Vec<TargetLaunch>,
         now_ns: u64,
         ok: bool,
+        lost: bool,
         reason: String,
     )
         requires
-            old(self).outputs.wf(),
+            old(self).queue_wf(),
             records_wf(old(self).records@),
             unavail_wf(old(self).unavailable@),
             old(self).ended@.len() <= ENDED_KEPT,
@@ -2021,8 +2709,42 @@ impl Updater {
                     && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
             }),
     {
+        // A spawn that started an engine, or may have, makes the engine a target: an update that
+        // ends stops it and reclaims its storage only once it is proven ended.
+        if ok || lost {
+            let l = &launches[next_index];
+            if let Some(mut u) = self.active.take() {
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    t.targets.push(Node::new(
+                        clone_string(&l.host),
+                        l.rank,
+                        l.launch,
+                        l.head,
+                        clone_scopes(l.scopes.as_slice()),
+                        clone_string(&l.layout),
+                        l.epoch,
+                    ));
+                    u.form = ActiveForm::Epoch(t);
+                }
+                self.active = Some(u);
+            }
+        }
         if self.active_is_ended() {
-            self.finish_if_ended(now_ns);
+            // The update was abandoned while the spawn was in flight: the engine it started, if
+            // any, is stopped like every other target.
+            if ok || lost {
+                let group = match &self.active {
+                    Some(u) => clone_string(&u.group),
+                    None => String::new(),
+                };
+                let ticket = self.issue();
+                self.emit(Output::Stop(Stop {
+                    ticket,
+                    group,
+                    launch: launches[next_index].launch,
+                }));
+            }
+            self.abandon_claims(now_ns);
             proof { self.lemma_wf_implies_spec_inv(); }
             return;
         }
@@ -2030,22 +2752,6 @@ impl Updater {
             self.abandon(Failure::new(FailureKind::SpawnFailed, reason), now_ns);
             proof { self.lemma_wf_implies_spec_inv(); }
             return;
-        }
-        let l = &launches[next_index];
-        if let Some(mut u) = self.active.take() {
-            if let ActiveForm::Epoch(mut t) = u.form {
-                t.targets.push(Node::new(
-                    clone_string(&l.host),
-                    l.rank,
-                    l.launch,
-                    l.head,
-                    clone_scopes(l.scopes.as_slice()),
-                    clone_string(&l.layout),
-                    l.epoch,
-                ));
-                u.form = ActiveForm::Epoch(t);
-            }
-            self.active = Some(u);
         }
         let launch_count = launches.len();
         let next = next_index + 1;
@@ -2057,18 +2763,21 @@ impl Updater {
                 Some(u) => clone_string(&u.group),
                 None => String::new(),
             };
+            let ticket = self.issue();
             self.continuation = Some(Continuation::SpawnTargets {
                 next_index: next,
                 launches,
                 now_ns,
+                ticket,
             });
-            self.emit(Output::Spawn {
+            self.emit(Output::Spawn(Spawn {
+                ticket,
                 index: next,
                 host,
                 group,
                 rank,
                 launch,
-            });
+            }));
         } else {
             self.claim_prepared_epoch(now_ns);
         }
@@ -2081,6 +2790,7 @@ impl Updater {
         mut cursor: usize,
         mut first_error: Option<String>,
         finish: ClaimFinish,
+        stopped: Vec<u64>,
         ok: bool,
         reason: String,
     )
@@ -2181,23 +2891,28 @@ impl Updater {
             }
         }
         if cursor < n {
-            let output = Output::Claim {
+            let ticket = self.issue();
+            let output = Output::Claim(Claim {
+                ticket,
                 host: clone_string(&steps[cursor].host),
                 epoch: steps[cursor].epoch,
                 scopes: clone_scopes(steps[cursor].scopes.as_slice()),
                 retire: clone_u64_vec(steps[cursor].retire.as_slice()),
                 release: clone_scopes(steps[cursor].release.as_slice()),
-            };
+            });
             self.continuation = Some(Continuation::ClaimSeq {
                 steps,
                 cursor,
                 first_error,
                 finish,
+                ticket: Some(ticket),
+                stopped,
+                awaiting: Vec::new(),
             });
             self.emit(output);
             proof { self.lemma_wf_implies_spec_inv(); }
         } else {
-            self.complete_claim_seq(first_error, finish);
+            self.complete_claim_seq(first_error, finish, stopped);
         }
     }
 
@@ -2238,23 +2953,257 @@ impl Updater {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
-    fn handle_effect_reply(&mut self, reply: EffectReply)
+    /// Applies one input the updater accepted: the old `take`, with every response to an effect
+    /// arriving as [`Input::Done`].
+    fn step(&mut self, input: Input)
+        requires
+            old(self).wf(),
+            old(self).outputs.view().len() == 0,
+            match input {
+                Input::Done { done, .. } => spec_answers(done, old(self).asked@),
+                _ => true,
+            },
+        ensures
+            final(self).wf(),
+            spec_updater_step_for_input(old(self).spec_view(), final(self).spec_view(), input),
+    {
+        match input {
+            Input::Adopt {
+                records,
+                unavailable,
+            } => self.adopt(records, unavailable),
+            Input::Apply { spec, now_ns } => self.apply_update(spec, now_ns),
+            Input::Events { events, now_ns } => self.handle_events(events, now_ns),
+            Input::Commit { now_ns } => self.handle_commit(now_ns),
+            Input::Rollback { failure, now_ns } => self.handle_rollback(failure, now_ns),
+            Input::Done { done, now_ns } => self.handle_done(done, now_ns),
+            Input::BeginTrial => {
+                let in_trial = match &self.active {
+                    Some(u) => stage_eq(u.stage, Stage::Trial),
+                    None => false,
+                };
+                if in_trial {
+                    self.trial_observing = true;
+                }
+            }
+            Input::ThresholdFailed {
+                update,
+                failure,
+                now_ns,
+            } => {
+                let should_rollback = self.trial_observing && match &self.active {
+                    Some(u) => u.number == update && stage_eq(u.stage, Stage::Trial),
+                    None => false,
+                };
+                if should_rollback {
+                    self.roll_back(failure, None, now_ns);
+                    self.finish_if_ended(now_ns);
+                }
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+            Input::Tick { now_ns } => {
+                let expired = match &self.active {
+                    Some(u) => {
+                        stage_eq(u.stage, Stage::Trial)
+                            && match u.trial_began_ns {
+                                Some(began) => sat_add(began, u.trial_ns) <= now_ns,
+                                None => false,
+                            }
+                    }
+                    None => false,
+                };
+                if expired {
+                    self.handle_commit(now_ns);
+                }
+            }
+            Input::PromoteStandby {
+                host,
+                group,
+                rank,
+                launch,
+            } => {
+                self.emit(Output::Adopt {
+                    host: clone_string(&host),
+                    group,
+                    rank,
+                    launch,
+                });
+                self.emit(Output::Command(Command {
+                    host,
+                    launch,
+                    command: EngineCommand::Promote {
+                        recompute: false,
+                        grow: false,
+                    },
+                }));
+            }
+            Input::StopEngine { group, launch } => {
+                let ticket = self.issue();
+                self.emit(Output::Stop(Stop { ticket, group, launch }));
+            }
+        }
+    }
+
+
+    /// The end of an effect the updater asked for: its identity is awaited no more, and the
+    /// effect's own handling takes how it went.
+    fn handle_done(&mut self, done: Done, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).outputs.view().len() == 0,
+            spec_answers(done, old(self).asked@),
+        ensures
+            final(self).wf(),
+            spec_updater_done(old(self).spec_view(), final(self).spec_view()),
+    {
+        let ticket = done.ticket;
+        let effect = done.effect;
+        let outcome = done.outcome;
+        let tracked_effect = match &effect {
+            Effect::Command { .. } => false,
+            _ => true,
+        };
+        if tracked_effect {
+            self.forget(ticket);
+        }
+        match effect {
+            Effect::CopySource { host } => {
+                self.reply(ticket, Effect::CopySource { host }, outcome);
+            }
+            Effect::Spawn { index, host, launch } => {
+                self.reply(ticket, Effect::Spawn { index, host, launch }, outcome);
+            }
+            Effect::Claim { host, epoch } => {
+                self.reply(ticket, Effect::Claim { host, epoch }, outcome);
+            }
+            Effect::KeepWeights { host, .. } => self.weights_done(host, outcome),
+            Effect::Command { host, launch } => self.command_done(host, launch, outcome, now_ns),
+            Effect::Stop { launch } => self.stop_done(launch, outcome, now_ns),
+            Effect::Publish { host, .. } => self.publish_done(host, outcome),
+            Effect::Relaunch { launch } => match outcome {
+                Outcome::Started(started) => self.handle_relaunched(launch, Ok(started), now_ns),
+                other => self.handle_relaunched(launch, Err(outcome_reason(other)), now_ns),
+            },
+            Effect::Room {
+                update,
+                host,
+                launch,
+                id,
+            } => {
+                let made = match outcome {
+                    Outcome::Done => Ok(()),
+                    other => Err(outcome_reason(other)),
+                };
+                self.handle_room_made(update, host, launch, id, made, now_ns);
+            }
+        }
+    }
+
+    /// The end of a retention of the previous epoch's weights on `host`.
+    fn weights_done(&mut self, host: String, outcome: Outcome)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        match outcome {
+            Outcome::Kept {
+                moved_bytes,
+                refused,
+            } => self.reply_weights_kept(host, moved_bytes, refused, None),
+            Outcome::Failed(reason) | Outcome::Unknown(reason) => {
+                self.reply_weights_kept(host, 0, String::new(), Some(reason))
+            }
+            Outcome::Done | Outcome::Started(_) => {
+                self.reply_weights_kept(host, 0, String::new(), None)
+            }
+        }
+    }
+
+    /// A command to the engine of `launch` on `host` did not reach it.
+    fn command_done(&mut self, host: String, launch: u64, outcome: Outcome, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        self.undelivered(host.as_str(), launch, outcome_reason(outcome), now_ns);
+        self.progress(now_ns);
+        self.finish_if_ended(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The stop of the engine of `launch` ended as `outcome` states.
+    fn stop_done(&mut self, launch: u64, outcome: Outcome, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let proven = match &outcome {
+            Outcome::Done => true,
+            _ => false,
+        };
+        self.stop_ended(launch, proven, outcome_reason(outcome));
+        self.progress(now_ns);
+        self.finish_if_ended(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The end of the publication of the committed epoch on `host`: one that failed is reported.
+    fn publish_done(&mut self, host: String, outcome: Outcome)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let failed = match &outcome {
+            Outcome::Done => false,
+            _ => true,
+        };
+        if failed {
+            let reason = outcome_reason(outcome);
+            if let Some(mut u) = self.active.take() {
+                u.publish_failed.push(fmt_host_msg(host.as_str(), reason.as_str()));
+                self.active = Some(u);
+            }
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The end of the effect in flight of the update's continuation (a copy, a spawn or a
+    /// claim): the continuation goes on with it. A response to anything else changes nothing.
+    fn reply(&mut self, ticket: Ticket, effect: Effect, outcome: Outcome)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             spec_updater_effect_reply(old(self).spec_view(), final(self).spec_view()),
     {
+        let ok = match &outcome {
+            Outcome::Done => true,
+            _ => false,
+        };
+        let lost = match &outcome {
+            Outcome::Unknown(_) => true,
+            _ => false,
+        };
+        let reason = outcome_reason(outcome);
         let cont = self.continuation.take();
-        match (cont, reply) {
+        match (cont, effect) {
             (
                 Some(Continuation::CopySources {
                     hosts,
                     next_index,
                     now_ns,
+                    ticket: awaited,
                 }),
-                EffectReply::SourceCopied { ok, reason },
-            ) => {
+                Effect::CopySource { .. },
+            ) if awaited == ticket => {
                 self.reply_source_copied(hosts, next_index, now_ns, ok, reason);
             }
             (
@@ -2262,10 +3211,11 @@ impl Updater {
                     next_index,
                     launches,
                     now_ns,
+                    ticket: awaited,
                 }),
-                EffectReply::Spawned { ok, reason },
-            ) => {
-                self.reply_spawned(next_index, launches, now_ns, ok, reason);
+                Effect::Spawn { .. },
+            ) if awaited == ticket => {
+                self.reply_spawned(next_index, launches, now_ns, ok, lost, reason);
             }
             (
                 Some(Continuation::ClaimSeq {
@@ -2273,28 +3223,266 @@ impl Updater {
                     cursor,
                     first_error,
                     finish,
+                    ticket: Some(awaited),
+                    stopped,
+                    ..
                 }),
-                EffectReply::Claimed { ok, reason },
-            ) => {
-                self.reply_claimed(steps, cursor, first_error, finish, ok, reason);
-            }
-            (
-                other,
-                EffectReply::WeightsKept {
-                    host,
-                    moved_bytes,
-                    refused,
-                    error,
-                },
-            ) => {
-                self.continuation = other;
-                self.reply_weights_kept(host, moved_bytes, refused, error);
+                Effect::Claim { .. },
+            ) if awaited == ticket => {
+                self.reply_claimed(steps, cursor, first_error, finish, stopped, ok, reason);
             }
             (other, _) => {
                 self.continuation = other;
                 proof { self.lemma_wf_implies_spec_inv(); }
             }
         }
+    }
+
+    /// A command to the engine of `launch` on `host` did not reach it, for `reason`: the engine
+    /// is out of the update's reach. One the update needs to go forward fails the update, as an
+    /// engine's fault does; one the update needs to go back by is stopped instead, and its
+    /// replica is reported as unserved.
+    fn undelivered(&mut self, host: &str, launch: u64, reason: String, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let lookup = match &self.active {
+            Some(u) => Self::node_of(u, host, launch),
+            None => None,
+        };
+        let (index, is_target) = match lookup {
+            Some(pair) => pair,
+            None => {
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+                return;
+            }
+        };
+        let failure = Failure::new(FailureKind::Fault, fmt_undelivered(launch, host, reason.as_str()));
+        let (stage, back, is_gen, group) = match &self.active {
+            Some(u) => (
+                u.stage,
+                u.back,
+                match &u.form {
+                    ActiveForm::Generation => true,
+                    ActiveForm::Epoch(_) => false,
+                },
+                clone_string(&u.group),
+            ),
+            None => {
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+                return;
+            }
+        };
+        proof { lemma_same_or_settled_refl(self.spec_view()); }
+        if is_target {
+            match (stage, back) {
+                (Stage::Preparing, _) => self.abandon(failure, now_ns),
+                (Stage::Switching, false) | (Stage::Trial, _) => {
+                    self.roll_back(failure, Some(index), now_ns);
+                }
+                (Stage::Switching, true) => {
+                    // Its drain did not reach it: it is stopped.
+                    let mut stop = false;
+                    if let Some(mut u) = self.active.take() {
+                        if let ActiveForm::Epoch(mut t) = u.form {
+                            let ghost tlen = t.targets@.len();
+                            stop = idx_set_insert(&mut t.target_left, index, Ghost(tlen));
+                            u.form = ActiveForm::Epoch(t);
+                        }
+                        self.active = Some(u);
+                    }
+                    if stop {
+                        let ticket = self.issue();
+                        self.emit(Output::Stop(Stop { ticket, group, launch }));
+                    }
+                }
+                _ => {}
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        if is_gen {
+            match stage {
+                Stage::Preparing => self.abandon(failure, now_ns),
+                Stage::Switching if back => {
+                    // It cannot be told to go back: it is stopped, and its replica serves nothing.
+                    let mut stop = false;
+                    if let Some(mut u) = self.active.take() {
+                        let ghost nlen = u.nodes@.len();
+                        if idx_set_insert(&mut u.acknowledged, index, Ghost(nlen)) {
+                            u.unserved.push((launch, reason));
+                            stop = true;
+                        }
+                        self.active = Some(u);
+                    }
+                    if stop {
+                        let ticket = self.issue();
+                        self.emit(Output::Stop(Stop { ticket, group, launch }));
+                    }
+                }
+                Stage::Switching | Stage::Trial => self.roll_back(failure, Some(index), now_ns),
+                _ => {}
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        // A serving engine of the previous epoch, whose drain or whose return did not reach it:
+        // it is stopped, and its replica is reported as unserved.
+        let mut stop = false;
+        if let Some(mut u) = self.active.take() {
+            let ghost nlen = u.nodes@.len();
+            match (u.stage, u.back) {
+                (Stage::Switching, false) => {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        stop = idx_set_insert(&mut t.drained, index, Ghost(nlen));
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                }
+                (Stage::Switching, true) => {
+                    stop = idx_set_insert(&mut u.acknowledged, index, Ghost(nlen));
+                }
+                _ => {}
+            }
+            if stop {
+                u.unserved.push((launch, reason));
+            }
+            self.active = Some(u);
+        }
+        if stop {
+            let ticket = self.issue();
+            self.emit(Output::Stop(Stop { ticket, group, launch }));
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The stop of the engine of `launch` ended, with its node's reaping of it as `proven`, or
+    /// for `reason` without it. Only a proven end lets the storage the engine used be
+    /// reclaimed; a stop that ended without one leaves that storage held.
+    fn stop_ended(&mut self, launch: u64, proven: bool, reason: String)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        if proven {
+            self.prove_exit(launch);
+            self.resolve_stops(None);
+        } else {
+            if let Some(mut u) = self.active.take() {
+                u.storage_kept.push(fmt_stop_unproven(launch, reason.as_str()));
+                self.active = Some(u);
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            self.resolve_stops(Some(launch));
+        }
+    }
+
+    /// The engine of `launch`, a serving engine or a target of the update in flight, was proven
+    /// ended: its node reaped it.
+    fn prove_exit(&mut self, launch: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        proof {
+            self.lemma_wf_implies_spec_inv();
+            lemma_same_or_settled_refl(self.spec_view());
+        }
+        let found = match &self.active {
+            Some(u) => Self::launch_of(u, launch),
+            None => None,
+        };
+        match found {
+            Some((_, true)) => {
+                if let Some(mut u) = self.active.take() {
+                    if let ActiveForm::Epoch(mut t) = u.form {
+                        t.targets_exited.push(launch);
+                        u.form = ActiveForm::Epoch(t);
+                    }
+                    self.active = Some(u);
+                }
+                proof { self.lemma_wf_implies_spec_inv(); }
+            }
+            Some((index, false)) => {
+                let trial_stop = match &self.active {
+                    Some(u) => stage_eq(u.stage, Stage::Trial) && match &u.form {
+                        ActiveForm::Epoch(t) => t.previous_stopped,
+                        ActiveForm::Generation => false,
+                    },
+                    None => false,
+                };
+                if trial_stop {
+                    self.keep_weights(index);
+                } else {
+                    if let Some(mut u) = self.active.take() {
+                        if let ActiveForm::Epoch(mut t) = u.form {
+                            let ghost nlen = u.nodes@.len();
+                            let _ = idx_set_insert(&mut t.previous_exited, index, Ghost(nlen));
+                            u.form = ActiveForm::Epoch(t);
+                        }
+                        self.active = Some(u);
+                    }
+                    proof { self.lemma_wf_implies_spec_inv(); }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The engine of the update `u` of launch `launch`: a target (`true`) or a serving engine,
+    /// by index.
+    fn launch_of(u: &ActiveUpdate, launch: u64) -> (res: Option<(usize, bool)>)
+        ensures
+            match res {
+                Some((idx, true)) => match &u.form {
+                    ActiveForm::Epoch(t) => idx < t.targets@.len(),
+                    ActiveForm::Generation => false,
+                },
+                Some((idx, false)) => idx < u.nodes@.len(),
+                None => true,
+            },
+    {
+        if let ActiveForm::Epoch(t) = &u.form {
+            let mut i: usize = 0;
+            while i < t.targets.len()
+                invariant
+                    0 <= i <= t.targets@.len(),
+                    match &u.form {
+                        ActiveForm::Epoch(t2) => t2.targets@.len() == t.targets@.len(),
+                        ActiveForm::Generation => false,
+                    },
+                decreases t.targets@.len() - i,
+            {
+                if t.targets[i].launch == launch {
+                    return Some((i, true));
+                }
+                i = i + 1;
+            }
+        }
+        let mut i: usize = 0;
+        while i < u.nodes.len()
+            invariant
+                0 <= i <= u.nodes@.len(),
+            decreases u.nodes@.len() - i,
+        {
+            if u.nodes[i].launch == launch {
+                return Some((i, false));
+            }
+            i = i + 1;
+        }
+        None
     }
 
     fn handle_events(&mut self, events: Vec<EngineEvent>, now_ns: u64)
@@ -2319,14 +3507,14 @@ impl Updater {
                     report: EngineReport::RoomWanted { id, .. },
                 } = &events[i]
                 {
-                    self.emit(Output::Command {
+                    self.emit(Output::Command(Command {
                         host: clone_string(host),
                         launch: *launch,
                         command: EngineCommand::Room {
                             id: *id,
                             refused: "no epoch update prepares this engine".to_owned(),
                         },
-                    });
+                    }));
                 }
                 i = i + 1;
             }
@@ -2335,6 +3523,10 @@ impl Updater {
         }
 
         let ghost pre_view = self.spec_view();
+        proof {
+            self.lemma_wf_implies_spec_inv();
+            lemma_same_or_settled_refl(pre_view);
+        }
         let mut i: usize = 0;
         while i < events.len()
             invariant
@@ -2343,32 +3535,40 @@ impl Updater {
                 spec_updater_same_or_settled(pre_view, self.spec_view()),
             decreases events@.len() - i,
         {
-            if self.active.is_none() || self.active_is_ended() {
+            if self.active.is_none() {
                 break;
             }
-            match &events[i] {
-                EngineEvent::Hello {
-                    host,
-                    launch,
-                    build,
-                } => self.handle_hello(host.as_str(), *launch, clone_string(build), now_ns),
-                EngineEvent::Report {
-                    host,
-                    launch,
-                    report,
-                } => {
-                    let rep = Self::clone_engine_report(report);
-                    self.handle_report(host.as_str(), *launch, rep, now_ns);
+            if self.active_is_ended() {
+                // An update that ended awaits only the proof that the engines it stopped ended.
+                if let EngineEvent::Exit { launch, .. } = &events[i] {
+                    self.prove_exit(*launch);
                 }
-                EngineEvent::Exit {
-                    host,
-                    launch,
-                    status,
-                    reason,
-                } => self.handle_exit(host.as_str(), *launch, status.as_str(), reason.as_str(), now_ns),
+            } else {
+                match &events[i] {
+                    EngineEvent::Hello {
+                        host,
+                        launch,
+                        build,
+                    } => self.handle_hello(host.as_str(), *launch, clone_string(build), now_ns),
+                    EngineEvent::Report {
+                        host,
+                        launch,
+                        report,
+                    } => {
+                        let rep = Self::clone_engine_report(report);
+                        self.handle_report(host.as_str(), *launch, rep, now_ns);
+                    }
+                    EngineEvent::Exit {
+                        host,
+                        launch,
+                        status,
+                        reason,
+                    } => self.handle_exit(host.as_str(), *launch, status.as_str(), reason.as_str(), now_ns),
+                }
             }
             i = i + 1;
         }
+        self.resolve_stops(None);
         self.progress(now_ns);
         self.finish_if_ended(now_ns);
         proof { self.lemma_wf_implies_spec_inv(); }
@@ -2490,14 +3690,14 @@ impl Updater {
             Some(pair) => pair,
             None => {
                 if let EngineReport::RoomWanted { id, .. } = report {
-                    self.emit(Output::Command {
+                    self.emit(Output::Command(Command {
                         host: host.to_owned(),
                         launch,
                         command: EngineCommand::Room {
                             id,
                             refused: "the engine is no target of the update".to_owned(),
                         },
-                    });
+                    }));
                 }
                 proof { self.lemma_wf_implies_spec_inv(); }
                 return;
@@ -2505,14 +3705,14 @@ impl Updater {
         };
         if !is_target {
             if let EngineReport::RoomWanted { id, .. } = report {
-                self.emit(Output::Command {
+                self.emit(Output::Command(Command {
                     host: host.to_owned(),
                     launch,
                     command: EngineCommand::Room {
                         id,
                         refused: "a serving engine is given no room by its own update".to_owned(),
                     },
-                });
+                }));
                 proof { self.lemma_wf_implies_spec_inv(); }
                 return;
             }
@@ -2680,32 +3880,38 @@ impl Updater {
                     None => None,
                 };
                 if let Some((host, launch)) = info {
-                    self.emit(Output::Command {
+                    self.emit(Output::Command(Command {
                         host,
                         launch,
                         command: EngineCommand::Room {
                             id,
                             refused: "the update no longer prepares its targets".to_owned(),
                         },
-                    });
+                    }));
                 }
             }
             (Stage::Preparing, _, EngineReport::RoomWanted { id, devices }) => {
-                let req = match &self.active {
+                let asked = match &self.active {
                     Some(u) => match &u.form {
-                        ActiveForm::Epoch(t) => Some(RoomRequest {
-                            update: u.number,
-                            host: clone_string(&t.targets[target].host),
-                            launch: t.targets[target].launch,
-                            id,
-                            devices,
-                        }),
+                        ActiveForm::Epoch(t) => Some((
+                            u.number,
+                            clone_string(&t.targets[target].host),
+                            t.targets[target].launch,
+                        )),
                         ActiveForm::Generation => None,
                     },
                     None => None,
                 };
-                if let Some(req) = req {
-                    self.emit(Output::AskRoom(req));
+                if let Some((update, host, launch)) = asked {
+                    let ticket = self.issue();
+                    self.emit(Output::AskRoom(Room {
+                        ticket,
+                        update,
+                        host,
+                        launch,
+                        id,
+                        devices,
+                    }));
                 }
             }
             (Stage::Preparing, _, EngineReport::Fault(failure)) => {
@@ -2801,7 +4007,8 @@ impl Updater {
                     self.active = Some(u);
                 }
                 if let Some((group, launch)) = stop {
-                    self.emit(Output::Stop { group, launch });
+                    let ticket = self.issue();
+                    self.emit(Output::Stop(Stop { ticket, group, launch }));
                 }
             }
             (Stage::Switching, false, EngineReport::Fault(failure))
@@ -2959,11 +4166,11 @@ impl Updater {
             None => None,
         };
         if let Some((host, launch, command)) = cmd {
-            self.emit(Output::Command {
+            self.emit(Output::Command(Command {
                 host,
                 launch,
                 command,
-            });
+            }));
         }
     }
 
@@ -3027,6 +4234,8 @@ impl Updater {
                 if let ActiveForm::Epoch(mut t) = u.form {
                     let ghost tlen = t.targets@.len();
                     let _ = idx_set_insert(&mut t.target_left, index, Ghost(tlen));
+                    // Its node reaped it: the target is proven ended.
+                    t.targets_exited.push(launch);
                     u.form = ActiveForm::Epoch(t);
                 }
                 self.active = Some(u);
@@ -3043,6 +4252,7 @@ impl Updater {
         }
 
         let mut prev_stopped = false;
+        let mut relaunch: Option<(String, u64)> = None;
         if let Some(mut u) = self.active.take() {
             if let ActiveForm::Epoch(mut t) = u.form {
                 let ghost nlen = u.nodes@.len();
@@ -3053,8 +4263,10 @@ impl Updater {
                     }
                     (Stage::Switching, true) => {
                         let _ = idx_set_remove(&mut t.drained, index, Ghost(nlen));
-                        if !idx_set_contains(&u.acknowledged, index) {
-                            let _ = idx_set_insert(&mut t.relaunch_due, index, Ghost(nlen));
+                        if !idx_set_contains(&u.acknowledged, index)
+                            && idx_set_insert(&mut t.relaunch_due, index, Ghost(nlen))
+                        {
+                            relaunch = Some((clone_string(&u.nodes[index].host), u.nodes[index].head));
                         }
                     }
                     _ => {}
@@ -3063,6 +4275,16 @@ impl Updater {
                 u.form = ActiveForm::Epoch(t);
             }
             self.active = Some(u);
+        }
+        if let Some((relaunch_host, head)) = relaunch {
+            // The previous epoch's engine exited during the rollback: it starts again.
+            let ticket = self.issue();
+            self.emit(Output::Relaunch(Relaunch {
+                ticket,
+                host: relaunch_host,
+                launch,
+                head,
+            }));
         }
 
         if stage_eq(stage, Stage::Preparing) {
@@ -3073,6 +4295,9 @@ impl Updater {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
+    /// The previous epoch's engine `node_idx`, stopped for the trial, was proven ended: once
+    /// every engine of its epoch on its host is, the host keeps the epoch's weights and releases
+    /// the rest of its exclusive storage there.
     fn keep_weights(&mut self, node_idx: usize)
         requires
             old(self).wf(),
@@ -3105,6 +4330,23 @@ impl Updater {
                     if t.previous_stopped {
                         let ghost nlen = u.nodes@.len();
                         let _ = idx_set_insert(&mut t.previous_exited, node_idx, Ghost(nlen));
+                        // The storage of the epoch on the host is released only once none of
+                        // its engines there runs.
+                        let mut all = true;
+                        let mut ni: usize = 0;
+                        while ni < u.nodes.len()
+                            invariant
+                                0 <= ni <= u.nodes@.len(),
+                            decreases u.nodes@.len() - ni,
+                        {
+                            if u.nodes[ni].epoch == serving
+                                && str_eq(u.nodes[ni].host.as_str(), host.as_str())
+                                && !idx_set_contains(&t.previous_exited, ni)
+                            {
+                                all = false;
+                            }
+                            ni = ni + 1;
+                        }
                         let mut asked = false;
                         let mut wi: usize = 0;
                         while wi < t.weights_kept.len()
@@ -3120,8 +4362,8 @@ impl Updater {
                             }
                             wi = wi + 1;
                         }
-                        let _ = idx_set_insert(&mut t.weights_kept, node_idx, Ghost(nlen));
-                        if !asked {
+                        if all && !asked {
+                            let _ = idx_set_insert(&mut t.weights_kept, node_idx, Ghost(nlen));
                             if shared {
                                 t.kept = KeepPrevious::Parked;
                                 t.host_refused.push(fmt_shared_host(host.as_str(), serving));
@@ -3137,11 +4379,13 @@ impl Updater {
             self.active = Some(u);
         }
         if let Some((host, epoch, to_host)) = emit_keep {
-            self.emit(Output::KeepWeights {
+            let ticket = self.issue();
+            self.emit(Output::KeepWeights(KeepWeights {
+                ticket,
                 host,
                 epoch,
                 to_host,
-            });
+            }));
         }
         proof { self.lemma_wf_implies_spec_inv(); }
     }
@@ -3152,7 +4396,6 @@ impl Updater {
         host: String,
         launch: u64,
         id: u64,
-        devices_desc: String,
         made: Result<(), String>,
         now_ns: u64,
     )
@@ -3181,30 +4424,34 @@ impl Updater {
             Ok(()) => (false, String::new()),
             Err(r) => (true, r),
         };
-        self.emit(Output::Command {
+        self.emit(Output::Command(Command {
             host: clone_string(&host),
             launch,
             command: EngineCommand::Room {
                 id,
                 refused: clone_string(&refused),
             },
-        });
+        }));
         if is_err {
-            let reason = fmt_room_refused(host.as_str(), devices_desc.as_str(), refused.as_str());
+            let reason = fmt_room_refused(host.as_str(), refused.as_str());
             self.abandon(Failure::new(FailureKind::PrepareFailed, reason), now_ns);
         }
         self.finish_if_ended(now_ns);
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
-    fn handle_relaunched(&mut self, previous: u64, launch: u64, now_ns: u64)
+    /// The previous epoch's engine of launch `previous`, which a rollback asked to start again,
+    /// serves again at launch `launch`, or did not start again for the reason stated: its replica
+    /// is then reported as unserved, and the rollback goes on without it.
+    fn handle_relaunched(&mut self, previous: u64, started: Result<u64, String>, now_ns: u64)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             spec_updater_relaunched(old(self).spec_view(), final(self).spec_view()),
     {
-        let mut adopt: Option<(usize, String, String, u32)> = None;
+        let mut adopt: Option<(usize, String, String, u32, u64)> = None;
+        let mut failed = false;
         if let Some(mut u) = self.active.take() {
             if stage_eq(u.stage, Stage::Switching) && u.back {
                 let mut found: Option<usize> = None;
@@ -3222,39 +4469,57 @@ impl Updater {
                     i = i + 1;
                 }
                 if let Some(idx) = found {
-                    let mut n = clone_node(&u.nodes[idx]);
-                    n.launch = launch;
-                    u.nodes.set(idx, n);
-                    let mut j: usize = 0;
-                    while j < u.nodes.len()
-                        invariant
-                            0 <= j <= u.nodes@.len(),
-                            u.nodes@.len() == old(self).active.unwrap().nodes@.len(),
-                        decreases u.nodes@.len() - j,
-                    {
-                        if u.nodes[j].head == previous {
-                            let mut other = clone_node(&u.nodes[j]);
-                            other.head = launch;
-                            u.nodes.set(j, other);
+                    match started {
+                        Ok(launch) => {
+                            let mut n = clone_node(&u.nodes[idx]);
+                            n.launch = launch;
+                            u.nodes.set(idx, n);
+                            let mut j: usize = 0;
+                            while j < u.nodes.len()
+                                invariant
+                                    0 <= j <= u.nodes@.len(),
+                                    u.nodes@.len() == old(self).active.unwrap().nodes@.len(),
+                                decreases u.nodes@.len() - j,
+                            {
+                                if u.nodes[j].head == previous {
+                                    let mut other = clone_node(&u.nodes[j]);
+                                    other.head = launch;
+                                    u.nodes.set(j, other);
+                                }
+                                j = j + 1;
+                            }
+                            if let ActiveForm::Epoch(mut t) = u.form {
+                                let ghost nlen = u.nodes@.len();
+                                let _ = idx_set_remove(&mut t.relaunch_due, idx, Ghost(nlen));
+                                u.form = ActiveForm::Epoch(t);
+                            }
+                            adopt = Some((
+                                idx,
+                                clone_string(&u.nodes[idx].host),
+                                clone_string(&u.group),
+                                u.nodes[idx].rank,
+                                launch,
+                            ));
                         }
-                        j = j + 1;
+                        Err(reason) => {
+                            // The engine did not start: nothing serves its replica, and the
+                            // rollback goes on without it.
+                            if let ActiveForm::Epoch(mut t) = u.form {
+                                let ghost nlen = u.nodes@.len();
+                                let _ = idx_set_remove(&mut t.relaunch_due, idx, Ghost(nlen));
+                                u.form = ActiveForm::Epoch(t);
+                            }
+                            let ghost nlen = u.nodes@.len();
+                            let _ = idx_set_insert(&mut u.acknowledged, idx, Ghost(nlen));
+                            u.unserved.push((previous, reason));
+                            failed = true;
+                        }
                     }
-                    if let ActiveForm::Epoch(mut t) = u.form {
-                        let ghost nlen = u.nodes@.len();
-                        let _ = idx_set_remove(&mut t.relaunch_due, idx, Ghost(nlen));
-                        u.form = ActiveForm::Epoch(t);
-                    }
-                    adopt = Some((
-                        idx,
-                        clone_string(&u.nodes[idx].host),
-                        clone_string(&u.group),
-                        u.nodes[idx].rank,
-                    ));
                 }
             }
             self.active = Some(u);
         }
-        if let Some((idx, host, group, rank)) = adopt {
+        if let Some((idx, host, group, rank, launch)) = adopt {
             self.emit(Output::Adopt {
                 host,
                 group,
@@ -3262,6 +4527,9 @@ impl Updater {
                 launch,
             });
             self.previous_serves(idx);
+            self.progress(now_ns);
+            self.finish_if_ended(now_ns);
+        } else if failed {
             self.progress(now_ns);
             self.finish_if_ended(now_ns);
         }
@@ -3371,7 +4639,7 @@ impl Updater {
             while i < nodes.len()
                 invariant
                     0 <= i <= nodes@.len(),
-                    self.outputs.wf(),
+                    self.queue_wf(),
                     self.records == old(self).records,
                     self.continuation == old(self).continuation,
                     self.trial_observing == old(self).trial_observing,
@@ -3387,13 +4655,13 @@ impl Updater {
                     self.active.unwrap().form == old(self).active.unwrap().form,
                 decreases nodes@.len() - i,
             {
-                self.emit(Output::Command {
+                self.emit(Output::Command(Command {
                     host: clone_string(&nodes[i].host),
                     launch: nodes[i].launch,
                     command: EngineCommand::Rollback {
                         reason: clone_string(&failure.reason),
                     },
-                });
+                }));
                 i = i + 1;
             }
             self.set_stage_and_emit(Stage::Abandoned);
@@ -3402,7 +4670,7 @@ impl Updater {
             return;
         }
 
-        let (epoch, claimed, generation, build, group, target_launches, target_hosts) = match &self.active {
+        let (epoch, generation, build, group, target_launches) = match &self.active {
             Some(u) => match &u.form {
                 ActiveForm::Epoch(t) => {
                     let mut tls: Vec<u64> = Vec::new();
@@ -3415,15 +4683,12 @@ impl Updater {
                         tls.push(t.targets[ti].launch);
                         ti = ti + 1;
                     }
-                    let ths = Self::node_hosts(t.targets.as_slice());
                     (
                         t.plan.epoch,
-                        t.claimed,
                         t.generation,
                         clone_opt_string(&t.build),
                         clone_string(&u.group),
                         tls,
-                        ths,
                     )
                 }
                 ActiveForm::Generation => {
@@ -3451,7 +4716,7 @@ impl Updater {
         while li < target_launches.len()
             invariant
                 0 <= li <= target_launches@.len(),
-                self.outputs.wf(),
+                self.queue_wf(),
                 records_wf(self.records@),
                 records_dom(self.records@).contains(epoch),
                 unavail_wf(self.unavailable@),
@@ -3467,34 +4732,19 @@ impl Updater {
                 self.active.unwrap().form == old(self).active.unwrap().form,
             decreases target_launches@.len() - li,
         {
-            self.emit(Output::Stop {
+            let ticket = self.issue();
+            self.emit(Output::Stop(Stop {
+                ticket,
                 group: clone_string(&group),
                 launch: target_launches[li],
-            });
+            }));
             li = li + 1;
         }
         self.set_stage_and_emit(Stage::Abandoned);
-        if claimed && self.continuation.is_none() {
-            let mut ret: Vec<u64> = Vec::new();
-            ret.push(epoch);
-            let steps = self.retire_everywhere_steps(ret.as_slice());
-            self.start_claim_seq(
-                steps,
-                ClaimFinish::Abandon {
-                    epoch,
-                    hosts: target_hosts,
-                    now_ns,
-                },
-            );
-        } else {
-            if let Some(mut u) = self.active.take() {
-                if let ActiveForm::Epoch(mut t) = u.form {
-                    t.plan.retire.push(epoch);
-                    u.form = ActiveForm::Epoch(t);
-                }
-                self.active = Some(u);
-            }
-            self.finish_if_ended(now_ns);
+        // The target epoch's storage is reclaimed once its targets are proven ended. With an
+        // effect in flight, its end comes first, and the abandon's claims start then.
+        if self.continuation.is_none() {
+            self.abandon_claims(now_ns);
         }
         proof { self.lemma_wf_implies_spec_inv(); }
     }
@@ -3590,13 +4840,13 @@ impl Updater {
                         self.active = Some(u);
                     }
                 } else {
-                    self.emit(Output::Command {
+                    self.emit(Output::Command(Command {
                         host: clone_string(&nodes[index].host),
                         launch: nodes[index].launch,
                         command: EngineCommand::Rollback {
                             reason: clone_string(&failure.reason),
                         },
-                    });
+                    }));
                 }
                 index = index + 1;
             }
@@ -3605,6 +4855,9 @@ impl Updater {
             let mut promotes: Vec<(String, u64, EngineCommand)> = Vec::new();
             let mut stop_failed: Option<(String, u64)> = None;
             let mut record_released: Option<(u64, Option<u64>, Option<String>)> = None;
+            // The previous epoch's engines that exited (or were stopped for the trial) start
+            // again, each by an output of its own whose end reports how it went.
+            let mut relaunches: Vec<(String, u64, u64)> = Vec::new();
 
             if let Some(mut u) = self.active.take() {
                 if let ActiveForm::Epoch(mut t) = u.form {
@@ -3642,7 +4895,10 @@ impl Updater {
                     {
                         if t.previous_stopped || idx_set_contains(&t.previous_exited, index) {
                             let ghost nlen = u.nodes@.len();
-                            let _ = idx_set_insert(&mut t.relaunch_due, index, Ghost(nlen));
+                            if idx_set_insert(&mut t.relaunch_due, index, Ghost(nlen)) {
+                                let node = &u.nodes[index];
+                                relaunches.push((clone_string(&node.host), node.launch, node.head));
+                            }
                         } else if !t.draining {
                             still_serving.push(index);
                         } else if idx_set_contains(&t.drained, index) {
@@ -3676,7 +4932,35 @@ impl Updater {
                 });
             }
             if let Some((group, launch)) = stop_failed {
-                self.emit(Output::Stop { group, launch });
+                let ticket = self.issue();
+                self.emit(Output::Stop(Stop { ticket, group, launch }));
+            }
+            let mut ri: usize = 0;
+            while ri < relaunches.len()
+                invariant
+                    0 <= ri <= relaunches@.len(),
+                    self.wf(),
+                    self.continuation.is_none(),
+                    self.active.is_some(),
+                    self.active.unwrap().number == old(self).active.unwrap().number,
+                    self.active.unwrap().stage == Stage::Switching,
+                    self.active.unwrap().back,
+                    self.active.unwrap().nodes@.len() == old(self).active.unwrap().nodes@.len(),
+                    match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    },
+                    self.ended@ == old(self).ended@,
+                decreases relaunches@.len() - ri,
+            {
+                let ticket = self.issue();
+                self.emit(Output::Relaunch(Relaunch {
+                    ticket,
+                    host: clone_string(&relaunches[ri].0),
+                    launch: relaunches[ri].1,
+                    head: relaunches[ri].2,
+                }));
+                ri = ri + 1;
             }
             let mut pi: usize = 0;
             while pi < promotes.len()
@@ -3707,11 +4991,11 @@ impl Updater {
                     ),
                     (host, launch, _) => (clone_string(host), *launch, EngineCommand::Grow),
                 };
-                self.emit(Output::Command {
+                self.emit(Output::Command(Command {
                     host: h,
                     launch: l,
                     command: cmd,
-                });
+                }));
                 pi = pi + 1;
             }
             let mut si: usize = 0;
@@ -3879,11 +5163,11 @@ impl Updater {
                 ),
                 (h, l, _) => (clone_string(h), *l, EngineCommand::Prepare),
             };
-            self.emit(Output::Command {
+            self.emit(Output::Command(Command {
                 host,
                 launch,
                 command,
-            });
+            }));
             ci = ci + 1;
         }
         proof { self.lemma_wf_implies_spec_inv(); }
@@ -3957,7 +5241,7 @@ impl Updater {
             decreases drain_cmds@.len() - di,
         {
             let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_cmds[di];
-            self.emit(Output::Command {
+            self.emit(Output::Command(Command {
                 host: clone_string(host),
                 launch,
                 command: EngineCommand::Drain {
@@ -3966,7 +5250,7 @@ impl Updater {
                     shrink,
                     complete,
                 },
-            });
+            }));
             di = di + 1;
         }
         if !done {
@@ -4101,10 +5385,12 @@ impl Updater {
                 self.ended@ == old(self).ended@,
             decreases stop_previous@.len() - spi,
         {
-            self.emit(Output::Stop {
+            let ticket = self.issue();
+            self.emit(Output::Stop(Stop {
+                ticket,
                 group: clone_string(&stop_previous[spi].0),
                 launch: stop_previous[spi].1,
-            });
+            }));
             spi = spi + 1;
         }
         if commit_asked {
@@ -4187,7 +5473,7 @@ impl Updater {
             while ni < nodes.len()
                 invariant
                     0 <= ni <= nodes@.len(),
-                    self.outputs.wf(),
+                    self.queue_wf(),
                     records_wf(self.records@),
                     unavail_wf(self.unavailable@),
                     self.ended@ == old(self).ended@,
@@ -4202,11 +5488,11 @@ impl Updater {
                     match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
                 decreases nodes@.len() - ni,
             {
-                self.emit(Output::Command {
+                self.emit(Output::Command(Command {
                     host: clone_string(&nodes[ni].host),
                     launch: nodes[ni].launch,
                     command: EngineCommand::Commit,
-                });
+                }));
                 ni = ni + 1;
             }
             self.finish_if_ended(now_ns);
@@ -4335,10 +5621,12 @@ impl Updater {
                 self.ended@ == old(self).ended@,
             decreases hosts@.len() - hi,
         {
-            self.emit(Output::Publish {
+            let ticket = self.issue();
+            self.emit(Output::Publish(Publish {
+                ticket,
                 host: clone_string(&hosts[hi]),
                 epoch,
-            });
+            }));
             hi = hi + 1;
         }
         let mut sni: usize = 0;
@@ -4358,12 +5646,15 @@ impl Updater {
                 self.ended@ == old(self).ended@,
             decreases stop_nodes@.len() - sni,
         {
-            self.emit(Output::Stop {
+            let ticket = self.issue();
+            self.emit(Output::Stop(Stop {
+                ticket,
                 group: clone_string(&group),
                 launch: stop_nodes[sni],
-            });
+            }));
             sni = sni + 1;
         }
+        // The previous epoch's storage is reclaimed once its engines are proven ended.
         self.start_claim_seq(
             claim_steps,
             ClaimFinish::Commit {
@@ -4371,6 +5662,7 @@ impl Updater {
                 targets,
                 now_ns,
             },
+            stop_nodes,
         );
     }
 
@@ -4508,7 +5800,7 @@ impl Updater {
             decreases drain_targets@.len() - dti,
         {
             let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_targets[dti];
-            self.emit(Output::Command {
+            self.emit(Output::Command(Command {
                 host: clone_string(host),
                 launch,
                 command: EngineCommand::Drain {
@@ -4517,7 +5809,7 @@ impl Updater {
                     shrink,
                     complete,
                 },
-            });
+            }));
             dti = dti + 1;
         }
         if !all_left {
@@ -4527,9 +5819,9 @@ impl Updater {
         let mut extracted: Option<(String, Vec<u64>, Vec<u64>, Vec<String>)> = None;
         if let Some(mut u) = self.active.take() {
             if let ActiveForm::Epoch(mut t) = u.form {
-                t.plan.retire.push(t.plan.epoch);
-                let retire = clone_u64_vec(t.plan.retire.as_slice());
-                t.plan.retire.clear();
+                t.retire.push(t.plan.epoch);
+                let retire = clone_u64_vec(t.retire.as_slice());
+                t.retire.clear();
                 let released = Self::node_hosts(t.targets.as_slice());
                 let mut stops: Vec<u64> = Vec::new();
                 let mut ti: usize = 0;
@@ -4567,12 +5859,15 @@ impl Updater {
                 self.ended@ == old(self).ended@,
             decreases stop_launches@.len() - sli,
         {
-            self.emit(Output::Stop {
+            let ticket = self.issue();
+            self.emit(Output::Stop(Stop {
+                ticket,
                 group: clone_string(&group),
                 launch: stop_launches[sli],
-            });
+            }));
             sli = sli + 1;
         }
+        // The target epoch's storage is reclaimed once its targets are proven ended.
         let steps = self.retire_everywhere_steps(retire.as_slice());
         self.start_claim_seq(
             steps,
@@ -4580,7 +5875,18 @@ impl Updater {
                 released_hosts,
                 now_ns,
             },
+            stop_launches,
         );
+    }
+}
+
+/// The order in which the steps that end a claim sequence may start one another: the claims of a
+/// target epoch's preparation, abandoned meanwhile, start the abandon's claims, and those start
+/// nothing more.
+spec fn spec_finish_rank(finish: ClaimFinish) -> nat {
+    match finish {
+        ClaimFinish::Prepare { .. } => 1,
+        _ => 0,
     }
 }
 
@@ -4588,6 +5894,7 @@ impl Updater {
 /// corresponding TLA+ action (`Updater.tla` / `spec_next`).
 pub open spec fn spec_updater_step_for_input(pre: SpecUpdater, post: SpecUpdater, input: Input) -> bool {
     match input {
+        Input::Adopt { .. } => spec_updater_adopt(pre, post),
         Input::Apply { spec, .. } => {
             if pre.active.is_some() {
                 post == pre
@@ -4601,13 +5908,169 @@ pub open spec fn spec_updater_step_for_input(pre: SpecUpdater, post: SpecUpdater
         Input::Events { .. } => spec_updater_events(pre, post),
         Input::Commit { .. } => spec_updater_commit(pre, post),
         Input::Rollback { .. } => spec_updater_rollback(pre, post),
-        Input::RoomMade { .. } => spec_updater_room_made(pre, post),
-        Input::Relaunched { .. } => spec_updater_relaunched(pre, post),
+        Input::Done { .. } => spec_updater_done(pre, post),
         Input::BeginTrial => spec_updater_begin_trial(pre, post),
         Input::ThresholdFailed { update, .. } => spec_updater_threshold(pre, post, update),
         Input::Tick { .. } => spec_updater_tick(pre, post),
-        Input::PromoteStandby { .. } => post == pre,
-        Input::EffectReply(_) => spec_updater_effect_reply(pre, post),
+        Input::PromoteStandby { .. } | Input::StopEngine { .. } => post == pre,
+    }
+}
+
+/// The identity `output` carries when it is an effect whose end the updater awaits; `None` for a
+/// command, whose undelivery is checked against the update's engines instead, and for records
+/// and notices.
+pub closed spec fn spec_ticket(output: Output) -> Option<Ticket> {
+    match output {
+        Output::CopySource(e) => Some(e.ticket),
+        Output::Spawn(e) => Some(e.ticket),
+        Output::Stop(e) => Some(e.ticket),
+        Output::Claim(e) => Some(e.ticket),
+        Output::Publish(e) => Some(e.ticket),
+        Output::KeepWeights(e) => Some(e.ticket),
+        Output::Relaunch(e) => Some(e.ticket),
+        Output::AskRoom(e) => Some(e.ticket),
+        _ => None,
+    }
+}
+
+/// Whether the updater will take the end of `output`, the identities it awaits being `asked`.
+pub closed spec fn spec_asked_for(output: Output, asked: Seq<Ticket>) -> bool {
+    match spec_ticket(output) {
+        Some(ticket) => asked.contains(ticket),
+        None => true,
+    }
+}
+
+/// Whether `done` answers an effect the updater asked for and has not taken the end of: its
+/// identity is among `asked`, or it is a command's undelivery, which carries none.
+pub closed spec fn spec_answers(done: Done, asked: Seq<Ticket>) -> bool {
+    match done.effect {
+        Effect::Command { .. } => true,
+        _ => asked.contains(done.ticket),
+    }
+}
+
+impl Updater {
+    /// Projection of the updater onto its TLA+ abstract view [`SpecUpdater`].
+    pub closed spec fn spec_view(&self) -> SpecUpdater {
+        self.phases.spec_view()
+    }
+
+    /// The outputs the updater gave that the backend has not taken, oldest first.
+    pub closed spec fn spec_outputs(&self) -> Seq<Output> {
+        self.outputs.view()
+    }
+
+    /// The identities of the effects whose end the updater awaits.
+    pub closed spec fn spec_asked(&self) -> Seq<Ticket> {
+        self.phases.asked@
+    }
+
+    /// The responses taken that answered nothing the updater asked for.
+    pub closed spec fn spec_refused(&self) -> u64 {
+        self.refused
+    }
+
+    /// Structural invariant: the phase machine's, and no output held back between two inputs.
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.phases.wf()
+        &&& self.phases.outputs.view().len() == 0
+        &&& self.outputs.wf()
+    }
+
+    /// Creates an idle updater with no recorded epochs or active update.
+    pub fn new() -> (res: Self)
+        ensures
+            res.wf(),
+            res.spec_view() == spec_updater_init(),
+            res.spec_outputs().len() == 0,
+    {
+        Self {
+            phases: Phases::new(),
+            outputs: FifoQueue::new(),
+            refused: 0,
+        }
+    }
+
+    /// The responses taken that answered nothing the updater asked for: a recorded trace replayed
+    /// out of order, or a response to an effect whose end was taken already.
+    pub fn refusals(&self) -> u64 {
+        self.refused
+    }
+
+    /// Whether an update is currently in flight.
+    pub fn is_active(&self) -> (res: bool)
+        ensures
+            res == self.spec_view().active.is_some(),
+    {
+        self.phases.is_active()
+    }
+
+    /// Active `(number, stage)` when an update is in flight.
+    pub fn in_flight(&self) -> Option<(u64, Stage)> {
+        self.phases.in_flight()
+    }
+
+    /// Whether trial threshold observation is currently armed.
+    pub fn trial_observing(&self) -> bool {
+        self.phases.trial_observing()
+    }
+
+    /// Stage of update `number` (in-flight or recently ended).
+    pub fn stage_of(&self, number: u64) -> Option<Stage> {
+        self.phases.stage_of(number)
+    }
+
+    /// Recently completed `(number, stage)` pairs, oldest first.
+    pub fn ended_updates(&self) -> &[(u64, Stage)] {
+        self.phases.ended_updates()
+    }
+
+    /// Monotonic deadline (`now_ns`) at which update `number`'s trial ends and auto-commits.
+    pub fn trial_ends_ns(&self, number: u64) -> Option<u64> {
+        self.phases.trial_ends_ns(number)
+    }
+
+    /// Whether a commit call would currently be accepted (`Preparing`, forward `Switching`, or `Trial`).
+    pub fn can_commit(&self) -> bool {
+        self.phases.can_commit()
+    }
+
+    /// Monotonic time (`now_ns`) when the active update entered `Switching`, if it stands on `Trial`.
+    pub fn trial_switch_began_ns(&self) -> Option<u64> {
+        self.phases.trial_switch_began_ns()
+    }
+
+    /// Epochs queued for retirement by the next epoch update.
+    pub fn retiring(&self) -> &[u64] {
+        self.phases.retiring()
+    }
+
+    /// Unavailable mark for `digest`, if any.
+    pub fn unavailable(&self, digest: &str) -> Option<&UnavailableMark> {
+        self.phases.unavailable(digest)
+    }
+
+    /// Structural invariant check verified by the shared [`crate::harness`] after every step.
+    ///
+    /// # Errors
+    ///
+    /// Describes the first invariant violation found.
+    pub fn check(&self) -> (res: Result<(), String>)
+        requires
+            self.wf(),
+        ensures
+            res is Ok,
+    {
+        self.phases.check()
+    }
+
+    /// Snapshot of the currently active update for reports and diagnostics.
+    pub fn snapshot(&self) -> Option<UpdateSnapshot>
+        requires
+            self.wf(),
+    {
+        self.phases.snapshot()
     }
 }
 
@@ -4644,6 +6107,9 @@ pub proof fn lemma_take_refines_spec_next(
         ..s
     };
     match input {
+        Input::Adopt { .. } => {
+            assert(spec_adopt(s, post_s));
+        }
         Input::Apply { spec, .. } => {
             if pre.spec_view().active.is_some() {
                 assert(post_s == s);
@@ -4658,8 +6124,15 @@ pub proof fn lemma_take_refines_spec_next(
                 }
             }
         }
-        Input::Events { .. } | Input::RoomMade { .. } | Input::Relaunched { .. } => {
+        Input::Events { .. } => {
             assert(spec_engine_event(s, post_s));
+        }
+        Input::Done { .. } => {
+            if spec_updater_effect_reply(pre.spec_view(), post.spec_view()) {
+                assert(spec_node_reply(s, post_s));
+            } else {
+                assert(spec_engine_event(s, post_s));
+            }
         }
         Input::Commit { .. } => {
             assert(spec_commit(s, post_s));
@@ -4676,11 +6149,8 @@ pub proof fn lemma_take_refines_spec_next(
         Input::Tick { .. } => {
             assert(spec_tick(s, post_s));
         }
-        Input::PromoteStandby { .. } => {
+        Input::PromoteStandby { .. } | Input::StopEngine { .. } => {
             assert(post_s == s);
-        }
-        Input::EffectReply(_) => {
-            assert(spec_node_reply(s, post_s));
         }
     }
     lemma_spec_next_preserves_inv(s, post_s);
@@ -4695,91 +6165,99 @@ impl Machine for Updater {
         self.wf()
     }
 
+    /// One input is one step of the TLA+ transition system on the abstract view, and the only
+    /// change to the output sequence is appending what the step gave: outputs leave only through
+    /// `next`, and every effect appended is one whose end the updater then awaits. A response that
+    /// answers nothing the updater asked for changes nothing but the count of refusals.
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
-        spec_updater_step_for_input(pre.spec_view(), post.spec_view(), input)
+        &&& spec_updater_step_for_input(pre.spec_view(), post.spec_view(), input)
+        &&& pre.spec_outputs().len() <= post.spec_outputs().len()
+        &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int) == pre.spec_outputs()
+        &&& forall|k: int| pre.spec_outputs().len() <= k < post.spec_outputs().len()
+            ==> spec_asked_for(#[trigger] post.spec_outputs()[k], post.spec_asked())
+        &&& match input {
+            Input::Done { done, .. } => if spec_answers(done, pre.spec_asked()) {
+                post.spec_refused() == pre.spec_refused()
+            } else {
+                &&& post.spec_view() == pre.spec_view()
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& post.spec_asked() == pre.spec_asked()
+                &&& post.spec_refused() == (if pre.spec_refused() < u64::MAX {
+                    (pre.spec_refused() + 1) as u64
+                } else {
+                    u64::MAX
+                })
+            },
+            _ => post.spec_refused() == pre.spec_refused(),
+        }
     }
 
     fn take(&mut self, input: Input) {
-        match input {
-            Input::Apply { spec, now_ns } => self.apply_update(spec, now_ns),
-            Input::Events { events, now_ns } => self.handle_events(events, now_ns),
-            Input::Commit { now_ns } => self.handle_commit(now_ns),
-            Input::Rollback { failure, now_ns } => self.handle_rollback(failure, now_ns),
-            Input::RoomMade {
-                update,
-                host,
-                launch,
-                id,
-                devices_desc,
-                made,
-                now_ns,
-            } => self.handle_room_made(update, host, launch, id, devices_desc, made, now_ns),
-            Input::Relaunched {
-                previous,
-                launch,
-                now_ns,
-            } => self.handle_relaunched(previous, launch, now_ns),
-            Input::BeginTrial => {
-                let in_trial = match &self.active {
-                    Some(u) => stage_eq(u.stage, Stage::Trial),
-                    None => false,
-                };
-                if in_trial {
-                    self.trial_observing = true;
+        let answered = match &input {
+            Input::Done { done, .. } => self.phases.awaits(done),
+            _ => true,
+        };
+        if !answered {
+            // A response to nothing the updater asked for: counted, and nothing else changes.
+            self.refused = sat_add(self.refused, 1);
+            proof {
+                self.phases.lemma_wf_implies_spec_inv();
+                lemma_same_or_settled_refl(self.phases.spec_view());
+                let outputs = self.outputs.view();
+                assert(outputs.subrange(0, outputs.len() as int) =~= outputs);
+            }
+            return;
+        }
+        let ghost before = self.outputs.view();
+        self.phases.step(input);
+        let ghost view = self.phases.spec_view();
+        let ghost emitted = self.phases.outputs.view();
+        let count = self.phases.outputs.len();
+        let mut moved: usize = 0;
+        while moved < count
+            invariant
+                count == emitted.len(),
+                self.phases.wf(),
+                self.outputs.wf(),
+                self.phases.spec_view() == view,
+                moved <= emitted.len(),
+                self.phases.outputs.view() =~= emitted.subrange(moved as int, emitted.len() as int),
+                self.outputs.view() =~= before + emitted.subrange(0, moved as int),
+                forall|k: int| 0 <= k < emitted.len()
+                    ==> spec_asked_for(#[trigger] emitted[k], self.phases.asked@),
+                self.refused == old(self).refused,
+            decreases emitted.len() - moved,
+        {
+            let ghost queue = self.phases.outputs.view();
+            proof {
+                assert(queue.len() > 0);
+                assert(queue[0] == emitted[moved as int]);
+            }
+            // The queue holds `emitted[moved..]`, so the pop always takes `emitted[moved]`.
+            let popped = self.phases.outputs.pop_front();
+            proof { assert(popped.is_some()); }
+            if let Some(output) = popped {
+                self.outputs.push_back(output);
+                moved = moved + 1;
+                proof {
+                    let rest = self.phases.outputs.view();
+                    assert(rest =~= emitted.subrange(moved as int, emitted.len() as int));
+                    assert forall|i: int| 0 <= i < rest.len()
+                        implies spec_asked_for(#[trigger] rest[i], self.phases.asked@) by {
+                        assert(rest[i] == emitted[moved + i]);
+                    };
+                    assert(self.outputs.view() =~= before + emitted.subrange(0, moved as int));
                 }
             }
-            Input::ThresholdFailed {
-                update,
-                failure,
-                now_ns,
-            } => {
-                let should_rollback = self.trial_observing && match &self.active {
-                    Some(u) => u.number == update && stage_eq(u.stage, Stage::Trial),
-                    None => false,
-                };
-                if should_rollback {
-                    self.roll_back(failure, None, now_ns);
-                    self.finish_if_ended(now_ns);
-                }
-                proof { self.lemma_wf_implies_spec_inv(); }
-            }
-            Input::Tick { now_ns } => {
-                let expired = match &self.active {
-                    Some(u) => {
-                        stage_eq(u.stage, Stage::Trial)
-                            && match u.trial_began_ns {
-                                Some(began) => sat_add(began, u.trial_ns) <= now_ns,
-                                None => false,
-                            }
-                    }
-                    None => false,
-                };
-                if expired {
-                    self.handle_commit(now_ns);
-                }
-            }
-            Input::PromoteStandby {
-                host,
-                group,
-                rank,
-                launch,
-            } => {
-                self.emit(Output::Adopt {
-                    host: clone_string(&host),
-                    group,
-                    rank,
-                    launch,
-                });
-                self.emit(Output::Command {
-                    host,
-                    launch,
-                    command: EngineCommand::Promote {
-                        recompute: false,
-                        grow: false,
-                    },
-                });
-            }
-            Input::EffectReply(reply) => self.handle_effect_reply(reply),
+        }
+        proof {
+            assert(moved == emitted.len());
+            assert(self.outputs.view() =~= before + emitted);
+            assert(self.outputs.view().subrange(0, before.len() as int) =~= before);
+            assert forall|k: int| before.len() <= k < self.outputs.view().len()
+                implies spec_asked_for(#[trigger] self.outputs.view()[k], self.phases.asked@) by {
+                assert(self.outputs.view()[k] == emitted[k - before.len()]);
+            };
         }
     }
 
@@ -4787,6 +6265,5 @@ impl Machine for Updater {
         self.outputs.pop_front()
     }
 }
-
 
 } // verus!

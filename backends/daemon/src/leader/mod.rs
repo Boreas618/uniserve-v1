@@ -228,7 +228,7 @@ impl Leader {
         let first = Arc::clone(&self.replicas()[0]);
         first.set_config(options);
         first.adopt_pause(paused, asleep, sleep_paused);
-        self.updates.adopt_unavailable(unavailable);
+        self.updates.adopt_records(unavailable);
         if start_standby {
             first.start_standby();
         }
@@ -263,7 +263,7 @@ impl Leader {
         replica.set_control(control);
         replica.set_served(served);
         replica.adopt_pause(paused, asleep, sleep_paused);
-        self.updates.adopt_unavailable(unavailable);
+        self.updates.adopt_records(unavailable);
         if has_client {
             replica.monitor();
         }
@@ -490,7 +490,7 @@ impl Leader {
         }
 
         let deployment = crate::epoch::Epoch::of(config.clone())?;
-        leader.epochs.install(epoch, &deployment, &[]);
+        leader.updates.install(epoch, &deployment);
         if let Some((engine, interface)) = leader
             .replicas()
             .first()

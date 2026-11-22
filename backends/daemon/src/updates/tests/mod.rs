@@ -81,6 +81,8 @@ impl Deployment {
                 generation: Some(1),
             },
         );
+        // The updater takes the serving epoch's record as a daemon's next image does.
+        updater.adopt_records(Vec::new());
         // The target serves another module of the deployment's root package.
         let mut target = serving.clone();
         target.engine.package = Some(proto::config::Package {
@@ -202,7 +204,6 @@ impl Deployment {
             drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
             complete: false,
             target_layouts: vec![self.layout()],
-            retire: Vec::new(),
             bystanders: Vec::new(),
         }
     }
@@ -319,6 +320,36 @@ impl Deployment {
     /// Runs the update as far as the fakes take it.
     fn run(&mut self) {
         self.engines.run(&self.updater, BUILD);
+    }
+
+    /// Lets the nodes reply to every request the update sent, as they do at once, and nothing
+    /// more: no engine starts and no command is delivered.
+    fn settle(&mut self) {
+        self.engines.settle(&self.updater);
+    }
+
+    /// Plays the owner of the previous epoch's replicas: it starts again the engine of launch
+    /// `previous` the update asks it to, at launch `started` or not at all for the reason stated,
+    /// and reports it by consuming the update's relaunch of it.
+    fn relaunch(&mut self, previous: u64, started: Result<u64, &str>) {
+        let asked = self.updater.relaunches();
+        let launches: Vec<u64> = asked.iter().map(|relaunch| relaunch.launch()).collect();
+        assert_eq!(
+            launches,
+            [previous],
+            "the update asks to start launch {previous} again"
+        );
+        for relaunch in asked {
+            match started {
+                Ok(launch) => {
+                    self.engines.start_controlled(HOST, launch, BUILD);
+                    self.updater.done(|now_ns| relaunch.started(launch, now_ns));
+                }
+                Err(reason) => self
+                    .updater
+                    .done(|now_ns| relaunch.failed(reason.to_owned(), now_ns)),
+            }
+        }
     }
 
     /// The phases updates entered since the last call, in order.
@@ -476,6 +507,7 @@ fn a_target_that_does_not_start_abandons_the_update_as_a_failed_preparation() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
 
     let reason = "the GPU's quota cannot hold the rank's graph pool";
     deployment.engines.report(
@@ -511,6 +543,7 @@ fn every_engine_acknowledges_before_the_phase_moves() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     // Only the first engine prepares.
     let prepared = deployment
         .engines
@@ -676,6 +709,7 @@ fn one_update_is_in_flight_and_an_early_commit_is_kept() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     let second = deployment.generation(2, 1, LONG);
     assert!(matches!(
         deployment.updater.apply(second),
@@ -737,6 +771,7 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     deployment.engines.start_spawned(BUILD);
     deployment.run();
     assert_eq!(*deployment.epochs.served().borrow(), TARGET);
@@ -765,6 +800,7 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     assert_eq!(deployment.status()["change"], "epoch");
 
     // Preparing: one spawn, whose launch states the target's configuration, and the claim.
@@ -1122,8 +1158,7 @@ fn a_rollback_grows_the_previous_epoch_into_what_the_targets_release_freed() {
         .rollback(decision("the target responds worse"))
         .expect("an update is on trial");
     deployment.run();
-    deployment.engines.start_controlled(HOST, RELAUNCHED, BUILD);
-    deployment.updater.relaunched(PREVIOUS, RELAUNCHED);
+    deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));
     deployment.run();
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(names(&deployment.engines.received(RELAUNCHED)), ["grow"]);
@@ -1148,8 +1183,9 @@ fn a_relaunch_that_ends_the_rollback_grows_the_engine_it_started() {
     deployment.run();
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
 
-    deployment.engines.start_controlled(HOST, RELAUNCHED, BUILD);
-    deployment.updater.relaunched(PREVIOUS, RELAUNCHED);
+    deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));
+    // The target was proven ended as it exited: the rollback ends once its storage is retired.
+    deployment.settle();
     assert_eq!(deployment.status()["phase"], "rolled_back");
     deployment.run();
     assert_eq!(names(&deployment.engines.received(RELAUNCHED)), ["grow"]);
@@ -1169,6 +1205,7 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     // The node cannot retire the abandoned target's storage, which the next update's first claim
     // then retires.
     deployment.engines.refuse(Refusals {
@@ -1176,7 +1213,7 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
         ..Refusals::default()
     });
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
-    deployment.updater.advance();
+    deployment.settle();
     assert_eq!(deployment.status()["phase"], "abandoned");
     assert!(deployment.engines.received(PREVIOUS).is_empty());
     deployment.engines.refuse(Refusals::default());
@@ -1191,6 +1228,7 @@ fn the_next_update_grows_the_serving_epoch_into_what_a_dropped_epochs_release_fr
         .updater
         .apply(update)
         .expect("no update is in flight");
+    deployment.settle();
     assert_eq!(deployment.updater.in_flight(), Some((2, Phase::Preparing)));
     let timeline = deployment.engines.timeline();
     assert!(seen_at(&timeline, retiring(HOST, TARGET)) < seen_at(&timeline, grow_to(PREVIOUS)));
