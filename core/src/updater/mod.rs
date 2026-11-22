@@ -8,11 +8,12 @@
 //! # Only the updater decides what the deployment does, and every end is reported as it was
 //!
 //! Every effect on the deployment is a value only the updater constructs: starting an engine
-//! ([`Spawn`], [`Relaunch`]), stopping one ([`Stop`]), commanding one ([`Command`], a rollback
-//! among its commands), claiming and reclaiming storage ([`Claim`], [`KeepWeights`]), publishing an
-//! epoch ([`Publish`]), copying a module's source ([`CopySource`]), asking for room ([`Room`])
-//! and replacing a replica's host program ([`Program`]). Their fields are private and they have no public constructor, so a backend carries
-//! out what the updater asked for and nothing else. None is `Clone`, and every report of how one
+//! ([`Spawn`], [`Relaunch`], [`Restart`]), stopping one ([`Stop`]), commanding one ([`Command`],
+//! a rollback among its commands), claiming and reclaiming storage ([`Claim`], [`KeepWeights`]),
+//! publishing an epoch ([`Publish`]), copying a module's source ([`CopySource`]), asking for
+//! room ([`Room`]) and replacing an engine's host program ([`Program`]). Their fields are private
+//! and they have no public constructor, so a backend carries out what the updater asked for and
+//! nothing else. None is `Clone`, and every report of how one
 //! ended is made by consuming it ([`Stop::exited`], [`Stop::unknown`], [`Spawn::started`],
 //! [`Relaunch::failed`], ...), so a backend cannot report an end of an effect it was not handed,
 //! nor report one twice. The updater still checks each [`Done`] against the effects it awaits, and
@@ -56,6 +57,18 @@
 //! a replica that does not take it takes the update back, restoring every replica that did, and
 //! a restore that does not end in the serving program is named in the update's failure. A first
 //! replica that declines the program as a generation's change has the update go on as one.
+//!
+//! A recovery ([`UpdateForm::Recovery`]) starts replicas whose engines are gone directly at a new
+//! epoch: each replica's start is an effect ([`Restart`]) whose end is an input
+//! ([`Restart::started`], [`Restart::failed`]), and the epoch is recorded from those ends alone:
+//! serving once a replica started, then published on every host, each publication's end an
+//! input; released, the recovery abandoned, when none did. A start that failed leaves its
+//! replica serving nothing and is the recovery's failure. Nothing else moves a recovery: it has
+//! no trial, and the operator's decisions and the engines' events leave it as it is.
+//!
+//! A program update's parked standbys install the target's program once it committed, and a
+//! promoted standby executes its replica's serving program ([`Input::PromoteStandby`]): each a
+//! [`Program`] effect whose end is an input, as the replicas' engines' are.
 //!
 //! A backend that reports an end the updater did not ask about does not compile either:
 //!

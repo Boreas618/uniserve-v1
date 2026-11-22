@@ -170,6 +170,9 @@ pub(crate) struct Updater {
     /// Woken whenever the machine asks a replica's engine to take a program
     /// ([`Self::programs`]).
     program: tokio::sync::Notify,
+    /// Woken whenever a recovery asks the leader to start a replica's engine again
+    /// ([`Self::restarts`]).
+    restart: tokio::sync::Notify,
     trace: OnceLock<Arc<trace::Trace>>,
 }
 
@@ -192,6 +195,11 @@ struct State {
     /// The programs the machine asked replicas' engines to take, which the leader has them take
     /// and reports.
     programs: Vec<core::Program>,
+    /// The replicas' engines a recovery asked to start, which the leader starts and reports.
+    restarts: Vec<core::Restart>,
+    /// The version of the engine interface each engine a recovery started agreed on, by launch,
+    /// which the engine's row in the process table states once the machine adopts it.
+    interfaces: BTreeMap<u64, Option<u32>>,
     /// Where the end of the retention in flight goes ([`Updater::retain`]).
     retained: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
@@ -205,6 +213,7 @@ struct Driven {
     refused_in_progress: bool,
     relaunch: bool,
     program: bool,
+    restart: bool,
 }
 
 impl State {
@@ -254,6 +263,8 @@ impl Updater {
                 configs: BTreeMap::new(),
                 relaunches: Vec::new(),
                 programs: Vec::new(),
+                restarts: Vec::new(),
+                interfaces: BTreeMap::new(),
                 retained: None,
             }),
             phase: tokio::sync::watch::Sender::new(None),
@@ -263,6 +274,7 @@ impl Updater {
             asked: Mutex::new(Some(asked)),
             relaunch: tokio::sync::Notify::new(),
             program: tokio::sync::Notify::new(),
+            restart: tokio::sync::Notify::new(),
             trace: OnceLock::new(),
         }
     }
@@ -322,8 +334,19 @@ impl Updater {
                 group,
                 rank,
                 launch,
+                epoch,
             } => {
-                state.processes.adopt(&host, &group, rank, launch);
+                // An engine a recovery started serves its epoch: its row states the epoch, the
+                // build its configuration runs and the interface its links agreed on.
+                let serving = epoch.map(|epoch| {
+                    let build = state
+                        .configs
+                        .get(&epoch)
+                        .map(|config| config.executable.clone())
+                        .unwrap_or_default();
+                    (epoch, build, state.interfaces.remove(&launch).flatten())
+                });
+                state.processes.adopt(&host, &group, rank, launch, serving);
                 return None;
             }
             core::Output::CopySource(copy) => {
@@ -414,6 +437,14 @@ impl Updater {
                 });
                 state.programs.push(program);
                 driven.program = true;
+                return None;
+            }
+            core::Output::Restart(restart) => {
+                state.processes.note(|| {
+                    json!({"k": "restart", "replica": restart.replica(), "epoch": restart.epoch()})
+                });
+                state.restarts.push(restart);
+                driven.restart = true;
                 return None;
             }
             core::Output::AskRoom(room) => {
@@ -628,6 +659,9 @@ impl Updater {
         if driven.program {
             self.program.notify_one();
         }
+        if driven.restart {
+            self.restart.notify_one();
+        }
         if let Some((number, report)) = driven.ended {
             for (_, phase) in driven.entered {
                 let _ = self.transitions.send(Transition {
@@ -763,16 +797,45 @@ impl Updater {
         self.relaunch.notified().await;
     }
 
-    /// The programs the update in flight asks replicas' engines to take, each of which the
-    /// leader has its engine take and reports by consuming it ([`core::Program::swapped`],
-    /// [`core::Program::declined`], [`core::Program::failed`]).
-    pub(crate) fn programs(&self) -> Vec<core::Program> {
-        std::mem::take(&mut self.lock().programs)
+    /// The programs the machine asks engines `takes` selects to take, each of which the leader
+    /// has its engine take and reports by consuming it ([`core::Program::swapped`],
+    /// [`core::Program::declined`], [`core::Program::failed`]): a program update's replicas and
+    /// parked standbys, or a promoted standby. The others stay for their own taker.
+    pub(crate) fn programs(&self, takes: impl Fn(&core::Program) -> bool) -> Vec<core::Program> {
+        let mut state = self.lock();
+        let (taken, kept) = std::mem::take(&mut state.programs)
+            .into_iter()
+            .partition(|program| takes(program));
+        state.programs = kept;
+        taken
     }
 
     /// Resolves once the machine asks a replica's engine to take another program.
     pub(crate) async fn program_wanted(&self) {
         self.program.notified().await;
+    }
+
+    /// The replicas' engines the recovery in flight asks to start, each of which the leader
+    /// starts and reports by consuming it ([`Self::restarted`], [`core::Restart::failed`]).
+    pub(crate) fn restarts(&self) -> Vec<core::Restart> {
+        std::mem::take(&mut self.lock().restarts)
+    }
+
+    /// Resolves once the machine asks the leader to start another replica's engine.
+    pub(crate) async fn restart_wanted(&self) {
+        self.restart.notified().await;
+    }
+
+    /// Gives the machine the end of `restart`: the replica's engine started at launch `launch`,
+    /// its links agreeing on engine interface `interface`, which the engine's row states once
+    /// the machine adopts it.
+    pub(crate) fn restarted(&self, restart: core::Restart, launch: u64, interface: Option<u32>) {
+        let mut state = self.lock();
+        state.interfaces.insert(launch, interface);
+        let now_ns = self.now_ns();
+        let driven = self.drive(&mut state, restart.started(launch, now_ns));
+        self.record(&mut state, json!({"k": "done"}));
+        self.publish(&state, driven, now_ns);
     }
 
     /// Whether update `number` is in flight swapping the replicas' programs in place: a program
@@ -1064,8 +1127,16 @@ impl Updater {
     }
 
     /// Promotes the parked engine of launch generation `generation` on `host`, a standby whose
-    /// failure domain was lost.
-    pub(crate) fn promote(&self, host: &str, group: &str, rank: u32, generation: u64) {
+    /// failure domain was lost; with `program`, the machine asks it to execute the replica's
+    /// serving program ([`Self::programs`]), which it was not started with.
+    pub(crate) fn promote(
+        &self,
+        host: &str,
+        group: &str,
+        rank: u32,
+        generation: u64,
+        program: bool,
+    ) {
         let mut state = self.lock();
         let now_ns = self.now_ns();
         let driven = self.drive(
@@ -1075,11 +1146,12 @@ impl Updater {
                 group: group.to_owned(),
                 rank,
                 launch: generation,
+                program,
             },
         );
         self.record(
             &mut state,
-            json!({"k": "promote", "host": host, "launch": generation}),
+            json!({"k": "promote", "host": host, "launch": generation, "program": program}),
         );
         self.publish(&state, driven, now_ns);
     }

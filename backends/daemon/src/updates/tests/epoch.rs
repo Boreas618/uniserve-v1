@@ -1134,7 +1134,7 @@ fn a_serving_engine_lost_during_the_switch_is_not_drained() {
 fn a_standby_is_promoted_on_its_process_link() {
     let mut deployment = Deployment::new(Refusals::default());
     deployment.engines.serve(6);
-    deployment.updater.promote(HOST, "engine", 0, 6);
+    deployment.updater.promote(HOST, "engine", 0, 6, false);
     deployment.run();
     assert_eq!(
         deployment.engines.received(6),
@@ -1234,10 +1234,7 @@ fn a_stop_without_proof_leaves_the_previous_epochs_storage_held() {
     );
     let report = deployment.updater.status().expect("the update ran");
     assert_eq!(report.phase, Phase::Committed);
-    let kept = report
-        .epoch_form
-        .expect("an epoch update's report")
-        .storage_kept;
+    let kept = report.storage_kept;
     assert!(
         kept.iter()
             .any(|kept| kept.starts_with(&format!("epoch {SERVING}:"))),
@@ -1261,11 +1258,5 @@ fn a_proven_stop_lets_the_commit_retire_the_previous_epoch() {
     let timeline = deployment.engines.timeline();
     assert!(seen_at(&timeline, stopping(PREVIOUS)) < seen_at(&timeline, retiring(HOST, SERVING)));
     let report = deployment.updater.status().expect("the update ran");
-    assert!(
-        report
-            .epoch_form
-            .expect("an epoch update's report")
-            .storage_kept
-            .is_empty()
-    );
+    assert!(report.storage_kept.is_empty());
 }

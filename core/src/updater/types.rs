@@ -218,7 +218,20 @@ pub enum UpdateForm {
     /// each replica's engine takes the target's program at its next step ([`Program`]), the first
     /// replica's engine building the modules every other one installs. When that engine finds the
     /// modules computing otherwise on the devices, the update goes on as [`UpdateForm::Generation`].
-    Program,
+    /// Once the update commits, every parked standby engine of `standbys` (each by its host and
+    /// the launch holding its world's first rank) installs the target's program as well.
+    Program { standbys: Vec<(String, u64)> },
+    /// The recovery of replicas whose engines are gone: each is started again directly at epoch
+    /// `epoch`, which nothing served before ([`Restart`]), and once every start ended the epoch
+    /// serves the replicas that started and is published on `hosts` ([`Publish`]). A start that
+    /// fails leaves its replica serving nothing and is the update's failure; when none started,
+    /// the epoch is released and the update abandoned. `replicas` names each replica by its
+    /// ordinal and the host of the engine holding its world's first rank.
+    Recovery {
+        epoch: u64,
+        replicas: Vec<(u64, String)>,
+        hosts: Vec<String>,
+    },
 }
 
 /// Immutable specification supplied when starting a new update.
@@ -437,6 +450,18 @@ pub struct Relaunch {
     pub(super) head: u64,
 }
 
+/// Start replica `replica`'s engine again, its world's first rank on `host`, directly at epoch
+/// `epoch` of a recovery ([`UpdateForm::Recovery`]). Only [`Updater`] constructs one; its result
+/// is [`Restart::started`] with the launch the engine started at, or [`Restart::failed`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Restart {
+    pub(super) ticket: Ticket,
+    pub(super) replica: u64,
+    pub(super) host: String,
+    pub(super) epoch: u64,
+}
+
 /// Have the engine of launch `launch` on `host`, which holds its replica's first rank, execute a
 /// program at its next step: the target's when `restore` is false, building its modules when
 /// `build` and installing the ones the building replica made otherwise; the serving one's again
@@ -481,6 +506,7 @@ pub enum Effect {
     Relaunch { launch: u64 },
     Room { update: u64, host: String, launch: u64, id: u64 },
     Program { launch: u64, restore: bool },
+    Restart { replica: u64 },
 }
 
 /// How an effect ended, as the backend that carried it out saw it.
@@ -492,7 +518,7 @@ pub enum Outcome {
     /// The node kept the weights, having moved `moved_bytes` to host storage; `refused` says why
     /// it kept them on the GPUs instead, when it did.
     Kept { moved_bytes: u64, refused: String },
-    /// The engine started again at this launch.
+    /// The engine started (again) at this launch.
     Started(u64),
     /// The effect did not take place, for the reason stated.
     Failed(String),
@@ -548,15 +574,15 @@ pub enum Input {
     },
     /// Advance monotonic time; auto-commits a trial whose deadline has passed.
     Tick { now_ns: u64 },
-    /// Promote a parked standby outside an update.
+    /// Promote a parked standby outside an update; with `program`, its engine then executes the
+    /// replica's serving program ([`Program`]), which it was not started with.
     PromoteStandby {
         host: String,
         group: String,
         rank: u32,
         launch: u64,
+        program: bool,
     },
-    /// Stop the engine of launch `launch` of worker group `group`, which the deployment serves
-    /// with no more (a replica whose engine stopped answering), outside an update.
     /// Keep the weights of `epochs`, which no replica serves, on `hosts` and release the rest of
     /// their storage there, once every engine of theirs (`engines`, each by group and launch)
     /// is proven ended: each that is not among `ended`, which their nodes reaped already, is
@@ -568,6 +594,8 @@ pub enum Input {
         epochs: Vec<u64>,
         hosts: Vec<String>,
     },
+    /// Stop the engine of launch `launch` of worker group `group`, which the deployment serves
+    /// with no more (a replica whose engine stopped answering), outside an update.
     StopEngine { group: String, launch: u64 },
 }
 
@@ -600,7 +628,7 @@ pub struct UpdateSnapshot {
     pub drain_ms: u64,
     pub build: Option<String>,
     /// The engines the update could not return to serving, by launch, each with why: their
-    /// replicas serve nothing.
+    /// replicas serve nothing. A recovery names the replicas whose start failed, by ordinal.
     pub unserved: Vec<(u64, String)>,
     /// The storage the update left held because the end of the engines that used it was not
     /// proven, each naming the epoch and why.
@@ -610,21 +638,25 @@ pub struct UpdateSnapshot {
     /// Whether the update swaps the replicas' programs in place ([`UpdateForm::Program`]): its
     /// first replica has not declined the target's program as a generation's change.
     pub program: bool,
+    /// Whether the update is a recovery ([`UpdateForm::Recovery`]), whose `unserved` name
+    /// replicas by their ordinal rather than engines by their launch.
+    pub recovery: bool,
 }
 
 /// Every action [`Updater`] asks its backend to perform. Each effect on the deployment is a type
 /// only the updater constructs ([`Spawn`], [`Command`], [`Stop`], [`Claim`], [`Publish`],
-/// [`KeepWeights`], [`Relaunch`], [`Room`], [`CopySource`]); the rest are records and notices
-/// the backend keeps.
+/// [`KeepWeights`], [`Relaunch`], [`Room`], [`CopySource`], [`Program`], [`Restart`]); the rest
+/// are records and notices the backend keeps.
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
-    /// Adopt an engine into process supervision.
+    /// Adopt an engine into process supervision; one a recovery started serves `epoch`.
     Adopt {
         host: String,
         group: String,
         rank: u32,
         launch: u64,
+        epoch: Option<u64>,
     },
     CopySource(CopySource),
     Spawn(Spawn),
@@ -638,6 +670,7 @@ pub enum Output {
     Relaunch(Relaunch),
     AskRoom(Room),
     Program(Program),
+    Restart(Restart),
     /// Notify that update `update` entered `stage`.
     StageEntered { update: u64, stage: Stage },
     /// Notify that generation switch moved `epoch` to trial.
@@ -976,6 +1009,43 @@ pub(super) fn fmt_program_kept(launch: u64, reason: &str) -> String {
     out.push_str(" was not shown to execute the serving program again, and may execute the target's: ");
     out.push_str(reason);
     out
+}
+
+/// Why replica `replica` of a recovery serves nothing: its engine did not start.
+pub(super) fn fmt_restart_failed(replica: u64, reason: &str) -> String {
+    let mut out = String::new();
+    out.push_str("replica ");
+    push_u64(&mut out, replica);
+    out.push_str(" did not start: ");
+    out.push_str(reason);
+    out
+}
+
+/// A copy of `src`'s engines, each by its host and launch.
+pub(super) fn clone_replicas_of(src: &[(String, u64)]) -> (res: Vec<(String, u64)>)
+    ensures
+        res@.len() == src@.len(),
+{
+    let mut out: Vec<(String, u64)> = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+            out@.len() == i,
+        decreases src@.len() - i,
+    {
+        out.push((clone_string(&src[i].0), src[i].1));
+        i = i + 1;
+    }
+    out
+}
+
+/// A copy of a recovery's replicas, each by its ordinal and the host of its engine.
+pub(super) fn clone_replicas(src: &[(u64, String)]) -> (res: Vec<(u64, String)>)
+    ensures
+        res@.len() == src@.len(),
+{
+    clone_unserved(src)
 }
 
 pub(super) fn clone_unserved(src: &[(u64, String)]) -> (res: Vec<(u64, String)>)
@@ -2175,6 +2245,21 @@ pub(super) struct EpochTrial {
 pub(super) enum ActiveForm {
     Generation,
     Epoch(Box<EpochTrial>),
+    Recovery(Box<Recovery>),
+}
+
+/// The state of a [`UpdateForm::Recovery`] update: the replicas it starts again at its epoch.
+#[derive(Clone, Debug)]
+pub(super) struct Recovery {
+    pub(super) epoch: u64,
+    /// Each replica to start again, by its ordinal and the host of its engine's first rank.
+    pub(super) replicas: Vec<(u64, String)>,
+    /// The hosts that publish the epoch once a replica serves it.
+    pub(super) hosts: Vec<String>,
+    /// The replicas whose engine started, each with the launch it started at.
+    pub(super) started: Vec<(u64, u64)>,
+    /// Why each replica whose engine did not start serves nothing.
+    pub(super) failed: Vec<String>,
 }
 
 /// State of the single update currently in flight.
@@ -2205,6 +2290,9 @@ pub(super) struct ProgramSwap {
     pub(super) swapped: Vec<usize>,
     /// Whether the serving epochs' records state the target's program, kept previous.
     pub(super) switched: bool,
+    /// The parked standbys, each by the host and launch of its world's first rank, which install
+    /// the target's program once the update committed.
+    pub(super) standbys: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -2311,6 +2399,14 @@ pub(super) enum Continuation {
     /// [`ProgramSwap::replicas`], and whether it restores the serving program.
     Programs {
         pending: Vec<(Ticket, usize, bool)>,
+    },
+    /// The [`Restart`] effects of a recovery in flight, each by its ticket and its replica.
+    Restarts {
+        pending: Vec<(Ticket, u64)>,
+    },
+    /// The [`Publish`] effects of a committed recovery in flight, by ticket.
+    Publications {
+        pending: Vec<Ticket>,
     },
 }
 
@@ -2726,6 +2822,39 @@ impl Relaunch {
     }
 }
 
+impl Restart {
+    /// The ordinal of the replica whose engine starts again.
+    pub fn replica(&self) -> u64 {
+        self.replica
+    }
+
+    /// The host of the engine holding the replica's first rank.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The epoch the engine starts at.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The replica's engine started at launch `launch` and serves the epoch.
+    pub fn started(self, launch: u64, now_ns: u64) -> Input {
+        let effect = Effect::Restart {
+            replica: self.replica,
+        };
+        Done::of(self.ticket, effect, Outcome::Started(launch), now_ns)
+    }
+
+    /// The replica's engine did not start, for `reason`: the replica serves nothing.
+    pub fn failed(self, reason: String, now_ns: u64) -> Input {
+        let effect = Effect::Restart {
+            replica: self.replica,
+        };
+        Done::of(self.ticket, effect, Outcome::Failed(reason), now_ns)
+    }
+}
+
 impl Program {
     pub fn host(&self) -> &str {
         &self.host
@@ -2846,6 +2975,17 @@ pub struct ActiveModel {
     pub acknowledged: BTreeSet<usize>,
     pub target_modules: String,
     pub epoch: Option<ActiveEpochModel>,
+    pub recovery: Option<ActiveRecoveryModel>,
+}
+
+/// Recovery-specific fields of [`ActiveModel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveRecoveryModel {
+    pub epoch: u64,
+    pub replicas: Vec<(u64, String)>,
+    pub hosts: Vec<String>,
+    pub started: Vec<(u64, u64)>,
+    pub failed: Vec<String>,
 }
 
 /// Epoch-specific fields of [`ActiveModel`].
@@ -2889,8 +3029,18 @@ impl Updater {
     /// Complete convergence-model view of the active update (`Updater.tla` `u`).
     pub fn active_model(&self) -> Option<ActiveModel> {
         let u = self.phases.active.as_ref()?;
+        let recovery = match &u.form {
+            ActiveForm::Recovery(r) => Some(ActiveRecoveryModel {
+                epoch: r.epoch,
+                replicas: r.replicas.clone(),
+                hosts: r.hosts.clone(),
+                started: r.started.clone(),
+                failed: r.failed.clone(),
+            }),
+            _ => None,
+        };
         let epoch = match &u.form {
-            ActiveForm::Generation => None,
+            ActiveForm::Generation | ActiveForm::Recovery(_) => None,
             ActiveForm::Epoch(t) => Some(ActiveEpochModel {
                 target_epoch: t.plan.epoch,
                 modules: t.plan.modules.clone(),
@@ -2932,6 +3082,7 @@ impl Updater {
             acknowledged: u.acknowledged.iter().copied().collect(),
             target_modules: u.target_modules.clone(),
             epoch,
+            recovery,
         })
     }
 }

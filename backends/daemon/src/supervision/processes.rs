@@ -600,8 +600,18 @@ impl Processes {
 
     /// Records the engine of `generation` on `host`, which the daemon's engine control started
     /// rather than this updater, so it is commanded and reported like the engines started here.
-    pub(crate) fn adopt(&mut self, host: &str, group: &str, rank: u32, generation: u64) {
-        self.launches.entry(generation).or_insert_with(|| Launch {
+    /// An engine a recovery started serves an epoch: `serving` states the epoch, the build its
+    /// configuration runs and the version of the engine interface its links agreed on, and its
+    /// row in the process table states it serving that epoch at once.
+    pub(crate) fn adopt(
+        &mut self,
+        host: &str,
+        group: &str,
+        rank: u32,
+        generation: u64,
+        serving: Option<(u64, String, Option<u32>)>,
+    ) {
+        let launch = self.launches.entry(generation).or_insert_with(|| Launch {
             host: host.to_owned(),
             group: group.to_owned(),
             rank: u64::from(rank),
@@ -609,6 +619,21 @@ impl Processes {
             pid: None,
             interface: None,
         });
+        let Some((epoch, build, interface)) = serving else {
+            return;
+        };
+        launch.epoch = Some(epoch);
+        launch.interface = interface.or(launch.interface);
+        let (group, rank) = (launch.group.clone(), launch.rank);
+        self.row(generation, ProcessState::Serving);
+        // The row of a launch this updater did not start names no build until it is stated.
+        let mut processes = self.epochs.processes();
+        for process in &mut processes {
+            if process.group == group && process.rank == rank && process.generation == generation {
+                process.build.clone_from(&build);
+            }
+        }
+        self.epochs.set_processes(processes);
     }
 
     /// States that `epoch` serves from now on: the record every request path of this daemon

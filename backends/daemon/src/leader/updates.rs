@@ -45,7 +45,7 @@ use crate::updates::interference::{Throttle, Throttling, control as throttle_con
 use crate::updates::observe::{
     Baseline, Observer, Trial, controller_options, next_record, span as observe_span,
 };
-use crate::updates::update::{EpochSwitch, Node, Update};
+use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
 use evoserve_core::updater as core;
 
 /// Whether `path` is a step-effect option the daemon applies itself, rather than one the
@@ -127,9 +127,32 @@ const RETAIN_BOUND: Duration = Duration::from_secs(660);
 /// How long a replica's engine may take a program: building the target's modules compiles them.
 const PROGRAM_BOUND: Duration = Duration::from_secs(600);
 
+/// Whether `program` asks an engine of a program update's: a replica's serving engine or its
+/// parked standby, as opposed to a promoted standby's.
+fn of_update(replicas: &[Arc<Replica>], program: &core::Program) -> bool {
+    let launch = program.launch();
+    replicas.iter().any(|replica| {
+        replica
+            .client()
+            .is_some_and(|client| holds(&client, launch))
+            || replica
+                .standby_engine()
+                .is_some_and(|(_, standby, _)| standby == launch)
+    })
+}
+
+/// Whether `client`'s world holds the engine of launch generation `launch`.
+fn holds(client: &EngineClient, launch: u64) -> bool {
+    client.engine() == Some(launch)
+        || client
+            .processes()
+            .iter()
+            .any(|process| process.engine == launch)
+}
+
 /// Has the engine `program` names take it: the target's program `target`, which the first
-/// replica's engine builds into `built`, or the serving one again for a restore; returns how it
-/// took it.
+/// replica's engine builds into `built`, or the serving one again for a restore; a parked
+/// standby installs the target's program the first replica built. Returns how it took it.
 async fn take_program(
     replicas: &[Arc<Replica>],
     target: &Program,
@@ -139,16 +162,23 @@ async fn take_program(
     let launch = program.launch();
     let found = replicas.iter().find_map(|replica| {
         let client = replica.client()?;
-        let holds = client.engine() == Some(launch)
-            || client
-                .processes()
-                .iter()
-                .any(|process| process.engine == launch);
-        holds.then(|| (Arc::clone(replica), client))
+        holds(&client, launch).then(|| (Arc::clone(replica), client))
     });
     let Some((replica, client)) = found else {
-        let reason = format!("no replica's engine is launch generation {launch}");
-        return Ended::Failed(program, reason);
+        let standby = replicas.iter().find_map(|replica| {
+            let (_, standby, client) = replica.standby_engine()?;
+            (standby == launch).then(|| (Arc::clone(replica), client))
+        });
+        let Some((replica, client)) = standby else {
+            let reason = format!("no replica's engine is launch generation {launch}");
+            return Ended::Failed(program, reason);
+        };
+        let taken = service::lock(built)
+            .clone()
+            .unwrap_or_else(|| target.clone());
+        let ended = take(&client, taken.clone(), program).await;
+        replica.standby_took(&client, &taken, matches!(ended, Ended::Swapped(_)));
+        return ended;
     };
     let taken = if program.restores() {
         match replica.served() {
@@ -165,33 +195,54 @@ async fn take_program(
             .clone()
             .unwrap_or_else(|| target.clone())
     };
+    if !program.builds() {
+        return take(&client, taken, program).await;
+    }
+    match apply_program(&client, taken).await {
+        Ok(Some(made)) => {
+            *service::lock(built) = Some(target.clone().built(made));
+            Ended::Swapped(program)
+        }
+        Ok(None) => Ended::Declined(program),
+        Err(reason) => Ended::Failed(program, reason),
+    }
+}
+
+/// Has `client`'s engine take `taken`, which `program` asks of it, and returns how it took it.
+pub(super) async fn take(client: &EngineClient, taken: Program, program: core::Program) -> Ended {
+    match apply_program(client, taken).await {
+        Ok(Some(_)) => Ended::Swapped(program),
+        Ok(None) => Ended::Declined(program),
+        Err(reason) => Ended::Failed(program, reason),
+    }
+}
+
+/// Has `client`'s engine execute `taken` from its next step, within [`PROGRAM_BOUND`]: the
+/// modules it built of it once it does, `None` when it declined it (its modules compute
+/// otherwise on the devices), or why it did not take it.
+async fn apply_program(
+    client: &EngineClient,
+    taken: Program,
+) -> Result<Option<crate::engine::client::Built>, String> {
     let reply =
         tokio::time::timeout(PROGRAM_BOUND, client.operate(EngineOp::ApplyProgram(taken))).await;
     match reply {
         Ok(Ok(EngineReply::ProgramApplied {
             swapped: true,
-            built: made,
-        })) => {
-            if program.builds() {
-                *service::lock(built) = Some(target.clone().built(made));
-            }
-            Ended::Swapped(program)
-        }
-        Ok(Ok(EngineReply::ProgramApplied { swapped: false, .. })) => Ended::Declined(program),
-        Ok(Ok(_)) => Ended::Failed(program, "an unexpected reply to the program".to_owned()),
-        Ok(Err(error)) => Ended::Failed(program, error),
-        Err(_) => Ended::Failed(
-            program,
-            format!(
-                "the engine did not answer within {}s",
-                PROGRAM_BOUND.as_secs()
-            ),
-        ),
+            built,
+        })) => Ok(Some(built)),
+        Ok(Ok(EngineReply::ProgramApplied { swapped: false, .. })) => Ok(None),
+        Ok(Ok(_)) => Err("an unexpected reply to the program".to_owned()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(format!(
+            "the engine did not answer within {}s",
+            PROGRAM_BOUND.as_secs()
+        )),
     }
 }
 
-/// How a replica's engine took a program.
-enum Ended {
+/// How an engine took a program.
+pub(super) enum Ended {
     Swapped(core::Program),
     Declined(core::Program),
     Failed(core::Program, String),
@@ -199,11 +250,54 @@ enum Ended {
 
 impl Ended {
     /// The program's end as the machine takes it, at the time the updater gives.
-    fn input(self) -> impl FnOnce(u64) -> core::Input {
+    pub(super) fn input(self) -> impl FnOnce(u64) -> core::Input {
         move |now_ns| match self {
             Self::Swapped(program) => program.swapped(now_ns),
             Self::Declined(program) => program.declined(now_ns),
             Self::Failed(program, reason) => program.failed(reason, now_ns),
+        }
+    }
+}
+
+/// Has the engines the program update `number` asks programs of take them, the target's being
+/// `target`, until the update ends or goes on as a generation's: the replicas' engines while it
+/// is in flight, and the parked standbys its commit asks to install the target's program. Each
+/// program's end is given to the updater, which decides the update from them; the change's
+/// converger follows the update's phases as it follows every update's.
+async fn swap_programs(
+    updates: Arc<crate::updates::Updater>,
+    replicas: Arc<Replicas>,
+    number: u64,
+    target: Program,
+    built: Built,
+) {
+    let mut phases = updates.watch();
+    loop {
+        let wanted = updates.program_wanted();
+        let serving = replicas.list();
+        for program in updates.programs(|program| of_update(&serving, program)) {
+            let (serving, updater) = (replicas.list(), Arc::clone(&updates));
+            let (target, built) = (target.clone(), Arc::clone(&built));
+            tokio::spawn(async move {
+                let ended = take_program(&serving, &target, &built, program).await;
+                updater.done(ended.input());
+            });
+        }
+        // The form is read before the phase: an update that ends between the two reads is then
+        // still taken as the program update it was. One that ended asks nothing more of it, and
+        // the programs its commit asked of the standbys were taken above.
+        let swaps = updates.swaps_program(number);
+        match updates.phase_of(number) {
+            Some(Phase::Preparing | Phase::Switching | Phase::Trial) if swaps => {}
+            _ => return,
+        }
+        tokio::select! {
+            () = wanted => {}
+            changed = phases.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -349,7 +443,9 @@ impl Leader {
                 });
             }
             if Box::pin(
-                self.recover_closed_replicas(&replicas, &current, &target, &stated, revision),
+                self.recover_closed_replicas(
+                    &replicas, &current, &target, &stated, number, revision,
+                ),
             )
             .await?
             {
@@ -425,9 +521,9 @@ impl Leader {
             }
             if wedged {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if Box::pin(
-                    self.recover_closed_replicas(&replicas, &current, &target, &stated, revision),
-                )
+                if Box::pin(self.recover_closed_replicas(
+                    &replicas, &current, &target, &stated, number, revision,
+                ))
                 .await?
                 {
                     return Ok(Convergence::InPlace);
@@ -476,7 +572,7 @@ impl Leader {
                 applied @ (Convergence::Daemon { .. } | Convergence::Update(_)) => {
                     return Ok(applied);
                 }
-                Convergence::InPlace | Convergence::Program => changed = true,
+                Convergence::InPlace => changed = true,
                 Convergence::Unchanged => {}
             }
         }
@@ -498,16 +594,26 @@ impl Leader {
         })
     }
 
-    /// Launches fresh engines on any closed/lost replicas using `target` so a live update can
-    /// recover a deployment whose engine exited instead of deadlocking on `NoEngine`.
+    /// Recovers the replicas whose engines are gone onto `target` as update `number`, in its
+    /// recovery form ([`core::UpdateForm::Recovery`]): the updater asks for each replica's engine
+    /// to start directly at a new epoch, which the leader does and reports, and records and
+    /// publishes the epoch from each start's end. A deployment whose engine exited recovers this
+    /// way instead of deadlocking on `NoEngine`.
     ///
-    /// Returns `Ok(true)` when every replica was closed and has now started directly on `target`.
+    /// Returns `Ok(true)` when every replica was closed and now serves `target`; `Ok(false)` when
+    /// no replica was closed, or the replicas that were now serve `target` beside the others.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the recovery cannot be planned, and when a replica's engine did not start: the
+    /// replicas that started serve the recovery's epoch, and the others serve nothing.
     async fn recover_closed_replicas(
         &self,
         replicas: &[Arc<Replica>],
         current: &Config,
         target: &Config,
         stated: &Stated,
+        number: u64,
         revision: u64,
     ) -> Result<bool, UpdateError> {
         let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
@@ -628,7 +734,8 @@ impl Leader {
             }
         }
 
-        let mut recovered = Vec::new();
+        // Each closed replica with the arguments its engine starts from at the recovery's epoch.
+        let mut starts = BTreeMap::new();
         for (replica, mut args) in replicas.iter().zip(launches) {
             if replica.client().is_some() {
                 continue;
@@ -643,60 +750,51 @@ impl Leader {
             {
                 retain_devices(&served.engine_config, &mut args.engine_config);
             }
-            let client = replica
-                .recover_with(target.clone(), args)
-                .await
-                .map_err(UpdateError::Failed)?;
-            recovered.push(client);
+            let ordinal = u64::try_from(replica.ordinal()).unwrap_or(u64::MAX);
+            starts.insert(ordinal, (Arc::clone(replica), args));
         }
-        if recovered.is_empty() {
+        if starts.is_empty() {
             return Ok(false);
         }
+        let closed = starts.len();
         let next = deployment(target)?;
-        self.updates.install(target_epoch, &next);
-        let mut processes = self.epochs.processes();
-        for client in &recovered {
-            if let Some(engine) = client.engine() {
-                processes.retain(|process| process.generation != engine);
-                processes.push(proto::admin::ManagedProcess {
-                    group: crate::engine::control::ENGINE_GROUP.to_owned(),
-                    rank: 0,
-                    pid: None,
-                    epoch: Some(target_epoch),
-                    build: next.engine.executable.clone(),
-                    generation: engine,
-                    state: proto::admin::ProcessState::Serving,
-                    interface: client.interface(),
-                });
-            }
+        let recovery = Recovery {
+            epoch: target_epoch,
+            record: crate::epoch::EpochRecord {
+                config: next.engine.clone(),
+                previous: None,
+                status: proto::admin::EpochState::Preparing,
+                generation: None,
+            },
+            replicas: starts
+                .iter()
+                .map(|(ordinal, (_, args))| (*ordinal, args.host.clone()))
+                .collect(),
+            hosts,
+        };
+        let serving = self.epochs.serving().map_or(0, |(epoch, _)| epoch.number());
+        let group = crate::engine::control::ENGINE_GROUP.to_owned();
+        self.updates
+            .apply(Update::recovery(number, next, serving, group, recovery))?;
+        let report = Box::pin(self.restart_replicas(number, target, starts)).await?;
+        if report.phase != Phase::Committed {
+            let reason = report.failure.map_or_else(
+                || "the recovery did not commit".to_owned(),
+                |failure| failure.reason,
+            );
+            return Err(UpdateError::Failed(anyhow::anyhow!(reason)));
         }
-        self.epochs.set_processes(processes);
-        let mut published = vec![target_epoch];
-        for replica in replicas {
-            if let Some(served) = replica.served()
-                && !published.contains(&served.epoch)
-            {
-                published.push(served.epoch);
-            }
+        if let Some(failure) = report.failure {
+            // The replicas that started serve the recovery's epoch; the others serve nothing,
+            // and the change did not converge.
+            return Err(UpdateError::Failed(anyhow::anyhow!(failure.reason)));
         }
-        let publishing = Arc::clone(&control);
-        tokio::task::spawn_blocking(move || {
-            publishing
-                .node_op(NodeOp::PublishEpochs {
-                    epochs: &published,
-                    hosts: &hosts,
-                })
-                .map(drop)
-        })
-        .await
-        .map_err(|error| UpdateError::Failed(anyhow::anyhow!("{error}")))?
-        .map_err(UpdateError::Failed)?;
         info!(
             epoch = target_epoch,
-            recovered = recovered.len(),
+            recovered = closed,
             "recovered closed replica(s) via live update"
         );
-        if recovered.len() == replicas.len() {
+        if closed == replicas.len() {
             if target.update_config != current.update_config {
                 self.replicas
                     .retain_observer_span(observe_span(&target.update_config));
@@ -711,6 +809,72 @@ impl Leader {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Starts the replicas' engines the recovery `number` asks for, each from its arguments in
+    /// `starts` onto `target`, until the recovery ends, and returns its report: each start's end
+    /// is given to the updater, which decides the recovery from them.
+    async fn restart_replicas(
+        &self,
+        number: u64,
+        target: &Config,
+        mut starts: BTreeMap<u64, (Arc<Replica>, proto::config::EngineArgs)>,
+    ) -> Result<proto::admin::UpdateReport, UpdateError> {
+        let mut phases = self.updates.watch();
+        loop {
+            let wanted = self.updates.restart_wanted();
+            for restart in self.updates.restarts() {
+                let updater = Arc::clone(&self.updates);
+                let Some((replica, args)) = starts.remove(&restart.replica()) else {
+                    let reason = format!(
+                        "replica {} has no launch the recovery planned",
+                        restart.replica()
+                    );
+                    updater.done(|now_ns| restart.failed(reason, now_ns));
+                    continue;
+                };
+                let target = target.clone();
+                tokio::spawn(async move {
+                    match replica.recover_with(target, args).await {
+                        Ok(client) => match client.engine() {
+                            Some(launch) => updater.restarted(restart, launch, client.interface()),
+                            None => updater.done(|now_ns| {
+                                let reason = "the engine started names no launch generation";
+                                restart.failed(reason.to_owned(), now_ns)
+                            }),
+                        },
+                        Err(error) => {
+                            let reason = format!("{error:#}");
+                            updater.done(|now_ns| restart.failed(reason, now_ns));
+                        }
+                    }
+                });
+            }
+            match self.updates.phase_of(number) {
+                Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
+                Some(Phase::Committed | Phase::RolledBack | Phase::Abandoned) | None => {
+                    return self
+                        .updates
+                        .status()
+                        .filter(|report| report.update == number)
+                        .ok_or_else(|| {
+                            UpdateError::Failed(anyhow::anyhow!(
+                                "the updater keeps no report of the recovery"
+                            ))
+                        });
+                }
+            }
+            tokio::select! {
+                () = wanted => {}
+                changed = phases.changed() => {
+                    if changed.is_err() {
+                        return Err(UpdateError::Failed(anyhow::anyhow!(
+                            "the updater ended before the recovery did"
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     /// Starts an update in its generation form, or in its program form when `program`: the
@@ -731,7 +895,26 @@ impl Leader {
         }
         let group = crate::engine::control::ENGINE_GROUP.to_owned();
         let update = if program {
-            Update::program(number, next.clone(), serving, group, nodes, options.trial)
+            // The parked standbys install the program once the update committed, as the
+            // replicas' engines took it.
+            let standbys = self
+                .replicas()
+                .iter()
+                .filter_map(|replica| {
+                    replica
+                        .standby_engine()
+                        .map(|(host, launch, _)| (host, launch))
+                })
+                .collect();
+            Update::program(
+                number,
+                next.clone(),
+                serving,
+                group,
+                nodes,
+                standbys,
+                options.trial,
+            )
         } else {
             Update::generation(
                 number,
@@ -758,73 +941,16 @@ impl Leader {
                     .await;
             });
         }
-        if !program {
-            return Ok(Convergence::Update(Box::new(report)));
+        if program {
+            tokio::spawn(swap_programs(
+                Arc::clone(&self.updates),
+                Arc::clone(&self.replicas),
+                number,
+                Program::of(&next.engine),
+                built,
+            ));
         }
-        Box::pin(self.swap_programs(number, Program::of(&next.engine), built)).await
-    }
-
-    /// Has the replicas' engines take the programs the program update `number` asks for, the
-    /// target's being `target`, until the update ends or goes on as a generation's: committed,
-    /// the deployment executes the target's program; taken back, the update's failure says why
-    /// and what each restore left.
-    async fn swap_programs(
-        &self,
-        number: u64,
-        target: Program,
-        built: Built,
-    ) -> Result<Convergence, UpdateError> {
-        let mut phases = self.updates.watch();
-        loop {
-            let wanted = self.updates.program_wanted();
-            for program in self.updates.programs() {
-                let (replicas, updater) = (self.replicas(), Arc::clone(&self.updates));
-                let (target, built) = (target.clone(), Arc::clone(&built));
-                tokio::spawn(async move {
-                    let ended = take_program(&replicas, &target, &built, program).await;
-                    updater.done(ended.input());
-                });
-            }
-            // The form is read before the phase: an update that ends between the two reads is
-            // then still taken as the program update it was.
-            let swaps = self.updates.swaps_program(number);
-            match self.updates.phase_of(number) {
-                Some(Phase::Committed) => return Ok(Convergence::Program),
-                Some(Phase::RolledBack | Phase::Abandoned) | None => {
-                    let reason = self
-                        .updates
-                        .status()
-                        .filter(|report| report.update == number)
-                        .and_then(|report| report.failure)
-                        .map_or_else(
-                            || "the program update did not commit".to_owned(),
-                            |failure| failure.reason,
-                        );
-                    return Err(UpdateError::Failed(anyhow::anyhow!(reason)));
-                }
-                Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
-            }
-            if !swaps {
-                // The first replica's engine found the modules computing otherwise on the
-                // devices: the update goes on as a generation's, which its followers follow.
-                let report = self
-                    .updates
-                    .status()
-                    .filter(|report| report.update == number)
-                    .ok_or(UpdateError::NoEngine)?;
-                return Ok(Convergence::Update(Box::new(report)));
-            }
-            tokio::select! {
-                () = wanted => {}
-                changed = phases.changed() => {
-                    if changed.is_err() {
-                        return Err(UpdateError::Failed(anyhow::anyhow!(
-                            "the updater ended before the program update did"
-                        )));
-                    }
-                }
-            }
-        }
+        Ok(Convergence::Update(Box::new(report)))
     }
 
     /// The serving engines, one node each.
@@ -1576,12 +1702,10 @@ impl Replica {
                         args.engine_config.take_generation(target);
                         args.revision = revision;
                     }
-                    // A program the serving engines took is installed on the parked standby; a
-                    // generation's change starts it again.
-                    let swapped = service::lock(&built).clone();
-                    match swapped {
-                        Some(program) => self.sync_standby_program(program).await,
-                        None => self.restart_standby(),
+                    // A program the serving engines took, the updater has the parked standby
+                    // install as well; a generation's change starts it again.
+                    if service::lock(&built).is_none() {
+                        self.restart_standby();
                     }
                     return;
                 }

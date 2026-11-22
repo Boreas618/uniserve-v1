@@ -323,7 +323,9 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
 /// their world's first rank.
 fn program_spec() -> UpdateSpec {
     UpdateSpec {
-        form: UpdateForm::Program,
+        form: UpdateForm::Program {
+            standbys: Vec::new(),
+        },
         ..gen_spec()
     }
 }
@@ -587,4 +589,242 @@ fn a_retention_whose_stop_proves_nothing_releases_no_storage() {
         })
         .expect("the retention ended without keeping the weights");
     assert!(reason.contains("launch generation 4"), "{reason}");
+}
+
+/// A recovery of replicas 0 and 1, whose engines' first ranks are on `rank-0` and `rank-1`, at
+/// epoch 2, which both hosts publish.
+fn recovery_spec() -> UpdateSpec {
+    UpdateSpec {
+        number: 3,
+        nodes: Vec::new(),
+        form: UpdateForm::Recovery {
+            epoch: 2,
+            replicas: vec![(0, "rank-0".to_owned()), (1, "rank-1".to_owned())],
+            hosts: vec!["rank-0".to_owned(), "rank-1".to_owned()],
+        },
+        ..gen_spec()
+    }
+}
+
+/// The effects of a recovery among `outputs`: its starts, its publications, and the others.
+fn recovery_effects_of(outputs: Vec<Output>) -> (Vec<Restart>, Vec<Publish>, Vec<Output>) {
+    let mut restarts = Vec::new();
+    let mut publications = Vec::new();
+    let mut others = Vec::new();
+    for output in outputs {
+        match output {
+            Output::Restart(restart) => restarts.push(restart),
+            Output::Publish(publish) => publications.push(publish),
+            other => others.push(other),
+        }
+    }
+    (restarts, publications, others)
+}
+
+/// The snapshot of the update that ended among `outputs`.
+fn ended_snapshot(outputs: &[Output]) -> Option<UpdateSnapshot> {
+    outputs.iter().find_map(|output| match output {
+        Output::UpdateEnded { snapshot, .. } => Some((**snapshot).clone()),
+        _ => None,
+    })
+}
+
+/// Every replica of a recovery starts at its epoch, which is recorded preparing, then serving
+/// once every start ended; the engines that started are adopted as serving it, every host
+/// publishes it, and the recovery commits once every publication ended.
+#[test]
+fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+
+    u.take(Input::Apply {
+        spec: recovery_spec(),
+        now_ns: 10,
+    });
+    let (mut restarts, publications, others) = recovery_effects_of(drain(&mut u));
+    assert!(publications.is_empty());
+    assert!(others.contains(&Output::EpochRecorded {
+        epoch: 2,
+        status: EpochStatus::Preparing,
+        generation: None,
+        build: None,
+    }));
+    assert_eq!(
+        restarts
+            .iter()
+            .map(|restart| (
+                restart.replica(),
+                restart.host().to_owned(),
+                restart.epoch()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(0, "rank-0".to_owned(), 2), (1, "rank-1".to_owned(), 2)]
+    );
+    assert_eq!(u.stage_of(3), Some(Stage::Preparing));
+
+    // The operator's decisions move a recovery nowhere.
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 15,
+    });
+    u.take(Input::Commit { now_ns: 16 });
+    let _ = drain(&mut u);
+    assert_eq!(u.stage_of(3), Some(Stage::Preparing));
+
+    let second = restarts.pop().expect("two starts");
+    let first = restarts.pop().expect("two starts");
+    u.take(first.started(40, 20));
+    let (restarts, publications, others) = recovery_effects_of(drain(&mut u));
+    assert!(restarts.is_empty() && publications.is_empty());
+    assert!(others.contains(&Output::Adopt {
+        host: "rank-0".to_owned(),
+        group: "engine".to_owned(),
+        rank: 0,
+        launch: 40,
+        epoch: Some(2),
+    }));
+    assert_eq!(u.stage_of(3), Some(Stage::Preparing));
+
+    u.take(second.started(41, 30));
+    let (_, publications, others) = recovery_effects_of(drain(&mut u));
+    assert!(others.contains(&Output::EpochRecorded {
+        epoch: 2,
+        status: EpochStatus::Serving,
+        generation: None,
+        build: None,
+    }));
+    assert!(others.contains(&Output::Serve { epoch: 2 }));
+    assert_eq!(publications.len(), 2);
+    assert_eq!(u.stage_of(3), Some(Stage::Committed));
+    assert_eq!(u.epochs()[&2].status, EpochStatus::Serving);
+
+    let mut publications = publications.into_iter();
+    let published = publications.next().expect("two publications");
+    let refused = publications.next().expect("two publications");
+    u.take(published.published(40));
+    assert!(ended_snapshot(&drain(&mut u)).is_none());
+    u.take(refused.failed("no claim of the deployment".to_owned(), 50));
+    let snapshot = ended_snapshot(&drain(&mut u)).expect("the recovery ended");
+    assert_eq!(snapshot.stage, Stage::Committed);
+    assert!(snapshot.recovery && snapshot.failure.is_none());
+    assert_eq!(snapshot.publish_failed.len(), 1);
+    assert_eq!(u.refusals(), 0);
+    assert!(u.check().is_ok());
+}
+
+/// A replica whose engine does not start serves nothing and is the recovery's failure, while
+/// the replica that started serves the epoch; when no replica starts, the epoch is released and
+/// the recovery abandoned, publishing nothing.
+#[test]
+fn a_failed_start_is_the_recoverys_failure() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: recovery_spec(),
+        now_ns: 10,
+    });
+    let (mut restarts, _, _) = recovery_effects_of(drain(&mut u));
+    let second = restarts.pop().expect("two starts");
+    let first = restarts.pop().expect("two starts");
+    u.take(first.failed("no device is free".to_owned(), 20));
+    u.take(second.started(41, 30));
+    let (_, publications, _) = recovery_effects_of(drain(&mut u));
+    assert_eq!(publications.len(), 2);
+    for publication in publications {
+        u.take(publication.published(40));
+    }
+    let snapshot = ended_snapshot(&drain(&mut u)).expect("the recovery ended");
+    assert_eq!(snapshot.stage, Stage::Committed);
+    let failure = snapshot
+        .failure
+        .expect("the failed start is the recovery's failure");
+    assert_eq!(failure.kind, FailureKind::SpawnFailed);
+    assert!(
+        failure.reason.contains("no device is free"),
+        "{}",
+        failure.reason
+    );
+    assert_eq!(snapshot.unserved, vec![(0, "no device is free".to_owned())]);
+
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: recovery_spec(),
+        now_ns: 10,
+    });
+    let (restarts, _, _) = recovery_effects_of(drain(&mut u));
+    for restart in restarts {
+        u.take(restart.failed("the node refused".to_owned(), 20));
+    }
+    let (_, publications, others) = recovery_effects_of(drain(&mut u));
+    assert!(publications.is_empty());
+    assert!(others.contains(&Output::EpochRecorded {
+        epoch: 2,
+        status: EpochStatus::Released,
+        generation: None,
+        build: None,
+    }));
+    assert!(!others.contains(&Output::Serve { epoch: 2 }));
+    assert_eq!(
+        ended_of(&others).map(|(stage, _, unavailable)| (stage, unavailable)),
+        Some((Stage::Abandoned, false))
+    );
+    assert!(u.check().is_ok());
+}
+
+/// Once a program update committed, every parked standby installs the target's program, and a
+/// promoted standby executes the replica's serving program: each is an effect whose end the
+/// updater takes.
+#[test]
+fn standbys_take_programs_through_the_updater() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: UpdateSpec {
+            form: UpdateForm::Program {
+                standbys: vec![("rank-0".to_owned(), 8)],
+            },
+            ..gen_spec()
+        },
+        now_ns: 10,
+    });
+    let (mut programs, _) = programs_of(drain(&mut u));
+    u.take(programs.remove(0).swapped(20));
+    let (mut programs, _) = programs_of(drain(&mut u));
+    u.take(programs.remove(0).swapped(30));
+    let (mut programs, others) = programs_of(drain(&mut u));
+    assert_eq!(ended_of(&others), Some((Stage::Committed, None, false)));
+    assert_eq!(programs.len(), 1);
+    let standby = programs.remove(0);
+    assert_eq!(
+        (standby.launch(), standby.builds(), standby.restores()),
+        (8, false, false)
+    );
+    u.take(standby.failed("the standby is gone".to_owned(), 40));
+    assert!(drain(&mut u).is_empty());
+    assert_eq!(u.refusals(), 0);
+
+    u.take(Input::PromoteStandby {
+        host: "rank-0".to_owned(),
+        group: "engine".to_owned(),
+        rank: 0,
+        launch: 9,
+        program: true,
+    });
+    let (mut programs, others) = programs_of(drain(&mut u));
+    assert!(
+        others
+            .iter()
+            .any(|output| matches!(output, Output::Command(_)))
+    );
+    assert_eq!(programs.len(), 1);
+    let promoted = programs.remove(0);
+    assert_eq!(
+        (promoted.launch(), promoted.builds(), promoted.restores()),
+        (9, false, true)
+    );
+    u.take(promoted.swapped(50));
+    assert!(drain(&mut u).is_empty());
+    assert_eq!(u.refusals(), 0);
+    assert!(u.check().is_ok());
 }
