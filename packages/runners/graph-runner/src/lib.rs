@@ -134,7 +134,7 @@ pub fn plan_buckets(
                         requests: rows,
                         micros: 0,
                         capacity: 0,
-                        flags: Bucket::PROGRESS | Bucket::VERIFY,
+                        flags: Bucket::PROGRESS,
                         microbatches: 1,
                     });
                 }

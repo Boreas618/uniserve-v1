@@ -70,9 +70,6 @@ fn mode_flags(mode: crate::batch::StepMode) -> u8 {
     if mode.progress {
         flags |= Shape::PROGRESS;
     }
-    if mode.verifies {
-        flags |= Shape::VERIFY;
-    }
     if mode.join {
         flags |= Shape::JOIN;
     }
@@ -599,7 +596,7 @@ mod tests {
             requests: 2,
             micros: 0,
             capacity: 0,
-            flags: Shape::PROGRESS | Shape::VERIFY,
+            flags: Shape::PROGRESS,
             microbatches: 1,
         };
         assert_eq!(decisions.of("verify", 7).unwrap(), Decision::Replay(shape));

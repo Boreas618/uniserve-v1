@@ -601,7 +601,7 @@ mod tests {
             requests: tokens,
             micros,
             capacity: 0,
-            flags: Bucket::PROGRESS | Bucket::VERIFY,
+            flags: Bucket::PROGRESS,
             microbatches: 1,
         };
         let measured = Budget {
