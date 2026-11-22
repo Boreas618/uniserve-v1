@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
+use evoserve_core::updater as core;
 use proto::admin::{ManagedProcess, ProcessState};
 use proto::process::{self, Command, Exit, Report, Request, Spawn};
-use evoserve_core::updater as core;
 
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
