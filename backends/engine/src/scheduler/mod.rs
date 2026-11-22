@@ -85,6 +85,7 @@ use group::resolved;
 use kv::Kv;
 pub use package::Fault;
 pub(crate) use package::ISOLATION_KEY;
+pub use package::{Preparation, Prepared};
 use package::Schedule;
 pub(crate) use request::{Blocks, Request, RequestStatus};
 use schedule::Deferred;
@@ -566,11 +567,11 @@ impl Scheduler {
             Message::Drain(cause, deadline, shrink, reply) => {
                 self.drain(cause, deadline, shrink, reply);
             }
-            Message::SetSchedule(builtins, module, reply) => {
-                let switched = self
-                    .schedule
-                    .switch(builtins, module)
-                    .map_err(Error::Schedule);
+            Message::Prepare(reply) => {
+                let _ = reply.send(self.schedule.preparation());
+            }
+            Message::SetSchedule(prepared, reply) => {
+                let switched = self.schedule.switch(*prepared).map_err(Error::Schedule);
                 let _ = reply.send(switched);
             }
             Message::RollbackSchedule(reply) => {

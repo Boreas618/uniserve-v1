@@ -165,15 +165,12 @@ pub enum Message {
     /// with `true`, give device memory back by `Resize`. The reply is sent once no request
     /// remains.
     Drain(MigrationCause, Option<Instant>, bool, Sender<()>),
-    /// The schedule of a generation's modules serves from the next step: its built-in packages'
-    /// module (`.0`) and its deployment's module (`.1`, none for the built-in package alone);
-    /// the reply is the result of its registration, and the serving schedule is untouched on
-    /// failure.
-    SetSchedule(
-        registry::Module,
-        Option<registry::Module>,
-        Sender<Result<(), Error>>,
-    ),
+    /// What a schedule of this scheduler is instantiated over (`Preparation`): the reply,
+    /// which another thread instantiates a schedule with beside serving.
+    Prepare(Sender<super::package::Preparation>),
+    /// The schedule a `Prepare`'s reply instantiated serves from the next step, the serving one
+    /// kept; the reply is sent once it serves, and the serving schedule is untouched on failure.
+    SetSchedule(Box<super::package::Prepared>, Sender<Result<(), Error>>),
     /// Serve the schedule the last `SetSchedule` replaced.
     RollbackSchedule(Sender<Result<(), Error>>),
     /// Drop the schedule kept for rollback.

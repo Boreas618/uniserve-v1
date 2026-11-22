@@ -151,13 +151,8 @@ enum Completed {
     InstallProgram {
         front: usize,
         id: u64,
-        /// The program's packages, the built-in packages and the deployment's.
-        target: (proto::config::Package, Option<proto::config::Package>),
-        /// The program's modules, the built-in packages' and the deployment's, which every
-        /// scheduler's schedule switches to.
-        schedule: (registry::Module, Option<registry::Module>),
-        /// The same modules as the reply hands them to the siblings.
-        built: (crate::modules::Built, Option<crate::modules::Built>),
+        /// The program prepared beside serving: its packages, modules and instances.
+        program: Box<reports::ProgramReady>,
     },
     ProgramInstalled {
         front: usize,
@@ -166,6 +161,10 @@ enum Completed {
         built: (crate::modules::Built, Option<crate::modules::Built>),
         result: Result<()>,
     },
+    /// The program a swap replaced, prepared again beside serving, and kept for a swap back
+    /// ([`MainProcess::kept_program`]); `None` when it could not be prepared. The number is
+    /// [`MainProcess::changes`] as the swap left it: a later change makes the program stale.
+    ProgramKept(u64, Option<Box<reports::ProgramReady>>),
     Noop,
 }
 
@@ -196,6 +195,21 @@ impl HandlerPool {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         service::lock(&self.pool).clear();
         *service::lock(&self.admin) = None;
+    }
+
+    /// Serves the next calls with `hosts`, instances of a program's modules prepared beside
+    /// serving, in place of every cached instance: a host checked out before is dropped when it
+    /// returns ([`PooledHandler`]).
+    fn install(&self, hosts: Vec<handlers::HandlerHost>) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        *service::lock(&self.pool) = hosts;
+        *service::lock(&self.admin) = None;
+    }
+
+    /// The instances idle in the pool: how many calls ran at once lately, which a program
+    /// update prepares as many instances for.
+    fn idle(&self) -> usize {
+        service::lock(&self.pool).len()
     }
 
     fn build(
@@ -735,6 +749,13 @@ pub(crate) struct MainProcess {
     controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
     /// Engine-hosted wasm `Schedule::pick` replica router.
     router: Arc<std::sync::Mutex<router::Router>>,
+    /// The program the last program swap replaced, prepared again beside serving and kept so
+    /// that a swap back to it (an operator's undo, or the update's own restore) takes it at the
+    /// next step with nothing to build, compile or instantiate. Dropped by any other change.
+    kept_program: Option<Box<reports::ProgramReady>>,
+    /// The changes of what the engine executes so far, program swaps and generations' starts:
+    /// a program kept for a swap back is of the change it was kept at, and none after it.
+    changes: u64,
     /// Lazily loaded checkpoint tokenizer, chat template renderer, image processor, and output
     /// parser for `HandleBytes` / `FormatEvents` chat requests.
     chat: Option<Arc<chat::ChatEngine>>,
@@ -854,6 +875,8 @@ impl MainProcess {
             handlers: Arc::new(HandlerPool::new()),
             controller: Arc::new(std::sync::Mutex::new(None)),
             router: Arc::new(std::sync::Mutex::new(router::Router::default())),
+            kept_program: None,
+            changes: 0,
             chat: None,
             ending: None,
         })
@@ -1461,13 +1484,15 @@ impl MainProcess {
                 }
                 self.operated(front, id, result.map(|()| None));
             }
-            Completed::InstallProgram {
-                front,
-                id,
-                target,
-                schedule,
-                built,
-            } => self.install_program(front, id, target, schedule, built),
+            Completed::InstallProgram { front, id, program } => {
+                self.install_program(front, id, program);
+            }
+            // A program kept is the swapped one's alternative only while nothing changed since.
+            Completed::ProgramKept(changes, program) => {
+                if changes == self.changes {
+                    self.kept_program = program;
+                }
+            }
             Completed::ProgramInstalled {
                 front,
                 id,
@@ -1876,6 +1901,10 @@ impl MainProcess {
     /// of every scheduler. A generation of other graph options prepares every runner's shape
     /// under them, and the bounds they hold the engine to.
     fn prepare(&mut self, prepare: proto::process::Prepare) {
+        // A generation changes what the devices compute: a program kept for a swap back may no
+        // longer compute alike with what serves.
+        self.changes += 1;
+        self.kept_program = None;
         let generation = match lifecycle::prepare(self.lifecycle, &mut self.update, self.generation)
         {
             Ok(generation) => generation,
@@ -1914,11 +1943,18 @@ impl MainProcess {
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
         let control = self.completed.0.clone();
+        // A process of one device and no peer computes no collective: nothing it launches waits
+        // on another device, so a module loads into its context while it serves, and serving
+        // never stops for it.
+        let alone = peer_modules.is_none() && workers.len() == 1;
         // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
         // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
         // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
         // `Drain` and refuses to pause if the engine began draining or discarded the update.
         let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
+            if alone {
+                return service::logging::timed("load", job);
+            }
             let (reply, replied) = crossbeam_channel::bounded(1);
             control
                 .send(Completed::LoadModules {
@@ -2174,14 +2210,7 @@ impl MainProcess {
 
     /// Runs the step-boundary schedule swap for an [`proto::reload::Effect::Program`] update on
     /// the operations thread so it serializes cleanly with `Drain`, `Switch`, and `Flush`.
-    fn install_program(
-        &mut self,
-        front: usize,
-        id: u64,
-        target: (proto::config::Package, Option<proto::config::Package>),
-        schedule: (registry::Module, Option<registry::Module>),
-        built: (crate::modules::Built, Option<crate::modules::Built>),
-    ) {
+    fn install_program(&mut self, front: usize, id: u64, program: Box<reports::ProgramReady>) {
         if let Some(refusal) = self.lifecycle.boundary_refusal() {
             return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
         }
@@ -2199,11 +2228,28 @@ impl MainProcess {
         };
         let schedulers = engine.inboxes();
         let chat = self.chat_engine();
+        let router = Arc::clone(&self.router);
+        let handlers = Arc::clone(&self.handlers);
         let queued = std::time::Instant::now();
         self.serial(Box::new(move || {
             service::logging::phase("queued", queued);
-            let result = generation::swap_schedule(&schedulers, &schedule);
+            let reports::ProgramReady {
+                target,
+                schedule,
+                built,
+                instances,
+            } = *program;
+            let reports::Instances {
+                schedules,
+                router: routed,
+                handlers: hosts,
+            } = instances;
+            let result = generation::swap_schedule(&schedulers, schedules);
             if result.is_ok() {
+                // The requests that arrive from here on are routed and handled by the program's
+                // instances, prepared beside serving.
+                service::lock(&router).install(routed);
+                handlers.install(hosts);
                 chat.adopt_processor(
                     &crate::package::processor::Modules::of(&target.0, target.1.as_ref()),
                     schedule,
@@ -2235,15 +2281,16 @@ impl MainProcess {
         if let Err(error) = result {
             return self.operated(front, id, Err(error));
         }
-        self.options.builtins.clone_from(&builtins);
-        self.options.package.clone_from(&package);
+        let replaced = (
+            std::mem::replace(&mut self.options.builtins, builtins.clone()),
+            std::mem::replace(&mut self.options.package, package.clone()),
+        );
         self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
         crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
-        self.handlers.reset();
         *service::lock(&self.controller) = None;
-        service::lock(&self.router).clear();
         self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
+        self.keep_program(replaced);
     }
 
     /// `TuneControllers`: runs registered wasm `Controller` packages against `req.options`,

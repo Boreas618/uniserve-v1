@@ -1321,47 +1321,93 @@ fn update_bytes(
 /// readiness of this many buckets on every rank, then hands them to every rank as one job.
 const SWITCHED_TOGETHER: usize = 16;
 
-/// Replaces every scheduler's serving schedule at a single step boundary (`Effect::Program`),
-/// rolling back any scheduler that took the new schedule if another refuses it, and committing
-/// immediately once every scheduler accepted it.
+/// Every scheduler's schedule of `schedule`, a generation's modules (its built-in packages'
+/// module and its deployment's), instantiated beside serving over each scheduler's own records
+/// ([`crate::scheduler::Preparation`]), in the schedulers' order: what a switch hands the schedulers,
+/// so that taking it instantiates nothing on their threads ([`set_schedules`]).
+///
+/// # Errors
+///
+/// A scheduler that stopped, or a module whose `main` fails or registers what does not link.
+pub(crate) fn prepare_schedules(
+    schedulers: &[Sender<Message>],
+    schedule: &(registry::Module, Option<registry::Module>),
+) -> Result<Vec<crate::scheduler::Prepared>> {
+    let preparations = ask(schedulers, Message::Prepare)?;
+    service::fork_join(&preparations, |preparation| {
+        preparation.prepare(schedule.0.clone(), schedule.1.clone())
+    })
+    .into_iter()
+    .enumerate()
+    .map(|(index, prepared)| {
+        prepared.map_err(|fault| anyhow!("scheduler {index} refused the schedule: {fault}"))
+    })
+    .collect()
+}
+
+/// Hands every scheduler its schedule of `prepared` ([`prepare_schedules`]), which it serves
+/// from its next step, and returns each scheduler's reply in the schedulers' order.
+///
+/// # Errors
+///
+/// A scheduler that stopped.
+fn set_schedules(
+    schedulers: &[Sender<Message>],
+    prepared: Vec<crate::scheduler::Prepared>,
+) -> Result<Vec<std::result::Result<(), crate::scheduler::Error>>> {
+    let mut replies = Vec::with_capacity(schedulers.len());
+    for (index, (inbox, prepared)) in schedulers.iter().zip(prepared).enumerate() {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        inbox
+            .send(Message::SetSchedule(Box::new(prepared), reply))
+            .map_err(|_| stopped(index))?;
+        replies.push((index, replied));
+    }
+    replies
+        .into_iter()
+        .map(|(index, replied)| replied.recv().map_err(|_| stopped(index)))
+        .collect()
+}
+
+/// Replaces every scheduler's serving schedule with its schedule of `prepared`
+/// ([`prepare_schedules`]) at the scheduler's next step boundary (`Effect::Program`), rolling
+/// back any scheduler that took it if another refuses it, and committing at once once every
+/// scheduler took it.
+///
+/// No scheduler pauses: a scheduler takes its messages between two steps, so the schedule it
+/// forms a step with is one whole schedule, the one before or the one after, and the switch
+/// instantiates nothing on its thread. The schedulers of one process are independent of one
+/// another (each forms the batches of its own requests), so each switches at its own next step.
 ///
 /// # Errors
 ///
 /// Any scheduler that refused the schedule or closed its inbox.
 pub(crate) fn swap_schedule(
     schedulers: &[Sender<Message>],
-    schedule: &(registry::Module, Option<registry::Module>),
+    prepared: Vec<crate::scheduler::Prepared>,
 ) -> Result<()> {
     if schedulers.is_empty() {
         return Ok(());
     }
-    let pausing = std::time::Instant::now();
-    at_boundary(schedulers, || {
-        service::logging::phase("pause", pausing);
-        let replies = service::logging::timed("set", || {
-            ask(schedulers, |reply| {
-                Message::SetSchedule(schedule.0.clone(), schedule.1.clone(), reply)
-            })
-        })?;
-        let took: Vec<Sender<Message>> = schedulers
-            .iter()
-            .zip(&replies)
-            .filter(|(_, reply)| reply.is_ok())
-            .map(|(inbox, _)| inbox.clone())
-            .collect();
-        if let Err(failure) = every(replies, "the program's schedule") {
-            let back = ask(&took, Message::RollbackSchedule)
-                .and_then(|replies| every(replies, "the previous schedule"));
-            if let Err(error) = back {
-                tracing::error!(%error, "a scheduler did not restore its previous schedule");
-            }
-            return Err(failure);
+    let replies = service::logging::timed("swap", || set_schedules(schedulers, prepared))?;
+    let took: Vec<Sender<Message>> = schedulers
+        .iter()
+        .zip(&replies)
+        .filter(|(_, reply)| reply.is_ok())
+        .map(|(inbox, _)| inbox.clone())
+        .collect();
+    if let Err(failure) = every(replies, "the program's schedule") {
+        let back = ask(&took, Message::RollbackSchedule)
+            .and_then(|replies| every(replies, "the previous schedule"));
+        if let Err(error) = back {
+            tracing::error!(%error, "a scheduler did not restore its previous schedule");
         }
-        for inbox in schedulers {
-            let _ = inbox.send(Message::CommitSchedule);
-        }
-        Ok(())
-    })
+        return Err(failure);
+    }
+    for inbox in schedulers {
+        let _ = inbox.send(Message::CommitSchedule);
+    }
+    Ok(())
 }
 
 /// Switches every scheduler and every worker to generation `generation` (`Switch`), and returns
@@ -1424,35 +1470,36 @@ pub(crate) fn switch(
         .map(|()| None);
     }
     let kept = served.schedule();
-    let set = at_boundary(schedulers, || {
-        let replies = ask(schedulers, |reply| {
-            Message::SetSchedule(schedule.0.clone(), schedule.1.clone(), reply)
-        })?;
-        let took: Vec<Sender<Message>> = schedulers
-            .iter()
-            .zip(&replies)
-            .filter(|(_, reply)| reply.is_ok())
-            .map(|(inbox, _)| inbox.clone())
-            .collect();
+    // The schedules are instantiated beside serving; the boundary only hands them over.
+    let set = prepare_schedules(schedulers, schedule).and_then(|prepared| {
+        at_boundary(schedulers, || {
+            let replies = set_schedules(schedulers, prepared)?;
+            let took: Vec<Sender<Message>> = schedulers
+                .iter()
+                .zip(&replies)
+                .filter(|(_, reply)| reply.is_ok())
+                .map(|(inbox, _)| inbox.clone())
+                .collect();
 
-        // A scheduler that refuses the schedule, or that stopped before it took the trial's
-        // numerics, serves its own, and so do the others.
-        let taken =
-            every(replies, "the generation's schedule").and_then(|()| renumber(schedulers, trial));
-        if let Err(failure) = taken {
-            let back = renumber(schedulers, kept_numerics).and_then(|()| {
-                ask(&took, Message::RollbackSchedule)
-                    .and_then(|replies| every(replies, "the previous schedule"))
-            });
-            if let Err(error) = back {
-                tracing::error!(%error, generation, "a scheduler did not serve its schedule again");
+            // A scheduler that refuses the schedule, or that stopped before it took the trial's
+            // numerics, serves its own, and so do the others.
+            let taken =
+                every(replies, "the generation's schedule").and_then(|()| renumber(schedulers, trial));
+            if let Err(failure) = taken {
+                let back = renumber(schedulers, kept_numerics).and_then(|()| {
+                    ask(&took, Message::RollbackSchedule)
+                        .and_then(|replies| every(replies, "the previous schedule"))
+                });
+                if let Err(error) = back {
+                    tracing::error!(%error, generation, "a scheduler did not serve its schedule again");
+                }
+                return Err(failure);
             }
-            return Err(failure);
-        }
 
-        served.set_schedule(generation);
-        served.set_kernels(generation);
-        Ok(())
+            served.set_schedule(generation);
+            served.set_kernels(generation);
+            Ok(())
+        })
     });
     if let Err(failure) = set {
         // The prepared generation is given back on every rank, which none switched to.
@@ -1538,10 +1585,16 @@ fn switch_whole(
         return Err(failure.context(format!("switching to generation {generation}")));
     }
 
+    // The schedules are instantiated beside serving; the boundary only hands them over.
+    let prepared = match prepare_schedules(schedulers, schedule) {
+        Ok(prepared) => prepared,
+        Err(failure) => {
+            give_back();
+            return Err(failure.context(format!("switching to generation {generation}")));
+        }
+    };
     let switched = at_boundary(schedulers, || {
-        let replies = ask(schedulers, |reply| {
-            Message::SetSchedule(schedule.0.clone(), schedule.1.clone(), reply)
-        })?;
+        let replies = set_schedules(schedulers, prepared)?;
         let took: Vec<Sender<Message>> = schedulers
             .iter()
             .zip(&replies)

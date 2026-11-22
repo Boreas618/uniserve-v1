@@ -540,6 +540,9 @@ impl MainProcess {
             return self.operated(front, id, Err(starting()));
         };
         let binding = Arc::clone(&engine.binding);
+        let schedulers = engine.inboxes();
+        let router = Arc::clone(&self.router);
+        let pooled = self.handlers.idle();
         let chat = self.chat_engine();
         let serving = (self.options.builtins.clone(), self.options.package.clone());
         let target = (
@@ -558,6 +561,14 @@ impl MainProcess {
             req.built_builtins.map(crate::modules::Built::from),
             req.built.map(crate::modules::Built::from),
         );
+
+        // The program a swap replaced, kept ready since: it swaps at the next step, nothing
+        // built, compared or instantiated. Any other program drops it.
+        if let Some(kept) = self.kept_program.take() {
+            if kept.target == target {
+                return self.install_program(front, id, kept);
+            }
+        }
 
         self.work(Box::new(move || {
             let prepared = (|| -> Result<Program> {
@@ -594,17 +605,19 @@ impl MainProcess {
                     return Ok(Program::Generation(built));
                 }
 
-                // The target's host programs are validated before any serving state changes.
+                // The target's host programs are instantiated, and so validated, before any
+                // serving state changes: every scheduler's schedule, the router's registry and
+                // the handlers the next calls take.
                 let checking = std::time::Instant::now();
-                crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
-                    .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
-                super::handlers::HandlerHost::new(
-                    &builtins,
-                    module.as_ref(),
-                    "/",
-                    super::handlers::HandlerContext::default(),
-                )
-                .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))?;
+                if schedulers.is_empty() {
+                    crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
+                        .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
+                }
+                let instances = Instances::prepare(
+                    (&schedulers, &router, pooled),
+                    (&target.0, target.1.as_ref()),
+                    (&builtins, module.as_ref()),
+                )?;
                 chat.check_processor(&builtins, module.as_ref())
                     .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
                 service::logging::phase("check", checking);
@@ -615,16 +628,15 @@ impl MainProcess {
                         built: Box::new(built.clone()),
                     })
                 })?;
-                Ok(Program::Swap((builtins, module), built))
+                Ok(Program::Swap(Box::new(ProgramReady {
+                    target: target.clone(),
+                    schedule: (builtins, module),
+                    built,
+                    instances,
+                })))
             })();
             match prepared {
-                Ok(Program::Swap(schedule, built)) => Completed::InstallProgram {
-                    front,
-                    id,
-                    target,
-                    schedule,
-                    built,
-                },
+                Ok(Program::Swap(program)) => Completed::InstallProgram { front, id, program },
                 Ok(Program::Generation(built)) => Completed::Operated {
                     front,
                     id,
@@ -874,14 +886,129 @@ pub(super) fn lowered_shares(
 }
 
 /// What a program's modules take, as `MainProcess::apply_program` classifies them: a swap at the
-/// next step boundary of the schedule's modules, or a generation; either with the modules built,
-/// as the reply hands them to the siblings.
+/// next step boundary of the program prepared beside serving, or a generation with the modules
+/// built, as the reply hands them to the siblings.
 enum Program {
-    Swap(
-        (registry::Module, Option<registry::Module>),
-        (crate::modules::Built, Option<crate::modules::Built>),
-    ),
+    Swap(Box<ProgramReady>),
     Generation((crate::modules::Built, Option<crate::modules::Built>)),
+}
+
+/// A program ready to swap to at the next step: its packages, its modules, the same modules as
+/// the reply hands them to the siblings, and its host programs instantiated beside serving.
+pub(super) struct ProgramReady {
+    /// The program's packages, the built-in packages and the deployment's.
+    pub(super) target: (proto::config::Package, Option<proto::config::Package>),
+    /// The program's modules, the built-in packages' and the deployment's.
+    pub(super) schedule: (registry::Module, Option<registry::Module>),
+    pub(super) built: (crate::modules::Built, Option<crate::modules::Built>),
+    pub(super) instances: Instances,
+}
+
+/// A program's host programs instantiated beside serving, which a swap hands over instead of
+/// instantiating on a serving path: every scheduler's schedule over its own records, the
+/// router's registry, and the handler instances the next calls take.
+pub(super) struct Instances {
+    pub(super) schedules: Vec<crate::scheduler::Prepared>,
+    pub(super) router: super::router::Served,
+    pub(super) handlers: Vec<super::handlers::HandlerHost>,
+}
+
+impl Instances {
+    /// The instances of the program of `packages`, whose modules are `modules`: one schedule
+    /// for each of `schedulers` over its own records, the router's registry over the host of
+    /// `router`, and `handlers` handler instances (at least one).
+    ///
+    /// # Errors
+    ///
+    /// A scheduler that stopped, or a module whose `main` fails or registers what does not link.
+    pub(super) fn prepare(
+        (schedulers, router, handlers): (
+            &[crossbeam_channel::Sender<crate::scheduler::Message>],
+            &std::sync::Mutex<super::router::Router>,
+            usize,
+        ),
+        packages: (&proto::config::Package, Option<&proto::config::Package>),
+        modules: (&registry::Module, Option<&registry::Module>),
+    ) -> Result<Self> {
+        let schedule = (modules.0.clone(), modules.1.cloned());
+        let schedules = generation::prepare_schedules(schedulers, &schedule)
+            .map_err(|error| anyhow::anyhow!("the program's schedule: {error:#}"))?;
+        let host = service::lock(router).preparation();
+        let router = super::router::Served::prepare(
+            host,
+            (packages.0.clone(), packages.1.cloned()),
+            modules,
+        )
+        .map_err(|error| anyhow::anyhow!("the program's router: {error}"))?;
+        let handlers = (0..handlers.max(1))
+            .map(|_| {
+                super::handlers::HandlerHost::new(
+                    modules.0,
+                    modules.1,
+                    "/",
+                    super::handlers::HandlerContext::default(),
+                )
+                .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            schedules,
+            router,
+            handlers,
+        })
+    }
+}
+
+impl MainProcess {
+    /// Prepares `replaced`, the program a swap just replaced, again beside serving, and keeps it
+    /// once ready ([`MainProcess::kept_program`]): a swap back to it then takes it at the next
+    /// step. Its modules are this process's already, so nothing builds or compiles; its
+    /// instances are new, as a swap to it would instantiate them.
+    pub(super) fn keep_program(
+        &mut self,
+        replaced: (proto::config::Package, Option<proto::config::Package>),
+    ) {
+        self.changes += 1;
+        let changes = self.changes;
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let schedulers = engine.inboxes();
+        let router = Arc::clone(&self.router);
+        let pooled = self.handlers.idle();
+        self.work(Box::new(move || {
+            let kept = (|| -> Result<ProgramReady> {
+                let builtins = crate::modules::module(&replaced.0)?;
+                let module = replaced
+                    .1
+                    .as_ref()
+                    .map(crate::modules::module)
+                    .transpose()?;
+                let built = (
+                    crate::modules::Built::of(&builtins),
+                    module.as_ref().map(crate::modules::Built::of),
+                );
+                let instances = Instances::prepare(
+                    (&schedulers, &router, pooled),
+                    (&replaced.0, replaced.1.as_ref()),
+                    (&builtins, module.as_ref()),
+                )?;
+                Ok(ProgramReady {
+                    target: replaced,
+                    schedule: (builtins, module),
+                    built,
+                    instances,
+                })
+            })();
+            match kept {
+                Ok(kept) => Completed::ProgramKept(changes, Some(Box::new(kept))),
+                Err(error) => {
+                    tracing::warn!("the replaced program is not kept for a swap back: {error:#}");
+                    Completed::ProgramKept(changes, None)
+                }
+            }
+        }));
+    }
 }
 
 /// The reply to `ApplyProgram`: whether the program `swapped`, and the modules it was of, the

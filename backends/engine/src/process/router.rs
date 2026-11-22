@@ -78,7 +78,7 @@ struct Inputs {
 }
 
 #[derive(Clone, Default)]
-struct Host {
+pub(super) struct Host {
     inputs: Arc<Mutex<Inputs>>,
 }
 
@@ -230,10 +230,46 @@ impl registry::InterfaceBackend for RouteSeries {
     }
 }
 
-struct Served {
+/// The registry a router routes with, of one generation's modules.
+pub(super) struct Served {
     /// The built-in packages and the deployment's package the registry's modules are built from.
     packages: (Package, Option<Package>),
     registry: Registry,
+}
+
+impl Served {
+    /// The registry of `built`, the built-in packages' module of `packages.0`, and `module`, the
+    /// module of `packages.1`, over `host`, instantiated with their `main`s run: what a router
+    /// routes with, which a program update prepares beside serving ([`Router::preparation`],
+    /// [`Router::install`]).
+    ///
+    /// # Errors
+    ///
+    /// A module whose `main` fails or registers what does not link.
+    pub(super) fn prepare(
+        host: Host,
+        packages: (Package, Option<Package>),
+        (built, module): (&Module, Option<&Module>),
+    ) -> Result<Self, String> {
+        let mut objects = registry::Objects::new();
+        objects.register_service::<dyn evoserve::objects::QueueObject>(
+            Box::new(host.clone()),
+            registry::Access::Read,
+        );
+        objects.register_service::<dyn evoserve::objects::RequestStoreObject>(
+            Box::new(host.clone()),
+            registry::Access::Read,
+        );
+        objects.register_service::<dyn evoserve::objects::ClockObject>(
+            Box::new(host),
+            registry::Access::Read,
+        );
+        objects.register_backend_service(RouteStats, registry::Access::Write);
+        objects.register_backend(RouteSeries);
+        let registry = Registry::with_builtins(built, module, objects, Fuel::DAEMON)
+            .map_err(|err| err.to_string())?;
+        Ok(Self { packages, registry })
+    }
 }
 
 /// Engine-hosted replica router running the deployment's `Schedule::pick` over serving slots.
@@ -249,6 +285,18 @@ impl Router {
     /// (called on generation `Switch` / `Rollback`). Keeps approximate prefix records intact.
     pub(super) fn clear(&mut self) {
         self.served = None;
+    }
+
+    /// What a registry of this router is instantiated over: its host, which a program update
+    /// prepares the router's next registry with beside serving ([`Served::prepare`]).
+    pub(super) fn preparation(&self) -> Host {
+        self.host.clone()
+    }
+
+    /// Routes with `served` from the next request on, prepared beside serving
+    /// ([`Served::prepare`]).
+    pub(super) fn install(&mut self, served: Served) {
+        self.served = Some(served);
     }
 
     /// Ensures the registry of the serving generation's built-in packages `builtins` and
@@ -269,24 +317,7 @@ impl Router {
                 Some(pkg) => Some(crate::package::module(pkg).map_err(|err| err.to_string())?),
             };
             let host = self.host.clone();
-            let mut objects = registry::Objects::new();
-            objects.register_service::<dyn evoserve::objects::QueueObject>(
-                Box::new(host.clone()),
-                registry::Access::Read,
-            );
-            objects.register_service::<dyn evoserve::objects::RequestStoreObject>(
-                Box::new(host.clone()),
-                registry::Access::Read,
-            );
-            objects.register_service::<dyn evoserve::objects::ClockObject>(
-                Box::new(host),
-                registry::Access::Read,
-            );
-            objects.register_backend_service(RouteStats, registry::Access::Write);
-            objects.register_backend(RouteSeries);
-            let registry = Registry::with_builtins(&built, module.as_ref(), objects, Fuel::DAEMON)
-                .map_err(|err| err.to_string())?;
-            self.served = Some(Served { packages, registry });
+            self.served = Some(Served::prepare(host, packages, (&built, module.as_ref()))?);
         }
         self.served
             .as_mut()
