@@ -124,6 +124,11 @@ def cycles(kind: str, count: int) -> list[list[str]]:
     """`count` cycles of `kind`, each a `command` change run after the one
     before it ended.
     """  # noqa: D205
+    return sequence([kind] * count)
+
+
+def command_of(kind: str) -> list[str]:
+    """The command of one cycle of `kind`."""
     command = [
         "python3",
         "tools/cases/updates/cycle.py",
@@ -141,18 +146,34 @@ def cycles(kind: str, count: int) -> list[list[str]]:
             "--back",
             f"{WORK}/packages/base",
         ]
+    elif kind in ("unchanged", "edit"):
+        # The package the deployment serves: applied as it is, or edited in
+        # place and restored.
+        command += ["--to", f"{WORK}/packages/base"]
     else:
         command += ["--to", f"{WORK}/packages/kernel"]
+    return command
 
+
+def sequence(kinds: list[str]) -> list[list[str]]:
+    """One cycle of each of `kinds` in order, each a `command` change run
+    `SETTLE_S` after the one before it ended, named by its kind and its
+    number among the cycles of that kind.
+    """  # noqa: D205
     changes = []
-    for index in range(1, count + 1):
+    counts: dict[str, int] = {}
+    previous = None
+    for kind in kinds:
+        counts[kind] = counts.get(kind, 0) + 1
+        name = f"{kind}-{counts[kind]:02d}"
         timing = (
             [f"at_s = {FIRST_AT_S}"]
-            if index == 1
-            else [f'after = "{kind}-{index - 1:02d}"', f"delay_s = {SETTLE_S}"]
+            if previous is None
+            else [f'after = "{previous}"', f"delay_s = {SETTLE_S}"]
         )
-        stated = [f'name = "{kind}-{index:02d}"', *timing]
-        stated.append(f"command = {toml(command)}")
+        previous = name
+        stated = [f'name = "{name}"', *timing]
+        stated.append(f"command = {toml(command_of(kind))}")
         if kind == "kernel":
             # Requests that meet the trial may have run on the kernel package.
             stated.append('trial_configuration = "kernel"')
@@ -174,6 +195,27 @@ def main() -> None:
         *point("scheduler-run", "base", FIRST_AT_S, cycles("scheduler", 20)),
         *point("kernel-slice", "base", FIRST_AT_S, cycles("kernel", 2)),
         *point("kernel-run", "base", FIRST_AT_S, cycles("kernel", 20)),
+        # The operator's latency of every update kind on one deployment:
+        # applying the serving package unchanged, switching to a program
+        # built before and back, editing one file of the serving package and
+        # restoring it, and a kernel generation rolled back.
+        *point(
+            "latency-slice",
+            "base",
+            FIRST_AT_S,
+            sequence(["unchanged", "scheduler", "edit", "kernel"]),
+        ),
+        *point(
+            "latency-run",
+            "base",
+            FIRST_AT_S,
+            sequence(
+                ["unchanged"] * 5
+                + ["scheduler"] * 6
+                + ["edit"] * 5
+                + ["kernel"] * 3
+            ),
+        ),
     ]
     (HERE / "profiles.toml").write_text("\n".join(lines))
 

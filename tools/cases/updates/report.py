@@ -248,6 +248,7 @@ def measure_cycles(
                     client_gap(arrivals, *command) if command else None
                 ),
             }
+        row["kind"] = cycle.get("kind", "unknown")
         rows.append(row)
     return rows
 
@@ -277,6 +278,35 @@ def steady_gaps(
         "p50": percentile(gaps, 0.5),
         "p99": percentile(gaps, 0.99),
         "p999": percentile(gaps, 0.999),
+        "max": max(gaps) if gaps else None,
+    }
+
+
+def stream_gaps(
+    records: list[dict[str, Any]], offset: float, cycles: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The distribution of the gaps between one stream's consecutive tokens
+    outside every cycle: the step time as a client sees it.
+    """  # noqa: D205
+    spans = [cycle_span(cycle) for cycle in cycles if cycle.get("issued")]
+    gaps = []
+    for record in records:
+        times = [
+            int((time + offset) * 1e9)
+            for time in record.get("token_times") or []
+            if time is not None
+        ]
+        for low, high in zip(times, times[1:]):
+            if all(
+                high < start - STEADY_MARGIN_NS or low > end + STEADY_MARGIN_NS
+                for start, end in spans
+            ):
+                gaps.append((high - low) / 1e6)
+    return {
+        "n": len(gaps),
+        "p50": percentile(gaps, 0.5),
+        "p90": percentile(gaps, 0.9),
+        "p99": percentile(gaps, 0.99),
         "max": max(gaps) if gaps else None,
     }
 
@@ -323,8 +353,10 @@ def loss_checks(
     # its life meets a kernel cycle from its switch's start to its rollback's
     # end.
     trials = []
-    if kind == "kernel":
+    if "kernel" in kind:
         for cycle in cycles:
+            if cycle.get("kind") != "kernel":
+                continue
             switch = window_of(cycle, "switch")
             rollback = window_of(cycle, "rollback")
             if switch:
@@ -437,21 +469,31 @@ def markdown(result: dict[str, Any]) -> str:
         f"`tools/cases/updates/protocol.md`. {result['cycles_measured']} "
         f"cycles; harness validation {validation}.",
         "",
-        "| Side | Metric | n | Median | p90 | Max |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| Kind | Side | Metric | n | Median | p90 | Max |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for side in SIDES:
-        for metric in METRICS:
-            stats = result["summary"][side][metric]
-            lines.append(
-                f"| {side} | {metric} | {stats['n']} | "
-                f"{cell(stats['median'])} | {cell(stats['p90'])} | "
-                f"{cell(stats['max'])} |"
-            )
+    for kind, sides in result["summary"].items():
+        for side in SIDES:
+            for metric in METRICS:
+                stats = sides[side][metric]
+                if not stats["n"]:
+                    continue
+                lines.append(
+                    f"| {kind} | {side} | {metric} | {stats['n']} | "
+                    f"{cell(stats['median'])} | {cell(stats['p90'])} | "
+                    f"{cell(stats['max'])} |"
+                )
 
-    steady = result["steady_state_client_gap_ms"]
+    stream = result["steady_state_stream_gap_ms"]
     lines += [
         "",
+        "Gaps between one stream's consecutive tokens outside every cycle "
+        f"(ms): p50 {cell(stream['p50'])}, p90 {cell(stream['p90'])}, "
+        f"p99 {cell(stream['p99'])}, max {cell(stream['max'])} "
+        f"(n {stream['n']}).",
+    ]
+    steady = result["steady_state_client_gap_ms"]
+    lines += [
         "Gaps between consecutive token arrivals outside every cycle (ms): "
         f"p50 {cell(steady['p50'])}, p99 {cell(steady['p99'])}, "
         f"p99.9 {cell(steady['p999'])}, max {cell(steady['max'])} "
@@ -512,8 +554,8 @@ def main() -> None:
     records = read_jsonl(bundle / "requests.jsonl")
     offset = float(timeline["clock_offset"])
     cycles = cycles_of(timeline)
-    kind = next(
-        (cycle["kind"] for cycle in cycles if cycle.get("kind")), "unknown"
+    kind = "+".join(
+        dict.fromkeys(cycle["kind"] for cycle in cycles if cycle.get("kind"))
     )
 
     arrivals = sorted(
@@ -523,14 +565,22 @@ def main() -> None:
         if time is not None
     )
     rows = measure_cycles(cycles, arrivals)
+    kinds = list(dict.fromkeys(row["kind"] for row in rows))
     summaries = {
-        side: {
-            metric: summary(
-                [row[side][metric] if row.get(side) else None for row in rows]
-            )
-            for metric in METRICS
+        each: {
+            side: {
+                metric: summary(
+                    [
+                        row[side][metric] if row.get(side) else None
+                        for row in rows
+                        if row["kind"] == each
+                    ]
+                )
+                for metric in METRICS
+            }
+            for side in SIDES
         }
-        for side in SIDES
+        for each in kinds
     }
     controls = {"base": read_jsonl(args.control_base / "requests.jsonl")}
     if args.control_kernel:
@@ -542,13 +592,16 @@ def main() -> None:
         "kind": kind,
         "harness_valid": bool(harness.get("validation", {}).get("valid")),
         "cycles_measured": len(rows),
+        # An unchanged cycle has no rollback.
         "every_window_measured": all(
             row[side] and row[side]["client_gap_ms"] is not None
             for row in rows
             for side in SIDES
+            if not (row["kind"] == "unchanged" and side == "rollback")
         ),
         "summary": summaries,
         "steady_state_client_gap_ms": steady_gaps(arrivals, cycles),
+        "steady_state_stream_gap_ms": stream_gaps(records, offset, cycles),
         "loss": loss_checks(records, offset, cycles, kind, controls),
         "control_consistency": control_consistency(controls["base"]),
         "cycles": rows,

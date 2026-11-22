@@ -212,6 +212,59 @@ def converge(evoserve: str, package: str) -> dict[str, Any]:
     return result
 
 
+def unchanged_cycle(evoserve: str, package: str) -> dict[str, Any]:
+    """The unchanged cycle: `evoserve serve` of the package the deployment
+    serves, byte for byte; the command ends with the current revision's
+    record and no change, so its whole life is the daemon reading and
+    comparing the package.
+    """  # noqa: D205
+    command = Command(evoserve, package)
+    code, ended = command.wait()
+    result: dict[str, Any] = {
+        "switch": {**command.record(), "code": code, "ended": ended}
+    }
+    result["switch"]["window"] = [command.spawned, ended]
+    result["as_stated"] = code == 0
+    return result
+
+
+def place(path: Path, text: str) -> None:
+    """Writes `text` at `path` through a rename, as an editor saves a file."""
+    staged = path.with_name(f".{path.name}.staged")
+    staged.write_text(text)
+    staged.replace(path)
+
+
+def edit_cycle(evoserve: str, package: str, hold_s: float) -> dict[str, Any]:
+    """The edit cycle: one file of the serving package edited in place (its
+    `main` registers `priority` instead of `arrival`, with a comment that
+    makes the source new to every cache) and applied, `hold_s` seconds of
+    serving, then the file restored and applied again (the rollback, whose
+    source the deployment served before).
+    """  # noqa: D205
+    main = Path(package) / "src" / "main.rs"
+    original = main.read_text()
+    edited = (
+        original.replace("arrival::register()", "priority::register()")
+        + f"// edit {time.time_ns()}\n"
+    )
+    place(main, edited)
+    try:
+        switch = converge(evoserve, package)
+        if switch["as_stated"]:
+            time.sleep(hold_s)
+    finally:
+        # The package's directory holds its original source whatever happens.
+        place(main, original)
+    result: dict[str, Any] = {"switch": switch}
+    if not switch["as_stated"]:
+        result["as_stated"] = False
+        return result
+    result["rollback"] = converge(evoserve, package)
+    result["as_stated"] = result["rollback"]["as_stated"]
+    return result
+
+
 def kernel_cycle(evoserve: str, to: str, hold_s: float) -> dict[str, Any]:
     """The kernel cycle: switch to `to`, hold on trial, roll back by SIGINT."""
     command = Command(evoserve, to)
@@ -272,7 +325,9 @@ def scheduler_cycle(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--kind", choices=("scheduler", "kernel"), required=True
+        "--kind",
+        choices=("scheduler", "kernel", "unchanged", "edit"),
+        required=True,
     )
     parser.add_argument("--evoserve", required=True)
     parser.add_argument("--to", required=True)
@@ -286,6 +341,10 @@ def main() -> int:
     issued = time.time_ns()
     if args.kind == "scheduler":
         result = scheduler_cycle(evoserve, args.to, args.back, args.hold_s)
+    elif args.kind == "unchanged":
+        result = unchanged_cycle(evoserve, args.to)
+    elif args.kind == "edit":
+        result = edit_cycle(evoserve, args.to, args.hold_s)
     else:
         result = kernel_cycle(evoserve, args.to, args.hold_s)
     result.update({"kind": args.kind, "issued": issued})
