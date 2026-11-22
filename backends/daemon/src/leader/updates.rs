@@ -785,6 +785,9 @@ impl Leader {
                     updater.done(ended.input());
                 });
             }
+            // The form is read before the phase: an update that ends between the two reads is
+            // then still taken as the program update it was.
+            let swaps = self.updates.swaps_program(number);
             match self.updates.phase_of(number) {
                 Some(Phase::Committed) => return Ok(Convergence::Program),
                 Some(Phase::RolledBack | Phase::Abandoned) | None => {
@@ -801,7 +804,7 @@ impl Leader {
                 }
                 Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
             }
-            if !self.updates.swaps_program(number) {
+            if !swaps {
                 // The first replica's engine found the modules computing otherwise on the
                 // devices: the update goes on as a generation's, which its followers follow.
                 let report = self
