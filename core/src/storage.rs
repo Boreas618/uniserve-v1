@@ -2992,6 +2992,99 @@ impl Request {
         Ok(decoded)
     }
 
+    fn decode_lend(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<DecodedRequest, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(decoded) => spec_u64_to_le_bytes(id.0) + seq![7u8] + old(reader).rem()
+                    =~= decoded.spec_encode(id) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![7u8];
+        let ghost r0 = reader.rem();
+        let owner = OwnerId(reader.long()?);
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u64_to_le_bytes(owner.0);
+        proof {
+            lemma_seq_step(b0, spec_u64_to_le_bytes(owner.0), r1, r0);
+        }
+        let lease = reader.long()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_u64_to_le_bytes(lease);
+        proof {
+            lemma_seq_step(b1, spec_u64_to_le_bytes(lease), r2, r1);
+        }
+        let after = reader.stamps()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + spec_encode_stamps(after@);
+        let decoded = DecodedRequest::Ready(Self::Lend { owner, lease, after });
+        proof {
+            lemma_seq_step(b2, spec_encode_stamps(after@), r3, r2);
+            assert(b0 + r0 == b3 + r3);
+            assert(decoded.spec_encode(id) == spec_u64_to_le_bytes(id.0) + b3);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b3, r3, b3 + r3);
+        }
+        Ok(decoded)
+    }
+
+    fn decode_save(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<DecodedRequest, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(decoded) => spec_u64_to_le_bytes(id.0) + seq![12u8] + old(reader).rem()
+                    =~= decoded.spec_encode(id) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![12u8];
+        let ghost r0 = reader.rem();
+        let owner = OwnerId(reader.long()?);
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u64_to_le_bytes(owner.0);
+        proof {
+            lemma_seq_step(b0, spec_u64_to_le_bytes(owner.0), r1, r0);
+        }
+        let key = reader.key()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + key.0@;
+        proof {
+            lemma_seq_step(b1, key.0@, r2, r1);
+        }
+        let units = reader.word()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + spec_u32_to_le_bytes(units);
+        let decoded = DecodedRequest::Ready(Self::Save { owner, key, units });
+        proof {
+            lemma_seq_step(b2, spec_u32_to_le_bytes(units), r3, r2);
+            assert(b0 + r0 == b3 + r3);
+            assert(decoded.spec_encode(id) == spec_u64_to_le_bytes(id.0) + b3);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b3, r3, b3 + r3);
+        }
+        Ok(decoded)
+    }
+
+    /// Decodes request variants 7 through 13 after the record's identity and tag.
+    ///
+    /// Every variant of three or more fields is decoded by its own function whose proof chains
+    /// [`lemma_seq_step`] over the fields read so far. Proving such a variant's re-encoding inline
+    /// leaves the solver to rediscover the concatenation's associativity through extensional
+    /// sequence reasoning, and with several such variants sharing one query that search grows
+    /// large enough for its cost to vary with the queries the solver ran before it.
     fn decode_tag_b(
         Ghost(id): Ghost<RequestId>,
         tag: u8,
@@ -3010,11 +3103,7 @@ impl Request {
             },
     {
         match tag {
-            7 => Ok(DecodedRequest::Ready(Self::Lend {
-                owner: OwnerId(reader.long()?),
-                lease: reader.long()?,
-                after: reader.stamps()?,
-            })),
+            7 => Self::decode_lend(Ghost(id), reader),
             8 => Ok(DecodedRequest::Ready(Self::Evict {
                 keys: reader.keys()?,
             })),
@@ -3024,11 +3113,7 @@ impl Request {
             })),
             10 => Self::decode_load(Ghost(id), reader),
             11 => Self::decode_store(Ghost(id), reader),
-            12 => Ok(DecodedRequest::Ready(Self::Save {
-                owner: OwnerId(reader.long()?),
-                key: reader.key()?,
-                units: reader.word()?,
-            })),
+            12 => Self::decode_save(Ghost(id), reader),
             _ => Ok(DecodedRequest::Ready(Self::Restore {
                 owner: OwnerId(reader.long()?),
                 key: reader.key()?,
