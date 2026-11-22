@@ -24,6 +24,7 @@ mod service;
 
 pub(crate) use service::Spoken;
 mod supervisor;
+pub use supervisor::Reaped;
 
 pub(crate) use service::ServiceHandoff;
 

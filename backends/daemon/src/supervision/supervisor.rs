@@ -166,9 +166,9 @@ struct Key {
 }
 
 impl Key {
-    /// The exit of the process of this key on `host`, which ended as `status` states, having
-    /// stated `reason` of its end, with the asker of its launch.
-    fn exit(self, host: &str, status: String, reason: String) -> (Asker, Exit) {
+    /// The evidence of the end of the process of this key on `host`, which this daemon reaped
+    /// with `status`, having stated `reason` of its end, with the asker of its launch.
+    fn reaped(self, host: &str, status: ExitStatus, reason: String) -> (Asker, Reaped) {
         let Self {
             asker,
             group,
@@ -176,17 +176,69 @@ impl Key {
             generation,
             ..
         } = self;
-        (
-            asker,
-            Exit {
-                host: host.to_owned(),
-                group,
-                rank,
-                generation,
-                status,
-                reason,
-            },
-        )
+        let exit = Exit {
+            host: host.to_owned(),
+            group,
+            rank,
+            generation,
+            status: status.to_string(),
+            reason,
+        };
+        (asker, Reaped { exit })
+    }
+}
+
+// NAME-PENDING: Reaped
+/// The evidence that a supervised process ended: its exit status, as the daemon that supervises
+/// it read it from `waitid` when it reaped it, with the process's launch and the reason the
+/// process stated. Only the supervisor makes one ([`Supervisor::exits`]); a member daemon's
+/// report of the one it made is carried to the leader as it made it ([`Reaped::relayed`]). It
+/// is the one input that ends a process for the updater: no timeout, closed connection or stop
+/// that failed makes one.
+///
+/// Nothing outside the supervisor can make one: its field is private and it has no public
+/// constructor.
+///
+/// ```compile_fail,E0451
+/// let exit = proto::process::Exit::default();
+/// let _forged = daemon::supervision::Reaped { exit };
+/// ```
+///
+/// What is made of one is read through [`Reaped::exit`]:
+///
+/// ```
+/// fn launch(reaped: &daemon::supervision::Reaped) -> u64 {
+///     reaped.exit().generation
+/// }
+/// # let _ = launch;
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaped {
+    exit: Exit,
+}
+
+impl Reaped {
+    /// The exit report: the process's node, group, rank and launch generation, its exit status
+    /// and the reason it stated.
+    pub fn exit(&self) -> &Exit {
+        &self.exit
+    }
+
+    /// The exit report, for its wire.
+    pub(crate) fn into_exit(self) -> Exit {
+        self.exit
+    }
+
+    /// The evidence a member daemon made of a process it reaped, as its report carries it to
+    /// the leader's service.
+    pub(super) fn relayed(exit: Exit) -> Self {
+        Self { exit }
+    }
+
+    /// Evidence a test's stand-in for the supervision states.
+    #[cfg(test)]
+    pub(crate) fn stated(exit: Exit) -> Self {
+        Self { exit }
     }
 }
 
@@ -597,10 +649,11 @@ impl Supervisor {
         });
     }
 
-    /// Returns, with the asker each goes to, the exit of every process that ended since the last
-    /// call and of whose session nothing remains, which is supervised no longer; advances the
-    /// sessions that are ending meanwhile and settles the stops they end. Never blocks.
-    pub(crate) fn exits(&mut self) -> Vec<(Asker, Exit)> {
+    /// Returns, with the asker each goes to, the evidence of the end ([`Reaped`]) of every
+    /// process that ended since the last call and of whose session nothing remains, which is
+    /// supervised no longer; advances the sessions that are ending meanwhile and settles the
+    /// stops they end. Never blocks.
+    pub(crate) fn exits(&mut self) -> Vec<(Asker, Reaped)> {
         let now = Instant::now();
         // A process that exited by itself ends its session with it: whatever it started is killed.
         let exited: Vec<Key> = self
@@ -652,11 +705,23 @@ impl Supervisor {
                 index += 1;
                 continue;
             }
-            let mut ending = self.ending.swap_remove(index);
+            // Its end is reported with the status its reaping reads, and with nothing else: a
+            // process whose reaping fails stays supervised, and is reaped again next time.
             let status = match ending.child.reap() {
-                Ok(status) => status.to_string(),
-                Err(error) => format!("exit status unreadable: {error}"),
+                Ok(status) => status,
+                Err(error) => {
+                    tracing::warn!(
+                        group = %ending.key.group,
+                        rank = ending.key.rank,
+                        pid = ending.child.id(),
+                        %error,
+                        "an exited process could not be reaped; it stays supervised"
+                    );
+                    index += 1;
+                    continue;
+                }
             };
+            let mut ending = self.ending.swap_remove(index);
             let reason = ending
                 .reason
                 .take()
@@ -675,8 +740,8 @@ impl Supervisor {
                     stopping.exited.push(ending.key.generation);
                 }
             }
-            let (_, exit) = ending.key.exit(&self.host, status, reason);
-            reported.push((ending.report, exit));
+            let (_, reaped) = ending.key.reaped(&self.host, status, reason);
+            reported.push((ending.report, reaped));
         }
         self.settle_stops(now);
         reported
@@ -751,7 +816,8 @@ impl Supervisor {
 }
 
 /// Whether `child`, the process of `key`, exited, without reaping it. A process whose status
-/// cannot be read is taken as exited, since nothing could observe its end otherwise.
+/// cannot be read is not taken as exited: only its exit status proves its end, so it stays
+/// supervised, and its status is read again next time.
 fn child_exited(child: &mut Child, key: &Key) -> bool {
     match child.has_exited() {
         Ok(exited) => exited,
@@ -761,9 +827,9 @@ fn child_exited(child: &mut Child, key: &Key) -> bool {
                 rank = key.rank,
                 pid = child.id(),
                 %error,
-                "a process's status is unreadable; it is taken as exited"
+                "a process's status is unreadable; it stays supervised"
             );
-            true
+            false
         }
     }
 }
@@ -1222,7 +1288,7 @@ impl Child {
         if self.exited.is_some() {
             return Ok(true);
         }
-        Ok(pidfd_wait(&self.pidfd, libc::WNOWAIT)?.is_some())
+        Ok(child_wait(&self.pidfd, self.pid, libc::WNOWAIT)?.is_some())
     }
 
     /// Reaps the process, which exited ([`Child::has_exited`]), and returns how it ended.
@@ -1230,7 +1296,7 @@ impl Child {
         if let Some(exited) = self.exited {
             return Ok(exited);
         }
-        let exited = pidfd_wait(&self.pidfd, 0)?.ok_or_else(|| {
+        let exited = child_wait(&self.pidfd, self.pid, 0)?.ok_or_else(|| {
             std::io::Error::other("the process had not exited when it was reaped")
         })?;
         self.exited = Some(exited);
@@ -1238,25 +1304,41 @@ impl Child {
     }
 }
 
-/// Returns the status of the child of this process that `pidfd` names once it exited
-/// (`waitid(P_PIDFD)`), reaping it unless `options` holds `WNOWAIT`; `None` while it runs. Never
-/// blocks.
-fn pidfd_wait(pidfd: &OwnedFd, options: libc::c_int) -> std::io::Result<Option<ExitStatus>> {
+/// Returns the status of the child of this process that `pidfd` names, process `pid`, once it
+/// exited, reaping it unless `options` holds `WNOWAIT`; `None` while it runs. Never blocks.
+///
+/// The wait names the child by its pidfd (`waitid(P_PIDFD)`); a kernel that does not know that
+/// form (before Linux 5.4, which refuses it with `EINVAL`) is asked by the child's id
+/// (`waitid(P_PID)`), which names it alone as well, since only its parent reaps it and this
+/// process has not.
+fn child_wait(
+    pidfd: &OwnedFd,
+    pid: u32,
+    options: libc::c_int,
+) -> std::io::Result<Option<ExitStatus>> {
+    match wait_by(libc::P_PIDFD, pidfd.as_raw_fd() as libc::id_t, options) {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            wait_by(libc::P_PID, pid as libc::id_t, options)
+        }
+        waited => waited,
+    }
+}
+
+/// `waitid(idtype, id)` for an exited child, reaping it unless `options` holds `WNOWAIT`:
+/// its status, or `None` while it runs. Never blocks.
+fn wait_by(
+    idtype: libc::idtype_t,
+    id: libc::id_t,
+    options: libc::c_int,
+) -> std::io::Result<Option<ExitStatus>> {
     use std::os::unix::process::ExitStatusExt as _;
 
     let options = libc::WEXITED | libc::WNOHANG | options;
     loop {
         // SAFETY: a zeroed siginfo is valid; `waitid` fills it when a child changed state.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: the call takes a live pidfd and the siginfo above.
-        let waited = unsafe {
-            libc::waitid(
-                libc::P_PIDFD,
-                pidfd.as_raw_fd() as libc::id_t,
-                &mut info,
-                options,
-            )
-        };
+        // SAFETY: the call takes an id of the kind `idtype` names and the siginfo above.
+        let waited = unsafe { libc::waitid(idtype, id, &mut info, options) };
         if waited == -1 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
@@ -1385,7 +1467,11 @@ mod tests {
     fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(Asker, Exit)> {
         let deadline = Instant::now() + within;
         loop {
-            let exits = supervisor.exits();
+            let exits: Vec<(Asker, Exit)> = supervisor
+                .exits()
+                .into_iter()
+                .map(|(asker, reaped)| (asker, reaped.into_exit()))
+                .collect();
             if !exits.is_empty() || Instant::now() >= deadline {
                 return exits;
             }

@@ -22,11 +22,11 @@ use std::time::Duration;
 
 use evoserve_core::updater as core;
 use proto::admin::{ManagedProcess, ProcessState};
-use proto::process::{self, Command, Exit, Report, Request, Spawn};
+use proto::process::{self, Command, Report, Request, Spawn};
 
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
-use crate::supervision::{Greeting, ProcessCommands, Start, ToService};
+use crate::supervision::{Greeting, ProcessCommands, Reaped, Start, ToService};
 use crate::updates::update::scope_from_core;
 
 /// The update's ends of the leader service: requests down, and what the
@@ -37,8 +37,8 @@ pub(crate) struct ProcessLink {
     /// Every engine whose process link greeted the leader, by its launch generation, with the
     /// build its hello states and the version of the engine interface it agreed on.
     pub(crate) greetings: Receiver<Greeting>,
-    /// Every supervised process that exited.
-    pub(crate) exits: Receiver<Exit>,
+    /// The evidence of the end of every supervised process that exited.
+    pub(crate) exits: Receiver<Reaped>,
     /// Every engine the service started for another asker than the updater.
     pub(crate) started: Receiver<Start>,
     /// Commands to a connected peer and the reports it sends.
@@ -61,14 +61,10 @@ pub(crate) enum Event {
         generation: u64,
         report: Report,
     },
-    /// The engine of launch generation `generation` on `host` exited as `status` states, having
-    /// stated `reason` of its end: its exit reason, empty when it stated none.
-    Exit {
-        host: String,
-        generation: u64,
-        status: String,
-        reason: String,
-    },
+    /// An engine exited: its node, launch generation and exit status as its supervisor reaped
+    /// it, and the reason it stated of its end (empty when it stated none). Only the
+    /// supervisor's evidence makes one.
+    Exit(Reaped),
 }
 
 /// Why a spawn started no engine as far as the leader knows.
@@ -520,9 +516,10 @@ impl Processes {
         });
     }
 
-    /// One supervised process exited. One the daemon did not stop failed, as its status and its
-    /// exit reason state.
-    fn exited(&mut self, exit: Exit) {
+    /// One supervised process exited, as its supervisor's evidence `reaped` states. One the
+    /// daemon did not stop failed, as its status and its exit reason state.
+    fn exited(&mut self, reaped: Reaped) {
+        let exit = reaped.exit();
         let generation = exit.generation;
         let state = if self.stopping.remove(&generation) {
             ProcessState::Stopped
@@ -535,12 +532,7 @@ impl Processes {
         if let Some(launch) = self.launches.get_mut(&generation) {
             launch.pid = None;
         }
-        self.queued.push_back(Event::Exit {
-            host: exit.host,
-            generation,
-            status: exit.status,
-            reason: exit.reason,
-        });
+        self.queued.push_back(Event::Exit(reaped));
     }
 
     /// Sends `command` to its engine, translated into `kind`: the leader's service carries it
@@ -843,12 +835,14 @@ mod tests {
         engines.exit("n0", 7, "exit status: 0");
         engines.exit("n0", 8, "signal: 11");
         let events = processes.events();
-        assert!(events.contains(&Event::Exit {
-            host: "n0".to_owned(),
-            generation: 7,
-            status: "exit status: 0".to_owned(),
-            reason: String::new(),
-        }));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Exit(reaped)
+                if reaped.exit().host == "n0"
+                    && reaped.exit().generation == 7
+                    && reaped.exit().status == "exit status: 0"
+                    && reaped.exit().reason.is_empty()
+        )));
         let rows = epochs.processes();
         assert_eq!(rows[0].state, ProcessState::Stopped);
         assert_eq!(rows[1].state, ProcessState::Failed("signal: 11".to_owned()));
