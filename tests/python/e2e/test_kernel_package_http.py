@@ -110,8 +110,13 @@ FOUND = re.compile(
     r".*by_record=(?P<by_record>\d+).*compiled=(?P<compiled>\d+)"
 )
 
-#: The sentence an update's refusal carries when a pair left tolerance.
-BEYOND = "beyond the update's tolerance"
+#: The reason an update's refusal carries when a compared pair left
+#: tolerance: the trial controller abandons the preparation and states the
+#: largest relative difference it read.
+BEYOND = re.compile(
+    r"controller `trial` abandoned preparation: "
+    r"comparison\.max_relative_diff=(?P<difference>\S+)"
+)
 
 #: The ANSI escapes of a log's colored fields.
 ESCAPES = re.compile(r"\x1b\[[0-9;]*m")
@@ -382,7 +387,9 @@ def refused(
         )
     assert response.code != 0, response.output
     assert update["phase"] == "abandoned", update
-    assert BEYOND in update["failure"]["reason"], update
+    beyond = BEYOND.search(update["failure"]["reason"])
+    assert beyond, update
+    assert float(beyond["difference"]) > TOLERANCE, update
     assert pairs, "the defective kernel was refused without a comparison"
     assert float(pairs[-1]["difference"]) > TOLERANCE
     assert not traffic.failures, traffic.failures
