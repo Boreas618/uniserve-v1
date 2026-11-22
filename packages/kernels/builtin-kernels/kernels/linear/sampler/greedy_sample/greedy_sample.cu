@@ -6,9 +6,15 @@
 // Exact semantics matching `argmax(logits_shape(...))`:
 //   - On neutral rows (`!biased && !banning && !penalizing`), streams vectorized 128-bit loads
 //     directly from `logits` and reduces `(max_val, min_idx)` across the CTA in a single pass.
-//   - On adjusted/penalized rows, applies bias -> ban -> counts + extras -> repetition/frequency/
-//     presence penalties -> temperature division (divisor = temp > 0 ? temp : 1) using identically
-//     rounded FP32 intrinsics (`__fadd_rn`, `__fsub_rn`, `__fmul_rn`, `__fdiv_rn`).
+//   - On adjusted/penalized rows, applies bias -> ban -> counts + extras (or + the path's history)
+//     -> repetition/frequency/presence penalties -> temperature division (divisor = temp > 0 ?
+//     temp : 1) using identically rounded FP32 intrinsics (`__fadd_rn`, `__fsub_rn`, `__fmul_rn`,
+//     `__fdiv_rn`).
+//   - In a step of `EVOSERVE_HISTORY > 1` tokens a row, every token a row (row `r` is token `r`),
+//     a row's counts add the proposed tokens on its path to its row's root through
+//     `history_parents` (each token's parent among its row's tokens, -1 for the root and for a
+//     column holding no proposal), the root excluded: the drafts its choice follows, which its
+//     slot's counts hold only once they stand.
 //   - Ties select the lowest vocabulary index; rows with no entry strictly greater than `-inf`
 //     (all `-inf` or NaN) return `vocabulary`, matching `argmax`.
 
@@ -23,6 +29,9 @@
 #endif
 #ifndef EVOSERVE_EXTRAS
 #define EVOSERVE_EXTRAS 0
+#endif
+#ifndef EVOSERVE_HISTORY
+#define EVOSERVE_HISTORY 0
 #endif
 #ifndef EVOSERVE_WARPS
 #define EVOSERVE_WARPS 16
@@ -71,6 +80,8 @@ extern "C" __global__ void __launch_bounds__(kThreads) evoserve_greedy_sample(
     const int32_t* __restrict__ slots,
     const float* __restrict__ parameters,
     const int32_t* __restrict__ extras,
+    const int32_t* __restrict__ history_ids,
+    const int32_t* __restrict__ history_parents,
     const float* __restrict__ bias,
     const int32_t* __restrict__ adjustments,
     const int32_t* __restrict__ bans,
@@ -157,6 +168,27 @@ extern "C" __global__ void __launch_bounds__(kThreads) evoserve_greedy_sample(
     for (int e = 0; e < EVOSERVE_EXTRAS; ++e) {
       extra_ids[e] = extras[row * EVOSERVE_EXTRAS + e];
     }
+    // The proposed tokens on the row's path to its row's root, -1 past the path: a path is at most
+    // the row's tokens long.
+    constexpr int kHistory = EVOSERVE_HISTORY > 1 ? EVOSERVE_HISTORY - 1 : 1;
+    int32_t history_tokens[kHistory];
+    #pragma unroll
+    for (int h = 0; h < kHistory; ++h) {
+      history_tokens[h] = -1;
+    }
+    if (EVOSERVE_HISTORY > 1) {
+      const int64_t first = row - row % EVOSERVE_HISTORY;
+      int64_t at = row - first;
+      #pragma unroll
+      for (int h = 0; h < kHistory; ++h) {
+        const int32_t parent = (at > 0) ? history_parents[first + at] : -1;
+        if (parent < 0) {
+          break;
+        }
+        history_tokens[h] = history_ids[first + at];
+        at = parent;
+      }
+    }
 
     for (int32_t c = tid; c < vocabulary; c += kThreads) {
       float current = to_f32(__ldg(row_logits + c));
@@ -174,6 +206,12 @@ extern "C" __global__ void __launch_bounds__(kThreads) evoserve_greedy_sample(
         #pragma unroll
         for (int e = 0; e < EVOSERVE_EXTRAS; ++e) {
           if (c == extra_ids[e]) {
+            cnt += 1.0f;
+          }
+        }
+        #pragma unroll
+        for (int h = 0; h < kHistory; ++h) {
+          if (c == history_tokens[h]) {
             cnt += 1.0f;
           }
         }
