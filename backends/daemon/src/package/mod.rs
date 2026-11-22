@@ -115,7 +115,7 @@ impl Package {
             .context("finding the user's cache directory")?
             .join("evoserve/sources");
         let (package, source_files) = Self::read_in_with_source(&cache, address)?;
-        copy::keep_source(&package, source_files)
+        service::logging::timed("keep", || copy::keep_source(&package, source_files))
             .context("keeping the source of the package's module")?;
         Ok(package)
     }
@@ -159,9 +159,9 @@ impl Package {
             digest,
             files: source_files,
             kernels,
-        } = source(&directory)
+        } = service::logging::timed("source", || source(&directory))
             .with_context(|| format!("resolving the package in {}", directory.display()))?;
-        let files = files::package_files(&directory)?;
+        let files = service::logging::timed("files", || files::package_files(&directory))?;
         let commit = commit.or_else(|| head_commit(&directory));
         let source = Source {
             address,
@@ -173,7 +173,7 @@ impl Package {
         let mut package = Self::from_files(files, source)?;
         // A package read from its directory is served with the built-in packages of this
         // executable's source tree as they are now; a revision restores the ones it recorded.
-        package.config.builtins = Some(builtins()?);
+        package.config.builtins = Some(service::logging::timed("builtins", builtins)?);
         Ok((package, source_files))
     }
 
@@ -1039,7 +1039,8 @@ fn source(directory: &Path) -> anyhow::Result<Read> {
     let base = directory
         .canonicalize()
         .unwrap_or_else(|_| directory.to_path_buf());
-    let (workspace_root, directories) = resolve_path_graph(directory, &base)?;
+    let (workspace_root, directories) =
+        service::logging::timed("resolve", || resolve_path_graph(directory, &base))?;
     let placed = |file: &Path| match file.strip_prefix(&base) {
         Ok(inside) => directory.join(inside),
         Err(_) => file.to_path_buf(),

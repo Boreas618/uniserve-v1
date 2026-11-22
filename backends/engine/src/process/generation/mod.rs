@@ -1335,9 +1335,13 @@ pub(crate) fn swap_schedule(
     if schedulers.is_empty() {
         return Ok(());
     }
+    let pausing = std::time::Instant::now();
     at_boundary(schedulers, || {
-        let replies = ask(schedulers, |reply| {
-            Message::SetSchedule(schedule.0.clone(), schedule.1.clone(), reply)
+        service::logging::phase("pause", pausing);
+        let replies = service::logging::timed("set", || {
+            ask(schedulers, |reply| {
+                Message::SetSchedule(schedule.0.clone(), schedule.1.clone(), reply)
+            })
         })?;
         let took: Vec<Sender<Message>> = schedulers
             .iter()

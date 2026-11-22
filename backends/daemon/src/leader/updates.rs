@@ -224,8 +224,10 @@ async fn apply_program(
     client: &EngineClient,
     taken: Program,
 ) -> Result<Option<crate::engine::client::Built>, String> {
+    let asked = std::time::Instant::now();
     let reply =
         tokio::time::timeout(PROGRAM_BOUND, client.operate(EngineOp::ApplyProgram(taken))).await;
+    service::logging::phase("program", asked);
     match reply {
         Ok(Ok(EngineReply::ProgramApplied {
             swapped: true,

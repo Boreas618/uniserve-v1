@@ -818,10 +818,12 @@ impl Node {
         force: bool,
         submission: &Submission,
     ) -> Result<Record, String> {
-        let package = tokio::task::spawn_blocking(move || Package::read_and_keep(&address))
-            .await
-            .map_err(|error| format!("reading the package did not complete: {error}"))?
-            .map_err(|error| format!("{error:#}"))?;
+        let package = tokio::task::spawn_blocking(move || {
+            service::logging::timed("read", || Package::read_and_keep(&address))
+        })
+        .await
+        .map_err(|error| format!("reading the package did not complete: {error}"))?
+        .map_err(|error| format!("{error:#}"))?;
         if package.name != self.deployment {
             return Err(format!(
                 "the package is named {}, and this daemon serves {}",
@@ -1751,10 +1753,11 @@ impl Node {
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
         // A submission this image was executed for changed the daemon's image with it.
         let executed = submission.is_some_and(|submission| submission.executed);
-        let number = self
-            .revisions
-            .begin(&package, submitter, previous, &changes, executed)
-            .map_err(ChangeError::state)?;
+        let number = service::logging::timed("begin", || {
+            self.revisions
+                .begin(&package, submitter, previous, &changes, executed)
+        })
+        .map_err(ChangeError::state)?;
         Box::pin(self.converge(&live, number, package, force, submission)).await
     }
 

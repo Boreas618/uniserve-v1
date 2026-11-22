@@ -218,7 +218,10 @@ fn install_wasm(
         }
     }
     let module = match service::cache_directory() {
-        Ok(cache_root) => Module::cached(bytes, &cache_root.join("packages")).map_err(refused)?,
+        Ok(cache_root) => service::logging::timed("wasm", || {
+            Module::cached(bytes, &cache_root.join("packages"))
+        })
+        .map_err(refused)?,
         Err(_) => Module::new(bytes).map_err(refused)?,
     };
     let module = match slice {
@@ -403,7 +406,10 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     if let Some(path) = &wasm_cache
         && let Some(bytes) = sealed_wasm(path)
     {
-        let module = recorded(Module::cached(&bytes, &cache).map_err(refused)?, path);
+        let module = recorded(
+            service::logging::timed("wasm", || Module::cached(&bytes, &cache)).map_err(refused)?,
+            path,
+        );
         let mut modules = lock(MODULES.get_or_init(Mutex::default));
         modules.insert(kept(package), module.clone());
         return Ok(module);
@@ -418,15 +424,21 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     if let Some(path) = &wasm_cache
         && let Some(bytes) = sealed_wasm(path)
     {
-        let module = recorded(Module::cached(&bytes, &cache).map_err(refused)?, path);
+        let module = recorded(
+            service::logging::timed("wasm", || Module::cached(&bytes, &cache)).map_err(refused)?,
+            path,
+        );
         let mut modules = lock(MODULES.get_or_init(Mutex::default));
         modules.insert(kept(package), module.clone());
         return Ok(module);
     }
 
-    let directory = resolve_source_dir(package, &cache, &key)?;
+    let directory = service::logging::timed("stage", || resolve_source_dir(package, &cache, &key))?;
     let target = cache.join("targets").join(&key);
-    let mut module = Module::build_module(&directory, &target, &cache).map_err(refused)?;
+    let mut module = service::logging::timed("build", || {
+        Module::build_module(&directory, &target, &cache)
+    })
+    .map_err(refused)?;
     if let Some(path) = &wasm_cache {
         module = recorded(module, path);
         keep(path, &module);
@@ -547,7 +559,9 @@ pub(crate) fn slice(package: Option<&proto::config::Package>) -> nn::Result<Opti
 
     let directory = resolve_source_dir(package, &cache, &key)?;
     let target = cache.join("targets").join(&key);
-    let digest = Module::build_slice(&directory, &target, &cache).map_err(refused)?;
+    let digest =
+        service::logging::timed("slice", || Module::build_slice(&directory, &target, &cache))
+            .map_err(refused)?;
     if let Some(path) = &wasm_cache {
         let _ =
             compile::seal::write_file(&slice_path(path), digest.as_bytes(), &slice_context(path));

@@ -561,16 +561,20 @@ impl MainProcess {
 
         self.work(Box::new(move || {
             let prepared = (|| -> Result<Program> {
+                let installing = std::time::Instant::now();
                 let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
                 let module = target
                     .1
                     .as_ref()
                     .map(|package| crate::modules::installed(package, handed.1.as_ref()))
                     .transpose()?;
-                let alike = crate::modules::computes_alike(
-                    (&serving.0, serving.1.as_ref()),
-                    (&target.0, target.1.as_ref()),
-                )?;
+                service::logging::phase("install", installing);
+                let alike = service::logging::timed("alike", || {
+                    crate::modules::computes_alike(
+                        (&serving.0, serving.1.as_ref()),
+                        (&target.0, target.1.as_ref()),
+                    )
+                })?;
                 // Read the modules back after `computes_alike` so any on-demand slice digest is
                 // carried in `Built` when handing the compiled module to sibling processes.
                 let built = (
@@ -591,6 +595,7 @@ impl MainProcess {
                 }
 
                 // The target's host programs are validated before any serving state changes.
+                let checking = std::time::Instant::now();
                 crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
                     .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
                 super::handlers::HandlerHost::new(
@@ -602,10 +607,13 @@ impl MainProcess {
                 .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))?;
                 chat.check_processor(&builtins, module.as_ref())
                     .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
-                binding.on_peers(&RankOperation::ServeProbes {
-                    builtins: target.0.clone(),
-                    package: target.1.clone(),
-                    built: Box::new(built.clone()),
+                service::logging::phase("check", checking);
+                service::logging::timed("peers", || {
+                    binding.on_peers(&RankOperation::ServeProbes {
+                        builtins: target.0.clone(),
+                        package: target.1.clone(),
+                        built: Box::new(built.clone()),
+                    })
                 })?;
                 Ok(Program::Swap((builtins, module), built))
             })();
