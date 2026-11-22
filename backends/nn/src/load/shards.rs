@@ -1,7 +1,7 @@
 //! A checkpoint: its safetensors shards, the tensors they hold, and the identity of every file.
 //!
 //! The loader never converts a checkpoint's weights in place and never holds a whole shard in host
-//! memory: each shard is mapped read-only with `memmap2`, the `safetensors` crate parses its header
+//! memory: each shard is mapped read-only ([`Mapping`]), the `safetensors` crate parses its header
 //! through `read_metadata`, and one tensor's bytes are copied when a weight is converted. A shard is
 //! mapped for the life of the [`Checkpoint`], which is the model's life; the mapping costs virtual
 //! address space, not resident memory.
@@ -33,10 +33,10 @@ use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use memmap2::Mmap;
 use safetensors::Dtype as FormatDtype;
 use safetensors::SafeTensors;
 use safetensors::tensor::Metadata;
+use service::Mapping;
 use tensor::nditer::MAX_DIMS;
 use tensor::{DType, Shape};
 
@@ -242,7 +242,7 @@ pub struct CheckpointFile {
     header: u64,
     /// The header's `__metadata__` block: the exporter's free-form statements about the file.
     metadata: BTreeMap<String, String>,
-    map: Mmap,
+    map: Mapping,
 }
 
 impl CheckpointFile {
@@ -389,10 +389,8 @@ impl Shards {
                 path: path.clone(),
                 source,
             })?;
-            // SAFETY: the mapping is read-only and the file is not written through it; another
-            // process truncating the checkpoint while it is mapped is the operator's error, and
-            // the loading boundary reports it as such rather than reading past the mapping.
-            let map = unsafe { Mmap::map(&file) }.map_err(|source| Error::Io {
+            // A checkpoint is not rewritten while a model serves from it (`Mapping::file`).
+            let map = Mapping::file(&file).map_err(|source| Error::Io {
                 path: path.clone(),
                 source,
             })?;

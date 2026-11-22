@@ -3153,13 +3153,13 @@ dependencies = [
  "evoserve",
  "float8",
  "half",
- "memmap2",
  "nn-testing",
  "ops",
  "proto",
  "safetensors",
  "serde",
  "serde_json",
+ "service",
  "sha2",
  "tempfile",
  "tensor",
@@ -4636,6 +4636,7 @@ name = "service"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "memmap2",
  "rmp-serde",
  "rustix",
  "serde",

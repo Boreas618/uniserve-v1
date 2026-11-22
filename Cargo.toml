@@ -196,6 +196,7 @@ itertools = "0.14.0"
 jsonschema = { version = "0.61.2", default-features = false }
 libc = "0.2.177"
 libloading = "0.8.9"
+memmap2 = "0.9.12"
 mimalloc = { version = "0.1.52", features = ["no_thp"] }
 minijinja = { version = "2.0", features = ["unstable_machinery", "json", "builtins", "loader", "loop_controls", "preserve_order"] }
 minijinja-contrib = { version = "2.0", features = ["pycompat"] }
@@ -418,10 +419,6 @@ reason = "allocates and launches on devices through the raw API of `platform` (`
 [[workspace.metadata.rules.pending.unsafe]]
 crates = ["tensor"]
 reason = "the SIMD intrinsics of its CPU kernels (`cpu/`) and raw strided views of host storage (`cpu_backend/`)"
-
-[[workspace.metadata.rules.pending.unsafe]]
-crates = ["nn"]
-reason = "maps checkpoint shards itself (`load/shards.rs`)"
 
 [[workspace.metadata.rules.pending.unsafe]]
 crates = ["proto"]
