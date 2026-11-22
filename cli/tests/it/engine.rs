@@ -634,6 +634,13 @@ fn nccl_shared_memory(pid: u32) -> std::collections::BTreeSet<PathBuf> {
 /// device, one scheduler, as engine 1 (the scheduler node, which holds rank 0) or 2 (its peer,
 /// which holds rank 1). Both hosts are this one, each process with sockets of its own in
 /// `directory` and a Storage Server of its own.
+///
+/// The group shards the fixture's routed experts by expert parallelism, each rank holding two of
+/// the four whole experts at their full width (`docs/expert_parallelism.md`). A tensor split
+/// would give each rank half of every expert's 64 channels, and the BF16 routed product reads a
+/// rank's experts in trtllm-gen's `BlockMajorK` layout, whose contraction is whole blocks of 64
+/// (`FusedMoe::DOWN`, `down_block_k`): the fixture's widths are the smallest that layout holds
+/// whole, so a start of that split is refused at its load, on the meta device as on a GPU.
 fn two_host_launch(directory: &Path, host: &str, world: World) -> EngineArgs {
     let mut launch = launch(directory);
     let group = WorkerGroupConfig::placed(
@@ -647,6 +654,7 @@ fn two_host_launch(directory: &Path, host: &str, world: World) -> EngineArgs {
     parallel.tensor_parallel_size = std::num::NonZeroUsize::new(2).unwrap();
     parallel.engine_host = "a".to_owned();
     parallel.worker_groups = vec![group];
+    launch.engine_config.moe.expert_parallel = true;
 
     let rank = u32::from(host == "b");
     launch.engine = u64::from(rank) + 1;
