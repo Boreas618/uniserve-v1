@@ -51,6 +51,13 @@ pub const CALL_GRACE: Duration = Duration::from_secs(1);
 /// several times over.
 pub const CHILD_ADDRESS_SPACE: u64 = 32 << 30;
 
+/// The most `evoserve-media` children one supervisor keeps for stateless calls
+/// ([`crate::subprocess::SupervisedClient`]), beside the one holding mux and container sessions:
+/// that many calls run at once, each on its own child, so a call that does not end holds one
+/// child until its deadline rather than every call. Each child is bounded by
+/// [`CHILD_ADDRESS_SPACE`] and holds at most an [`OUTPUT_BYTES`] result at a time.
+pub const CHILD_PROCESSES: usize = 4;
+
 /// The CPU time one call to the `evoserve-media` child may use (`RLIMIT_CPU`, rearmed before every
 /// call): sixteen threads, FFmpeg's most automatic decoder threads, busy for the whole
 /// [`CALL_DEADLINE`].

@@ -27,9 +27,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 #[cfg(not(feature = "ffmpeg"))]
 use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use proto::MappedMedia;
@@ -42,7 +42,7 @@ use crate::codec;
 use crate::codec::Rgb24Frames;
 #[cfg(feature = "ffmpeg")]
 use crate::limits::elements;
-use crate::limits::{CALL_CPU, CALL_DEADLINE, CALL_GRACE, CHILD_ADDRESS_SPACE};
+use crate::limits::{CALL_CPU, CALL_DEADLINE, CALL_GRACE, CHILD_ADDRESS_SPACE, CHILD_PROCESSES};
 #[cfg(feature = "ffmpeg")]
 use crate::mux::Container;
 #[cfg(feature = "ffmpeg")]
@@ -1480,19 +1480,37 @@ impl Drop for Client {
     }
 }
 
-/// Thread-safe, lazily spawned supervisor for a resident `evoserve-media` child.
+/// Thread-safe, lazily spawned supervisor of the resident `evoserve-media` children.
 ///
-/// The child is not spawned until the first FFmpeg-backed operation is invoked, so pure-text
-/// processes incur zero process overhead. Calls take turns on the one child, each bounded by its
-/// deadline ([`Client::call`]). A call whose child crashed or was ended at its deadline (detected
-/// via `pidfd`, socket EOF or the deadline) is reported failed and is not sent again: media that
-/// crashes the child would crash the next one too. The supervisor drops the dead handle and spawns
-/// a fresh child for the next call; mux and container sessions of the dead child are gone with
-/// it.
+/// No child is spawned until the first FFmpeg-backed operation is invoked, so pure-text processes
+/// incur zero process overhead. Stateless calls (probes, decodes, reads, encodes) each take a
+/// child of their own from a pool of at most [`CHILD_PROCESSES`] children, spawning one when none
+/// is idle, and run without holding any lock the supervisor's other calls need: a call that does
+/// not end holds only its own child, until its deadline ([`Client::call`]) ends that child. Calls
+/// that name a mux or container session go to the one child holding the sessions and take turns
+/// on it, since a session lives in the child that opened it.
+///
+/// A call whose child crashed or was ended at its deadline (detected via `pidfd`, socket EOF or
+/// the deadline) is reported failed and is not sent again: media that crashes the child would
+/// crash the next one too. The supervisor drops the dead handle and spawns a fresh child for a
+/// later call; mux and container sessions of a dead session child are gone with it.
 #[derive(Default)]
 pub struct SupervisedClient {
     executable: Option<PathBuf>,
-    client: Mutex<Option<Client>>,
+    /// The children serving stateless calls.
+    pool: Mutex<Pool>,
+    /// Signalled whenever a pooled call ends, so a call waiting for a child can take one.
+    returned: Condvar,
+    /// The child holding the mux and container sessions.
+    sessions: Mutex<Option<Client>>,
+}
+
+/// The children of [`SupervisedClient`] serving stateless calls: the idle ones, and how many
+/// calls hold one (or are spawning one). `idle.len() + busy` never exceeds [`CHILD_PROCESSES`].
+#[derive(Default)]
+struct Pool {
+    idle: Vec<Client>,
+    busy: usize,
 }
 
 impl SupervisedClient {
@@ -1506,18 +1524,28 @@ impl SupervisedClient {
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: Some(executable.into()),
-            client: Mutex::new(None),
+            ..Self::default()
         }
     }
 
-    /// Returns the PID of the currently live `evoserve-media` child, if one has been spawned.
+    /// Returns the PID of a live `evoserve-media` child (the session child, else an idle pooled
+    /// one), if one has been spawned. A pooled child a call holds is not reported.
     pub fn pid(&self) -> Option<u32> {
-        let mut guard = self
-            .client
+        let mut sessions = self
+            .sessions
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let client = guard.as_mut()?;
-        client.is_alive().then(|| client.pid())
+        if let Some(client) = sessions.as_mut()
+            && client.is_alive()
+        {
+            return Some(client.pid());
+        }
+        drop(sessions);
+
+        let mut pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
+        pool.idle
+            .iter_mut()
+            .find_map(|client| client.is_alive().then(|| client.pid()))
     }
 
     fn spawn_child(&self) -> Result<Client> {
@@ -1527,15 +1555,80 @@ impl SupervisedClient {
         }
     }
 
-    /// Runs one call against the resident child, spawning a child first when none is alive. A
-    /// call that fails in transport drops the child's handle, so the next call spawns afresh; the
-    /// call itself is not repeated.
+    /// Takes a live idle child from the pool, spawns one when none is idle and the pool has
+    /// room, and otherwise waits until a pooled call ends. Each pooled call is bounded by its
+    /// deadline, so the wait is too.
+    fn checkout(&self) -> Result<Client> {
+        let mut pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            while let Some(mut client) = pool.idle.pop() {
+                if client.is_alive() {
+                    pool.busy += 1;
+                    return Ok(client);
+                }
+                let pid = client.pid();
+                let reason = client.exit_reason();
+                tracing::warn!(pid, %reason, "evoserve-media exited; spawning a fresh child");
+            }
+            if pool.busy < CHILD_PROCESSES {
+                pool.busy += 1;
+                drop(pool);
+                return self.spawn_child().inspect_err(|_| self.checkin(None));
+            }
+            pool = self
+                .returned
+                .wait(pool)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    /// Ends a pooled call: its child, when it is still usable, becomes idle again.
+    fn checkin(&self, client: Option<Client>) {
+        let mut pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
+        pool.busy -= 1;
+        pool.idle.extend(client);
+        drop(pool);
+        self.returned.notify_one();
+    }
+
+    /// Runs one stateless call on a pooled child. A call that fails in transport ends its child
+    /// (already killed and reaped when the failure came from the deadline); the call itself is
+    /// not repeated.
     fn run<T>(
         &self,
         call: impl FnOnce(&mut Client) -> std::result::Result<Result<T>, Error>,
     ) -> Result<T> {
+        let mut client = self.checkout()?;
+        match call(&mut client) {
+            Ok(domain_result) => {
+                self.checkin(Some(client));
+                domain_result
+            }
+            Err(transport_err) => {
+                let pid = client.pid();
+                let reason = client.exit_reason();
+                tracing::warn!(
+                    pid,
+                    %reason,
+                    error = %transport_err,
+                    "evoserve-media call failed; a later call spawns a fresh child"
+                );
+                drop(client);
+                self.checkin(None);
+                Err(transport_err)
+            }
+        }
+    }
+
+    /// Runs one call naming a mux or container session on the session child, spawning it first
+    /// when none is alive. A call that fails in transport drops the child's handle, so the next
+    /// session call spawns afresh; the call itself is not repeated.
+    fn run_session<T>(
+        &self,
+        call: impl FnOnce(&mut Client) -> std::result::Result<Result<T>, Error>,
+    ) -> Result<T> {
         let mut guard = self
-            .client
+            .sessions
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(client) = guard.as_mut()
@@ -1563,7 +1656,7 @@ impl SupervisedClient {
                     pid,
                     %reason,
                     error = %transport_err,
-                    "evoserve-media call failed; the next call spawns a fresh child"
+                    "evoserve-media call failed; the next session call spawns a fresh child"
                 );
                 *guard = None;
                 Err(transport_err)
@@ -1697,7 +1790,7 @@ impl SupervisedClient {
             audio_rate,
             unit_frames: unit_frames.to_vec(),
         };
-        self.run(|client| client.call_transport(&msg, &[]).map(expect_ok))
+        self.run_session(|client| client.call_transport(&msg, &[]).map(expect_ok))
     }
 
     /// Appends already-mapped [`MappedMedia`] units to `request`'s mux session with zero copying.
@@ -1707,7 +1800,7 @@ impl SupervisedClient {
             request,
             unit_bytes,
         };
-        self.run(|client| client.call_transport(&msg, &fds).map(expect_ok))
+        self.run_session(|client| client.call_transport(&msg, &fds).map(expect_ok))
     }
 
     /// Appends raw unit byte slices to `request`'s mux session via sealed `memfd`s.
@@ -1718,7 +1811,7 @@ impl SupervisedClient {
             request,
             unit_bytes,
         };
-        self.run(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
+        self.run_session(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
     }
 
     /// Attaches an already-mapped [`MappedMedia`] audio track to `request`'s mux session.
@@ -1730,7 +1823,7 @@ impl SupervisedClient {
             request,
             bytes: audio.bytes().len() as u64,
         };
-        self.run(|client| client.call_transport(&msg, &[fd]).map(expect_ok))
+        self.run_session(|client| client.call_transport(&msg, &[fd]).map(expect_ok))
     }
 
     /// Attaches raw encoded audio bytes to `request`'s mux session via sealed `memfd`.
@@ -1743,19 +1836,19 @@ impl SupervisedClient {
             request,
             bytes: audio.len() as u64,
         };
-        self.run(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
+        self.run_session(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
     }
 
     /// Finalizes `request`'s mux session and returns the completed MP4 as a sealed [`MappedMedia`].
     pub fn finish_mux(&self, request: u64) -> Result<MappedMedia> {
         let msg = Request::FinishMux { request };
-        self.run(|client| client.call_transport(&msg, &[]).map(expect_media))
+        self.run_session(|client| client.call_transport(&msg, &[]).map(expect_media))
     }
 
     /// Discards `request`'s unfinished mux session.
     pub fn close_mux(&self, request: u64) -> Result<()> {
         let msg = Request::CloseMux { request };
-        self.run(|client| client.call_transport(&msg, &[]).map(expect_ok))
+        self.run_session(|client| client.call_transport(&msg, &[]).map(expect_ok))
     }
 
     /// Opens a standalone low-level MP4 container session inside the supervised child.
@@ -1776,7 +1869,7 @@ impl SupervisedClient {
             frame_rate,
             audio_rate,
         };
-        self.run(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
+        self.run_session(|client| client.call_transport(&msg, &borrowed).map(expect_ok))
     }
 
     /// Appends one unit to standalone container `id` at `offset`, returning the next offset.
@@ -1790,7 +1883,7 @@ impl SupervisedClient {
             unit_bytes: unit.len() as u64,
             offset,
         };
-        self.run(|client| client.call_transport(&msg, &borrowed).map(expect_offset))
+        self.run_session(|client| client.call_transport(&msg, &borrowed).map(expect_offset))
     }
 
     /// Finalizes standalone container `id` with `audio`, returning the completed MP4 in a `memfd`.
@@ -1803,13 +1896,13 @@ impl SupervisedClient {
             id,
             audio_bytes: audio.len() as u64,
         };
-        self.run(|client| client.call_transport(&msg, &borrowed).map(expect_media))
+        self.run_session(|client| client.call_transport(&msg, &borrowed).map(expect_media))
     }
 
     /// Discards standalone container `id` without finalizing.
     pub fn close_container(&self, id: u64) -> Result<()> {
         let msg = Request::CloseContainer { id };
-        self.run(|client| client.call_transport(&msg, &[]).map(expect_ok))
+        self.run_session(|client| client.call_transport(&msg, &[]).map(expect_ok))
     }
 
     /// Decodes, resizes, and crops a condition image via `memfd`.
