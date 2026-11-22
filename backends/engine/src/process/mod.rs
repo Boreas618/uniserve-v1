@@ -873,6 +873,9 @@ pub(crate) struct MainProcess {
     chat: Option<Arc<chat::ChatEngine>>,
     /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
     ending: Option<Result<()>>,
+    /// Whether the supervising daemon ended this process with `SIGTERM`: its requests then leave
+    /// as lost ([`MainProcess::end`]), for the daemon to continue elsewhere.
+    terminated: bool,
 }
 
 impl MainProcess {
@@ -1009,6 +1012,7 @@ impl MainProcess {
             changes: 0,
             chat: None,
             ending: None,
+            terminated: false,
         })
     }
 
@@ -1853,6 +1857,7 @@ impl MainProcess {
             Input::RoomWanted(devices, response) => self.want_room(devices, response),
             Input::Terminate => {
                 tracing::info!("received SIGTERM; shutting down the engine in order");
+                self.terminated = true;
                 self.ending.get_or_insert(Ok(()));
             }
             Input::LinkClosed(reason) => {
@@ -2028,6 +2033,9 @@ impl MainProcess {
 
         self.lifecycle = Lifecycle::Stopped;
         self.refuse_held("the engine shut down");
+        if self.terminated {
+            self.lose_requests();
+        }
         self.metrics();
         // Every scheduler ends the requests it holds as aborted and stops, and their events are
         // written before the engine states that it stopped.
@@ -2048,6 +2056,39 @@ impl MainProcess {
             process.shutdown();
         }
         Ok(())
+    }
+
+    /// Ends every request the schedulers hold as lost (`Migratable { Loss }`), at the next step
+    /// boundary of each, and returns once none is left: the supervising daemon ended this
+    /// process with `SIGTERM`, so the requests compute nothing more here, and the daemon
+    /// continues each from its record on the engine that serves next. The requests' terminals
+    /// reach the daemon with the schedulers' other outputs as the engine closes; a request whose
+    /// shutdown ended it as aborted would end its response instead.
+    fn lose_requests(&mut self) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let inboxes: Vec<Sender<crate::scheduler::Message>> = engine
+            .schedulers
+            .iter()
+            .map(|scheduler| scheduler.inbox.clone())
+            .collect();
+        match epoch::drain_for(
+            proto::request::MigrationCause::Loss,
+            &inboxes,
+            Some(Instant::now()),
+            false,
+        ) {
+            // A scheduler that stopped replies to nothing: its requests ended with it.
+            Ok(replies) => {
+                for replied in replies {
+                    let _ = replied.recv();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a scheduler took no drain; its requests end with it");
+            }
+        }
     }
 
     /// The start ended: the engine is installed, and parks or opens admission.
