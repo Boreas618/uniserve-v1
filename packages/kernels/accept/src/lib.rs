@@ -195,6 +195,14 @@ mod tests {
                 other => Err(Error::new(format!("unexpected interface {other}"))),
             }
         }
+
+        fn startup(&mut self, interface: &str) -> Result<u32> {
+            // The device, the one service the kernel reaches, under a number no tensor has.
+            match interface {
+                "Device" => Ok(u32::MAX),
+                other => Err(Error::new(format!("unexpected startup service {other}"))),
+            }
+        }
     }
 
     #[test]
