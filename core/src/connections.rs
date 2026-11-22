@@ -1251,6 +1251,11 @@ fn conn_remove_at(
 
 /// Inclusive closed-ID ranges `(lo, hi)` are non-empty, strictly sorted, and separated
 /// by at least one gap (`r[i].1 + 1 < r[i + 1].0`) so adjacent closes always coalesce.
+///
+/// Opaque: only the range operations and lemmas that build or search the ranges reveal it, and
+/// everything else carries it as one fact of `inv`. Its gap conjunct is triggered by `r[i]` and
+/// mentions `r[i + 1]`, a matching loop along the ranges in every query that unfolds it.
+#[verifier::opaque]
 spec fn ranges_wf(r: Seq<(ConnId, ConnId)>) -> bool {
     &&& forall|i: int| 0 <= i < r.len() ==> (#[trigger] r[i]).0 <= r[i].1
     &&& forall|i: int| 0 <= i < r.len() - 1 ==> ((#[trigger] r[i]).1 as int) + 1 < (r[i + 1].0 as int)
@@ -1269,6 +1274,7 @@ proof fn lemma_ranges_ordered(r: Seq<(ConnId, ConnId)>, i: int, j: int)
         (r[i].1 as int) + 1 < (r[j].0 as int),
     decreases j - i,
 {
+    reveal(ranges_wf);
     if j == i + 1 {
         assert((r[i].1 as int) + 1 < (r[i + 1].0 as int));
     } else {
@@ -1326,6 +1332,9 @@ fn range_contains(ranges: &Vec<(ConnId, ConnId)>, id: ConnId) -> (res: Result<us
             }
         }
 {
+    proof {
+        reveal(ranges_wf);
+    }
     let mut lo: usize = 0;
     let mut hi: usize = ranges.len();
     while lo < hi
@@ -1336,6 +1345,9 @@ fn range_contains(ranges: &Vec<(ConnId, ConnId)>, id: ConnId) -> (res: Result<us
             forall|i: int| hi <= i < ranges@.len() ==> id < ranges@[i].0,
         decreases hi - lo,
     {
+        proof {
+            reveal(ranges_wf);
+        }
         let mid = lo + (hi - lo) / 2;
         let r = ranges[mid];
         if r.1 < id {
@@ -1402,6 +1414,7 @@ proof fn lemma_range_merge_both(
         forall|x: ConnId|
             #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id),
 {
+    reveal(ranges_wf);
     reveal(ranges_contains);
     assert(new_r.len() == old_r.len() - 1);
     assert forall|i: int| 0 <= i < new_r.len() implies
@@ -1483,6 +1496,7 @@ proof fn lemma_range_merge_left(
         forall|x: ConnId|
             #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id),
 {
+    reveal(ranges_wf);
     reveal(ranges_contains);
     assert forall|i: int| 0 <= i < new_r.len() - 1 implies
         ((#[trigger] new_r[i]).1 as int) + 1 < (new_r[i + 1].0 as int)
@@ -1531,6 +1545,7 @@ proof fn lemma_range_merge_right(
         forall|x: ConnId|
             #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id),
 {
+    reveal(ranges_wf);
     reveal(ranges_contains);
     assert forall|i: int| 0 <= i < new_r.len() - 1 implies
         ((#[trigger] new_r[i]).1 as int) + 1 < (new_r[i + 1].0 as int)
@@ -1609,6 +1624,7 @@ proof fn lemma_range_insert_isolated_wf(
     ensures
         ranges_wf(new_r),
 {
+    reveal(ranges_wf);
     assert forall|i: int| 0 <= i < new_r.len() implies
         (#[trigger] new_r[i]).0 <= new_r[i].1
     by {
@@ -1691,6 +1707,9 @@ fn range_insert(ranges: &mut Vec<(ConnId, ConnId)>, id: ConnId)
             #[trigger] ranges_contains(final(ranges)@, x)
                 <==> (ranges_contains(old(ranges)@, x) || x == id),
 {
+    proof {
+        reveal(ranges_wf);
+    }
     let Err(ins) = range_contains(ranges, id) else {
         return;
     };
@@ -1732,6 +1751,9 @@ fn ranges_check(r: &Vec<(ConnId, ConnId)>) -> (ok: bool)
     ensures
         ok == ranges_wf(r@),
 {
+    proof {
+        reveal(ranges_wf);
+    }
     let n = r.len();
     let mut i: usize = 0;
     while i < n
@@ -1746,6 +1768,7 @@ fn ranges_check(r: &Vec<(ConnId, ConnId)>) -> (ok: bool)
         let (lo, hi) = r[i];
         if lo > hi {
             proof {
+                reveal(ranges_wf);
                 assert(!((r@[i as int]).0 <= r@[i as int].1));
             }
             return false;
@@ -1754,6 +1777,7 @@ fn ranges_check(r: &Vec<(ConnId, ConnId)>) -> (ok: bool)
             let next_lo = r[i + 1].0;
             if hi == u64::MAX || hi + 1 >= next_lo {
                 proof {
+                    reveal(ranges_wf);
                     assert(!(((r@[i as int]).1 as int) + 1 < (r@[i as int + 1].0 as int)));
                 }
                 return false;
@@ -3030,6 +3054,9 @@ impl Connections {
             res.inv(),
             Self::spec_init(res, listeners@.to_set()),
     {
+        proof {
+            reveal(ranges_wf);
+        }
         let mut sorted: Vec<ListenerId> = Vec::with_capacity(listeners.len());
         let mut i: usize = 0;
         while i < listeners.len()
@@ -3187,6 +3214,9 @@ impl Connections {
         let ghost closed_view = closed_ranges@;
         proof {
             if !ranges_wf(closed_given) {
+                assert(ranges_wf(closed_view)) by {
+                    reveal(ranges_wf);
+                };
                 assert forall|c: ConnId| !#[trigger] ranges_contains(closed_view, c) by {
                     lemma_ranges_empty_absent(closed_view, c);
                 };
@@ -4600,10 +4630,6 @@ impl Connections {
             Self::spec_stutter_fault(*old(self), *final(self))
                 || Self::spec_close_conn(*old(self), *final(self), connection),
     {
-        // The closed ranges change only through `range_insert`, whose contract carries their
-        // well-formedness. Unfolded, its gap conjunct (triggered by `r[i]`, mentioning
-        // `r[i + 1]`) is a matching loop along the ranges.
-        hide(ranges_wf);
         if self.execing {
             self.fault(ConnectionFault::ExecInProgress);
             return;
@@ -4838,10 +4864,6 @@ impl Connections {
             final(self).refused == old(self).refused,
             Self::spec_resumed_writes(*old(self), *final(self), first),
     {
-        // The closed ranges are untouched, so their well-formedness carries through the loop as
-        // one fact of `inv`. Unfolded, its gap conjunct (triggered by `r[i]`, mentioning
-        // `r[i + 1]`) is a matching loop along the ranges in every iteration's query.
-        hide(ranges_wf);
         let ghost pre_out_len = old(self).outputs.view().len();
         let ghost first_val = first;
         self.outputs.push_back(first);
