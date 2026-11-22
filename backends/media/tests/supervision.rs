@@ -42,19 +42,21 @@ fn reaped(pid: u32) -> bool {
     !Path::new("/proc").join(pid.to_string()).exists()
 }
 
-/// A call its child does not answer fails once its deadline (the probe's 100 ms) and the grace
-/// have passed: the child is killed and reaped before the call returns, and the request is not
-/// sent again. A call that waited behind it then runs on a fresh child and ends the same way.
+/// A call its child does not answer fails once its deadline and the grace have passed: the child
+/// is killed and reaped before the call returns, and the request is not sent again. While it
+/// waits, the call holds only its own child: a second call started after it runs on a child of
+/// its own and ends at its own, shorter deadline, before the first call does.
 #[test]
-fn an_unanswered_call_ends_its_child_at_the_deadline() {
+fn an_unanswered_call_ends_its_child_at_the_deadline_and_holds_only_that_child() {
     let directory = tempfile::tempdir().unwrap();
     let client = Arc::new(SupervisedClient::with_executable(hung_child(
         directory.path(),
     )));
-    let timeout = Duration::from_millis(100);
-    let bound = timeout + CALL_GRACE + Duration::from_secs(2);
+    let long = Duration::from_secs(3);
+    let short = Duration::from_millis(100);
+    let slack = Duration::from_secs(2);
 
-    let probe = |client: &Arc<SupervisedClient>| {
+    let probe = |client: &Arc<SupervisedClient>, timeout: Duration| {
         let (done, result) = mpsc::channel();
         let probing = Arc::clone(client);
         let started = Instant::now();
@@ -64,7 +66,7 @@ fn an_unanswered_call_ends_its_child_at_the_deadline() {
         });
         result
     };
-    let first = probe(&client);
+    let first = probe(&client, long);
     let started = Instant::now();
     while spawned(directory.path()).is_empty() {
         assert!(
@@ -73,26 +75,33 @@ fn an_unanswered_call_ends_its_child_at_the_deadline() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    // Queued behind the first call, on the client's one child.
-    let second = probe(&client);
+    let second = probe(&client, short);
 
-    let (failed, elapsed) = first.recv_timeout(bound).expect("the first call ended");
+    let (failed, elapsed) = second
+        .recv_timeout(short + CALL_GRACE + slack)
+        .expect("the second call ended at its own deadline, not behind the first");
     assert!(failed);
-    assert!(elapsed >= timeout + CALL_GRACE, "{elapsed:?}");
-    let first_child = spawned(directory.path())[0];
-    assert!(reaped(first_child), "the unanswering child is reaped");
+    assert!(elapsed >= short + CALL_GRACE, "{elapsed:?}");
+    assert!(
+        first.try_recv().is_err(),
+        "the first call is still waiting for its own child"
+    );
 
-    let (failed, _) = second
-        .recv_timeout(bound)
-        .expect("the queued call ran once the first one ended");
+    let (failed, elapsed) = first
+        .recv_timeout(long + CALL_GRACE + slack)
+        .expect("the first call ended");
     assert!(failed);
+    assert!(elapsed >= long + CALL_GRACE, "{elapsed:?}");
     let children = spawned(directory.path());
     assert_eq!(
         children.len(),
         2,
         "one child per call: no request is sent again"
     );
-    assert!(children.iter().all(|&pid| reaped(pid)));
+    assert!(
+        children.iter().all(|&pid| reaped(pid)),
+        "every unanswering child is reaped"
+    );
 }
 
 /// The child runs within its address-space limit and starts within its per-call CPU limit.
