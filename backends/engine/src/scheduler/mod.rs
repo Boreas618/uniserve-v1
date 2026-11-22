@@ -570,14 +570,19 @@ impl Scheduler {
             Message::Prepare(reply) => {
                 let _ = reply.send(self.schedule.preparation());
             }
+            // The time a switch and a commit hold this scheduler's thread between two steps.
             Message::SetSchedule(prepared, reply) => {
-                let switched = self.schedule.switch(*prepared).map_err(Error::Schedule);
+                let switched = service::logging::timed("switch", || {
+                    self.schedule.switch(*prepared).map_err(Error::Schedule)
+                });
                 let _ = reply.send(switched);
             }
             Message::RollbackSchedule(reply) => {
                 let _ = reply.send(self.schedule.rollback());
             }
-            Message::CommitSchedule => self.schedule.commit(),
+            Message::CommitSchedule => {
+                service::logging::timed("commit", || self.schedule.commit());
+            }
             Message::Numerics(numerics, reply) => {
                 self.kv
                     .renumber(numerics, self.requests.values_mut(), &self.groups);
