@@ -9,14 +9,16 @@
 //! and `Model::next` while keeping hot-path latency O(1) and memory bounded across long uptimes.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::num::NonZeroU32;
 
-use proto::request::RequestId;
 use evoserve_core::Machine as _;
+use evoserve_core::decision::{Candidates, Pick};
 use evoserve_core::requests::{Input as ReqInput, RecordState, Requests, Stop};
 use evoserve_core::scheduler::{
     Batch as CoreBatch, Budget as CoreBudget, Input as SchedInput, Launch as CoreLaunch,
-    Output as SchedOutput, Pick as CorePick, Scheduler as CoreScheduler, Work as CoreWork,
+    Output as SchedOutput, Scheduler as CoreScheduler, Work as CoreWork,
 };
+use proto::request::RequestId;
 
 use crate::batch::{Batch, BatchId};
 
@@ -32,8 +34,6 @@ pub(super) struct CoreDriver {
     /// Deferred `(num_groups, max_tokens, max_calls, max_queue_depth)` ceiling update waiting for
     /// in-flight batches to drain before rebuilding `CoreScheduler`.
     pending_ceilings: Option<(u32, u32, usize, u32)>,
-    /// The core's open question of the next step, answered by the step's accepted calls.
-    pick: Option<CorePick>,
     /// The core's faults since the last step was launched.
     faults: Vec<evoserve_core::Fault>,
     /// Per core group, the native batches of each step the core launched there, oldest first,
@@ -41,7 +41,7 @@ pub(super) struct CoreDriver {
     /// step's native batches of that group (one per function) are its parts, and the core's batch
     /// ends, by consuming its launch, when the last of them ends.
     launches: HashMap<u32, VecDeque<(HashSet<BatchId>, CoreLaunch)>>,
-    /// Steps begun, the driver's clock for the core's step questions.
+    /// Steps begun, the driver's clock the core's time is stated in.
     steps: u64,
     /// The core group of every native batch in `launches`.
     launched_batches: HashMap<BatchId, u32>,
@@ -73,7 +73,8 @@ impl CoreDriver {
             call_window: max_queue_depth,
         };
         // Production starvation is enforced by wall-clock `starvation_timeout`; `CoreScheduler`
-        // validates group ownership, budget ceilings, duplicate-writer isolation, and queue depth.
+        // lends only groups with room and ready requests, and checks that a request in flight
+        // stays on its group and that the step stays within stated tokens and budget.
         let scheduler = CoreScheduler::new(num_groups, budget, u32::MAX);
         let requests = Requests::new([0], max_in_flight);
         Self {
@@ -82,7 +83,6 @@ impl CoreDriver {
             queue_depth: max_queue_depth as usize,
             max_in_flight,
             pending_ceilings: None,
-            pick: None,
             faults: Vec::new(),
             launches: HashMap::new(),
             steps: 0,
@@ -106,10 +106,8 @@ impl CoreDriver {
             queue_depth: max_queue_depth.max(1),
             call_window: max_queue_depth.max(1),
         };
-        // The rebuilt scheduler put no question yet, and holds no batch the old one launched:
-        // the next step's clock puts its question.
+        // The rebuilt scheduler holds no batch the old one launched.
         self.scheduler = CoreScheduler::new(num_groups.max(1), budget, u32::MAX);
-        self.pick = None;
         self.launches.clear();
         self.queue_depth = max_queue_depth.max(1) as usize;
         self.max_in_flight = self.queue_depth.max(2);
@@ -204,13 +202,13 @@ impl CoreDriver {
     }
 
     /// The work of a step the core has accepted so far, one core batch per worker group. The step
-    /// clock lets the core put the step's question.
+    /// clock gives the core the step's time.
     pub(super) fn begin_step(&mut self) -> StepPick {
         self.tick();
         StepPick::default()
     }
 
-    /// Gives the core the driver's step clock, so it puts a question the last answer left unasked.
+    /// Gives the core the driver's step clock.
     fn tick(&mut self) {
         self.steps += 1;
         self.scheduler.take(SchedInput::Tick { now: self.steps });
@@ -222,11 +220,12 @@ impl CoreDriver {
     /// waiting by its own state, the fact `Model::next` stated: the prompt left for an ingest call,
     /// one token for a decode, one and its drafts for a verification.
     ///
-    /// The answer is the core's pure `Scheduler::check` of the step with this work added, so the
-    /// caller asks before it changes anything of its own: a refused call leaves nothing behind
-    /// (neither the request's progress nor its batch row), and an accepted one is added to `pick`
-    /// with [`StepPick::add`] once the caller placed its row. The final `Picked` of the step is the
-    /// same check of the same state, so it accepts what each call was accepted under.
+    /// The answer is the core's pure `Scheduler::judge` of the step with this work added, as an
+    /// answer of its step decision ([`answer`]), so the caller asks before it changes anything of
+    /// its own: a refused call leaves nothing behind (neither the request's progress nor its batch
+    /// row), and an accepted one is added to `pick` with [`StepPick::add`] once the caller placed
+    /// its row. The step's decision is the same judgement of the same state, so it accepts what
+    /// each call was accepted under.
     pub(super) fn admits(
         &mut self,
         pick: &StepPick,
@@ -247,18 +246,33 @@ impl CoreDriver {
         }
 
         let trial = pick.with(group, id, tokens);
-        self.scheduler.check(&trial).map_err(|fault| {
+        self.judged(&trial).map_err(|refusal| {
             package::Fault::Illegal(format!(
-                "evoserve-core scheduler refused request {} on group {group}: {fault:?}",
+                "evoserve-core scheduler refused request {} on group {group}: {refusal}",
                 id.0
             ))
         })
     }
 
-    /// Launches the step `pick` holds (`Input::Picked`) as the native batches `sealed`, and records
-    /// each accepted call's in-flight bound in `CoreRequests` (`Input::Launch`).
+    /// Whether the core accepts `batches` as the answer of its step decision: every group and
+    /// request one it lends ([`answer`]), and the answer within what no type states (`Pinned`,
+    /// `BeyondPending`, `BeyondBudget`).
+    fn judged(&self, batches: &[CoreBatch]) -> Result<(), String> {
+        let mut unlent = None;
+        let judged = self
+            .scheduler
+            .judge(|requests, groups| answer(requests, groups, batches, &mut unlent));
+        match unlent {
+            Some(unlent) => Err(unlent),
+            None => judged.map_err(|fault| fault.to_string()),
+        }
+    }
+
+    /// Launches the step `pick` holds, the answer of the core's step decision
+    /// (`Scheduler::decide`), as the native batches `sealed`, and records each accepted call's
+    /// in-flight bound in `CoreRequests` (`Input::Launch`).
     ///
-    /// Every call of `pick` was accepted by [`Self::admits`] against the state `Picked` sees, so a
+    /// Every call of `pick` was accepted by [`Self::admits`] against the state the decision sees, so a
     /// refusal here is a defect of the scheduler's own bookkeeping, returned as an error the
     /// caller fails the scheduler with: native progress already advanced for these calls.
     pub(super) fn launch(
@@ -270,18 +284,17 @@ impl CoreDriver {
         if pick.batches.is_empty() {
             return Ok(());
         }
-        // The calls were accepted against the state the open question was put in; a question the
-        // last answer left unasked is put by the step clock.
-        if self.pick.is_none() {
-            self.tick();
+        // The calls were accepted against the state the decision sees.
+        if let Err(refusal) = self.judged(&pick.batches) {
+            return Err(format!(
+                "evoserve-core refused a step whose every call it accepted: {refusal}"
+            ));
         }
-        let Some(question) = self.pick.take() else {
-            return Err(
-                "evoserve-core put no question for a step whose every call it accepted".to_owned(),
-            );
-        };
         self.faults.clear();
-        self.scheduler.take(question.answer(pick.batches));
+        self.scheduler.decide(|requests, groups| {
+            let mut unlent = None;
+            answer(requests, groups, &pick.batches, &mut unlent)
+        });
         let launched = self.drain_scheduler();
         if let Some(fault) = self.faults.first() {
             return Err(format!(
@@ -440,13 +453,12 @@ impl CoreDriver {
         ))
     }
 
-    /// Takes the core scheduler's outputs: its question is kept to be answered, its faults are
-    /// recorded, and the launches are returned in the order the core gave them.
+    /// Takes the core scheduler's outputs: its faults are recorded, and the launches are returned
+    /// in the order the core gave them.
     fn drain_scheduler(&mut self) -> Vec<CoreLaunch> {
         let mut launched = Vec::new();
         while let Some(output) = self.scheduler.next() {
             match output {
-                SchedOutput::Pick(question) => self.pick = Some(question),
                 SchedOutput::Launch(launch) => launched.push(launch),
                 SchedOutput::Fault(fault) => self.faults.push(fault),
             }
@@ -457,6 +469,70 @@ impl CoreDriver {
     fn drain_requests(&mut self) {
         while self.requests.next().is_some() {}
     }
+}
+
+/// An answer of the core's step decision ([`CoreScheduler::decide`]).
+type Answer<'s> = Vec<(Pick<'s, u32>, Vec<(Pick<'s, u64>, NonZeroU32)>)>;
+
+/// `batches`, the step's work as the engine formed it, as the answer of the core's step
+/// decision: each group and request the pick of it among the candidates the core lends.
+///
+/// The engine forms a step from the schedule's answer over its own request table, so the core's
+/// decision is re-expressed here by naming its candidates; a group or request the core does not
+/// lend (a group whose queue is full, a request with no tokens waiting or at the queue's depth,
+/// one named twice, a work of no token) is set in `unlent`, and the answer is then empty.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the engine's own request table still forms the step, so this is the one host code \
+              that names the core's candidates by their views, until the core lends the schedule \
+              its candidates directly"
+)]
+fn answer<'s>(
+    requests: Candidates<'s, u64>,
+    groups: Candidates<'s, u32>,
+    batches: &[CoreBatch],
+    unlent: &mut Option<String>,
+) -> Answer<'s> {
+    let mut requests: HashMap<u64, Pick<'s, u64>> = requests
+        .split()
+        .into_iter()
+        .map(|(pick, id)| (id, pick))
+        .collect();
+    let mut groups: HashMap<u32, Pick<'s, u32>> = groups
+        .split()
+        .into_iter()
+        .map(|(pick, id)| (id, pick))
+        .collect();
+
+    let mut answer = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let Some(group) = groups.remove(&batch.group) else {
+            *unlent = Some(format!(
+                "the core lends no batch of group {} in this step: its queue is full",
+                batch.group
+            ));
+            return Vec::new();
+        };
+
+        let mut work = Vec::with_capacity(batch.work.len());
+        for entry in &batch.work {
+            let Some(request) = requests.remove(&entry.request) else {
+                *unlent = Some(format!(
+                    "the core lends no step of request {}: it has no tokens waiting, its steps \
+                     in flight fill the queue's depth, or the step names it twice",
+                    entry.request
+                ));
+                return Vec::new();
+            };
+            let Some(tokens) = NonZeroU32::new(entry.tokens) else {
+                *unlent = Some(format!("request {} computes no token", entry.request));
+                return Vec::new();
+            };
+            work.push((request, tokens));
+        }
+        answer.push((group, work));
+    }
+    answer
 }
 
 /// The core's group index of native batch `batch`: its worker group's position among `groups`.

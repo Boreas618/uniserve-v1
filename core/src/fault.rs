@@ -46,16 +46,10 @@ pub enum Fault {
     /// The package attempted to register an implementation after `main` returned.
     Sealed { interface: String, key: String },
 
-    /// A batch names a group the deployment does not have, one the step names twice, or one with
-    /// `queue_depth` batches in flight.
-    NoGroup(GroupId),
-
-    /// A piece of work names a request that is not running, one with `call_window` steps in
-    /// flight, or one whose steps in flight run on another group.
-    NoRequest(RequestId),
-
-    /// A piece of work computes no token.
-    NoTokens(RequestId),
+    // NAME-PENDING: `Pinned`.
+    /// A piece of work places a request whose steps are in flight on another group than the one
+    /// computing them.
+    Pinned { request: RequestId, group: GroupId },
 
     /// More tokens than the model stated for the request's next step.
     BeyondPending {
@@ -73,9 +67,6 @@ pub enum Fault {
 
     /// More tokens or more requests than the step's budget.
     BeyondBudget,
-
-    /// One request in two pieces of work of one step.
-    Twice(RequestId),
 
     /// A request was ready and was given no token for more steps than the stall bound.
     Stalled { request: RequestId, steps: u32 },
@@ -110,9 +101,9 @@ impl fmt::Display for Fault {
             Self::Sealed { interface, key } => {
                 write!(formatter, "Fault::Sealed({interface} at `{key}`)")
             }
-            Self::NoGroup(group) => write!(formatter, "Fault::NoGroup({group})"),
-            Self::NoRequest(request) => write!(formatter, "Fault::NoRequest({request})"),
-            Self::NoTokens(request) => write!(formatter, "Fault::NoTokens({request})"),
+            Self::Pinned { request, group } => {
+                write!(formatter, "Fault::Pinned(request={request}, group={group})")
+            }
             Self::BeyondPending {
                 request,
                 tokens,
@@ -130,7 +121,6 @@ impl fmt::Display for Fault {
                 "Fault::BeyondRoom(group={group}, needed={needed}, free={free})"
             ),
             Self::BeyondBudget => formatter.write_str("Fault::BeyondBudget"),
-            Self::Twice(request) => write!(formatter, "Fault::Twice({request})"),
             Self::Stalled { request, steps } => {
                 write!(formatter, "Fault::Stalled(request={request}, steps={steps})")
             }

@@ -644,7 +644,7 @@ fn a_call_the_core_refuses_changes_nothing() {
         batches.is_empty(),
         "no batch holds a refused call: {batches:?}"
     );
-    assert!(refused.is_some_and(|fault| fault.contains("NoGroup")));
+    assert!(refused.is_some_and(|fault| fault.contains("lends no batch of group 0")));
     assert_eq!(
         (progress(&bench, prefill), progress(&bench, decode)),
         before

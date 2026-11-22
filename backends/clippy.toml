@@ -1,0 +1,17 @@
+# Clippy's configuration of the backend crates. Clippy reads only the nearest `clippy.toml`, so
+# this one repeats the workspace's.
+
+# A failed unwrap in a test is the test's failure report (the workspace's `clippy.toml`).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# A decision is a package's (`evoserve_core::decision`): the base lends a decision's candidates
+# and reads back which candidate each returned pick names, and never chooses among them. Splitting
+# candidates is the only way to obtain a pick, and partitioning them the way to divide a decision,
+# so no backend calls either: on the host, the one code that does is the proxy the interface macro
+# generates in the interface crate, which turns the positions a package's instance returned into
+# picks. An `impl` of a decision interface in a backend can therefore answer nothing.
+disallowed-methods = [
+  { path = "evoserve_core::decision::Candidates::split", reason = "a decision is a package's: the base lends candidates and never picks among them" },
+  { path = "evoserve_core::decision::Candidates::partition", reason = "a decision is a package's: the base lends candidates and never divides them" },
+]
