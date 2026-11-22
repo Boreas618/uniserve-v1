@@ -1,0 +1,756 @@
+"""The ``commit`` and ``compact_entries`` kernels on a GPU.
+
+After every step's forward the base applies the step's commit flags and
+proposal to the requests' progress on the device (``evoserve::progress``):
+a staged row commits its positions, a row on the device the root-to-node path
+of its proposal tree that stands, compacted to a prefix of the row when it
+is a branch, whose cache entries ``compact_entries`` then moves for every
+appended context. Each case holds the kernels to a reference written here
+from the operator's contract.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.gpu,
+    pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="requires a CUDA device"
+    ),
+]
+
+#: The kernels' directory, as the package compiles it.
+KERNELS = (
+    Path(__file__).resolve().parents[2]
+    / "packages"
+    / "kernels"
+    / "builtin-kernels"
+    / "kernels"
+    / "sequence"
+    / "commit"
+)
+
+NONE = 0xFFFFFFFF
+
+#: The views one `compact_entries` launch binds at most.
+VIEWS = 32
+
+
+def load(name: str) -> ModuleType:
+    """The kernel module ``name``, loaded from its file."""
+    spec = importlib.util.spec_from_file_location(name, KERNELS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def kernel() -> ModuleType:
+    """The ``commit`` kernel's module."""
+    return load("commit")
+
+
+@pytest.fixture(scope="module")
+def compact() -> ModuleType:
+    """The ``compact_entries`` kernel's module."""
+    return load("compact_entries")
+
+
+def u32(values: list[int]) -> torch.Tensor:
+    """A U32 device tensor of ``values``."""
+    return torch.tensor(values, dtype=torch.int64).to(torch.uint32).cuda()
+
+
+def i32(values: list[int]) -> torch.Tensor:
+    """An I32 device tensor of ``values``."""
+    return torch.tensor(values, dtype=torch.int32).cuda()
+
+
+def ints(tensor: torch.Tensor) -> list:
+    """The values of an integer device tensor, nested as its shape."""
+    return tensor.to(torch.int64).cpu().tolist()
+
+
+@dataclass
+class Progress:
+    """The slots' progress the operator advances, as host lists."""
+
+    lengths: list[int]
+    future: list[list[int]]
+    future_parents: list[list[int]]
+    logical: list[int]
+    sampling: list[int]
+    penalties: list[list[int]]
+
+    @classmethod
+    def blank(cls, slots: int, width: int, vocabulary: int) -> Progress:
+        """Progress of ``slots`` slots and the padding row, with values a
+        commit that writes nothing leaves as they are.
+        """  # noqa: D205
+        return cls(
+            lengths=[100 + s for s in range(slots + 1)],
+            future=[[7] * width for _ in range(slots + 1)],
+            future_parents=[[5] * width for _ in range(slots + 1)],
+            logical=[200 + s for s in range(slots + 1)],
+            sampling=[300 + s for s in range(slots + 1)],
+            penalties=[[0] * vocabulary for _ in range(slots)],
+        )
+
+
+@dataclass
+class Step:
+    """One step's inputs to ``commit``, as host lists."""
+
+    rows: list[list[int]]
+    sampled: list[list[int]]
+    tokens: list[int]
+    positions: list[int]
+    drawn: list[int]
+    parents: list[int]
+    commit: list[int] | None = None
+    proposal: list[list[int]] | None = None
+    proposal_parents: list[list[int]] | None = None
+    live_blocks: list[int] | None = None
+    token_blocks: list[int] | None = None
+    vocabulary: int = 64
+    width: int = 4
+    outputs: dict = field(default_factory=dict)
+
+
+def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
+    """The progress and outputs the operator's contract states for ``step``."""
+    after = copy.deepcopy(progress)
+    rows = len(step.rows)
+    tokens = len(step.positions)
+    committed = [0] * rows
+    state = [[-1] * rows, [-1] * rows]
+    # A token of no row keeps what it held (`run` starts it at 9); every
+    # token of a row moves nothing unless its row compacts a path.
+    moves = [[9] * tokens, [9] * tokens]
+    for _, first, count, *_ in step.rows:
+        for at in range(first, min(first + count, tokens)):
+            moves[0][at] = moves[1][at] = -1
+
+    def propose(row: int, slot: int) -> None:
+        for column in range(step.width - 1):
+            after.future[slot][1 + column] = NONE
+            after.future_parents[slot][1 + column] = -1
+        if step.proposal is None:
+            return
+        for column in range(step.width - 1):
+            token = step.proposal[row][column]
+            if token >= step.vocabulary:
+                break
+            after.future[slot][1 + column] = token
+            after.future_parents[slot][1 + column] = (
+                step.proposal_parents[row][column] + 1
+            )
+
+    for row, (fields, (logits, logits_rows, flags)) in enumerate(
+        zip(step.rows, step.sampled)
+    ):
+        slot, first, count, _, _, start = fields[:6]
+        counts = flags & 1 != 0
+        if slot >= len(progress.penalties):
+            continue
+        if first + count > tokens:
+            committed[row] = NONE
+            continue
+
+        if start != NONE:
+            samples = logits_rows > 0 and count > 0
+            token = step.tokens[logits + logits_rows - 1] if samples else 0
+            if samples and (
+                logits + logits_rows > len(step.tokens)
+                or token >= step.vocabulary
+            ):
+                committed[row] = NONE
+                continue
+            committed[row] = count
+            after.lengths[slot] = start + count
+            if samples:
+                last = first + count - 1
+                after.future[slot][0] = token
+                after.future_parents[slot][0] = -1
+                after.logical[slot] = step.positions[last] + 1
+                after.sampling[slot] = step.drawn[last] + 1
+                if counts:
+                    after.penalties[slot][token] += 1
+                propose(row, slot)
+            continue
+
+        held = min(count, logits_rows)
+        if logits + held > len(step.tokens):
+            committed[row] = NONE
+            continue
+        standing = [
+            t
+            for t in range(held)
+            if step.commit is None or step.commit[logits + t] != 0
+        ]
+        path = (
+            bool(standing)
+            and standing[0] == 0
+            and step.parents[first] == -1
+            and all(
+                step.parents[first + standing[k]] == standing[k - 1]
+                for k in range(1, len(standing))
+            )
+            and all(step.tokens[logits + t] < step.vocabulary for t in standing)
+        )
+        if not path:
+            committed[row] = NONE
+            continue
+
+        last = standing[-1]
+        committed[row] = len(standing)
+        after.lengths[slot] += len(standing)
+        after.future[slot][0] = step.tokens[logits + last]
+        after.future_parents[slot][0] = -1
+        after.logical[slot] = step.positions[first + last] + 1
+        after.sampling[slot] = step.drawn[first + last] + 1
+        if step.token_blocks is not None and count > 1:
+            state[0][row] = step.token_blocks[first + last]
+            state[1][row] = step.live_blocks[row]
+        propose(row, slot)
+        for t in standing:
+            if counts:
+                after.penalties[slot][step.tokens[logits + t]] += 1
+        for k, t in enumerate(standing):
+            if t != k:
+                moves[0][first + k] = first + t
+                moves[1][first + k] = first + k
+
+    return after, {
+        "committed": committed,
+        "state_from": state[0],
+        "state_into": state[1],
+        "cache_from": moves[0],
+        "cache_into": moves[1],
+    }
+
+
+def run(
+    kernel: ModuleType, step: Step, progress: Progress, block: int = 4
+) -> tuple[Progress, dict]:
+    """The progress and outputs the kernel computes for ``step``."""
+    rows = len(step.rows)
+    tokens = len(step.positions)
+    width = step.width
+    lengths = i32(progress.lengths)
+    future = u32(sum(progress.future, [])).reshape(-1, width)
+    future_parents = i32(sum(progress.future_parents, [])).reshape(-1, width)
+    logical = i32(progress.logical)
+    sampling = i32(progress.sampling)
+    penalties = i32(sum(progress.penalties, [])).reshape(-1, step.vocabulary)
+    # The outputs start at values no rule writes.
+    committed = u32([9] * rows)
+    state_from = i32([9] * rows)
+    state_into = i32([9] * rows)
+    cache_from = i32([9] * tokens)
+    cache_into = i32([9] * tokens)
+
+    tokens_u32 = u32(step.tokens)
+    # A tensor the kernel does not read stands in for an unbound one.
+    commit = u32(step.commit) if step.commit is not None else tokens_u32
+    proposal = (
+        u32(sum(step.proposal, [])) if step.proposal is not None else tokens_u32
+    )
+    proposal_parents = (
+        i32(sum(step.proposal_parents, []))
+        if step.proposal_parents is not None
+        else lengths
+    )
+    live_blocks = (
+        u32(step.live_blocks) if step.live_blocks is not None else tokens_u32
+    )
+    token_blocks = (
+        u32(step.token_blocks) if step.token_blocks is not None else tokens_u32
+    )
+
+    kernel.commit[(rows,)](
+        u32(sum(step.rows, [])).reshape(rows, 8),
+        u32(sum(step.sampled, [])).reshape(rows, 3),
+        tokens_u32,
+        commit,
+        proposal,
+        proposal_parents,
+        i32(step.positions),
+        i32(step.drawn),
+        i32(step.parents),
+        live_blocks,
+        token_blocks,
+        lengths,
+        future,
+        future_parents,
+        logical,
+        sampling,
+        penalties,
+        committed,
+        state_from,
+        state_into,
+        cache_from,
+        cache_into,
+        len(progress.penalties),
+        tokens,
+        len(step.tokens),
+        step.vocabulary,
+        WIDTH=width,
+        STANDS_ALL=step.commit is None,
+        PROPOSES=step.proposal is not None,
+        STATES=step.token_blocks is not None,
+        BLOCK=block,
+        COLUMNS=max(1, 1 << (width - 2).bit_length()),
+    )
+    after = Progress(
+        lengths=ints(lengths),
+        future=ints(future),
+        future_parents=ints(future_parents),
+        logical=ints(logical),
+        sampling=ints(sampling),
+        penalties=ints(penalties),
+    )
+    outputs = {
+        "committed": ints(committed),
+        "state_from": ints(state_from),
+        "state_into": ints(state_into),
+        "cache_from": ints(cache_from),
+        "cache_into": ints(cache_into),
+    }
+    step.outputs = outputs
+    return after, outputs
+
+
+def device_row(
+    slot: int, first: int, count: int, logits: int, flags: int = 1
+) -> tuple[list[int], list[int]]:
+    """A row that continues from its slot's progress, and its logits rows."""
+    return [slot, first, count, count, 0, NONE, 0, 0], [logits, count, flags]
+
+
+def staged_row(
+    slot: int, first: int, count: int, start: int, logits: int, samples: bool
+) -> tuple[list[int], list[int]]:
+    """A prompt chunk at cache position ``start``, and its logits row."""
+    return (
+        [slot, first, count, count, 0, start, 0, 0],
+        [logits, int(samples), 1],
+    )
+
+
+def tree_step(
+    parents: list[int], commit: list[int], vocabulary: int = 64
+) -> Step:
+    """A verification of one row on slot 1 whose proposal tree is
+    ``parents`` and whose standing flags are ``commit``, at length 40 and
+    rotary position 40: each token's rotary and draw positions are its depth
+    after 40 and 41, and the state after token ``t`` is in block ``50 + t``.
+    """  # noqa: D205
+    count = len(parents)
+    depth = [0] * count
+    for t in range(1, count):
+        depth[t] = depth[parents[t]] + 1 if parents[t] >= 0 else 0
+    fields, sampled = device_row(1, 0, count, 0)
+    return Step(
+        rows=[fields],
+        sampled=[sampled],
+        tokens=[10 + t for t in range(count)],
+        positions=[40 + d for d in depth],
+        drawn=[41 + d for d in depth],
+        parents=parents,
+        commit=commit,
+        proposal=[[30 + column for column in range(count - 1)]],
+        proposal_parents=[list(range(-1, count - 2))],
+        live_blocks=[3],
+        token_blocks=[50 + t for t in range(count)],
+        vocabulary=vocabulary,
+        width=count,
+    )
+
+
+def check(kernel: ModuleType, step: Step, slots: int, block: int = 4) -> dict:
+    """Runs ``step`` on fresh progress of ``slots`` slots and holds the
+    kernel's progress and outputs to the reference's; returns the outputs.
+    """  # noqa: D205
+    progress = Progress.blank(slots, step.width, step.vocabulary)
+    expected, outputs = reference(step, progress)
+    after, computed = run(kernel, step, progress, block)
+    assert computed == outputs
+    assert after == expected
+    return computed
+
+
+def test_a_chain_commits_its_standing_prefix(kernel: ModuleType) -> None:
+    # Slot 0 verifies a chain of three drafts of which two stand; slot 2 one
+    # of which none stands, its future token alone.
+    first, first_sampled = device_row(0, 0, 4, 0)
+    second, second_sampled = device_row(2, 4, 4, 4)
+    step = Step(
+        rows=[first, second],
+        sampled=[first_sampled, second_sampled],
+        tokens=[11, 12, 13, 14, 21, 22, 23, 24],
+        positions=[9, 10, 11, 12, 30, 31, 32, 33],
+        drawn=[10, 11, 12, 13, 31, 32, 33, 34],
+        parents=[-1, 0, 1, 2, -1, 0, 1, 2],
+        commit=[1, 1, 1, 0, 1, 0, 0, 0],
+        proposal=[[61, 62, 63], [5, 6, 63]],
+        proposal_parents=[[-1, 0, 1], [-1, -1, 0]],
+        live_blocks=[3, 4],
+        token_blocks=[50, 51, 52, 53, 54, 55, 56, 57],
+    )
+    outputs = check(kernel, step, slots=3)
+
+    assert outputs["committed"] == [3, 1]
+    # The state after each row's last standing token becomes its live state.
+    assert outputs["state_from"] == [52, 54]
+    assert outputs["state_into"] == [3, 4]
+    # A prefix moves no entry.
+    assert outputs["cache_from"] == [-1] * 8
+    assert outputs["cache_into"] == [-1] * 8
+
+
+def test_a_tree_branch_is_compacted_to_a_prefix(kernel: ModuleType) -> None:
+    # Tokens 1 and 2 follow the root, 3 follows 2, 4 follows 1; the branch
+    # 0, 2, 3 stands. Its tokens move to row indices 0, 1, 2, and the slot
+    # continues after token 3, whose state is in block 53.
+    step = tree_step([-1, 0, 0, 2, 1], [1, 0, 1, 1, 0])
+    outputs = check(kernel, step, slots=2)
+
+    assert outputs["committed"] == [3]
+    assert outputs["cache_from"] == [-1, 2, 3, -1, -1]
+    assert outputs["cache_into"] == [-1, 1, 2, -1, -1]
+    assert outputs["state_from"] == [53]
+    assert outputs["state_into"] == [3]
+
+
+def test_a_branch_compacts_across_the_blocks_of_a_row(
+    kernel: ModuleType,
+) -> None:
+    # A chain of tokens 0..2, then a branch at 3 the path skips: 0, 1, 2, 4,
+    # 5, 6, 7 stand, read four tokens at a time.
+    step = tree_step([-1, 0, 1, 2, 2, 4, 5, 6], [1, 1, 1, 0, 1, 1, 1, 1])
+    outputs = check(kernel, step, slots=2, block=4)
+
+    assert outputs["committed"] == [7]
+    assert outputs["cache_from"] == [-1, -1, -1, 4, 5, 6, 7, -1]
+    assert outputs["cache_into"] == [-1, -1, -1, 3, 4, 5, 6, -1]
+
+
+@pytest.mark.parametrize(
+    ("parents", "commit"),
+    [
+        # Token 3 follows token 1, not the standing token 2 before it.
+        ([-1, 0, 0, 1], [1, 0, 1, 1]),
+        # Two siblings stand.
+        ([-1, 0, 0, 1], [1, 1, 1, 0]),
+        # The root does not stand.
+        ([-1, 0, 0, 1], [0, 1, 0, 1]),
+        # Nothing stands.
+        ([-1, 0, 1, 2], [0, 0, 0, 0]),
+        # A column that held no proposal has no parent: it is no path's.
+        ([-1, -1, 1, 2], [1, 1, 0, 0]),
+    ],
+)
+def test_a_standing_set_that_is_no_path_is_a_row_error(
+    kernel: ModuleType, parents: list[int], commit: list[int]
+) -> None:
+    outputs = check(kernel, tree_step(parents, commit), slots=2)
+
+    assert outputs["committed"] == [NONE]
+    assert outputs["state_from"] == [-1]
+    assert outputs["cache_from"] == [-1] * 4
+
+
+def test_a_staged_row_commits_its_chunk_and_samples_after_it(
+    kernel: ModuleType,
+) -> None:
+    # Slot 0 computes a middle chunk of six tokens from cache position 8 and
+    # samples nothing; slot 1 its prompt's last chunk of three from 4, whose
+    # token after it is 44; slot 2, padding, holds a chunk on no slot.
+    middle, middle_sampled = staged_row(0, 0, 6, 8, 0, samples=False)
+    last, last_sampled = staged_row(1, 6, 3, 4, 0, samples=True)
+    padding = [NONE, 9, 0, 1, 0, 0, 0, 0]
+    step = Step(
+        rows=[middle, last, padding],
+        sampled=[middle_sampled, last_sampled, [0, 0, 0]],
+        tokens=[44],
+        positions=[8, 9, 10, 11, 12, 13, 4, 5, 6, 0],
+        drawn=[9, 10, 11, 12, 13, 14, 5, 6, 7, 0],
+        parents=[-1, 0, 1, 2, 3, 4, -1, 0, 1, -1],
+        proposal=[[1, 2, 3], [33, 34, 64]],
+        proposal_parents=[[-1, 0, 1], [-1, 0, 1]],
+    )
+    outputs = check(kernel, step, slots=3)
+
+    assert outputs["committed"] == [6, 3, 0]
+    assert outputs["cache_from"] == [-1] * 9 + [9]
+
+
+def test_every_logits_row_stands_without_commit_flags(
+    kernel: ModuleType,
+) -> None:
+    # Decode rows of one token, no flags and no proposal: each commits its
+    # token, and its future holds the token it chose alone.
+    first, first_sampled = device_row(0, 0, 1, 0)
+    second, second_sampled = device_row(1, 1, 1, 1)
+    step = Step(
+        rows=[first, second],
+        sampled=[first_sampled, second_sampled],
+        tokens=[17, 18],
+        positions=[5, 9],
+        drawn=[6, 10],
+        parents=[-1, -1],
+    )
+    outputs = check(kernel, step, slots=2)
+
+    assert outputs["committed"] == [1, 1]
+    assert outputs["state_from"] == [-1, -1]
+
+
+def test_a_token_past_the_vocabulary_is_a_row_error(
+    kernel: ModuleType,
+) -> None:
+    # A verification whose standing token 1 chose a token past the
+    # vocabulary, and a prompt chunk that sampled one.
+    verified, verified_sampled = device_row(0, 0, 2, 0)
+    chunk, chunk_sampled = staged_row(1, 2, 2, 0, 2, samples=True)
+    step = Step(
+        rows=[verified, chunk],
+        sampled=[verified_sampled, chunk_sampled],
+        tokens=[3, 64, 70],
+        positions=[7, 8, 0, 1],
+        drawn=[8, 9, 1, 2],
+        parents=[-1, 0, -1, 0],
+        commit=[1, 1, 1],
+    )
+    outputs = check(kernel, step, slots=2)
+
+    assert outputs["committed"] == [NONE, NONE]
+
+
+def test_penalties_count_only_the_rows_that_count_them(
+    kernel: ModuleType,
+) -> None:
+    # Two rows commit the same tokens; only the first counts its penalties,
+    # and its two standing tokens of one id count twice.
+    counted, counted_sampled = device_row(0, 0, 3, 0, flags=1)
+    uncounted, uncounted_sampled = device_row(1, 3, 3, 3, flags=2)
+    step = Step(
+        rows=[counted, uncounted],
+        sampled=[counted_sampled, uncounted_sampled],
+        tokens=[5, 5, 6, 5, 5, 6],
+        positions=[1, 2, 3, 1, 2, 3],
+        drawn=[2, 3, 4, 2, 3, 4],
+        parents=[-1, 0, 1, -1, 0, 1],
+        commit=[1, 1, 1, 1, 1, 1],
+    )
+    progress = Progress.blank(2, step.width, step.vocabulary)
+    after, _ = run(kernel, step, progress)
+
+    assert after == reference(step, progress)[0]
+    assert after.penalties[0][5] == 2
+    assert after.penalties[0][6] == 1
+    assert after.penalties[1] == [0] * step.vocabulary
+
+
+def entries(units: int, page: int, entry: int, layers: int) -> torch.Tensor:
+    """A cache of ``layers`` layers with keys and values in each unit,
+    ``[units, layers, 2, page, entry]`` I32, each word naming its own place.
+    """  # noqa: D205
+    shape = (units, layers, 2, page, entry)
+    return (
+        torch.arange(int(torch.tensor(shape).prod()), dtype=torch.int32)
+        .reshape(shape)
+        .cuda()
+    )
+
+
+def apply_moves(
+    cache: torch.Tensor,
+    rows: list[list[int]],
+    slots: list[int],
+    cache_from: list[int],
+    cache_into: list[int],
+) -> torch.Tensor:
+    """The cache after the moves, one at a time in each row's order."""
+    moved = cache.clone()
+    page = cache.shape[3]
+    for slot, first, count, *_ in rows:
+        if slot == NONE:
+            continue
+        for at in range(first, first + count):
+            source, destination = cache_from[at], cache_into[at]
+            if source < 0 or destination < 0:
+                continue
+            read, written = slots[source], slots[destination]
+            moved[written // page, :, :, written % page] = moved[
+                read // page, :, :, read % page
+            ]
+    return moved
+
+
+def launch_compact(
+    compact: ModuleType,
+    cache: torch.Tensor,
+    rows: list[list[int]],
+    slots: list[int],
+    cache_from: list[int],
+    cache_into: list[int],
+    words: torch.dtype = torch.int32,
+    block: int = 4,
+) -> None:
+    """``compact_entries`` over every field of every layer of ``cache``,
+    each a ``[units, page, entry]`` view of ``words``.
+    """  # noqa: D205
+    units, layers, _, page, _ = cache.shape
+    as_words = cache.view(words)
+    views = [
+        as_words[:, layer, half] for layer in range(layers) for half in (0, 1)
+    ]
+    entry = views[0].shape[2]
+    bound = views + [views[0]] * (VIEWS - len(views))
+    compact.compact_entries[(len(rows), len(views), -(-entry // block))](
+        *bound,
+        u32(sum(rows, [])).reshape(len(rows), 8),
+        u32(slots),
+        i32(cache_into),
+        i32(cache_from),
+        views[0].stride(0),
+        views[0].stride(1),
+        units,
+        len(slots),
+        ENTRY=entry,
+        PAGE=page,
+        BLOCK=block,
+        SCAN=4,
+    )
+
+
+def test_compacted_entries_land_at_consecutive_positions(
+    kernel: ModuleType, compact: ModuleType
+) -> None:
+    # Row 0 on slot 1: the tree branch 0, 2, 3 of five tokens stands, which
+    # moves 2 to 1 and then 3 to 2 (the second reads where the first wrote
+    # beside it). Row 1 on slot 2: a chain prefix. The context's own cache
+    # slots of the tokens are its pages' (pages of four; row 0 at length 6,
+    # so its tokens lie across two units).
+    tree = tree_step([-1, 0, 0, 2, 1], [1, 0, 1, 1, 0])
+    chain, chain_sampled = device_row(2, 5, 3, 5)
+    step = Step(
+        rows=tree.rows + [chain],
+        sampled=tree.sampled + [chain_sampled],
+        tokens=tree.tokens + [21, 22, 23],
+        positions=tree.positions + [7, 8, 9],
+        drawn=tree.drawn + [8, 9, 10],
+        parents=tree.parents + [-1, 0, 1],
+        commit=tree.commit + [1, 1, 0],
+        width=5,
+    )
+    outputs = check(kernel, step, slots=3)
+    assert outputs["cache_from"] == [-1, 2, 3, -1, -1, -1, -1, -1]
+    assert outputs["cache_into"] == [-1, 1, 2, -1, -1, -1, -1, -1]
+
+    slots = [6, 7, 8, 9, 10, 17, 18, 19]
+    cache = entries(units=6, page=4, entry=6, layers=2)
+    expected = apply_moves(
+        cache, step.rows, slots, outputs["cache_from"], outputs["cache_into"]
+    )
+    launch_compact(
+        compact,
+        cache,
+        step.rows,
+        slots,
+        outputs["cache_from"],
+        outputs["cache_into"],
+    )
+    assert torch.equal(cache, expected)
+
+    # Every field of every layer holds the path's entries at positions 6, 7
+    # and 8, the tokens' own at the slots of indices 0, 2 and 3 before.
+    original = entries(units=6, page=4, entry=6, layers=2)
+    for k, t in enumerate([0, 2, 3]):
+        written, read = slots[k], slots[t]
+        assert torch.equal(
+            cache[written // 4, :, :, written % 4],
+            original[read // 4, :, :, read % 4],
+        )
+    # Nothing else moved: the chain's prefix and the other slots.
+    changed = (cache != original).any(dim=(1, 2, 4))
+    assert changed.nonzero().tolist() == [[1, 3], [2, 0]]
+
+
+def test_compaction_moves_bytes_of_any_entry_width(
+    compact: ModuleType,
+) -> None:
+    # Entries of six bytes read as bytes: the moves of a path 0, 2, 3, 5 of
+    # a row of six tokens on its own pages.
+    rows = [[0, 0, 6, 6, 0, NONE, 0, 0]]
+    cache_from = [-1, 2, 3, 5, -1, -1]
+    cache_into = [-1, 1, 2, 3, -1, -1]
+    slots = [4, 5, 6, 7, 8, 9]
+    cache = (
+        entries(units=4, page=4, entry=6, layers=1).to(torch.uint8).contiguous()
+    )
+    expected = apply_moves(cache, rows, slots, cache_from, cache_into)
+
+    launch_compact(
+        compact,
+        cache,
+        rows,
+        slots,
+        cache_from,
+        cache_into,
+        words=torch.uint8,
+        block=4,
+    )
+    assert torch.equal(cache, expected)
+
+
+def test_compaction_leaves_rows_without_moves_alone(
+    compact: ModuleType,
+) -> None:
+    # A row on no slot names moves no commit wrote (a padding row's
+    # outputs), and a prefix moves nothing.
+    rows = [
+        [NONE, 0, 2, 2, 0, NONE, 0, 0],
+        [1, 2, 2, 2, 0, NONE, 0, 0],
+    ]
+    cache = entries(units=3, page=4, entry=4, layers=1)
+    original = cache.clone()
+
+    launch_compact(
+        compact, cache, rows, [1, 2, 3, 4], [1, 0, -1, -1], [0, 1, -1, -1]
+    )
+    assert torch.equal(cache, original)
+
+
+def test_a_row_outside_the_slots_or_the_step_writes_nothing_past_them(
+    kernel: ModuleType,
+) -> None:
+    # Row 0 names the slot tables' padding row (slot 2 of 2 slots); row 1
+    # claims tokens past the step's; row 2 logits rows past the step's.
+    padding, padding_sampled = device_row(2, 0, 1, 0)
+    past, past_sampled = device_row(0, 1, 4, 1)
+    beyond, beyond_sampled = device_row(1, 2, 1, 3)
+    step = Step(
+        rows=[padding, past, beyond],
+        sampled=[padding_sampled, past_sampled, beyond_sampled],
+        tokens=[3, 4, 5],
+        positions=[1, 2, 3],
+        drawn=[2, 3, 4],
+        parents=[-1, -1, -1],
+    )
+    outputs = check(kernel, step, slots=2)
+
+    assert outputs["committed"] == [0, NONE, NONE]
