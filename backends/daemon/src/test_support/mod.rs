@@ -219,26 +219,46 @@ pub(crate) fn scripted_client_with(
                     }
                     // A connection's bytes, which the engine's handlers answer as `http-api`
                     // answers `/health`: a complete request head with `200 OK`, after which the
-                    // connection closes.
+                    // connection closes. A request head that accepts `text/event-stream` is a
+                    // subscription to every event after its `last-event-id`, as `sql-query`
+                    // accepts one.
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
                     })) => {
-                        let head = handle
+                        let end = handle
                             .input
                             .windows(4)
                             .position(|window| window == b"\r\n\r\n");
+                        let head = end.map(|end| String::from_utf8_lossy(&handle.input[..end]));
+                        let subscription = head
+                            .as_deref()
+                            .filter(|head| head.contains("accept: text/event-stream"))
+                            .map(|head| wire::Subscription {
+                                session: b"subscription".to_vec(),
+                                after: head
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("last-event-id: "))
+                                    .and_then(|id| id.parse().ok())
+                                    .unwrap_or(0),
+                                kinds: Vec::new(),
+                            });
+                        let response: &[u8] = match (&head, &subscription) {
+                            (None, _) => b"",
+                            (Some(_), Some(_)) => {
+                                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n"
+                            }
+                            (Some(_), None) => {
+                                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\
+                                  \r\n\r\nok"
+                            }
+                        };
                         let handled = wire::HandledBytes {
-                            need_more: head.is_none(),
-                            consumed: head.map_or(0, |head| head as u64 + 4),
-                            response: head
-                                .map(|_| {
-                                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\
-                                      \r\n\r\nok"
-                                        .to_vec()
-                                })
-                                .unwrap_or_default(),
-                            close_after: head.is_some(),
+                            need_more: end.is_none(),
+                            consumed: end.map_or(0, |end| end as u64 + 4),
+                            response: response.to_vec(),
+                            close_after: end.is_some() && subscription.is_none(),
                             compute: None,
+                            subscription,
                         };
                         let operated = wire::Operated {
                             id: handle.id,
@@ -265,6 +285,32 @@ pub(crate) fn scripted_client_with(
                             })),
                         };
                         write(&mut engine, wire::from_engine::Kind::Operated(routed))
+                    }
+                    // A batch of a subscription's events, which the engine's handler answers as
+                    // `sql-query` answers `SELECT * FROM events`: one message of the batch's
+                    // rows, named by its last event.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::Notify(notify)),
+                    })) => {
+                        let rows: Vec<serde_json::Value> =
+                            serde_json::from_slice(&notify.events_json)
+                                .expect("a batch is a JSON array of rows");
+                        let last = rows.last().map_or(0, |row| row["id"].as_u64().unwrap_or(0));
+                        let message = format!(
+                            "id: {last}\ndata: {}\n\n",
+                            String::from_utf8_lossy(&notify.events_json)
+                        );
+                        let formatted = wire::FormattedEvents {
+                            session: notify.session,
+                            response: message.into_bytes(),
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: notify.id,
+                            reports: Some(wire::operated::Reports::FormattedEvents(formatted)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
                     Some(
                         wire::to_engine::Kind::Engine(_) | wire::to_engine::Kind::ConditionPart(_),

@@ -65,14 +65,28 @@ impl fmt::Debug for Core {
 impl Core {
     pub(super) fn new(clock: Arc<dyn Clock>, retention: Retention) -> Result<Self, Error> {
         let limits = stats::Limits::new(&retention)?;
+        // Each store, which is each image of the daemon's, numbers its events from its start
+        // time in nanoseconds since the Unix epoch: above every id an earlier image issued (an
+        // image appends far fewer than one event a nanosecond), so an id a reader names from an
+        // earlier image reads from the oldest event this store keeps, never from the middle of
+        // its events. This holds while the host's clock does not step back across the images.
+        let first = u64::try_from(nanos(clock.now())).unwrap_or(0) + 1;
+        let events = events::Table::starting(first);
+        let appended = watch::Sender::new(events.last());
+
         Ok(Self {
             clock,
             limits,
             stats: Mutex::new(stats::Table::new(limits)),
-            events: Mutex::default(),
-            appended: watch::Sender::new(0),
+            events: Mutex::new(events),
+            appended,
             spans: Mutex::new(None),
         })
+    }
+
+    /// The id of the last appended event, which changes with each append.
+    pub(super) fn appended(&self) -> watch::Receiver<u64> {
+        self.appended.subscribe()
     }
 
     pub(super) fn now(&self) -> SystemTime {

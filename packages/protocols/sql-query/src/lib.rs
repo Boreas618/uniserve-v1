@@ -124,30 +124,105 @@ pub fn extract_sql(req: &http::Request) -> Result<String, http::Response> {
     }
 }
 
-fn format_rows_response(req: &http::Request, rows: Vec<Value>) -> http::Response {
-    let wants_sse = req
-        .header("accept")
-        .is_some_and(|accept| accept.contains("text/event-stream"));
-    if wants_sse {
-        let mut body = Vec::new();
-        let payload = Value::Array(rows).to_string();
-        body.extend_from_slice(b"data: ");
-        body.extend_from_slice(payload.as_bytes());
-        body.extend_from_slice(b"\n\n");
-        http::Response::new(200)
-            .header("content-type", "text/event-stream")
-            .header("cache-control", "no-cache")
-            .body(body)
-    } else {
-        let body = Value::Array(rows).to_string().into_bytes();
-        http::Response::new(200)
-            .header("content-type", "application/json")
-            .body(body)
+fn rows_response(rows: Vec<Value>) -> http::Response {
+    http::Response::new(200)
+        .header("content-type", "application/json")
+        .body(Value::Array(rows).to_string().into_bytes())
+}
+
+/// Whether `req` asks for its rows as server-sent events (HTML Living Standard, "Server-sent
+/// events"), the media type `text/event-stream`.
+fn wants_event_stream(req: &http::Request) -> bool {
+    req.header("accept")
+        .is_some_and(|accept| accept.contains("text/event-stream"))
+}
+
+/// The head of a subscription's response: an event stream whose messages are the chunks of a
+/// chunked body (RFC 9112, section 7.1), since the stream has no length.
+fn event_stream_head() -> Vec<u8> {
+    http::Response::new(200)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .to_http1_stream_head()
+}
+
+/// The extra field of a subscription's request that keeps its statement.
+const STATEMENT: &str = "q";
+
+/// The subscription an `/admin/query` request with `Accept: text/event-stream` asks for
+/// ([`Request::subscribe`]): its statement, which must read `events` alone, is kept as the
+/// request's extra field `q`; the subscription starts after the event its `Last-Event-ID` names
+/// (from the oldest event the store keeps without one, or with one that is no event identity),
+/// and reads the event kinds its statement's `kind` predicates admit.
+///
+/// # Errors
+///
+/// The response refusing the request: a request without a statement, a statement that does not
+/// parse, or one that reads another table than `events`, or none, is responded to `400`.
+pub fn subscribe(req: &http::Request) -> Result<Request, http::Response> {
+    let sql = extract_sql(req)?;
+    let stmt = parser::parse(&sql).map_err(|error| error_response(400, "sql_error", error))?;
+    let demand = TableDemand::for_statement(&stmt);
+    if !demand.events || demand.stats {
+        return Err(error_response(
+            400,
+            "invalid_subscription",
+            "a statement followed as server-sent events reads the table `events` alone",
+        ));
+    }
+
+    // An identity that is no number is no event of the store's: the stream starts from the
+    // oldest event, as it does for a client that names none.
+    let after = req
+        .header("last-event-id")
+        .and_then(|id| id.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let kinds = demand
+        .event_kinds
+        .map(|kinds| kinds.into_iter().collect())
+        .unwrap_or_default();
+
+    Ok(Request::subscribe(event_stream_head(), after, kinds).with_extra(STATEMENT, sql))
+}
+
+/// The response of a subscription (`request`, which [`subscribe`] made) to one batch of the
+/// events it reads, `snapshot.events`: one server-sent event whose `data:` is the statement's
+/// rows over the batch, as a JSON array, and whose `id:` is the identity of the batch's last
+/// event, as one chunk of the response's body; nothing when the rows are none. A statement that
+/// fails over the batch ends the response with its error ([`notify_failed`]).
+pub fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Response {
+    let Some(last) = snapshot.events.iter().map(|event| event.id).max() else {
+        return evoserve::handler::Response::more(Vec::new());
+    };
+    let rows = request
+        .extra(STATEMENT)
+        .ok_or_else(|| "the subscription states no statement".to_owned())
+        .and_then(|sql| execute(&sql, snapshot));
+
+    match rows {
+        Ok(rows) if rows.is_empty() => evoserve::handler::Response::more(Vec::new()),
+        Ok(rows) => {
+            // A JSON text holds no raw line break, so the rows are one `data:` line.
+            let message = format!("id: {last}\ndata: {}\n\n", Value::Array(rows));
+            evoserve::handler::Response::more(http::encode_chunk(message.as_bytes()))
+        }
+        Err(error) => notify_failed(&error),
     }
 }
 
+/// The end of a subscription's response that failed with `error`: an `error` event whose
+/// `data:` is the error document, then the body's last chunk.
+fn notify_failed(error: &str) -> evoserve::handler::Response {
+    let document = json!({ "error": { "code": "sql_error", "message": error } });
+    let message = format!("event: error\ndata: {document}\n\n");
+    let mut bytes = http::encode_chunk(message.as_bytes());
+    bytes.extend_from_slice(http::FINAL_CHUNK);
+
+    evoserve::handler::Response::finished(bytes)
+}
+
 impl SqlQuery {
-    /// Executes `/admin/query` against `snapshot` and formats an HTTP response (JSON or SSE).
+    /// Executes `/admin/query` against `snapshot` and formats its JSON response.
     pub fn handle_http(&self, req: &http::Request, snapshot: &Snapshot) -> http::Response {
         let sql = match extract_sql(req) {
             Ok(sql) => sql,
@@ -157,7 +232,7 @@ impl SqlQuery {
             Ok(rows) => rows,
             Err(error) => return error_response(400, "sql_error", error),
         };
-        format_rows_response(req, rows)
+        rows_response(rows)
     }
 }
 
@@ -341,14 +416,20 @@ fn load_snapshot_for(stmt: &Statement) -> Result<Snapshot, String> {
             .event_kinds
             .map(|set| set.into_iter().collect())
             .unwrap_or_default();
-        let bytes = evoserve::base::observation_events(&kinds, 0, 65_536)
-            .map_err(|err| format!("failed to read events snapshot: {err}"))?;
-        serde_json::from_slice::<Vec<EventRow>>(&bytes)
-            .map_err(|err| format!("failed to decode events snapshot: {err}"))?
+        load_events(&kinds)?
     } else {
         Vec::new()
     };
     Ok(Snapshot { stats, events })
+}
+
+/// The `events` rows of the kinds `kinds` (every kind when empty) the base hands the handler:
+/// the rows a request may read, or the batch a subscription responds to.
+fn load_events(kinds: &[String]) -> Result<Vec<EventRow>, String> {
+    let bytes = evoserve::base::observation_events(kinds, 0, 65_536)
+        .map_err(|err| format!("failed to read events snapshot: {err}"))?;
+    serde_json::from_slice::<Vec<EventRow>>(&bytes)
+        .map_err(|err| format!("failed to decode events snapshot: {err}"))
 }
 
 impl Handler for SqlQuery {
@@ -356,6 +437,12 @@ impl Handler for SqlQuery {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
+        if wants_event_stream(&req) {
+            let request =
+                subscribe(&req).unwrap_or_else(|refusal| Request::reply(refusal.to_http1_bytes()));
+            return Ok(Some((consumed, request)));
+        }
+
         let response = match extract_sql(&req) {
             Err(resp) => resp,
             Ok(sql) => match parser::parse(&sql) {
@@ -363,7 +450,7 @@ impl Handler for SqlQuery {
                 Ok(stmt) => match load_snapshot_for(&stmt) {
                     Err(error) => error_response(500, "snapshot_error", error),
                     Ok(snapshot) => match execute_statement(&stmt, &snapshot) {
-                        Ok(rows) => format_rows_response(&req, rows),
+                        Ok(rows) => rows_response(rows),
                         Err(error) => error_response(400, "sql_error", error),
                     },
                 },
@@ -372,9 +459,22 @@ impl Handler for SqlQuery {
         Ok(Some((consumed, Request::reply(response.to_http1_bytes()))))
     }
 
+    /// A reply's bytes, or a subscription's response to the batch of events the base hands the
+    /// call ([`notify`]).
     fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
         match request.action() {
             Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
+            Some(Action::Subscribe { kinds, .. }) => match load_events(kinds) {
+                Ok(events) => notify(
+                    request,
+                    &Snapshot {
+                        stats: Vec::new(),
+                        events,
+                    },
+                ),
+                // A batch that cannot be read ends the stream as a failing statement does.
+                Err(error) => notify_failed(&error),
+            },
             _ => evoserve::handler::Response::finished(Vec::new()),
         }
     }
@@ -483,8 +583,162 @@ mod tests {
         }
     }
 
+    /// An event row of `kind` with the identity `id`, finished for `reason` when it is a request.
+    fn event(id: u64, kind: &str, reason: &str) -> EventRow {
+        EventRow {
+            id,
+            time: 1_000_000_000 + i64::try_from(id).unwrap(),
+            kind: kind.to_owned(),
+            labels: BTreeMap::new(),
+            fields: BTreeMap::from([("finish_reason".to_owned(), reason.to_owned())]),
+            revision: 1,
+        }
+    }
+
+    /// A batch of `events` as the base hands a subscription's handler.
+    fn batch(events: Vec<EventRow>) -> Snapshot {
+        Snapshot {
+            stats: Vec::new(),
+            events,
+        }
+    }
+
+    /// An `/admin/query` request for the rows of `sql` as server-sent events, resuming after the
+    /// event `last_event_id` when it names one.
+    fn subscription_request(sql: &str, last_event_id: Option<&str>) -> http::Request {
+        let mut headers = vec![("accept".to_owned(), "text/event-stream".to_owned())];
+        if let Some(id) = last_event_id {
+            headers.push(("last-event-id".to_owned(), id.to_owned()));
+        }
+        http::Request::new("POST", "/admin/query", headers, sql.as_bytes().to_vec())
+    }
+
+    /// The server-sent events of a chunk of a chunked body (`<size hex>\r\n<data>\r\n`), and
+    /// whether the body's last chunk follows it.
+    fn chunk_text(bytes: &[u8]) -> (String, bool) {
+        let text = std::str::from_utf8(bytes).unwrap();
+        let (size, rest) = text.split_once("\r\n").unwrap();
+        let size = usize::from_str_radix(size, 16).unwrap();
+        let (data, after) = rest.split_at(size);
+        let last = match after {
+            "\r\n" => false,
+            "\r\n0\r\n\r\n" => true,
+            other => panic!("a chunk followed by {other:?}"),
+        };
+        (data.to_owned(), last)
+    }
+
+    /// A subscription's response starts with an event stream's head, and each batch of events
+    /// is one message: the statement's rows over that batch alone, named by the batch's last
+    /// event, which a reconnecting client resumes after.
     #[test]
-    fn http_handler_accepts_get_and_post_queries_and_formats_json_and_sse() {
+    fn a_subscription_sends_one_message_per_batch_named_by_its_last_event() {
+        let sql = "SELECT fields['finish_reason'] AS reason FROM events WHERE kind = 'request'";
+        let request = subscribe(&subscription_request(sql, Some("7"))).unwrap();
+        let Some(Action::Subscribe { head, after, kinds }) = request.action() else {
+            panic!("{request:?}");
+        };
+        let head = std::str::from_utf8(head).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("content-type: text/event-stream\r\n"), "{head}");
+        assert!(head.contains("transfer-encoding: chunked\r\n"), "{head}");
+        assert!(!head.contains("content-length"), "{head}");
+        assert_eq!(*after, 7);
+        assert_eq!(kinds, &["request".to_owned()]);
+        let request = request.accepted();
+
+        let first = notify(
+            &request,
+            &batch(vec![event(8, "request", "stop"), event(9, "request", "length")]),
+        );
+        assert!(!first.finished);
+        assert_eq!(
+            chunk_text(&first.bytes),
+            (
+                "id: 9\ndata: [{\"reason\":\"stop\"},{\"reason\":\"length\"}]\n\n".to_owned(),
+                false
+            )
+        );
+
+        let second = notify(&request, &batch(vec![event(12, "request", "abort")]));
+        assert!(!second.finished);
+        assert_eq!(
+            chunk_text(&second.bytes),
+            ("id: 12\ndata: [{\"reason\":\"abort\"}]\n\n".to_owned(), false)
+        );
+    }
+
+    /// A batch whose rows are none sends nothing and keeps the stream open; a client naming no
+    /// event, or an identity that is no number, starts from the oldest event.
+    #[test]
+    fn a_batch_of_no_rows_sends_nothing() {
+        let request = subscribe(&subscription_request(
+            "SELECT kind FROM events WHERE labels['replica'] = '3'",
+            Some("not-an-id"),
+        ))
+        .unwrap();
+        assert!(matches!(
+            request.action(),
+            Some(Action::Subscribe { after: 0, kinds, .. }) if kinds.is_empty()
+        ));
+
+        for events in [Vec::new(), vec![event(1, "log", "")]] {
+            let response = notify(&request, &batch(events));
+            assert!(response.bytes.is_empty());
+            assert!(!response.finished);
+        }
+    }
+
+    /// A statement that fails over a batch ends the stream with its error: an `error` event
+    /// carrying the error document, then the body's last chunk.
+    #[test]
+    fn a_statement_failing_over_a_batch_ends_the_stream_with_its_error() {
+        let request = subscribe(&subscription_request(
+            "SELECT no_such_function(kind) AS k FROM events",
+            None,
+        ))
+        .unwrap();
+
+        // No batch evaluated the statement yet: nothing has failed.
+        assert!(notify(&request, &batch(Vec::new())).bytes.is_empty());
+
+        let failed = notify(&request, &batch(vec![event(1, "request", "stop")]));
+        assert!(failed.finished);
+        let (text, last) = chunk_text(&failed.bytes);
+        assert!(last);
+        let data = text
+            .strip_prefix("event: error\ndata: ")
+            .and_then(|data| data.strip_suffix("\n\n"))
+            .unwrap_or_else(|| panic!("{text:?}"));
+        let document: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(document["error"]["code"], "sql_error");
+        assert!(
+            document["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("no_such_function"),
+            "{document}"
+        );
+    }
+
+    /// A subscription reads `events` alone: a statement of another table, of none, or that does
+    /// not parse is refused before the stream starts.
+    #[test]
+    fn a_subscription_to_another_table_is_refused() {
+        for sql in [
+            "SELECT name FROM stats",
+            "SELECT kind FROM events WHERE time > (SELECT max(time) FROM stats)",
+            "SELECT 1 AS one",
+            "SELECT FROM",
+        ] {
+            let refusal = subscribe(&subscription_request(sql, None)).unwrap_err();
+            assert_eq!(refusal.status(), 400, "{sql}");
+        }
+    }
+
+    #[test]
+    fn http_handler_accepts_get_and_post_queries_and_formats_json() {
         let snap = sample_snapshot();
         let req = http::Request::new(
             "GET",
@@ -498,18 +752,6 @@ mod tests {
             serde_json::from_slice::<Value>(resp.bytes()).unwrap(),
             json!([{"n": 3}])
         );
-
-        let sse_req = http::Request::new(
-            "POST",
-            "/admin/query",
-            vec![("accept".to_owned(), "text/event-stream".to_owned())],
-            b"SELECT kind FROM events WHERE id = 1".to_vec(),
-        );
-        let sse_resp = SqlQuery.handle_http(&sse_req, &snap);
-        assert_eq!(sse_resp.status(), 200);
-        assert!(std::str::from_utf8(sse_resp.bytes())
-            .unwrap()
-            .starts_with("data: "));
 
         let form_req = http::Request::new(
             "POST",

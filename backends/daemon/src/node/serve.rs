@@ -1397,10 +1397,53 @@ impl Node {
                             }) => crate::connections::ByteDecision::NeedMore,
                             Ok(crate::engine::client::EngineReply::HandledBytes {
                                 need_more: false,
+                                consumed,
+                                response,
+                                subscription: Some(subscription),
+                                ..
+                            }) => {
+                                let Some(conns) = conns_opt else {
+                                    return crate::connections::ByteDecision::NeedMore;
+                                };
+                                // The subscription starts once the machine committed its request
+                                // bytes and queued its head, registered as a compute response
+                                // is, so that an exec's pause reaches it.
+                                let task_leader = Arc::clone(&bridge_leader);
+                                let task_recorder = bridge_recorder.clone();
+                                let start: crate::connections::StreamStart =
+                                    Box::new(move |_delivered| {
+                                        let started = bridge_streams.spawn(
+                                            conn_id,
+                                            true,
+                                            |pause_rx, guard| {
+                                                drive_subscription(
+                                                    conn_id,
+                                                    task_leader,
+                                                    task_recorder,
+                                                    Arc::clone(&conns),
+                                                    pause_rx,
+                                                    guard,
+                                                    subscription,
+                                                )
+                                            },
+                                        );
+                                        if !started {
+                                            end_unfinished(&conns, conn_id, true);
+                                        }
+                                    });
+                                crate::connections::ByteDecision::Stream {
+                                    consumed,
+                                    initial: response,
+                                    start,
+                                }
+                            }
+                            Ok(crate::engine::client::EngineReply::HandledBytes {
+                                need_more: false,
                                 consumed: 0,
                                 response,
                                 close_after: true,
                                 compute: None,
+                                subscription: None,
                             }) => {
                                 crate::observation::record::REQUESTS.record_http_reply(&response);
                                 crate::connections::ByteDecision::Close { response }
@@ -1411,6 +1454,7 @@ impl Node {
                                 response,
                                 close_after,
                                 compute: None,
+                                subscription: None,
                             }) => {
                                 crate::observation::record::REQUESTS.record_http_reply(&response);
                                 crate::connections::ByteDecision::Commit {
@@ -2216,13 +2260,15 @@ struct FormatResult {
     live: bool,
 }
 
+/// Formats a response's next bytes with `op` (`EngineOp::FormatEvents` of a compute response's
+/// events, or `EngineOp::Notify` of a subscription's batch) on a serving engine and writes them
+/// to `conn_id`; `None` when no engine formats them.
 async fn send_format(
     leader: &Arc<Leader>,
     recorder: &Recorder,
     conns: &Arc<ConnectionManager>,
     conn_id: evoserve_core::connections::ConnId,
-    session: Vec<u8>,
-    events: Vec<proto::request::wire::TimedEvent>,
+    op: crate::engine::client::EngineOp,
 ) -> Option<FormatResult> {
     // Retry across transient engine deaths (such as trial rollback or standby promotion/relaunch)
     // by awaiting a live serving client via `leader.wait_client()`. The response is written under
@@ -2235,17 +2281,11 @@ async fn send_format(
         let client = match leader.wait_client().await {
             Ok(client) => client,
             Err(error) => {
-                warn!(conn_id, %error, "no serving engine available for FormatEvents");
+                warn!(conn_id, %error, "no serving engine available to format a response");
                 return None;
             }
         };
-        match client
-            .operate(crate::engine::client::EngineOp::FormatEvents {
-                session: session.clone(),
-                events: events.clone(),
-            })
-            .await
-        {
+        match client.operate(op.clone()).await {
             Ok(crate::engine::client::EngineReply::FormattedEvents {
                 session: next_session,
                 response,
@@ -2294,16 +2334,16 @@ async fn send_format(
                             .any_client()
                             .is_none_or(|c| !Arc::ptr_eq(&c, &client))) =>
             {
-                warn!(conn_id, attempt, %error, "FormatEvents hit replaced/ended engine; waiting for live engine");
+                warn!(conn_id, attempt, %error, "formatting hit a replaced or ended engine; waiting for a live engine");
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Err(error) => {
-                warn!(conn_id, %error, "FormatEvents failed on serving engine");
+                warn!(conn_id, %error, "formatting failed on the serving engine");
                 return None;
             }
             Ok(other) => {
-                warn!(conn_id, ?other, "unexpected engine reply to FormatEvents");
+                warn!(conn_id, ?other, "unexpected engine reply to a formatting");
                 return None;
             }
         }
@@ -2685,6 +2725,94 @@ fn http_error_response(
     .into_bytes()
 }
 
+/// The most events one batch of a subscription carries to the engine: as many as an admin
+/// request's statement reads at once.
+const BATCH_EVENTS: usize = 65_536;
+
+/// Notifies `subscription`, whose head left on `conn_id`, of the events the observation store
+/// appends: each batch is the events of its kinds appended after the previous batch (the first
+/// after the event the client named in `Last-Event-ID`, or from the oldest event the store
+/// keeps), which the engine's handler formats into one message, or none for no rows
+/// (`EngineOp::Notify`), written as it comes; between two batches it waits for the store's next
+/// append.
+///
+/// It ends when the client closes the connection, when the handler ends the stream (a statement
+/// that failed over a batch), or, closing the connection, when no engine formats a batch. An
+/// exec's pause ends it too, closing the connection: the next image's store issues identities
+/// of its own, so the client reconnects naming the last event it read, which starts the stream
+/// over from the oldest event that store keeps.
+async fn drive_subscription(
+    conn_id: evoserve_core::connections::ConnId,
+    leader: Arc<Leader>,
+    recorder: Recorder,
+    conns: Arc<ConnectionManager>,
+    mut pause_rx: PauseRx,
+    _guard: ActiveStreamGuard,
+    subscription: proto::request::wire::Subscription,
+) {
+    let proto::request::wire::Subscription {
+        mut session,
+        after,
+        kinds,
+    } = subscription;
+    let store = recorder.store().clone();
+    // Subscribed before the first read, so that an append after the read wakes the wait.
+    let mut appended = store.subscribe();
+    let mut after = store.position(after);
+    let closed = conns.closed(conn_id);
+    tokio::pin!(closed);
+
+    loop {
+        if let Ok(reply) = pause_rx.try_recv() {
+            let _ = reply.send(None);
+            conns.close_connection(conn_id);
+            return;
+        }
+        if let Some(batch) = store.batch_after(&kinds, after, BATCH_EVENTS) {
+            after = batch.last;
+            // A batch of none of the subscription's kinds has no rows to format.
+            let Some(rows) = batch.rows else {
+                continue;
+            };
+            let op = crate::engine::client::EngineOp::Notify {
+                session,
+                events_json: rows,
+            };
+            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await else {
+                conns.close_connection(conn_id);
+                return;
+            };
+            session = formatted.session;
+            if formatted.finished {
+                if formatted.live {
+                    conns.drive_if_pending(conn_id);
+                }
+                return;
+            }
+            if !formatted.live {
+                return;
+            }
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            Ok(reply) = &mut pause_rx => {
+                let _ = reply.send(None);
+                conns.close_connection(conn_id);
+                return;
+            }
+            () = &mut closed => return,
+            changed = appended.changed() => {
+                // The store is gone with the node: nothing appends again.
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Where one choice of a compute response is computed: the prefill and decode schedulers its
 /// route names, as `(replica, scheduler)` coordinates; none where the schedule placed it nowhere,
 /// and the leader has the schedule route it again.
@@ -2751,19 +2879,15 @@ async fn drive_compute_request(
         let recorder = recorder.clone();
         let conns = Arc::clone(&conns);
         async move {
-            let _ = send_format(
-                &leader,
-                &recorder,
-                &conns,
-                conn_id,
+            let op = crate::engine::client::EngineOp::FormatEvents {
                 session,
-                vec![wire::TimedEvent {
+                events: vec![wire::TimedEvent {
                     at_ns: now_unix_ns(),
                     event: Some(ev),
                     choice: 0,
                 }],
-            )
-            .await;
+            };
+            let _ = send_format(&leader, &recorder, &conns, conn_id, op).await;
             crate::observation::record::REQUESTS.record_completed(true);
         }
     };
@@ -3080,9 +3204,11 @@ async fn run_compute_loop(
                 .into_iter()
                 .map(|(at_ns, ev)| timed(choice, at_ns, ev))
                 .collect();
-            let Some(formatted) =
-                send_format(&leader, &recorder, &conns, conn_id, session, wire_events).await
-            else {
+            let op = crate::engine::client::EngineOp::FormatEvents {
+                session,
+                events: wire_events,
+            };
+            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await else {
                 choices.cancel();
                 conns.close_connection(conn_id);
                 crate::observation::record::REQUESTS.record_completed(true);
@@ -3162,9 +3288,11 @@ async fn run_compute_loop(
         if collected.is_empty() {
             return;
         }
-        if let Some(formatted) =
-            send_format(&leader, &recorder, &conns, conn_id, session, collected).await
-        {
+        let op = crate::engine::client::EngineOp::FormatEvents {
+            session,
+            events: collected,
+        };
+        if let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await {
             crate::observation::record::REQUESTS.record_completed(formatted.failed);
             if formatted.live {
                 conns.drive_if_pending(conn_id);

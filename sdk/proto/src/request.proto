@@ -403,6 +403,11 @@ message EngineCommand {
     // slots by the deployment's `Schedule::pick`, as `HandleBytes` routes a
     // request it lowers; responded with `Routed`.
     Route route = 36;
+    // Respond to one batch of the events a subscription reads
+    // (`HandledBytes.subscription`) through the engine-hosted wasm `Handler`
+    // that accepted it; responded with `FormattedEvents`. Sent on a connection
+    // whose agreed version is `proto::SUBSCRIPTIONS` or later.
+    Notify notify = 37;
   }
 }
 
@@ -637,6 +642,33 @@ message HandledBytes {
   bytes response = 3;
   bool close_after = 4;
   optional ComputeTask compute = 5;
+  // Set when the handler accepted a subscription to the observation store's
+  // events: `response` is the head of its response, and the daemon notifies
+  // the subscription of each batch of events appended from then on
+  // (`Notify`). Sent on a connection whose agreed version is
+  // `proto::SUBSCRIPTIONS` or later.
+  optional Subscription subscription = 6;
+}
+
+// A subscription to the events the leader daemon's observation store appends
+// (`evoserve::request::Action::Subscribe`).
+message Subscription {
+  // Opaque engine-serialized state passed back in each `Notify`: the handler
+  // that accepted the subscription and the request it accepted.
+  bytes session = 1;
+  // The event after which the subscription starts, as the client named it
+  // (`Last-Event-ID`); 0 for the oldest event the store keeps.
+  uint64 after = 2;
+  // The kinds of the events it reads; every kind when empty.
+  repeated string kinds = 3;
+}
+
+// One batch of the events a subscription reads, in append order, as the JSON
+// rows of the `events` table (`HandleBytes.events_json`).
+message Notify {
+  uint64 id = 1;
+  bytes session = 2;
+  bytes events_json = 3;
 }
 
 // One scheduler event timestamped when the daemon received it, of the response's choice

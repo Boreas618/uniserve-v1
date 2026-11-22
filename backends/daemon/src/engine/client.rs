@@ -104,6 +104,13 @@ pub enum EngineOp {
         session: Vec<u8>,
         events: Vec<wire::TimedEvent>,
     },
+    /// Responds to one batch of a subscription's events (`events_json`, the batch's JSON rows of
+    /// the `events` table) through the wasm protocol `Handler` that accepted the subscription,
+    /// whose state `session` carries.
+    Notify {
+        session: Vec<u8>,
+        events_json: Vec<u8>,
+    },
     /// Replaces the serving generation's packages with the program's at the next step boundary
     /// (`Effect::Program`) when their modules differ in host code alone, or reports that a
     /// module's device slice or the device probes differ (`swapped = false`), a generation's
@@ -183,6 +190,7 @@ pub enum EngineReply {
         response: Vec<u8>,
         close_after: bool,
         compute: Option<wire::ComputeTask>,
+        subscription: Option<wire::Subscription>,
     },
     FormattedEvents {
         session: Vec<u8>,
@@ -1034,6 +1042,10 @@ impl EngineClient {
             }
             EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
             EngineOp::Route { request, slots } => self.route(request, slots).await,
+            EngineOp::Notify {
+                session,
+                events_json,
+            } => self.notify(session, events_json).await,
             EngineOp::ApplyProgram(program) => self.apply_program(program).await,
             EngineOp::TuneControllers {
                 options,
@@ -1090,6 +1102,7 @@ impl EngineClient {
                 response: handled.response,
                 close_after: handled.close_after,
                 compute: handled.compute,
+                subscription: handled.subscription,
             }),
             other => Err(unexpected("handle_bytes", other)),
         }
@@ -1147,6 +1160,30 @@ impl EngineClient {
                 })
             }
             other => Err(unexpected("format_events", other)),
+        }
+    }
+
+    async fn notify(&self, session: Vec<u8>, events_json: Vec<u8>) -> Result<EngineReply, String> {
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::Notify(wire::Notify {
+                    id,
+                    session,
+                    events_json,
+                })
+            })
+            .await?
+        {
+            Some(wire::operated::Reports::FormattedEvents(formatted)) => {
+                Ok(EngineReply::FormattedEvents {
+                    session: formatted.session,
+                    response: formatted.response,
+                    finished: formatted.finished,
+                    failed: formatted.failed,
+                    samples: Vec::new(),
+                })
+            }
+            other => Err(unexpected("notify", other)),
         }
     }
 

@@ -67,8 +67,9 @@ impl FromStr for Kind {
 /// One row of the `events` table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
-    /// The event's position in append order, from 1: the `id` of its SSE
-    /// message, which `Last-Event-ID` resumes after.
+    /// The event's position in append order, consecutive from the table's
+    /// first identity ([`Table::starting`]): the `id` of the SSE message whose
+    /// batch it ends, which `Last-Event-ID` resumes after.
     pub id: u64,
     /// When the store recorded the event. Times the event itself carries,
     /// such as a span's start and end, are fields.
@@ -87,16 +88,28 @@ pub(crate) struct Table {
     next: u64,
 }
 
-impl Default for Table {
-    fn default() -> Self {
+impl Table {
+    /// An empty table whose first event takes the id `first` (at least 1, as
+    /// 0 names no event).
+    pub(crate) fn starting(first: u64) -> Self {
         Self {
             rows: VecDeque::new(),
-            next: 1,
+            next: first.max(1),
         }
     }
-}
 
-impl Table {
+    /// The id of the last event appended; before the first, the id before
+    /// the first event's.
+    pub(crate) fn last(&self) -> u64 {
+        self.next - 1
+    }
+
+    /// Where a reader that names the event `after` reads from: after it when
+    /// this table issued it, else from the oldest event it keeps (0). An id
+    /// above every id the table issued is none of its events.
+    pub(crate) fn position(&self, after: u64) -> u64 {
+        if after > self.last() { 0 } else { after }
+    }
     /// Appends an event recorded at `now` and returns its id.
     pub(crate) fn append(
         &mut self,

@@ -34,6 +34,18 @@ pub enum Action {
     /// A direct wire-byte reply computed by the handler without scheduling model execution
     /// (e.g. `/health`, `/v1/models`, `/metrics`, `/admin/query`, or a protocol refusal).
     Reply(Vec<u8>),
+    /// A subscription to the events the observation store appends (a publish-subscribe
+    /// subscription): the base writes `head`, the response's head, at once, then reads the
+    /// events appended after the event `after` (`0` for the oldest the store keeps), of the
+    /// kinds `kinds` (every kind when empty), in batches as they are appended, and calls the
+    /// handler's `respond` once for each batch, which it reads through
+    /// [`base::observation_events`]. The base writes each response's bytes, and the
+    /// subscription lasts until the client closes its connection or a response finishes.
+    Subscribe {
+        head: Vec<u8>,
+        after: u64,
+        kinds: Vec<String>,
+    },
 }
 
 /// What a request runs next (`Model::next`): a function of the model and the most positions it
@@ -232,6 +244,13 @@ impl Request {
         Self::asking(Action::Reply(bytes))
     }
 
+    /// A subscription to the events the observation store appends after the event `after`, of
+    /// the kinds `kinds` (every kind when empty), whose response starts with `head`
+    /// ([`Action::Subscribe`]).
+    pub fn subscribe(head: Vec<u8>, after: u64, kinds: Vec<String>) -> Self {
+        Self::asking(Action::Subscribe { head, after, kinds })
+    }
+
     /// The request, computed apart from its connection: the base keeps its record, which
     /// [`Self::retrieve`] reads, and responds once at once with it.
     #[must_use]
@@ -288,12 +307,17 @@ impl Request {
         self.streamed
     }
 
-    /// The request without the body it stated: what the base hands the handler back at each
-    /// response, its action's kind and extra fields kept.
+    /// The request without the body it stated (or, for a subscription, the head the base
+    /// already wrote): what the base hands the handler back at each response, its action's kind
+    /// and extra fields kept.
     #[must_use]
     pub fn accepted(mut self) -> Self {
-        if let Some(Action::Chat(body) | Action::Completion(body) | Action::Video { body, .. }) =
-            &mut self.action
+        if let Some(
+            Action::Chat(body)
+            | Action::Completion(body)
+            | Action::Video { body, .. }
+            | Action::Subscribe { head: body, .. },
+        ) = &mut self.action
         {
             body.clear();
         }
