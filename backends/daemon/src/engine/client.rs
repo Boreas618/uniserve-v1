@@ -925,17 +925,32 @@ impl EngineClient {
 
     /// Sends `command`, built with the identity its response matches, and
     /// awaits the response.
+    ///
+    /// # Errors
+    ///
+    /// Fails at once when the connection refuses the command's frame: a command longer than a
+    /// message of the interface takes is refused whole while the connection goes on (the
+    /// connection's `InvalidInput`), so the engine never receives it and nothing would ever
+    /// respond to it. Fails when the engine ends before it responds.
     async fn ask(
         &self,
         command: impl FnOnce(u64) -> wire::engine_command::Kind,
     ) -> Result<Response, String> {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (responder, response) = oneshot::channel();
+        // Registered before the frame is written, so a response that arrives at once finds it.
         lock(&self.shared.responses).insert(id, responder);
-        self.shared
-            .send(to_engine::Kind::Engine(wire::EngineCommand {
+        let sent = self
+            .shared
+            .write(to_engine::Kind::Engine(wire::EngineCommand {
                 kind: Some(command(id)),
             }));
+        if let Err(error) = sent {
+            lock(&self.shared.responses).remove(&id);
+            return Err(format!(
+                "the engine's connection refused the command: {error}"
+            ));
+        }
         // The reader marks the engine closed before it drops the responses it holds, so a responder
         // registered after that finds the mark here and no reader ever drops it.
         if matches!(self.state(), EngineState::Stopped | EngineState::Failed(_)) {
@@ -2332,6 +2347,79 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), client.drained())
             .await
             .expect("the client drains");
+    }
+
+    /// A command longer than a message of the request interface takes never reaches the engine,
+    /// so no response to it will come: it fails at once, naming the bound, while the link goes
+    /// on and carries the next command, which the engine answers.
+    #[tokio::test]
+    async fn a_command_longer_than_a_message_fails_and_the_link_answers_the_next() {
+        let supervision = Supervision::serve(|_| Ok(()));
+        let (client, mut engine) = linked(supervised(7, &supervision));
+
+        // The engine answers the first `HandleBytes` it receives with the bytes it was handed.
+        let answering = std::thread::spawn(move || {
+            let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+            let Some(to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+            })) = frame.kind
+            else {
+                panic!("the engine receives HandleBytes, not {frame:?}");
+            };
+            let handled = wire::HandledBytes {
+                consumed: handle.input.len() as u64,
+                response: handle.input,
+                ..wire::HandledBytes::default()
+            };
+            engine
+                .deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Operated(wire::Operated {
+                        id: handle.id,
+                        error: String::new(),
+                        reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                    })),
+                })
+                .unwrap();
+            engine
+        });
+
+        let query = b"GET /admin/query?q=SELECT%201 HTTP/1.1\r\nhost: admin\r\n\r\n".to_vec();
+        let handle = |stats_json: Vec<u8>| EngineOp::HandleBytes {
+            connection: 1,
+            input: query.clone(),
+            models: Vec::new(),
+            capabilities: Vec::new(),
+            stats_json,
+            events_json: Vec::new(),
+            slots: Vec::new(),
+            is_admin: true,
+            api_key: None,
+            max_request_body: 0,
+            max_request_head: 0,
+        };
+        let bound = <wire::ToEngine as service::Message>::MAX_BYTES;
+        let within = std::time::Duration::from_secs(10);
+
+        // A snapshot as long as the bound alone: with the rest of the command, the frame exceeds it.
+        let refused = tokio::time::timeout(within, client.operate(handle(vec![b' '; bound])))
+            .await
+            .expect("a refused command fails instead of awaiting a response");
+        let error = refused.expect_err("a command the link refused has no reply");
+        assert!(error.contains(&bound.to_string()), "{error}");
+
+        let answered = tokio::time::timeout(within, client.operate(handle(Vec::new())))
+            .await
+            .expect("the engine answers the next command")
+            .expect("the next command is answered");
+        assert!(
+            matches!(
+                &answered,
+                EngineReply::HandledBytes { response, consumed, .. }
+                    if *response == query && *consumed == query.len()
+            ),
+            "{answered:?}"
+        );
+        answering.join().unwrap();
     }
 
     /// An engine's report of what it serves leaves out none of what the request interface
