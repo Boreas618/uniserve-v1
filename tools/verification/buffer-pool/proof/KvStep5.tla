@@ -470,9 +470,11 @@ LEMMA Launch_Cross ==
         BY <3>1, Launch_Rows
     <2> QED
       BY <2>1, <2>2, Launch_Effect
-  (* The new batch writes no block an import or a borrow reads.            *)
+  (* The new batch writes no block an import, a borrow or a lost import     *)
+  (* reads.                                                                 *)
   <1>7. ImportsPlaced'
-    <2> SUFFICES ASSUME NEW t \in tasks, t.kind \in {"import", "borrow"}, NEW u \in t.units \ t.writes
+    <2> SUFFICES ASSUME NEW t \in tasks, t.kind \in {"import", "borrow", "lost"},
+                        NEW u \in t.units \ t.writes
                  PROVE  \A b \in inflight' : \A w \in b.writes : w[2] # u
       BY <1>1 DEF ImportsPlaced
     <2>1. u \in Reads(t)

@@ -459,8 +459,8 @@ LEMMA Lose_Tasks ==
     <2> QED
       BY <2>1, <2>2, <1>4 DEF Empty
   <1>11. /\ t.held
-         /\ t.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate"}
-         /\ t.kind \in {"import", "lend", "borrow"} =>
+         /\ t.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
+         /\ t.kind \in {"import", "lend", "borrow", "lost"} =>
               /\ t.h = NONE /\ t.p = NONE /\ t.to = NONE
               /\ t.o \in Owners /\ ostate'[t.o] # "new"
               /\ t.units \subseteq Units
@@ -587,8 +587,22 @@ LEMMA Lose_Tasks ==
               /\ \A x \in tasks' : (x.kind = "prefetch" /\ x.h = t.h) => x = t
          /\ t.kind = "put" => t.h \in HostUnits /\ hcache'[t.k] = t.h /\ vis'[t.k].h = NONE
     BY <1>2, <1>3, <1>5, <1>7 DEF TaskOk
+  (* A lost import keeps holding what it wrote across the loss of either    *)
+  (* engine: the loss empties tables and lets go of deferred work and      *)
+  (* copies, none of which holds it.                                       *)
+  <1>17. t.kind = "lost" => OrphanOk(t)'
+    <2> SUFFICES ASSUME t.kind = "lost" PROVE OrphanOk(t)'
+      OBVIOUS
+    <2>1. OrphanOk(t) /\ t.units \subseteq Units
+      BY <1>2 DEF TaskOk
+    <2>2. \A u \in t.writes : u \in Units /\ alloc'[u] = alloc[u]
+      BY <2>1, <1>6 DEF OrphanOk
+    <2>3. \A u \in t.writes : \A q \in Owners, p \in Positions : table'[q][p].u # u
+      BY <2>1, <2>2, <1>4 DEF OrphanOk, Empty
+    <2> QED
+      BY <2>1, <2>2, <2>3, <1>2, <1>3 DEF OrphanOk
   <1> QED
-    BY <1>11, <1>12, <1>13, <1>14, <1>15, <1>16 DEF TaskOk
+    BY <1>11, <1>12, <1>13, <1>14, <1>15, <1>16, <1>17 DEF TaskOk
 
 LEMMA Lose_Plane ==
   ASSUME IndInv, NEW e \in Epochs, Lose(e)

@@ -80,6 +80,8 @@ LEMMA TasksAdded ==
          \A t \in tasks : t.kind = "import" =>
              /\ \A u \in t.writes : c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u
              /\ ostate[t.o] = "live" => c0.o # t.o,
+         \A t \in tasks : t.kind = "lost" =>
+             \A u \in t.writes : c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u,
          \A t \in tasks : t.kind = "prefetch" => alloc'[t.h] = alloc[t.h]
   PROVE  TasksOk'
   <1> SUFFICES ASSUME NEW t \in tasks PROVE TaskOk(t)'
@@ -120,8 +122,15 @@ LEMMA TasksAdded ==
     OBVIOUS
   <1>9. \A q : TableUnits(q)' = TableUnits(q)
     BY DEF TableUnits
+  <1>10. t.kind = "lost" => OrphanOk(t)'
+    <2> SUFFICES ASSUME t.kind = "lost" PROVE OrphanOk(t)'
+      OBVIOUS
+    <2>1. OrphanOk(t)
+      BY <1>1 DEF TaskOk
+    <2> QED
+      BY <2>1 DEF OrphanOk
   <1> QED
-    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF TaskOk, Live
+    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF TaskOk, Live
 
 (* P8 after a copy c0 that reads where its block is valid is added.        *)
 LEMMA PlacedAdded ==
@@ -367,11 +376,12 @@ LEMMA NewBlockInv ==
       BY WorkTypes DEF WorkTyped
     <2>4. \A t \in tasks : t.kind = "prefetch" => t.h \in HostUnits
       BY DEF IndInv, TasksOk
-    (* An import's new block is cached nowhere and is a device unit; the   *)
-    (* copy reads a cached block and writes w, which no task holds.         *)
-    <2>5. \A t \in tasks : t.kind = "import" =>
+    (* An import's new block, and a lost import's, is cached nowhere and is *)
+    (* a device unit; the copy reads a cached block and writes w, which no  *)
+    (* task holds.                                                         *)
+    <2>5. \A t \in tasks : t.kind \in {"import", "lost"} =>
             \A u \in t.writes : c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u
-      <3> SUFFICES ASSUME NEW t \in tasks, t.kind = "import", NEW u \in t.writes
+      <3> SUFFICES ASSUME NEW t \in tasks, t.kind \in {"import", "lost"}, NEW u \in t.writes
                    PROVE  c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u
         OBVIOUS
       <3>1. /\ u \in t.units /\ u \in Units /\ \A j \in Keys : cache[j] # u
@@ -593,7 +603,7 @@ LEMMA HostCopyInv ==
   <1>16. TasksOk'
     <2>1. \A t \in tasks : t.h # h /\ h \notin t.units
       BY DEF HostCopyAt, Unheld
-    <2>2. \A t \in tasks : t.kind = "import" =>
+    <2>2. \A t \in tasks : t.kind \in {"import", "lost"} =>
             /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.units \subseteq Units
             /\ \A u \in t.writes : \A j \in Keys : cache[j] # u
       BY DEF IndInv, TasksOk
@@ -602,8 +612,9 @@ LEMMA HostCopyInv ==
     <2>4. \A t \in tasks : t.kind = "prefetch" => t.h \in HostUnits
       BY DEF IndInv, TasksOk
     (* The copy reads a cached block or a slot row and writes a host unit;  *)
-    (* an import's new block is a device unit no key caches.                *)
-    <2>5. \A t \in tasks : t.kind = "import" =>
+    (* an import's new block, and a lost import's, is a device unit no key  *)
+    (* caches.                                                              *)
+    <2>5. \A t \in tasks : t.kind \in {"import", "lost"} =>
             \A u \in t.writes : c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u
       <3>1. CASE c0.kind = "store"
         BY <3>1, <2>2, <1>3 DEF HostCopyAt, AllUnits
@@ -815,8 +826,23 @@ LEMMA FillCopyInv ==
         BY <3>2, <2>1, <1>4 DEF FillCopyAt, AllUnits
       <3> QED
         BY <3>1, <3>2 DEF FillCopyAt
+    (* So is a lost import's, of o or another owner.                        *)
+    <2>3. \A t \in tasks : t.kind = "lost" =>
+            \A u \in t.writes : c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u
+      <3> SUFFICES ASSUME NEW t \in tasks, t.kind = "lost", NEW u \in t.writes
+                   PROVE  c0.read # u /\ c0.write # u /\ \A j \in Keys : cache'[j] # u
+        OBVIOUS
+      <3>0. /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.units \subseteq Units
+            /\ \A v \in t.writes : \A j \in Keys : cache[j] # v
+        BY DEF IndInv, TasksOk
+      <3>1. CASE c0.kind = "load"
+        BY <3>0, <3>1, <1>4 DEF FillCopyAt, AllUnits
+      <3>2. CASE c0.kind = "restore"
+        BY <3>0, <3>2, <1>4 DEF FillCopyAt, AllUnits
+      <3> QED
+        BY <3>1, <3>2 DEF FillCopyAt
     <2> QED
-      BY <1>4, <2>1, <2>2, TasksAdded DEF FillCopyAt, IndInv
+      BY <1>4, <2>1, <2>2, <2>3, TasksAdded DEF FillCopyAt, IndInv
   <1>12. RequestsOk'
     BY <1>2, RequestsAdded DEF FillCopyAt, IndInv
   <1>13. BatchesOk'
@@ -950,8 +976,8 @@ LEMMA StoreFillInv ==
       BY <1>2, <1>4, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, CopiesAdded DEF StoreFillAt, IndInv
   <1>10. TasksOk'
     (* The copy reads a cached block and writes a host unit; an import's    *)
-    (* new block is a device unit no key caches.                            *)
-    <2>1. \A t \in tasks : t.kind = "import" =>
+    (* new block, and a lost import's, is a device unit no key caches.      *)
+    <2>1. \A t \in tasks : t.kind \in {"import", "lost"} =>
             /\ t.o \in Owners /\ t.writes \subseteq t.units /\ t.units \subseteq Units
             /\ \A u \in t.writes : \A j \in Keys : cache[j] # u
       BY DEF IndInv, TasksOk

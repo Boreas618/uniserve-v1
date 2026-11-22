@@ -73,6 +73,12 @@ LEMMA TasksStay ==
            /\ ~Lending(x.o)'
            /\ ostate'[x.o] = "live" =>
                 \A y \in x.places : table'[x.o][y[1]] = Empty /\ ~CopyFor(x.o, y[1])',
+         \A x \in tasks : x.kind = "lost" =>
+           \A u \in x.writes :
+             /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
+             /\ \A k \in Keys : cache'[k] # u
+             /\ \A d \in deferred' : u \notin d.units
+             /\ \A c \in copies' : c.read # u /\ c.write # u,
          \A x \in tasks' : x.kind = "lend" =>
            ostate'[x.o] = "live" /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
   PROVE  TasksOk'
@@ -118,8 +124,15 @@ LEMMA TasksStay ==
     BY <1>1 DEF TaskOk
   <1>9. t.kind = "put" => t.h \in HostUnits /\ hcache'[t.k] = t.h /\ vis'[t.k].h = NONE
     BY <1>1 DEF TaskOk
+  <1>10. t.kind = "lost" => OrphanOk(t)'
+    <2> SUFFICES ASSUME t.kind = "lost" PROVE OrphanOk(t)'
+      OBVIOUS
+    <2>1. OrphanOk(t)
+      BY <1>1 DEF TaskOk
+    <2> QED
+      BY <2>1 DEF OrphanOk
   <1> QED
-    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF TaskOk, Live
+    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF TaskOk, Live
 
 -----------------------------------------------------------------------------
 (* TakeFinish                                                              *)
@@ -210,8 +223,13 @@ LEMMA TakeFinish_Inv ==
           BY <1>1, TasksOkEach
         <4>2. TaskOk(t)
           BY TasksOkEach DEF IndInv
+        <4>3. t.kind = "lost" => OrphanOk(t)'
+          <5>1. t.kind = "lost" => OrphanOk(t)
+            BY <4>2 DEF TaskOk
+          <5> QED
+            BY <1>1, <1>4, <2>1, <5>1 DEF OrphanOk
         <4> QED
-          BY <1>1, <1>4, <2>1, <2>3, <4>2 DEF TaskOk, Live, TableUnits, Mem, CopyFor
+          BY <1>1, <1>4, <2>1, <2>3, <4>2, <4>3 DEF TaskOk, Live, TableUnits, Mem, CopyFor
       <3> QED
         BY <3>1, <3>2
     <2>11. CrossingsOk' /\ CopiesPlaced' /\ CrossingsPlaced' /\ ImportsPlaced'
@@ -392,8 +410,16 @@ LEMMA TakeLend_Inv ==
             BY <1>1, <2>6 DEF IndInv, TasksOk
           <5> QED
             BY <1>1, <1>4, <2>1, <5>1 DEF Live
+        (* The lend that waits holds nothing, so no block a lost import wrote. *)
+        <4>5. \A x \in tasks : x.kind = "lost" =>
+                \A u \in x.writes :
+                  /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
+                  /\ \A k \in Keys : cache'[k] # u
+                  /\ \A d \in deferred' : u \notin d.units
+                  /\ \A c \in copies' : c.read # u /\ c.write # u
+          BY <1>1, <1>4, <2>1 DEF IndInv, TasksOk
         <4> QED
-          BY <4>0, <4>1, <4>2, <4>3, <4>4, TasksStay
+          BY <4>0, <4>1, <4>2, <4>3, <4>4, <4>5, TasksStay
       <3> QED
         BY <3>1, <3>2
     <2>16. CrossingsOk' /\ CopiesPlaced' /\ CrossingsPlaced' /\ ImportsPlaced'
@@ -675,8 +701,30 @@ LEMMA TakeCommit_Inv ==
             BY <1>1 DEF IndInv, TasksOk
           <5> QED
             BY <1>1, <1>4, <2>1, <2>3, <5>1 DEF Live
+        (* Nor does a lost import write it, which is in no table.          *)
+        <4>5. \A x \in tasks : x.kind = "lost" =>
+                \A v \in x.writes :
+                  /\ \A q \in Owners, p \in Positions : table'[q][p].u # v
+                  /\ \A k \in Keys : cache'[k] # v
+                  /\ \A e \in deferred' : v \notin e.units
+                  /\ \A c \in copies' : c.read # v /\ c.write # v
+          <5> SUFFICES ASSUME NEW x \in tasks, x.kind = "lost", NEW v \in x.writes
+                       PROVE  /\ \A q \in Owners, p \in Positions : table'[q][p].u # v
+                              /\ \A k \in Keys : cache'[k] # v
+                              /\ \A e \in deferred' : v \notin e.units
+                              /\ \A c \in copies' : c.read # v /\ c.write # v
+            OBVIOUS
+          <5>1. /\ \A q \in Owners, p \in Positions : table[q][p].u # v
+                /\ \A k \in Keys : cache[k] # v
+                /\ \A e \in deferred : v \notin e.units
+                /\ \A c \in copies : c.read # v /\ c.write # v
+            BY DEF IndInv, TasksOk
+          <5>2. v # u
+            BY <2>2, <5>1
+          <5> QED
+            BY <1>1, <1>4, <2>1, <2>3, <5>1, <5>2
         <4> QED
-          BY <4>0, <4>1, <4>2, <4>3, <4>4, TasksStay
+          BY <4>0, <4>1, <4>2, <4>3, <4>4, <4>5, TasksStay
       <3> QED
         BY <3>1, <3>2
     <2>13. LendingUnmapped'
@@ -1100,11 +1148,11 @@ LEMMA TakeRelease_Taken ==
             /\ \A q \in Owners : ostate[q] # "new" => ostate'[q] # "new"
             /\ \A q \in Owners : ostate'[q] = "live" => ostate[q] = "live"
         BY <1>5
-      <3>3. \A x \in tasks : x.kind = "import" =>
+      <3>3. \A x \in tasks : x.kind \in {"import", "lost"} =>
               \A u \in x.writes :
                 /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
                 /\ \A d \in deferred' : u \notin d.units
-        <4> SUFFICES ASSUME NEW x \in tasks, x.kind = "import", NEW u \in x.writes
+        <4> SUFFICES ASSUME NEW x \in tasks, x.kind \in {"import", "lost"}, NEW u \in x.writes
                      PROVE  /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
                             /\ \A d \in deferred' : u \notin d.units
           OBVIOUS
@@ -1121,6 +1169,19 @@ LEMMA TakeRelease_Taken ==
                   /\ \E x \in tasks' : x.kind = "lend" /\ x.o = q
                   /\ TableUnits(q)' = TableUnits(q)
         BY <1>4 DEF TableUnits
+      (* A lost import's blocks are in no table, so the release takes none.  *)
+      <3>9. \A x \in tasks : x.kind = "lost" =>
+              \A u \in x.writes :
+                /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
+                /\ \A k \in Keys : cache'[k] # u
+                /\ \A d \in deferred' : u \notin d.units
+                /\ \A c \in copies' : c.read # u /\ c.write # u
+        <4>1. \A x \in tasks : x.kind = "lost" =>
+                \A u \in x.writes :
+                  (\A k \in Keys : cache[k] # u) /\ (\A c \in copies : c.read # u /\ c.write # u)
+          BY DEF IndInv, TasksOk
+        <4> QED
+          BY <1>5, <3>3, <4>1
       <3>5. \A x \in tasks : x.kind = "import" =>
               /\ ~Lending(x.o)'
               /\ ostate'[x.o] = "live" =>
@@ -1165,7 +1226,7 @@ LEMMA TakeRelease_Taken ==
       <3>8. TasksOk
         BY DEF IndInv
       <3> QED
-        BY <3>1, <3>2, <3>4, <3>6, <3>7, <3>8, TasksStay
+        BY <3>1, <3>2, <3>4, <3>6, <3>7, <3>8, <3>9, TasksStay
     <2> QED
       BY <2>2, <2>3
   <1>14. LendingUnmapped' /\ TablesMapped' /\ HandoffOk'
@@ -1748,11 +1809,11 @@ LEMMA TakeDetach_Taken ==
             /\ \A q \in Owners : ostate[q] # "new" => ostate'[q] # "new"
             /\ \A q \in Owners : ostate'[q] = "live" => ostate[q] = "live" /\ q # r.o
         BY <1>6 DEF Live
-      <3>3. \A x \in tasks : x.kind = "import" =>
+      <3>3. \A x \in tasks : x.kind \in {"import", "lost"} =>
               \A u \in x.writes :
                 /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
                 /\ \A d \in deferred' : u \notin d.units
-        <4> SUFFICES ASSUME NEW x \in tasks, x.kind = "import", NEW u \in x.writes
+        <4> SUFFICES ASSUME NEW x \in tasks, x.kind \in {"import", "lost"}, NEW u \in x.writes
                      PROVE  /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
                             /\ \A d \in deferred' : u \notin d.units
           OBVIOUS
@@ -1827,8 +1888,22 @@ LEMMA TakeDetach_Taken ==
             /\ \A x \in tasks' : x \in tasks
             /\ \A q \in Owners : ostate'[q] = "live" => ostate[q] = "live"
         BY <1>20, <3>2 DEF IndInv
+      (* A lost import, of the owner or another, keeps holding what it      *)
+      (* wrote: the detach releases its table and slot, which hold none.    *)
+      <3>9. \A x \in tasks : x.kind = "lost" =>
+              \A u \in x.writes :
+                /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
+                /\ \A k \in Keys : cache'[k] # u
+                /\ \A d \in deferred' : u \notin d.units
+                /\ \A c \in copies' : c.read # u /\ c.write # u
+        <4>1. \A x \in tasks : x.kind = "lost" =>
+                \A u \in x.writes :
+                  (\A k \in Keys : cache[k] # u) /\ (\A c \in copies : c.read # u /\ c.write # u)
+          BY DEF IndInv, TasksOk
+        <4> QED
+          BY <3>3, <4>1
       <3> QED
-        BY <3>1, <3>2, <3>4, <3>6, <3>7, <3>8, TasksStay
+        BY <3>1, <3>2, <3>4, <3>6, <3>7, <3>8, <3>9, TasksStay
     <2> QED
       BY <2>2, <2>3
   <1>15. LendingUnmapped' /\ TablesMapped' /\ HandoffOk'

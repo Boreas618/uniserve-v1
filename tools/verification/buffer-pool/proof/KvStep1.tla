@@ -19,7 +19,7 @@ AttachAt(o, g, s) ==
   /\ oslot[o] = NONE
   /\ ~Moving(o)
   /\ \A c \in copies : c.o # o
-  /\ \A t \in tasks : t.kind \in {"import", "lend", "borrow"} => t.o # o
+  /\ \A t \in tasks : t.kind \in {"import", "lend", "borrow", "lost"} => t.o # o
   /\ s \in free /\ SlotGroup[s] = g
   /\ alloc[s] = NONE /\ sharedKey[s] = NONE /\ ~Held(s) /\ Unheld(s)
   /\ free' = free \ {s}
@@ -63,7 +63,7 @@ LEMMA AttachPick ==
         /\ \A q \in Owners : DOMAIN table'[q] = Positions
         /\ \A q \in Owners, p \in Positions : table'[q][p] = table[q][p]
     BY <1>3, <1>6 DEF IndInv, TypeInv
-  <1>8. \A t \in tasks : t.kind \in {"import", "lend", "borrow"} => t.o # o
+  <1>8. \A t \in tasks : t.kind \in {"import", "lend", "borrow", "lost"} => t.o # o
     BY <1>1 DEF IndInv, TasksOk
   <1>9. \A d \in deferred : d.kind = "lend" => d.o # o
     BY <1>1 DEF IndInv, DeferredOk
@@ -243,7 +243,7 @@ LEMMA AttachOwners ==
   <1>9. TasksOk'
     <2>1. \A t \in tasks : t.h # s /\ s \notin t.units
       BY DEF AttachAt, Unheld
-    <2>2. \A t \in tasks : t.kind \in {"import", "lend", "borrow"} => t.o # o
+    <2>2. \A t \in tasks : t.kind \in {"import", "lend", "borrow", "lost"} => t.o # o
       BY DEF AttachAt
     <2>3. \A v \in AllUnits : v # s => alloc'[v] = alloc[v]
       BY <1>1 DEF AttachAt, TypeOK
@@ -267,7 +267,7 @@ LEMMA AttachOwners ==
       BY DEF AttachAt, CopyFor
     <2>12. \A q : Lending(q)' = Lending(q) /\ Importing(q)' = Importing(q)
       BY DEF AttachAt, Lending, Importing
-    <2>13. t.kind \in {"import", "lend", "borrow"} =>
+    <2>13. t.kind \in {"import", "lend", "borrow", "lost"} =>
              /\ t.o \in Owners /\ t.o # o /\ ostate'[t.o] = ostate[t.o]
              /\ TableUnits(t.o)' = TableUnits(t.o)
       BY <1>2, <2>2, <2>5, <2>9 DEF TaskOk
@@ -359,12 +359,19 @@ LEMMA AttachOwners ==
                 /\ t.units = TableUnits(t.o)'
            /\ t.kind = "import" => ~Lending(t.o)'
       BY <2>9, <2>12, <2>13, <2>16 DEF TaskOk, Live
-    <2>22. t.kind \in {"import", "lend", "borrow"} => t.o \in Owners /\ ostate'[t.o] # "new"
+    <2>22. t.kind \in {"import", "lend", "borrow", "lost"} => t.o \in Owners /\ ostate'[t.o] # "new"
       BY <2>9, <2>13 DEF TaskOk
     <2>23. t.kind = "prefetch" => alloc'[t.h] = "task"
       BY <2>9, <2>15 DEF TaskOk
+    <2>24. t.kind = "lost" => OrphanOk(t)'
+      <3> SUFFICES ASSUME t.kind = "lost" PROVE OrphanOk(t)'
+        OBVIOUS
+      <3>1. OrphanOk(t)
+        BY <2>9 DEF TaskOk
+      <3> QED
+        BY <3>1, <2>14, <2>16 DEF OrphanOk
     <2> QED
-      BY <2>9, <2>16, <2>19, <2>20, <2>21, <2>22, <2>23 DEF TaskOk, Live
+      BY <2>9, <2>16, <2>19, <2>20, <2>21, <2>22, <2>23, <2>24 DEF TaskOk, Live
   <1>10. TrialVisibility'
     BY DEF AttachAt, IndInv, TrialVisibility, MadeBy
   <1>11. NoBad'
@@ -997,8 +1004,28 @@ LEMMA AllocateOwners ==
         BY DEF IndInv, TasksOk
       <3> QED
         BY <3>1, <2>1, <1>2 DEF AllUnits
+    (* A lost import's blocks, of o or another owner, are held by it alone: *)
+    (* the new block is none of them.                                       *)
+    <2>9. \A t \in tasks : t.kind = "lost" =>
+            \A v \in t.writes :
+              /\ \A q \in Owners, r \in Positions : table'[q][r].u # v
+              /\ \A k \in Keys : cache'[k] # v
+      <3> SUFFICES ASSUME NEW t \in tasks, t.kind = "lost", NEW v \in t.writes
+                   PROVE  /\ \A q \in Owners, r \in Positions : table'[q][r].u # v
+                          /\ \A k \in Keys : cache'[k] # v
+        OBVIOUS
+      <3>1. OrphanOk(t) /\ t.units \subseteq Units
+        BY TasksOkEach DEF IndInv, TaskOk
+      <3>2. /\ v \in t.units
+            /\ \A q \in Owners, r \in Positions : table[q][r].u # v
+            /\ \A k \in Keys : cache[k] # v
+        BY <3>1 DEF OrphanOk
+      <3>3. v # u /\ v # NONE
+        BY <3>1, <3>2, <2>1
+      <3> QED
+        BY <3>2, <3>3, <1>5 DEF AllocateAt, Private
     <2> QED
-      BY <2>5, <2>6, <2>7, <2>8, TasksKeep DEF AllocateAt, IndInv
+      BY <2>5, <2>6, <2>7, <2>8, <2>9, TasksKeep DEF AllocateAt, IndInv
   <1>12. TrialVisibility'
     <2>1. \A j \in Keys : cache'[j] # NONE => cache'[j] = cache[j]
       BY <1>5
@@ -1399,8 +1426,22 @@ LEMMA PinOwners ==
         BY DEF IndInv, TasksOk
       <3> QED
         BY <3>1 DEF PinAt, Shared
+    (* Nor is it a block a lost import wrote.                              *)
+    <2>8. \A t \in tasks : t.kind = "lost" =>
+            \A w \in t.writes :
+              /\ \A q \in Owners, r \in Positions : table'[q][r].u # w
+              /\ \A j \in Keys : cache'[j] # w
+      <3> SUFFICES ASSUME NEW t \in tasks, t.kind = "lost", NEW w \in t.writes
+                   PROVE  /\ \A q \in Owners, r \in Positions : table'[q][r].u # w
+                          /\ \A j \in Keys : cache'[j] # w
+        OBVIOUS
+      <3>1. /\ \A q \in Owners, r \in Positions : table[q][r].u # w
+            /\ \A j \in Keys : cache[j] # w
+        BY DEF IndInv, TasksOk
+      <3> QED
+        BY <3>1 DEF PinAt, Shared
     <2> QED
-      BY <2>3, <2>4, <2>5, <2>6, TasksKeep DEF PinAt, IndInv
+      BY <2>3, <2>4, <2>5, <2>6, <2>8, TasksKeep DEF PinAt, IndInv
   <1>8. TrialVisibility'
     <2>1. \A j \in Keys : (cache[j] # NONE /\ vis[j].d # NONE) =>
             \A q \in Owners, r \in Positions : table'[q][r] = Shared(cache[j]) => OwnerEpoch[q] = vis[j].d
