@@ -293,14 +293,17 @@ impl Schedule {
         // The serving schedule's soft state, taken over by the one that replaces it before it
         // serves: a failure of either refuses the switch, the serving schedule untouched. It is
         // taken at the switch, the one step boundary where it is the serving schedule's last.
-        let state = self.decide(|schedule| schedule.save())?;
-        called(&mut next.registry, |schedule| schedule.restore(state))?;
+        service::logging::timed("transfer", || -> Result<(), Fault> {
+            let state = self.decide(|schedule| schedule.save())?;
+            called(&mut next.registry, |schedule| schedule.restore(state))
+        })?;
 
         // A binding on trial switches no further: the side is prepared and not mounted.
         if !self.binding.on_trial() {
-            self.mount_table
-                .mount(INTERFACE, KEY, next.side)
-                .map_err(refused)?;
+            service::logging::timed("mount", || {
+                self.mount_table.mount(INTERFACE, KEY, next.side)
+            })
+            .map_err(refused)?;
             tracing::info!(
                 side = next.side,
                 covered = self.binding.serving().side,
