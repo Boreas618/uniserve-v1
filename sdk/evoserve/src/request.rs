@@ -80,8 +80,8 @@ pub struct RequestId(pub u64);
 
 /// Lazy guest-side cache for request metadata that is immutable for the life of a request.
 ///
-/// Mutable per-step fields (`generated`, `pending`, `emitted_at`, `admitted_at`) are never cached
-/// here so callers always observe live host state.
+/// Mutable per-step fields (`generated`, `pending`, `computed`, `in_flight`, `emitted_at`,
+/// `admitted_at`) are never cached here so callers always observe live host state.
 #[derive(Debug, Default)]
 struct ImmutableFields {
     priority: OnceLock<i32>,
@@ -107,6 +107,17 @@ impl Clone for ImmutableFields {
 
 /// A request. The record itself (its inputs, the tokens it generated, its seed) stays in the
 /// base; these methods read it.
+///
+/// A request's progress (its length, the token it continues from, the tokens proposed for it)
+/// lives on the device, where every step reads and advances it ([`crate::progress`]). The host
+/// learns a step's results after the step: [`Self::computed`] counts the positions whose results
+/// reached the host and [`Self::in_flight`] the positions the steps still on the device may
+/// commit at most, so a decision taken over them waits for no step.
+///
+/// The base serves the fields from the view of the question it asks. In `Model::next`'s view
+/// `computed`, `in_flight`, `prompt`, `generated`, `priority`, `arrived_at` and `extra` are the
+/// request's as the question was asked, and `pending` is 0. In a schedule's view (`pick`,
+/// `preempt`) every field is served.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub(crate) id: RequestId,
@@ -314,12 +325,13 @@ impl Request {
         Instant::from_nanos(base::request_field(self.id.0, RequestField::EmittedAt))
     }
 
-    /// The tokens the request has generated.
+    /// The tokens the request generated, as far as the host knows: those of the steps whose
+    /// results reached it.
     pub fn generated(&self) -> u32 {
         base::request_field(self.id.0, RequestField::Generated) as u32
     }
 
-    /// The tokens of the request's prompt.
+    /// The prompt's positions, the rows of its images included.
     pub fn prompt(&self) -> u32 {
         *self
             .cached
@@ -332,21 +344,26 @@ impl Request {
         Instant::from_nanos(base::request_field(self.id.0, RequestField::AdmittedAt))
     }
 
-    /// The tokens waiting to be computed by the function `Model::next` named for the request.
+    /// The positions `Model::next` stated for the request's next step
+    /// ([`Forward::positions`]), at most `max_model_len − (computed + in_flight)`: what a schedule
+    /// may grant the request in one step.
+    ///
+    /// Served in a schedule's view only: 0 in `Model::next`'s view, and for a request whose
+    /// `next` the base has not asked or the model has not answered.
     pub fn pending(&self) -> u32 {
         base::request_field(self.id.0, RequestField::Pending) as u32
     }
 
-    /// The positions whose results reached the host: what the steps that landed computed of the
-    /// request. A request's progress lives on the device (`crate::progress`), so this lags the
-    /// device by the steps still on it.
+    /// The positions whose results reached the host: what the steps that landed committed of the
+    /// request. A request's progress lives on the device ([`crate::progress`]), so this lags the
+    /// device by the steps still on it. Served in every view.
     pub fn computed(&self) -> u32 {
         base::request_field(self.id.0, RequestField::Computed) as u32
     }
 
-    /// The positions the request's steps still on the device may commit at most: each call adds
-    /// its positions when it is issued and gives back what it did not commit when its results
-    /// arrive. A decision taken over `computed` and `in_flight` waits for no step.
+    /// The positions the request's steps still on the device may commit at most: the sum of
+    /// their bounds. A step adds its bound when it is issued and gives back what it did not
+    /// commit when its results arrive. Served in every view.
     pub fn in_flight(&self) -> u32 {
         base::request_field(self.id.0, RequestField::InFlight) as u32
     }
@@ -357,6 +374,15 @@ impl Request {
     /// rejection: `Schedule::reject` may not name it. `false` for a running request.
     pub fn admitting(&self) -> bool {
         base::request_field(self.id.0, RequestField::Admitting) != 0
+    }
+
+    /// The prompt positions no step was issued for: `prompt − (computed + in_flight)`, 0 once
+    /// every prompt position is computed or in flight. What a model's `next` reads to choose a
+    /// prompt chunk or a generating step: the prompt is the client's and known on the host, so
+    /// the choice waits for no step.
+    pub fn unissued(&self) -> u32 {
+        self.prompt()
+            .saturating_sub(self.computed().saturating_add(self.in_flight()))
     }
 
     /// The group that holds the request's private contexts; `None` for a waiting request.
@@ -490,5 +516,68 @@ mod tests {
         assert_eq!(calls[4].load(Ordering::Relaxed), 2, "pending live");
         assert_eq!(calls[5].load(Ordering::Relaxed), 1, "prompt cached");
         assert_eq!(calls[6].load(Ordering::Relaxed), 2, "admitted_at live");
+    }
+
+    /// Serves a request of a fixed prompt whose `computed` and `in_flight` the test moves.
+    struct Progress {
+        prompt: u32,
+        computed: Arc<AtomicU32>,
+        in_flight: Arc<AtomicU32>,
+    }
+
+    impl Dispatcher for Progress {
+        fn call(
+            &mut self,
+            _handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> crate::Result<Vec<u8>> {
+            assert_eq!((interface, method), ("RequestStore", 0));
+            let (_request, field): (u64, u32) = abi::decode(input)?;
+            let value = match field {
+                5 => self.prompt,
+                7 => self.computed.load(Ordering::Relaxed),
+                8 => self.in_flight.load(Ordering::Relaxed),
+                other => panic!("the request's unissued prompt reads no field {other}"),
+            };
+            output(&u64::from(value))
+        }
+
+        fn startup(&mut self, interface: &str) -> crate::Result<u32> {
+            assert_eq!(interface, "RequestStore");
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn the_unissued_prompt_is_what_no_step_computed_or_holds_and_never_below_zero() {
+        let computed = Arc::new(AtomicU32::new(0));
+        let in_flight = Arc::new(AtomicU32::new(0));
+        let dispatcher = Progress {
+            prompt: 512,
+            computed: Arc::clone(&computed),
+            in_flight: Arc::clone(&in_flight),
+        };
+
+        let _ = scope(Box::new(dispatcher), || {
+            let request = Request::new(RequestId(3), Some(0));
+            assert_eq!(request.unissued(), 512);
+
+            // A chunk in flight and one landed both count as issued.
+            computed.store(128, Ordering::Relaxed);
+            in_flight.store(256, Ordering::Relaxed);
+            assert_eq!(request.unissued(), 128);
+
+            // A generating step's bound reaches past the prompt: nothing of it is unissued.
+            computed.store(512, Ordering::Relaxed);
+            in_flight.store(4, Ordering::Relaxed);
+            assert_eq!(request.unissued(), 0);
+
+            // The sum saturates rather than wrapping past `u32::MAX`.
+            computed.store(u32::MAX, Ordering::Relaxed);
+            in_flight.store(1, Ordering::Relaxed);
+            assert_eq!(request.unissued(), 0);
+        });
     }
 }
