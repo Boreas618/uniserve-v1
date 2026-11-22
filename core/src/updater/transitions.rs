@@ -263,6 +263,7 @@ impl Phases {
             asked: Vec::new(),
             // Identity 0 is the one a command's undelivery carries, which nothing awaits.
             next_ticket: 1,
+            retention: None,
         };
         proof {
             assert(records_dom(res.records@) =~= Set::empty());
@@ -3080,6 +3081,12 @@ impl Phases {
                 let ticket = self.issue();
                 self.emit(Output::Stop(Stop { ticket, group, launch }));
             }
+            Input::Retain {
+                engines,
+                ended,
+                epochs,
+                hosts,
+            } => self.retain(engines, ended, epochs, hosts),
         }
     }
 
@@ -3115,9 +3122,29 @@ impl Phases {
             Effect::Claim { host, epoch } => {
                 self.reply(ticket, Effect::Claim { host, epoch }, outcome);
             }
-            Effect::KeepWeights { host, .. } => self.weights_done(host, outcome),
+            Effect::KeepWeights { host, .. } => {
+                if self.retains(ticket) {
+                    self.retention_kept(ticket, host, outcome);
+                    proof {
+                        self.lemma_wf_implies_spec_inv();
+                        lemma_same_or_settled_refl(self.spec_view());
+                    }
+                } else {
+                    self.weights_done(host, outcome);
+                }
+            }
             Effect::Command { host, launch } => self.command_done(host, launch, outcome, now_ns),
-            Effect::Stop { launch } => self.stop_done(launch, outcome, now_ns),
+            Effect::Stop { launch } => {
+                if self.retains(ticket) {
+                    self.retention_stopped(ticket, launch, outcome);
+                    proof {
+                        self.lemma_wf_implies_spec_inv();
+                        lemma_same_or_settled_refl(self.spec_view());
+                    }
+                } else {
+                    self.stop_done(launch, outcome, now_ns);
+                }
+            }
             Effect::Publish { host, .. } => self.publish_done(host, outcome),
             Effect::Relaunch { launch } => match outcome {
                 Outcome::Started(started) => self.handle_relaunched(launch, Ok(started), now_ns),
@@ -5880,6 +5907,254 @@ impl Phases {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
+    /// Whether `ticket` is a stop or a retention of the retention in flight.
+    fn retains(&self, ticket: Ticket) -> bool {
+        let mut found = false;
+        if let Some(retention) = &self.retention {
+            let mut i: usize = 0;
+            while i < retention.stopping.len()
+                invariant
+                    0 <= i <= retention.stopping@.len(),
+                decreases retention.stopping@.len() - i,
+            {
+                if retention.stopping[i].0 == ticket {
+                    found = true;
+                }
+                i = i + 1;
+            }
+            let mut k: usize = 0;
+            while k < retention.keeping.len()
+                invariant
+                    0 <= k <= retention.keeping@.len(),
+                decreases retention.keeping@.len() - k,
+            {
+                if retention.keeping[k] == ticket {
+                    found = true;
+                }
+                k = k + 1;
+            }
+        }
+        found
+    }
+
+    /// The stops `stopping` but `ticket`'s.
+    fn stops_but(stopping: &[(Ticket, u64)], ticket: Ticket) -> Vec<(Ticket, u64)> {
+        let mut rest: Vec<(Ticket, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < stopping.len()
+            invariant
+                0 <= i <= stopping@.len(),
+            decreases stopping@.len() - i,
+        {
+            if stopping[i].0 != ticket {
+                rest.push(stopping[i]);
+            }
+            i = i + 1;
+        }
+        rest
+    }
+
+    /// The retentions `keeping` but `ticket`'s.
+    fn tickets_but(keeping: &[Ticket], ticket: Ticket) -> Vec<Ticket> {
+        let mut rest: Vec<Ticket> = Vec::new();
+        let mut i: usize = 0;
+        while i < keeping.len()
+            invariant
+                0 <= i <= keeping@.len(),
+            decreases keeping@.len() - i,
+        {
+            if keeping[i] != ticket {
+                rest.push(keeping[i]);
+            }
+            i = i + 1;
+        }
+        rest
+    }
+
+    /// Every host of `hosts` with every epoch of `epochs`.
+    fn host_epochs(hosts: &[String], epochs: &[u64]) -> Vec<(String, u64)> {
+        let mut pairs: Vec<(String, u64)> = Vec::new();
+        let mut h: usize = 0;
+        while h < hosts.len()
+            invariant
+                0 <= h <= hosts@.len(),
+            decreases hosts@.len() - h,
+        {
+            let mut e: usize = 0;
+            while e < epochs.len()
+                invariant
+                    0 <= e <= epochs@.len(),
+                    h < hosts@.len(),
+                decreases epochs@.len() - e,
+            {
+                pairs.push((clone_string(&hosts[h]), epochs[e]));
+                e = e + 1;
+            }
+            h = h + 1;
+        }
+        pairs
+    }
+
+    /// Takes a retention ([`Input::Retain`]): every engine of `engines` that is not among
+    /// `ended` is stopped, and the hosts keep the weights once each was proven ended.
+    fn retain(&mut self, engines: Vec<(String, u64)>, ended: Vec<u64>, epochs: Vec<u64>, hosts: Vec<String>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        if self.retention.is_some() {
+            let mut reason = String::new();
+            reason.push_str("another retention is in flight");
+            self.emit(Output::Retained {
+                epochs,
+                kept: false,
+                reason,
+            });
+            return;
+        }
+        let mut stopping: Vec<(Ticket, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < engines.len()
+            invariant
+                0 <= i <= engines@.len(),
+                self.wf(),
+                self.spec_view() == old(self).spec_view(),
+            decreases engines@.len() - i,
+        {
+            let launch = engines[i].1;
+            if !u64_vec_contains(ended.as_slice(), launch) {
+                let ticket = self.issue();
+                self.emit(Output::Stop(Stop {
+                    ticket,
+                    group: clone_string(&engines[i].0),
+                    launch,
+                }));
+                stopping.push((ticket, launch));
+            }
+            i = i + 1;
+        }
+        self.retention = Some(Retention {
+            epochs,
+            hosts,
+            stopping,
+            unproven: Vec::new(),
+            began: false,
+            keeping: Vec::new(),
+            failed: Vec::new(),
+        });
+        self.retention_progress();
+    }
+
+    /// Moves the retention in flight on: once no stop is in flight, the hosts keep the weights
+    /// when every engine was proven ended, and the retention ends otherwise; once no retention
+    /// is in flight either, it ends.
+    fn retention_progress(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let mut retention = match self.retention.take() {
+            Some(retention) => retention,
+            None => return,
+        };
+        if retention.stopping.len() > 0 || retention.keeping.len() > 0 {
+            self.retention = Some(retention);
+            return;
+        }
+        if !retention.began {
+            if retention.unproven.len() > 0 {
+                self.emit(Output::Retained {
+                    epochs: retention.epochs,
+                    kept: false,
+                    reason: fmt_retention_unproven(retention.unproven.as_slice()),
+                });
+                return;
+            }
+            retention.began = true;
+            let pairs = Self::host_epochs(retention.hosts.as_slice(), retention.epochs.as_slice());
+            let mut i: usize = 0;
+            while i < pairs.len()
+                invariant
+                    0 <= i <= pairs@.len(),
+                    self.wf(),
+                    self.spec_view() == old(self).spec_view(),
+                decreases pairs@.len() - i,
+            {
+                let ticket = self.issue();
+                self.emit(Output::KeepWeights(KeepWeights {
+                    ticket,
+                    host: clone_string(&pairs[i].0),
+                    epoch: pairs[i].1,
+                    to_host: false,
+                }));
+                retention.keeping.push(ticket);
+                i = i + 1;
+            }
+            if retention.keeping.len() > 0 {
+                self.retention = Some(retention);
+                return;
+            }
+        }
+        let kept = retention.failed.len() == 0;
+        let reason = join_strings(retention.failed.as_slice());
+        self.emit(Output::Retained {
+            epochs: retention.epochs,
+            kept,
+            reason,
+        });
+    }
+
+    /// The stop `ticket` of the retention's engine of `launch` ended as `outcome` states: one
+    /// whose end is not proven keeps the epochs' weights from being kept.
+    fn retention_stopped(&mut self, ticket: Ticket, launch: u64, outcome: Outcome)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let proven = match &outcome {
+            Outcome::Done => true,
+            _ => false,
+        };
+        let reason = outcome_reason(outcome);
+        if let Some(mut retention) = self.retention.take() {
+            retention.stopping = Self::stops_but(retention.stopping.as_slice(), ticket);
+            if !proven {
+                retention.unproven.push(fmt_stop_unproven(launch, reason.as_str()));
+            }
+            self.retention = Some(retention);
+        }
+        self.retention_progress();
+    }
+
+    /// The retention `ticket` on `host` ended as `outcome` states.
+    fn retention_kept(&mut self, ticket: Ticket, host: String, outcome: Outcome)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let failed = match &outcome {
+            Outcome::Kept { .. } | Outcome::Done => false,
+            _ => true,
+        };
+        let reason = outcome_reason(outcome);
+        if let Some(mut retention) = self.retention.take() {
+            retention.keeping = Self::tickets_but(retention.keeping.as_slice(), ticket);
+            if failed {
+                retention.failed.push(fmt_host_msg(host.as_str(), reason.as_str()));
+            }
+            self.retention = Some(retention);
+        }
+        self.retention_progress();
+    }
+
     fn prepared(u: &ActiveUpdate) -> (res: bool)
         ensures
             res ==> match &u.form {
@@ -6772,7 +7047,7 @@ pub open spec fn spec_updater_step_for_input(pre: SpecUpdater, post: SpecUpdater
         Input::BeginTrial => spec_updater_begin_trial(pre, post),
         Input::ThresholdFailed { update, .. } => spec_updater_threshold(pre, post, update),
         Input::Tick { .. } => spec_updater_tick(pre, post),
-        Input::PromoteStandby { .. } | Input::StopEngine { .. } => post == pre,
+        Input::PromoteStandby { .. } | Input::StopEngine { .. } | Input::Retain { .. } => post == pre,
     }
 }
 
@@ -7010,7 +7285,7 @@ pub proof fn lemma_take_refines_spec_next(
         Input::Tick { .. } => {
             assert(spec_tick(s, post_s));
         }
-        Input::PromoteStandby { .. } | Input::StopEngine { .. } => {
+        Input::PromoteStandby { .. } | Input::StopEngine { .. } | Input::Retain { .. } => {
             assert(post_s == s);
         }
     }

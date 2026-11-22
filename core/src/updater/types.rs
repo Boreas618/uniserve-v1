@@ -557,6 +557,17 @@ pub enum Input {
     },
     /// Stop the engine of launch `launch` of worker group `group`, which the deployment serves
     /// with no more (a replica whose engine stopped answering), outside an update.
+    /// Keep the weights of `epochs`, which no replica serves, on `hosts` and release the rest of
+    /// their storage there, once every engine of theirs (`engines`, each by group and launch)
+    /// is proven ended: each that is not among `ended`, which their nodes reaped already, is
+    /// stopped first. A retention while another is in flight is refused. Its end is
+    /// [`Output::Retained`].
+    Retain {
+        engines: Vec<(String, u64)>,
+        ended: Vec<u64>,
+        epochs: Vec<u64>,
+        hosts: Vec<String>,
+    },
     StopEngine { group: String, launch: u64 },
 }
 
@@ -652,6 +663,13 @@ pub enum Output {
     },
     /// Refuse [`Input::Apply`] because another update is already in flight.
     RefusedInProgress,
+    /// The retention [`Input::Retain`] asked for ended: the hosts kept the weights of `epochs`
+    /// and released the rest of their storage (`kept`), or why they did not or did not all.
+    Retained {
+        epochs: Vec<u64>,
+        kept: bool,
+        reason: String,
+    },
 }
 
 // =============================================================================
@@ -901,6 +919,43 @@ pub(super) fn outcome_reason(outcome: Outcome) -> String {
         }
         Outcome::Done | Outcome::Started(_) => String::new(),
     }
+}
+
+/// `parts` joined by `; `.
+pub(super) fn join_strings(parts: &[String]) -> String {
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < parts.len()
+        invariant
+            0 <= i <= parts@.len(),
+        decreases parts@.len() - i,
+    {
+        if i > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(parts[i].as_str());
+        i = i + 1;
+    }
+    out
+}
+
+/// Why a retention of epochs did not keep their weights: an engine of theirs not proven ended.
+pub(super) fn fmt_retention_unproven(unproven: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("the weights are not kept, since an engine of the epochs was not proven ended: ");
+    let mut i: usize = 0;
+    while i < unproven.len()
+        invariant
+            0 <= i <= unproven@.len(),
+        decreases unproven@.len() - i,
+    {
+        if i > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(unproven[i].as_str());
+        i = i + 1;
+    }
+    out
 }
 
 /// Why update program replica `launch` on `host` failed: it did not take the target's program.
@@ -2123,6 +2178,23 @@ pub(super) enum ActiveForm {
 }
 
 /// State of the single update currently in flight.
+/// The retention of the weights of epochs no replica serves ([`Input::Retain`]).
+#[derive(Clone, Debug)]
+pub(super) struct Retention {
+    pub(super) epochs: Vec<u64>,
+    pub(super) hosts: Vec<String>,
+    /// The stops in flight, each by its ticket and the launch it stops.
+    pub(super) stopping: Vec<(Ticket, u64)>,
+    /// Why an engine of the epochs was not proven ended, for each that was not.
+    pub(super) unproven: Vec<String>,
+    /// Whether the hosts were asked to keep the weights.
+    pub(super) began: bool,
+    /// The retentions in flight, by ticket.
+    pub(super) keeping: Vec<Ticket>,
+    /// Why a host did not keep the weights, for each that did not.
+    pub(super) failed: Vec<String>,
+}
+
 /// The replicas' swap of a [`UpdateForm::Program`] update to the target's program.
 #[derive(Clone, Debug)]
 pub(super) struct ProgramSwap {
@@ -2260,6 +2332,8 @@ pub struct Phases {
     pub(super) asked: Vec<Ticket>,
     /// The identity the next effect asked for takes.
     pub(super) next_ticket: Ticket,
+    /// The retention of the weights of epochs no replica serves, while one is in flight.
+    pub(super) retention: Option<Retention>,
 }
 
 /// Pure, deterministic updater state machine: its phase machine, and the outputs it gave that

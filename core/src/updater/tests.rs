@@ -492,3 +492,99 @@ fn a_program_the_first_replica_declines_goes_on_as_a_generation_update() {
     assert_eq!(u.snapshot().map(|update| update.program), Some(false));
     assert_eq!(u.stage_of(1), Some(Stage::Preparing));
 }
+
+/// A retention of epoch 1's weights, whose engines are launches 4 and 5, of which `ended` were
+/// reaped already.
+fn retain_epoch_one(u: &mut Updater, ended: Vec<u64>) -> Vec<Output> {
+    u.take(Input::Retain {
+        engines: vec![("engine".to_owned(), 4), ("engine".to_owned(), 5)],
+        ended,
+        epochs: vec![1],
+        hosts: vec!["rank-0".to_owned()],
+    });
+    drain(u)
+}
+
+/// The hosts keep an epoch's weights only once each engine of the epoch was proven ended: the
+/// one not reaped yet is stopped first, and the retention ends once the host kept them.
+#[test]
+fn a_retention_keeps_the_weights_once_every_engine_is_proven_ended() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+
+    let outputs = retain_epoch_one(&mut u, vec![5]);
+    let mut stops: Vec<Stop> = outputs
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::Stop(stop) => Some(stop),
+            Output::KeepWeights(_) => panic!("weights kept before every engine ended"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops.iter().map(Stop::launch).collect::<Vec<_>>(), vec![4]);
+
+    u.take(stops.remove(0).exited(10));
+    let mut keeps: Vec<KeepWeights> = drain(&mut u)
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::KeepWeights(keep) => Some(keep),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keeps.len(), 1);
+    assert_eq!((keeps[0].host(), keeps[0].epoch()), ("rank-0", 1));
+
+    u.take(keeps.remove(0).kept(0, String::new(), 20));
+    let outputs = drain(&mut u);
+    assert!(outputs.contains(&Output::Retained {
+        epochs: vec![1],
+        kept: true,
+        reason: String::new(),
+    }));
+    assert_eq!(u.refusals(), 0);
+}
+
+/// A stop whose end is unknown proves nothing: no host is asked to keep the epoch's weights or
+/// release its storage, and the retention ends saying why.
+#[test]
+fn a_retention_whose_stop_proves_nothing_releases_no_storage() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+
+    let outputs = retain_epoch_one(&mut u, Vec::new());
+    let stops: Vec<Stop> = outputs
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::Stop(stop) => Some(stop),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops.len(), 2);
+    let mut outputs = Vec::new();
+    for stop in stops {
+        let launch = stop.launch();
+        if launch == 4 {
+            u.take(stop.unknown("no node replied in time".to_owned(), 10));
+        } else {
+            u.take(stop.exited(10));
+        }
+        outputs.extend(drain(&mut u));
+    }
+    assert!(
+        outputs
+            .iter()
+            .all(|output| !matches!(output, Output::KeepWeights(_)))
+    );
+    let reason = outputs
+        .iter()
+        .find_map(|output| match output {
+            Output::Retained {
+                kept: false,
+                reason,
+                ..
+            } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("the retention ended without keeping the weights");
+    assert!(reason.contains("launch generation 4"), "{reason}");
+}
