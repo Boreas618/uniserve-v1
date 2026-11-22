@@ -483,10 +483,15 @@ fn admin_query(
         assert_eq!(operated.error, "", "{sql}");
         match operated.reports {
             Some(wire::operated::Reports::Fetch(fetch)) => {
-                let rows = cursors
-                    .entry(fetch.cursor)
-                    .or_insert_with(|| store.cursor(&fetch.names))
-                    .fetch(proto::FETCH_MAX_BYTES);
+                let cursor = cursors.entry(fetch.cursor).or_insert_with(|| {
+                    // A cursor over `events` reads the spans of the store's source, which has none.
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(store.cursor(&fetch.table, &fetch.names))
+                        .unwrap()
+                });
+                let rows = cursor.fetch(proto::FETCH_MAX_BYTES);
                 assert!(rows.len() <= proto::FETCH_MAX_BYTES, "{}", rows.len());
                 fetches += 1;
                 *ids += 1;
@@ -524,6 +529,7 @@ fn admin_query(
 /// counter of 40 layers of 256 experts every second for 32 seconds, 327,680 rows. Its count, and
 /// the counter totals the evaluation harness reads of a server (`tools/eval`, its telemetry),
 /// answer as the store's rows state them, and a statement that reads no table fetches nothing.
+/// The `events` table reads the same way, all of its 300,002 events.
 #[test]
 fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row() {
     let directory = tempfile::tempdir().unwrap();
@@ -614,6 +620,58 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
     assert_eq!(status, "HTTP/1.1 200 OK");
     assert_eq!(rows, serde_json::json!([{"col_0": 1}]));
     assert_eq!(fetches, 0);
+
+    // `events` reads the same way: 300,000 log events, more than a message of rows and more than
+    // the 65,536 a request once carried, between two revision events.
+    let pad = "x".repeat(160);
+    let revision = daemon::observation::Fields::new;
+    store.append(
+        daemon::observation::Kind::Revision,
+        Default::default(),
+        revision(),
+        1,
+    );
+    for n in 0..300_000_u64 {
+        let fields = [
+            ("n".to_owned(), n.into()),
+            ("pad".to_owned(), pad.clone().into()),
+        ]
+        .into_iter()
+        .collect();
+        store.append(
+            daemon::observation::Kind::Log,
+            Default::default(),
+            fields,
+            1,
+        );
+    }
+    store.append(
+        daemon::observation::Kind::Revision,
+        Default::default(),
+        revision(),
+        1,
+    );
+    let whole = store.events_snapshot_json(&[], 0, usize::MAX).len();
+    assert!(whole > bound, "the events' {whole} bytes fit a message");
+    let (status, rows, fetches) = admin_query(
+        &mut requests,
+        &store,
+        &mut ids,
+        "SELECT kind, count(*) AS n, sum(CAST(fields['n'] AS BIGINT)) AS total FROM events \
+         GROUP BY kind ORDER BY kind",
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            {"kind": "log", "n": 300_000, "total": 299_999.0 * 300_000.0 / 2.0},
+            {"kind": "revision", "n": 2, "total": null},
+        ])
+    );
+    assert!(
+        fetches > whole / proto::FETCH_MAX_BYTES,
+        "{fetches} fetches"
+    );
 }
 
 /// The bound of each step of an engine on a device: its start reads and maps the release's

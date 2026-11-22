@@ -261,8 +261,15 @@ pub trait ObservationObject: Send {
     /// `names` ignored. Each fetch is a message of rows at most, each series' rows read at one
     /// instant, so a table of any size is read whole.
     fn fetch_stats(&self, cursor: u32, names: &[String]) -> Result<Vec<u8>>;
+    // NAME-PENDING: `fetch_events`.
+    /// Returns the next rows of the `events` cursor `cursor` as a JSON array, an empty one once
+    /// the cursor read every row: as [`Self::fetch_stats`], its first fetch declaring it over the
+    /// event `kinds` (every kind when empty), the events appended up to then and the spans the
+    /// deployment's processes hold then.
+    fn fetch_events(&self, cursor: u32, kinds: &[String]) -> Result<Vec<u8>>;
     /// Returns a JSON snapshot of `events` rows filtered by `kinds` (empty means all), after
-    /// `after_id`, capped at `limit`.
+    /// `after_id`, capped at `limit`: the rows the request was handed, which on an admin request
+    /// are none (it fetches them, [`Self::fetch_events`]).
     fn events_snapshot(&self, kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>>;
 }
 

@@ -122,10 +122,10 @@ pub const SUBSCRIPTIONS: u32 = 19;
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
-/// observation store's `stats` through cursors, a message of rows at a time (`Fetch`,
-/// `FetchResponse`), instead of the whole table within its `HandleBytes`, which a table larger than
-/// a message cannot cross. On a connection that agreed on an earlier version the request carries
-/// the table (`HandleBytes::stats_json`).
+/// observation store's tables through cursors, a message of rows at a time (`Fetch`,
+/// `FetchResponse`), instead of whole within its `HandleBytes`, which a table larger than a
+/// message cannot cross. On a connection that agreed on an earlier version the request carries the
+/// tables (`HandleBytes::stats_json`, `HandleBytes::events_json`).
 pub const FETCH: u32 = 20;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer

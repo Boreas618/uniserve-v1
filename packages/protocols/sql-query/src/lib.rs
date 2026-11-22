@@ -237,12 +237,12 @@ impl SqlQuery {
     }
 }
 
-/// The observation store as the base lends it to the request's handler: `stats` read through a
-/// cursor of its own for each scan, a message of rows at a time (`evoserve::base::fetch_stats`),
-/// and `events` as the rows the request carries (`evoserve::base::observation_events`).
+/// The observation store as the base lends it to the request's handler: each scan of a table
+/// reads it through a cursor of its own, a message of rows at a time
+/// (`evoserve::base::fetch_stats`, `evoserve::base::fetch_events`).
 #[derive(Default)]
 struct Observation {
-    /// The number the next scan of `stats` gives its cursor.
+    /// The number the next scan gives its cursor.
     next_cursor: Cell<u32>,
     /// Why the store's rows could not be read, once a read failed: the statement then fails as
     /// the server's error, not the statement's.
@@ -264,35 +264,36 @@ impl TableProvider for Observation {
         filter: &[String],
         visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
     ) -> Result<(), String> {
-        match table.to_ascii_lowercase().as_str() {
-            "stats" => {
-                let cursor = self.next_cursor.get();
-                self.next_cursor.set(cursor.wrapping_add(1));
-                loop {
-                    let rows = evoserve::base::fetch_stats(cursor, filter)
-                        .map_err(|err| self.failed(format!("failed to read stats: {err}")))?;
-                    let rows = serde_json::from_slice::<Vec<StatRow>>(&rows)
-                        .map_err(|err| self.failed(format!("failed to decode stats: {err}")))?;
-                    // A cursor that read every row answers none.
-                    if rows.is_empty() {
-                        return Ok(());
-                    }
-                    for row in rows {
-                        visit(row.columns())?;
-                    }
-                }
+        let table = table.to_ascii_lowercase();
+        if table != "stats" && table != "events" {
+            return Err(format!(
+                "unknown table `{table}` (expected `stats` or `events`)"
+            ));
+        }
+        let cursor = self.next_cursor.get();
+        self.next_cursor.set(cursor.wrapping_add(1));
+        loop {
+            let batch = if table == "stats" {
+                evoserve::base::fetch_stats(cursor, filter)
+            } else {
+                evoserve::base::fetch_events(cursor, filter)
             }
-            "events" => {
-                let rows = evoserve::base::observation_events(filter, 0, 65_536)
-                    .map_err(|err| self.failed(format!("failed to read events snapshot: {err}")))?;
-                let rows = serde_json::from_slice::<Vec<EventRow>>(&rows).map_err(|err| {
-                    self.failed(format!("failed to decode events snapshot: {err}"))
-                })?;
-                rows.into_iter().try_for_each(|row| visit(row.columns()))
+            .map_err(|err| self.failed(format!("failed to read {table}: {err}")))?;
+            // A cursor that read every row answers none.
+            let read = if table == "stats" {
+                serde_json::from_slice::<Vec<StatRow>>(&batch)
+                    .map(|rows| rows.into_iter().map(StatRow::columns).collect::<Vec<_>>())
+            } else {
+                serde_json::from_slice::<Vec<EventRow>>(&batch)
+                    .map(|rows| rows.into_iter().map(EventRow::columns).collect::<Vec<_>>())
             }
-            other => Err(format!(
-                "unknown table `{other}` (expected `stats` or `events`)"
-            )),
+            .map_err(|err| self.failed(format!("failed to decode {table}: {err}")))?;
+            if read.is_empty() {
+                return Ok(());
+            }
+            for row in read {
+                visit(row)?;
+            }
         }
     }
 }

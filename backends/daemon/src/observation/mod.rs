@@ -268,12 +268,43 @@ impl Store {
     }
 
     // NAME-PENDING: `Store::cursor`.
-    /// A cursor over the `stats` rows of the metrics `names` (every metric when empty), which
-    /// reads them a bounded batch at a time ([`Cursor::fetch`]): the rows of the series those
-    /// metrics hold now, in the schema of [`Self::stats_snapshot_json`].
-    pub fn cursor(&self, names: &[String]) -> Cursor {
-        let filter = (!names.is_empty()).then_some(names);
-        Cursor::new(Arc::clone(&self.core), self.core.stats_series(filter))
+    /// A cursor over the rows of `table` that `filter` admits, which reads them a bounded batch
+    /// at a time ([`Cursor::fetch`]): over `stats`, the rows of the series the metrics `filter`
+    /// names (every metric when empty) hold now, in the schema of [`Self::stats_snapshot_json`];
+    /// over `events`, the events of the kinds `filter` names (every kind when empty) appended up
+    /// to now and the spans the deployment's processes hold now when those kinds admit spans, in
+    /// the schema of [`Self::events_snapshot_json`].
+    ///
+    /// # Errors
+    ///
+    /// For a table the store does not hold.
+    pub async fn cursor(&self, table: &str, filter: &[String]) -> Result<Cursor, String> {
+        match table {
+            "stats" => {
+                let names = (!filter.is_empty()).then_some(filter);
+                Ok(Cursor::stats(
+                    Arc::clone(&self.core),
+                    self.core.stats_series(names),
+                ))
+            }
+            "events" => {
+                let until = self.core.last_event();
+                let spans = if filter.is_empty() || filter.iter().any(|kind| kind == "span") {
+                    self.core.spans().await
+                } else {
+                    Vec::new()
+                };
+                Ok(Cursor::events(
+                    Arc::clone(&self.core),
+                    filter.to_vec(),
+                    until,
+                    spans,
+                ))
+            }
+            other => Err(format!(
+                "the observation store holds no table `{other}` (`stats` or `events`)"
+            )),
+        }
     }
 
     /// Serializes a JSON array snapshot of `stats` rows (optionally filtered by metric `names`)
@@ -330,30 +361,7 @@ impl Store {
         let rows: Vec<serde_json::Value> = events
             .into_iter()
             .filter(|event| kinds.is_empty() || kinds.iter().any(|k| k == event.kind.as_str()))
-            .map(|event| {
-                // Serialize every event field as text so the schema matches `sql_query::EventRow`
-                // and `admin.py`'s JSON-decoded field convention (non-string values become their
-                // JSON text representation).
-                let fields: std::collections::BTreeMap<String, String> = event
-                    .fields
-                    .into_iter()
-                    .map(|(key, value)| {
-                        let text = match value {
-                            serde_json::Value::String(s) => s,
-                            other => other.to_string(),
-                        };
-                        (key, text)
-                    })
-                    .collect();
-                serde_json::json!({
-                    "id": event.id,
-                    "time": nanos(event.time),
-                    "kind": event.kind.as_str(),
-                    "labels": event.labels,
-                    "fields": fields,
-                    "revision": event.revision,
-                })
-            })
+            .map(event_row)
             .collect();
         serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec())
     }
@@ -367,6 +375,31 @@ pub struct Batch {
     /// The JSON rows of the batch's events of the subscription's kinds, as
     /// [`Store::events_snapshot_json`] writes them; `None` when none is of them.
     pub rows: Option<Vec<u8>>,
+}
+
+/// One `events` row as the store's readers take it (`sql_query::EventRow`): every field as text,
+/// as `admin.py`'s JSON-decoded field convention reads it (a value that is not a string is its
+/// JSON text).
+pub(super) fn event_row(event: Event) -> serde_json::Value {
+    let fields: std::collections::BTreeMap<String, String> = event
+        .fields
+        .into_iter()
+        .map(|(key, value)| {
+            let text = match value {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            };
+            (key, text)
+        })
+        .collect();
+    serde_json::json!({
+        "id": event.id,
+        "time": nanos(event.time),
+        "kind": event.kind.as_str(),
+        "labels": event.labels,
+        "fields": fields,
+        "revision": event.revision,
+    })
 }
 
 #[derive(Serialize)]
