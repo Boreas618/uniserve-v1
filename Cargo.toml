@@ -421,10 +421,6 @@ crates = ["tensor"]
 reason = "the SIMD intrinsics of its CPU kernels (`cpu/`) and raw strided views of host storage (`cpu_backend/`)"
 
 [[workspace.metadata.rules.pending.unsafe]]
-crates = ["proto"]
-reason = "creates, seals and maps memory files itself (`shared_memory.rs`, `media.rs`)"
-
-[[workspace.metadata.rules.pending.unsafe]]
 crates = ["evoserve-cli"]
 reason = "defines NVTX's injection symbol, takes its readiness descriptor and restores signal dispositions itself (`main.rs`, `serve.rs`)"
 

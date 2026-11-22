@@ -14,10 +14,11 @@ publish = false
 anyhow.workspace = true
 bitflags.workspace = true
 humantime.workspace = true
-libc.workspace = true
 prost.workspace = true
 # The derive of each option's declared effect (`reload::Reload`).
 proto-derive.workspace = true
+# A medium's memory file: its creation, storage and seals (`shared_memory`), and its length.
+rustix = { workspace = true, features = ["fs"] }
 serde = { workspace = true, features = ["rc"] }
 serde_bytes.workspace = true
 serde_json.workspace = true
@@ -40,19 +41,7 @@ prost-build.workspace = true
 protox.workspace = true
 sha2.workspace = true
 
-# A backend crate (`unsafe` allowed): the workspace lints without the workspace's `unsafe_code`
-# ban, which every other crate inherits.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
-
-[lints.clippy]
-clone_on_ref_ptr = "warn"
-large_futures = "warn"
-mem_forget = "warn"
-unwrap_used = "deny"
-expect_used = "deny"
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true
 
 [dev-dependencies]
