@@ -8,6 +8,7 @@
 //! `completed` registers they write as the workers would) and its ranks
 //! (workers). No GPU is needed: the regions' memory is host storage.
 
+use std::collections::BTreeMap;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
@@ -18,8 +19,8 @@ use ::storage::protocol::{
     BlockState, ErrorKind, Listing, PageLayout, UnitLayout, UnitRun, Waiting, planes,
 };
 use ::storage::runtime::{
-    Cause, Class, Completion, Group, GroupId, Lender, Medium, Open, Opened, OwnerId, Region,
-    Registers, Request, RequestId, VERSIONS,
+    Cause, Class, Completion, Context, Demand, Group, GroupId, Lender, Medium, Open, Opened,
+    OwnerId, Page, Region, Registers, Request, RequestId, VERSIONS,
 };
 use ::storage::{
     Claim, Claimant, Client, Interest, Key, Location, Mode, QueueDescriptors, QueuePair, Role,
@@ -35,12 +36,28 @@ use crate::transfer::{Gpus, read, serving};
 pub(crate) const PREFILL: GroupId = GroupId(0);
 pub(crate) const DECODE: GroupId = GroupId(1);
 
-/// The class of KV blocks: one unit each, host copies of one unit.
+/// The class of KV blocks: a page of one unit of the group's arena each, host copies of one unit.
 pub(crate) const KV: u8 = 0;
 
-/// The indices of the layout's regions.
+/// The indices of the layout's regions: the prefill scheduler's arena, the host region and the
+/// decode scheduler's arena.
 pub(crate) const UNITS: usize = 0;
 pub(crate) const HOST: usize = 3;
+pub(crate) const DECODE_UNITS: usize = 4;
+
+/// The bytes of one rank's part of a unit of the arenas: a KV page.
+pub(crate) const PART: u64 = 32;
+
+/// The arena region of `group`'s scheduler in epoch `epoch`.
+pub(crate) fn arena(group: &str, epoch: u64) -> String {
+    format!("{group} units {epoch}")
+}
+
+/// The unit of its arena a KV page lies in: its offset in parts of a unit.
+pub(crate) fn unit(page: &Page) -> u32 {
+    assert_eq!(page.offset % PART, 0, "a KV page lies on a unit");
+    u32::try_from(page.offset / PART).unwrap()
+}
 
 /// A region of a layout, its units of `unit_bytes` in parts of `part_bytes`.
 fn region(
@@ -65,9 +82,9 @@ fn region(
 }
 
 /// The layout of an engine epoch: a prefill group and a decode group on
-/// memories of their own, each the only group of its scheduler, over one
-/// KV region of eight units, their slot rows (two each, the epoch's own)
-/// and a host region of four units of 32 bytes, two parts of 16.
+/// memories of their own, each the only group of its scheduler, each scheduler with its own KV
+/// arena of eight units (the epoch's own), their slot rows (two each, the epoch's own) and a
+/// host region of four units of 32 bytes, two parts of 16.
 pub(crate) fn layout(epoch: u64) -> Open {
     Open {
         oldest: VERSIONS.oldest(),
@@ -75,7 +92,7 @@ pub(crate) fn layout(epoch: u64) -> Open {
         epoch,
         trial: false,
         regions: vec![
-            region("units", Medium::Device, (64, 32), 1, 8),
+            region(&arena("prefill", epoch), Medium::Device, (64, PART), 0, 8),
             region(
                 &format!("prefill rows {epoch}"),
                 Medium::Device,
@@ -91,12 +108,15 @@ pub(crate) fn layout(epoch: u64) -> Open {
                 2,
             ),
             region("host", Medium::Host, (32, 16), 0, 4),
+            region(&arena("decode", epoch), Medium::Device, (64, PART), 0, 8),
         ],
         classes: vec![Class {
             units: 1,
             host: Some((HOST as u8, 1)),
             tensors: [0; 32],
             encoding: [0; 32],
+            context: Some(Context::Appended { positions: 64 }),
+            pages: vec![(PART, PART)],
         }],
         trajectory: KV,
         groups: vec![
@@ -112,7 +132,7 @@ pub(crate) fn layout(epoch: u64) -> Open {
                 id: DECODE,
                 memory: "gpu1".into(),
                 slots: 2,
-                regions: vec![vec![UNITS as u8]],
+                regions: vec![vec![DECODE_UNITS as u8]],
                 receives: Vec::new(),
                 parts: Vec::new(),
             },
@@ -121,16 +141,64 @@ pub(crate) fn layout(epoch: u64) -> Open {
     }
 }
 
-/// A scheduler's end of its queue pair and its registers.
+/// The queue pair's allocator, as the tests stand in for it: each page at the lowest offset of
+/// its arena, at a multiple of its alignment, that no page it placed holds, and none when it
+/// would pass the arena's end. It moves nothing.
+#[derive(Default)]
+pub(crate) struct FirstFit {
+    /// The bytes of each arena, by number.
+    bytes: BTreeMap<u32, u64>,
+    /// The places it gave and were not freed, by arena and offset, with their bytes.
+    held: BTreeMap<(u32, u64), u64>,
+}
+
+impl FirstFit {
+    fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
+        demands
+            .iter()
+            .map(|demand| {
+                let mut offset = 0;
+                for (&(_, at), &bytes) in self.held.range((demand.arena, 0)..=(demand.arena, u64::MAX)) {
+                    if at >= offset + demand.bytes {
+                        break;
+                    }
+                    offset = offset.max((at + bytes).next_multiple_of(demand.align));
+                }
+                let end = self.bytes.get(&demand.arena).copied().unwrap_or(0);
+                if offset + demand.bytes > end {
+                    return None;
+                }
+                self.held.insert((demand.arena, offset), demand.bytes);
+                Some(offset)
+            })
+            .collect()
+    }
+
+    fn free(&mut self, pages: &[Page]) {
+        for page in pages {
+            self.held.remove(&(page.arena, page.offset));
+        }
+    }
+}
+
+/// A scheduler's end of its queue pair and its registers, with the allocator it answers the
+/// pool's questions with.
 pub(crate) struct Scheduler {
     pair: QueuePair,
     registers: Registers,
     number: u64,
+    allocator: FirstFit,
 }
 
 impl Scheduler {
-    /// Each scheduler of a response to `Open`, in order.
+    /// Each scheduler of a response to `Open`, in order, whose allocator takes every region
+    /// for an arena of units of [`PART`] bytes ([`Self::arena`] states another).
     pub(crate) fn all(opened: &Opened, descriptors: Vec<QueueDescriptors>) -> Vec<Self> {
+        let bytes: BTreeMap<u32, u64> = opened
+            .regions
+            .iter()
+            .map(|(number, units)| (u32::from(*number), u64::from(*units) * PART))
+            .collect();
         opened
             .registers
             .iter()
@@ -139,8 +207,17 @@ impl Scheduler {
                 pair: QueuePair::open(descriptor, true).unwrap(),
                 registers: registers.clone(),
                 number: 0,
+                allocator: FirstFit {
+                    bytes: bytes.clone(),
+                    held: BTreeMap::new(),
+                },
             })
             .collect()
+    }
+
+    /// The allocator's arena numbered `number` takes `bytes`.
+    pub(crate) fn arena(&mut self, number: u8, bytes: u64) {
+        self.allocator.bytes.insert(u32::from(number), bytes);
     }
 
     /// Submits `request` under the next number.
@@ -156,8 +233,43 @@ impl Scheduler {
         id
     }
 
-    /// The next completion, within the tests' patience.
+    /// The next completion of a request, within the tests' patience. What the pool asks the
+    /// queue pair's allocator meanwhile is answered as the scheduler answers it: each page by
+    /// [`FirstFit`], no move asked on the allocator's own, and the places freed taken back.
     pub(crate) fn next(&mut self) -> (RequestId, Completion) {
+        loop {
+            match self.receive() {
+                (
+                    RequestId(0),
+                    Completion::Ask {
+                        question,
+                        migrate,
+                        demands,
+                        held,
+                    },
+                ) => {
+                    if let Some(held) = held {
+                        assert!(held.is_empty(), "the arenas hold {held:?} before a question");
+                    }
+                    let offsets = if migrate {
+                        Vec::new()
+                    } else {
+                        self.allocator.allocate(&demands)
+                    };
+                    self.submit(Request::Answer {
+                        question,
+                        offsets,
+                        moves: Vec::new(),
+                    });
+                }
+                (RequestId(0), Completion::Freed { pages }) => self.allocator.free(&pages),
+                completion => return completion,
+            }
+        }
+    }
+
+    /// The next completion on the queue pair, of a request or under number 0.
+    fn receive(&mut self) -> (RequestId, Completion) {
         let deadline = Instant::now() + crate::PATIENCE;
         let mut record = Vec::new();
         loop {
@@ -189,31 +301,25 @@ impl Scheduler {
         self.pair.notify_registers();
     }
 
-    /// Waits until region `region`'s capacity words read `words`.
-    pub(crate) fn await_capacity(&self, region: u8, words: (u64, u64, u64)) {
-        let (_, first) = *self
-            .registers
-            .capacity
-            .iter()
-            .find(|(number, _)| *number == region)
-            .expect("the scheduler has the region's capacity words");
-        let read = |offset: u32| {
-            let register = self.pair.register((first + offset) as usize);
-            register.load(Ordering::Acquire)
+    /// Grows owner `owner`'s contexts on `group` through position `through` for the step of
+    /// batch `stamp`, the pool asking the allocator for the pages: the pages of the blocks it
+    /// placed, by class and position, or `None` when it found no room.
+    pub(crate) fn grow(
+        &mut self,
+        owner: u64,
+        group: GroupId,
+        stamp: u64,
+        through: u32,
+    ) -> Option<Vec<(u8, u32, Vec<Page>)>> {
+        let grow = Request::Grow {
+            group,
+            stamp,
+            items: vec![(OwnerId(owner), through)],
         };
-        let deadline = Instant::now() + crate::PATIENCE;
-        loop {
-            let seen = self.pair.signals();
-            if (read(0), read(1), read(2)) == words {
-                return;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let woken = self.pair.wait(Interest::REGISTERS, seen, Some(remaining));
-            assert!(
-                woken.unwrap(),
-                "the capacity words read {:?}, not {words:?}",
-                (read(0), read(1), read(2))
-            );
+        match self.ask(grow) {
+            Completion::Place { blocks, .. } => Some(blocks),
+            Completion::Shortage { .. } => None,
+            other => panic!("a grow was answered {other:?}"),
         }
     }
 }
@@ -241,8 +347,8 @@ pub(crate) fn serve_a_session(server: &Running) {
     let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
     let units: Vec<u32> = opened.regions.iter().map(|(_, units)| *units).collect();
-    assert_eq!(units, [8, 2, 2, 4]);
-    let region = opened.regions[UNITS].0;
+    assert_eq!(units, [8, 2, 2, 4, 8]);
+    let number = u32::from(opened.regions[UNITS].0);
     let mut schedulers = Scheduler::all(&opened, descriptors);
     let [prefill, decode] = &mut schedulers[..] else {
         panic!("two schedulers were responded to");
@@ -255,18 +361,13 @@ pub(crate) fn serve_a_session(server: &Running) {
         group: PREFILL,
     };
     assert_eq!(prefill.ask(attach), Completion::Attached { slot: 1 });
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: KV,
-        at: 0,
-        count: 2,
-        units: 0,
+    let page = |offset| Page {
+        arena: number,
+        offset,
+        bytes: PART,
     };
-    let allocated = Completion::Allocated {
-        runs: vec![(region, 1, 1), (region, 2, 1)],
-        evicted: Vec::new(),
-    };
-    assert_eq!(prefill.ask(allocate), allocated);
+    let placed = vec![(KV, 0, vec![page(0)]), (KV, 1, vec![page(PART)])];
+    assert_eq!(prefill.grow(1, PREFILL, 1, 128), Some(placed));
     let commit = prefill.submit(Request::Commit {
         owner: OwnerId(1),
         class: KV,
@@ -275,7 +376,6 @@ pub(crate) fn serve_a_session(server: &Running) {
         tokens: 64,
         after: vec![(PREFILL, 5)],
     });
-    prefill.await_capacity(region, (6, 0, 0));
 
     // The commit takes effect when the group's `completed` reaches its stamp.
     prefill.complete_batches(0, 4);
@@ -290,14 +390,12 @@ pub(crate) fn serve_a_session(server: &Running) {
     prefill.complete_batches(0, 5);
     assert_eq!(prefill.next(), (commit, Completion::Committed));
 
-    // The owner's pin is a holder: the shared block is evictable once it leaves.
-    prefill.await_capacity(region, (7, 0, 0));
+    // The owner's pin is a holder: once it leaves, the cache alone holds the shared block.
     let detach = Request::Detach {
         owner: OwnerId(1),
         after: Vec::new(),
     };
     assert_eq!(prefill.ask(detach), Completion::Done);
-    prefill.await_capacity(region, (7, 0, 1));
 
     // The decode scheduler's queue pair is its own: its group's memory does
     // not hold the block, so a pin finds nothing there.
@@ -330,7 +428,10 @@ pub(crate) fn serve_a_session(server: &Running) {
     // The operator sees the shared block, the decode owner's slot row and
     // what each group last completed.
     let pool = listed(&server.socket);
-    let shared = pool.blocks.iter().find(|count| count.region == "units");
+    let shared = pool
+        .blocks
+        .iter()
+        .find(|count| count.region == arena("prefill", 0));
     let shared = shared.map(|count| (count.class, count.state, count.blocks));
     assert_eq!(shared, Some((Some(KV), BlockState::Shared, 1)));
     let groups: Vec<(u8, u64)> = pool
@@ -350,7 +451,7 @@ pub(crate) fn serve_a_session(server: &Running) {
             .map(|count| count.region.as_str())
             .collect::<Vec<_>>(),
         Vec::<&str>::new(),
-        "the KV region closed with its last session, and its copies with it"
+        "the KV arena closed with its last session, and its copies with it"
     );
 }
 
@@ -372,17 +473,7 @@ fn the_operator_s_list_prints_the_buffer_pool_s_blocks_groups_and_copies() {
         group: PREFILL,
     };
     assert_eq!(prefill.ask(attach), Completion::Attached { slot: 1 });
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: KV,
-        at: 0,
-        count: 3,
-        units: 0,
-    };
-    assert!(matches!(
-        prefill.ask(allocate),
-        Completion::Allocated { .. }
-    ));
+    assert!(prefill.grow(1, PREFILL, 1, 192).is_some());
 
     // The first block is committed at once: shared, the owner's pin on it. The second's commit
     // waits for the prefill group's batch 9, and the second stays private. The third leaves the
@@ -440,9 +531,10 @@ fn the_operator_s_list_prints_the_buffer_pool_s_blocks_groups_and_copies() {
             .find(|count| count.region == region && count.class == class && count.state == state);
         found.map(|count| count.blocks)
     };
-    assert_eq!(blocks("units", Some(0), BlockState::Shared), Some(1));
-    assert_eq!(blocks("units", Some(0), BlockState::Private), Some(1));
-    assert_eq!(blocks("units", Some(0), BlockState::Retired), Some(1));
+    let units = arena("prefill", 0);
+    assert_eq!(blocks(&units, Some(0), BlockState::Shared), Some(1));
+    assert_eq!(blocks(&units, Some(0), BlockState::Private), Some(1));
+    assert_eq!(blocks(&units, Some(0), BlockState::Retired), Some(1));
     assert_eq!(blocks("host", Some(0), BlockState::Private), Some(1));
     assert_eq!(blocks("prefill rows 0", None, BlockState::Private), Some(1));
     assert_eq!(pool.blocks.len(), 5, "{pool:?}");
@@ -502,8 +594,13 @@ fn a_session_is_refused_what_the_server_does_not_serve() {
     // A region stated again under its name is that region, of its layout.
     let mut next = engine_head(&server.socket, 1, claim);
     let mut restated = layout(1);
-    restated.regions[UNITS].unit_bytes = 128;
+    restated.regions[HOST].unit_bytes = 64;
     assert_eq!(server_error(next.open_pool(restated)), ErrorKind::Invalid);
+
+    // An arena is one session's: another epoch naming the serving epoch's arena is refused.
+    let mut taken = layout(1);
+    taken.regions[UNITS] = layout(0).regions[UNITS].clone();
+    assert_eq!(server_error(next.open_pool(taken)), ErrorKind::Invalid);
 
     // At most 64 memories and host parts over the deployment's sessions.
     let mut wide = layout(1);
@@ -512,25 +609,26 @@ fn a_session_is_refused_what_the_server_does_not_serve() {
             id: GroupId(index),
             memory: format!("gpu{index}"),
             slots: 1,
-            regions: vec![vec![UNITS as u8]],
+            regions: vec![vec![DECODE_UNITS as u8]],
             receives: Vec::new(),
             parts: Vec::new(),
         });
-        wide.schedulers.push(vec![GroupId(index)]);
+        wide.schedulers[1].push(GroupId(index));
     }
     assert_eq!(server_error(next.open_pool(wide)), ErrorKind::Invalid);
 
-    // Two epochs of one layout name the same KV region; their slot rows are
-    // each epoch's own.
+    // Two epochs of one layout name the same host region; their arenas and slot rows are each
+    // epoch's own.
     let (second, _) = next.open_pool(layout(1)).unwrap();
-    assert_eq!(second.regions[UNITS], first.regions[UNITS]);
+    assert_eq!(second.regions[HOST], first.regions[HOST]);
+    assert_ne!(second.regions[UNITS].0, first.regions[UNITS].0);
     assert_ne!(second.regions[1].0, first.regions[1].0);
 }
 
 /// The standby of an epoch's serving engine, its own engine of the epoch (its own launch
-/// generation), opens a session of its own beside the serving engine's: it names the epoch's KV
-/// region and finds its segment table, and keeps slot rows of its own. Each engine's session
-/// closes on its own, and the other stays open.
+/// generation), opens a session of its own beside the serving engine's: it names the epoch's
+/// host region and finds its segment table, and keeps arenas and slot rows of its own. Each
+/// engine's session closes on its own, and the other stays open.
 #[test]
 fn an_epochs_standby_opens_a_session_of_its_own_beside_its_serving_engines() {
     let server = Running::with_children(None);
@@ -550,15 +648,18 @@ fn an_epochs_standby_opens_a_session_of_its_own_beside_its_serving_engines() {
     .unwrap();
     let mut own = layout(0);
     for (index, name) in [
+        (UNITS, "prefill units of the standby"),
         (1, "prefill rows of the standby"),
         (2, "decode rows of the standby"),
+        (DECODE_UNITS, "decode units of the standby"),
     ] {
         own.regions[index].name = name.to_owned();
         own.regions[index].space = name.to_owned();
     }
     let (beside, _) = standby.open_pool(own.clone()).unwrap();
-    assert_eq!(beside.regions[UNITS], opened.regions[UNITS]);
-    assert_eq!(beside.segments[UNITS], opened.segments[UNITS]);
+    assert_eq!(beside.regions[HOST], opened.regions[HOST]);
+    assert_eq!(beside.segments[HOST], opened.segments[HOST]);
+    assert_ne!(beside.regions[UNITS].0, opened.regions[UNITS].0);
     assert_ne!(beside.regions[1].0, opened.regions[1].0);
     assert_eq!(server_error(standby.open_pool(own)), ErrorKind::Held);
 
@@ -727,7 +828,7 @@ pub(crate) fn handoff_ranks(socket: &Path, claim: Claim) -> [(Client, OwnedFd); 
                 .unwrap();
             let layout = Some(kv_layout(offset, heads));
             rank.place(
-                "units".into(),
+                arena(group, 0),
                 memory.into(),
                 part,
                 kv_runs(key(name), heads, Location::Host { numa_node: None }),
@@ -743,8 +844,9 @@ pub(crate) fn handoff_ranks(socket: &Path, claim: Claim) -> [(Client, OwnedFd); 
     ]
 }
 
-/// Lends owner 1 of the prefill scheduler, whose rank wrote two pages into its units (`write`,
-/// given the units), and attaches owner 2 of the decode scheduler. Returns the lender.
+/// Lends owner 1 of the prefill scheduler, whose rank wrote two pages into the units of its
+/// arena they lie in (`write`, given the units), and attaches owner 2 of the decode scheduler.
+/// Returns the lender.
 pub(crate) fn lend_two_pages(
     schedulers: &mut [Scheduler],
     opened: &Opened,
@@ -769,7 +871,7 @@ pub(crate) fn attach_decode(decode: &mut Scheduler) {
     attach(decode, 2, DECODE);
 }
 
-/// The prefill scheduler's half of [`lend_two_pages`]: owner 1 allocates two blocks, `write`
+/// The prefill scheduler's half of [`lend_two_pages`]: owner 1 grows into two pages, `write`
 /// fills their units, and the owner lends them.
 pub(crate) fn lend_pages(
     prefill: &mut Scheduler,
@@ -777,17 +879,8 @@ pub(crate) fn lend_pages(
     write: impl FnOnce(&[u32]),
 ) -> Lender {
     attach(prefill, 1, PREFILL);
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: KV,
-        at: 0,
-        count: 2,
-        units: 0,
-    };
-    let Completion::Allocated { runs, .. } = prefill.ask(allocate) else {
-        panic!("no units");
-    };
-    let lent: Vec<u32> = runs.into_iter().map(|(_, first, _)| first).collect();
+    let placed = prefill.grow(1, PREFILL, 1, 128).expect("the arena has room");
+    let lent: Vec<u32> = placed.iter().flat_map(|(.., pages)| pages.iter().map(unit)).collect();
     write(&lent);
     let lend = Request::Lend {
         owner: OwnerId(1),
@@ -802,12 +895,12 @@ pub(crate) fn lend_pages(
     }
 }
 
-/// The units of an import's response.
+/// The units of an import's response: the units of the importer's arena its pages lie in.
 pub(crate) fn imported_units(completion: Completion) -> Vec<u32> {
-    let Completion::Imported { runs, .. } = completion else {
+    let Completion::Imported { pages } = completion else {
         panic!("the import responded {completion:?}");
     };
-    runs.into_iter().map(|(_, first, _)| first).collect()
+    pages.iter().map(unit).collect()
 }
 
 /// Whether the decode ranks' tensors hold the two pages in `units`, each rank its own head,
@@ -881,25 +974,28 @@ pub(crate) fn import_through_the_transfer_server(server: &Running) {
     assert_eq!(schedulers[1].ask(again), Completion::Failed);
 }
 
-/// The class of recurrent-state blocks in [`hybrid_layout`]: two units of the KV region a block,
-/// whose fields lie over the cells of those units.
+/// The class of recurrent-state blocks in [`hybrid_layout`]: one page of two units of the
+/// group's arena a request, whose fields lie over the cells of those units.
 const STATE: u8 = 1;
 
 /// The units of one state block.
 const STATE_UNITS: u32 = 2;
 
-/// [`layout`] with the class of recurrent-state blocks, taken from the KV region by both groups:
-/// a hybrid model's two replicas.
+/// [`layout`] with the class of recurrent-state blocks, kept in each group's arena: a hybrid
+/// model's two replicas.
 fn hybrid_layout(epoch: u64) -> Open {
     let mut open = layout(epoch);
     open.classes.push(Class {
-        units: STATE_UNITS,
+        units: 0,
         host: None,
         tensors: [0; 32],
         encoding: [0; 32],
+        context: Some(Context::Overwritten),
+        pages: vec![(u64::from(STATE_UNITS) * PART, PART)],
     });
     for group in &mut open.groups {
-        group.regions.push(vec![UNITS as u8]);
+        let arena = group.regions[0].clone();
+        group.regions.push(arena);
     }
     open
 }
@@ -938,7 +1034,7 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
         rank.put_whole(vec![values], &[(host(kv_bytes(1)), storage.as_fd())])
             .unwrap();
         rank.place(
-            "units".into(),
+            arena(group, 0),
             memory.into(),
             part,
             kv_runs(key(name), 1, Location::Host { numa_node: None }),
@@ -960,29 +1056,24 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
     let (opened, descriptors) = engine.open_pool(hybrid_layout(0)).unwrap();
     let mut schedulers = Scheduler::all(&opened, descriptors);
 
-    // The prefill's owner holds two pages and the state block at position 1, which its ranks
-    // wrote, each part of the block its own bytes, and lends them.
-    let allocate = |scheduler: &mut Scheduler, class: u8, at: u32, count: u32| {
-        let request = Request::Allocate {
-            owner: OwnerId(1),
-            class,
-            at,
-            count,
-            units: 0,
-        };
-        let Completion::Allocated { runs, .. } = scheduler.ask(request) else {
-            panic!("no units of class {class}");
-        };
-        runs
-    };
+    // The prefill's owner holds two pages and the state block, which its ranks wrote, each part
+    // of the block its own bytes, and lends them.
     attach(&mut schedulers[0], 1, PREFILL);
-    let pages: Vec<u32> = allocate(&mut schedulers[0], KV, 0, 2)
-        .into_iter()
-        .map(|(_, first, _)| first)
-        .collect();
-    let [(_, first, count)] = allocate(&mut schedulers[0], STATE, 1, 1)[..] else {
-        panic!("a state block is one run");
+    let placed = schedulers[0]
+        .grow(1, PREFILL, 1, 128)
+        .expect("the arena has room");
+    let units = |class: u8| -> Vec<&Page> {
+        placed
+            .iter()
+            .filter(|(of, ..)| *of == class)
+            .flat_map(|(.., pages)| pages)
+            .collect()
     };
+    let pages: Vec<u32> = units(KV).into_iter().map(unit).collect();
+    let [state] = units(STATE)[..] else {
+        panic!("a state block is one page");
+    };
+    let (first, count) = (unit(state), u32::try_from(state.bytes / PART).unwrap());
     assert_eq!(count, STATE_UNITS);
     let plane_bytes = plane(1);
     let state_plane = |part: u32, unit: u32| -> Vec<u8> {
@@ -1014,19 +1105,19 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
 
     let import = Request::Import {
         owner: OwnerId(2),
-        tables: vec![(KV, 0, 2), (STATE, 1, 1)],
+        tables: vec![(KV, 0, 2), (STATE, 0, 1)],
         lender,
         push: false,
         transport: storage::runtime::transport_code(evoserve::kv::Transport::Nixl),
         trace: 0,
     };
-    let Completion::Imported { runs, .. } = schedulers[1].ask(import) else {
+    let Completion::Imported { pages } = schedulers[1].ask(import) else {
         panic!("the import failed");
     };
-    let imported = runs
+    let imported = pages
         .iter()
-        .find(|(_, _, units)| *units == STATE_UNITS)
-        .map(|(_, first, _)| *first)
+        .find(|page| page.bytes == u64::from(STATE_UNITS) * PART)
+        .map(unit)
         .expect("the import holds the state block");
     for (part, (_, storage)) in (0..).zip(&importers) {
         let file = std::fs::File::from(storage.try_clone().unwrap());
@@ -1041,15 +1132,15 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
     }
 }
 
+/// A lend whose lease passes with no further request of its scheduler ends at the pool's next
+/// tick: its owner's slot row is given again.
 #[test]
-fn an_expired_lend_publishes_reclaimed_slot_capacity_without_further_requests() {
+fn an_expired_lend_gives_its_slot_row_again_without_further_requests() {
     let server = Running::with_children(None);
     let (_daemon, claim) = claimed(&server.socket, &[0]);
     let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
-    let slots = opened.regions[1].0;
     let mut prefill = Scheduler::all(&opened, descriptors).remove(0);
-    prefill.await_capacity(slots, (2, 0, 0));
 
     for owner in [OwnerId(1), OwnerId(2)] {
         assert!(matches!(
@@ -1068,11 +1159,29 @@ fn an_expired_lend_publishes_reclaimed_slot_capacity_without_further_requests() 
             Completion::Done
         );
     }
-    prefill.await_capacity(slots, (0, 0, 0));
+    // Both slot rows are held by the lends.
+    let attach = |owner| Request::Attach {
+        owner: OwnerId(owner),
+        group: PREFILL,
+    };
+    assert_eq!(
+        prefill.ask(attach(3)),
+        Completion::Shortage {
+            owner: Some(OwnerId(3))
+        }
+    );
 
-    // When the 50ms leases expire in `BufferPool::tick` with no further scheduler traffic,
-    // the polling loop must still publish the reclaimed slots and wake the waiting scheduler.
-    prefill.await_capacity(slots, (2, 0, 0));
+    // Once the 50 ms leases expired in the pool's tick, the rows are free again.
+    let deadline = Instant::now() + crate::PATIENCE;
+    let mut owner = 4;
+    loop {
+        if let Completion::Attached { .. } = prefill.ask(attach(owner)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the lends' slot rows were not given again");
+        std::thread::sleep(Duration::from_millis(5));
+        owner += 1;
+    }
 }
 
 #[test]
@@ -1147,14 +1256,7 @@ pub(crate) fn store_on_host(prefill: &mut Scheduler) {
         group: PREFILL,
     };
     prefill.ask(attach);
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: KV,
-        at: 0,
-        count: 1,
-        units: 0,
-    };
-    prefill.ask(allocate);
+    assert!(prefill.grow(1, PREFILL, 1, 64).is_some());
     let commit = Request::Commit {
         owner: OwnerId(1),
         class: KV,
@@ -1261,14 +1363,12 @@ fn an_epoch_that_states_a_held_host_region_at_another_size_resizes_it() {
     let host = opened.regions[HOST].0;
 
     let mut schedulers = Scheduler::all(&opened, descriptors);
-    let resize = |units| Request::Resize {
-        region: host,
-        units,
+    // The host region's units, of 16 bytes a part.
+    let resize = |units: u64| Request::Resize {
+        arena: u32::from(host),
+        bytes: units * 16,
     };
-    let resized = |units| Completion::Resized {
-        units,
-        evicted: Vec::new(),
-    };
+    let resized = |units: u64| Completion::Resized { bytes: units * 16 };
     assert_eq!(schedulers[0].ask(resize(2)), resized(2));
     // A grow reaches the numbering and no further: the parts hold no more.
     assert_eq!(schedulers[0].ask(resize(8)), resized(4));
@@ -1367,13 +1467,6 @@ fn what_an_epoch_on_trial_commits_is_its_own_until_its_head_publishes_it() {
         owner: OwnerId(1),
         group: PREFILL,
     };
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: KV,
-        at: 0,
-        count: 1,
-        units: 0,
-    };
     let commit = Request::Commit {
         owner: OwnerId(1),
         class: KV,
@@ -1384,7 +1477,7 @@ fn what_an_epoch_on_trial_commits_is_its_own_until_its_head_publishes_it() {
     };
     let on_trial = &mut target_schedulers[0];
     on_trial.ask(attach.clone());
-    on_trial.ask(allocate);
+    assert!(on_trial.grow(1, PREFILL, 1, 64).is_some());
     assert_eq!(on_trial.ask(commit), Completion::Committed);
 
     // R8: the serving epoch does not see it until the update is committed.
@@ -1410,9 +1503,8 @@ fn segment(epoch: u64, ordinal: u32) -> Segment {
     Segment { epoch, ordinal }
 }
 
-/// The layout of an engine epoch whose ranks created the first segment of
-/// the KV region's memory, units 0 to 4, of which it asks for the three
-/// past the reserved unit.
+/// The layout of an engine epoch whose ranks created the first segment of the prefill arena's
+/// memory, units 0 to 4, of which it asks for three.
 fn segmented(epoch: u64) -> Open {
     let mut open = layout(epoch);
     open.regions[UNITS].units = 3;
@@ -1426,69 +1518,53 @@ fn a_region_grows_into_the_segments_its_ranks_created_and_releases_them_after_a_
 }
 
 /// The scenario of the test above on `server`: grants and withdrawals of the
-/// KV region's segments, some refused (a segment granted twice, one sharing a
-/// unit with another, one withdrawn while its units are in the region), by
-/// four epochs' heads. The trace's test replays it (`super::trace`).
+/// prefill arena's segments, some refused (a segment granted twice, one sharing a
+/// unit with another, one withdrawn while its units are in the arena), by
+/// the epoch's head, and the arena resized into and out of them by its scheduler. The trace's
+/// test replays it (`super::trace`).
 pub(crate) fn grow_into_segments(server: &Running) {
-    let (_daemon, claim) = claimed(&server.socket, &[0, 1, 2, 3]);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
     let mut engine = engine_head(&server.socket, 0, claim);
     let (opened, descriptors) = engine.open_pool(segmented(0)).unwrap();
     assert_eq!(opened.regions[UNITS].1, 3);
     assert_eq!(opened.segments[UNITS], [(segment(0, 0), 0, 4)]);
     assert!(opened.segments[HOST].is_empty());
-    let region = opened.regions[UNITS].0;
+    let number = u32::from(opened.regions[UNITS].0);
+    let units = arena("prefill", 0);
     let mut schedulers = Scheduler::all(&opened, descriptors);
     let prefill = &mut schedulers[0];
-    let resize = |units| Request::Resize { region, units };
-    let resized = |units| Completion::Resized {
-        units,
-        evicted: Vec::new(),
+    let resize = |units: u64| Request::Resize {
+        arena: number,
+        bytes: units * PART,
     };
+    let resized = |units: u64| Completion::Resized { bytes: units * PART };
 
-    // The region grows only into units whose segments exist: a grant of
+    // The arena grows only into units whose segments exist: a grant of
     // the next segment lets it.
-    assert_eq!(prefill.ask(resize(7)), resized(3));
-    engine.grant("units".into(), segment(0, 1), 4, 4).unwrap();
+    assert_eq!(prefill.ask(resize(7)), resized(4));
+    engine.grant(units.clone(), segment(0, 1), 4, 4).unwrap();
     assert_eq!(prefill.ask(resize(7)), resized(7));
 
     // A segment is granted once, and none shares a unit with another.
-    let again = engine.grant("units".into(), segment(0, 1), 4, 4);
+    let again = engine.grant(units.clone(), segment(0, 1), 4, 4);
     assert_eq!(server_error(again), ErrorKind::Invalid);
-    let overlapping = engine.grant("units".into(), segment(0, 2), 6, 3);
+    let overlapping = engine.grant(units.clone(), segment(0, 2), 6, 3);
     assert_eq!(server_error(overlapping), ErrorKind::Invalid);
 
-    // Its units are in the region: it is not withdrawn until a shrink has
-    // taken them out; then the region grows no more into them.
-    let withdrawn = engine.withdraw("units".into(), segment(0, 1));
+    // Its units are in the arena: it is not withdrawn until a shrink has
+    // taken them out; then the arena grows no more into them.
+    let withdrawn = engine.withdraw(units.clone(), segment(0, 1));
     assert_eq!(server_error(withdrawn), ErrorKind::Invalid);
-    assert_eq!(prefill.ask(resize(3)), resized(3));
-    engine.withdraw("units".into(), segment(0, 1)).unwrap();
-    assert_eq!(prefill.ask(resize(7)), resized(3));
+    assert_eq!(prefill.ask(resize(4)), resized(4));
+    engine.withdraw(units.clone(), segment(0, 1)).unwrap();
+    assert_eq!(prefill.ask(resize(7)), resized(4));
 
-    // The next epoch of the layout maps the segments the serving one created.
-    let mut next = engine_head(&server.socket, 1, claim);
-    let (second, _) = next.open_pool(layout(1)).unwrap();
-    assert_eq!(second.regions[UNITS].0, region);
-    assert_eq!(second.segments[UNITS], [(segment(0, 0), 0, 4)]);
-
-    // Sleep: the region shrunk to nothing, its last segment withdrawn.
+    // Sleep: the arena shrunk to nothing, its last segment withdrawn.
     assert_eq!(prefill.ask(resize(0)), resized(0));
-    engine.withdraw("units".into(), segment(0, 0)).unwrap();
-    let (asleep, _) = engine_head(&server.socket, 2, claim)
-        .open_pool(layout(2))
-        .unwrap();
-    assert!(asleep.segments[UNITS].is_empty());
+    engine.withdraw(units.clone(), segment(0, 0)).unwrap();
 
-    // Wake: the ranks of epoch 1 create the segments again, its head
-    // grants them, and the region grows.
-    next.grant("units".into(), segment(1, 0), 0, 4).unwrap();
-    next.grant("units".into(), segment(1, 1), 4, 4).unwrap();
+    // Wake: the ranks create the segments again, the head grants them, and the arena grows.
+    engine.grant(units.clone(), segment(0, 3), 0, 4).unwrap();
+    engine.grant(units, segment(0, 4), 4, 4).unwrap();
     assert_eq!(prefill.ask(resize(7)), resized(7));
-    let (awake, _) = engine_head(&server.socket, 3, claim)
-        .open_pool(layout(3))
-        .unwrap();
-    assert_eq!(
-        awake.segments[UNITS],
-        [(segment(1, 0), 0, 4), (segment(1, 1), 4, 4)]
-    );
 }
