@@ -2,28 +2,26 @@
 //! their readiness record on the descriptor their caller passes (`--ready-fd`).
 
 use std::io::BufRead as _;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::process::CommandExt as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::pipe::PipeFlags;
+use rustix::process::{Pid, Signal};
 use service::{Endpoint, Readiness, ReadyReader, State};
 
 /// How long a server of this test takes to bind and serve: no model, no device.
 const START: Duration = Duration::from_secs(60);
 
-/// The descriptor number the readiness pipe's write end takes in the child.
-const READY_FD: i32 = 3;
-
 /// A pipe whose ends are close-on-exec.
 fn pipe() -> (OwnedFd, OwnedFd) {
-    let mut ends = [0; 2];
-    // SAFETY: pipe2 fills the two descriptors it creates.
-    let created = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
-    assert_eq!(created, 0);
-    // SAFETY: pipe2 returned two new descriptors this test owns.
-    unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) }
+    rustix::pipe::pipe_with(PipeFlags::CLOEXEC).unwrap()
+}
+
+/// Sends SIGTERM to this test's own child `child`.
+fn terminate(child: &Child) {
+    rustix::process::kill_process(Pid::from_child(child), Signal::TERM).unwrap();
 }
 
 /// A package in `directory` named `model` whose options are `text` (TOML, as a package states
@@ -52,30 +50,20 @@ pub(crate) fn manifest(text: &str) -> String {
     )
 }
 
-/// `evoserve ARGUMENTS --ready-fd 3`, the readiness pipe's write end at descriptor 3, under the
-/// runtime and state directory `runtime`, with no device visible and its output to `stdout`;
-/// returns the child and the pipe's read end.
+/// `evoserve ARGUMENTS --ready-fd FD`, the readiness pipe's write end inherited at its number
+/// `FD`, under the runtime and state directory `runtime`, with no device visible and its output
+/// to `stdout`; returns the child and the pipe's read end.
 fn spawn_ready(runtime: &Path, arguments: &[&str], stdout: Stdio) -> (Child, ReadyReader) {
     let (reader, writer) = pipe();
-    let write_end = writer.as_raw_fd();
     let mut command = Command::new(env!("CARGO_BIN_EXE_evoserve"));
     command
         .args(arguments)
-        .args(["--ready-fd", &READY_FD.to_string()])
+        .args(["--ready-fd", &writer.as_raw_fd().to_string()])
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_STATE_HOME", runtime)
         .env("CUDA_VISIBLE_DEVICES", "")
         .stdout(stdout);
-    // SAFETY: dup2 is async-signal-safe; the duplicate is not close-on-exec, so the child
-    // inherits it at its number.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(write_end, READY_FD) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    service::inherit(&mut command, [writer.as_fd()]);
     let child = command.spawn().unwrap();
     drop(writer);
     (child, ReadyReader::new(reader))
@@ -124,9 +112,7 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
-    // SAFETY: a signal to this test's own child.
-    let signalled = unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(signalled, 0);
+    terminate(&daemon);
     assert!(daemon.wait().unwrap().success());
     assert!(!instance.exists());
 }
@@ -207,9 +193,7 @@ fn a_leader_stopped_while_it_awaits_its_other_nodes_ends() {
         }
     }
 
-    // SAFETY: a signal to this test's own child.
-    let signalled = unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(signalled, 0);
+    terminate(&daemon);
     let stopped = Instant::now();
     let status = loop {
         if let Some(status) = daemon.try_wait().unwrap() {

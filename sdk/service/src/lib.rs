@@ -14,6 +14,9 @@
 //! record beside its socket. A process logs to standard error in the one convention of every
 //! process ([`logging`]) and stops on SIGTERM or SIGINT ([`stop_signals`]), the one stop mechanism every process waits
 //! on. A supervised process states the error it ends with to its supervisor ([`exit_reason`]).
+//! A command that must end on an interrupt however it was started restores the signals' default
+//! action ([`default_stop_signals`]), and a process passes descriptors to a child it starts at
+//! their own numbers ([`inherit`]).
 //!
 //! Every process interface runs on one [`Connection`] over a Unix or TCP
 //! socket, framed by [`frame`], whose messages each protocol encodes
@@ -59,7 +62,9 @@ pub use runtime::{Instance, RuntimeDirectory};
 pub use versions::Versions;
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt as _;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -177,4 +182,43 @@ pub fn stop_signals() -> io::Result<(OwnedFd, Arc<AtomicBool>)> {
         }?;
     }
     Ok((reader, stop))
+}
+
+// NAME-PENDING: `default_stop_signals`.
+/// Restores the default action of SIGINT and SIGTERM, which ends the process, whatever action
+/// the process inherited: a shell starts a command in the background with SIGINT ignored. A
+/// command that must end on an interrupt however it was started calls this before it installs
+/// any handler of its own ([`stop_signals`]), which this would undo.
+pub fn default_stop_signals() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: setting a signal's action to its default touches no memory of this process.
+        // The call fails only for an invalid signal number, which these are not.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+}
+
+// NAME-PENDING: `inherit`.
+/// Has the process `command` starts inherit each of `descriptors` at its own number.
+///
+/// Close-on-exec is cleared only in the forked child, between fork and exec, so no other process
+/// this one starts meanwhile inherits them. The caller keeps every descriptor open until the
+/// spawn returned, and names each to the child by its number (`as_raw_fd`), as its command line
+/// or environment states.
+pub fn inherit<'a>(command: &mut Command, descriptors: impl IntoIterator<Item = BorrowedFd<'a>>) {
+    let descriptors: Vec<RawFd> = descriptors
+        .into_iter()
+        .map(|descriptor| descriptor.as_raw_fd())
+        .collect();
+    // SAFETY: the closure runs in the forked child between fork and exec and only calls `fcntl`,
+    // which is async-signal-safe, on the numbers it captured; it allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            for &descriptor in &descriptors {
+                if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
 }

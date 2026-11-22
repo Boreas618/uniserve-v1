@@ -21,8 +21,8 @@
 //! The process loads the CUPTI of CUDA 13 by the soname its package installs
 //! on the loader's default search path ([`library`]), and refuses one older
 //! than [`MINIMUM_VERSION`] with [`Error::Version`]. The same library is
-//! NVTX's injection: [`initialize_nvtx_injection`] is the entry an executable
-//! that emits NVTX ranges registers with NVTX, so the ranges reach this CUPTI
+//! NVTX's injection: this crate registers [`initialize_nvtx_injection`] with
+//! NVTX in every executable that links it, so the ranges reach this CUPTI
 //! without the process naming a library in its environment.
 
 pub mod activity;
@@ -173,17 +173,31 @@ fn require_version(version: u32) -> Result<()> {
     })
 }
 
+/// NVTX's static injection: the strong definition of the weak
+/// `InitializeInjectionNvtx2_fnptr` that NVTX's loader, compiled into every
+/// executable that emits NVTX ranges, declares. NVTX consults it at the
+/// process's first NVTX call, after a library named in its environment, so a
+/// profiler that injects its own (Nsight Systems) keeps the ranges; otherwise
+/// they reach the CUPTI the process loads ([`initialize_nvtx_injection`]).
+///
+/// `#[used]` keeps the definition in every executable that links this crate,
+/// though nothing names it: the loader's weak reference does not.
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+static InitializeInjectionNvtx2_fnptr: unsafe extern "C" fn(*const c_void) -> c_int =
+    initialize_nvtx_injection;
+
 /// NVTX's injection entry (`InitializeInjectionNvtx2`) for the CUPTI this
 /// process loads: NVTX calls it at the process's first NVTX call with its
 /// export table, and from then on hands its marks and ranges to CUPTI, which
 /// records them in the timeline's activity records.
 ///
-/// An executable that emits NVTX ranges registers this entry with NVTX's
-/// static injection (the `InitializeInjectionNvtx2_fnptr` symbol of NVTX's
-/// load sequence), which NVTX consults after a library named in its
-/// environment, so a profiler that injects its own library keeps the marks.
-/// Returns 0, NVTX's failure, when CUPTI is missing or refused; NVTX then
-/// emits nothing.
+/// This crate registers the entry with NVTX's static injection
+/// (`InitializeInjectionNvtx2_fnptr`), which NVTX consults after a library
+/// named in its environment, so a profiler that injects its own library keeps
+/// the marks. Returns 0, NVTX's failure, when CUPTI is missing or refused;
+/// NVTX then emits nothing.
 ///
 /// # Safety
 ///

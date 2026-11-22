@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{self, BufRead as _, Write as _};
 use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -120,17 +121,45 @@ impl ReadyFd {
     /// Takes the inherited descriptor `fd`, which the caller opened for writing and passed to
     /// this process; it turns close-on-exec, so no process this one starts holds it open.
     ///
-    /// # Safety
+    /// Only a descriptor nothing in the process owns is taken. An exec closes every descriptor
+    /// that is close-on-exec, and the standard library opens every descriptor close-on-exec, so
+    /// one this process inherited and nothing took yet is the one kind that is not; taking it
+    /// sets the flag. A descriptor already close-on-exec, or a standard stream, which the
+    /// standard library owns, is refused and stays its owner's.
     ///
-    /// `fd` must be an open descriptor this process inherited for this purpose and that nothing
-    /// else in the process owns.
-    pub unsafe fn inherit(fd: RawFd) -> io::Result<Self> {
-        // SAFETY: the caller guarantees the descriptor is open and owned by nothing else.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        // SAFETY: fcntl takes the descriptor this function now owns and integers.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+    /// # Errors
+    ///
+    /// `InvalidInput` when `fd` is a standard stream or close-on-exec; the kernel's error when
+    /// `fd` is not open.
+    pub fn inherit(fd: RawFd) -> io::Result<Self> {
+        /// Makes the test of the flag and its setting one step for every caller.
+        static TAKING: Mutex<()> = Mutex::new(());
+
+        if (0..=2).contains(&fd) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("descriptor {fd} is a standard stream"),
+            ));
+        }
+        let _taking = crate::lock(&TAKING);
+        // SAFETY: fcntl takes integers only; a descriptor the process does not hold fails it.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 {
             return Err(io::Error::last_os_error());
         }
+        if flags & libc::FD_CLOEXEC != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("descriptor {fd} is close-on-exec: this process opened or took it"),
+            ));
+        }
+        // SAFETY: as above.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor is open, and it was not close-on-exec until this call set the
+        // flag under the lock, so the process inherited it and nothing else owns it.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self(File::from(owned)))
     }
 
@@ -300,6 +329,29 @@ mod tests {
             .wait::<()>(State::Serving, Duration::from_secs(5))
             .unwrap_err();
         assert_eq!(ended.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A descriptor the process opened itself, or a standard stream, is not taken as the
+    /// inherited readiness descriptor: it stays its owner's, open.
+    #[test]
+    fn a_descriptor_the_process_owns_is_not_taken() {
+        use std::os::fd::AsRawFd as _;
+
+        let (reader, writer) = pipe();
+        let opened = ReadyFd::inherit(writer.as_raw_fd()).unwrap_err();
+        assert_eq!(opened.kind(), io::ErrorKind::InvalidInput);
+        let stream = ReadyFd::inherit(1).unwrap_err();
+        assert_eq!(stream.kind(), io::ErrorKind::InvalidInput);
+
+        // The refused write end still reaches the reader.
+        let mut ready = ReadyFd::from_owned(writer);
+        let listening = Readiness::of_process(State::Listening, None, Endpoints::default(), ());
+        ready.report(&listening).unwrap();
+        drop(ready);
+        let mut reader = ReadyReader::new(reader);
+        let _: Readiness = reader
+            .wait(State::Listening, Duration::from_secs(5))
+            .unwrap();
     }
 
     /// A server that writes nothing within the timeout ends the wait with `TimedOut`.

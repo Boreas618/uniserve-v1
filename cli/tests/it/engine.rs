@@ -18,8 +18,7 @@
 //! of this host, with the kernels the executable holds, that sleep and are shut down asleep or
 //! release their expert exchange.
 use std::net::TcpListener;
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -94,9 +93,7 @@ fn readable<const N: usize>(descriptors: [BorrowedFd<'_>; N], bound: Duration) -
 
 /// The first connection to `listener` within `bound`, which the engine makes unless it exits.
 fn accept(listener: &Listener, engine: &mut Engine, bound: Duration) -> Connection {
-    // SAFETY: the listener's descriptor stays open for the borrow, which ends with the poll.
-    let socket = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) };
-    let [connected, exited] = readable([socket, engine.exit.as_fd()], bound);
+    let [connected, exited] = readable([listener.as_fd(), engine.exit.as_fd()], bound);
     if let Some(connection) = listener.try_accept().unwrap() {
         return connection;
     }
@@ -161,7 +158,7 @@ fn started(
     directory: &Path,
     launch: &EngineArgs,
     storage: &StorageServer,
-    inherited: &[RawFd],
+    inherited: &[BorrowedFd<'_>],
 ) -> Daemon {
     let requests_socket = Listener::bind(&launch.requests.parse().unwrap()).unwrap();
     let processes_socket = Listener::bind(&launch.processes.parse().unwrap()).unwrap();
@@ -176,20 +173,10 @@ fn started(
         .arg(proto::ENGINE_COMMAND)
         .arg(proto::LAUNCH_OPTION)
         .arg(launch_file.as_raw_fd().to_string());
-    let mut inherited = inherited.to_vec();
-    inherited.push(launch_file.as_raw_fd());
-    // SAFETY: the hook runs in the forked child before it executes the engine, and only clears
-    // the close-on-exec flag of descriptors the test process holds open.
-    unsafe {
-        command.pre_exec(move || {
-            for descriptor in &inherited {
-                if libc::fcntl(*descriptor, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+    service::inherit(
+        &mut command,
+        inherited.iter().copied().chain([launch_file.as_fd()]),
+    );
     let mut engine = Engine::spawn(&mut command);
     drop(launch_file);
 
@@ -754,6 +741,12 @@ impl Reserved {
         }
     }
 
+    /// The same descriptors, open while the sockets are, which the scheduler node's process
+    /// inherits.
+    fn descriptors(&self) -> [BorrowedFd<'_>; 2] {
+        [self.channel.as_fd(), self.store.as_fd()]
+    }
+
     /// Where the epoch's two processes meet: with the inherited descriptors for the scheduler
     /// node, without for its peer.
     fn world(&self, inherited: Option<Sockets>) -> World {
@@ -828,12 +821,7 @@ fn an_epoch_of_two_processes_of_one_host_standing_for_two_hosts_serves_and_shuts
 
     // The scheduler node accepts its peer before its rank loads; the peer registers once its
     // daemon responded to its claim.
-    let mut a = started(
-        &here,
-        &head,
-        &storage_a,
-        &[inherited.channel, inherited.store],
-    );
+    let mut a = started(&here, &head, &storage_a, &reserved.descriptors());
     let mut b = started(&there, &peer, &storage_b, &[]);
 
     // Both serve: the scheduler node with its one scheduler, its peer with none, each having
@@ -916,12 +904,7 @@ fn media_epoch_serves_and_shuts_down(deployment: Deployment, peer_rank: u32) {
     let peer = media_two_host_launch(&there, deployment, "rank-1", world);
     assert_eq!((head.rank, peer.rank), (0, peer_rank));
 
-    let mut a = started(
-        &here,
-        &head,
-        &storage_a,
-        &[inherited.channel, inherited.store],
-    );
+    let mut a = started(&here, &head, &storage_a, &reserved.descriptors());
     let mut b = started(&there, &peer, &storage_b, &[]);
     both_serve(&mut a, &mut b);
     assert!(holds_session(&storage_a, head.epoch, head.engine, a.token));

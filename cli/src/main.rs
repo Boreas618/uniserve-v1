@@ -32,18 +32,6 @@ use crate::cli::{Cli, Command};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// NVTX's static injection: the strong definition of the weak `InitializeInjectionNvtx2_fnptr`
-/// the NVTX loader compiled into this executable declares, which NVTX calls at the process's
-/// first NVTX call to hand its ranges to the CUPTI the process loads. An engine process makes
-/// NVTX calls; NVTX consults the definition after a library named in its environment, so a
-/// profiler that injects its own (Nsight Systems) keeps the ranges.
-#[unsafe(no_mangle)]
-#[used]
-#[allow(non_upper_case_globals)]
-static InitializeInjectionNvtx2_fnptr: unsafe extern "C" fn(
-    *const std::ffi::c_void,
-) -> std::ffi::c_int = platform::cupti::initialize_nvtx_injection;
-
 /// Returns a cancellation token triggered by SIGINT (Ctrl-C) or SIGTERM.
 ///
 /// The signals arrive through the one stop mechanism every `evoserve` process uses

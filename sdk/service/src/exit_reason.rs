@@ -17,9 +17,8 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
-use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -60,18 +59,8 @@ pub fn create() -> io::Result<OwnedFd> {
 /// process's reason. Close-on-exec is cleared only in the forked child: no other process this
 /// one starts meanwhile inherits the file.
 pub fn inherit(command: &mut Command, file: &OwnedFd) {
-    let descriptor = file.as_raw_fd();
-    command.env(VARIABLE, descriptor.to_string());
-    // SAFETY: the closure runs in the forked child between fork and exec and only calls `fcntl`,
-    // which is async-signal-safe; the caller holds the descriptor open across the spawn.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    command.env(VARIABLE, file.as_raw_fd().to_string());
+    crate::inherit(command, [file.as_fd()]);
 }
 
 /// What the process that inherited `file` stated of its end: at most [`LIMIT`] bytes of its last

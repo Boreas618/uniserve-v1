@@ -21,10 +21,7 @@ daemon.workspace = true
 # The engine process, which the `engine` command serves and a node's daemon starts from this
 # executable's own image.
 engine.workspace = true
-libc.workspace = true
 mimalloc.workspace = true
-# The host's devices and CUPTI integration for NVTX ranges.
-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 service.workspace = true
@@ -33,25 +30,13 @@ tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
-# A backend crate (`unsafe` allowed): the workspace lints without the workspace's `unsafe_code`
-# ban, which every other crate inherits.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
-
-[lints.clippy]
-clone_on_ref_ptr = "warn"
-large_futures = "warn"
-mem_forget = "warn"
-unwrap_used = "deny"
-expect_used = "deny"
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true
 
 [dev-dependencies]
 procfs.workspace = true
 proto.workspace = true
-rustix = { workspace = true, features = ["event", "process"] }
+rustix = { workspace = true, features = ["event", "pipe", "process"] }
 storage.workspace = true
 tempfile.workspace = true
 testkit.workspace = true
