@@ -245,6 +245,12 @@ impl DeviceStorage {
             spec_close_proc(old(self).spec_view(), final(self).spec_view(), proc_id),
             final(self).queued() == old(self).queued(),
     {
+        // Every table this function edits keeps its keys unique and its map view through the
+        // `lemma_kv_*` contracts, so `kv_unique` and `kv_map` pass through as facts per table.
+        // Unfolded, the quadratic quantifier of `kv_unique` and the `choose` of each `kv_map`
+        // instantiate against every table term of the query.
+        hide(kv_unique);
+        hide(kv_map);
         let p_idx = match self.find_proc(proc_id) {
             Some(i) => i,
             None => {
@@ -259,6 +265,9 @@ impl DeviceStorage {
         self.procs[p_idx].1.lifecycle = ProcLifecycle::Closed;
         self.procs[p_idx].1.reservations = Vec::new();
         proof {
+            assert(kv_unique(self.procs@[p_idx as int].1.reservations@)) by {
+                reveal(kv_unique);
+            };
             lemma_kv_field_update(old(self).procs@, self.procs@, p_idx as int);
         }
 
@@ -347,7 +356,10 @@ impl DeviceStorage {
                             let v = map_slot_bytes(slot_map_view(final_lost_seq), sl);
                             assert(v == spec_disconnect_lost_slot(pre_s, proc_id, sl));
                             if slot_map_view(final_lost_seq).contains_key(sl) {
-                                assert(v > 0);
+                                assert(v > 0) by {
+                                    lemma_kv_dom_finite(final_lost_seq);
+                                    let _ = super::image::lemma_kv_index(final_lost_seq, sl);
+                                };
                                 assert(old_lost.dom().contains(sl) || st.reservations.dom().contains(sl));
                             }
                             if expected.contains_key(sl) {
