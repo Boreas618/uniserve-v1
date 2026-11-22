@@ -133,10 +133,38 @@ def evoserve(pytestconfig: pytest.Config) -> Path:
     )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Refuses a session that pytest rooted outside the tests it runs.
+
+    pytest chooses the session's root directory before it loads this plugin,
+    so it reads the value of an option it does not know yet, such as
+    ``--evoserve PATH`` or ``--serve-config PATH``, as a path, and the first
+    configuration file above that path roots the session. A program built in
+    another checkout's ``target`` would root a run of this checkout's tests
+    in that checkout, whose configuration the session would read and whose
+    packages its cases would serve (:func:`repository`).
+
+    Raises:
+        pytest.UsageError: A test path the run names lies outside the root
+            directory; the message states the remedy.
+    """
+    root = config.rootpath.resolve()
+    invoked = config.invocation_params.dir
+    for arg in config.args:
+        tested = (invoked / arg.split("::")[0]).resolve()
+        if tested.exists() and not tested.is_relative_to(root):
+            raise pytest.UsageError(
+                f"pytest rooted this session at {root}, which does not hold "
+                f"{tested}: pass --rootdir=<the checkout of the tests>, or "
+                "state each path option as --option=PATH"
+            )
+
+
 @pytest.fixture(scope="session")
 def repository(pytestconfig: pytest.Config) -> Path:
     """The repository's root: pytest's root directory, which the root
-    project's ``pyproject.toml`` declares.
+    project's ``pyproject.toml`` declares and which holds the tests the run
+    names (:func:`pytest_configure`).
     """  # noqa: D205
     return pytestconfig.rootpath
 
