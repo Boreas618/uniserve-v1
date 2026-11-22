@@ -100,7 +100,8 @@ fn serve() -> SocketAddr {
 /// file the stand-in executable records an applied package in.
 #[derive(Default)]
 struct Admin {
-    totals_read: Mutex<u32>,
+    /// How many times the counters' totals and the histograms' totals were read.
+    totals_read: Mutex<[u32; 2]>,
     applied: PathBuf,
 }
 
@@ -112,8 +113,10 @@ fn now_ns() -> i64 {
         .unwrap_or_default()
 }
 
-/// `POST /admin/query`: the store's counter totals, which advance by three
-/// requests and two observations after the first reading, or its buckets.
+/// `POST /admin/query`: the store's totals by series, which advance by three
+/// requests and two observations after the first reading, or its buckets. The
+/// series without a histogram (a counter and a gauge) sum their values, and the
+/// histogram's series its observations' count and sum.
 async fn query(State(admin): State<Arc<Admin>>, body: Bytes) -> Response {
     let form: Vec<(String, String)> = serde_urlencoded::from_bytes(&body).expect("a form");
     let sql = &form
@@ -122,8 +125,10 @@ async fn query(State(admin): State<Arc<Admin>>, body: Bytes) -> Response {
         .expect("a statement")
         .1;
     if sql.contains("GROUP BY") {
+        let histograms = sql.contains("histogram IS NOT NULL");
         let read = {
             let mut read = admin.totals_read.lock().expect("the stand-in's lock");
+            let read = &mut read[usize::from(histograms)];
             *read += 1;
             *read
         };
@@ -132,13 +137,16 @@ async fn query(State(admin): State<Arc<Admin>>, body: Bytes) -> Response {
         } else {
             (8.0, 4, 0.75)
         };
-        return axum::Json(json!([
-            {"name": "evoserve_requests_total", "labels": {"finish_reason": "length", "replica": "0"},
-             "total": requests, "count": null, "sum": null},
-            {"name": "evoserve_ttft_seconds", "labels": {},
-             "total": 0.1, "count": count, "sum": sum},
-        ]))
-        .into_response();
+        let rows = if histograms {
+            json!([{"name": "evoserve_ttft_seconds", "labels": {}, "count": count, "sum": sum}])
+        } else {
+            json!([
+                {"name": "evoserve_requests_total",
+                 "labels": {"finish_reason": "length", "replica": "0"}, "total": requests},
+                {"name": "evoserve_requests_running", "labels": {}, "total": requests},
+            ])
+        };
+        return axum::Json(rows).into_response();
     }
     axum::Json(json!([
         {"time": now_ns(), "name": "evoserve_requests_total",
@@ -421,6 +429,105 @@ command = ["true"]
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0]["origin"], origin.as_str());
     assert_eq!(buckets[0]["name"], "evoserve_requests_total");
+}
+
+/// A server whose admin socket takes the store's reading and never responds
+/// fails the point once the point's response bound (`request_timeout_s`) has
+/// passed, its run state naming the store that did not respond: the point
+/// neither waits for the reading without end nor completes without it.
+#[test]
+fn a_point_whose_store_does_not_respond_fails_within_its_response_bound() {
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let rows = directory.path().join("rows.jsonl");
+    std::fs::write(
+        &rows,
+        json!({"id": "row-0", "prompt": "question"}).to_string() + "\n",
+    )
+    .expect("the rows are written");
+    // The admin socket accepts every connection and holds it unanswered.
+    let socket = directory.path().join("admin.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the admin socket");
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for connection in listener.incoming() {
+            held.push(connection);
+        }
+    });
+    let executable = directory.path().join("standin");
+    std::fs::write(
+        &executable,
+        "#!/bin/bash\nprintf '%s\\n' \"$RECORD\" >&\"$4\"\nexec sleep 600\n",
+    )
+    .expect("the stand-in is written");
+    std::fs::set_permissions(
+        &executable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("the stand-in is executable");
+    let record = json!({
+        "state": "serving", "pid": 1, "instance": null,
+        "endpoints": {"admin": format!("unix:{}", socket.display())}, "settings": null,
+    });
+    let config = directory.path().join("profile.toml");
+    let text = format!(
+        r#"[servers.standin]
+host = "127.0.0.1"
+port = {port}
+ready_fd = true
+command = ["{executable}", "serve", "start"]
+environment = {{ RECORD = '{record}' }}
+
+[benchmarks.text-standin]
+server = "standin"
+task = "text"
+model = "standin"
+dataset = "jsonl"
+dataset_path = "{rows}"
+load = {{ num_prompts = 1, request_rate = inf, max_concurrency = 1, warmup_requests = 0, seed = 42, request_timeout_s = 1.0 }}
+sampling = {{ temperature = 0.0, max_tokens = 4, ignore_eos = true, stream = true }}
+metrics = {{ output_throughput = "higher" }}
+"#,
+        port = serve().port(),
+        rows = rows.display(),
+        executable = executable.display(),
+    );
+    std::fs::write(&config, text).expect("the profile is written");
+    let output = directory.path().join("results");
+
+    let mut run = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("text-standin")
+        .arg("--output-root")
+        .arg(&output)
+        .env("TMPDIR", directory.path())
+        .spawn()
+        .expect("the evaluator runs");
+    // Far longer than the point's one-second bound and the server's start.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = run.try_wait().expect("the evaluator's status") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = run.kill();
+            panic!("the evaluator still waits for the store after a minute");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(!status.success(), "the point fails without its reading");
+
+    let state: Value = serde_json::from_str(
+        &std::fs::read_to_string(output.join("text-standin").join("run.json"))
+            .expect("a run state"),
+    )
+    .expect("JSON");
+    assert_eq!(state["status"], "failed", "{state}");
+    let message = state["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&socket.display().to_string()) && message.contains("did not respond"),
+        "{state}"
+    );
 }
 
 /// A shifting timeline load sends, in each interval of its mixes, only the

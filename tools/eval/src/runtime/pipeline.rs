@@ -508,6 +508,7 @@ async fn measure(
 
     // Each origin's store: its counters' totals just before the measured
     // window, and, for a timeline load, the wall clock its rows are kept from.
+    // A reading that fails ends the load before its window opens.
     let stores: Vec<(String, Option<PathBuf>)> = origins
         .iter()
         .cloned()
@@ -522,9 +523,10 @@ async fn measure(
             Arc::clone(&measured_from),
         );
         async move {
-            let totals = server_totals(&stores).await;
+            let totals = server_totals(&stores, timeout).await?;
             *lock(&metrics_before) = totals;
             *lock(&measured_from) = wall();
+            Ok(())
         }
     };
 
@@ -553,7 +555,7 @@ async fn measure(
                         let _ = records;
                     }),
                 },
-                async {},
+                async { Ok(()) },
             )
             .await?;
             priming_phase.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -598,18 +600,26 @@ async fn measure(
     .await;
     sampler.stop();
     // A timeline load keeps what each store bucketed from its start on, from
-    // the start of the second it began in.
-    if point.load.timeline() {
+    // the start of the second it began in. They are read once the window
+    // opened, whether or not the load then succeeded, and a failed read fails
+    // a point whose load succeeded.
+    let opened = *lock(&measured_from) > 0.0;
+    let bucketed = if point.load.timeline() && opened {
         let from = (*lock(&measured_from) * 1e9) as i64;
         let from = from - from.rem_euclid(1_000_000_000);
-        lock(collected).buckets = server_buckets(&stores, from).await;
-    }
+        server_buckets(&stores, from, timeout)
+            .await
+            .map(|rows| lock(collected).buckets = rows)
+    } else {
+        Ok(())
+    };
     {
         let mut collected = lock(collected);
         collected.gpu_samples = sampler.records();
         collected.gpu_summary = sampler.summary();
     }
     let measurement = measurement?;
+    bucketed?;
 
     // The load's records, in submission order, replace those collected as
     // they finished.
@@ -626,7 +636,7 @@ async fn measure(
         }
     }
     // Counters and provenance after the window.
-    let metrics_after = server_totals(&stores).await;
+    let metrics_after = server_totals(&stores, timeout).await?;
     let server_version = version(&client, &origins[0]).await;
 
     // A request a cancel change disconnected is the change's doing: counted
@@ -760,37 +770,57 @@ async fn measure(
     Ok(summary)
 }
 
-/// Each origin's counter totals ([`telemetry::totals`]), `null` for an
-/// origin without an admin socket or whose store did not respond: a server
-/// without observations still completes its point.
-async fn server_totals(stores: &[(String, Option<PathBuf>)]) -> Map<String, Value> {
+/// Each origin's counter totals ([`telemetry::totals`]), each store read
+/// within `within`; `null` for an origin without an admin socket, a server
+/// that reports no observations.
+///
+/// # Errors
+///
+/// When an origin's store refuses the read or does not respond within
+/// `within`: the point's telemetry would be missing, so the point fails.
+async fn server_totals(
+    stores: &[(String, Option<PathBuf>)],
+    within: Duration,
+) -> Result<Map<String, Value>> {
     let mut totals = Map::new();
     for (origin, socket) in stores {
         let read = match socket {
-            Some(socket) => telemetry::totals(socket).await.ok(),
-            None => None,
+            Some(socket) => Value::Object(
+                telemetry::totals(socket, within)
+                    .await
+                    .with_context(|| format!("reading the counter totals of {origin}"))?,
+            ),
+            None => Value::Null,
         };
-        totals.insert(origin.clone(), read.map_or(Value::Null, Value::Object));
+        totals.insert(origin.clone(), read);
     }
-    totals
+    Ok(totals)
 }
 
 /// Every origin's `stats` rows from `from_ns` on ([`telemetry::buckets`]),
-/// each with its `origin`; an origin whose store did not respond adds one row
-/// holding its `error`.
-async fn server_buckets(stores: &[(String, Option<PathBuf>)], from_ns: i64) -> Vec<Value> {
+/// each with its `origin`, each store read within `within`.
+///
+/// # Errors
+///
+/// When an origin's store refuses the read or does not respond within
+/// `within`.
+async fn server_buckets(
+    stores: &[(String, Option<PathBuf>)],
+    from_ns: i64,
+    within: Duration,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     for (origin, socket) in stores {
         let Some(socket) = socket else { continue };
-        match telemetry::buckets(socket, from_ns).await {
-            Ok(read) => rows.extend(read.into_iter().map(|mut row| {
-                row["origin"] = origin.clone().into();
-                row
-            })),
-            Err(error) => rows.push(json!({"origin": origin, "error": format!("{error:#}")})),
-        }
+        let read = telemetry::buckets(socket, from_ns, within)
+            .await
+            .with_context(|| format!("reading the stats rows of {origin}"))?;
+        rows.extend(read.into_iter().map(|mut row| {
+            row["origin"] = origin.clone().into();
+            row
+        }));
     }
-    rows
+    Ok(rows)
 }
 
 /// The process's peak resident memory in bytes.

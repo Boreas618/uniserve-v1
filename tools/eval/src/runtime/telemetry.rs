@@ -9,6 +9,9 @@
 //! counter's increases over its whole retained timeline once each, so a total
 //! read twice differs by what was recorded between the reads. A timeline load
 //! also keeps every counter and gauge row the store bucketed from its start on.
+//! Each read waits at most as long as the point waits for any response of the
+//! server, and a server with an admin socket whose read fails or does not
+//! respond within it fails the point.
 //! The GPUs are sampled through `nvidia-smi`, which reports every GPU it sees and
 //! device-wide memory, so its readings include processes other than the server
 //! under test: memory in MiB, utilization in percent.
@@ -18,18 +21,36 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
-/// Every counter's total and every histogram's observation count and sum, by
-/// series ([`series`]). A row without a histogram holds a null `histogram`
-/// whose fields read as zero, so a histogram's count and sum are taken from its
-/// rows that hold one, and a counter's are null.
-const TOTALS: &str = "SELECT name, labels, sum(value) AS total, \
-     sum(CASE WHEN histogram IS NULL THEN NULL ELSE histogram['count'] END) AS count, \
-     sum(CASE WHEN histogram IS NULL THEN NULL ELSE histogram['sum'] END) AS sum \
-     FROM stats WHERE ends_with(name, '_total') OR histogram IS NOT NULL \
+/// The sum of every series' rows that hold no histogram, by series
+/// ([`series`]): a counter's total. [`totals`] keeps the series named
+/// `_total`, since the store's statements (`packages/protocols/sql-query`)
+/// have no function that tests a suffix.
+const COUNTER_TOTALS: &str = "SELECT name, labels, sum(value) AS total FROM stats \
+     WHERE histogram IS NULL GROUP BY name, labels";
+
+/// Every histogram's observation count and sum, by series ([`series`]).
+const HISTOGRAM_TOTALS: &str = "SELECT name, labels, sum(histogram['count']) AS count, \
+     sum(histogram['sum']) AS sum FROM stats WHERE histogram IS NOT NULL \
      GROUP BY name, labels";
+
+/// The rows of `sql` over the store at `socket`, within `within`.
+///
+/// # Errors
+///
+/// When the query fails, or the store does not respond within `within`.
+async fn read(socket: &Path, sql: &str, within: Duration) -> Result<Vec<Value>> {
+    tokio::time::timeout(within, super::admin::query(socket, sql))
+        .await
+        .with_context(|| {
+            format!(
+                "the observation store at {} did not respond within {within:?}",
+                socket.display()
+            )
+        })?
+}
 
 /// A series' key: its metric's name and its labels sorted by key, as the
 /// Prometheus text format writes a series (`name{key="value",...}`; a series
@@ -63,22 +84,30 @@ pub fn metric(series: &str) -> &str {
 }
 
 /// The totals the store at `socket` holds now, by series: each counter's
-/// (`name`), each histogram's observation count (`name_count`) and sum
-/// (`name_sum`).
+/// (`name`, of the series named `_total`), each histogram's observation count
+/// (`name_count`) and sum (`name_sum`); each read within `within`.
 ///
 /// # Errors
 ///
-/// When the query fails.
-pub async fn totals(socket: &Path) -> Result<Map<String, Value>> {
+/// When a query fails or the store does not respond within `within`.
+pub async fn totals(socket: &Path, within: Duration) -> Result<Map<String, Value>> {
     let mut totals = Map::new();
-    for row in super::admin::query(socket, TOTALS).await? {
+    for row in read(socket, COUNTER_TOTALS, within).await? {
+        let name = row["name"].as_str().unwrap_or_default();
+        if !name.ends_with("_total") {
+            continue;
+        }
+        let labels = row["labels"].as_object().cloned().unwrap_or_default();
+        if let Some(total) = row["total"].as_f64() {
+            totals.insert(series(name, &labels), total.into());
+        }
+    }
+    for row in read(socket, HISTOGRAM_TOTALS, within).await? {
         let name = row["name"].as_str().unwrap_or_default();
         let labels = row["labels"].as_object().cloned().unwrap_or_default();
         if let (Some(count), Some(sum)) = (row["count"].as_f64(), row["sum"].as_f64()) {
             totals.insert(series(&format!("{name}_count"), &labels), count.into());
             totals.insert(series(&format!("{name}_sum"), &labels), sum.into());
-        } else if let Some(total) = row["total"].as_f64() {
-            totals.insert(series(name, &labels), total.into());
         }
     }
     Ok(totals)
@@ -100,8 +129,8 @@ pub fn counter_deltas(
         .collect()
 }
 
-/// The window's counter deltas; unavailable when either reading failed (or
-/// the server has no admin socket).
+/// The window's counter deltas; unavailable for a server without an admin
+/// socket, which has no reading.
 pub fn window_summary(
     before: Option<&Map<String, Value>>,
     after: Option<&Map<String, Value>>,
@@ -118,17 +147,17 @@ pub fn window_summary(
 /// (nanoseconds since the Unix epoch, on the host's clock) on, in time order:
 /// each row's bucket start (`time`, nanoseconds), metric, labels, value (a
 /// counter's increase within the bucket, a gauge's latest reading in it) and
-/// configuration revision.
+/// configuration revision; read within `within`.
 ///
 /// # Errors
 ///
-/// When the query fails.
-pub async fn buckets(socket: &Path, from_ns: i64) -> Result<Vec<Value>> {
+/// When the query fails or the store does not respond within `within`.
+pub async fn buckets(socket: &Path, from_ns: i64, within: Duration) -> Result<Vec<Value>> {
     let sql = format!(
         "SELECT CAST(time AS BIGINT) AS time, name, labels, value, revision FROM stats \
          WHERE histogram IS NULL AND CAST(time AS BIGINT) >= {from_ns} ORDER BY time, name"
     );
-    super::admin::query(socket, &sql).await
+    read(socket, &sql, within).await
 }
 
 #[expect(

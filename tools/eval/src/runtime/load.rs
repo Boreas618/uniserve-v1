@@ -162,16 +162,18 @@ pub type Inspect = Box<dyn Fn(&mut [Record]) + Send + Sync>;
 /// within the concurrency limit, then waits for all of them. When every row
 /// names a session, the sessions run at once, each sending its next row once its
 /// previous one responded (a trace measures each session's cold first request,
-/// so it sends no warm-up); a trace needs an unbounded rate.
+/// so it sends no warm-up); a trace needs an unbounded rate. `before_measure`
+/// runs between the warm-up and the measured requests.
 ///
 /// # Errors
 ///
 /// [`WarmupFailure`] when a warm-up request failed; a session trace at a finite
-/// rate or with a row without a session.
+/// rate or with a row without a session; the failure of `before_measure`, which
+/// sends no measured request.
 pub async fn run(
     rows: &[Example],
     mut context: Driver<'_>,
-    before_measure: impl Future<Output = ()>,
+    before_measure: impl Future<Output = Result<()>>,
 ) -> Result<Measurement> {
     if rows.is_empty() {
         return Ok(Measurement::default());
@@ -201,7 +203,7 @@ pub async fn run(
         &*context.inspect,
     )
     .await?;
-    before_measure.await;
+    before_measure.await?;
     let offset = wall() - context.clock.now();
     let clock = context.clock;
     let measured = if traced {
@@ -296,11 +298,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// `max_concurrency` streams, each issuing its next request when its last one
 /// ended (`failure_delay_s` after it, when it failed); at a finite rate, arrivals are Poisson within the concurrency limit.
 /// `cancelled` makes the record of a request a cancel change disconnected, from
-/// its row and its submission time.
+/// its row and its submission time. `before_measure` runs between the warm-up
+/// and t = 0.
 ///
 /// # Errors
 ///
-/// [`WarmupFailure`], or the failure of a submission, after every request,
+/// [`WarmupFailure`]; the failure of `before_measure`, which starts no timed
+/// request or change; or the failure of a submission, after every request,
 /// change and the event subscription have been stopped.
 pub async fn timeline(
     rows: &[Example],
@@ -309,7 +313,7 @@ pub async fn timeline(
     deployment: Option<Arc<Deployment>>,
     record: Timeline,
     cancelled: Arc<dyn Fn(Example, f64) -> Record + Send + Sync>,
-    before_measure: impl Future<Output = ()>,
+    before_measure: impl Future<Output = Result<()>>,
 ) -> Result<Measurement> {
     let load = context.load.clone();
     let duration = load
@@ -324,7 +328,7 @@ pub async fn timeline(
         &*context.inspect,
     )
     .await?;
-    before_measure.await;
+    before_measure.await?;
 
     // Before t = 0, so that the search is no part of the measured load.
     let targets: BTreeMap<String, Option<(u32, String)>> = changes
