@@ -1226,6 +1226,74 @@ impl RecordMap {
         }
     }
 
+    /// Removing the entry at sorted position `pos` keeps the keys strictly increasing.
+    proof fn lemma_remove_at_wf(pre: &RecordMap, post: &RecordMap, pos: int)
+        requires
+            pre.wf(),
+            0 <= pos < pre.entries@.len(),
+            post.entries@ =~= pre.entries@.remove(pos),
+        ensures
+            post.wf(),
+    {
+        assert forall|a: int, b: int| 0 <= a < b < post.entries@.len() implies
+            (#[trigger] post.entries@[a]).0 < (#[trigger] post.entries@[b]).0
+        by {
+            // Entry `k` of `post` is entry `k` of `pre` below `pos` and entry `k + 1` from `pos` on.
+            let oa = if a < pos { a } else { a + 1 };
+            let ob = if b < pos { b } else { b + 1 };
+            assert(post.entries@[a] == pre.entries@[oa]);
+            assert(post.entries@[b] == pre.entries@[ob]);
+        };
+    }
+
+    /// Removing the entry at sorted position `pos` removes exactly its key from the map view.
+    ///
+    /// Both maps' key order and map view are hidden: the proof uses the per-index facts of
+    /// [`Self::lemma_map_view_spec`] and the order of the two indices it compares. Unfolded, the
+    /// quadratic order quantifier and the `choose` of each map view instantiate against every
+    /// entry term of the query, a search whose cost depends on the queries the solver ran before
+    /// it in the module.
+    proof fn lemma_remove_at_map(pre: &RecordMap, post: &RecordMap, pos: int)
+        requires
+            pre.wf(),
+            post.wf(),
+            0 <= pos < pre.entries@.len(),
+            post.entries@ =~= pre.entries@.remove(pos),
+        ensures
+            post.map_view() =~= pre.map_view().remove(pre.entries@[pos].0),
+    {
+        hide(RecordMap::wf);
+        hide(RecordMap::map_view);
+        pre.lemma_map_view_spec();
+        post.lemma_map_view_spec();
+        let req = pre.entries@[pos].0;
+        let old_m = pre.map_view();
+        let new_m = post.map_view();
+        let target = old_m.remove(req);
+        assert forall|id: RequestId| new_m.dom().contains(id) implies target.dom().contains(id)
+            && new_m[id] == target[id]
+        by {
+            let k = choose|k: int| 0 <= k < post.entries@.len() && post.entries@[k].0 == id;
+            // Entry `k` of `post` is entry `k` of `pre` below `pos` and entry `k + 1` from it on.
+            let ok = if k < pos { k } else { k + 1 };
+            assert(post.entries@[k] == pre.entries@[ok]);
+            assert(pre.entries@[ok].0 != req) by {
+                reveal(RecordMap::wf);
+                if ok < pos {
+                    assert(pre.entries@[ok].0 < pre.entries@[pos].0);
+                } else {
+                    assert(pre.entries@[pos].0 < pre.entries@[ok].0);
+                }
+            };
+        };
+        assert forall|id: RequestId| target.dom().contains(id) implies new_m.dom().contains(id) by {
+            let ok = choose|ok: int| 0 <= ok < pre.entries@.len() && pre.entries@[ok].0 == id;
+            let k = if ok < pos { ok } else { ok - 1 };
+            assert(post.entries@[k] == pre.entries@[ok]);
+        };
+        assert(new_m =~= target);
+    }
+
     /// Removes the record at sorted position `pos`.
     fn remove_at(&mut self, pos: usize)
         requires
@@ -1236,45 +1304,10 @@ impl RecordMap {
             final(self).entries_spec() =~= old(self).entries_spec().remove(pos as int),
             final(self).map_view() =~= old(self).map_view().remove(old(self).entries@[pos as int].0),
     {
-        let ghost req = self.entries@[pos as int].0;
         let _ = self.entries.remove(pos);
         proof {
-            old(self).lemma_keys_distinct();
-            assert forall|a: int, b: int| 0 <= a < b < self.entries@.len() implies
-                (#[trigger] self.entries@[a]).0 < (#[trigger] self.entries@[b]).0
-            by {
-                let oa = if a < pos as int { a } else { a + 1 };
-                let ob = if b < pos as int { b } else { b + 1 };
-                assert(self.entries@[a] == old(self).entries@[oa]);
-                assert(self.entries@[b] == old(self).entries@[ob]);
-            };
-            old(self).lemma_map_view_spec();
-            self.lemma_map_view_spec();
-            let old_m = old(self).map_view();
-            let new_m = self.map_view();
-            assert forall|id: RequestId| new_m.dom().contains(id) <==> old_m.remove(req).dom().contains(id) by {
-                if new_m.dom().contains(id) {
-                    let k = choose|k: int| 0 <= k < self.entries@.len() && self.entries@[k].0 == id;
-                    let ok = if k < pos as int { k } else { k + 1 };
-                    assert(self.entries@[k] == old(self).entries@[ok]);
-                    assert(ok != pos as int);
-                    assert(old(self).entries@[ok].0 != old(self).entries@[pos as int].0);
-                }
-                if old_m.remove(req).dom().contains(id) {
-                    let ok = choose|ok: int| 0 <= ok < old(self).entries@.len() && old(self).entries@[ok].0 == id;
-                    assert(ok != pos as int);
-                    let k = if ok < pos as int { ok } else { ok - 1 };
-                    assert(self.entries@[k] == old(self).entries@[ok]);
-                }
-            };
-            assert forall|id: RequestId| new_m.dom().contains(id) implies new_m[id] == old_m.remove(req)[id] by {
-                let k = choose|k: int| 0 <= k < self.entries@.len() && self.entries@[k].0 == id;
-                let ok = if k < pos as int { k } else { k + 1 };
-                assert(self.entries@[k] == old(self).entries@[ok]);
-                assert(ok != pos as int);
-                assert(old(self).entries@[ok].0 != old(self).entries@[pos as int].0);
-            };
-            assert(new_m =~= old_m.remove(req));
+            Self::lemma_remove_at_wf(old(self), self, pos as int);
+            Self::lemma_remove_at_map(old(self), self, pos as int);
         }
     }
 
