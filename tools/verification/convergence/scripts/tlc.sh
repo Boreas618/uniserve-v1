@@ -5,7 +5,7 @@
 # With HAZARDS=Name the hazard of that name is switched on. With ONLY="Inv..." the
 # configuration's invariants are replaced by TypeOK and the ones named. The full output and
 # TLC's states are kept in $TLC_LOGS (default: artifacts/verification/convergence under the
-# repository, on the shared disk).
+# repository); the JVM collects garbage on as many threads as TLC has workers.
 set -u
 source "$(dirname "$0")/../../scripts/env.sh"
 T=$(resolve_tla_tools)
@@ -27,7 +27,7 @@ if [ -n "${ONLY:-}" ]; then
     mv "$logs/$name.cfg.tmp" "$logs/$name.cfg"; cfg="$logs/$name.cfg"
 fi
 log="$logs/$name.log"
-"$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -Xmx${TLC_HEAP:-32g} \
+"$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -XX:ParallelGCThreads=${TLC_WORKERS:-32} -Xmx${TLC_HEAP:-32g} \
     -DTLA-Library="$here/model:$here/properties" -cp "$T/tla2tools.jar" tlc2.TLC \
     -workers ${TLC_WORKERS:-32} -noGenerateSpecTE -metadir "$logs/states-$name" -config "$cfg" "$@" "$config.tla" > "$log" 2>&1
 status=$?

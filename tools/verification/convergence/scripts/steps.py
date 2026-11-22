@@ -3,9 +3,10 @@
 
 Every transition is ``(pre, input, out, post)`` in the model's terms (the daemon's state before
 and after one input, and what it sent), and is a step of the model when ``Updater.tla`` computes
-``post`` and ``out`` from ``pre`` and ``input`` (``Act``), the nodes refusing what ``out`` states
-they refused, and allows the input (``Allowed``). TLC evaluates that for every transition, in
-chunks, as an assumption of a module that extends ``Updater``.
+``post`` and ``out`` from ``pre`` and ``input`` (``Act``) and allows the input (``Allowed``). An
+effect's end is an input of its own (``done``: its ticket, the effect and how it ended). TLC
+evaluates that for every transition, in chunks, as an assumption of a module that extends
+``Updater``.
 
 Two sources:
 
@@ -45,9 +46,12 @@ CHUNK = int(os.environ.get("STEPS_CHUNK", "1500"))
 
 # The fields whose lists are sets in the model; every other list is a sequence.
 SETS = {
-    "acked", "parked", "tserving", "drained", "tleft", "prevExited", "weightsKept",
-    "relaunchDue", "tlayouts", "retire", "scopes", "unavailable", "release",
+    "acked", "parked", "tserving", "drained", "tleft", "texited", "prevExited", "weightsKept",
+    "relaunchDue", "tlayouts", "retire", "scopes", "unavailable", "release", "asked", "stopped",
+    "awaiting", "growHosts", "started", "reaped",
 }
+# The fields whose lists name hosts.
+HOST_LISTS = {"hosts", "rhosts", "growHosts"}
 # The fields whose objects are functions of numbers (epochs, revisions); every other object is
 # a record.
 FUNCTIONS = {"recs", "revs"}
@@ -59,6 +63,8 @@ def hosts_in(value, found):
         for key, item in value.items():
             if key == "host" and isinstance(item, str):
                 found.add(item)
+            elif key in HOST_LISTS and isinstance(item, list):
+                found.update(host for host in item if isinstance(host, str))
             else:
                 hosts_in(item, found)
     elif isinstance(value, list):
@@ -66,8 +72,9 @@ def hosts_in(value, found):
             hosts_in(item, found)
 
 
-def tla(value, hosts, key=None):
-    """``value`` as a TLA+ expression; host names become their numbers in ``hosts``."""
+def tla(value, hosts, key=None, sets=SETS):
+    """``value`` as a TLA+ expression; host names become their numbers in ``hosts``. A list is a
+    set when its field is one of ``sets``, a sequence otherwise."""
     if key == "u" and value is None:
         return "NoUpdate"
     if isinstance(value, bool):
@@ -79,8 +86,11 @@ def tla(value, hosts, key=None):
             return str(hosts[value])
         return json.dumps(value)
     if isinstance(value, list):
-        items = ", ".join(tla(item, hosts) for item in value)
-        return "{" + items + "}" if key in SETS else "<<" + items + ">>"
+        if key in HOST_LISTS:
+            items = ", ".join(str(hosts[item]) for item in value)
+        else:
+            items = ", ".join(tla(item, hosts) for item in value)
+        return "{" + items + "}" if key in sets else "<<" + items + ">>"
     if isinstance(value, dict):
         if key in FUNCTIONS:
             if not value:
@@ -88,21 +98,8 @@ def tla(value, hosts, key=None):
             return "(" + " @@ ".join(
                 f"({int(number)} :> {tla(item, hosts)})" for number, item in sorted(value.items(), key=lambda kv: int(kv[0]))
             ) + ")"
-        return "[" + ", ".join(f"{name} |-> {tla(item, hosts, name)}" for name, item in value.items()) + "]"
+        return "[" + ", ".join(f"{name} |-> {tla(item, hosts, name, sets)}" for name, item in value.items()) + "]"
     raise ValueError(f"no TLA+ form for {value!r}")
-
-
-def refusals(out):
-    """The requests the nodes refused, as the model's `refuse` names them."""
-    refused = []
-    for sent in out:
-        if not sent.get("refused"):
-            continue
-        if sent["k"] == "spawn":
-            refused.append({"k": "spawn", "launch": sent["launch"]})
-        elif sent["k"] in ("claim", "publish", "keep"):
-            refused.append({"k": sent["k"], "host": sent["host"], "epoch": sent["epoch"]})
-    return refused
 
 
 def module(name, transitions, hosts):
@@ -111,7 +108,6 @@ def module(name, transitions, hosts):
     for transition in transitions:
         rows.append(
             "[pre |-> " + tla(transition["pre"], hosts) + ", input |-> " + tla(transition["input"], hosts)
-            + ", refuse |-> {" + ", ".join(tla(r, hosts) for r in refusals(transition["out"])) + "}"
             + ", out |-> " + tla(transition["out"], hosts) + ", post |-> " + tla(transition["post"], hosts) + "]"
         )
     return f"""---- MODULE {name} ----
@@ -119,12 +115,12 @@ EXTENDS Updater
 T == <<
 {(','+chr(10)).join(rows)}
 >>
-Steps(t) == LET a == Act(t.pre, t.input, t.refuse)
+Steps(t) == LET a == Act(t.pre, t.input)
             IN Allowed(t.pre, t.input) /\\ a.d = t.post /\\ a.out = t.out
 Bad == {{i \\in DOMAIN T : ~Steps(T[i])}}
 First == CHOOSE i \\in Bad : \\A j \\in Bad : i <= j
 Differs == LET t == T[First]
-               a == Act(t.pre, t.input, t.refuse)
+               a == Act(t.pre, t.input)
            IN <<"allowed", Allowed(t.pre, t.input),
                 "fields", {{f \\in DOMAIN t.post : a.d[f] # t.post[f]}},
                 "update", IF a.d.u = NoUpdate \\/ t.post.u = NoUpdate THEN {{}}

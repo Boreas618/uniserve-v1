@@ -19,6 +19,9 @@
 (* (`SwitchMovesNoBlock`); a request keeps the epoch it was routed to      *)
 (* (`KeptEpoch`); replicas switch one at a time (`OneAtATime`).            *)
 (*                                                                         *)
+(* C4, routing: requests are routed only to an epoch an engine of which   *)
+(* started (`RoutedStarted`).                                              *)
+(*                                                                         *)
 (* C1, revisions, is stated over `Revisions` (`RevisionsSafety.tla`).      *)
 (***************************************************************************)
 EXTENDS Convergence
@@ -72,4 +75,8 @@ SwitchMovesNoBlock == [][route' # route => UNCHANGED pages]_vars
 KeptEpoch == [][\A q \in Requests : req[q].st = "running" /\ req'[q].st = "running" => req'[q].epoch = req[q].epoch]_vars
 \* E4: replicas switch one at a time.
 OneAtATime == [][Cardinality({r \in Replicas : route'[r] # route[r]}) <= 1]_vars
+
+\* C4: requests are routed only to an epoch an engine of which started: a target that reported
+\* serving, a previous engine serving again, or a replica's engine a recovery started.
+RoutedStarted == [][served' # served => \E l \in Launches : Info[l].epoch = served' /\ eng'[l].life # "absent"]_vars
 =============================================================================
