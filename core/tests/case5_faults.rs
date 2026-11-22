@@ -5,7 +5,11 @@
 //! overrun, and process loss is refused cleanly at the boundary without corrupting base state,
 //! and that committed post-trial faults fall back via `unregister` with zero lost requests.
 
+// The helpers unwrap as the tests do: a failed one is the test's failure report.
+#![cfg(test)]
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 
 use evoserve_core::connections::{
     Connections, Input as ConnInput, Output as ConnOutput, recorded,
@@ -17,37 +21,61 @@ use evoserve_core::device_storage::{
 };
 use evoserve_core::handles::{Access, Handles};
 use evoserve_core::registry::{Binding, Registry};
+use evoserve_core::decision::{Candidates, Pick};
+use evoserve_core::fault::{GroupId, RequestId};
 use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
 use evoserve_core::scheduler::{
-    Batch, Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput,
-    Output as SchedOutput, Pick, Scheduler, Work,
+    Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput, Output as SchedOutput,
+    Scheduler,
 };
 use evoserve_core::{Fault, Machine};
 
-/// The question the scheduler put last; the clock at `now` puts it when none is open.
-fn question(sched: &mut Scheduler, now: u64) -> Pick {
-    if let Some(SchedOutput::Pick(pick)) = sched.next() {
-        return pick;
-    }
-    sched.take(SchedInput::Tick { now });
-    match sched.next() {
-        Some(SchedOutput::Pick(pick)) => pick,
-        other => panic!("expected the question of a step, got {other:?}"),
-    }
+/// An answer of a scheduler's step decision.
+type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
+
+/// The answer that computes, on each group `plan` names, the requests it lists with their
+/// tokens: the picks a schedule chooses, by the views the decision lent with them.
+fn named<'s>(
+    requests: Candidates<'s, RequestId>,
+    groups: Candidates<'s, GroupId>,
+    plan: &[(GroupId, &[(RequestId, u32)])],
+) -> Answer<'s> {
+    let mut requests: BTreeMap<RequestId, Pick<'s, RequestId>> = requests
+        .split()
+        .into_iter()
+        .map(|(pick, id)| (id, pick))
+        .collect();
+    let mut groups: BTreeMap<GroupId, Pick<'s, GroupId>> = groups
+        .split()
+        .into_iter()
+        .map(|(pick, id)| (id, pick))
+        .collect();
+
+    plan.iter()
+        .map(|(group, work)| {
+            let group = groups.remove(group).expect("the decision lends the group");
+            let work = work
+                .iter()
+                .map(|&(request, tokens)| {
+                    let pick = requests.remove(&request).expect("the decision lends it");
+                    (pick, NonZeroU32::new(tokens).expect("a token"))
+                })
+                .collect();
+            (group, work)
+        })
+        .collect()
 }
 
-#[test]
-fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
-    let mut sched = Scheduler::new(
-        2,
-        Budget {
-            tokens: 8,
-            requests: 4,
-            queue_depth: 1,
-            call_window: 1,
-        },
-        2,
-    );
+/// A scheduler of two groups within `tokens` tokens a step, the model stating three tokens for
+/// request 1's next step and two for request 2's.
+fn two_requests(tokens: u32) -> Scheduler {
+    let budget = Budget {
+        tokens,
+        requests: 4,
+        queue_depth: 1,
+        call_window: 1,
+    };
+    let mut sched = Scheduler::new(2, budget, 2);
     sched.take(SchedInput::Demand {
         request: 1,
         pending: 3,
@@ -56,49 +84,24 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
         request: 2,
         pending: 2,
     });
-    let mut now = 0;
+    sched
+}
 
-    // Illegal schedules: nonexistent group, nonexistent request, zero tokens, beyond pending,
-    // duplicate request across batches.
-    let bad_picks: Vec<(Vec<Batch>, Fault)> = vec![
+#[test]
+fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
+    // A decision lends only what exists and may compute: a group of the deployment with room,
+    // a request with a stated step and room in its window. A missing group or request, zero
+    // tokens and a request twice are not answers a schedule can give.
+    let mut sched = two_requests(8);
+    assert_eq!(sched.candidates(), (vec![1, 2], vec![0, 1]));
+
+    // What no type states is refused whole: more tokens than the model stated, more than the
+    // budget.
+    let mut tight = two_requests(4);
+    let refused: [(&mut Scheduler, &[(GroupId, &[(RequestId, u32)])], Fault); 2] = [
         (
-            vec![Batch {
-                group: 9,
-                work: vec![Work {
-                    request: 1,
-                    tokens: 1,
-                }],
-            }],
-            Fault::NoGroup(9),
-        ),
-        (
-            vec![Batch {
-                group: 0,
-                work: vec![Work {
-                    request: 99,
-                    tokens: 1,
-                }],
-            }],
-            Fault::NoRequest(99),
-        ),
-        (
-            vec![Batch {
-                group: 0,
-                work: vec![Work {
-                    request: 1,
-                    tokens: 0,
-                }],
-            }],
-            Fault::NoTokens(1),
-        ),
-        (
-            vec![Batch {
-                group: 0,
-                work: vec![Work {
-                    request: 1,
-                    tokens: 4,
-                }],
-            }],
+            &mut sched,
+            &[(0, &[(1, 4)])],
             Fault::BeyondPending {
                 request: 1,
                 tokens: 4,
@@ -106,33 +109,16 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
             },
         ),
         (
-            vec![
-                Batch {
-                    group: 0,
-                    work: vec![Work {
-                        request: 1,
-                        tokens: 1,
-                    }],
-                },
-                Batch {
-                    group: 1,
-                    work: vec![Work {
-                        request: 1,
-                        tokens: 1,
-                    }],
-                },
-            ],
-            Fault::Twice(1),
+            &mut tight,
+            &[(0, &[(1, 3)]), (1, &[(2, 2)])],
+            Fault::BeyondBudget,
         ),
     ];
-
-    for (batches, expected_fault) in bad_picks {
-        now += 1;
-        let pick = question(&mut sched, now);
-        sched.take(pick.answer(batches));
+    for (sched, plan, expected_fault) in refused {
+        sched.decide(|requests, groups| named(requests, groups, plan));
         assert_eq!(sched.next(), Some(SchedOutput::Fault(expected_fault)));
         assert_eq!(sched.next(), None);
-        // State is completely untouched after every rejected pick.
+        // State is completely untouched after every refused answer.
         assert_eq!((sched.pending(1), sched.pending(2)), (Some(3), Some(2)));
         assert!(sched.is_ready(1) && sched.is_ready(2));
         assert_eq!((sched.group_in_flight(0), sched.group_in_flight(1)), (0, 0));
@@ -157,14 +143,10 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
     );
 
     for _ in 0..2 {
-        now += 1;
-        let pick = question(&mut sched, now);
-        sched.take(pick.answer(vec![]));
+        sched.decide(|requests, groups| named(requests, groups, &[]));
         assert_eq!(sched.next(), None);
     }
-    now += 1;
-    let pick = question(&mut sched, now);
-    sched.take(pick.answer(vec![]));
+    sched.decide(|requests, groups| named(requests, groups, &[]));
     assert_eq!(
         sched.next(),
         Some(SchedOutput::Fault(Fault::Stalled {
@@ -182,20 +164,7 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
     );
 
     // Built-in `arrival` now picks the waiting requests cleanly with zero failed requests.
-    let pick = question(&mut sched, now + 1);
-    sched.take(pick.answer(vec![Batch {
-        group: 0,
-        work: vec![
-            Work {
-                request: 1,
-                tokens: 3,
-            },
-            Work {
-                request: 2,
-                tokens: 2,
-            },
-        ],
-    }]));
+    sched.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 3), (2, 2)])]));
     assert!(matches!(sched.next(), Some(SchedOutput::Launch(_))));
 }
 

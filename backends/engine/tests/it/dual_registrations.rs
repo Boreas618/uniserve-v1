@@ -14,6 +14,7 @@
 //!    `wasm32-unknown-unknown`).
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use engine::memory::tier::{HostMemoryTier, TierBackend, TierRegistry};
@@ -60,10 +61,43 @@ use evoserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Ou
 use evoserve_core::device_storage::{DeviceStorage, Input as DsInput};
 use evoserve_core::registry::Registry as CoreRegistry;
 use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
+use evoserve_core::decision::{Candidates, Pick};
 use evoserve_core::scheduler::{
-    Batch, Budget, Executor, ExecutorInput, Input as SchedInput, Output as SchedOutput, Scheduler,
-    Work,
+    Budget, Executor, ExecutorInput, Input as SchedInput, Output as SchedOutput, Scheduler,
 };
+
+/// A scheduler's step decision answered: each batch's group pick with its work, a request pick
+/// and its tokens.
+type Answer<'s> = Vec<(Pick<'s, u32>, Vec<(Pick<'s, u64>, NonZeroU32)>)>;
+
+/// The answer of a scheduler's step decision that computes `tokens` tokens of its first lent
+/// request on its first lent group: what a schedule answers when one request runs.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test answers the decision in the place of a schedule"
+)]
+fn first<'s>(
+    requests: Candidates<'s, u64>,
+    groups: Candidates<'s, u32>,
+    tokens: u32,
+) -> Answer<'s> {
+    let request = requests
+        .split()
+        .into_iter()
+        .next()
+        .expect("a request is lent")
+        .0;
+    let group = groups
+        .split()
+        .into_iter()
+        .next()
+        .expect("a group is lent")
+        .0;
+    vec![(
+        group,
+        vec![(request, NonZeroU32::new(tokens).expect("a token"))],
+    )]
+}
 
 /// Row 1 of §5.4: Device backend has both `cuda` and `meta` registrations.
 #[test]
@@ -244,18 +278,9 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         request: 1,
         pending: 5,
     });
-    let Some(SchedOutput::Pick(pick)) = sched.next() else {
-        panic!("expected the question of step 1");
-    };
 
     // Step 1: prefill all 5 prompt tokens -> emit token 1000.
-    sched.take(pick.answer(vec![Batch {
-        group: 0,
-        work: vec![Work {
-            request: 1,
-            tokens: 5,
-        }],
-    }]));
+    sched.decide(|requests, groups| first(requests, groups, 5));
     let Some(SchedOutput::Launch(launch)) = sched.next() else {
         panic!("expected the launch of step 1");
     };
@@ -302,16 +327,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         request: 1,
         pending: 4,
     });
-    let Some(SchedOutput::Pick(pick)) = sched.next() else {
-        panic!("expected the question of step 2");
-    };
-    sched.take(pick.answer(vec![Batch {
-        group: 0,
-        work: vec![Work {
-            request: 1,
-            tokens: 4,
-        }],
-    }]));
+    sched.decide(|requests, groups| first(requests, groups, 4));
     let Some(SchedOutput::Launch(launch)) = sched.next() else {
         panic!("expected the launch of step 2");
     };
@@ -397,7 +413,7 @@ fn os_independent_core_machines_compose_without_platform_handles() {
         },
         2,
     );
-    assert!(sched.check(&[]).is_ok());
+    assert!(sched.check_invariants().is_ok());
     let mut exec = Executor::new(2);
     exec.take(ExecutorInput::HandBatch);
     assert!(exec.check().is_ok());
