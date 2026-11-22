@@ -1,0 +1,545 @@
+# The hot-update experiment's points
+# (tools/cases/updates/protocol.md), written by profiles.py.
+root = "../../.."
+
+[servers.base]
+host = "127.0.0.1"
+port = 18797
+ready_fd = true
+command = ["target/release/evoserve", "serve", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[servers.base.environment]
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
+HF_HUB_CACHE = "/workspace/dev/uniserve-v1/target/agents/u8/hf-cache-ac981e"
+HF_HUB_OFFLINE = "1"
+XDG_CACHE_HOME = "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/cache"
+XDG_STATE_HOME = "${E3_STATE}"
+MAX_JOBS = "8"
+CARGO_BUILD_JOBS = "16"
+
+[servers.kernel]
+host = "127.0.0.1"
+port = 18797
+ready_fd = true
+command = ["target/release/evoserve", "serve", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+
+[servers.kernel.environment]
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
+HF_HUB_CACHE = "/workspace/dev/uniserve-v1/target/agents/u8/hf-cache-ac981e"
+HF_HUB_OFFLINE = "1"
+XDG_CACHE_HOME = "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/cache"
+XDG_STATE_HOME = "${E3_STATE}"
+MAX_JOBS = "8"
+CARGO_BUILD_JOBS = "16"
+
+[benchmarks.control-base]
+server = "base"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E3_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.control-base.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 300.0
+settle_s = 0.0
+request_timeout_s = 3600.0
+
+[benchmarks.control-base.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.control-base.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.control-base.metrics]
+output_throughput = "higher"
+
+[benchmarks.control-base.provenance]
+experiment = "E3 hot updates"
+protocol = "tools/cases/updates/protocol.md"
+
+[benchmarks.control-kernel]
+server = "kernel"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E3_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.control-kernel.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 300.0
+settle_s = 0.0
+request_timeout_s = 3600.0
+
+[benchmarks.control-kernel.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.control-kernel.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.control-kernel.metrics]
+output_throughput = "higher"
+
+[benchmarks.control-kernel.provenance]
+experiment = "E3 hot updates"
+protocol = "tools/cases/updates/protocol.md"
+
+[benchmarks.scheduler-slice]
+server = "base"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E3_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.scheduler-slice.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 30.0
+settle_s = 15.0
+request_timeout_s = 3600.0
+
+[benchmarks.scheduler-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.scheduler-slice.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.scheduler-slice.metrics]
+output_throughput = "higher"
+
+[benchmarks.scheduler-slice.provenance]
+experiment = "E3 hot updates"
+protocol = "tools/cases/updates/protocol.md"
+
+[[benchmarks.scheduler-slice.changes]]
+name = "scheduler-01"
+at_s = 30.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-slice.changes]]
+name = "scheduler-02"
+after = "scheduler-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[benchmarks.scheduler-run]
+server = "base"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E3_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.scheduler-run.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 30.0
+settle_s = 15.0
+request_timeout_s = 3600.0
+
+[benchmarks.scheduler-run.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.scheduler-run.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.scheduler-run.metrics]
+output_throughput = "higher"
+
+[benchmarks.scheduler-run.provenance]
+experiment = "E3 hot updates"
+protocol = "tools/cases/updates/protocol.md"
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-01"
+at_s = 30.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-02"
+after = "scheduler-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-03"
+after = "scheduler-02"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-04"
+after = "scheduler-03"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-05"
+after = "scheduler-04"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-06"
+after = "scheduler-05"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-07"
+after = "scheduler-06"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-08"
+after = "scheduler-07"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-09"
+after = "scheduler-08"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-10"
+after = "scheduler-09"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-11"
+after = "scheduler-10"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-12"
+after = "scheduler-11"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-13"
+after = "scheduler-12"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-14"
+after = "scheduler-13"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-15"
+after = "scheduler-14"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-16"
+after = "scheduler-15"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-17"
+after = "scheduler-16"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-18"
+after = "scheduler-17"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-19"
+after = "scheduler-18"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[[benchmarks.scheduler-run.changes]]
+name = "scheduler-20"
+after = "scheduler-19"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "scheduler", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/schedule", "--back", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/base"]
+
+[benchmarks.kernel-slice]
+server = "base"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E3_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.kernel-slice.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 30.0
+settle_s = 15.0
+request_timeout_s = 3600.0
+
+[benchmarks.kernel-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.kernel-slice.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.kernel-slice.metrics]
+output_throughput = "higher"
+
+[benchmarks.kernel-slice.provenance]
+experiment = "E3 hot updates"
+protocol = "tools/cases/updates/protocol.md"
+
+[[benchmarks.kernel-slice.changes]]
+name = "kernel-01"
+at_s = 30.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-slice.changes]]
+name = "kernel-02"
+after = "kernel-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[benchmarks.kernel-run]
+server = "base"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E3_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.kernel-run.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 30.0
+settle_s = 15.0
+request_timeout_s = 3600.0
+
+[benchmarks.kernel-run.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.kernel-run.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.kernel-run.metrics]
+output_throughput = "higher"
+
+[benchmarks.kernel-run.provenance]
+experiment = "E3 hot updates"
+protocol = "tools/cases/updates/protocol.md"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-01"
+at_s = 30.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-02"
+after = "kernel-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-03"
+after = "kernel-02"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-04"
+after = "kernel-03"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-05"
+after = "kernel-04"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-06"
+after = "kernel-05"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-07"
+after = "kernel-06"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-08"
+after = "kernel-07"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-09"
+after = "kernel-08"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-10"
+after = "kernel-09"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-11"
+after = "kernel-10"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-12"
+after = "kernel-11"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-13"
+after = "kernel-12"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-14"
+after = "kernel-13"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-15"
+after = "kernel-14"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-16"
+after = "kernel-15"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-17"
+after = "kernel-16"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-18"
+after = "kernel-17"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-19"
+after = "kernel-18"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
+
+[[benchmarks.kernel-run.changes]]
+name = "kernel-20"
+after = "kernel-19"
+delay_s = 15.0
+command = ["python3", "tools/cases/updates/cycle.py", "--kind", "kernel", "--evoserve", "target/release/evoserve", "--hold-s", "10.0", "--to", "${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}/packages/kernel"]
+trial_configuration = "kernel"
