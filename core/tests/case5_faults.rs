@@ -19,7 +19,8 @@ use evoserve_core::device_storage::{
     DeviceStorage, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity, Refusal,
     TensorAccess,
 };
-use evoserve_core::handles::{Access, Handles};
+use evoserve_core::handles::{Access, Extent, Handles};
+use evoserve_core::ledger::Term;
 use evoserve_core::registry::{Binding, Registry};
 use evoserve_core::decision::{Candidates, Pick};
 use evoserve_core::fault::{GroupId, RequestId};
@@ -171,11 +172,17 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
 #[test]
 fn case5_handle_boundary_blocks_readonly_wrong_interface_alias_and_dangling() {
     let mut handles: Handles<&'static str> = Handles::new();
+    let mut lend = |interface, object, access, term| {
+        handles
+            .lend(interface, object, Extent::whole(), access, term)
+            .unwrap()
+    };
 
-    let weight = handles.adopt("Tensor", "w_qkv", Access::Read);
-    let past_kv = handles.lend("Tensor", "past_kv", Access::Read);
-    let present_kv = handles.lend("Tensor", "present_kv", Access::Write);
-    let queue = handles.lend("Queue", "sched_queue", Access::Read);
+    let weight = lend("Tensor", "w_qkv", Access::Read, Term::Mount);
+    let past_kv = lend("Tensor", "past_kv", Access::Read, Term::Call);
+    let present_kv = lend("Tensor", "present_kv", Access::Write, Term::Call);
+    let queue = lend("Queue", "sched_queue", Access::Read, Term::Call);
+    let rope = lend("Tensor", "rope_cos_sin", Access::Write, Term::Mount);
 
     // Writing a weight or past KV is refused at the handle boundary.
     assert_eq!(
@@ -203,29 +210,35 @@ fn case5_handle_boundary_blocks_readonly_wrong_interface_alias_and_dangling() {
         ),
         Err(Fault::Aliased(present_kv))
     );
-    // Derived views inherit read-only access and call-scoped lifetime.
-    let view = handles.derive(past_kv, "past_slice").unwrap();
+    // A view has no more access than its source and its call-scoped term.
+    assert_eq!(
+        handles.derive(past_kv, "past_slice", Extent::whole(), Access::Write),
+        Err(Fault::ReadOnly(past_kv))
+    );
+    let view = handles
+        .derive(past_kv, "past_slice", Extent::whole(), Access::Read)
+        .unwrap();
     assert_eq!(
         handles.check(view, "Tensor", Access::Write),
         Err(Fault::ReadOnly(view))
     );
     // Publishing an open-time buffer downgrades it to ReadOnly.
-    let rope = handles.adopt("Tensor", "rope_cos_sin", Access::Write);
     handles.downgrade(rope).unwrap();
     assert_eq!(
         handles.check(rope, "Tensor", Access::Write),
         Err(Fault::ReadOnly(rope))
     );
 
-    // Ending the call revokes all lent handles and derived views; adopted handles survive.
+    // Ending the call ends every handle lent for it and every view of one, each recognised as
+    // stale; the instance's own handles stay.
     handles.end_call();
     assert_eq!(
         handles.check(present_kv, "Tensor", Access::Write),
-        Err(Fault::NoHandle(present_kv))
+        Err(Fault::Stale(present_kv))
     );
     assert_eq!(
         handles.check(view, "Tensor", Access::Read),
-        Err(Fault::NoHandle(view))
+        Err(Fault::Stale(view))
     );
     assert_eq!(
         handles.check(weight, "Tensor", Access::Read),

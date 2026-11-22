@@ -1031,6 +1031,9 @@ impl Ledger {
     }
 
     /// Lends every item of an accepted loan as loan `next`, one at a time.
+    // Verified in a solver of its own: in the solver the module's other functions share, the
+    // loop's proof exceeds the resource limit.
+    #[verifier::spinoff_prover]
     fn lend_checked(
         &mut self,
         holder: Holder,
