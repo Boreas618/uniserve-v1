@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::RejectionSampleMethod;
 use super::values;
 use crate::request::StandbyStorage;
 
@@ -357,16 +358,26 @@ impl Default for PeakMemory {
 /// The options a kernel generation captures the engines' CUDA graphs for: the buckets
 /// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
 /// (`max_logprobs`), the drafts a verification holds at most
-/// (`speculative_config.num_draft_tokens`), and the deployment's and built-in packages, whose
-/// model, kernels and probes the graphs launch ([`EngineConfig::graph_options`]). A generation
-/// whose buckets, candidates or drafts differ from the serving one's captures every graph again,
-/// for the shapes they give the engines' runners ([`GraphOptions::reshapes`]); one whose packages
-/// alone differ keeps the shapes and captures again the graphs whose launches its model changes.
+/// (`speculative_config.num_draft_tokens`) and the rule by which it accepts them
+/// (`rejection_sample_method`, `synthetic_acceptance_length`), which the model reads when it
+/// opens, and the deployment's and built-in packages, whose model, kernels and probes the graphs
+/// launch ([`EngineConfig::graph_options`]). A generation whose buckets, candidates, drafts or
+/// acceptance rule differ from the serving one's opens its model and captures every graph again
+/// ([`GraphOptions::reshapes`]); one whose packages alone differ keeps the shapes and captures
+/// again the graphs whose launches its model changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphOptions {
     pub cuda_graph: CudaGraphConfig,
     pub max_logprobs: u32,
     pub num_draft_tokens: u32,
+    /// How a verification accepts its drafts (`speculative_config.rejection_sample_method`),
+    /// which the model reads when it opens.
+    #[serde(default)]
+    pub rejection_sample_method: RejectionSampleMethod,
+    /// The mean tokens a verification commits under the synthetic method
+    /// (`speculative_config.synthetic_acceptance_length`), read with the method.
+    #[serde(default)]
+    pub synthetic_acceptance_length: Option<f32>,
     /// The deployment's root package the model computes with ([`EngineConfig::package`]):
     /// another source builds another module, which computes another forward and whose probes
     /// may attach to other kernels, so every graph is captured again.
@@ -379,11 +390,15 @@ pub struct GraphOptions {
 
 impl GraphOptions {
     /// Whether these options shape a runner otherwise than `serving`: other buckets, candidates
-    /// or drafts. Options that differ in their packages alone keep every runner's shape.
+    /// or drafts, or another acceptance rule, which the model holds from its open and every
+    /// verification's graph launches with, so each is captured again. Options that differ in
+    /// their packages alone keep every runner's shape.
     pub fn reshapes(&self, serving: &Self) -> bool {
         self.cuda_graph != serving.cuda_graph
             || self.max_logprobs != serving.max_logprobs
             || self.num_draft_tokens != serving.num_draft_tokens
+            || self.rejection_sample_method != serving.rejection_sample_method
+            || self.synthetic_acceptance_length != serving.synthetic_acceptance_length
     }
 }
 
@@ -425,6 +440,11 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
             prefill_stated,
             max_logprobs: options.max_logprobs,
             num_draft_tokens: options.num_draft_tokens,
+            rejection_sample_method: match options.rejection_sample_method {
+                RejectionSampleMethod::Standard => 0,
+                RejectionSampleMethod::Synthetic => 1,
+            },
+            synthetic_acceptance_length: options.synthetic_acceptance_length,
             package: options
                 .package
                 .as_ref()
@@ -451,7 +471,8 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
 impl TryFrom<crate::common::GraphOptions> for GraphOptions {
     type Error = String;
 
-    /// The options a `Prepare` or `MeasureRoom` states; a bucket size of zero is refused.
+    /// The options a `Prepare` or `MeasureRoom` states; a bucket size of zero, and a rejection
+    /// sample method the wire does not number, are refused.
     fn try_from(wire: crate::common::GraphOptions) -> Result<Self, String> {
         Ok(Self {
             cuda_graph: CudaGraphConfig {
@@ -468,6 +489,12 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
             },
             max_logprobs: wire.max_logprobs,
             num_draft_tokens: wire.num_draft_tokens,
+            rejection_sample_method: match wire.rejection_sample_method {
+                0 => RejectionSampleMethod::Standard,
+                1 => RejectionSampleMethod::Synthetic,
+                other => return Err(format!("a rejection sample method numbered {other}")),
+            },
+            synthetic_acceptance_length: wire.synthetic_acceptance_length,
             package: wire.package.map(|directory| Package {
                 directory,
                 digest: wire.package_digest,

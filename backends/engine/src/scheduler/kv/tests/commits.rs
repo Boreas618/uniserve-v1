@@ -932,7 +932,6 @@ fn the_kv_decisions_alone_pin_the_hit_and_allocate_the_first_chunk() {
         host_tier: true,
         copy_budget: 0,
         state_blocks: 1,
-        synthetic_conditional_rates: Vec::new(),
     };
     let step = Step {
         groups: &groups,

@@ -1072,7 +1072,6 @@ fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
             host_tier: true,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             state_blocks: 1,
-            synthetic_conditional_rates: Vec::new(),
         }
     );
 
@@ -1097,15 +1096,13 @@ fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
             host_tier: true,
             copy_budget: proto::config::DEFAULT_COPY_BUDGET,
             state_blocks: 1,
-            synthetic_conditional_rates: Vec::new(),
         }
     );
 }
 
 /// The step values a scheduler keeps beside the budget follow the snapshot from the next step
 /// on: a group's queue depth and the call window it bounds, the statistics' report period, and
-/// the copy budget, the synthetic acceptance rates and the cache switches the step's batches and
-/// blocks are given.
+/// the copy budget and the cache switches the step's batches and blocks are given.
 #[test]
 fn a_step_takes_the_groups_depths_and_the_switches_of_its_snapshot() {
     let groups = configs().into_iter().map(|config| (config, capacity()));
@@ -1122,7 +1119,6 @@ fn a_step_takes_the_groups_depths_and_the_switches_of_its_snapshot() {
             .insert(named.clone(), NonZeroUsize::new(5).unwrap());
         tuning.report_period = std::time::Duration::from_millis(250);
         tuning.copy_budget = 4096;
-        tuning.synthetic_conditional_rates = vec![1.0, 1.0, 0.25];
         tuning.prefix_caching = false;
         tuning.host_tier = false;
     });
@@ -1137,7 +1133,6 @@ fn a_step_takes_the_groups_depths_and_the_switches_of_its_snapshot() {
     );
     let budget = &bench.scheduler.budget;
     assert_eq!(budget.copy_budget, 4096);
-    assert_eq!(budget.synthetic_conditional_rates, [1.0, 1.0, 0.25]);
     assert!(!budget.prefix_caching && !budget.host_tier);
 }
 
@@ -1363,7 +1358,6 @@ pub(crate) fn tuned() -> Arc<ArcSwap<Tuning>> {
         lease: proto::config::DEFAULT_LEASE,
         boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
         state_interval: proto::config::DEFAULT_STATE_INTERVAL,
-        synthetic_conditional_rates: Vec::new(),
     }))
 }
 

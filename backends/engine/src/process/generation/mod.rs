@@ -36,11 +36,12 @@
 //! `ops::fingerprint`) are captured again beside the serving graphs; every other bucket keeps
 //! its graph, and the generation compares only the functions whose launches changed.
 //!
-//! A generation of other graph options (the buckets, the candidates, the drafts) shapes the
-//! runners otherwise, and so does one of other modules whose forwards outgrow a runner's region
-//! or its input slots, or of a video pipeline's modules: [`kernels`] measures every runner's shape under them (`Worker::measure`,
-//! every worker at once), compiles and loads the modules their buckets launch beside the serving
-//! ones, makes the room their graphs and storage take beside what serves, maps a region for a
+//! A generation of other graph options (the buckets, the candidates, the drafts, the acceptance
+//! rule its model opens with) shapes the runners otherwise, and so does one of other modules
+//! whose forwards outgrow a runner's region or its input slots, or of a video pipeline's modules:
+//! [`kernels`] measures every runner's shape under them (`Worker::measure`, every worker at once),
+//! compiles and loads the modules their buckets launch beside the serving ones, makes the room
+//! their graphs and storage take beside what serves, maps a region for a
 //! shape whose peak the runner's region does not hold, and has every worker prepare the shapes,
 //! whose every bucket its capture thread captures. Such a generation switches whole, at the
 //! boundary its schedule switches at, with every scheduler's limits ([`Message::SetGraphs`]); a
@@ -89,8 +90,9 @@ pub(crate) struct Options {
     pub(crate) stated: proto::config::GraphOptions,
     pub(crate) runners: GraphOptions,
     /// Whether the options shape the runners otherwise than the serving ones: other buckets
-    /// (`cuda_graph`), candidates (`max_logprobs`) or drafts (`num_draft_tokens`). Options that
-    /// differ only in their modules keep every runner's shape.
+    /// (`cuda_graph`), candidates (`max_logprobs`), drafts (`num_draft_tokens`) or acceptance
+    /// rule (`rejection_sample_method`, `synthetic_acceptance_length`), which the model reads
+    /// when it opens. Options that differ only in their modules keep every runner's shape.
     pub(crate) reshapes: bool,
     /// Whether CUPTI samples the graphs' program counters otherwise than for the serving ones,
     /// so every bucket of every runner is captured again.

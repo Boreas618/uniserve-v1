@@ -402,9 +402,8 @@ impl Scheduler {
     }
 
     /// Completes a batch the step formed: stamps the generation it is assembled for and the step
-    /// values its ranks read (the copy budget, and a token batch's synthetic acceptance rates),
-    /// orders its new slots, states the shape that selects its bucket, and checks it
-    /// ([`Batch::check`]).
+    /// value its ranks read (the copy budget), orders its new slots, states the shape that selects
+    /// its bucket, and checks it ([`Batch::check`]).
     /// The batch's number is the one it was formed with.
     ///
     /// The shape's rows and tokens are the batch's own. A prefill or refill batch is served by
@@ -426,14 +425,6 @@ impl Scheduler {
         batch.new_slots.sort_unstable_by_key(|new| new.slot);
         if let Some(shape) = self.shape(batch) {
             batch.shape = shape;
-        }
-        if !batch.shape.is_media() {
-            // A token batch carries the acceptance rule of its revision to every rank, which its
-            // verifications read; a media batch states no token columns.
-            batch
-                .columns
-                .synthetic_conditional_rates
-                .clone_from(&self.budget.synthetic_conditional_rates);
         }
         batch.check()
     }

@@ -30,7 +30,7 @@ use crate::scheduler::{Ceilings, ceilings};
 
 /// The options the runners of a deployment of `config` take under `options`, a generation's
 /// graph options: the buckets of their sizes within the deployment's bounds, laid out for the
-/// generation's drafts, their candidates and their drafts.
+/// generation's drafts, their candidates, their drafts and the acceptance rule of their model.
 ///
 /// # Errors
 ///
@@ -49,6 +49,10 @@ pub(crate) fn runner_options(
         )?,
         candidates: options.max_logprobs,
         drafts: options.num_draft_tokens,
+        rejection_sampling: (
+            options.rejection_sample_method,
+            options.synthetic_acceptance_length,
+        ),
         package: options.package.clone(),
         builtins: options.builtins.clone(),
     })

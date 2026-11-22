@@ -1212,11 +1212,6 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 let (width, fill): (u32, u32) = evoserve::abi::decode(input)?;
                 ok_reply(&host.token_history(handles, width, fill))
             }
-            12 => ok_reply(&lend_meta(
-                handles,
-                MetaTensor::contiguous(vec![host.drafts.max(1) as usize], DType::F32),
-                Access::Read,
-            )),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }

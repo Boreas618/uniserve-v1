@@ -46,7 +46,6 @@
 //! | [`Column::Adjustments`] | U32 `[L, 2]` | each logits row's bias flag and ban mask index | `0`, [`NO_SLOT`] |
 //! | [`Column::Sampled`] | U32 `[R, 3]` | each row's first logits row, its logits rows and its flags (bit 0: its committed tokens count toward its penalties), as the commit reads them | zeros |
 //! | [`Column::LiveTokens`] | U32 `[1]` | the tokens the batch lays out | |
-//! | [`Column::AcceptRates`] | F32 `[W − 1]` | the conditional rate at which a proposed token at each depth stands under synthetic rejection sampling; `-1` under the standard method | |
 //! | [`Column::NextContext`] | U32 `[R, w]` | where the `w` token ids its slot's next row continues from lie in the id history | the row's own context |
 //! | [`Column::StateBlocks`] | U32 `[R]` | each state row's live block, its first unit (`nn::TokenBatch::state_blocks`) | [`NO_SLOT`] |
 //! | [`Column::TokenBlocks`] | U32 `[T]` | in a bucket of a stride above one, the block that keeps the state after each token (`nn::TokenBatch::token_blocks`) | [`NO_SLOT`] |
@@ -169,7 +168,6 @@ pub(crate) enum Column {
     Adjustments,
     Sampled,
     LiveTokens,
-    AcceptRates,
     NextContext,
     StateBlocks,
     TokenBlocks,
@@ -190,7 +188,7 @@ impl Column {
     pub(crate) const fn dtype(self) -> DType {
         match self {
             Self::Positions => DType::I32,
-            Self::Parameters | Self::AcceptRates => DType::F32,
+            Self::Parameters => DType::F32,
             _ => DType::U32,
         }
     }
@@ -201,13 +199,11 @@ impl Column {
     }
 
     /// The elements of the column in a layout of `rows` rows, `logits` logits rows and `tokens`
-    /// tokens, for slots whose next step holds at most `width` tokens, a model that reads
-    /// `history` ids before each token, and state blocks whose fields span at most `frames`
-    /// frames.
+    /// tokens, for a model that reads `history` ids before each token and state blocks whose
+    /// fields span at most `frames` frames.
     const fn elements(
         self,
         (rows, logits, tokens): (usize, usize, usize),
-        width: usize,
         (history, frames): (usize, usize),
     ) -> usize {
         match self {
@@ -223,7 +219,6 @@ impl Column {
             Self::Sampled => rows * SAMPLED_FIELDS,
             Self::NextContext => rows * history,
             Self::LiveTokens => 1,
-            Self::AcceptRates => width.saturating_sub(1),
             Self::LiveFrames | Self::AdvancedFrames => rows * frames,
             Self::Progress => rows * PROGRESS_FIELDS,
             Self::Seeds => rows * 2,
@@ -275,7 +270,7 @@ impl Layout {
         for (offset, column) in offsets.iter_mut().zip(Column::iter()) {
             *offset = bytes;
 
-            let elements = column.elements((rows, logits, tokens), width, (history, frames)) as u64;
+            let elements = column.elements((rows, logits, tokens), (history, frames)) as u64;
             bytes += (elements * column.element()).next_multiple_of(ALIGNMENT);
         }
 
@@ -363,7 +358,6 @@ impl Layout {
     const fn capacity(&self, column: Column) -> usize {
         let elements = column.elements(
             (self.rows, self.logits, self.tokens),
-            self.width,
             (self.history, self.frames),
         );
         elements * column.element() as usize
@@ -1001,11 +995,6 @@ pub(crate) fn fill(
         columns::write_adjustments(&biased, &banned, vocabulary, adjustments)?
     };
 
-    // The acceptance rule of a step whose rows hold proposed tokens.
-    if stride > 1 {
-        write_acceptance(layout, columns, stride - 1, block)?;
-    }
-
     // ---- What a row's slot continues from: its token ids ----
 
     let history_width = layout.history();
@@ -1457,41 +1446,6 @@ pub(crate) fn scratch_column(
     Ok(mapping)
 }
 
-/// The rate [`Column::AcceptRates`] holds at every depth under the standard method: a negative
-/// first rate selects token-equality acceptance (`evoserve::progress::Accept`).
-const STANDARD_RATE: f32 = -1.0;
-
-/// Writes the acceptance rule of the batch `columns` into [`Column::AcceptRates`], one rate for
-/// each of the `depths` tokens a row holds after its first: the batch's synthetic rates, zero
-/// past those it states, or the standard method's.
-///
-/// # Errors
-///
-/// [`Error::Invalid`] for a synthetic rate outside `[0, 1]`.
-fn write_acceptance(
-    layout: &Layout,
-    columns: &Columns,
-    depths: usize,
-    block: &mut [u8],
-) -> Result<()> {
-    let stated = &columns.synthetic_conditional_rates;
-    let rates = layout.slice_mut::<f32>(block, Column::AcceptRates, depths)?;
-    if stated.is_empty() {
-        rates.fill(STANDARD_RATE);
-        return Ok(());
-    }
-    if let Some(rate) = stated.iter().find(|rate| !(0.0..=1.0).contains(*rate)) {
-        return Err(Error::Invalid(format!(
-            "a synthetic acceptance rate {rate} outside [0, 1]: {stated:?}"
-        )));
-    }
-    for (depth, rate) in rates.iter_mut().enumerate() {
-        *rate = stated.get(depth).copied().unwrap_or(0.0);
-    }
-
-    Ok(())
-}
-
 /// The frames of `view`, a field's view of the pool, that one state of `field` spans.
 pub(crate) fn field_frames(view: &Tensor, field: &crate::memory::context::StateField) -> usize {
     let elements: usize = field.dims.iter().product();
@@ -1780,26 +1734,6 @@ mod tests {
                 [42, 42, 42, 42, NOT_STAGED]
             );
         }
-    }
-
-    #[test]
-    fn the_rates_column_states_the_method_and_the_depths_a_row_holds() {
-        let bucket = Bucket::strided("chain", 2, 4, false);
-        let layout = Layout::of([&bucket], (0, 0)).unwrap();
-        let rates = |stated: &[f32]| -> Result<Vec<f32>> {
-            let mut columns = progress(&[4, 4]);
-            columns.synthetic_conditional_rates = stated.to_vec();
-            let mut block = vec![0; layout.bytes() as usize];
-            fill(&layout, 16, 128, &columns, &bucket, &[], None, &mut block)?;
-            Ok(layout
-                .slice_mut::<f32>(&mut block, Column::AcceptRates, 3)
-                .unwrap()
-                .to_vec())
-        };
-
-        assert_eq!(rates(&[]).unwrap(), [STANDARD_RATE; 3]);
-        assert_eq!(rates(&[1.0, 0.5]).unwrap(), [1.0, 0.5, 0.0]);
-        assert!(rates(&[1.5]).is_err());
     }
 
     /// A refused call's rows run on no request slot and write no cache position: the device

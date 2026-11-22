@@ -282,10 +282,6 @@ pub(crate) struct Budget {
     /// live block, and in a deployment that speculates a block per token a verification
     /// evaluates (`crate::batch::cache::state_blocks`).
     pub(crate) state_blocks: u32,
-    /// The conditional acceptance rate of each draft offset under synthetic rejection sampling;
-    /// empty under the standard method. The step's token batches carry them to every rank
-    /// ([`crate::batch::Columns::synthetic_conditional_rates`]).
-    pub(crate) synthetic_conditional_rates: Vec<f32>,
 }
 
 impl Budget {
@@ -323,7 +319,6 @@ impl Budget {
             state_blocks: crate::batch::cache::state_blocks(
                 u32::try_from(config.draft_tokens).unwrap_or(u32::MAX),
             ),
-            synthetic_conditional_rates: tuning.synthetic_conditional_rates.clone(),
         }
     }
 }

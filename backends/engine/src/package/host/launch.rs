@@ -431,16 +431,6 @@ impl TensorHost {
         Ok(lend_slot(handles, Slot::Bound(history), Access::Read))
     }
 
-    /// The step's conditional acceptance rates, lent read-only (`-1` for standard rejection).
-    fn accept_rates(&mut self, handles: &mut Handles<ObjectEntry>) -> Result<u32, String> {
-        let rates = self
-            .step()?
-            .accept_rates
-            .clone()
-            .ok_or_else(|| "the step lends no acceptance rates".to_owned())?;
-        Ok(lend_slot(handles, Slot::Bound(rates), Access::Read))
-    }
-
     /// The expert load counters of routed block `block` the forward's context lends, writable;
     /// 0 where it counts none.
     fn expert_load(&mut self, handles: &mut Handles<ObjectEntry>, block: &str) -> u32 {
@@ -1943,7 +1933,6 @@ impl InterfaceBackend for DeviceBackend {
             }
             10 => ok_reply(&host.sampling(handles)),
             11 => reply(host.token_history(handles)),
-            12 => reply(host.accept_rates(handles)),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }

@@ -205,13 +205,17 @@ impl ModelRunner {
             .map_or(self.launch.engine, |world| world.scheduler)
     }
 
-    /// This rank's model runner pointed at `target`'s checkpoint, drafts, deployment module and
-    /// built-in packages.
+    /// This rank's model runner pointed at `target`'s checkpoint, drafts, acceptance rule,
+    /// deployment module and built-in packages: the configuration the model it opens reads.
     pub(super) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {
         let mut model_runner = self.clone();
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
         config.speculative.num_draft_tokens = target.drafts;
+        (
+            config.speculative.rejection_sample_method,
+            config.speculative.synthetic_acceptance_length,
+        ) = target.rejection_sampling;
         config.package.clone_from(&target.package);
         config.builtins.clone_from(&target.builtins);
         Ok(model_runner)

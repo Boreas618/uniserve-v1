@@ -91,7 +91,7 @@ pub mod handoff {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, CHOICES);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, REJECTION_SAMPLING);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -105,6 +105,14 @@ pub const IMAGE: u32 = 16;
 /// several prompts or samples. An engine whose connection agreed on an earlier version computes
 /// one choice per response.
 pub const CHOICES: u32 = 17;
+
+/// The version of the engine interface in which a speculating deployment's rejection sampling
+/// (vLLM's `rejection_sample_method` and `synthetic_acceptance_length`) is a graph option
+/// (`common::GraphOptions::rejection_sample_method`, `synthetic_acceptance_length`) that a rank's
+/// model reads when it opens, so a change of it is a kernel generation, and `Tune` carries no
+/// acceptance rates (its field 29 reserved). An engine whose connection agreed on an earlier
+/// version reads the rates from every `Tune` and ignores the graph options' method.
+pub const REJECTION_SAMPLING: u32 = 18;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

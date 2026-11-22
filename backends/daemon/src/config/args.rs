@@ -457,11 +457,11 @@ mod tests {
     }
 
     /// Moving a speculating deployment between the standard and the synthetic rejection sampling
-    /// methods takes effect at the next step, the engines' step values carrying the synthetic
-    /// length's conditional rates (vLLM's `[1, 1, 0.25]` for 3.25 over three drafts) and none
-    /// under the standard method; a length the synthetic method does not state is refused.
+    /// methods is a kernel generation: the model reads its acceptance rates when it opens, so
+    /// the generation's graph options carry the method and the synthetic length to the model
+    /// the engines open for it; a length the synthetic method does not state is refused.
     #[test]
-    fn the_rejection_sampling_method_takes_effect_at_the_next_step() {
+    fn the_rejection_sampling_method_takes_effect_by_a_generation() {
         let speculating = |options: &str| {
             package(&format!(
                 "[speculative_config]\nnum_draft_tokens = 3\n{options}"
@@ -477,17 +477,21 @@ mod tests {
             let changes = proto::reload::changes(Some(from), to);
             assert_eq!(
                 proto::reload::Effects::of(&changes).heaviest(),
-                Some(proto::reload::Effect::Step)
+                Some(proto::reload::Effect::Generation)
             );
         }
-        assert!(
-            proto::config::Tuning::of(&engine, 1)
-                .synthetic_conditional_rates
-                .is_empty()
+        let (served, target) = (engine.graph_options(), switched.graph_options());
+        assert!(target.reshapes(&served));
+        assert_eq!(
+            served.rejection_sample_method,
+            proto::config::RejectionSampleMethod::Standard
         );
         assert_eq!(
-            proto::config::Tuning::of(&switched, 2).synthetic_conditional_rates,
-            [1.0, 1.0, 0.25]
+            (
+                target.rejection_sample_method,
+                target.synthetic_acceptance_length
+            ),
+            (proto::config::RejectionSampleMethod::Synthetic, Some(3.25))
         );
 
         let unstated = lowered(&speculating("rejection_sample_method = \"synthetic\"\n"));

@@ -452,11 +452,9 @@ message Tune {
   optional uint32 state_interval = 27;
   // Relative tolerance for generation shadow comparison (`worker_config.compare_tolerance`).
   optional float compare_tolerance = 28;
-  // The conditional acceptance rate of each draft offset under synthetic rejection sampling
-  // (`speculative_config.rejection_sample_method = "synthetic"` and its
-  // `synthetic_acceptance_length`); none under the standard method, as from a sender that
-  // states no field.
-  repeated float synthetic_conditional_rates = 29;
+  // The acceptance rule is read by the model when it opens (`GraphOptions`), not per step.
+  reserved 29;
+  reserved "synthetic_conditional_rates";
 }
 
 // Replace the serving generation's packages, the built-in packages and the deployment's, with

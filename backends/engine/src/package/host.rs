@@ -1708,7 +1708,6 @@ mod tests {
             token_blocks: None,
             parents: None,
             draws: None,
-            accept_rates: None,
             following: None,
         };
         let blocks = crate::memory::pool::Blocks {

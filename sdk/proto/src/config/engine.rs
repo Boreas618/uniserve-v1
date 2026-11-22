@@ -627,12 +627,13 @@ impl EngineConfig {
     }
 
     /// Takes from `target` the values a kernel generation moves the serving engines to (the graph
-    /// options: the buckets, `max_logprobs`, `speculative_config.num_draft_tokens`, `package` and
-    /// `builtins`): what a relaunch and a standby start from once the generation committed.
+    /// options: the buckets, `max_logprobs`, `speculative_config`'s drafts and acceptance rule,
+    /// `package` and `builtins`): what a relaunch and a standby start from once the generation
+    /// committed.
     pub fn take_generation(&mut self, target: &EngineConfig) {
         self.cuda_graph.clone_from(&target.cuda_graph);
         self.max_logprobs = target.max_logprobs;
-        self.speculative.num_draft_tokens = target.speculative.num_draft_tokens;
+        self.speculative.clone_from(&target.speculative);
         self.package.clone_from(&target.package);
         self.builtins.clone_from(&target.builtins);
     }
@@ -644,6 +645,8 @@ impl EngineConfig {
             cuda_graph: self.cuda_graph.clone(),
             max_logprobs: self.max_logprobs,
             num_draft_tokens: self.speculative.num_draft_tokens,
+            rejection_sample_method: self.speculative.rejection_sample_method,
+            synthetic_acceptance_length: self.speculative.synthetic_acceptance_length,
             package: self.package.clone(),
             builtins: self.builtins.clone(),
         }
@@ -949,7 +952,7 @@ impl EngineArgs {
 /// An engine keeps the current values in one snapshot its schedulers share; each step takes the
 /// snapshot once when it begins and uses it for the whole step, and every batch it assembles
 /// names the snapshot's revision and carries the values its ranks read with it (the copy
-/// budget, the synthetic acceptance rates), so all ranks of a batch read one configuration. A change of them replaces the
+/// budget), so all ranks of a batch read one configuration. A change of them replaces the
 /// snapshot (the engine command `Tune`), which the scheduler node relays to every peer, and
 /// takes effect at each scheduler's next step and each process's next turn of its control
 /// loop, without a new policy instance or a new process.
@@ -1010,12 +1013,6 @@ pub struct Tuning {
     pub boundary_interval: NonZeroU32,
     /// Recurrent-state checkpoint stride (`kv_cache_config.state_interval`).
     pub state_interval: NonZeroU32,
-    /// The conditional acceptance rate of each draft offset under synthetic rejection sampling
-    /// (`speculative_config.rejection_sample_method` and `synthetic_acceptance_length`, resolved
-    /// by [`SpeculativeConfig::synthetic_conditional_rates`]); empty under the standard method.
-    /// Every verification batch carries them to its ranks, whose acceptance reads them from a
-    /// device column, so a change switches the rule without capturing a graph.
-    pub synthetic_conditional_rates: Vec<f32>,
 }
 
 impl Tuning {
@@ -1051,7 +1048,6 @@ impl Tuning {
             lease: config.kv_cache.lease,
             boundary_interval: config.kv_cache.boundary_interval,
             state_interval: config.kv_cache.state_interval,
-            synthetic_conditional_rates: config.speculative.synthetic_conditional_rates(),
         }
     }
 
@@ -1091,7 +1087,6 @@ impl Tuning {
             boundary_interval: Some(self.boundary_interval.get()),
             state_interval: Some(self.state_interval.get()),
             compare_tolerance: Some(self.compare_tolerance),
-            synthetic_conditional_rates: self.synthetic_conditional_rates.clone(),
         }
     }
 
@@ -1157,7 +1152,6 @@ impl Tuning {
                 .map_or(DEFAULT_LEASE, Duration::from_millis),
             boundary_interval,
             state_interval,
-            synthetic_conditional_rates: command.synthetic_conditional_rates.clone(),
         })
     }
 }
@@ -1298,6 +1292,9 @@ mod tests {
         let mut target = serving.clone();
         target.max_logprobs = 16;
         target.speculative.num_draft_tokens = 3;
+        target.speculative.rejection_sample_method =
+            crate::config::RejectionSampleMethod::Synthetic;
+        target.speculative.synthetic_acceptance_length = Some(3.25);
         target.builtins.directory = "/tmp/new-builtins".to_owned();
         target.builtins.digest = "deadbeef".to_owned();
         target.package = Some(Package {
