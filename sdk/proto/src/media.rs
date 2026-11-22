@@ -12,7 +12,9 @@
 //! request's generated artifact travels from the engine to the daemon beside its event.
 
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use service::Mapping;
 
 /// The bytes of one generated artifact, immutable once published.
 ///
@@ -103,17 +105,10 @@ impl MediaReceiver {
 /// the descriptor.
 #[derive(Debug)]
 pub struct MappedMedia {
-    address: *mut libc::c_void,
-    bytes: usize,
+    /// The mapping of the file's first bytes, unmapped before the descriptor closes.
+    mapping: Mapping,
     descriptor: OwnedFd,
 }
-
-// SAFETY: the pointer refers to a `PROT_READ` mapping of a file sealed against writes and size
-// changes (`MappedMedia::map` refuses another), which stays mapped until this value drops, so
-// moving it across threads cannot race.
-unsafe impl Send for MappedMedia {}
-// SAFETY: as for Send above; shared references only read the immutable mapping.
-unsafe impl Sync for MappedMedia {}
 
 impl MappedMedia {
     /// Copies `bytes` into a new anonymous memory file, seals it and maps it: a medium this
@@ -163,24 +158,9 @@ impl MappedMedia {
             ));
         }
 
-        // SAFETY: the descriptor names a readable file of at least `bytes` bytes; the mapping is
-        // read-only and private to this value.
-        let address = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                bytes,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                descriptor.as_raw_fd(),
-                0,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        let mapping = Mapping::sealed(&descriptor, bytes)?;
         Ok(Self {
-            address,
-            bytes,
+            mapping,
             descriptor,
         })
     }
@@ -188,21 +168,14 @@ impl MappedMedia {
 
 /// The length of the file `descriptor` names.
 fn file_length(descriptor: &OwnedFd) -> io::Result<u64> {
-    // SAFETY: an all-zero `stat` is a valid value for the call to fill.
-    let mut status: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is open and `status` a valid out-pointer.
-    if unsafe { libc::fstat(descriptor.as_raw_fd(), &mut status) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let status = rustix::fs::fstat(descriptor)?;
     u64::try_from(status.st_size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a file of negative length"))
 }
 
 impl ArtifactMedia for MappedMedia {
     fn bytes(&self) -> &[u8] {
-        // SAFETY: the mapping covers `bytes` readable bytes until drop, and its file is sealed
-        // against writes.
-        unsafe { std::slice::from_raw_parts(self.address.cast::<u8>(), self.bytes) }
+        &self.mapping
     }
 
     fn descriptor(&self) -> Option<BorrowedFd<'_>> {
@@ -218,16 +191,6 @@ impl PartialEq for MappedMedia {
 }
 
 impl Eq for MappedMedia {}
-
-impl Drop for MappedMedia {
-    fn drop(&mut self) {
-        // SAFETY: the address and length are this value's own mapping, which nothing borrows
-        // past its lifetime.
-        unsafe {
-            libc::munmap(self.address, self.bytes);
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

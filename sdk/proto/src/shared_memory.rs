@@ -4,12 +4,16 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsFd;
+
+use rustix::fs::{FallocateFlags, MemfdFlags, SealFlags};
 
 /// The seals of a file whose contents are final: no write, no growth, no shrinking, and no seal
 /// removed or added after them.
-const FINAL_SEALS: libc::c_int =
-    libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+const FINAL_SEALS: SealFlags = SealFlags::WRITE
+    .union(SealFlags::GROW)
+    .union(SealFlags::SHRINK)
+    .union(SealFlags::SEAL);
 
 /// Allocates `size` bytes of physically reserved anonymous shared memory (`memfd_create`) and
 /// returns its writable descriptor.
@@ -29,23 +33,20 @@ pub fn anonymous(size: usize) -> io::Result<File> {
             "shared memory must not be empty",
         ));
     }
-    let length = libc::off_t::try_from(size)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shared memory is too large"))?;
-
-    // SAFETY: the label is a NUL-terminated literal; a successful call returns an owned
-    // descriptor.
-    let descriptor = unsafe {
-        libc::memfd_create(
-            c"evoserve-media".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
+    // A file's length is a signed offset (`off_t`).
+    if i64::try_from(size).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shared memory is too large",
+        ));
     }
-    // SAFETY: memfd_create returned one new descriptor that nothing else owns.
-    let file = unsafe { File::from_raw_fd(descriptor) };
-    reserve(&file, length)?;
+
+    let descriptor = rustix::fs::memfd_create(
+        c"evoserve-media",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    let file = File::from(descriptor);
+    reserve(&file, size as u64)?;
     Ok(file)
 }
 
@@ -56,10 +57,7 @@ pub fn anonymous(size: usize) -> io::Result<File> {
 ///
 /// When the kernel refuses a seal: the file admits none, or a writable mapping of it exists.
 pub fn seal(file: &File) -> io::Result<()> {
-    // SAFETY: fcntl takes the file's open descriptor and integers only.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, FINAL_SEALS) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    rustix::fs::fcntl_add_seals(file, FINAL_SEALS)?;
     Ok(())
 }
 
@@ -69,24 +67,15 @@ pub fn seal(file: &File) -> io::Result<()> {
 /// # Errors
 ///
 /// When the kernel cannot read the file's seals.
-pub fn sealed(descriptor: &impl AsRawFd) -> io::Result<bool> {
-    // SAFETY: fcntl takes an open descriptor and integers only.
-    let seals = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GET_SEALS) };
-    if seals < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
-    Ok(seals & required == required)
+pub fn sealed(descriptor: &impl AsFd) -> io::Result<bool> {
+    let seals = rustix::fs::fcntl_get_seals(descriptor)?;
+    Ok(seals.contains(SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK))
 }
 
 /// Reserves `length` bytes of pages for `file` before anyone maps it writable: a sparse
-/// allocation can otherwise raise SIGBUS during a later mapped write.
-fn reserve(file: &File, length: libc::off_t) -> io::Result<()> {
-    // posix_fallocate returns its error number directly, without errno.
-    // SAFETY: `file` keeps the descriptor open for the call, which takes no pointers.
-    let error = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, length) };
-    if error != 0 {
-        return Err(io::Error::from_raw_os_error(error));
-    }
+/// allocation can otherwise raise SIGBUS during a later mapped write. A memory file supports
+/// `fallocate` itself, which is what `posix_fallocate` calls for it.
+fn reserve(file: &File, length: u64) -> io::Result<()> {
+    rustix::fs::fallocate(file, FallocateFlags::empty(), 0, length)?;
     Ok(())
 }
