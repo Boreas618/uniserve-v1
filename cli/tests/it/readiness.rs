@@ -11,7 +11,8 @@ use rustix::pipe::PipeFlags;
 use rustix::process::{Pid, Signal};
 use service::{Endpoint, Readiness, ReadyReader, State};
 
-/// How long a server of this test takes to bind and serve: no model, no device.
+/// How long a server of this test takes to bind and serve: it loads no model and touches no
+/// device.
 const START: Duration = Duration::from_secs(60);
 
 /// A pipe whose ends are close-on-exec.
@@ -74,6 +75,36 @@ fn bound_port(endpoint: Option<&Endpoint>) -> u16 {
     endpoint.and_then(Endpoint::port).expect("a TCP endpoint")
 }
 
+/// The options of a deployment that stays coming up for as long as a test reads its daemon, on
+/// this host with no device visible and with no network, and the join port its leader binds.
+///
+/// Its model is the Qwen3-MoE fixture, a checkpoint directory of the repository, so nothing of it
+/// is resolved on the Hugging Face Hub. A deployment of this host alone would start its engine at
+/// once, which the daemon refuses on a host with no device, ending with that error; this one also
+/// names a second host that no node finds itself by, so its leader awaits that host's daemon for
+/// as long as the join timeout lasts (`daemon::JOIN_TIMEOUT`) and starts no engine meanwhile. A
+/// deployment of several nodes names a fixed join port, which the other nodes dial: one no
+/// listener of this host holds now, which the kernel picks.
+fn awaiting_options() -> (String, u16) {
+    let host = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    let join = std::net::TcpListener::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let model = testkit::fixtures::qwen3_moe_bf16();
+    let model = model.to_str().expect("a UTF-8 fixture path");
+
+    let options = format!(
+        "model = {model:?}\nhosts = [\"{host}\", \"member.invalid\"]\n\
+         [admin_config]\nport = 0\njoin = {join}\n"
+    );
+    (options, join)
+}
+
 /// A daemon whose package asks for port 0 binds its client listener and its admin sockets, in
 /// an instance directory of its own inside the runtime directory, before its deployment starts,
 /// and states them in its readiness record. Its admin socket responds to a query of its observation
@@ -81,10 +112,8 @@ fn bound_port(endpoint: Option<&Endpoint>) -> u16 {
 #[test]
 fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     let runtime = tempfile::tempdir().unwrap();
-    let package = package(
-        runtime.path(),
-        "model = \"org/model\"\n[admin_config]\nport = 0\n",
-    );
+    let (options, _) = awaiting_options();
+    let package = package(runtime.path(), &options);
     let (mut daemon, mut ready) = spawn_ready(
         runtime.path(),
         &["serve", package.to_str().unwrap()],
@@ -101,7 +130,12 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     let admin = listening.endpoints.admin.clone().expect("an admin socket");
     assert_eq!(admin, Endpoint::unix(instance.join("admin.sock")));
 
+    // The admin API responds while the deployment comes up (`docs/admin.md`, Nodes). The read is
+    // bounded, so a query left unanswered fails within the test's bound rather than when the
+    // join timeout ends the deployment's start, and the daemon is stopped before any assertion,
+    // so a failure leaves no daemon behind.
     let mut stream = std::os::unix::net::UnixStream::connect(admin.path().unwrap()).unwrap();
+    stream.set_read_timeout(Some(START)).unwrap();
     std::io::Write::write_all(
         &mut stream,
         b"GET /admin/query?q=SELECT%201%20AS%20one HTTP/1.1\r\nHost: admin\r\n\
@@ -109,11 +143,15 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     )
     .unwrap();
     let mut response = String::new();
-    std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let read = std::io::Read::read_to_string(&mut stream, &mut response);
 
     terminate(&daemon);
-    assert!(daemon.wait().unwrap().success());
+    let status = daemon.wait().unwrap();
+    assert!(
+        read.is_ok() && response.starts_with("HTTP/1.1 200"),
+        "the admin socket's response while the deployment comes up: {read:?}, {response:?}"
+    );
+    assert!(status.success(), "{status:?}");
     assert!(!instance.exists());
 }
 
@@ -145,26 +183,8 @@ const STOP: Duration = Duration::from_secs(30);
 #[test]
 fn a_leader_stopped_while_it_awaits_its_other_nodes_ends() {
     let runtime = tempfile::tempdir().unwrap();
-    let host = rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned();
-    // A deployment of several nodes names a fixed join port, which the other nodes dial: one
-    // no listener of this host holds now, which the kernel picks.
-    let join = std::net::TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    // The second host is one no node finds itself by, so the leader awaits it for as long as
-    // the join timeout lasts.
-    let package = package(
-        runtime.path(),
-        &format!(
-            "model = \"org/model\"\nhosts = [\"{host}\", \"member.invalid\"]\n\
-             [admin_config]\nport = 0\njoin = {join}\n"
-        ),
-    );
+    let (options, join) = awaiting_options();
+    let package = package(runtime.path(), &options);
     let (mut daemon, mut ready) = spawn_ready(
         runtime.path(),
         &["serve", package.to_str().unwrap()],
