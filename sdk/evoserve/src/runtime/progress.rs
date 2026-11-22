@@ -1,4 +1,5 @@
-//! A request's progress on the device, and the operator that prepares a step's inputs from it.
+//! A request's progress on the device, the operator that prepares a step's inputs from it, and
+//! the operators that commit a step's results to it.
 //!
 //! What a request has computed and what it continues from lives on the device, one row of each
 //! table a request slot: its **length** (the cache positions it computed) and its **future**,
@@ -43,6 +44,12 @@
 //! `following` is the input a context declared [`after`](crate::context::Context::after) its
 //! positions embeds: the prompt's token after each staged token is known on the host, and a
 //! token whose successor the step itself chooses (a device row's, a prompt's last) has none yet.
+//!
+//! Every step ends with [`Commit`], on the step's stream after its forward: it applies what the
+//! function stated to the slots' progress, and the base then moves the entries and states the
+//! commit names ([`CompactEntries`] for each appended context, `copy_rows_batch` for the
+//! overwritten ones), so the next step's [`PrepareInputs`] reads the committed progress without
+//! the host taking part.
 //!
 //! [`Outputs::commit`]: crate::model::Outputs::commit
 //! [`Outputs::propose`]: crate::model::Outputs::propose
@@ -237,6 +244,292 @@ impl Op for PrepareInputs {
             staged_following: staged_following.read()?,
             following: following.write()?,
             drawn: drawn.write()?,
+        })
+    }
+}
+
+/// The operator the base calls after every step's forward, on the step's stream and before the
+/// step's results are read back: it applies the function's [`Outputs::commit`] and
+/// [`Outputs::propose`] to the slots' progress. Its built-in kernel is
+/// `builtin-kernels/kernels/sequence/commit/commit.py`.
+///
+/// Row `r` of the step lies on slot `s = rows[r, 0]`, holds tokens `first .. first + count`
+/// (`rows[r, 1]`, `rows[r, 2]`), and is staged from `start = rows[r, 5]`, or continues from the
+/// device where `start` is `u32::MAX`; its logits rows begin at `l = sampled[r, 0]`. A token
+/// stands when its logits row's commit flag is set, every one when `commit` is unbound. A device
+/// row's `path` is the row indices of its standing tokens in order, `a` of them:
+///
+/// ```text
+/// inert row    s = u32::MAX: writes nothing
+/// staged row   committed[r] = count                     lengths[s] = start + count
+///  with a      future[s, 0] = tokens[l]                 future_parents[s, 0] = −1
+///  logits      logical[s] = positions[last] + 1         sampling[s] = drawn[last] + 1
+///  row         penalties[s, tokens[l]] += 1             last = first + count − 1
+/// device row   the path is a root-to-node path of the row's tree:
+///                parents[first + path[0]] = −1, parents[first + path[k]] = path[k − 1]
+///              committed[r] = a                         lengths[s] += a
+///              future[s, 0] = tokens[l + path[a − 1]]   future_parents[s, 0] = −1
+///              logical[s] = positions[first + path[a − 1]] + 1
+///              sampling[s] = drawn[first + path[a − 1]] + 1
+///              penalties[s, tokens[l + path[k]]] += 1   for k < a
+///              cache_from[first + k] = first + path[k]  for path[k] ≠ k: the path compacted
+///              cache_into[first + k] = first + k
+///              state_from[r] = token_blocks[first + path[a − 1]]
+///              state_into[r] = live_blocks[r]           when token_blocks is bound, count > 1
+/// proposal     future[s, 1..] = proposal[r]             future_parents[s, 1..] = proposal_parents[r] + 1
+///              (unbound: u32::MAX and −1)
+/// row error    committed[r] = u32::MAX and nothing else: a device row whose standing tokens are
+///              no root-to-node path (none standing included), or a token a row commits at or
+///              above the vocabulary
+/// ```
+///
+/// A penalty counts only for a row whose flags (`sampled[r, 2]`) set bit 0. `cache_from`,
+/// `cache_into`, `state_from` and `state_into` hold −1 wherever they name no move.
+///
+/// A path that is a prefix of its row's tokens is already in place. A compacted path moves after
+/// the commit: the base calls [`CompactEntries`] over every appended context with `cache_into`
+/// and `cache_from`, and `copy_rows_batch` over every overwritten context's views with
+/// `state_into` and `state_from`, so the slot's `a` positions after its former length hold the
+/// path's entries and its live block the state after the path's last token.
+///
+/// [`Outputs::commit`]: crate::model::Outputs::commit
+/// [`Outputs::propose`]: crate::model::Outputs::propose
+pub struct Commit;
+
+/// The arguments of [`Commit`]. `rows` counts the step's rows, `tokens` its tokens, `logits` its
+/// logits rows, `slots` the request slots, and `width` the most tokens a slot's next step holds.
+pub struct CommitArgs<'a> {
+    /// `[rows, 8]` U32: the step's [`PrepareArgs::rows`], read for each row's slot (field 0,
+    /// `u32::MAX` for an inert padding row), first token (1), count (2) and staged start (5,
+    /// `u32::MAX` for a row that continues from the device).
+    pub rows: &'a Tensor,
+    /// `[rows, 3]` U32: each row's first logits row, its number of logits rows, and its flags
+    /// (bit 0: its committed tokens count toward its penalties).
+    pub sampled: &'a Tensor,
+    /// `[logits]` U32: the function's chosen tokens ([`Outputs::tokens`]), the token after each
+    /// logits row's position.
+    ///
+    /// [`Outputs::tokens`]: crate::model::Outputs::tokens
+    pub tokens: &'a Tensor,
+    /// `[logits]` U32: the function's commit flags ([`Outputs::commit`]); unbound when it stated
+    /// none, every logits row standing.
+    ///
+    /// [`Outputs::commit`]: crate::model::Outputs::commit
+    pub commit: &'a Tensor,
+    /// `[rows, width − 1]` U32: the tokens the function proposed ([`Outputs::propose`]); unbound
+    /// when it proposed none.
+    ///
+    /// [`Outputs::propose`]: crate::model::Outputs::propose
+    pub proposal: &'a Tensor,
+    /// `[rows, width − 1]` I32: each proposed token's parent among the proposal, −1 for one that
+    /// follows the next token; unbound with `proposal`.
+    pub proposal_parents: &'a Tensor,
+    /// `[tokens]` I32: each token's rotary position ([`PrepareArgs::positions`]).
+    pub positions: &'a Tensor,
+    /// `[tokens]` I32: each token's draw position ([`PrepareArgs::drawn`]).
+    pub drawn: &'a Tensor,
+    /// `[tokens]` I32: each token's parent among its row's tokens ([`PrepareArgs::parents`]): the
+    /// tree a device row's standing tokens are checked against.
+    pub parents: &'a Tensor,
+    /// `[tokens]` U32: each token's cache slot ([`PrepareArgs::slots`]).
+    pub slots: &'a Tensor,
+    /// `[rows]` U32: each row's live state block; unbound for a model without an overwritten
+    /// context.
+    pub live_blocks: &'a Tensor,
+    /// `[tokens]` U32: the block that holds the state after each token of a row of more than one
+    /// token; unbound for a model without an overwritten context.
+    pub token_blocks: &'a Tensor,
+    /// `[slots + 1]` I32: each slot's length, the padding row's last.
+    pub lengths: &'a mut Tensor,
+    /// `[slots + 1, width]` U32: each slot's future tokens ([`PrepareArgs::future`]).
+    pub future: &'a mut Tensor,
+    /// `[slots + 1, width]` I32: each future token's parent ([`PrepareArgs::future_parents`]).
+    pub future_parents: &'a mut Tensor,
+    /// `[slots + 1]` I32: the rotary position of each slot's first future token.
+    pub logical: &'a mut Tensor,
+    /// `[slots + 1]` I32: the draw position of each slot's first future token.
+    pub sampling: &'a mut Tensor,
+    /// `[slots, vocabulary]` I32: the times each token was committed for a slot, which biases its
+    /// later sampling.
+    pub penalties: &'a mut Tensor,
+    /// `[rows]` U32: the positions each row committed, `u32::MAX` for a row error; the host
+    /// reads it back.
+    pub committed: &'a mut Tensor,
+    /// `[rows]` I32: the block whose state goes into each row's live block, −1 for none.
+    pub state_from: &'a mut Tensor,
+    /// `[rows]` I32: the live block each row's state goes into, −1 for none.
+    pub state_into: &'a mut Tensor,
+    /// `[tokens]` I32: the step token whose entries each compacted position takes, −1 for none.
+    pub cache_from: &'a mut Tensor,
+    /// `[tokens]` I32: the step token whose position takes them, −1 for none.
+    pub cache_into: &'a mut Tensor,
+    /// The tokens the model chooses among; a committed token at or above it is a row error.
+    pub vocabulary: usize,
+}
+
+impl Op for Commit {
+    const NAME: &'static str = "commit";
+    type Args<'a> = CommitArgs<'a>;
+
+    /// The tensors read, those written, then the vocabulary. A tensor that may be unbound
+    /// (`commit`, `proposal`, `proposal_parents`, `live_blocks`, `token_blocks`) crosses as
+    /// [`Arg::read_bound`]: the integer 0 when unbound.
+    fn arguments<'a>(arguments: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.rows),
+            Arg::Read(arguments.sampled),
+            Arg::Read(arguments.tokens),
+            Arg::read_bound(arguments.commit),
+            Arg::read_bound(arguments.proposal),
+            Arg::read_bound(arguments.proposal_parents),
+            Arg::Read(arguments.positions),
+            Arg::Read(arguments.drawn),
+            Arg::Read(arguments.parents),
+            Arg::Read(arguments.slots),
+            Arg::read_bound(arguments.live_blocks),
+            Arg::read_bound(arguments.token_blocks),
+            Arg::Write(arguments.lengths),
+            Arg::Write(arguments.future),
+            Arg::Write(arguments.future_parents),
+            Arg::Write(arguments.logical),
+            Arg::Write(arguments.sampling),
+            Arg::Write(arguments.penalties),
+            Arg::Write(arguments.committed),
+            Arg::Write(arguments.state_from),
+            Arg::Write(arguments.state_into),
+            Arg::Write(arguments.cache_from),
+            Arg::Write(arguments.cache_into),
+            Arg::from(arguments.vocabulary),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CommitArgs<'a>> {
+        let [
+            rows,
+            sampled,
+            tokens,
+            commit,
+            proposal,
+            proposal_parents,
+            positions,
+            drawn,
+            parents,
+            slots,
+            live_blocks,
+            token_blocks,
+            lengths,
+            future,
+            future_parents,
+            logical,
+            sampling,
+            penalties,
+            committed,
+            state_from,
+            state_into,
+            cache_from,
+            cache_into,
+            vocabulary,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(CommitArgs {
+            rows: rows.read()?,
+            sampled: sampled.read()?,
+            tokens: tokens.read()?,
+            commit: commit.bound()?,
+            proposal: proposal.bound()?,
+            proposal_parents: proposal_parents.bound()?,
+            positions: positions.read()?,
+            drawn: drawn.read()?,
+            parents: parents.read()?,
+            slots: slots.read()?,
+            live_blocks: live_blocks.bound()?,
+            token_blocks: token_blocks.bound()?,
+            lengths: lengths.write()?,
+            future: future.write()?,
+            future_parents: future_parents.write()?,
+            logical: logical.write()?,
+            sampling: sampling.write()?,
+            penalties: penalties.write()?,
+            committed: committed.write()?,
+            state_from: state_from.write()?,
+            state_into: state_into.write()?,
+            cache_from: cache_from.write()?,
+            cache_into: cache_into.write()?,
+            vocabulary: vocabulary.integer()?,
+        })
+    }
+}
+
+/// Moves the entries of one appended context's compacted paths ([`Commit`]): for every step
+/// token `j` whose `into[j]` and `from[j]` are both non-negative, the entry at cache slot
+/// `slots[from[j]]` goes to cache slot `slots[into[j]]`, in every view. A view is one field of
+/// one layer addressed by cache slot, `[units, page, entry]`, slot `u · page + o` being
+/// `view[u, o]`; it is written in place.
+///
+/// Within a row the moves apply in increasing `j`, one after another: a path's `k`-th token
+/// moves from row index `path[k] ≥ k` to `k`, so no move reads a position an earlier move of its
+/// row wrote. Rows move in parallel; an inert row (slot `u32::MAX`) moves nothing.
+///
+/// The base calls it after [`Commit`] once for each appended context, with the slots that
+/// context's rows write under its own page table, so one commit's moves serve every context.
+pub struct CompactEntries;
+
+/// The arguments of [`CompactEntries`].
+pub struct CompactEntriesArgs<'a> {
+    /// The context's fields of every layer, each a `[units, page, entry]` view addressed by cache
+    /// slot, written in place.
+    pub views: Vec<&'a mut Tensor>,
+    /// `[rows, 8]` U32: the step's [`PrepareArgs::rows`], read for each row's slot (field 0),
+    /// first token (1) and count (2).
+    pub rows: &'a Tensor,
+    /// `[tokens]` U32: the cache slot each of the step's tokens writes of this context.
+    pub slots: &'a Tensor,
+    /// `[tokens]` I32: the step token whose position takes the entries
+    /// ([`CommitArgs::cache_into`]), −1 for none.
+    pub into: &'a Tensor,
+    /// `[tokens]` I32: the step token whose entries it takes ([`CommitArgs::cache_from`]), −1
+    /// for none.
+    pub from: &'a Tensor,
+}
+
+impl Op for CompactEntries {
+    const NAME: &'static str = "compact_entries";
+    type Args<'a> = CompactEntriesArgs<'a>;
+
+    /// The base lists a list of tensors as its length and then each tensor: the views, then the
+    /// rows, the slots and the two token columns.
+    fn arguments<'a>(arguments: &'a mut CompactEntriesArgs<'_>) -> Vec<Arg<'a>> {
+        let mut listed = vec![Arg::from(arguments.views.len())];
+        listed.extend(arguments.views.iter_mut().map(|view| Arg::Write(view)));
+        listed.push(Arg::Read(arguments.rows));
+        listed.push(Arg::Read(arguments.slots));
+        listed.push(Arg::Read(arguments.into));
+        listed.push(Arg::Read(arguments.from));
+        listed
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CompactEntriesArgs<'a>> {
+        let malformed =
+            || crate::Error::new("`compact_entries` takes [n, views…, rows, slots, into, from]");
+
+        let mut listed = arguments.into_iter();
+        let views = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
+        let views = (0..views)
+            .map(|_| listed.next().ok_or_else(malformed)?.write())
+            .collect::<Result<Vec<_>>>()?;
+        let rows = listed.next().ok_or_else(malformed)?.read()?;
+        let slots = listed.next().ok_or_else(malformed)?.read()?;
+        let into = listed.next().ok_or_else(malformed)?.read()?;
+        let from = listed.next().ok_or_else(malformed)?.read()?;
+        if listed.next().is_some() {
+            return Err(malformed());
+        }
+
+        Ok(CompactEntriesArgs {
+            views,
+            rows,
+            slots,
+            into,
+            from,
         })
     }
 }
@@ -460,5 +753,231 @@ mod tests {
         ];
         assert_eq!(fields, std::array::from_fn(|index| index as u32 + 1));
         assert_eq!((read.page, read.state_page), (16, 64));
+    }
+
+    #[test]
+    fn commit_lists_its_arguments_in_order_and_reads_each_back_into_its_field() {
+        let mut held = tensors::<23>();
+        let [
+            rows,
+            sampled,
+            tokens,
+            commit,
+            proposal,
+            proposal_parents,
+            positions,
+            drawn,
+            parents,
+            slots,
+            live_blocks,
+            token_blocks,
+            lengths,
+            future,
+            future_parents,
+            logical,
+            sampling,
+            penalties,
+            committed,
+            state_from,
+            state_into,
+            cache_from,
+            cache_into,
+        ] = &mut held;
+        let mut arguments = CommitArgs {
+            rows,
+            sampled,
+            tokens,
+            commit,
+            proposal,
+            proposal_parents,
+            positions,
+            drawn,
+            parents,
+            slots,
+            live_blocks,
+            token_blocks,
+            lengths,
+            future,
+            future_parents,
+            logical,
+            sampling,
+            penalties,
+            committed,
+            state_from,
+            state_into,
+            cache_from,
+            cache_into,
+            vocabulary: 151_936,
+        };
+
+        // The 12 tensors read, the 11 written, then the vocabulary.
+        let list = Commit::arguments(&mut arguments);
+        let runs = [Run::Read(12), Run::Write(11), Run::Integer(151_936)];
+        assert_eq!(described(&list), expected(&runs));
+
+        let read = Commit::from_arguments(list).unwrap();
+        let fields = [
+            read.rows.handle(),
+            read.sampled.handle(),
+            read.tokens.handle(),
+            read.commit.handle(),
+            read.proposal.handle(),
+            read.proposal_parents.handle(),
+            read.positions.handle(),
+            read.drawn.handle(),
+            read.parents.handle(),
+            read.slots.handle(),
+            read.live_blocks.handle(),
+            read.token_blocks.handle(),
+            read.lengths.handle(),
+            read.future.handle(),
+            read.future_parents.handle(),
+            read.logical.handle(),
+            read.sampling.handle(),
+            read.penalties.handle(),
+            read.committed.handle(),
+            read.state_from.handle(),
+            read.state_into.handle(),
+            read.cache_from.handle(),
+            read.cache_into.handle(),
+        ];
+        assert_eq!(fields, std::array::from_fn(|index| index as u32 + 1));
+        assert_eq!(read.vocabulary, 151_936);
+    }
+
+    #[test]
+    fn commit_carries_the_tensors_a_step_lends_none_of_as_unbound() {
+        // A step of a model without an overwritten context whose function stated no commit
+        // flags and no proposal.
+        let mut held = tensors::<18>();
+        let [
+            rows,
+            sampled,
+            tokens,
+            positions,
+            drawn,
+            parents,
+            slots,
+            lengths,
+            future,
+            future_parents,
+            logical,
+            sampling,
+            penalties,
+            committed,
+            state_from,
+            state_into,
+            cache_from,
+            cache_into,
+        ] = &mut held;
+        let unbound = [(); 5].map(|()| Tensor::unbound());
+        let [
+            commit,
+            proposal,
+            proposal_parents,
+            live_blocks,
+            token_blocks,
+        ] = &unbound;
+        let mut arguments = CommitArgs {
+            rows,
+            sampled,
+            tokens,
+            commit,
+            proposal,
+            proposal_parents,
+            positions,
+            drawn,
+            parents,
+            slots,
+            live_blocks,
+            token_blocks,
+            lengths,
+            future,
+            future_parents,
+            logical,
+            sampling,
+            penalties,
+            committed,
+            state_from,
+            state_into,
+            cache_from,
+            cache_into,
+            vocabulary: 32,
+        };
+
+        // Each unbound tensor crosses as the integer 0, which names no handle.
+        let list = Commit::arguments(&mut arguments);
+        let runs = [
+            Run::Read(3),
+            Run::Integer(0),
+            Run::Integer(0),
+            Run::Integer(0),
+            Run::Read(4),
+            Run::Integer(0),
+            Run::Integer(0),
+            Run::Write(11),
+            Run::Integer(32),
+        ];
+        assert_eq!(described(&list), expected(&runs));
+
+        let read = Commit::from_arguments(list).unwrap();
+        assert!(!read.commit.is_bound());
+        assert!(!read.proposal.is_bound());
+        assert!(!read.proposal_parents.is_bound());
+        assert!(!read.live_blocks.is_bound());
+        assert!(!read.token_blocks.is_bound());
+        assert_eq!(
+            (read.tokens.handle(), read.positions.handle()),
+            (3, 4),
+            "the bound tensors around them keep their places"
+        );
+        assert_eq!(read.cache_into.handle(), 18);
+    }
+
+    #[test]
+    fn compact_entries_lists_its_views_and_reads_each_back_in_order() {
+        let mut held = tensors::<7>();
+        let [first, second, third, rows, slots, into, from] = &mut held;
+        let views: Vec<&mut Tensor> = vec![first, second, third];
+        let mut arguments = CompactEntriesArgs {
+            views,
+            rows,
+            slots,
+            into,
+            from,
+        };
+
+        // The count of views, the views written, then the rows, slots and two token columns.
+        let list = CompactEntries::arguments(&mut arguments);
+        let runs = [Run::Integer(3), Run::Write(3), Run::Read(4)];
+        assert_eq!(described(&list), expected(&runs));
+
+        let read = CompactEntries::from_arguments(list).unwrap();
+        let views: Vec<u32> = read.views.iter().map(|view| view.handle()).collect();
+        assert_eq!(views, [1, 2, 3]);
+        let columns = [
+            read.rows.handle(),
+            read.slots.handle(),
+            read.into.handle(),
+            read.from.handle(),
+        ];
+        assert_eq!(columns, [4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn compact_entries_refuses_a_list_of_more_views_than_it_holds() {
+        let mut held = tensors::<5>();
+        let [view, rows, slots, into, from] = &mut held;
+
+        // A count of two views over a list holding one: the rows would be read as a view.
+        let list = vec![
+            Arg::from(2_usize),
+            Arg::Write(view),
+            Arg::Read(rows),
+            Arg::Read(slots),
+            Arg::Read(into),
+            Arg::Read(from),
+        ];
+        assert!(CompactEntries::from_arguments(list).is_err());
     }
 }
