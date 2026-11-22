@@ -1,5 +1,5 @@
 //! The step loop of the comparison of the allocators with SGLang's unified memory, under the same
-//! rules SGLang's own allocator was replayed by, through the core's buffer pool:
+//! rules SGLang's own allocator was replayed by:
 //!
 //! - each step first admits waiting requests in arrival order while each one's prompt pages and
 //!   its per-request pages can all be placed;
@@ -8,50 +8,25 @@
 //!   given up and which waits again at the head of the queue;
 //! - a request that has its output gives up every page.
 //!
-//! A request is an owner of the pool's one session, attached to its one group; placing its
-//! pages is a `Grow` of the positions it reaches, and giving them up its `Detach`. The pool's
-//! arena ledger asks the allocator: pages it leaves without room make the ledger ask it which
-//! pages to migrate, move what it names and ask again once, and the end of every step asks it,
-//! with nothing unplaced, for the moves it wants on its own. Every offset and every move the
-//! allocator names is checked by the ledger, which refuses what breaks its invariants; this
-//! loop is the backend that carries the pool's outputs out: it answers the questions from the
-//! allocator, ends the moves, gives the freed places back to the allocator, and writes each
-//! batch's end into the group's word. Every step runs with no batch in flight while it places,
-//! as the published replay's did: a move's copy and a page's release wait for nothing.
+//! Placing asks the allocator; pages it leaves without room make the base ask it which pages
+//! to migrate, move what it names, and ask again once. At the end of every step the base also
+//! asks it, with nothing unplaced, for the moves it wants on its own. The core's checks
+//! ([`Arena`]) hold every offset and every move.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use evoserve::allocator::{Allocator, Demand, Location, Page};
-use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve_core::buffer_pool::{BufferPool, Input, Output};
-use evoserve_core::machine::Machine;
-use evoserve_core::storage::{
-    self, Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Region, Request,
-    RequestId, VERSIONS,
-};
+use evoserve::allocator::{Allocator, Demand, Location, Move, Page};
+use evoserve::request::{Request, RequestId};
+
+use crate::arena::{Arena, Ended, Private, Retired};
 
 /// The alignment every page is read at.
 const ALIGN: u64 = 256;
 
-/// The largest unit the arena's region numbers its memory in: a 2 MiB mapping granule.
-const GRANULE: u64 = 2 << 20;
-
-/// The session, its one scheduler's queue pair and its one group.
-const CLIENT: u32 = 1;
-const QUEUE: (u32, u16) = (CLIENT, 0);
-const GROUP: GroupId = GroupId(0);
-
-/// The layout's regions: the arena of the group's pages, and its slot rows.
-const ARENA: u8 = 0;
-const SLOTS: u8 = 1;
-
-/// The rows an owner is attached with: more than the workload ever runs at once.
-const ROWS: u32 = 4096;
-
-/// The class of stored trajectories, which the workload has none of. Classes 0 and 1 are the
-/// pages a request asks for every 64 positions (its appended contexts) and those it keeps once
-/// (its overwritten contexts).
-const TRAJECTORY: u8 = 2;
+/// The context of the pages a request asks for every 64 positions (its appended contexts), and
+/// of those it keeps once (its overwritten contexts).
+const BLOCK: usize = 0;
+const REQUEST: usize = 1;
 
 /// One request of a trace.
 #[derive(Clone, Copy, Debug)]
@@ -65,75 +40,11 @@ pub(crate) struct Arrival {
 /// of a request (one per layer and field of each appended context), and once a request.
 #[derive(Clone, Debug)]
 pub(crate) struct Model {
-    pub(crate) name: &'static str,
     pub(crate) per_block: Vec<u64>,
     pub(crate) per_request: Vec<u64>,
 }
 
-/// `count` pages of `bytes`.
-fn pages(count: usize, bytes: u64) -> Vec<u64> {
-    vec![bytes; count]
-}
-
-/// The keys and values of one attention layer over 64 positions: `heads` heads of `dim`, BF16.
-fn kv(heads: u64, dim: u64) -> u64 {
-    2 * 64 * heads * dim * 2
-}
-
-/// The pages of `layers` gated delta layers: each layer's `value_heads` matrices of 128 × 128
-/// F32, and the BF16 convolution window of the last 3 inputs of its channels (`2 × key_heads ×
-/// 128` keys and queries, `value_heads × 128` values).
-fn gated_delta(layers: usize, key_heads: u64, value_heads: u64) -> Vec<u64> {
-    let matrices = value_heads * 128 * 128 * 4;
-    let window = 3 * (2 * key_heads * 128 + value_heads * 128) * 2;
-
-    [pages(layers, matrices), pages(layers, window)].concat()
-}
-
 impl Model {
-    /// Every model the comparison and the consistency check run, as its package and checkpoint
-    /// declare its contexts.
-    pub(crate) fn all() -> Vec<Self> {
-        vec![
-            Self {
-                name: "Qwen3-32B",
-                per_block: pages(64, kv(8, 128)),
-                per_request: Vec::new(),
-            },
-            Self {
-                name: "Qwen3.5-4B",
-                per_block: pages(8, kv(4, 256)),
-                per_request: gated_delta(24, 16, 32),
-            },
-            Self::qwen36(),
-            Self {
-                name: "Qwen3.6-35B-A3B-MTP",
-                per_block: pages(11, kv(2, 256)),
-                per_request: gated_delta(30, 16, 32),
-            },
-            Self {
-                name: "Qwen3.8-27B",
-                per_block: pages(16, kv(4, 256)),
-                per_request: gated_delta(48, 16, 48),
-            },
-            Self {
-                name: "DeepSeek-V4.1",
-                per_block: [
-                    pages(17, 64 * 16 * 2),
-                    pages(17, 64 * 16 * 2),
-                    pages(17, 64 * 1216 * 2),
-                ]
-                .concat(),
-                per_request: Vec::new(),
-            },
-            Self {
-                name: "MiniMax-H3",
-                per_block: vec![64 * 5120 * 2, 64 * 5376 * 2],
-                per_request: vec![24 * 107 * 4032 * 4, 64 * 601 * 4],
-            },
-        ]
-    }
-
     /// Qwen3.6-35B-A3B on one GPU: 10 attention layers of 2 KV heads of 256 (BF16) a block, and
     /// 30 gated delta layers of 16 key and 32 value heads a request, each a 128 × 128 F32 state
     /// matrix per value head and a BF16 convolution window of the last 3 inputs.
@@ -143,7 +54,6 @@ impl Model {
         let window = 3 * (2 * 16 * 128 + 32 * 128) * 2;
 
         Self {
-            name: "Qwen3.6-35B-A3B",
             per_block: vec![kv; 10],
             per_request: [vec![matrix; 30], vec![window; 30]].concat(),
         }
@@ -158,357 +68,197 @@ pub(crate) struct Measures {
     pub(crate) peak_running: usize,
     pub(crate) preempted: u64,
     pub(crate) moved_bytes: u64,
-    /// Offsets and moves the core refused: an allocator's mistakes, which cost room and never a
-    /// page.
+    /// Offsets the core refused: an allocator's mistakes, which cost room and never a page.
     pub(crate) refused: u64,
     /// The bytes live pages hold at the step the most requests ran, over the arena's bytes.
     pub(crate) held_at_peak: f64,
 }
 
 struct Running {
-    owner: OwnerId,
+    id: u64,
     prompt: u32,
     output: u32,
     generated: u32,
+    pages: Vec<Private>,
 }
 
-/// The backend of the pool: the allocator it asks, the numbers of the queue pair's requests and
-/// owners, and the group's batches.
-struct Backend<'a> {
-    pool: BufferPool,
+struct Base<'a> {
+    arena: Arena,
     allocator: &'a mut dyn Allocator,
-    /// The number of the last request and of the last owner taken on the queue pair.
-    request: u64,
-    owner: u64,
-    /// The last batch the group's workers ended, and the bytes of its pages the pool holds.
-    completed: u64,
-    held: u64,
+    ended: Ended,
     measures: Measures,
 }
 
-/// How a `Grow` of one owner ended.
-enum Grown {
-    Placed,
-    Short,
-}
-
-impl Backend<'_> {
-    /// Takes one queue-pair request under the next number, and carries out what it leads to.
-    fn submit(&mut self, request: Request) -> Vec<Completion> {
-        self.request += 1;
-        let id = RequestId(self.request);
-        Machine::take(
-            &mut self.pool,
-            Input::Request {
-                queue: QUEUE,
-                id,
-                request,
-            },
-        );
-        self.carry_out(id)
+impl Base<'_> {
+    /// Gives up `pages` at once: no step that may read them is in flight while the loop places.
+    fn release(&mut self, pages: Vec<Private>) {
+        let retired: Vec<Retired> = pages
+            .into_iter()
+            .map(|page| self.arena.retire(page))
+            .collect();
+        let freed: Vec<Page> = retired
+            .into_iter()
+            .map(|retired| {
+                self.arena
+                    .free(retired, &self.ended)
+                    .expect("the steps that read it ended")
+            })
+            .collect();
+        self.allocator.deallocate(&freed);
     }
 
-    /// The group's workers read their word again, or wrote one more ended batch into it.
-    fn advance(&mut self, completed: u64) -> Vec<Completion> {
-        self.completed = completed;
-        Machine::take(
-            &mut self.pool,
-            Input::Advance {
-                client: CLIENT,
-                group: GROUP,
-                completed,
-            },
-        );
-        self.carry_out(RequestId(0))
-    }
+    /// Places one page of each `(context, bytes)` of `pages` for request `id` up to `position`;
+    /// `None`, with nothing placed, when they do not all fit after migrating once.
+    fn place(
+        &mut self,
+        id: u64,
+        pages: &[(usize, u64)],
+        position: u32,
+        running: &mut [Running],
+    ) -> Option<Vec<Private>> {
+        let arena = self.arena.index();
+        let demands = |pages: &[(usize, u64)]| -> Vec<Demand> {
+            pages
+                .iter()
+                .map(|&(context, bytes)| Demand {
+                    request: Request::new(RequestId(id), None),
+                    context,
+                    arena,
+                    bytes,
+                    align: ALIGN,
+                    position,
+                    optional: false,
+                    copy_of: None,
+                })
+                .collect()
+        };
 
-    /// Carries out every output the pool gives until it gives none, and returns the completions
-    /// of request `id`. A question is answered by the allocator, a move ends once its copy did
-    /// (no batch is in flight), freed places go back to the allocator; once nothing is left to
-    /// carry out, the group's word is read again, so that the bytes moves and releases left,
-    /// whose readers all ended, return.
-    fn carry_out(&mut self, id: RequestId) -> Vec<Completion> {
-        let mut completions = Vec::new();
-        let mut inputs: VecDeque<Input> = VecDeque::new();
-        // Whether the word was read again and nothing left since.
-        let mut settled = false;
-        loop {
-            while let Some(output) = self.pool.next() {
-                settled = false;
-                match output {
-                    Output::Completion {
-                        queue,
-                        id: answered,
-                        completion,
-                    } => {
-                        assert_eq!(queue, QUEUE);
-                        if answered == id {
-                            completions.push(completion);
-                        }
+        for attempt in 0..2 {
+            let asked = demands(pages);
+            let offsets = self.allocator.allocate(&asked);
+
+            let mut placed = Vec::new();
+            let mut unplaced = Vec::new();
+            for (demand, offset) in asked.into_iter().zip(offsets) {
+                match offset.map(|offset| self.arena.place(offset, demand.bytes, ALIGN)) {
+                    Some(Ok(page)) => placed.push(page),
+                    Some(Err(_)) => {
+                        self.measures.refused += 1;
+                        unplaced.push(demand);
                     }
-                    Output::Allocate(question) => {
-                        if let Some(held) = question.held() {
-                            assert!(held.is_empty(), "the arena holds nothing before its first question");
-                        }
-                        let demands: Vec<Demand> =
-                            question.demands().iter().map(|d| demand(&d.stated())).collect();
-                        let offsets = self.allocator.allocate(&demands);
-                        inputs.push_back(question.answer(offsets));
-                    }
-                    Output::Migrate(question) => {
-                        let unplaced: Vec<Demand> =
-                            question.unplaced().iter().map(|d| demand(&d.stated())).collect();
-                        let moves: Vec<_> = self
-                            .allocator
-                            .migrate(&unplaced)
-                            .into_iter()
-                            .map(|planned| (place(planned.page), location(&planned.to)))
-                            .collect();
-                        // The bytes the allocator moves: every move it names, as the comparison
-                        // counts them. The pool copies a page moved twice in one answer once.
-                        self.measures.moved_bytes += moves.iter().map(|(page, _)| page.bytes).sum::<u64>();
-                        inputs.push_back(question.answer(moves));
-                    }
-                    Output::Move(moved) => inputs.push_back(moved.finished(true, Vec::new())),
-                    Output::Freed { queue, pages } => {
-                        assert_eq!(queue, QUEUE);
-                        let pages: Vec<Page> = pages.into_iter().map(page).collect();
-                        self.allocator.deallocate(&pages);
-                    }
-                    Output::Refused { count, .. } => self.measures.refused += count,
-                    other => panic!("the replay carries out no {other:?}"),
+                    None => unplaced.push(demand),
                 }
             }
-            if let Some(input) = inputs.pop_front() {
-                Machine::take(&mut self.pool, input);
+            if unplaced.is_empty() {
+                return Some(placed);
+            }
+
+            // Nothing of a page placed in this step was read: it goes back at once.
+            let undone: Vec<Page> = placed
+                .into_iter()
+                .map(|page| self.arena.undo(page))
+                .collect();
+            self.allocator.deallocate(&undone);
+            if attempt == 1 {
+                return None;
+            }
+            self.migrate(&unplaced, running);
+        }
+
+        None
+    }
+
+    /// Asks the allocator which pages to move for `unplaced` (none at a step's end), and moves
+    /// them.
+    fn migrate(&mut self, unplaced: &[Demand], running: &mut [Running]) {
+        let moves = self.allocator.migrate(unplaced);
+        if moves.is_empty() {
+            return;
+        }
+
+        let mut owners: HashMap<u64, (usize, usize)> = HashMap::new();
+        for (holder, request) in running.iter().enumerate() {
+            for (index, page) in request.pages.iter().enumerate() {
+                owners.insert(page.page().offset, (holder, index));
+            }
+        }
+
+        let mut sources = Vec::new();
+        for planned in moves {
+            let Some((to, &(holder, index))) =
+                self.target(&planned).zip(owners.get(&planned.page.offset))
+            else {
+                self.measures.refused += 1;
                 continue;
+            };
+            let page = std::mem::replace(&mut running[holder].pages[index], placeholder());
+            match self.arena.relocate(page, to, ALIGN) {
+                Ok((moved, source)) => {
+                    self.measures.moved_bytes += planned.page.bytes;
+                    owners.remove(&planned.page.offset);
+                    owners.insert(to, (holder, index));
+                    running[holder].pages[index] = moved;
+                    sources.push(source);
+                }
+                Err((page, _)) => {
+                    self.measures.refused += 1;
+                    running[holder].pages[index] = page;
+                }
             }
-            if settled {
-                return completions;
+        }
+
+        let freed: Vec<Page> = sources
+            .into_iter()
+            .map(|source| {
+                self.arena
+                    .free(source, &self.ended)
+                    .expect("the steps that read it ended")
+            })
+            .collect();
+        self.allocator.deallocate(&freed);
+    }
+
+    /// The offset a move names in this arena; `None` for a move the replay cannot make: to a
+    /// tier or another arena (the replay holds one arena and no tier), or to a place of other
+    /// bytes than the page's.
+    fn target(&self, planned: &Move) -> Option<u64> {
+        match &planned.to {
+            Location::Page(to)
+                if planned.page.arena == self.arena.index()
+                    && to.arena == self.arena.index()
+                    && to.bytes == planned.page.bytes =>
+            {
+                Some(to.offset)
             }
-            // Read the word again: retired bytes whose readers ended return, and a shortage
-            // waiting for them asks again.
-            settled = true;
-            Machine::take(
-                &mut self.pool,
-                Input::Advance {
-                    client: CLIENT,
-                    group: GROUP,
-                    completed: self.completed,
-                },
-            );
+            _ => None,
         }
     }
-
-    /// Places the pages of `owner` up to position `through` for the batch of the step that
-    /// starts, after its contexts' pages up to the position it holds.
-    fn grow(&mut self, owner: OwnerId, through: u32) -> Grown {
-        let completions = self.submit(Request::Grow {
-            group: GROUP,
-            stamp: self.completed + 1,
-            items: vec![(owner, through)],
-        });
-        match &completions[..] {
-            [Completion::Place { owner: placed, blocks, .. }] => {
-                assert_eq!(*placed, owner);
-                self.held += blocks
-                    .iter()
-                    .flat_map(|(_, _, pages)| pages)
-                    .map(|page| page.bytes)
-                    .sum::<u64>();
-                Grown::Placed
-            }
-            [Completion::Shortage { owner: short }] => {
-                assert_eq!(*short, Some(owner));
-                Grown::Short
-            }
-            other => panic!("a grow completes once, placed or short: {other:?}"),
-        }
-    }
-
-    /// A new owner of the group.
-    fn attach(&mut self) -> OwnerId {
-        self.owner += 1;
-        let owner = OwnerId(self.owner);
-        let completions = self.submit(Request::Attach { owner, group: GROUP });
-        assert!(
-            matches!(completions[..], [Completion::Attached { .. }]),
-            "{completions:?}"
-        );
-        owner
-    }
-
-    /// The owner gives up every page it holds, `bytes` of them: no batch that may read them is
-    /// in flight.
-    fn detach(&mut self, owner: OwnerId, bytes: u64) {
-        let completions = self.submit(Request::Detach {
-            owner,
-            after: Vec::new(),
-        });
-        assert!(matches!(completions[..], [Completion::Done]), "{completions:?}");
-        self.held -= bytes;
-    }
 }
 
-/// The allocator's demand for a demand the pool states.
-fn demand(stated: &storage::Demand) -> Demand {
-    Demand {
-        request: View::new(ViewId(stated.owner.0), None),
-        context: stated.context as usize,
-        arena: stated.arena,
-        bytes: stated.bytes,
-        align: stated.align,
-        position: stated.position,
-        optional: stated.optional,
-        copy_of: stated.copy_of.map(|location| match location {
-            storage::Location::Page(at) => Location::Page(page(at)),
-            storage::Location::Tier(tier) => Location::Tier(tier.to_string()),
-        }),
-    }
+/// A page standing in for one being moved; never read.
+fn placeholder() -> Private {
+    let mut arena = Arena::new(ALIGN);
+    arena
+        .place(0, ALIGN, ALIGN)
+        .expect("an empty arena holds one page")
 }
 
-fn page(stated: storage::Page) -> Page {
-    Page {
-        arena: stated.arena,
-        offset: stated.offset,
-        bytes: stated.bytes,
-    }
-}
-
-fn place(page: Page) -> storage::Page {
-    storage::Page {
-        arena: page.arena,
-        offset: page.offset,
-        bytes: page.bytes,
-    }
-}
-
-/// Where a move the allocator names goes, as the pool states it: a tier the replay registers
-/// none of is named by no number the ledger knows.
-fn location(to: &Location) -> storage::Location {
-    match to {
-        Location::Page(at) => storage::Location::Page(place(*at)),
-        Location::Tier(_) => storage::Location::Tier(u32::MAX),
-    }
-}
-
-/// The pool of one session over an arena of `arena` bytes: one group, whose classes are the
-/// model's contexts, and the arena granted and sized as the comparison's.
-fn pool(model: &Model, arena: u64) -> BufferPool {
-    let mut pool = BufferPool::new((u64::MAX, u64::MAX));
-    // The region's unit is the largest power of two that divides the arena, up to a granule, so
-    // that the region holds exactly the arena's bytes: the comparison's arena need not be whole
-    // granules.
-    let unit = (1u64 << arena.trailing_zeros()).min(GRANULE);
-    let units = u32::try_from(arena / unit).expect("the arena numbers its units in u32");
-
-    let region = |name: &str, unit_bytes, reserved, limit| Region {
-        name: name.to_owned(),
-        tier: Medium::Device,
-        space: name.to_owned(),
-        unit_bytes,
-        part_bytes: unit_bytes,
-        reserved,
-        units: 0,
-        limit,
-        segments: Vec::new(),
-        memory: String::new(),
-    };
-    let class = |context, pages: &[u64]| Class {
-        units: 0,
-        host: None,
-        tensors: [0; 32],
-        encoding: [0; 32],
-        context,
-        pages: pages.iter().map(|&bytes| (bytes, ALIGN)).collect(),
-    };
-    let open = Open {
-        oldest: VERSIONS.oldest(),
-        newest: Some(VERSIONS.newest()),
-        epoch: 1,
-        trial: false,
-        regions: vec![
-            region("arena", unit, 0, units),
-            region("slots", 1, 1, ROWS + 1),
-        ],
-        classes: vec![
-            class(Some(Context::Appended { positions: 64 }), &model.per_block),
-            // A model that keeps nothing per request declares no overwritten context.
-            if model.per_request.is_empty() {
-                class(None, &[])
-            } else {
-                class(Some(Context::Overwritten), &model.per_request)
-            },
-            class(None, &[]),
-        ],
-        trajectory: TRAJECTORY,
-        groups: vec![Group {
-            id: GROUP,
-            memory: "gpu".to_owned(),
-            slots: SLOTS,
-            regions: vec![
-                vec![ARENA],
-                if model.per_request.is_empty() { Vec::new() } else { vec![ARENA] },
-                Vec::new(),
-            ],
-            receives: Vec::new(),
-            parts: Vec::new(),
-        }],
-        schedulers: vec![vec![GROUP]],
-    };
-
-    // The memory spaces are numbered in the order the layout states them: the arena's, then the
-    // slot rows'.
-    pool.grant(0, 0, arena);
-    pool.grant(1, 0, u64::from(ROWS) + 1);
-    Machine::take(
-        &mut pool,
-        Input::Admit {
-            client: CLIENT,
-            open,
-        },
-    );
-    match pool.next() {
-        Some(Output::Admitted(Ok(_))) => {}
-        other => panic!("the session is admitted: {other:?}"),
-    }
-    pool
-}
-
-/// Replays `trace` for `model` over an arena of `arena` bytes with `allocator`, through the
-/// core's buffer pool. The allocator's base functions are the caller's to serve.
+/// Replays `trace` for `model` over an arena of `arena` bytes with `allocator`. The allocator's
+/// base functions are the caller's to serve.
 pub(crate) fn replay(
     trace: &[Arrival],
     model: &Model,
     arena: u64,
     allocator: &mut dyn Allocator,
 ) -> Measures {
-    let mut base = Backend {
-        pool: pool(model, arena),
+    let mut base = Base {
+        arena: Arena::new(arena),
         allocator,
-        request: 0,
-        owner: 0,
-        completed: 0,
-        held: 0,
+        ended: {
+            let mut arena = Arena::new(0);
+            arena.end_step()
+        },
         measures: Measures::default(),
-    };
-
-    // The slot rows enter their region, and the arena takes its bytes.
-    let rows = base.submit(Request::Resize {
-        arena: u32::from(SLOTS),
-        bytes: u64::from(ROWS),
-    });
-    assert_eq!(rows, [Completion::Resized { bytes: u64::from(ROWS) }]);
-    let sized = base.submit(Request::Resize {
-        arena: u32::from(ARENA),
-        bytes: arena,
-    });
-    assert_eq!(sized, [Completion::Resized { bytes: arena }]);
-
-    let block_bytes: u64 = model.per_block.iter().sum();
-    let request_bytes: u64 = model.per_request.iter().sum();
-    let held_by = |request: &Running| -> u64 {
-        u64::from((request.prompt + request.generated).div_ceil(64)) * block_bytes + request_bytes
     };
 
     let mut arrivals: VecDeque<(u64, Arrival)> = trace
@@ -520,6 +270,11 @@ pub(crate) fn replay(
     let mut waiting: VecDeque<(u64, Arrival)> = VecDeque::new();
     let mut running: Vec<Running> = Vec::new();
     let mut running_sum = 0;
+    let block: Vec<(usize, u64)> = model
+        .per_block
+        .iter()
+        .map(|&bytes| (BLOCK, bytes))
+        .collect();
 
     while !arrivals.is_empty() || !waiting.is_empty() || !running.is_empty() {
         let step = base.measures.steps;
@@ -531,22 +286,22 @@ pub(crate) fn replay(
         }
 
         // Admit in arrival order while the prompt's pages and the request's own fit.
-        while let Some(&(_, arrival)) = waiting.front() {
-            let owner = base.attach();
-            match base.grow(owner, arrival.prompt) {
-                Grown::Placed => {}
-                Grown::Short => {
-                    // Nothing of a short grow is held: the owner leaves holding nothing.
-                    base.detach(owner, 0);
-                    break;
-                }
-            }
+        while let Some(&(id, arrival)) = waiting.front() {
+            let blocks = arrival.prompt.div_ceil(64) as usize;
+            let asked: Vec<(usize, u64)> = (0..blocks)
+                .flat_map(|_| block.iter().copied())
+                .chain(model.per_request.iter().map(|&bytes| (REQUEST, bytes)))
+                .collect();
+            let Some(pages) = base.place(id, &asked, arrival.prompt, &mut running) else {
+                break;
+            };
             waiting.pop_front();
             running.push(Running {
-                owner,
+                id,
                 prompt: arrival.prompt,
                 output: arrival.output,
                 generated: 0,
+                pages,
             });
         }
 
@@ -554,27 +309,28 @@ pub(crate) fn replay(
         // one admitted last.
         let mut index = 0;
         while index < running.len() {
-            let (owner, through) = (
-                running[index].owner,
+            let (id, position) = (
+                running[index].id,
                 running[index].prompt + running[index].generated + 64,
             );
-            match base.grow(owner, through) {
-                Grown::Placed => {
+            match base.place(id, &block, position, &mut running) {
+                Some(pages) => {
+                    running[index].pages.extend(pages);
                     running[index].generated += 64;
                     index += 1;
                 }
-                Grown::Short => {
+                None => {
                     let victim = running.pop().expect("the request itself runs");
                     base.measures.preempted += 1;
                     waiting.push_front((
-                        victim.owner.0,
+                        victim.id,
                         Arrival {
                             arrival: 0,
                             prompt: victim.prompt,
                             output: victim.output,
                         },
                     ));
-                    base.detach(victim.owner, held_by(&victim));
+                    base.release(victim.pages);
                 }
             }
         }
@@ -584,19 +340,20 @@ pub(crate) fn replay(
             .partition(|request| request.generated >= request.output);
         running = kept;
         for request in done {
-            base.detach(request.owner, held_by(&request));
+            base.release(request.pages);
         }
 
-        // The step's batch ends: the ledger asks the allocator for the moves it wants on its
-        // own, with every page of the step placed.
-        base.advance(base.completed + 1);
-        assert_eq!(base.pool.check(), Ok(()), "the pool's records agree with its ledger");
+        // The moves the allocator wants on its own, with every page of the step placed.
+        base.migrate(&[], &mut running);
 
+        assert!(base.arena.disjoint(), "the core keeps held ranges apart");
+        base.arena.launch();
+        base.ended = base.arena.end_step();
         base.measures.steps += 1;
         running_sum += running.len();
         if running.len() > base.measures.peak_running {
             base.measures.peak_running = running.len();
-            base.measures.held_at_peak = base.held as f64 / arena as f64;
+            base.measures.held_at_peak = base.arena.held() as f64 / arena as f64;
         }
         assert!(
             base.measures.steps < 100_000,

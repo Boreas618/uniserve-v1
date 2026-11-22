@@ -297,46 +297,14 @@ pub(crate) fn group_bit(group: GroupId) -> (res: Groups)
 /// Clones a `Class` without invoking external `Clone`.
 pub(crate) fn clone_class(c: &Class) -> (res: Class)
     ensures
-        res.units == c.units,
-        res.host == c.host,
-        res.tensors == c.tensors,
-        res.encoding == c.encoding,
-        res.context == c.context,
-        res.pages@ == c.pages@,
+        res == *c,
 {
     Class {
         units: c.units,
         host: c.host,
         tensors: c.tensors,
         encoding: c.encoding,
-        context: c.context,
-        pages: clone_shapes(&c.pages),
     }
-}
-
-/// A copy of a class's page shapes.
-pub(crate) fn clone_shapes(pages: &Vec<(u64, u64)>) -> (res: Vec<(u64, u64)>)
-    ensures
-        res@ == pages@,
-{
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(pages.len());
-    let mut i: usize = 0;
-    while i < pages.len()
-        invariant
-            0 <= i <= pages@.len(),
-            out@ == pages@.subrange(0, i as int),
-        decreases pages@.len() - i,
-    {
-        out.push(pages[i]);
-        proof {
-            assert(out@ =~= pages@.subrange(0, i as int + 1));
-        }
-        i = i + 1;
-    }
-    proof {
-        assert(pages@.subrange(0, pages@.len() as int) =~= pages@);
-    }
-    out
 }
 
 /// Clones a `Lender` without invoking external `Clone`.
@@ -355,6 +323,26 @@ pub(crate) fn clone_lender(l: &Lender) -> (res: Lender)
         session: l.session,
         owner: l.owner,
     }
+}
+
+/// Clones a `Vec<Key>`.
+pub(crate) fn clone_vec_key(src: &Vec<Key>) -> (res: Vec<Key>)
+    ensures
+        res@ =~= src@,
+{
+    let mut out: Vec<Key> = Vec::with_capacity(src.len());
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+            out@.len() == i as int,
+            forall|j: int| 0 <= j < i as int ==> out@[j] == src@[j],
+        decreases src@.len() - i,
+    {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    out
 }
 
 /// Clones a `Vec<u8>`.
@@ -435,6 +423,206 @@ pub(crate) fn clone_segments(src: &Segments) -> (res: Segments)
     {
         out.push(src[i]);
         i = i + 1;
+    }
+    out
+}
+
+/// Strictly sorted `Seq<Key>`.
+pub(crate) open spec fn keys_strictly_sorted(s: Seq<Key>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < j < s.len() ==> key_lt_spec(s[i], s[j])
+}
+
+/// Binary search on a strictly sorted slice of `Key`s.
+pub(crate) fn binary_search_key(keys: &[Key], target: &Key) -> (res: Result<usize, usize>)
+    requires
+        keys_strictly_sorted(keys@),
+    ensures
+        match res {
+            Ok(idx) => idx < keys@.len() && keys@[idx as int] == *target,
+            Err(pos) => {
+                &&& pos <= keys@.len()
+                &&& forall|i: int| 0 <= i < keys@.len() ==> keys@[i] != *target
+                &&& forall|i: int| 0 <= i < pos as int ==> key_lt_spec(keys@[i], *target)
+                &&& forall|i: int| pos as int <= i < keys@.len() ==> key_lt_spec(*target, keys@[i])
+            }
+        },
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = keys.len();
+    while lo < hi
+        invariant
+            0 <= lo <= hi <= keys@.len(),
+            keys_strictly_sorted(keys@),
+            forall|i: int| 0 <= i < lo as int ==> key_lt_spec(keys@[i], *target),
+            forall|i: int| hi as int <= i < keys@.len() ==> key_lt_spec(*target, keys@[i]),
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        match key_cmp(&keys[mid], target) {
+            Ordering::Equal => {
+                return Ok(mid);
+            }
+            Ordering::Less => {
+                proof {
+                    assert(key_lt_spec(keys@[mid as int], *target));
+                    assert forall|i: int| 0 <= i <= mid as int implies key_lt_spec(keys@[i], *target) by {
+                        if i < mid as int {
+                            assert(key_lt_spec(keys@[i], keys@[mid as int]));
+                            lemma_key_cmp_total_order(keys@[i], keys@[mid as int], *target);
+                        }
+                    };
+                }
+                lo = mid + 1;
+            }
+            Ordering::Greater => {
+                proof {
+                    lemma_key_cmp_total_order(*target, keys@[mid as int], *target);
+                    assert(key_lt_spec(*target, keys@[mid as int]));
+                    assert forall|i: int| mid as int <= i < keys@.len() implies key_lt_spec(*target, keys@[i]) by {
+                        if i > mid as int {
+                            assert(key_lt_spec(keys@[mid as int], keys@[i]));
+                            lemma_key_cmp_total_order(*target, keys@[mid as int], keys@[i]);
+                        }
+                    };
+                }
+                hi = mid;
+            }
+        }
+    }
+    proof {
+        assert forall|i: int| 0 <= i < keys@.len() implies keys@[i] != *target by {
+            if i < lo as int {
+                lemma_key_cmp_total_order(keys@[i], *target, *target);
+            } else {
+                lemma_key_cmp_total_order(*target, keys@[i], *target);
+            }
+        };
+    }
+    Err(lo)
+}
+
+/// Inserts `key` into a strictly sorted `Vec<Key>` if not already present.
+/// Returns `true` if inserted, `false` if already present.
+pub(crate) fn insert_sorted_unique_key(keys: &mut Vec<Key>, key: Key) -> (inserted: bool)
+    requires
+        keys_strictly_sorted(old(keys)@),
+    ensures
+        keys_strictly_sorted(final(keys)@),
+        inserted <==> !old(keys)@.contains(key),
+        final(keys)@.to_set() =~= old(keys)@.to_set().insert(key),
+{
+    match binary_search_key(keys.as_slice(), &key) {
+        Ok(idx) => {
+            let _ = idx;
+            proof {
+                assert(old(keys)@[idx as int] == key);
+                assert(old(keys)@.contains(key));
+            }
+            false
+        }
+        Err(pos) => {
+            keys.insert(pos, key);
+            proof {
+                assert forall|i: int, j: int|
+                    0 <= i < j < final(keys)@.len() implies key_lt_spec(final(keys)@[i], final(keys)@[j])
+                by {
+                    if j < pos as int {
+                        assert(final(keys)@[i] == old(keys)@[i]);
+                        assert(final(keys)@[j] == old(keys)@[j]);
+                    } else if j == pos as int {
+                        assert(final(keys)@[i] == old(keys)@[i]);
+                        assert(final(keys)@[j] == key);
+                    } else if i == pos as int {
+                        assert(final(keys)@[i] == key);
+                        assert(final(keys)@[j] == old(keys)@[j - 1]);
+                    } else if i > pos as int {
+                        assert(final(keys)@[i] == old(keys)@[i - 1]);
+                        assert(final(keys)@[j] == old(keys)@[j - 1]);
+                    } else {
+                        assert(i < pos as int && j > pos as int);
+                        assert(final(keys)@[i] == old(keys)@[i]);
+                        assert(final(keys)@[j] == old(keys)@[j - 1]);
+                    }
+                };
+                assert forall|k: Key|
+                    final(keys)@.to_set().contains(k) <==> old(keys)@.to_set().insert(key).contains(k)
+                by {
+                    if final(keys)@.to_set().contains(k) {
+                        let idx = choose|idx: int| 0 <= idx < final(keys)@.len() && final(keys)@[idx] == k;
+                        if idx < pos as int {
+                            assert(old(keys)@[idx] == k);
+                        } else if idx == pos as int {
+                            assert(k == key);
+                        } else {
+                            assert(old(keys)@[idx - 1] == k);
+                        }
+                    }
+                    if old(keys)@.to_set().insert(key).contains(k) {
+                        if k == key {
+                            assert(final(keys)@[pos as int] == key);
+                        } else {
+                            let idx = choose|idx: int| 0 <= idx < old(keys)@.len() && old(keys)@[idx] == k;
+                            if idx < pos as int {
+                                assert(final(keys)@[idx] == k);
+                            } else {
+                                assert(final(keys)@[idx + 1] == k);
+                            }
+                        }
+                    }
+                };
+            }
+            true
+        }
+    }
+}
+
+/// Builds a strictly sorted deduplicated `Vec<Key>` from a slice of keys.
+pub(crate) fn sort_dedup_keys(keys: &[Key]) -> (res: Vec<Key>)
+    ensures
+        keys_strictly_sorted(res@),
+        res@.to_set() =~= keys@.to_set(),
+{
+    let mut out: Vec<Key> = Vec::new();
+    let mut i: usize = 0;
+    while i < keys.len()
+        invariant
+            0 <= i <= keys@.len(),
+            keys_strictly_sorted(out@),
+            out@.to_set() =~= keys@.subrange(0, i as int).to_set(),
+        decreases keys@.len() - i,
+    {
+        let k = keys[i];
+        let _ = insert_sorted_unique_key(&mut out, k);
+        proof {
+            let sub1 = keys@.subrange(0, (i + 1) as int);
+            let sub0 = keys@.subrange(0, i as int);
+            assert(sub1 =~= sub0.push(k));
+            assert forall|x: Key|
+                sub1.to_set().contains(x) <==> sub0.to_set().insert(k).contains(x)
+            by {
+                if sub1.to_set().contains(x) {
+                    let j = choose|j: int| 0 <= j < i + 1 && #[trigger] sub1[j] == x;
+                    if j == i as int {
+                        assert(x == k);
+                    } else {
+                        assert(sub0[j] == x);
+                    }
+                }
+                if sub0.to_set().insert(k).contains(x) {
+                    if x == k {
+                        assert(sub1[i as int] == k);
+                    } else {
+                        let j = choose|j: int| 0 <= j < i && #[trigger] sub0[j] == x;
+                        assert(sub1[j] == x);
+                    }
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(keys@.subrange(0, keys@.len() as int) =~= keys@);
     }
     out
 }
@@ -1210,14 +1398,14 @@ pub(crate) fn take_units(
     taken
 }
 
-/// Checks whether a session's `Open` version window agrees with `VERSIONS` (`14`).
+/// Checks whether a session's `Open` version window agrees with `VERSIONS` (`13`).
 pub(crate) fn versions_agree(oldest: u32, newest: Option<u32>) -> (res: Result<u32, String>) {
     let hi = match newest {
         Some(0) | None => oldest,
         Some(v) => v,
     };
-    if oldest > 0 && oldest <= hi && oldest <= 14 && 14 <= hi {
-        return Ok(14);
+    if oldest > 0 && oldest <= hi && oldest <= 13 && 13 <= hi {
+        return Ok(13);
     }
     let mut msg = "the engine speaks versions ".to_owned();
     push_u64(&mut msg, oldest as u64);
@@ -1233,7 +1421,7 @@ pub(crate) fn versions_agree(oldest: u32, newest: Option<u32>) -> (res: Result<u
             push_u64(&mut msg, shown as u64);
         }
     }
-    msg.push_str(" of the buffer pool's interface and the buffer pool 14, which share none");
+    msg.push_str(" of the buffer pool's interface and the buffer pool 13, which share none");
     Err(msg)
 }
 
@@ -1482,8 +1670,289 @@ pub(crate) fn memory_desc_lt(a: &(String, Option<u32>), b: &(String, Option<u32>
     }
 }
 
+/// Strictly sorted `(Key, usize)` sequence by `Key`.
+pub(crate) open spec fn key_pairs_strictly_sorted(s: Seq<(Key, usize)>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < j < s.len() ==> key_lt_spec(s[i].0, s[j].0)
+}
+
+/// Binary search on a strictly sorted `&[(Key, usize)]`.
+pub(crate) fn binary_search_key_pair(pairs: &[(Key, usize)], target: &Key) -> (res: Result<usize, usize>)
+    requires
+        key_pairs_strictly_sorted(pairs@),
+    ensures
+        match res {
+            Ok(idx) => idx < pairs@.len() && pairs@[idx as int].0 == *target,
+            Err(pos) => {
+                &&& pos <= pairs@.len()
+                &&& forall|i: int| 0 <= i < pairs@.len() ==> pairs@[i].0 != *target
+                &&& forall|i: int| 0 <= i < pos as int ==> key_lt_spec(pairs@[i].0, *target)
+                &&& forall|i: int| pos as int <= i < pairs@.len() ==> key_lt_spec(*target, pairs@[i].0)
+            }
+        },
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = pairs.len();
+    while lo < hi
+        invariant
+            0 <= lo <= hi <= pairs@.len(),
+            key_pairs_strictly_sorted(pairs@),
+            forall|i: int| 0 <= i < lo as int ==> key_lt_spec(pairs@[i].0, *target),
+            forall|i: int| hi as int <= i < pairs@.len() ==> key_lt_spec(*target, pairs@[i].0),
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        match key_cmp(&pairs[mid].0, target) {
+            Ordering::Equal => return Ok(mid),
+            Ordering::Less => {
+                proof {
+                    assert(key_lt_spec(pairs@[mid as int].0, *target));
+                    assert forall|i: int| 0 <= i <= mid as int implies key_lt_spec(pairs@[i].0, *target) by {
+                        if i < mid as int {
+                            assert(key_lt_spec(pairs@[i].0, pairs@[mid as int].0));
+                            lemma_key_cmp_total_order(pairs@[i].0, pairs@[mid as int].0, *target);
+                        }
+                    };
+                }
+                lo = mid + 1;
+            }
+            Ordering::Greater => {
+                proof {
+                    lemma_key_cmp_total_order(*target, pairs@[mid as int].0, *target);
+                    assert forall|i: int| mid as int <= i < pairs@.len() implies key_lt_spec(*target, pairs@[i].0) by {
+                        if i > mid as int {
+                            assert(key_lt_spec(pairs@[mid as int].0, pairs@[i].0));
+                            lemma_key_cmp_total_order(*target, pairs@[mid as int].0, pairs@[i].0);
+                        }
+                    };
+                }
+                hi = mid;
+            }
+        }
+    }
+    proof {
+        assert forall|i: int| 0 <= i < pairs@.len() implies pairs@[i].0 != *target by {
+            if i < lo as int {
+                lemma_key_cmp_total_order(pairs@[i].0, *target, *target);
+            } else {
+                lemma_key_cmp_total_order(*target, pairs@[i].0, *target);
+            }
+        };
+    }
+    Err(lo)
+}
+
+/// Inserts or updates `(key, min(existing, idx))` in a strictly sorted `Vec<(Key, usize)>`.
+pub(crate) fn record_place_sorted(place: &mut Vec<(Key, usize)>, key: Key, idx: usize)
+    requires
+        key_pairs_strictly_sorted(old(place)@),
+    ensures
+        key_pairs_strictly_sorted(final(place)@),
+{
+    match binary_search_key_pair(place.as_slice(), &key) {
+        Ok(pos) => {
+            if idx < place[pos].1 {
+                let ghost old_p = place@;
+                place[pos] = (key, idx);
+                proof {
+                    assert forall|i: int, j: int| 0 <= i < j < place@.len() implies key_lt_spec(place@[i].0, place@[j].0) by {
+                        assert(place@[i].0 == old_p[i].0 && place@[j].0 == old_p[j].0);
+                    };
+                }
+            }
+        }
+        Err(pos) => {
+            let ghost old_p = place@;
+            place.insert(pos, (key, idx));
+            proof {
+                assert forall|i: int, j: int| 0 <= i < j < place@.len() implies key_lt_spec(place@[i].0, place@[j].0) by {
+                    if j < pos as int {
+                        assert(place@[i] == old_p[i] && place@[j] == old_p[j]);
+                    } else if i > pos as int {
+                        assert(place@[i] == old_p[i - 1] && place@[j] == old_p[j - 1]);
+                    } else if j == pos as int {
+                        assert(place@[i] == old_p[i] && place@[j].0 == key);
+                    } else if i == pos as int {
+                        assert(place@[i].0 == key && place@[j] == old_p[j - 1]);
+                    } else {
+                        assert(place@[i] == old_p[i] && place@[j] == old_p[j - 1]);
+                        assert(i < j - 1);
+                    }
+                };
+            }
+        }
+    }
+}
+
+/// Bottom-up O(N log N) double-buffered merge sort on `(Key, usize)` pairs by `(key, idx)`,
+/// reusing a single scratch buffer across passes instead of allocating per merge width.
+fn sort_key_pairs(mut items: Vec<(Key, usize)>) -> Vec<(Key, usize)> {
+    let n = items.len();
+    if n <= 1 {
+        return items;
+    }
+    let mut scratch: Vec<(Key, usize)> = Vec::with_capacity(n);
+    let mut width: usize = 1;
+    while width < n
+        invariant
+            items@.len() == n,
+            width >= 1,
+        decreases if n > width { n - width } else { 0 },
+    {
+        scratch.clear();
+        let mut left: usize = 0;
+        while left < n
+            invariant
+                items@.len() == n,
+                scratch@.len() == left,
+                0 <= left <= n,
+                width >= 1,
+            decreases n - left,
+        {
+            let mid = if width < n - left { left + width } else { n };
+            let right = if width < n - mid { mid + width } else { n };
+            let mut a = left;
+            let mut b = mid;
+            while a < mid && b < right
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases (mid - a) + (right - b),
+            {
+                let take_b = match key_cmp(&items[a].0, &items[b].0) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    Ordering::Equal => items[a].1 > items[b].1,
+                };
+                if take_b {
+                    scratch.push(items[b]);
+                    b = b + 1;
+                } else {
+                    scratch.push(items[a]);
+                    a = a + 1;
+                }
+            }
+            while a < mid
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases mid - a,
+            {
+                scratch.push(items[a]);
+                a = a + 1;
+            }
+            while b < right
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases right - b,
+            {
+                scratch.push(items[b]);
+                b = b + 1;
+            }
+            left = right;
+        }
+        let tmp = items;
+        items = scratch;
+        scratch = tmp;
+        if width > n - width {
+            break;
+        }
+        width = width + width;
+    }
+    items
+}
+
+/// Turns unsorted `(Key, idx)` eviction-order entries into a strictly sorted `Vec<(Key, usize)>`
+/// keeping the minimum `idx` per key, in O(N log N) time with a single scratch allocation.
+pub(crate) fn sort_and_dedup_place(raw: Vec<(Key, usize)>) -> (res: Vec<(Key, usize)>)
+    ensures
+        key_pairs_strictly_sorted(res@),
+{
+    let sorted = sort_key_pairs(raw);
+    let mut res: Vec<(Key, usize)> = Vec::with_capacity(sorted.len());
+    let mut i: usize = 0;
+    while i < sorted.len()
+        invariant
+            0 <= i <= sorted@.len(),
+            key_pairs_strictly_sorted(res@),
+        decreases sorted@.len() - i,
+    {
+        let key = sorted[i].0;
+        let idx = sorted[i].1;
+        if res.len() == 0 {
+            res.push((key, idx));
+        } else {
+            let last = res.len() - 1;
+            match key_cmp(&res[last].0, &key) {
+                Ordering::Less => {
+                    let ghost old_r = res@;
+                    res.push((key, idx));
+                    proof {
+                        assert forall|a: int, b: int| 0 <= a < b < res@.len() implies key_lt_spec(res@[a].0, res@[b].0) by {
+                            if b < old_r.len() {
+                                assert(res@[a] == old_r[a] && res@[b] == old_r[b]);
+                            } else if a < last as int {
+                                assert(key_lt_spec(old_r[a].0, old_r[last as int].0));
+                                lemma_key_cmp_total_order(old_r[a].0, old_r[last as int].0, key);
+                            }
+                        };
+                    }
+                }
+                Ordering::Equal => {
+                    if idx < res[last].1 {
+                        let ghost old_r = res@;
+                        res[last] = (key, idx);
+                        proof {
+                            assert forall|a: int, b: int| 0 <= a < b < res@.len() implies key_lt_spec(res@[a].0, res@[b].0) by {
+                                assert(res@[a].0 == old_r[a].0 && res@[b].0 == old_r[b].0);
+                            };
+                        }
+                    }
+                }
+                Ordering::Greater => {
+                    // Unreachable when `sorted` is ordered; keeps the postcondition unconditional.
+                    record_place_sorted(&mut res, key, idx);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    res
+}
+
+/// Looks up `key`'s earliest eviction position, or `usize::MAX` if absent.
+pub(crate) fn lookup_place_sorted(place: &[(Key, usize)], key: &Key) -> usize
+    requires
+        key_pairs_strictly_sorted(place@),
+{
+    match binary_search_key_pair(place, key) {
+        Ok(pos) => place[pos].1,
+        Err(_) => usize::MAX,
+    }
+}
+
 /// Tests membership of a `u8` in a slice.
 pub(crate) fn contains_u8(slice: &[u8], value: u8) -> bool {
+    let mut i: usize = 0;
+    while i < slice.len()
+        invariant
+            0 <= i <= slice@.len(),
+        decreases slice@.len() - i,
+    {
+        if slice[i] == value {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Tests membership of a `usize` (`BlockId`) in a slice.
+pub(crate) fn contains_usize(slice: &[usize], value: usize) -> bool {
     let mut i: usize = 0;
     while i < slice.len()
         invariant
@@ -1592,6 +2061,180 @@ pub(crate) fn sort_keys_vec(items: &mut Vec<Key>) {
         }
         width = width + width;
     }
+}
+
+/// Bottom-up O(N log N) double-buffered merge sort on `Vec<(usize, Key)>` by `(place, key)`.
+pub(crate) fn sort_place_keys(mut items: Vec<(usize, Key)>) -> Vec<(usize, Key)> {
+    let n = items.len();
+    if n <= 1 {
+        return items;
+    }
+    let mut scratch: Vec<(usize, Key)> = Vec::with_capacity(n);
+    let mut width: usize = 1;
+    while width < n
+        invariant
+            items@.len() == n,
+            width >= 1,
+        decreases if n > width { n - width } else { 0 },
+    {
+        scratch.clear();
+        let mut left: usize = 0;
+        while left < n
+            invariant
+                items@.len() == n,
+                scratch@.len() == left,
+                0 <= left <= n,
+                width >= 1,
+            decreases n - left,
+        {
+            let mid = if width < n - left { left + width } else { n };
+            let right = if width < n - mid { mid + width } else { n };
+            let mut a = left;
+            let mut b = mid;
+            while a < mid && b < right
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases (mid - a) + (right - b),
+            {
+                let take_b = if items[a].0 > items[b].0 {
+                    true
+                } else if items[a].0 < items[b].0 {
+                    false
+                } else {
+                    match key_cmp(&items[a].1, &items[b].1) {
+                        Ordering::Greater => true,
+                        Ordering::Less | Ordering::Equal => false,
+                    }
+                };
+                if take_b {
+                    scratch.push(items[b]);
+                    b = b + 1;
+                } else {
+                    scratch.push(items[a]);
+                    a = a + 1;
+                }
+            }
+            while a < mid
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases mid - a,
+            {
+                scratch.push(items[a]);
+                a = a + 1;
+            }
+            while b < right
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases right - b,
+            {
+                scratch.push(items[b]);
+                b = b + 1;
+            }
+            left = right;
+        }
+        let tmp = items;
+        items = scratch;
+        scratch = tmp;
+        if width > n - width {
+            break;
+        }
+        width = width + width;
+    }
+    items
+}
+
+/// Bottom-up O(N log N) double-buffered merge sort on `Vec<(usize, (Key, u8, u16, u8, Groups, Groups))>` by `(place, key)`.
+pub(crate) fn sort_listing_entries(
+    mut items: Vec<(usize, (Key, u8, u16, u8, Groups, Groups))>,
+) -> Vec<(usize, (Key, u8, u16, u8, Groups, Groups))> {
+    let n = items.len();
+    if n <= 1 {
+        return items;
+    }
+    let mut scratch: Vec<(usize, (Key, u8, u16, u8, Groups, Groups))> = Vec::with_capacity(n);
+    let mut width: usize = 1;
+    while width < n
+        invariant
+            items@.len() == n,
+            width >= 1,
+        decreases if n > width { n - width } else { 0 },
+    {
+        scratch.clear();
+        let mut left: usize = 0;
+        while left < n
+            invariant
+                items@.len() == n,
+                scratch@.len() == left,
+                0 <= left <= n,
+                width >= 1,
+            decreases n - left,
+        {
+            let mid = if width < n - left { left + width } else { n };
+            let right = if width < n - mid { mid + width } else { n };
+            let mut a = left;
+            let mut b = mid;
+            while a < mid && b < right
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases (mid - a) + (right - b),
+            {
+                let take_b = if items[a].0 > items[b].0 {
+                    true
+                } else if items[a].0 < items[b].0 {
+                    false
+                } else {
+                    match key_cmp(&items[a].1.0, &items[b].1.0) {
+                        Ordering::Greater => true,
+                        Ordering::Less | Ordering::Equal => false,
+                    }
+                };
+                if take_b {
+                    scratch.push(items[b]);
+                    b = b + 1;
+                } else {
+                    scratch.push(items[a]);
+                    a = a + 1;
+                }
+            }
+            while a < mid
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases mid - a,
+            {
+                scratch.push(items[a]);
+                a = a + 1;
+            }
+            while b < right
+                invariant
+                    items@.len() == n,
+                    left <= a <= mid <= b <= right <= n,
+                    scratch@.len() == left + (a - left) + (b - mid),
+                decreases right - b,
+            {
+                scratch.push(items[b]);
+                b = b + 1;
+            }
+            left = right;
+        }
+        let tmp = items;
+        items = scratch;
+        scratch = tmp;
+        if width > n - width {
+            break;
+        }
+        width = width + width;
+    }
+    items
 }
 
 /// Bottom-up O(N log N) merge sort on `Vec<(u32, u32)>` lexicographically.

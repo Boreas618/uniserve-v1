@@ -25,7 +25,7 @@ fn a_lend_takes_effect_at_its_stamps_and_its_return_releases_the_owner() {
             cause: Cause::Owner
         })
     );
-    fixture.advance(PREFILL, 2);
+    fixture.pool.advance(SERVING, PREFILL, 2);
     fixture.checked();
     assert_eq!(fixture.response(lend), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), before - 2, "the lent blocks stay");
@@ -83,12 +83,8 @@ fn an_import_fills_blocks_of_its_own_from_the_lent_ones_which_it_holds_until_its
     assert_eq!(fixture.free(UNITS), before - 4);
     let work = fixture.pool.import_work((QUEUE, id)).unwrap();
     let region = fixture.pool.region_name(UNITS).to_owned();
-    let name = |unit: u32| vec![(region.clone(), u64::from(unit) * PAGE, PAGE)];
-    let written: Vec<u32> = work
-        .pages
-        .iter()
-        .map(|(.., to, _)| u32::try_from(to[0].1 / PAGE).unwrap())
-        .collect();
+    let name = |unit: u32| vec![(region.clone(), unit, 1)];
+    let written: Vec<u32> = work.pages.iter().map(|(.., to, _)| to[0].1).collect();
     assert_eq!(
         work.pages,
         [
@@ -112,8 +108,14 @@ fn an_import_fills_blocks_of_its_own_from_the_lent_ones_which_it_holds_until_its
     assert_eq!(fixture.free(UNITS), before - 4);
     fixture.pool.ended((QUEUE, id), true);
     fixture.checked();
-    let pages = written.iter().map(|unit| page(*unit)).collect();
-    assert_eq!(fixture.response(id), Some(Completion::Imported { pages }));
+    let runs = written.iter().map(|unit| (UNITS, *unit, 1)).collect();
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Imported {
+            runs,
+            evicted: Vec::new()
+        })
+    );
     assert_eq!(fixture.free(UNITS), before - 2);
     assert_eq!(fixture.release(2, 0, 2, Vec::new()), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), before);
@@ -156,11 +158,16 @@ fn an_import_whose_executor_is_lost_fails_and_holds_its_blocks_until_its_end() {
     // Neither the lent blocks it reads nor the blocks it writes are given to anyone else.
     assert_eq!(fixture.free(UNITS), before - 4);
     fixture.attach(3, DECODE);
+    let one = Request::Allocate {
+        owner: OwnerId(3),
+        class: KV,
+        at: 0,
+        count: 1,
+        units: 0,
+    };
     assert_eq!(
-        fixture.grow(3, 1),
-        Some(Completion::Shortage {
-            owner: Some(OwnerId(3))
-        }),
+        fixture.ask(one),
+        Some(Completion::Full { region: UNITS }),
         "a lost task's blocks were given to another owner"
     );
     // A second loss changes nothing more.
@@ -174,6 +181,182 @@ fn an_import_whose_executor_is_lost_fails_and_holds_its_blocks_until_its_end() {
     assert_eq!(fixture.response(id), None);
     assert_eq!(fixture.free(UNITS), before);
     assert!(!fixture.pool.tasks(&[]));
+}
+
+/// An import naming two classes of different block sizes in the same region (such as 1-unit KV
+/// blocks and multi-unit recurrent state blocks) must verify contiguous room for every size and
+/// allocate larger blocks first so small blocks never fragment a multi-unit run or produce empty
+/// runs.
+#[test]
+fn an_import_with_multiple_block_sizes_in_one_region_checks_and_packs_all_sizes() {
+    const STATE: u8 = 4;
+    let mut pool = BufferPool::new((1_000, 1_000));
+    for space in 0..8 {
+        pool.grant(space, 0, 1 << 20);
+    }
+    // 10 units total: lender uses 1 KV (1 unit) + 1 state (4 units) = 5 units, leaving 5 free
+    // units for the importer (exact fit: 1 unit + 4 contiguous units).
+    assert_eq!(
+        pool.open_region("units", Medium::Device, 0, (64, 64), 1, 10, 11),
+        UNITS
+    );
+    pool.open_region("prefill rows", Medium::Device, 1, (8, 8), 1, 2, 3);
+    pool.open_region("decode rows", Medium::Device, 2, (8, 8), 1, 2, 3);
+    let mut reserved = Memories::NONE;
+    for memory in [("prefill".to_owned(), None), ("decode".to_owned(), None)] {
+        pool.number_memory(memory, &mut reserved);
+    }
+    let (mut cls, traj) = classes();
+    cls.push(Class {
+        units: 4,
+        host: None,
+        tensors: [STATE + 1; 32],
+        encoding: [0; 32],
+    });
+    let regions = || vec![vec![UNITS], Vec::new(), Vec::new(), Vec::new(), vec![UNITS]];
+    pool.open(
+        SERVING,
+        1,
+        false,
+        (cls, traj),
+        vec![
+            (PREFILL, Group::new(0, 1, regions())),
+            (DECODE, Group::new(1, 2, regions())),
+        ],
+    );
+
+    let mut number = 0_u64;
+    let mut ask = |pool: &mut BufferPool, request| {
+        number += 1;
+        let id = RequestId(number);
+        pool.take(QUEUE, id, request);
+        pool.check().unwrap();
+        let completion = drain_completions(pool)
+.into_iter()
+.find(|(queue, done, _)| *queue == QUEUE && *done == id)
+.map(|(.., completion)| completion);
+        (id, completion)
+    };
+
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Attach {
+                owner: OwnerId(1),
+                group: PREFILL
+            }
+        )
+.1,
+        Some(Completion::Attached {.. })
+    ));
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Allocate {
+                owner: OwnerId(1),
+                class: KV,
+                at: 0,
+                count: 1,
+                units: 0,
+            }
+        )
+.1,
+        Some(Completion::Allocated {.. })
+    ));
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Allocate {
+                owner: OwnerId(1),
+                class: STATE,
+                at: 0,
+                count: 1,
+                units: 0,
+            }
+        )
+.1,
+        Some(Completion::Allocated {.. })
+    ));
+    assert_eq!(
+        ask(
+            &mut pool,
+            Request::Lend {
+                owner: OwnerId(1),
+                lease: 1_000,
+                after: Vec::new(),
+            }
+        )
+.1,
+        Some(Completion::Done)
+    );
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Attach {
+                owner: OwnerId(2),
+                group: DECODE
+            }
+        )
+.1,
+        Some(Completion::Attached {.. })
+    ));
+
+    // Import 1-unit KV class FIRST and 4-unit STATE class SECOND into the remaining 5 units.
+    // A naive single-size room check or small-first allocation would fail or emit empty runs.
+    let (id, immediate) = ask(
+        &mut pool,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 1), (STATE, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: SERVING,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(immediate, None);
+    assert_eq!(drain_started(&mut pool), [(QUEUE, id)]);
+    let work = pool.import_work((QUEUE, id)).unwrap();
+    assert_eq!(work.pages.len(), 2);
+    assert_eq!(work.pages[0].0, KV);
+    assert_eq!(work.pages[0].2.len(), 1);
+    assert_eq!(work.pages[0].2[0].2, 1);
+    assert_eq!(work.pages[1].0, STATE);
+    assert_eq!(work.pages[1].2.len(), 1);
+    assert_eq!(work.pages[1].2[0].2, 4);
+
+    // A second import with only 0 free units left returns `Full` rather than emitting empty runs.
+    assert!(matches!(
+        ask(
+            &mut pool,
+            Request::Attach {
+                owner: OwnerId(3),
+                group: DECODE
+            }
+        )
+.1,
+        Some(Completion::Attached {.. })
+    ));
+    let (_, full) = ask(
+        &mut pool,
+        Request::Import {
+            owner: OwnerId(3),
+            tables: vec![(KV, 0, 1), (STATE, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: SERVING,
+                owner: OwnerId(1),
+            },
+            push: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(full, Some(Completion::Full { region: UNITS }));
 }
 
 /// A handoff's span is its import's task's: it begins as the task starts and ends as it ends,
@@ -289,8 +472,8 @@ fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
     assert_eq!(
         blocks,
         [
-            (KV, 0, vec![(region.clone(), u64::from(lent[0]) * PAGE, PAGE)]),
-            (KV, 1, vec![(region, u64::from(lent[1]) * PAGE, PAGE)])
+            (KV, 0, vec![(region.clone(), lent[0], 1)]),
+            (KV, 1, vec![(region, lent[1], 1)])
         ]
     );
     assert_eq!(fixture.pool.borrow(7, SERVING, OwnerId(9)), None);
@@ -333,21 +516,23 @@ fn a_borrow_whose_connection_closes_keeps_its_blocks_until_its_revocation_is_ans
     assert_eq!(revoke.lend(), (SERVING, OwnerId(1)));
     assert_eq!(revoke.memories(), ["prefill".to_owned()]);
     assert_eq!(
-        revoke.pages(),
-        [
-            (region.clone(), u64::from(lent[0]) * PAGE, PAGE),
-            (region, u64::from(lent[1]) * PAGE, PAGE)
-        ]
+        revoke.runs(),
+        [(region.clone(), lent[0], 1), (region, lent[1], 1)]
     );
 
     // Nothing else is given the lent blocks while the revocation is not answered.
     assert_eq!(fixture.free(UNITS), before - 2);
     fixture.attach(2, DECODE);
+    let all = Request::Allocate {
+        owner: OwnerId(2),
+        class: KV,
+        at: 0,
+        count: before - 1,
+        units: 0,
+    };
     assert_eq!(
-        fixture.grow(2, before - 1),
-        Some(Completion::Shortage {
-            owner: Some(OwnerId(2))
-        }),
+        fixture.ask(all),
+        Some(Completion::Full { region: UNITS }),
         "a borrowed block was given while what reads it may still run"
     );
     // A closed connection returns nothing, and closes once.
@@ -454,15 +639,15 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
     }
 
     // Each replica is a session of its own: one group over a memory of its own, whose KV blocks
-    // are pages of an arena of one page.
+    // are taken from a region of one unit.
     let mut fixture = Fixture::new();
     let mut replicas = Vec::new();
     for (session, space, memory, slots) in [(2, 8, 0, 1), (3, 9, 1, 2)] {
         fixture.pool.grant(space, 0, 1 << 20);
         let name = format!("units of replica {session}");
         let units = fixture
-            .pool
-            .open_region(&name, Medium::Device, space, (PAGE, PAGE), 0, 2, 2);
+.pool
+.open_region(&name, Medium::Device, space, (64, 64), 1, 1, 2);
         let regions = vec![vec![units], Vec::new(), vec![5, 6], vec![5]];
         fixture.pool.open(
             session,
@@ -471,7 +656,6 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
             classes(),
             vec![(GroupId(0), group(memory, slots, regions, PART))],
         );
-        fixture.arena((session, 0), units, 1);
         replicas.push(((session, 0), units));
     }
     fixture.checked();
@@ -491,14 +675,16 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
             asked(&mut fixture, queue, attach(1)),
             Some(Completion::Attached {.. })
         ));
-        let grow = Request::Grow {
-            group: GroupId(0),
-            stamp: 1,
-            items: vec![(OwnerId(1), 1)],
+        let allocate = Request::Allocate {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            count: 1,
+            units: 0,
         };
         assert!(matches!(
-            asked(&mut fixture, queue, grow),
-            Some(Completion::Place { .. })
+            asked(&mut fixture, queue, allocate),
+            Some(Completion::Allocated {.. })
         ));
         let lend = Request::Lend {
             owner: OwnerId(1),
@@ -512,17 +698,15 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         ));
     }
 
-    // Each continuation's import finds its replica's only page lent to the other's: it takes
+    // Each continuation's import finds its replica's only unit lent to the other's: it takes
     // nothing and starts no task, and its admission returns it to the queue. Asked again before
     // the leases pass, it finds no room still.
     for now in [100, 149] {
         fixture.pool.tick(now);
         fixture.checked();
-        let short = Some(Completion::Shortage {
-            owner: Some(OwnerId(2)),
-        });
-        assert_eq!(asked(&mut fixture, one, crossing(3)), short);
-        assert_eq!(asked(&mut fixture, two, crossing(2)), short);
+        let full = |region| Some(Completion::Full { region });
+        assert_eq!(asked(&mut fixture, one, crossing(3)), full(units_one));
+        assert_eq!(asked(&mut fixture, two, crossing(2)), full(units_two));
         assert_eq!(drain_started(&mut fixture.pool), Vec::new());
         assert_eq!((fixture.free(units_one), fixture.free(units_two)), (0, 0));
     }
@@ -539,14 +723,16 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
             asked(&mut fixture, queue, crossing(from)),
             Some(Completion::Failed)
         );
-        let grow = Request::Grow {
-            group: GroupId(0),
-            stamp: 1,
-            items: vec![(OwnerId(2), 1)],
+        let allocate = Request::Allocate {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            count: 1,
+            units: 0,
         };
         assert!(matches!(
-            asked(&mut fixture, queue, grow),
-            Some(Completion::Place { .. })
+            asked(&mut fixture, queue, allocate),
+            Some(Completion::Allocated {.. })
         ));
         assert_eq!(fixture.free(units), 0);
     }
@@ -578,7 +764,8 @@ fn a_prefetch_brings_the_leading_keys_into_the_host_tier_by_its_deadline() {
     assert_eq!(
         fixture.response(id),
         Some(Completion::Prefetched {
-            found: 1
+            found: 1,
+            evicted: Vec::new()
         })
     );
     assert_eq!(drain_stopped(&mut fixture.pool), [(QUEUE, id)]);
@@ -598,7 +785,8 @@ fn a_prefetch_brings_the_leading_keys_into_the_host_tier_by_its_deadline() {
     assert_eq!(
         fixture.ask(again),
         Some(Completion::Prefetched {
-            found: 1
+            found: 1,
+            evicted: Vec::new()
         })
     );
 }
@@ -628,7 +816,8 @@ fn a_prefetch_whose_remote_get_failed_caches_nothing_and_frees_its_unit() {
     assert_eq!(
         fixture.response(id),
         Some(Completion::Prefetched {
-            found: 1
+            found: 1,
+            evicted: Vec::new()
         })
     );
     assert_eq!(fixture.listing(), [(key(1), KV, 64, 0b010, 0, 0b11)]);
@@ -667,7 +856,8 @@ fn tasks_past_their_deadlines_at_one_tick_are_responded_to_in_the_order_of_their
             assert_eq!(
                 completion,
                 Completion::Prefetched {
-                    found: 0
+                    found: 0,
+                    evicted: Vec::new()
                 }
             );
             request
@@ -680,6 +870,62 @@ fn tasks_past_their_deadlines_at_one_tick_are_responded_to_in_the_order_of_their
 .map(|(_, request)| request)
 .collect();
     assert_eq!(stopped, by_deadline);
+}
+
+#[test]
+fn a_prefetch_into_a_full_host_tier_evicts_in_the_order_and_names_what_it_evicted() {
+    let mut fixture = Fixture::new();
+    fixture.cached(1, 1);
+    fixture.cached(2, 2);
+    let store = fixture.submit(
+        QUEUE,
+        Request::Store {
+            group: PREFILL,
+            keys: vec![key(1), key(2)],
+            tier: Medium::Host,
+        },
+    );
+    assert_eq!(
+        fixture.finish(store, true),
+        Some(Completion::Stored { keys: Vec::new() })
+    );
+    assert_eq!(fixture.free(HOST), 0);
+
+    // The host pool's two units hold the two copies; the queue pair's order
+    // there names one of them.
+    fixture.ask(Request::Victims {
+        region: HOST,
+        keys: vec![key(2)],
+    });
+    let prefetch = Request::Prefetch {
+        group: PREFILL,
+        class: KV,
+        units: 0,
+        keys: vec![key(5), key(6)],
+        deadline: 50,
+    };
+    let id = fixture.submit(QUEUE, prefetch);
+
+    // The order makes room for the first key only.
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, id)]);
+    assert_eq!(fixture.pool.work((QUEUE, id)).len(), 1);
+    fixture.pool.done((QUEUE, id), 64);
+    fixture.checked();
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Prefetched {
+            found: 1,
+            evicted: vec![key(2)]
+        })
+    );
+    // The listing states the installed order's key first; the tiers are read by key.
+    let mut host: Vec<(Key, u8)> = fixture
+.listing()
+.into_iter()
+.map(|(key, _, _, tiers, _, _)| (key, tiers & 0b010))
+.collect();
+    host.sort_unstable();
+    assert_eq!(host, [(key(1), 0b010), (key(2), 0), (key(5), 0b010)]);
 }
 
 #[test]
@@ -709,8 +955,8 @@ fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_ke
         fixture.pool.work((QUEUE, put)),
         [(
             Some(key(7)),
-            vec![run(HOST, 0, 1)],
-            vec![run(HOST, 0, 1)],
+            vec![(HOST, 0, 1)],
+            vec![(HOST, 0, 1)],
             Validity::In(PART),
             Memories::NONE
         )]
