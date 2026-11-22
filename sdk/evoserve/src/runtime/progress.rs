@@ -11,8 +11,9 @@
 //!
 //! Every step begins with [`PrepareInputs`]: from the progress of the slot each row continues and
 //! from what the host stages for the step (each row's slot and token count, a prompt row's prompt
-//! tokens and their rotary positions, each row's random stream), it computes the step's token
-//! ids, their parents, rotary positions, cache slots and random draws. Each is a function of a
+//! tokens, their rotary positions and the prompt token after them, each row's random stream), it
+//! computes the step's token ids, their parents, rotary positions, cache slots, draw positions,
+//! random draws and following tokens. Each is a function of a
 //! position: a cache slot is a lookup of the slot's page table, a draw is Philox4x32-10 at the
 //! request's key and the position of the token it chooses (the base's `philox` addressing), so
 //! the host enumerates nothing. A row continues either from its staged prompt tokens or from its
@@ -24,6 +25,7 @@
 //!               positions[t] = staged_positions[t]
 //!               slots[t]     = staged_slots[t]
 //!               drawn[t]     = draw + t
+//!               following[t] = staged[t + 1]                      staged_following[row] for its last
 //! device row    ids[t]       = future[slot, t]                    0 past the slot's proposals
 //!               parents[t]   = future_parents[slot, t]           −1 for t = 0; a chain, or a tree
 //!               positions[t] = logical + depth(t)                 depth(first) = 0
@@ -33,9 +35,14 @@
 //!                              where writable[row, cache[t] / page] ≠ 0, NO_SLOT elsewhere
 //!                              (past the table, no page, or a page no batch may write)
 //!               refused[r]   = 1 when a token of the row takes NO_SLOT so, 0 otherwise
+//!               following[t] = u32::MAX                           the step chooses it
 //! every row     seq_lens[r]  = start + count                      start: staged, or the slot's length
 //!               draws[s, t]  = Philox(key, drawn[t], stage s)     s = 0 sampling, 1 acceptance
 //! ```
+//!
+//! `following` is the input a context declared [`after`](crate::context::Context::after) its
+//! positions embeds: the prompt's token after each staged token is known on the host, and a
+//! token whose successor the step itself chooses (a device row's, a prompt's last) has none yet.
 //!
 //! [`Outputs::commit`]: crate::model::Outputs::commit
 //! [`Outputs::propose`]: crate::model::Outputs::propose
@@ -124,6 +131,16 @@ pub struct PrepareArgs<'a> {
     /// The tokens per recurrent-state checkpoint block of `state_tables`; `0` disables device
     /// checkpoint calculation and writes `0` / `u32::MAX`.
     pub state_page: usize,
+    /// `[rows]` U32: for a staged row, the prompt token after its last staged token; `u32::MAX`
+    /// for a row that ends the prompt or continues from the device.
+    pub staged_following: &'a Tensor,
+    /// `[tokens]` U32: receives the token after each token: for a staged token the next staged
+    /// one, or `staged_following[row]` after the row's last; `u32::MAX` for a token whose
+    /// following token this step chooses (a device row's, a prompt's last).
+    pub following: &'a mut Tensor,
+    /// `[tokens]` I32: receives each token's draw position, the position of the token its choice
+    /// is (`drawn[t]` of the module documentation), which the step's commit reads.
+    pub drawn: &'a mut Tensor,
 }
 
 impl Op for PrepareInputs {
@@ -156,6 +173,9 @@ impl Op for PrepareInputs {
             Arg::Write(arguments.refused),
             Arg::from(arguments.page),
             Arg::from(arguments.state_page),
+            Arg::Read(arguments.staged_following),
+            Arg::Write(arguments.following),
+            Arg::Write(arguments.drawn),
         ]
     }
 
@@ -185,6 +205,9 @@ impl Op for PrepareInputs {
             refused,
             page,
             state_page,
+            staged_following,
+            following,
+            drawn,
         ] = listed(Self::NAME, arguments)?;
         Ok(PrepareArgs {
             lengths: lengths.read()?,
@@ -211,6 +234,9 @@ impl Op for PrepareInputs {
             refused: refused.write()?,
             page: page.integer()?,
             state_page: state_page.integer()?,
+            staged_following: staged_following.read()?,
+            following: following.write()?,
+            drawn: drawn.write()?,
         })
     }
 }
@@ -275,5 +301,164 @@ impl Op for Accept {
             commit: commit.write()?,
             committed: committed.write()?,
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::mem::ManuallyDrop;
+
+    use super::*;
+
+    /// `N` tensors of handles `1..=N`, never released: they name storage no base holds.
+    fn tensors<const N: usize>() -> [ManuallyDrop<Tensor>; N] {
+        std::array::from_fn(|index| ManuallyDrop::new(Tensor::from_handle(index as u32 + 1)))
+    }
+
+    /// Each argument of a list as its access and its handle, or as its integer.
+    fn described(arguments: &[Arg<'_>]) -> Vec<(&'static str, i128)> {
+        arguments
+            .iter()
+            .map(|argument| match argument {
+                Arg::Read(tensor) => ("read", i128::from(tensor.handle())),
+                Arg::Write(tensor) => ("write", i128::from(tensor.handle())),
+                Arg::Integer(value) => ("integer", *value),
+                other => panic!("an operator's list holds no {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A run of an expected argument list: tensors of the next handles, counted from 1 over the
+    /// whole list, or one integer.
+    enum Run {
+        Read(u32),
+        Write(u32),
+        Integer(i128),
+    }
+
+    /// The argument list `runs` describe, as [`described`] states it.
+    fn expected(runs: &[Run]) -> Vec<(&'static str, i128)> {
+        let mut handle = 0;
+        let mut next = |count: u32, access: &'static str| {
+            (0..count)
+                .map(|_| {
+                    handle += 1;
+                    (access, i128::from(handle))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        runs.iter()
+            .flat_map(|run| match *run {
+                Run::Read(count) => next(count, "read"),
+                Run::Write(count) => next(count, "write"),
+                Run::Integer(value) => vec![("integer", value)],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prepare_inputs_lists_its_arguments_in_order_and_reads_each_back_into_its_field() {
+        let mut held = tensors::<25>();
+        let [
+            lengths,
+            future,
+            future_parents,
+            logical,
+            sampling,
+            rows,
+            staged,
+            staged_positions,
+            staged_slots,
+            tables,
+            writable,
+            seeds,
+            state_tables,
+            ids,
+            parents,
+            positions,
+            slots,
+            draws,
+            seq_lens,
+            checkpoints,
+            checkpoint_blocks,
+            refused,
+            staged_following,
+            following,
+            drawn,
+        ] = &mut held;
+        let mut arguments = PrepareArgs {
+            lengths,
+            future,
+            future_parents,
+            logical,
+            sampling,
+            rows,
+            staged,
+            staged_positions,
+            staged_slots,
+            tables,
+            writable,
+            seeds,
+            state_tables,
+            ids,
+            parents,
+            positions,
+            slots,
+            draws,
+            seq_lens,
+            checkpoints,
+            checkpoint_blocks,
+            refused,
+            page: 16,
+            state_page: 64,
+            staged_following,
+            following,
+            drawn,
+        };
+
+        // The 13 tensors read, the 9 written and the two page sizes, then the following
+        // token's tensor read and the two written.
+        let list = PrepareInputs::arguments(&mut arguments);
+        let runs = [
+            Run::Read(13),
+            Run::Write(9),
+            Run::Integer(16),
+            Run::Integer(64),
+            Run::Read(1),
+            Run::Write(2),
+        ];
+        assert_eq!(described(&list), expected(&runs));
+
+        let read = PrepareInputs::from_arguments(list).unwrap();
+        let fields = [
+            read.lengths.handle(),
+            read.future.handle(),
+            read.future_parents.handle(),
+            read.logical.handle(),
+            read.sampling.handle(),
+            read.rows.handle(),
+            read.staged.handle(),
+            read.staged_positions.handle(),
+            read.staged_slots.handle(),
+            read.tables.handle(),
+            read.writable.handle(),
+            read.seeds.handle(),
+            read.state_tables.handle(),
+            read.ids.handle(),
+            read.parents.handle(),
+            read.positions.handle(),
+            read.slots.handle(),
+            read.draws.handle(),
+            read.seq_lens.handle(),
+            read.checkpoints.handle(),
+            read.checkpoint_blocks.handle(),
+            read.refused.handle(),
+            read.staged_following.handle(),
+            read.following.handle(),
+            read.drawn.handle(),
+        ];
+        assert_eq!(fields, std::array::from_fn(|index| index as u32 + 1));
+        assert_eq!((read.page, read.state_page), (16, 64));
     }
 }
