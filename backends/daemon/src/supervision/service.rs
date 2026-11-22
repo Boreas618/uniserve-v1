@@ -289,6 +289,41 @@ pub(crate) struct Membership {
     /// ends with its asker's connection when its node is lost: no preparation runs across an
     /// exec, which waits for the update in flight to end.
     pub(crate) forwarded: Vec<(Asker, u64)>,
+    /// The launches the member replied it started and has not reported ended, each as
+    /// [`InDoubt`] names it: they become in doubt when the member is lost.
+    pub(crate) started: Vec<InDoubt>,
+}
+
+/// A launch whose processes run on a node the leader lost: the node's daemon may run on (a
+/// partition, an expired keepalive) and end them only once it sees its connection fail too, so
+/// whether they ended is unknown, and no stop proves it. The leader keeps it in doubt for as long
+/// as it serves.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InDoubt {
+    /// The node the launch ran on.
+    pub(crate) host: String,
+    /// The worker group, rank and launch generation of the process.
+    pub(crate) group: String,
+    pub(crate) rank: u32,
+    pub(crate) generation: u64,
+}
+
+impl InDoubt {
+    /// The launch `spawn` started.
+    fn of(spawn: &process::Spawn) -> Self {
+        Self {
+            host: spawn.host.clone(),
+            group: spawn.group.clone(),
+            rank: spawn.rank,
+            generation: spawn.generation,
+        }
+    }
+
+    /// Whether a stop of `group`, of launch generation `generation` when it names one, would
+    /// end this launch.
+    fn stopped_by(&self, group: &str, generation: Option<u64>) -> bool {
+        self.group == group && generation.is_none_or(|generation| generation == self.generation)
+    }
 }
 
 impl Membership {
@@ -382,6 +417,7 @@ impl Joins {
                     version,
                     connection,
                     forwarded: Vec::new(),
+                    started: Vec::new(),
                 });
             }
         }
@@ -672,6 +708,7 @@ pub(crate) fn serve_leader(
             stops: HashMap::new(),
             pending: HashMap::new(),
             spawning: HashMap::new(),
+            in_doubt: Vec::new(),
             updater,
         },
         stop,
@@ -703,6 +740,8 @@ pub(crate) struct LeaderService {
     /// reply, which names the process the updater is told of ([`LeaderService::follow_spawn`]).
     /// The launch they carry is left out.
     spawning: HashMap<(Asker, u64), process::Spawn>,
+    /// The launches of the nodes this leader lost, whose end no stop can prove.
+    in_doubt: Vec<InDoubt>,
     updater: Updater,
 }
 
@@ -1000,7 +1039,13 @@ impl LeaderService {
                                 connection,
                                 exit: Some(exit),
                             })),
-                    })) => exits.push((Asker::of_wire(connection), exit)),
+                    })) => {
+                        member.started.retain(|started| {
+                            (started.group.as_str(), started.rank, started.generation)
+                                != (exit.group.as_str(), exit.rank, exit.generation)
+                        });
+                        exits.push((Asker::of_wire(connection), exit));
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => break,
                     Err(error) => {
@@ -1017,6 +1062,14 @@ impl LeaderService {
         for (node_rank, asker, reply) in replies {
             let key = (asker, reply.id);
             if let Some(spawn) = self.spawning.remove(&key) {
+                if matches!(reply.kind, Some(reply::Kind::Spawned(_)))
+                    && let Some(member) = self
+                        .members
+                        .iter_mut()
+                        .find(|member| member.node_rank == node_rank)
+                {
+                    member.started.push(InDoubt::of(&spawn));
+                }
                 self.started(&spawn, &reply);
             }
             let Some(stop) = self.stops.get_mut(&key) else {
@@ -1052,6 +1105,16 @@ impl LeaderService {
             .iter()
             .filter(|member| lost.contains(&member.node_rank))
         {
+            // What it started, and what it may have started for a spawn it never replied to, is
+            // in doubt from now on.
+            self.in_doubt.extend(member.started.iter().cloned());
+            self.in_doubt.extend(
+                member
+                    .forwarded
+                    .iter()
+                    .filter_map(|key| self.spawning.get(key))
+                    .map(InDoubt::of),
+            );
             let why = format!(
                 "the daemon of node {} ({}) was lost before it replied",
                 member.node_rank, member.host
@@ -1135,6 +1198,26 @@ impl LeaderService {
                 self.spawning.insert((asker, request.id), spawn);
             }
         }
+    }
+
+    /// Why a stop `request` cannot prove the end of every launch it names: some of them ran on a
+    /// node this leader lost ([`InDoubt`]); `None` for any other request.
+    fn doubt(&self, request: &Request) -> Option<String> {
+        let Some(request::Kind::Stop(stop)) = &request.kind else {
+            return None;
+        };
+        let hosts: std::collections::BTreeSet<&str> = self
+            .in_doubt
+            .iter()
+            .filter(|launch| launch.stopped_by(&stop.group, stop.generation))
+            .map(|launch| launch.host.as_str())
+            .collect();
+        (!hosts.is_empty()).then(|| {
+            format!(
+                "processes of {} ran on the lost node(s) {hosts:?}: whether they ended is unknown",
+                stop.group
+            )
+        })
     }
 
     /// Tells the updater of the process `spawn` started, when `reply` states one.
@@ -1297,9 +1380,17 @@ impl LeaderService {
                 // Only a stop and an empty request name no node. An empty request is refused at
                 // once; a stop is replied to here once this node reaped what it ended.
                 let here = self.local.reply(owner, asker, request);
+                let doubt = self.doubt(request);
                 if awaiting.is_empty()
-                    && let Some(reply) = here
+                    && let Some(mut reply) = here
                 {
+                    if let Some(doubt) = doubt {
+                        reply.error = if reply.error.is_empty() {
+                            doubt
+                        } else {
+                            format!("{}; {doubt}", reply.error)
+                        };
+                    }
                     return Some(reply);
                 }
                 let mut stop = PendingStop {
@@ -1313,6 +1404,9 @@ impl LeaderService {
                 };
                 if let Some(reply) = &here {
                     stop.merge(reply);
+                }
+                if let Some(doubt) = doubt {
+                    stop.fail(&doubt);
                 }
                 self.stops.insert((asker, request.id), stop);
                 None
@@ -1507,6 +1601,9 @@ pub(crate) enum ServiceHandoff {
         /// processes are ending in the supervisor's handoff.
         #[serde(default)]
         stopping: Vec<(Asker, u64)>,
+        /// The launches of the nodes the leader lost ([`InDoubt`]).
+        #[serde(default)]
+        in_doubt: Vec<InDoubt>,
         /// The claims' and processes' descriptors follow the members'.
         local: LocalHandoff,
     },
@@ -1588,6 +1685,9 @@ pub(crate) struct MemberHandoff {
     /// The version of the engine interface the member's join agreed on.
     version: u32,
     connection: ConnectionHandoff,
+    /// The launches it started and has not reported ended.
+    #[serde(default)]
+    started: Vec<InDoubt>,
 }
 
 /// The handoff of the supervisor's processes and the node's claims.
@@ -1630,6 +1730,7 @@ impl LeaderService {
             // A spawn in flight is the next image's to learn of: the updater it serves records the
             // engines the previous image's daemon adopted.
             spawning: _,
+            in_doubt,
             // The next image makes its own updater's ends when it resumes (`ProcessCommands`); an
             // exec that does not happen gives these back to the service.
             updater,
@@ -1661,6 +1762,7 @@ impl LeaderService {
                 address: member.address,
                 version: member.version,
                 connection: ConnectionHandoff::of(&connection),
+                started: member.started,
             });
             descriptors.push(connection.descriptor);
         }
@@ -1690,6 +1792,7 @@ impl LeaderService {
                         )
                     })
                     .collect(),
+                in_doubt,
                 local,
             },
             descriptors,
@@ -1737,6 +1840,7 @@ pub(crate) fn resume(
             nodes,
             stops,
             stopping,
+            in_doubt,
             local,
         } => {
             let listener = Listener::resume(next()?, &endpoint)?;
@@ -1765,6 +1869,7 @@ pub(crate) fn resume(
                     version: member.version,
                     connection: member.connection.resume(next()?)?,
                     forwarded: Vec::new(),
+                    started: member.started,
                 });
             }
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
@@ -1805,6 +1910,7 @@ pub(crate) fn resume(
                     stops,
                     pending: HashMap::new(),
                     spawning: HashMap::new(),
+                    in_doubt,
                     updater,
                 },
                 stop,
