@@ -195,10 +195,10 @@ impl Pool {
 }
 
 /// A context machine of one appended context: blocks of two positions, sixteen positions a
-/// request, steps of up to four positions, two steps in flight, eight blocks in one group.
+/// request, steps of up to four positions, two steps in flight, one group.
 pub fn contexts() -> Contexts {
     let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-    Contexts::new(2, 16, 4, 2, declarations, vec![8], 8)
+    Contexts::new(2, 16, 4, 2, declarations, 1)
 }
 
 /// Takes `input` and returns the outputs it gave.
@@ -214,11 +214,21 @@ pub fn landed(machine: &mut Contexts, prompt: Vec<u32>) -> usize {
     let length = prompt.len();
     step(machine, ContextInput::AddRequest { home: 0, prompt });
     step(machine, ContextInput::Admit { request });
-    step(
+    let picked = step(
         machine,
         ContextInput::Pick {
             request,
             bound: length,
+        },
+    );
+    let [ContextOutput::Picked { top, .. }] = picked.as_slice() else {
+        panic!("{picked:?}");
+    };
+    step(
+        machine,
+        ContextInput::Placed {
+            request,
+            through: *top,
         },
     );
     step(
@@ -248,7 +258,7 @@ pub fn context_state(machine: &Contexts) -> Vec<(usize, usize, usize, usize)> {
     if let Err(inconsistency) = machine.check() {
         panic!("{inconsistency}");
     }
-    let mut seen = vec![(machine.free_blocks(), machine.version(), 0, 0)];
+    let mut seen = vec![(machine.requests().len(), machine.version(), 0, 0)];
     for request in 0..machine.requests().len() {
         seen.push((
             request,
