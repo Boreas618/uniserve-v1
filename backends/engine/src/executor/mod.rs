@@ -42,7 +42,9 @@
 //! control thread opens a pass of the prepared generation on a [`Shadow`], and while the pass is
 //! open `submit` also hands the route each batch whose group and shape the pass has not shadowed
 //! yet as a shadow batch of that generation. The pass responds once every shadow batch it started
-//! has ended.
+//! has ended and it has paired a progress batch (a decode or a verification) of a scheduler that
+//! forms them, so that the steps a scheduler serves most are compared even when the first
+//! batches after the pass opens are prompts.
 //!
 //! A shadow batch of a prompt goes right after the batch it shadows; one of a decode or a
 //! verification right before it: its paired forward reads the requests' state as the step finds
@@ -55,9 +57,10 @@
 //! answered with its output as any batch is, and a paired forward's refused comparison is
 //! surfaced only once the forward ended, so every rank makes the same launches either way.
 //!
-//! A scheduler with no running request hands the pass no batch: the control thread then ends
-//! the pass and hands the route the engine's own shadow batches over the scheduler's groups
-//! ([`Shadow::groups`], `process::generation::shadow`), whose rows name no request slot.
+//! A scheduler with no running request hands the pass no batch, and one whose running requests
+//! form no progress batch while the pass is open hands it prompts alone: the control thread
+//! bounds the pass (`process::generation::shadow`) and at the bound closes it on the batches it
+//! shadowed ([`Shadow::close`]), or ends it unanswered when it shadowed none.
 //!
 //! While a generation is on trial and a probe judges `Model::forward` (`agreement`), the engine
 //! keeps a trial open on the [`Shadow`] ([`Shadow::trial`]): a decode or a verification of each
@@ -375,9 +378,10 @@ fn returned(
 /// each shadow batch ended.
 ///
 /// A pass shadows the batches passed while it is open, each group and shape once, and closes
-/// once its shadow batches have all ended. A shadow batch ends only after the batch it shadows
-/// and its own paired forwards, so the batches the scheduler hands one after another as it
-/// forms them are shadowed together.
+/// once its shadow batches have all ended and one of them was a progress batch, when the
+/// scheduler forms progress batches at all ([`Shadow::open`]). A shadow batch ends only after the
+/// batch it shadows and its own paired forwards, so the batches the scheduler hands one after
+/// another as it forms them are shadowed together.
 #[derive(Default)]
 pub struct Shadow {
     /// The worker groups of the scheduler whose batches the pass shadows: where the engine runs
@@ -396,6 +400,13 @@ pub struct Shadow {
     shadowed: HashSet<(GroupId, Shape)>,
     /// The open pass's shadow batches that have not ended.
     in_flight: usize,
+    /// Whether the open pass shadowed a progress batch: once its shadow batches have all ended,
+    /// that batch's paired forward has too.
+    progressed: bool,
+    /// Whether the scheduler has handed any progress batch since this `Shadow` was made: a
+    /// scheduler of a model with no decode never does, and its passes close on its other
+    /// batches.
+    progresses: bool,
     /// The open pass's first failure.
     failure: Option<String>,
 }
@@ -425,16 +436,32 @@ impl Shadow {
     /// Opens a pass of `generation`, which every rank of the scheduler's groups has prepared
     /// beside the serving one (`worker::Worker::prepare`). From the next batch on, each batch
     /// whose group and shape the pass has not shadowed is also run as a shadow batch of
-    /// `generation`. Once every shadow batch the pass started has ended, and at least one has,
-    /// the pass closes and `reply` receives `Ok(())`, or [`Error::Executor`] with its first
-    /// failure: a pair of kernels beyond its tolerance, or a shadow batch the ranks refused
-    /// or failed. A pass still open is ended first, without a response.
+    /// `generation`. The pass closes once every shadow batch it started has ended, at least one
+    /// has, and either one of them was a progress batch or the scheduler has never handed one;
+    /// a pass that failed closes once its shadow batches have ended, as nothing it pairs later
+    /// can pass it. On closing, `reply` receives `Ok(())`, or [`Error::Executor`] with the
+    /// pass's first failure: a pair of kernels beyond its tolerance, or a shadow batch the ranks
+    /// refused or failed. A pass of a scheduler whose running requests form no progress batch
+    /// while it is open stays open until [`Shadow::close`] or [`Shadow::end`]. A pass still open
+    /// is ended first, without a response.
     pub fn open(&mut self, generation: u64, reply: Sender<Result<(), Error>>) {
         self.passes += 1;
         self.pass = Some((generation, reply));
         self.shadowed.clear();
         self.in_flight = 0;
+        self.progressed = false;
         self.failure = None;
+    }
+
+    /// Closes the open pass on the batches it shadowed, as it would have closed on a progress
+    /// batch, when it shadowed at least one and none is in flight: `reply` receives the pass's
+    /// result. A pass that shadowed nothing, or whose shadow batches have not all ended, is left
+    /// open, for the caller to [`Shadow::end`]. What the control thread does at its bound for a
+    /// scheduler whose running requests formed no progress batch while the pass was open.
+    pub fn close(&mut self) {
+        if self.in_flight == 0 && !self.shadowed.is_empty() {
+            self.respond();
+        }
     }
 
     /// Ends the open pass, if any, without a response: its reply's receiver finds the channel
@@ -462,6 +489,8 @@ impl Shadow {
     /// a decode or a verification, numbered [`TRIAL_PASS`], when its group's last is
     /// [`TRIAL_PERIOD`] ago and a probe judges the trial.
     fn shadow(&mut self, batch: &Batch) -> Option<(u64, Batch)> {
+        self.progresses |= batch.shape.mode.progress;
+
         if self.pass.is_none() {
             let (generation, last) = self.trial.as_mut()?;
             let judged = batch.shape.mode.progress
@@ -484,14 +513,16 @@ impl Shadow {
         }
 
         self.in_flight += 1;
+        self.progressed |= batch.shape.mode.progress;
         let mut shadow = batch.clone();
         shadow.kernels = generation;
         Some((self.passes, shadow))
     }
 
     /// A shadow batch of pass `pass` ended with `result`. The pass closes and responds once none
-    /// of its shadow batches is in flight. A shadow batch of a pass that was ended or replaced
-    /// changes nothing.
+    /// of its shadow batches is in flight and it has paired a progress batch, failed, or serves
+    /// a scheduler that has never handed a progress batch ([`Shadow::open`]). A shadow batch of a
+    /// pass that was ended or replaced changes nothing.
     fn ended(&mut self, pass: u64, result: Result<(), String>) {
         if self.pass.is_none() || pass != self.passes {
             return;
@@ -501,10 +532,20 @@ impl Shadow {
         if let Err(failure) = result {
             self.failure.get_or_insert(failure);
         }
-        if self.in_flight > 0 {
+
+        // A pass of a scheduler that forms progress batches waits for one past its prompts: the
+        // steps such a scheduler serves most are its decodes or verifications, whose paired
+        // forwards read the requests' own state, and the first batches after a pass opens may
+        // be prompts alone.
+        let closes = self.progressed || !self.progresses || self.failure.is_some();
+        if self.in_flight > 0 || !closes {
             return;
         }
+        self.respond();
+    }
 
+    /// Closes the open pass, if any, and sends its result: its first failure, or `Ok(())`.
+    fn respond(&mut self) {
         if let Some((generation, reply)) = self.pass.take() {
             let result = match self.failure.take() {
                 Some(failure) => Err(Error::Executor(format!(

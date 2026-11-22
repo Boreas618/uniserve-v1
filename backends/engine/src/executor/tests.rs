@@ -13,7 +13,7 @@ use crate::runner::graphs::Graphs;
 use crate::runner::{Forward, Runner};
 use crate::worker::Sequences;
 use crate::worker::completion::Status;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use proto::request::RequestId;
 use service::lock;
 use storage::Key;
@@ -223,6 +223,15 @@ pub(crate) fn decode(id: u64, rows: u32) -> Batch {
         columns: Columns::default(),
         media: Vec::new(),
         new_slots: Vec::new(),
+    }
+}
+
+/// Batch `id` of `GROUP`: a greedy prompt of `rows` requests, one token each, of the function the
+/// runners serve. A prompt continues no request's progress, so it is not a progress batch.
+fn prompt(id: u64, rows: u32) -> Batch {
+    Batch {
+        shape: Shape::step("decode", crate::batch::StepMode::PREFILL_GREEDY, rows, rows),
+        ..decode(id, rows)
     }
 }
 
@@ -509,6 +518,99 @@ fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_en
         })
         .collect();
     assert_eq!(outputs, [1, 2, 3, 4, 5]);
+    assert_eq!(*lock(&shadowed), [1, 3]);
+}
+
+/// Rank 0 of `ranks` with generation 2 prepared beside the serving one.
+fn prepared(ranks: &[Arc<crate::worker::Worker>]) {
+    let prepared = ranks[0]
+        .prepare(
+            Arc::new(crate::modules::kernels::generation(2)),
+            crate::worker::Change::Kernels,
+        )
+        .unwrap();
+    assert!(matches!(
+        prepared.wait_timeout(LONG),
+        Some(Status::Success(_))
+    ));
+}
+
+/// Submits prompt `id`, of a shape the open pass has shadowed, and returns once its output
+/// arrived: the group's waiter reports its jobs in order, so every shadow batch passed before it
+/// has ended by then.
+fn settled(groups: &WorkerExecutor, messages: &Receiver<Message>, id: u64) {
+    groups.submit(prompt(id, 1));
+    loop {
+        match messages.recv_timeout(LONG).unwrap() {
+            Message::Output(batch, Ok(_)) if batch.id.0 == id => return,
+            Message::Output(_, Ok(_)) => {}
+            other => panic!("only outputs are sent: {other:?}"),
+        }
+    }
+}
+
+/// A pass of a scheduler that forms decodes stays open past a prompt it shadowed, however long
+/// after the prompt's shadow batch ended, and closes once it paired a decode: the comparison
+/// covers the steps the scheduler serves most, whatever batch came first.
+#[test]
+fn a_pass_of_a_decoding_scheduler_closes_once_a_progress_batch_it_shadowed_ended() {
+    let shadowed = Arc::default();
+    let shadow = Arc::default();
+    let (route, ranks) = node(1, &shadowed);
+    let (groups, messages) = groups(&route, &shadow);
+    prepared(&ranks);
+
+    // The scheduler has decoded before the pass opens.
+    groups.submit(decode(1, 1));
+
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    lock(&shadow).open(2, reply);
+    groups.submit(prompt(2, 1));
+    settled(&groups, &messages, 3);
+    assert!(
+        matches!(replied.try_recv(), Err(TryRecvError::Empty)),
+        "the pass closed on a prompt alone"
+    );
+
+    groups.submit(decode(4, 1));
+    assert!(matches!(replied.recv_timeout(LONG), Ok(Ok(()))));
+    assert_eq!(*lock(&shadowed), [2, 4]);
+}
+
+/// A pass ends for a scheduler that forms no progress batch while it is open: on a prompt's
+/// shadow batch for a scheduler that has never decoded, and once closed on the prompts it
+/// shadowed for one that has, as the control thread does at its bound. A pass that shadowed
+/// nothing is not closed by it.
+#[test]
+fn a_pass_with_no_progress_batch_closes_on_its_prompts() {
+    let shadowed = Arc::default();
+    let shadow = Arc::default();
+    let (route, ranks) = node(1, &shadowed);
+    let (groups, messages) = groups(&route, &shadow);
+    prepared(&ranks);
+
+    // A scheduler that has never handed a decode: its pass closes on a prompt.
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    lock(&shadow).open(2, reply);
+    groups.submit(prompt(1, 1));
+    assert!(matches!(replied.recv_timeout(LONG), Ok(Ok(()))));
+
+    // Once it decoded, a pass that shadowed nothing stays open when closed.
+    groups.submit(decode(2, 1));
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    lock(&shadow).open(2, reply);
+    lock(&shadow).close();
+    assert!(
+        matches!(replied.try_recv(), Err(TryRecvError::Empty)),
+        "a pass that shadowed nothing responded"
+    );
+
+    // Its prompts' shadow batches ended, and no decode came: closing it responds.
+    groups.submit(prompt(3, 1));
+    settled(&groups, &messages, 4);
+    assert!(matches!(replied.try_recv(), Err(TryRecvError::Empty)));
+    lock(&shadow).close();
+    assert!(matches!(replied.try_recv(), Ok(Ok(()))));
     assert_eq!(*lock(&shadowed), [1, 3]);
 }
 
