@@ -1,0 +1,501 @@
+//! Hierarchical scheduling: a schedule whose children are schedules (Goyal, Guo and Vin, "A
+//! Hierarchical CPU Scheduler for Multimedia Operating Systems", OSDI 1996). It decides nothing
+//! about a request itself: it divides each decision it is lent between the schedules mounted at
+//! its child paths and answers with the union of their picks.
+//!
+//! A decision is divided into parts, one per child. Each part is the child's candidates (the
+//! requests of its class and the groups it owns, split from the decision's with
+//! `Candidates::partition`) and its share of the budget (split with `Budget::split_off`); the part
+//! is lent on to the schedule mounted at the child's path (`evoserve::interface::mounted`). Every
+//! candidate is in at most one part, so two children never pick the same request or group, and
+//! the parts' budgets never add up to more than the whole.
+//!
+//! Two divisions are offered:
+//!
+//! - **By role** ([`Division::Role`]): prompts compute on prefill groups and the tokens after
+//!   them on decode groups, each role scheduled by a child of its own. Of two groups or more, the
+//!   first half (at least one) prefill and the others decode; a request that has generated no
+//!   token is the prefill child's, a waiting continuation (which arrives with the tokens it
+//!   generated) the decode child's, and a running request the child of the group that holds it.
+//!   A request that generated its first token on a prefill group is handed off: the schedule
+//!   places it, with one token, in the decode child's batch of the fewest requests, and the base
+//!   moves its contexts there. As `disaggregation` and `pd-schedule` do, it relies on the leader's
+//!   routing decision for the handoff, whose groups are the replicas, and on a step of one group
+//!   per scheduler, where no running request changes group.
+//! - **By tenant** ([`Division::Tenant`]): the requests of each tenant, named by the isolation key
+//!   of their cache (the request's `isolation_key`, which a client's `cache_salt` sets), are
+//!   decided by the child of that tenant, and every other request by the child of the rest. Of as
+//!   many groups as children or more, group `i` is child `i mod children`'s.
+//!
+//! A decision of fewer groups than children (one group per scheduler at a step) is divided in
+//! time instead: the step's groups go to one child, in turn from step to step among the children
+//! that have requests of the step, with the requests of its class; the others' requests wait for
+//! their turn, a step later.
+//!
+//! In a shortage, the child that owns the short group (in a time division, the one whose turn the
+//! last step was) is lent every candidate. A waiting request is rejected by the child of its class.
+//! A child mounted nowhere, or whose call fails, answers nothing.
+//!
+//! Its soft state (whose turn it is) and its children's are handed over to the schedule that
+//! replaces it (`Schedule::save`, `Schedule::restore`).
+
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+
+use evoserve::decision::{Candidates, Pick};
+use evoserve::interface;
+use evoserve::register;
+use evoserve::request::Request;
+use evoserve::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use serde::{Deserialize, Serialize};
+
+/// The child path of the prefill groups' schedule in [`Division::role`].
+pub const PREFILL: &str = "schedule/prefill";
+
+/// The child path of the decode groups' schedule in [`Division::role`].
+pub const DECODE: &str = "schedule/decode";
+
+/// The extra field of a request that names its tenant: the isolation key of its cache.
+pub const ISOLATION_KEY: &str = "isolation_key";
+
+/// The encoding of the soft state [`Hierarchical::save`] writes: a schedule that reads another
+/// starts with soft state of its own.
+const FORMAT: u32 = 1;
+
+/// How a decision is divided between the children.
+#[derive(Clone, Debug)]
+pub enum Division {
+    /// Prompts on prefill groups, decided by the schedule mounted at `prefill`, and the tokens
+    /// after them on decode groups, decided by the one mounted at `decode`.
+    Role { prefill: String, decode: String },
+    /// The requests of each tenant (an isolation key, in decimal) decided by the schedule mounted
+    /// at its path, every other request by the one mounted at `others`.
+    Tenant {
+        tenants: Vec<(String, String)>,
+        others: String,
+    },
+}
+
+impl Division {
+    /// By role, the children at [`PREFILL`] and [`DECODE`].
+    pub fn role() -> Self {
+        Self::Role {
+            prefill: PREFILL.to_owned(),
+            decode: DECODE.to_owned(),
+        }
+    }
+
+    /// The child paths, in the order of their parts.
+    fn paths(&self) -> Vec<&str> {
+        match self {
+            Self::Role { prefill, decode } => vec![prefill, decode],
+            Self::Tenant { tenants, others } => tenants
+                .iter()
+                .map(|(_, path)| path.as_str())
+                .chain([others.as_str()])
+                .collect(),
+        }
+    }
+}
+
+/// Which part a candidate belongs to in one decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    /// The child of this index.
+    Part(usize),
+    /// A running request the schedule hands off to the decode child's groups.
+    Handoff,
+    /// No part of this decision: it waits for its child's turn.
+    Waits,
+}
+
+/// A schedule of schedules.
+#[derive(Debug)]
+pub struct Hierarchical {
+    division: Division,
+    /// The child a decision of fewer groups than children goes to next. Soft state.
+    turn: usize,
+    /// The child the last such decision went to, which a shortage of its group is lent to.
+    last: usize,
+    /// How many groups the last step lent, which a shortage names one of.
+    groups: usize,
+}
+
+/// The soft state the schedule hands over: its turn and each child's own, by path.
+#[derive(Serialize, Deserialize)]
+struct State {
+    format: u32,
+    turn: usize,
+    children: Vec<(String, Vec<u8>)>,
+}
+
+impl Hierarchical {
+    /// The schedule of `division`.
+    pub fn new(division: Division) -> Self {
+        Self {
+            division,
+            turn: 0,
+            last: 0,
+            groups: 0,
+        }
+    }
+
+    /// How many children divide a decision.
+    fn children(&self) -> usize {
+        self.division.paths().len()
+    }
+
+    /// Whether a decision of `groups` groups is divided in time: fewer groups than children.
+    fn in_time(&self, groups: usize) -> bool {
+        groups < self.children()
+    }
+
+    /// The child that owns group `group` of `groups`, when the decision is divided in space.
+    fn owner(&self, group: usize, groups: usize) -> usize {
+        match self.division {
+            Division::Role { .. } => {
+                let prefill = (groups / 2).max(1);
+                usize::from(group >= prefill)
+            }
+            Division::Tenant { .. } => group % self.children(),
+        }
+    }
+
+    /// The part of `request`'s class, for its kind of request alone: its role or its tenant.
+    fn kind(&self, request: &Request) -> usize {
+        match &self.division {
+            Division::Role { .. } => usize::from(request.generated() > 0),
+            Division::Tenant { tenants, .. } => {
+                let key = request.extra(ISOLATION_KEY);
+                tenants
+                    .iter()
+                    .position(|(tenant, _)| key.as_deref() == Some(tenant.as_str()))
+                    .unwrap_or(tenants.len())
+            }
+        }
+    }
+
+    /// The class of `request` in a decision of `groups` groups whose time division, if any, goes
+    /// to `turn`.
+    fn class(&self, request: &Request, groups: usize, turn: Option<usize>) -> Class {
+        let kind = self.kind(request);
+        if let Some(turn) = turn {
+            return match kind == turn {
+                true => Class::Part(turn),
+                false => Class::Waits,
+            };
+        }
+        match request.group() {
+            // A running request is the child's of the group that holds it; one that generated its
+            // first token on a prefill group is handed off.
+            Some(held) if held < groups => {
+                let owner = self.owner(held, groups);
+                let role = matches!(self.division, Division::Role { .. });
+                match role && owner == 0 && kind == 1 {
+                    true => Class::Handoff,
+                    false => Class::Part(owner),
+                }
+            }
+            Some(_) => Class::Waits,
+            None => Class::Part(kind),
+        }
+    }
+
+    /// The child a decision of fewer groups than children goes to: the next in turn of those
+    /// with requests of the decision, `None` when none has any.
+    fn next_turn(&mut self, kinds: &[usize]) -> Option<usize> {
+        let children = self.children();
+        let turn = (0..children)
+            .map(|offset| (self.turn + offset) % children)
+            .find(|child| kinds.contains(child))?;
+        self.turn = turn + 1;
+        self.last = turn;
+        Some(turn)
+    }
+}
+
+/// `candidates` divided into `parts` parts by `class`, which names each candidate's part, if any;
+/// a candidate of no part is in none.
+fn divide<'s, T>(
+    candidates: Candidates<'s, T>,
+    parts: usize,
+    mut class: impl FnMut(&T) -> Option<usize>,
+) -> Vec<Candidates<'s, T>> {
+    let mut divided = Vec::with_capacity(parts);
+    let mut rest = candidates;
+    for part in 0..parts {
+        let (mine, others) = rest.partition(|view| class(view) == Some(part));
+        divided.push(mine);
+        rest = others;
+    }
+    divided
+}
+
+/// `budget` divided into one part per weight, each in proportion to its weight; the last takes
+/// what the others leave.
+fn shares(budget: Budget, weights: &[usize]) -> Vec<Budget> {
+    let total = weights.iter().sum::<usize>().max(1) as u64;
+    let (tokens, requests) = (u64::from(budget.tokens), u64::from(budget.requests));
+    let mut divided = Vec::with_capacity(weights.len());
+    let mut rest = budget;
+    for (index, &weight) in weights.iter().enumerate() {
+        if index + 1 == weights.len() {
+            divided.push(rest);
+            break;
+        }
+        let share = |of: u64| u32::try_from(of * weight as u64 / total).unwrap_or(u32::MAX);
+        let mut part = rest;
+        rest = part.split_off(share(tokens), share(requests));
+        divided.push(part);
+    }
+    divided
+}
+
+impl Schedule for Hierarchical {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let paths: Vec<String> = self
+            .division
+            .paths()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let children = paths.len();
+        let count = groups.len();
+        self.groups = count;
+
+        // Each request's class, read once: a view's fields cross the module boundary.
+        let mut turn = None;
+        if self.in_time(count) {
+            let kinds: Vec<usize> = requests.iter().map(|request| self.kind(request)).collect();
+            turn = self.next_turn(&kinds);
+            if turn.is_none() {
+                return Vec::new();
+            }
+        }
+        let classes: HashMap<u64, Class> = requests
+            .iter()
+            .map(|request| (request.id().0, self.class(request, count, turn)))
+            .collect();
+        let class_of = |request: &Request| classes.get(&request.id().0).copied();
+
+        // The handed-off requests are the schedule's own part, one token each, out of the budget
+        // before the children's shares.
+        let mut requests = divide(requests, children + 1, |request| match class_of(request) {
+            Some(Class::Part(part)) => Some(part),
+            Some(Class::Handoff) => Some(children),
+            _ => None,
+        });
+        let handoffs = requests.pop().map(Candidates::split).unwrap_or_default();
+        let mut reserved = budget;
+        let budget = reserved.split_off(
+            u32::try_from(handoffs.len()).unwrap_or(u32::MAX),
+            u32::try_from(handoffs.len()).unwrap_or(u32::MAX),
+        );
+
+        // Every group goes to the child whose turn it is, or to its owner.
+        let groups = divide(groups, children, |group| match turn {
+            Some(turn) => Some(turn),
+            None => Some(self.owner(group.id(), count)),
+        });
+        let weights: Vec<usize> = groups.iter().map(Candidates::len).collect();
+        let budgets = shares(budget, &weights);
+
+        let mut answer: Vec<Vec<Batch<'s>>> = Vec::with_capacity(children);
+        for (((path, requests), groups), budget) in
+            paths.iter().zip(requests).zip(groups).zip(budgets)
+        {
+            if groups.is_empty() {
+                answer.push(Vec::new());
+                continue;
+            }
+            let batches = interface::mounted::<dyn Schedule, _>(path, |child| {
+                child.pick(requests, groups, budget)
+            });
+            answer.push(batches.unwrap_or_default());
+        }
+
+        // A handoff joins the decode child's batch of the fewest requests, within the tokens
+        // reserved for it.
+        if let Some(decode) = answer.get_mut(1) {
+            let mut left = reserved.tokens.min(reserved.requests);
+            for (pick, _) in handoffs {
+                let Some(batch) = decode.iter_mut().min_by_key(|batch| batch.work.len()) else {
+                    break;
+                };
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+                batch.push(pick, NonZeroU32::MIN);
+            }
+        }
+
+        answer.into_iter().flatten().collect()
+    }
+
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        let child = match self.in_time(self.groups) {
+            true => self.last,
+            false => self.owner(shortage.group(), self.groups),
+        };
+        let Some(path) = self
+            .division
+            .paths()
+            .get(child)
+            .map(|path| (*path).to_owned())
+        else {
+            return Vec::new();
+        };
+        interface::mounted::<dyn Schedule, _>(&path, |child| {
+            child.preempt(requests, blocks, shortage)
+        })
+        .unwrap_or_default()
+    }
+
+    fn reject<'s>(&mut self, requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
+        let paths: Vec<String> = self
+            .division
+            .paths()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let kinds: HashMap<u64, usize> = requests
+            .iter()
+            .map(|request| (request.id().0, self.kind(request)))
+            .collect();
+        let parts = divide(requests, paths.len(), |request| {
+            kinds.get(&request.id().0).copied()
+        });
+
+        let mut rejected = Vec::new();
+        for (path, requests) in paths.iter().zip(parts) {
+            if requests.is_empty() {
+                continue;
+            }
+            let picks = interface::mounted::<dyn Schedule, _>(path, |child| child.reject(requests));
+            rejected.extend(picks.unwrap_or_default());
+        }
+        rejected
+    }
+
+    fn save(&mut self) -> Vec<u8> {
+        let children = self
+            .division
+            .paths()
+            .into_iter()
+            .map(|path| {
+                let saved = interface::mounted::<dyn Schedule, _>(path, |child| child.save());
+                (path.to_owned(), saved.unwrap_or_default())
+            })
+            .collect();
+        let state = State {
+            format: FORMAT,
+            turn: self.turn,
+            children,
+        };
+        evoserve::abi::encode(&state).unwrap_or_default()
+    }
+
+    fn restore(&mut self, state: Vec<u8>) {
+        let Ok(state) = evoserve::abi::decode::<State>(&state) else {
+            return;
+        };
+        if state.format != FORMAT {
+            return;
+        }
+        self.turn = state.turn;
+        for (path, saved) in state.children {
+            if self.division.paths().contains(&path.as_str()) {
+                let _ = interface::mounted::<dyn Schedule, _>(&path, |child| child.restore(saved));
+            }
+        }
+    }
+}
+
+/// Registers `Hierarchical` of `division` at `"schedule"`.
+pub fn register(division: Division) {
+    register::schedule(Hierarchical::new(division));
+}
+
+/// Registers `schedule` at the child path `path`, where a [`Hierarchical`] mounted above it lends
+/// it the decisions of its part.
+pub fn register_child(path: &str, schedule: impl Schedule + 'static) {
+    register::schedule_at(path, schedule);
+}
+
+#[cfg(test)]
+mod tests {
+    use evoserve::decision::Brand;
+    use evoserve::request::RequestId;
+
+    use super::*;
+
+    fn budget(tokens: u32, requests: u32) -> Budget {
+        Budget {
+            tokens,
+            requests,
+            buckets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn shares_follow_the_weights_and_add_up_to_the_whole() {
+        let divided = shares(budget(1000, 9), &[1, 2]);
+        let amounts: Vec<(u32, u32)> = divided.iter().map(|b| (b.tokens, b.requests)).collect();
+        assert_eq!(amounts, [(333, 3), (667, 6)]);
+    }
+
+    #[test]
+    fn a_division_puts_each_candidate_in_at_most_one_part() {
+        let parts: Vec<Vec<u64>> = Brand::new(|brand| {
+            let views = (0..6)
+                .map(|id| Request::new(RequestId(id), None))
+                .collect::<Vec<_>>();
+            let divided = divide(brand.lend(views), 2, |request| match request.id().0 % 3 {
+                2 => None,
+                part => Some(part as usize),
+            });
+            divided
+                .into_iter()
+                .map(|part| part.iter().map(|request| request.id().0).collect())
+                .collect()
+        });
+        assert_eq!(parts, [vec![0, 3], vec![1, 4]]);
+    }
+
+    #[test]
+    fn groups_are_owned_by_role_or_in_turn_by_tenant() {
+        let role = Hierarchical::new(Division::role());
+        let owners: Vec<usize> = (0..4).map(|group| role.owner(group, 4)).collect();
+        assert_eq!(owners, [0, 0, 1, 1]);
+        assert!(role.in_time(1));
+        assert!(!role.in_time(2));
+
+        let tenants = Hierarchical::new(Division::Tenant {
+            tenants: vec![("7".to_owned(), "schedule/a".to_owned())],
+            others: "schedule/others".to_owned(),
+        });
+        let owners: Vec<usize> = (0..3).map(|group| tenants.owner(group, 3)).collect();
+        assert_eq!(owners, [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_step_of_one_group_goes_to_the_children_with_requests_in_turn() {
+        let mut role = Hierarchical::new(Division::role());
+        assert_eq!(role.next_turn(&[0, 1]), Some(0));
+        assert_eq!(role.next_turn(&[0, 1]), Some(1));
+        assert_eq!(role.next_turn(&[0]), Some(0));
+        assert_eq!(role.next_turn(&[1]), Some(1));
+        assert_eq!(role.next_turn(&[]), None);
+    }
+}

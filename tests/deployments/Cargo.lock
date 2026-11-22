@@ -62,6 +62,7 @@ name = "arrival"
 version = "2.0.0"
 dependencies = [
  "evoserve",
+ "serde",
 ]
 
 [[package]]
@@ -177,6 +178,7 @@ version = "2.0.0"
 dependencies = [
  "actson",
  "base64",
+ "evoserve",
  "indexmap 2.14.0",
  "jsonschema",
  "minijinja",
@@ -187,7 +189,6 @@ dependencies = [
  "serde_with",
  "thiserror",
  "thiserror-ext",
- "evoserve",
 ]
 
 [[package]]
@@ -206,8 +207,8 @@ dependencies = [
 name = "chunked-gated-delta"
 version = "2.0.0"
 dependencies = [
- "layers",
  "evoserve",
+ "layers",
 ]
 
 [[package]]
@@ -221,8 +222,8 @@ dependencies = [
 name = "chunked-rms-norm"
 version = "2.0.0"
 dependencies = [
- "layers",
  "evoserve",
+ "layers",
 ]
 
 [[package]]
@@ -324,10 +325,10 @@ name = "deepseek-v41"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "serde",
  "serde_json",
- "evoserve",
 ]
 
 [[package]]
@@ -371,35 +372,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-hierarchical"
+version = "2.0.0"
+dependencies = [
+ "arrival",
+ "evoserve",
+ "hierarchical",
+ "shortest-first",
+]
+
+[[package]]
 name = "deployment-minimax-h3"
 version = "2.0.0"
 dependencies = [
- "minimax-h3",
  "evoserve",
+ "minimax-h3",
 ]
 
 [[package]]
 name = "deployment-prefill-share"
 version = "2.0.0"
 dependencies = [
- "prefill-share",
  "evoserve",
+ "prefill-share",
 ]
 
 [[package]]
 name = "deployment-priority"
 version = "2.0.0"
 dependencies = [
- "priority",
  "evoserve",
+ "priority",
 ]
 
 [[package]]
 name = "deployment-qwen3"
 version = "2.0.0"
 dependencies = [
- "qwen3",
  "evoserve",
+ "qwen3",
 ]
 
 [[package]]
@@ -407,51 +418,51 @@ name = "deployment-qwen3-chunked-norm"
 version = "2.0.0"
 dependencies = [
  "chunked-rms-norm",
- "qwen3",
  "evoserve",
+ "qwen3",
 ]
 
 [[package]]
 name = "deployment-qwen3-echo"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "openai",
  "qwen3",
  "serde_json",
- "evoserve",
 ]
 
 [[package]]
 name = "deployment-qwen3-mock"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "mock",
  "qwen3",
- "evoserve",
 ]
 
 [[package]]
 name = "deployment-qwen3-successor"
 version = "2.0.0"
 dependencies = [
- "qwen3",
  "evoserve",
+ "qwen3",
 ]
 
 [[package]]
 name = "deployment-qwen3-trap"
 version = "2.0.0"
 dependencies = [
- "qwen3",
  "evoserve",
+ "qwen3",
 ]
 
 [[package]]
 name = "deployment-qwen36"
 version = "2.0.0"
 dependencies = [
- "qwen36",
  "evoserve",
+ "qwen36",
 ]
 
 [[package]]
@@ -459,74 +470,74 @@ name = "deployment-qwen36-chunked-delta"
 version = "2.0.0"
 dependencies = [
  "chunked-gated-delta",
- "qwen36",
  "evoserve",
+ "qwen36",
 ]
 
 [[package]]
 name = "deployment-qwen36-f16"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "f16-weights",
  "qwen36",
- "evoserve",
 ]
 
 [[package]]
 name = "deployment-qwen36-mock"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "mock",
  "qwen36",
- "evoserve",
 ]
 
 [[package]]
 name = "deployment-qwen36-mtp"
 version = "2.0.0"
 dependencies = [
- "qwen36",
  "evoserve",
+ "qwen36",
 ]
 
 [[package]]
 name = "deployment-qwen36-trap"
 version = "2.0.0"
 dependencies = [
- "qwen36",
  "evoserve",
+ "qwen36",
 ]
 
 [[package]]
 name = "deployment-qwen4-exp"
 version = "2.0.0"
 dependencies = [
- "qwen4-exp",
  "evoserve",
+ "qwen4-exp",
 ]
 
 [[package]]
 name = "deployment-reclaim"
 version = "2.0.0"
 dependencies = [
- "reclaim",
  "evoserve",
+ "reclaim",
 ]
 
 [[package]]
 name = "deployment-shortest-first"
 version = "2.0.0"
 dependencies = [
- "shortest-first",
  "evoserve",
+ "shortest-first",
 ]
 
 [[package]]
 name = "deployment-speculation"
 version = "2.0.0"
 dependencies = [
- "speculation",
  "evoserve",
+ "speculation",
 ]
 
 [[package]]
@@ -596,11 +607,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
+name = "evoserve"
+version = "2.0.0"
+dependencies = [
+ "evoserve-core",
+ "evoserve-macros",
+ "float8",
+ "getrandom",
+ "half",
+ "postcard",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "evoserve-core"
+version = "2.0.0"
+dependencies = [
+ "verus_builtin",
+ "verus_builtin_macros",
+ "vstd",
+]
+
+[[package]]
+name = "evoserve-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "f16-weights"
 version = "2.0.0"
 dependencies = [
- "layers",
  "evoserve",
+ "layers",
 ]
 
 [[package]]
@@ -745,6 +789,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hierarchical"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
+ "serde",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -882,9 +934,9 @@ dependencies = [
 name = "layers"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "serde",
  "serde_json",
- "evoserve",
 ]
 
 [[package]]
@@ -952,21 +1004,21 @@ dependencies = [
 name = "minimax-h3"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "layers",
  "prost",
  "qwen3-vl",
  "serde",
  "serde_json",
  "thiserror",
- "evoserve",
 ]
 
 [[package]]
 name = "mock"
 version = "2.0.0"
 dependencies = [
- "layers",
  "evoserve",
+ "layers",
 ]
 
 [[package]]
@@ -1063,9 +1115,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "openai"
 version = "2.0.0"
 dependencies = [
+ "evoserve",
  "serde",
  "serde_json",
- "evoserve",
 ]
 
 [[package]]
@@ -1187,9 +1239,9 @@ name = "qwen3"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "serde",
- "evoserve",
 ]
 
 [[package]]
@@ -1197,11 +1249,11 @@ name = "qwen3-vl"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "serde",
  "serde_json",
  "thiserror",
- "evoserve",
 ]
 
 [[package]]
@@ -1209,10 +1261,10 @@ name = "qwen36"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "qwen3-vl",
  "serde",
- "evoserve",
 ]
 
 [[package]]
@@ -1220,10 +1272,10 @@ name = "qwen4-exp"
 version = "2.0.0"
 dependencies = [
  "chat",
+ "evoserve",
  "layers",
  "qwen3-vl",
  "serde",
- "evoserve",
 ]
 
 [[package]]
@@ -1651,39 +1703,6 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
-
-[[package]]
-name = "evoserve"
-version = "2.0.0"
-dependencies = [
- "float8",
- "getrandom",
- "half",
- "postcard",
- "serde",
- "serde_json",
- "sha2",
- "evoserve-core",
- "evoserve-macros",
-]
-
-[[package]]
-name = "evoserve-core"
-version = "2.0.0"
-dependencies = [
- "verus_builtin",
- "verus_builtin_macros",
- "vstd",
-]
-
-[[package]]
-name = "evoserve-macros"
-version = "2.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
 
 [[package]]
 name = "uuid-simd"
