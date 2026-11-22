@@ -84,9 +84,9 @@ fn trace_event(event: &Event) -> Value {
             generation,
             report,
         } => json!({"k": "report", "host": host, "launch": generation, "r": report_of(report)}),
-        Event::Exit {
-            host, generation, ..
-        } => json!({"k": "exit", "host": host, "launch": generation}),
+        Event::Exit(reaped) => {
+            json!({"k": "exit", "host": reaped.exit().host, "launch": reaped.exit().generation})
+        }
     }
 }
 

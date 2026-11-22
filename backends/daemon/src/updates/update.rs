@@ -458,17 +458,16 @@ pub(crate) fn event_to_core(event: Event) -> Option<core::EngineEvent> {
             launch: generation,
             build,
         }),
-        Event::Exit {
-            host,
-            generation,
-            status,
-            reason,
-        } => Some(core::EngineEvent::Exit {
-            host,
-            launch: generation,
-            status,
-            reason,
-        }),
+        // The supervisor's evidence of an engine's end is the one input that ends it.
+        Event::Exit(reaped) => {
+            let exit = reaped.into_exit();
+            Some(core::EngineEvent::Exit {
+                host: exit.host,
+                launch: exit.generation,
+                status: exit.status,
+                reason: exit.reason,
+            })
+        }
         Event::Report {
             host,
             generation,

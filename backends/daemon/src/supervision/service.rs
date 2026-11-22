@@ -39,16 +39,15 @@ use anyhow::Context as _;
 use prost::Message as _;
 use proto::process::refusal::Reason;
 use proto::process::{
-    self, Downstream, Event, Exit, Exited, Forwarded, FromMember, Hello, Interface, Node,
-    NodeSpans, NodesKnown, Refusal, Released, Replied, Reply, Request, SourceCopied, Spawned,
-    Stopped, StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream,
-    UsageReport, Welcome, downstream, event, from_member, hello, reply, request, to_member,
-    upstream,
+    self, Downstream, Event, Exited, Forwarded, FromMember, Hello, Interface, Node, NodeSpans,
+    NodesKnown, Refusal, Released, Replied, Reply, Request, SourceCopied, Spawned, Stopped,
+    StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport,
+    Welcome, downstream, event, from_member, hello, reply, request, to_member, upstream,
 };
 use service::{Connection, Listener, SocketHandoff, Waker};
 
 use crate::supervision::claims::{self, ClaimHolder};
-use crate::supervision::supervisor::{Asker, Owner, ProcessesHandoff, Supervisor};
+use crate::supervision::supervisor::{Asker, Owner, ProcessesHandoff, Reaped, Supervisor};
 use crate::supervision::{Greeting, Start};
 
 /// What the service thread reads its stop from, and the waker every other thread fires once it
@@ -589,12 +588,13 @@ impl Links {
 /// exit of the deployment.
 fn report_exit(
     asker: Asker,
-    exit: Exit,
-    exits: &Sender<Exit>,
+    reaped: Reaped,
+    exits: &Sender<Reaped>,
     wake: &Sender<()>,
     peers: &mut HashMap<u64, Peer>,
 ) {
-    let _ = exits.send(exit.clone());
+    let exit = reaped.exit().clone();
+    let _ = exits.send(reaped);
     let _ = wake.send(());
     if let Asker::Connection(connection) = asker
         && let Some(peer) = peers.get_mut(&connection)
@@ -665,7 +665,7 @@ pub(crate) struct Updater {
     /// engine it starts and records the version in its process row.
     pub(crate) greetings: Sender<Greeting>,
     /// Every supervised process that exited, for the updater's switch.
-    pub(crate) exits: Sender<Exit>,
+    pub(crate) exits: Sender<Reaped>,
     /// Every engine a node started for another asker than the updater (the daemon's engine
     /// control), which the updater records beside its own launches.
     pub(crate) started: Sender<Start>,
@@ -1069,7 +1069,8 @@ impl LeaderService {
                             (started.group.as_str(), started.rank, started.generation)
                                 != (exit.group.as_str(), exit.rank, exit.generation)
                         });
-                        exits.push((Asker::of_wire(connection), exit));
+                        // The member's report of a process it reaped.
+                        exits.push((Asker::of_wire(connection), Reaped::relayed(exit)));
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => break,
@@ -1584,11 +1585,11 @@ pub(crate) fn serve_member(
         }
         // This node's exits, then the stops they ended, which the leader replies to once every
         // node replied.
-        for (asker, exit) in local.supervisor.exits() {
+        for (asker, reaped) in local.supervisor.exits() {
             leader.deliver(&FromMember {
                 kind: Some(from_member::Kind::Exited(Exited {
                     connection: asker.wire(),
-                    exit: Some(exit),
+                    exit: Some(reaped.into_exit()),
                 })),
             })?;
         }
