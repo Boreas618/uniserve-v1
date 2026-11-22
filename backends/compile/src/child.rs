@@ -590,6 +590,10 @@ unsafe fn start(prepared: &Prepared) -> ! {
             libc::_exit(127);
         }
         libc::setrlimit(libc::RLIMIT_CPU, &prepared.cpu);
+        // A toolchain child prepares what a deployment loads later, beside serving: at the
+        // lowest CPU priority, it and every process it starts take no core a serving thread
+        // wants. Lowering one's own priority needs no privilege; a failure keeps the default.
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
 
         // Landlock binds the process and everything it starts from here on; no new privileges
         // is what lets an unprivileged process bind itself, and keeps a set-user-ID program from
