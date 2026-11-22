@@ -110,9 +110,12 @@ impl Supervision {
                                 generation: Some(engine),
                                 ..
                             })) => match stop(engine) {
+                                // The stopped engine ended: the reply names it exited.
                                 Ok(()) => {
                                     responded.kind =
-                                        Some(reply::Kind::Stopped(proto::process::Stopped {}));
+                                        Some(reply::Kind::Stopped(proto::process::Stopped {
+                                            exited: vec![engine],
+                                        }));
                                 }
                                 Err(error) => responded.error = error,
                             },
