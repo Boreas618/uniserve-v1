@@ -278,33 +278,22 @@ fn expert_gemm(a: ExpertGemm<'_>) -> Result<()> {
 }
 
 operator! {
-    /// Fused route alignment and one-time self-initializing UE8M0 scale packer for one MoE layer:
-    /// packs `up_scale` and `down_scale` into 1D-TMA `32x128b` slabs on the first GPU pass
-    /// (`state[0] == 0`), then skips straight into route alignment on every subsequent step with
-    /// zero extra kernel launches.
-    AlignPacked, AlignPackedArgs = "align_and_pack_sm100" {
-        routes: read,
-        first: integer,
+    /// One-time load-time UE8M0 scale packer for one MoE layer: packs `up_scale` and
+    /// `down_scale` into 1D-TMA `32x128b` slabs during `Model::open` so the packed tables remain
+    /// immutable read-only weights during forward.
+    PackScales, PackScalesArgs = "pack_scales_sm100" {
         held: integer,
         up_scale: read,
         down_scale: read,
         up_packed: write,
         down_packed: write,
-        state: write,
-        out: write,
     }
 }
 
-struct AlignPackedKernel;
+struct PackScalesKernel;
 
-impl Kernel<AlignPacked> for AlignPackedKernel {
-    fn launch(&self, a: AlignPackedArgs<'_>) -> Result<()> {
-        let (tokens, top) = (a.routes.len(), a.routes.width() / 2);
-        let routes = tokens * top;
-        if routes == 0 {
-            return Ok(());
-        }
-        let grouping = Grouping::new(routes, a.held);
+impl Kernel<PackScales> for PackScalesKernel {
+    fn launch(&self, a: PackScalesArgs<'_>) -> Result<()> {
         let up_shape = a.up_scale.shape();
         let dn_shape = a.down_scale.shape();
         let inter = up_shape[1] / 2;
@@ -312,24 +301,13 @@ impl Kernel<AlignPacked> for AlignPackedKernel {
         let dn_rows = dn_shape[1];
         let dn_ks = dn_shape[2];
         launch_moe_cuda(
-            &[
-                ("kernel", Value::Text("align_and_pack_sm100")),
-                ("top", Value::from(top)),
-                ("block_m", Value::from(grouping.tile)),
-            ],
+            &[("kernel", Value::Text("pack_scales_sm100"))],
             [1, 1, 1],
             &mut [
-                Arg::Read(a.routes),
-                Arg::Write(a.out),
                 Arg::Read(a.up_scale),
                 Arg::Write(a.up_packed),
                 Arg::Read(a.down_scale),
                 Arg::Write(a.down_packed),
-                Arg::Write(a.state),
-                Arg::from(routes),
-                Arg::from(grouping.capacity),
-                Arg::from(grouping.tiles),
-                Arg::from(a.first),
                 Arg::from(a.held),
                 Arg::from(inter),
                 Arg::from(up_ks),
@@ -552,7 +530,7 @@ fn launch_sm100_expert_down_packed(
 
 operator! {
     /// Pre-packed-scale variant of [`ExpertUp`], reading 1D-TMA-packed UE8M0 scales produced
-    /// once by [`AlignPacked`].
+    /// once at model open by [`PackScales`].
     ExpertUpPacked, ExpertUpPackedArgs = "expert_up_packed" {
         codes: read,
         scales: read,
@@ -922,7 +900,7 @@ impl Kernel<Combine> for CombineKernel {
 pub(super) fn register() {
     register::kernel::<Route>("", RouteKernel);
     register::kernel::<Align>("", AlignKernel);
-    register::kernel::<AlignPacked>("", AlignPackedKernel);
+    register::kernel::<PackScales>("", PackScalesKernel);
     register::kernel::<ExpertUpPacked>("", ExpertUpPackedKernel);
     register::kernel::<ExpertDownPacked>("", ExpertDownPackedKernel);
     register::kernel::<ExpertUp>("", ExpertUpKernel);

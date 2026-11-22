@@ -15,7 +15,6 @@
 //! on every layer — eliminating cross-rank MoE straggler skew before the single `all_reduce`.
 //! When intermediate-sharding is not aligned, ranks fall back to contiguous expert sharding.
 
-use std::cell::RefCell;
 use std::ops::Range;
 
 use layers::prelude::*;
@@ -23,9 +22,9 @@ use uniserve::checkpoint::Selection;
 
 use crate::config::Config;
 use crate::kernels::{
-    Align, AlignArgs, AlignPacked, AlignPackedArgs, Combine, CombineArgs, ExpertDown,
-    ExpertDownArgs, ExpertDownPacked, ExpertDownPackedArgs, ExpertUp, ExpertUpArgs, ExpertUpPacked,
-    ExpertUpPackedArgs, Grouping, Route, RouteArgs, SharedDownCombine, SharedDownCombineArgs,
+    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownArgs, ExpertDownPacked,
+    ExpertDownPackedArgs, ExpertUp, ExpertUpArgs, ExpertUpPacked, ExpertUpPackedArgs, Grouping,
+    PackScales, PackScalesArgs, Route, RouteArgs, SharedDownCombine, SharedDownCombineArgs,
     SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, supports_sm100_moe,
 };
 use crate::linear::BlockScaled;
@@ -41,9 +40,9 @@ pub struct Experts {
     up_gate: (Tensor, Tensor),
     /// `[held, hidden, inter_local / 2]` U8 and `[held, hidden, inter_local / 32]`.
     down: (Tensor, Tensor),
-    /// Persistent writable model tables holding pre-packed `tcgen05` `32x128b` UE8M0 scales
-    /// `(up_gate_packed, down_packed, init_state)` initialized once inside `AlignPacked`.
-    packed_scales: Option<RefCell<(Tensor, Tensor, Tensor)>>,
+    /// Read-only 1D-TMA-packed `tcgen05` `32x128b` UE8M0 scale tables
+    /// `(up_gate_packed, down_packed)` packed once during `Model::open`.
+    packed_scales: Option<(Tensor, Tensor)>,
     /// The shared expert's `[w1 | w3]` and `w2`, sharded identically to the routed experts.
     shared_up_gate: BlockScaled,
     shared_down: BlockScaled,
@@ -269,20 +268,24 @@ impl Experts {
             _ => Parallel::Row(split),
         };
 
-        // Persistent 1D-TMA-packed UE8M0 scale tables initialized once inside `AlignPacked`:
+        // Read-only 1D-TMA-packed UE8M0 scale tables packed once during `Model::open`:
         //   - up_pack: `[held, 2*(inter/128) + has_half, hidden/128, 512]`
         //   - dn_pack: `[held, hidden/128, ceil(inter/128), 512]`
         let packed_scales = if supports_sm100_moe(count, hidden, inter_local, 16) {
             let up_pack_tiles = 2 * (inter_local / 128) + usize::from(inter_local % 128 != 0);
             let dn_pack_slabs = (inter_local / 32).div_ceil(4);
-            Some(RefCell::new((
-                up_gate
-                    .1
-                    .zeros_on(&[count, up_pack_tiles, hidden / 128, 512], DType::U8)?,
-                down.1
-                    .zeros_on(&[count, hidden / 128, dn_pack_slabs, 512], DType::U8)?,
-                bias.zeros_on(&[1], DType::I32)?,
-            )))
+            let mut up_packed =
+                Tensor::temporary(&[count, up_pack_tiles, hidden / 128, 512], DType::U8);
+            let mut down_packed =
+                Tensor::temporary(&[count, hidden / 128, dn_pack_slabs, 512], DType::U8);
+            call::<PackScales>(PackScalesArgs {
+                held: count,
+                up_scale: &up_gate.1,
+                down_scale: &down.1,
+                up_packed: &mut up_packed,
+                down_packed: &mut down_packed,
+            })?;
+            Some((up_packed, down_packed))
         } else {
             None
         };
@@ -332,20 +335,13 @@ impl Experts {
         let mut h_codes = Tensor::temporary(&[grouping.capacity, intermediate], DType::Fp8);
         let mut h_scales = Tensor::temporary(&[grouping.capacity, intermediate / 32], DType::U8);
         let mut products = Tensor::temporary(&[tokens * top, x.width()], DType::Bf16);
-        if let Some(packed) = &self.packed_scales {
-            let mut packed = packed.borrow_mut();
-            let (up_packed, down_packed, state) = &mut *packed;
-            call::<AlignPacked>(AlignPackedArgs {
-                routes: &routes,
-                first: self.held.start,
-                held,
-                up_scale: &self.up_gate.1,
-                down_scale: &self.down.1,
-                up_packed,
-                down_packed,
-                state,
-                out: &mut aligned,
-            })?;
+        call::<Align>(AlignArgs {
+            routes: &routes,
+            first: self.held.start,
+            held,
+            out: &mut aligned,
+        })?;
+        if let Some((up_packed, down_packed)) = &self.packed_scales {
             call::<ExpertUpPacked>(ExpertUpPackedArgs {
                 codes: x_codes,
                 scales: x_scales,
@@ -366,12 +362,6 @@ impl Experts {
                 out: &mut products,
             })?;
         } else {
-            call::<Align>(AlignArgs {
-                routes: &routes,
-                first: self.held.start,
-                held,
-                out: &mut aligned,
-            })?;
             call::<ExpertUp>(ExpertUpArgs {
                 codes: x_codes,
                 scales: x_scales,

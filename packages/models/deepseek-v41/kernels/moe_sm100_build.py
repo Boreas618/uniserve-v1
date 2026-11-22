@@ -3,7 +3,7 @@
 Each kernel in `moe_sm100.cu` is compiled into its own standalone cubin with
 zero global scratch (`cuda.cubin`) and zero local stack/spills, parameterized
 by the compile constants stated in `kernels.rs`. UE8M0 expert scales are packed
-once into persistent writable model tables inside `align_and_pack_sm100`.
+once into read-only model tables during `Model::open` via `pack_scales_sm100`.
 """
 
 from uniserve_compile import cuda
@@ -64,30 +64,19 @@ def compile(request):
         cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature))
         return
 
-    if kernel == "align_and_pack_sm100":
-        top = request.field("top")
-        block_m = request.field("block_m")
+    if kernel == "pack_scales_sm100":
         unit = cuda.Unit(
             source=source,
             standard="c++17",
             definitions={
-                "UNISERVE_KERNEL_ALIGN_AND_PACK": 1,
-                "UNISERVE_TOP": top,
-                "UNISERVE_BLOCK_M": block_m,
+                "UNISERVE_KERNEL_PACK_SCALES": 1,
             },
         )
         signature = {
-            "routes_ptr": "*i32",
-            "out_ptr": "*i32",
             "up_raw": "*u8",
             "up_pack": "*u8",
             "dn_raw": "*u8",
             "dn_pack": "*u8",
-            "state": "*i32",
-            "routes": "i64",
-            "capacity": "i64",
-            "block_count": "i64",
-            "first": "i64",
             "held": "i64",
             "inter": "i64",
             "up_ks": "i64",
