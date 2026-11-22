@@ -20,7 +20,7 @@ use evoserve_core::storage::{Cause, Completion, Medium, OwnerId, Request};
 #[test]
 fn b05_positions_past_a_request_s_length_are_refused() {
     let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-    let mut machine = Contexts::new(2, 4, 4, 2, declarations, vec![8], 8);
+    let mut machine = Contexts::new(2, 4, 4, 2, declarations, 1);
     step(
         &mut machine,
         ContextInput::AddRequest {

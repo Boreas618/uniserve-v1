@@ -17,7 +17,7 @@
 /// use evoserve_core::contexts::{ContextDecl, Contexts, Input, Kind};
 ///
 /// let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-/// let mut machine = Contexts::new(2, 16, 4, 2, declarations, vec![8], 8);
+/// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1);
 /// machine.take(Input::AddRequest { home: 0, prompt: vec![1, 2, 3, 4] });
 /// machine.take(Input::Admit { request: 0 });
 ///
@@ -32,7 +32,7 @@
 /// use evoserve_core::contexts::{ContextDecl, Contexts, Input, Kind};
 ///
 /// let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-/// let mut machine = Contexts::new(2, 16, 4, 2, declarations, vec![8], 8);
+/// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1);
 /// machine.take(Input::AddRequest { home: 0, prompt: vec![1, 2, 3, 4] });
 /// machine.take(Input::Admit { request: 0 });
 ///

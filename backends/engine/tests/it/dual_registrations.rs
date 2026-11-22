@@ -13,7 +13,6 @@
 //!    `evoserve-core` state machines (which also compile for `aarch64-apple-darwin` and
 //!    `wasm32-unknown-unknown`).
 
-use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -58,7 +57,9 @@ use evoserve_core::Key;
 use evoserve_core::Machine as _;
 use evoserve_core::connections::{Connections, Input as ConnInput, recorded};
 use evoserve_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
-use evoserve_core::device_storage::{DeviceStorage, Input as DsInput};
+use evoserve_core::device_storage::{
+    DeviceStorage, Done as DsDone, Input as DsInput, Output as DsOutput,
+};
 use evoserve_core::registry::Registry as CoreRegistry;
 use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
 use evoserve_core::decision::{Candidates, Pick};
@@ -429,7 +430,7 @@ fn os_independent_core_machines_compose_without_platform_handles() {
     exec.take(ExecutorInput::HandBatch);
     assert!(exec.check().is_ok());
 
-    let mut ds = DeviceStorage::new([0]);
+    let mut ds = DeviceStorage::new(vec![0]);
     ds.take(DsInput::HeadConnect {
         head: 1,
         deployment: 1,
@@ -437,9 +438,17 @@ fn os_independent_core_machines_compose_without_platform_handles() {
     ds.take(DsInput::Claim {
         head: 1,
         claimant: 1,
-        scopes: BTreeSet::from([0]),
+        scopes: vec![0],
         epoch: 1,
-        retire: BTreeSet::new(),
+        retire: Vec::new(),
+        secret: 7,
     });
-    assert!(ds.check().is_ok());
+    let outputs = evoserve_core::machine::drain(&mut ds);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [DsOutput::Done(DsDone::Claimed { deployment: 1, secret: 7, .. })]
+        ),
+        "{outputs:?}"
+    );
 }
