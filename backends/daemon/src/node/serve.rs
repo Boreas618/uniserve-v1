@@ -1934,6 +1934,15 @@ impl Node {
         force: bool,
         submission: Option<&Submission>,
     ) -> Result<Record, ChangeError> {
+        // The package's checkpoints download before the change takes the deployment's turn, so
+        // no other change, and no replica's replacement, waits on a download; the fetch is
+        // bounded and cancelled with this future, and every resolution after it reads the cache.
+        crate::leader::prepare::fetch_checkpoints(
+            &package.config,
+            crate::leader::prepare::FETCH_DEADLINE,
+        )
+        .await
+        .map_err(ChangeError::state)?;
         let _turn = self.applying.lock().await;
         let live = self.live().ok_or_else(|| {
             ChangeError::new("the deployment does not serve: no change applies until it does")

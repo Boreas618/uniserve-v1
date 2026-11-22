@@ -475,7 +475,16 @@ fn resolve_checkpoints(
     config: &Config,
     cancel: Option<&Cancellation>,
 ) -> anyhow::Result<Checkpoints> {
-    let mut download = None;
+    resolve_through(config, cancel, None)
+}
+
+/// Resolves every checkpoint `config` names through `download`, the `evoserve-download` child
+/// when one runs already, or one this starts once a checkpoint needs it.
+fn resolve_through(
+    config: &Config,
+    cancel: Option<&Cancellation>,
+    mut download: Option<DownloadClient>,
+) -> anyhow::Result<Checkpoints> {
     let model = resolve_checkpoint_dir(
         config.model.as_deref(),
         config.model_dir.as_deref(),
@@ -497,18 +506,47 @@ fn resolve_checkpoints(
     Ok(Checkpoints { model, lora, base })
 }
 
+/// How long a change's checkpoints may take to download before the change is refused. The
+/// download child reports that it is resolving every second while its transfer stalls, so the
+/// silence bound ([`DOWNLOAD_SILENCE`]) does not end a stalled transfer: this bound does, whatever
+/// the download's own timeouts miss. It holds no lock meanwhile ([`fetch_checkpoints`]), so it
+/// delays only the change that waits on it.
+pub(crate) const FETCH_DEADLINE: Duration = Duration::from_secs(4 * 3600);
+
 /// Fetches every checkpoint `config` names into the local cache, on the blocking pool, so a
-/// later [`prepare_engine`] of `config` reads them without downloading.
+/// later [`prepare_engine`] of `config` reads them without downloading; a fetch that has not
+/// ended by `deadline` is cancelled and fails.
 ///
 /// Dropping the returned future cancels the fetch: the download child is ended and reaped.
-pub(crate) async fn fetch_checkpoints(config: &Config) -> anyhow::Result<()> {
+pub(crate) async fn fetch_checkpoints(config: &Config, deadline: Duration) -> anyhow::Result<()> {
+    fetch_through(config, deadline, None).await
+}
+
+/// [`fetch_checkpoints`] through `download`, the `evoserve-download` child when one runs already.
+async fn fetch_through(
+    config: &Config,
+    deadline: Duration,
+    download: Option<DownloadClient>,
+) -> anyhow::Result<()> {
     let (cancel, cancellation) =
         service::Cancel::new().context("creating the checkpoint fetch's cancellation")?;
     let config = config.clone();
-    let fetching =
-        tokio::task::spawn_blocking(move || resolve_checkpoints(&config, Some(&cancellation)));
+    let fetching = tokio::task::spawn_blocking(move || {
+        resolve_through(&config, Some(&cancellation), download)
+    });
+    let fetched = match tokio::time::timeout(deadline, fetching).await {
+        Ok(fetched) => fetched,
+        Err(_) => {
+            // Cancelling ends the download child, whose resolution then ends with the
+            // cancellation; the thread is left to end by itself.
+            drop(cancel);
+            bail!(
+                "the checkpoints did not download within {}s",
+                deadline.as_secs()
+            );
+        }
+    };
     // `cancel` lives in this future: dropping the future before the fetch ends cancels it.
-    let fetched = fetching.await;
     drop(cancel);
     fetched.context("the checkpoint fetch's thread failed")??;
     Ok(())
@@ -827,6 +865,33 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
         assert!(reaped(&pid), "the silent child is reaped");
+    }
+
+    /// A fetch whose download child goes on resolving past the fetch's deadline (here: a child
+    /// that reports nothing, whose silence bound is a minute away) fails at the deadline, and its
+    /// child is ended and reaped.
+    #[tokio::test]
+    async fn a_fetch_past_its_deadline_fails_and_ends_its_download_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let (script, pid) = silent_child(directory.path());
+        let client = spawn_stand_in(&script, DOWNLOAD_SILENCE);
+        let config = Config {
+            model: Some("Org/Model".to_owned()),
+            ..Config::default()
+        };
+        let started = Instant::now();
+        let fetched = fetch_through(&config, Duration::from_millis(300), Some(client)).await;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&fetched, Err(error) if format!("{error:#}").contains("did not download")),
+            "{fetched:?}"
+        );
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reaped(&pid) {
+            assert!(Instant::now() < deadline, "the child outlived its fetch");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Cancelling a resolution ends its wait at once, and the child is ended and reaped first.
