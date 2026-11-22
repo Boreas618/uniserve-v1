@@ -717,7 +717,10 @@ impl Deployment {
             compare_tolerance: proto::config::DEFAULT_COMPARE_TOLERANCE,
             nvtx_ranges: false,
             kv_events: Default::default(),
-            starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
+            // Each step takes the bound of its step values, so they state the deployment's.
+            starvation_timeout: self
+                .starvation
+                .unwrap_or(proto::config::DEFAULT_STARVATION_TIMEOUT),
             prefetch_min_tokens: proto::config::DEFAULT_PREFETCH_MIN_TOKENS,
             schedule_fuel: proto::config::DEFAULT_SCHEDULE_FUEL,
             prefetch_timeout_base: proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE,

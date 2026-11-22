@@ -137,8 +137,11 @@ impl CoreDriver {
         }
     }
 
-    /// Registers a newly arrived generation request in `CoreRequests` and `CoreScheduler`.
-    pub(super) fn on_arrive(&mut self, id: RequestId, prompt: &[u32], seed: u64, pending: u32) {
+    /// Registers a newly arrived generation request in `CoreRequests`. `CoreScheduler` holds it
+    /// from the statement of its first call on ([`Self::admits`]): its liveness bound is over
+    /// requests that run, and a request that waits for its admission computes nothing a step
+    /// could name, so its wait is the base's to judge (`Scheduler::update_stats_wait`).
+    pub(super) fn on_arrive(&mut self, id: RequestId, prompt: &[u32], seed: u64) {
         if prompt.is_empty() {
             return;
         }
@@ -170,15 +173,6 @@ impl CoreDriver {
         self.drain_requests();
         self.active_reqs.insert(id, prompt.len());
         self.in_flight_steps.entry(id).or_default().clear();
-
-        if !self.active_sched.contains_key(&id) {
-            self.scheduler.take(SchedInput::Demand {
-                request: id.0,
-                pending: pending.max(1),
-            });
-            self.drain_scheduler();
-            self.active_sched.insert(id, ());
-        }
     }
 
     /// Commits in `CoreRequests` the prompt prefix blocks reused from cache upon admission: the

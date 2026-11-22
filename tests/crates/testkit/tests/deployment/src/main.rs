@@ -2,7 +2,8 @@
 //!
 //! `Ranked` serves requests by their priority, the lowest first, then by arrival: each its pending
 //! tokens up to the chunk, running requests and waiting ones alike, admitting a waiting request
-//! to group 0. A request of priority [`TRAP`] makes it panic, which traps its instance; one of
+//! to group 0 while the group's free positions hold its pending tokens, as the schedule packages
+//! do. A request of priority [`TRAP`] makes it panic, which traps its instance; one of
 //! priority [`EXCESS`] makes it ask one token more than the request has pending, a value the
 //! interface refuses.
 //!
@@ -62,11 +63,15 @@ impl Schedule for Ranked {
             if left == 0 || take.get() > tokens {
                 break;
             }
-            // A running request computes on its group; a waiting one is admitted to group 0.
+            // A running request computes on its group; a waiting one is admitted to group 0
+            // while the group's free positions hold its pending tokens.
             let group = request.group().unwrap_or(0);
             let Some(index) = groups.iter().position(|lent| lent.id() == group) else {
                 continue;
             };
+            if request.group().is_none() && request.pending() > groups[index].free() {
+                continue;
+            }
             batches[index].push(pick, take);
             tokens -= take.get();
             left -= 1;

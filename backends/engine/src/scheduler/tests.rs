@@ -337,6 +337,8 @@ pub(super) fn attached(attachments: &[(GroupId, OwnerId, u32)]) -> Request {
         event_window: 64,
         draft_limit: 0,
         last_progress: now,
+        wait_sum: std::time::Duration::ZERO,
+        wait_start: None,
         callable: true,
         path: None,
     }

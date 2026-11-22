@@ -9,7 +9,7 @@
 //! device block tables. Everything else about it is derived from these fields (SD §2.2, §3.3).
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use proto::request::{
     CacheResume, Event, FinishReason, GenerationFeatures, GenerationRequest, ImageEncoder,
@@ -120,6 +120,14 @@ pub(crate) struct Request {
     pub draft_limit: u32,
     /// Its admission or its last applied call.
     pub last_progress: Instant,
+    /// While it waits for its admission, the time the scheduler had room to admit it and the
+    /// schedule named it in no step, up to `wait_start` (Linux's `sched_statistics::wait_sum`,
+    /// the time a task waited runnable): what the starvation bound judges a waiting request by.
+    /// A step whose work names it starts it over.
+    pub wait_sum: Duration,
+    /// The step since which it has waited with room and unnamed, while it does (Linux's
+    /// `sched_statistics::wait_start`).
+    pub wait_start: Option<Instant>,
     /// Whether the step can form its next token call as far as the request itself goes.
     pub callable: bool,
     /// For a request that imports a lend, how its full pages arrive, as the KV program chose.
@@ -257,6 +265,8 @@ impl Request {
             event_window: window.get(),
             draft_limit,
             last_progress: arrival,
+            wait_sum: Duration::ZERO,
+            wait_start: None,
             callable: true,
             path: None,
         }
