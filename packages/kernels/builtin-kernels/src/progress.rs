@@ -642,11 +642,17 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
             return Ok(());
         }
 
-        for ((units, page, entry, unit_stride, slot_stride, words), mut views) in layouts {
+        for ((units, page, entry, unit_stride, slot_stride, words), views) in layouts {
             if units == 0 || page == 0 || entry == 0 {
                 continue;
             }
             let word = if words { DType::U32 } else { DType::U8 };
+            // The launch binds each view as the words it moves: the same bytes of the field's
+            // storage, the element type its pointers state (a bf16 field's entries as `u32`).
+            let mut views = views
+                .into_iter()
+                .map(|view| view.view_as(word))
+                .collect::<Result<Vec<_>>>()?;
             let block = entry.next_power_of_two().min(COMPACT_BLOCK);
             let module = compute::module(
                 COMPACT_ENTRIES,
@@ -672,7 +678,7 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
             for chunk in views.chunks_mut(VIEWS) {
                 let held = chunk.len();
                 let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(VIEWS + 8);
-                arguments.extend(chunk.iter_mut().map(|view| Arg::Write(view)));
+                arguments.extend(chunk.iter_mut().map(Arg::Write));
                 // A view the launch binds none of is a null pointer, which no program selects.
                 arguments.extend((held..VIEWS).map(|_| Arg::from(0_u64)));
                 arguments.extend([
