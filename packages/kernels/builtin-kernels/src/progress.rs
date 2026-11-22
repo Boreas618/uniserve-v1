@@ -1,9 +1,17 @@
-//! The kernel of the operator every step begins with (`evoserve::progress::PrepareInputs`): a
-//! step's inputs from the requests' progress on the device, one Triton program a row.
+//! The kernels of the requests' progress on the device (`evoserve::progress`): the operator every
+//! step begins with (`PrepareInputs`), a step's inputs from the progress, one Triton program a row;
+//! and the two the base calls after the step's forward, the commit of the step's commit flags and
+//! proposal into the progress (`Commit`), one Triton program a row, and the moves of the cache
+//! entries of a tree path it compacted (`CompactEntries`), one Triton program a row, field view and
+//! chunk of an entry.
+
+use std::collections::BTreeMap;
 
 use evoserve::compute::{self, Arg, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::progress::{PrepareArgs, PrepareInputs};
+use evoserve::kernel::{Kernel, Op};
+use evoserve::progress::{
+    Commit, CommitArgs, CompactEntries, CompactEntriesArgs, PrepareArgs, PrepareInputs,
+};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, kernel_file, register};
 
@@ -16,12 +24,43 @@ const PREPARE_INPUTS: Source = Source::Triton {
     kernel: "prepare_inputs",
 };
 
+const COMMIT: Source = Source::Triton {
+    files: &[kernel_file!("commit.py", "sequence/commit/commit.py")],
+    module: "commit",
+    kernel: "commit",
+};
+
+const COMPACT_ENTRIES: Source = Source::Triton {
+    files: &[kernel_file!(
+        "compact_entries.py",
+        "sequence/commit/compact_entries.py"
+    )],
+    module: "compact_entries",
+    kernel: "compact_entries",
+};
+
 /// The tokens one block of a row's program covers: a verification's tokens in one, a prompt
 /// chunk's in turns.
 const BLOCK: usize = 64;
 
-fn refused(reason: String) -> Error {
-    Error::new(format!("prepare_inputs: {reason}"))
+/// The fewest and the most tokens one pass of a `commit` program covers: a verification's row in
+/// one pass, a prompt chunk's moves cleared in turns.
+const COMMIT_BLOCK: (usize, usize) = (128, 1024);
+
+/// The views one `compact_entries` launch moves the entries of: the program's pointer parameters.
+const VIEWS: usize = 32;
+
+/// The words of an entry one `compact_entries` program moves, and the tokens it reads for moves
+/// at once.
+const COMPACT_BLOCK: usize = 256;
+const COMPACT_SCAN: usize = 64;
+
+/// The fields of a row of a step's `rows`, and of a row of `commit`'s `sampled`.
+const FIELDS: usize = 8;
+const SAMPLED: usize = 3;
+
+fn refused(operator: &str, reason: String) -> Error {
+    Error::new(format!("{operator}: {reason}"))
 }
 
 /// A pointer of the launch to elements of `dtype`.
@@ -29,6 +68,7 @@ fn pointer(dtype: DType) -> Value {
     let name = match dtype {
         DType::U32 => "*u32",
         DType::I32 => "*i32",
+        DType::U8 => "*u8",
         _ => "*fp32",
     };
     Value::Type {
@@ -37,30 +77,47 @@ fn pointer(dtype: DType) -> Value {
     }
 }
 
-/// Refuses `tensor`, the operand `name`, unless it is contiguous `shape` of `dtype`, a `None`
-/// extent matching any.
-fn operand(name: &str, tensor: &Tensor, dtype: DType, shape: &[Option<usize>]) -> Result<()> {
+/// The launch type of a 64-bit integer argument.
+const INTEGER: Value = Value::Type {
+    name: "i64",
+    aligned: false,
+};
+
+/// Whether `tensor` is row-major contiguous.
+fn contiguous(tensor: &Tensor) -> bool {
+    let mut stride = 1;
+    let mut contiguous = true;
+    for (dim, held) in tensor.shape().iter().zip(tensor.strides()).rev() {
+        contiguous &= *dim == 1 || held == stride;
+        stride *= dim;
+    }
+    contiguous
+}
+
+/// Refuses `tensor`, the operand `name` of `operator`, unless it is contiguous `shape` of `dtype`,
+/// a `None` extent matching any.
+fn operand(
+    operator: &str,
+    name: &str,
+    tensor: &Tensor,
+    dtype: DType,
+    shape: &[Option<usize>],
+) -> Result<()> {
     let dims = tensor.shape();
     let shaped = dims.len() == shape.len()
         && dims
             .iter()
             .zip(shape)
             .all(|(dim, expected)| expected.is_none_or(|expected| expected == *dim));
-    let contiguous = {
-        let mut stride = 1;
-        let mut contiguous = true;
-        for (dim, held) in dims.iter().zip(tensor.strides()).rev() {
-            contiguous &= *dim == 1 || held == stride;
-            stride *= dim;
-        }
-        contiguous
-    };
-    if tensor.dtype() != dtype || !shaped || !contiguous {
-        return Err(refused(format!(
-            "{name} are {} {dims:?}, the kernel reads contiguous {} {shape:?}",
-            tensor.dtype().name(),
-            dtype.name()
-        )));
+    if tensor.dtype() != dtype || !shaped || !contiguous(tensor) {
+        return Err(refused(
+            operator,
+            format!(
+                "{name} are {} {dims:?}, the kernel reads contiguous {} {shape:?}",
+                tensor.dtype().name(),
+                dtype.name()
+            ),
+        ));
     }
     Ok(())
 }
@@ -70,6 +127,9 @@ struct PrepareInputsTriton;
 
 impl Kernel<PrepareInputs> for PrepareInputsTriton {
     fn launch(&self, args: PrepareArgs<'_>) -> Result<()> {
+        let operand = |name: &str, tensor: &Tensor, dtype, shape: &[Option<usize>]| {
+            operand(PrepareInputs::NAME, name, tensor, dtype, shape)
+        };
         let slots = args.lengths.len();
         let rows = args.rows.len();
         let tokens = args.ids.len();
@@ -77,11 +137,14 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
         let pages = args.tables.shape().get(1).copied().unwrap_or(0);
         let state_pages = args.state_tables.shape().get(1).copied().unwrap_or(0);
         if args.page == 0 || width == 0 || pages == 0 || state_pages == 0 {
-            return Err(refused(format!(
-                "pages of {} tokens, futures {width} wide, tables of {pages} pages and state \
-                 tables of {state_pages} pages",
-                args.page
-            )));
+            return Err(refused(
+                PrepareInputs::NAME,
+                format!(
+                    "pages of {} tokens, futures {width} wide, tables of {pages} pages and state \
+                     tables of {state_pages} pages",
+                    args.page
+                ),
+            ));
         }
 
         operand("the lengths", args.lengths, DType::I32, &[Some(slots)])?;
@@ -101,7 +164,12 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
         operand("the future tokens", args.future, DType::U32, &future)?;
         let parents = args.future_parents;
         operand("the future tokens' parents", parents, DType::I32, &future)?;
-        operand("the rows", args.rows, DType::U32, &[Some(rows), Some(8)])?;
+        operand(
+            "the rows",
+            args.rows,
+            DType::U32,
+            &[Some(rows), Some(FIELDS)],
+        )?;
         operand("the staged ids", args.staged, DType::U32, &[Some(tokens)])?;
         let positions = args.staged_positions;
         operand(
@@ -186,10 +254,6 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             return Ok(());
         }
 
-        let integer = Value::Type {
-            name: "i64",
-            aligned: false,
-        };
         let module = compute::module(
             PREPARE_INPUTS,
             &[
@@ -218,10 +282,10 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 ("refused", pointer(DType::U32)),
                 ("following", pointer(DType::U32)),
                 ("drawn", pointer(DType::I32)),
-                ("tokens", integer.clone()),
-                ("pages", integer.clone()),
-                ("state_pages", integer.clone()),
-                ("state_page", integer),
+                ("tokens", INTEGER),
+                ("pages", INTEGER),
+                ("state_pages", INTEGER),
+                ("state_page", INTEGER),
                 ("width", Value::from(width)),
                 ("page_tokens", Value::from(args.page)),
                 ("block", Value::from(BLOCK)),
@@ -266,7 +330,380 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
     }
 }
 
-/// Registers the kernel at its operator's name.
+/// `commit` on its Triton program, one program a row. An unbound tensor the call lends none of
+/// is never read, and a bound tensor of the same element type stands in its place at the launch.
+struct CommitTriton;
+
+impl Kernel<Commit> for CommitTriton {
+    fn launch(&self, args: CommitArgs<'_>) -> Result<()> {
+        let operand = |name: &str, tensor: &Tensor, dtype, shape: &[Option<usize>]| {
+            operand(Commit::NAME, name, tensor, dtype, shape)
+        };
+        let rows = args.rows.len();
+        let tokens = args.positions.len();
+        let logits = args.tokens.len();
+        let slots = args.penalties.len();
+        let width = args.future.shape().get(1).copied().unwrap_or(0);
+        if width == 0 || args.vocabulary == 0 {
+            return Err(refused(
+                Commit::NAME,
+                format!(
+                    "futures {width} wide over a vocabulary of {}",
+                    args.vocabulary
+                ),
+            ));
+        }
+
+        operand(
+            "the rows",
+            args.rows,
+            DType::U32,
+            &[Some(rows), Some(FIELDS)],
+        )?;
+        operand(
+            "the sampled rows",
+            args.sampled,
+            DType::U32,
+            &[Some(rows), Some(SAMPLED)],
+        )?;
+        operand("the tokens", args.tokens, DType::U32, &[Some(logits)])?;
+        let stands_all = !args.commit.is_bound();
+        if !stands_all {
+            operand("the commit flags", args.commit, DType::U32, &[Some(logits)])?;
+        }
+        let proposes = args.proposal.is_bound();
+        if proposes != args.proposal_parents.is_bound() {
+            return Err(refused(
+                Commit::NAME,
+                "a proposal's tokens and parents are lent together".to_owned(),
+            ));
+        }
+        let proposal = [Some(rows), Some(width - 1)];
+        if proposes {
+            operand("the proposal", args.proposal, DType::U32, &proposal)?;
+            let parents = args.proposal_parents;
+            operand("the proposal's parents", parents, DType::I32, &proposal)?;
+        }
+        operand("the positions", args.positions, DType::I32, &[Some(tokens)])?;
+        operand(
+            "the draw positions",
+            args.drawn,
+            DType::I32,
+            &[Some(tokens)],
+        )?;
+        operand("the parents", args.parents, DType::I32, &[Some(tokens)])?;
+        operand("the cache slots", args.slots, DType::U32, &[Some(tokens)])?;
+        // A step keeps a state block per token only with the rows' live blocks to copy into.
+        let states = args.token_blocks.is_bound();
+        if states && !args.live_blocks.is_bound() {
+            return Err(refused(
+                Commit::NAME,
+                "per-token state blocks are lent with the rows' live blocks".to_owned(),
+            ));
+        }
+        if states {
+            let live = args.live_blocks;
+            operand("the live blocks", live, DType::U32, &[Some(rows)])?;
+            let blocks = args.token_blocks;
+            operand(
+                "the token state blocks",
+                blocks,
+                DType::U32,
+                &[Some(tokens)],
+            )?;
+        }
+
+        operand("the lengths", args.lengths, DType::I32, &[Some(slots + 1)])?;
+        let future = [Some(slots + 1), Some(width)];
+        operand("the future tokens", args.future, DType::U32, &future)?;
+        let parents = &*args.future_parents;
+        operand("the future tokens' parents", parents, DType::I32, &future)?;
+        let slot_rows = [Some(slots + 1)];
+        operand(
+            "the logical positions",
+            args.logical,
+            DType::I32,
+            &slot_rows,
+        )?;
+        operand(
+            "the sampling positions",
+            args.sampling,
+            DType::I32,
+            &slot_rows,
+        )?;
+        let counted = [Some(slots), Some(args.vocabulary)];
+        operand("the penalty counts", args.penalties, DType::I32, &counted)?;
+        operand(
+            "the committed counts",
+            args.committed,
+            DType::U32,
+            &[Some(rows)],
+        )?;
+        operand(
+            "the state sources",
+            args.state_from,
+            DType::I32,
+            &[Some(rows)],
+        )?;
+        operand(
+            "the state targets",
+            args.state_into,
+            DType::I32,
+            &[Some(rows)],
+        )?;
+        operand(
+            "the entry sources",
+            args.cache_from,
+            DType::I32,
+            &[Some(tokens)],
+        )?;
+        operand(
+            "the entry targets",
+            args.cache_into,
+            DType::I32,
+            &[Some(tokens)],
+        )?;
+        if rows == 0 {
+            return Ok(());
+        }
+
+        let block = width
+            .next_power_of_two()
+            .clamp(COMMIT_BLOCK.0, COMMIT_BLOCK.1);
+        let columns = (width - 1).max(1).next_power_of_two();
+        let module = compute::module(
+            COMMIT,
+            &[
+                ("rows", pointer(DType::U32)),
+                ("sampled", pointer(DType::U32)),
+                ("tokens", pointer(DType::U32)),
+                ("commit", pointer(DType::U32)),
+                ("proposal", pointer(DType::U32)),
+                ("proposal_parents", pointer(DType::I32)),
+                ("positions", pointer(DType::I32)),
+                ("drawn", pointer(DType::I32)),
+                ("parents", pointer(DType::I32)),
+                ("live_blocks", pointer(DType::U32)),
+                ("token_blocks", pointer(DType::U32)),
+                ("lengths", pointer(DType::I32)),
+                ("future", pointer(DType::U32)),
+                ("future_parents", pointer(DType::I32)),
+                ("logical", pointer(DType::I32)),
+                ("sampling", pointer(DType::I32)),
+                ("penalties", pointer(DType::I32)),
+                ("committed", pointer(DType::U32)),
+                ("state_from", pointer(DType::I32)),
+                ("state_into", pointer(DType::I32)),
+                ("cache_from", pointer(DType::I32)),
+                ("cache_into", pointer(DType::I32)),
+                ("slots", INTEGER),
+                ("token_count", INTEGER),
+                ("logit_count", INTEGER),
+                ("vocabulary", INTEGER),
+                ("WIDTH", Value::from(width)),
+                ("STANDS_ALL", Value::Bool(stands_all)),
+                ("PROPOSES", Value::Bool(proposes)),
+                ("STATES", Value::Bool(states)),
+                ("BLOCK", Value::from(block)),
+                ("COLUMNS", Value::from(columns)),
+                ("num_warps", Value::Integer(4)),
+            ],
+        )?;
+        compute::launch(
+            &module,
+            Grid::linear(rows),
+            &mut [
+                Arg::Read(args.rows),
+                Arg::Read(args.sampled),
+                Arg::Read(args.tokens),
+                Arg::Read(stand_in(args.commit, !stands_all, args.tokens)),
+                Arg::Read(stand_in(args.proposal, proposes, args.tokens)),
+                Arg::Read(stand_in(args.proposal_parents, proposes, args.positions)),
+                Arg::Read(args.positions),
+                Arg::Read(args.drawn),
+                Arg::Read(args.parents),
+                Arg::Read(stand_in(args.live_blocks, states, args.tokens)),
+                Arg::Read(stand_in(args.token_blocks, states, args.tokens)),
+                Arg::Write(args.lengths),
+                Arg::Write(args.future),
+                Arg::Write(args.future_parents),
+                Arg::Write(args.logical),
+                Arg::Write(args.sampling),
+                Arg::Write(args.penalties),
+                Arg::Write(args.committed),
+                Arg::Write(args.state_from),
+                Arg::Write(args.state_into),
+                Arg::Write(args.cache_from),
+                Arg::Write(args.cache_into),
+                Arg::from(slots),
+                Arg::from(tokens),
+                Arg::from(logits),
+                Arg::from(args.vocabulary),
+            ],
+        )
+    }
+}
+
+/// The tensor a launch reads for `tensor`: itself when it is bound, else `other`, a bound tensor
+/// of its element type, which the program never reads.
+fn stand_in<'t>(tensor: &'t Tensor, held: bool, other: &'t Tensor) -> &'t Tensor {
+    match held {
+        true => tensor,
+        false => other,
+    }
+}
+
+/// The layout of a field view `compact_entries` moves the entries of, in the words the launch
+/// reads it in: the units, the slots of a unit, the words of an entry, the words between two units
+/// and between two entries of a unit, and whether a word is 32 bits (else a byte).
+type Layout = (usize, usize, usize, usize, usize, bool);
+
+/// The layout of `view`, a `[units, page, entry]` view whose entry is unit-strided: in 32-bit
+/// words when its start, entries and strides are whole words, else in bytes.
+fn layout(view: &Tensor) -> Result<Layout> {
+    let (shape, strides) = (view.shape(), view.strides());
+    let [units, page, entry] = shape[..] else {
+        return Err(refused(
+            CompactEntries::NAME,
+            format!("a field view is [units, page, entry], not {shape:?}"),
+        ));
+    };
+    if entry > 1 && strides[2] != 1 {
+        return Err(refused(
+            CompactEntries::NAME,
+            format!(
+                "an entry is unit-strided, not {} elements apart",
+                strides[2]
+            ),
+        ));
+    }
+    let size = view.dtype().size();
+    let bytes = [
+        entry * size,
+        strides[0] * size,
+        strides[1] * size,
+        view.offset() * size,
+    ];
+    let words = bytes.iter().all(|bytes| bytes % 4 == 0);
+    let word = if words { 4 } else { 1 };
+    Ok((
+        units,
+        page,
+        bytes[0] / word,
+        bytes[1] / word,
+        bytes[2] / word,
+        words,
+    ))
+}
+
+/// `compact_entries` on its Triton program: the views of one layout move in one launch of up to
+/// [`VIEWS`] views, each program a row's moves over one view and one chunk of the entry.
+struct CompactEntriesTriton;
+
+impl Kernel<CompactEntries> for CompactEntriesTriton {
+    fn launch(&self, args: CompactEntriesArgs<'_>) -> Result<()> {
+        let rows = args.rows.len();
+        let tokens = args.slots.len();
+        let name = CompactEntries::NAME;
+        operand(
+            name,
+            "the rows",
+            args.rows,
+            DType::U32,
+            &[Some(rows), Some(FIELDS)],
+        )?;
+        operand(
+            name,
+            "the cache slots",
+            args.slots,
+            DType::U32,
+            &[Some(tokens)],
+        )?;
+        operand(
+            name,
+            "the entry targets",
+            args.into,
+            DType::I32,
+            &[Some(tokens)],
+        )?;
+        operand(
+            name,
+            "the entry sources",
+            args.from,
+            DType::I32,
+            &[Some(tokens)],
+        )?;
+
+        // The views of one layout move together.
+        let mut layouts: BTreeMap<Layout, Vec<&mut Tensor>> = BTreeMap::new();
+        for view in args.views {
+            layouts.entry(layout(view)?).or_default().push(view);
+        }
+        if rows == 0 || tokens == 0 {
+            return Ok(());
+        }
+
+        for ((units, page, entry, unit_stride, slot_stride, words), mut views) in layouts {
+            if units == 0 || page == 0 || entry == 0 {
+                continue;
+            }
+            let word = if words { DType::U32 } else { DType::U8 };
+            let block = entry.next_power_of_two().min(COMPACT_BLOCK);
+            let module = compute::module(
+                COMPACT_ENTRIES,
+                &(0..VIEWS)
+                    .map(|v| (VIEW_NAMES[v], pointer(word)))
+                    .chain([
+                        ("rows", pointer(DType::U32)),
+                        ("slots", pointer(DType::U32)),
+                        ("cache_into", pointer(DType::I32)),
+                        ("cache_from", pointer(DType::I32)),
+                        ("unit_stride", INTEGER),
+                        ("slot_stride", INTEGER),
+                        ("units", INTEGER),
+                        ("token_count", INTEGER),
+                        ("ENTRY", Value::from(entry)),
+                        ("PAGE", Value::from(page)),
+                        ("BLOCK", Value::from(block)),
+                        ("SCAN", Value::from(COMPACT_SCAN)),
+                        ("num_warps", Value::Integer(4)),
+                    ])
+                    .collect::<Vec<_>>(),
+            )?;
+            for chunk in views.chunks_mut(VIEWS) {
+                let held = chunk.len();
+                let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(VIEWS + 8);
+                arguments.extend(chunk.iter_mut().map(|view| Arg::Write(view)));
+                // A view the launch binds none of is a null pointer, which no program selects.
+                arguments.extend((held..VIEWS).map(|_| Arg::from(0_u64)));
+                arguments.extend([
+                    Arg::Read(args.rows),
+                    Arg::Read(args.slots),
+                    Arg::Read(args.into),
+                    Arg::Read(args.from),
+                    Arg::from(unit_stride),
+                    Arg::from(slot_stride),
+                    Arg::from(units),
+                    Arg::from(tokens),
+                ]);
+                let grid = Grid::new([rows, held, entry.div_ceil(block)]);
+                compute::launch(&module, grid, &mut arguments)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The names of `compact_entries`' view parameters.
+const VIEW_NAMES: [&str; VIEWS] = [
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+    "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+    "v28", "v29", "v30", "v31",
+];
+
+/// Registers the kernels at their operators' names.
 pub(crate) fn register() {
     register::kernel::<PrepareInputs>("", PrepareInputsTriton);
+    register::kernel::<Commit>("", CommitTriton);
+    register::kernel::<CompactEntries>("", CompactEntriesTriton);
 }
