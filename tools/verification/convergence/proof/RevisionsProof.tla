@@ -45,9 +45,9 @@ LEMMA NewestProp ==
 (* Helper: RevisionStep fields under Design.                               *)
 LEMMA StepRevision ==
   ASSUME NEW x, NEW inp, inp.k \in RevisionInputs
-  PROVE  Step(x, inp, {}) = RevisionStep(x, inp)
-  <1>1. inp.k \notin {"apply", "advance", "commit", "rollback", "threshold", "begin_trial",
-                       "relaunched", "room_made", "promote"}
+  PROVE  Step(x, inp) = RevisionStep(x, inp)
+  <1>1. inp.k \notin {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial",
+                       "done", "promote", "stop_engine", "retain"}
     BY DEF RevisionInputs
   <1> QED
     BY <1>1 DEF Step, Act, RevisionInputs
@@ -63,6 +63,40 @@ LEMMA SetRevShape ==
               SetRev(x, n, r).revs[m] = IF m = n THEN r ELSE x.revs[m]
   BY DEF DaemonShape, SetRev
 
+(* A daemon state with one of the fields the revisions change replaced keeps its shape and its  *)
+(* other fields: the record is written out field by field, so no prover has to find it.        *)
+LEMMA ShapeRevs ==
+  ASSUME NEW x, DaemonShape(x), NEW v
+  PROVE  /\ DaemonShape([x EXCEPT !.revs = v])
+         /\ [x EXCEPT !.revs = v].revs = v
+         /\ [x EXCEPT !.revs = v].active = x.active
+         /\ [x EXCEPT !.revs = v].cur = x.cur
+         /\ [x EXCEPT !.revs = v].ended = x.ended
+  <1>1. [x EXCEPT !.revs = v] =
+          [active |-> x.active, u |-> x.u, ended |-> x.ended, unavailable |-> x.unavailable,
+           retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> v,
+           asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
+           refusals |-> x.refusals]
+    BY DEF DaemonShape
+  <1> QED
+    BY <1>1 DEF DaemonShape
+
+LEMMA ShapeCur ==
+  ASSUME NEW x, DaemonShape(x), NEW v
+  PROVE  /\ DaemonShape([x EXCEPT !.cur = v])
+         /\ [x EXCEPT !.cur = v].cur = v
+         /\ [x EXCEPT !.cur = v].revs = x.revs
+         /\ [x EXCEPT !.cur = v].active = x.active
+         /\ [x EXCEPT !.cur = v].ended = x.ended
+  <1>1. [x EXCEPT !.cur = v] =
+          [active |-> x.active, u |-> x.u, ended |-> x.ended, unavailable |-> x.unavailable,
+           retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> v, revs |-> x.revs,
+           asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
+           refusals |-> x.refusals]
+    BY DEF DaemonShape
+  <1> QED
+    BY <1>1 DEF DaemonShape
+
 LEMMA PruneProps ==
   ASSUME NEW x, DaemonShape(x)
   PROVE  /\ DaemonShape(Prune(x))
@@ -72,7 +106,16 @@ LEMMA PruneProps ==
          /\ DOMAIN Prune(x).revs \subseteq DOMAIN x.revs
          /\ \A m \in DOMAIN Prune(x).revs : Prune(x).revs[m] = x.revs[m]
          /\ x.cur \in DOMAIN x.revs => x.cur \in DOMAIN Prune(x).revs
-  BY DEF DaemonShape, Prune
+  <1> DEFINE ns == Sorted(DOMAIN x.revs)
+             old == {ns[i] : i \in 1..(Len(ns) - Kept)}
+             gone == {n \in old : n # x.cur /\ x.revs[n].result # "converging"}
+             nr == [n \in DOMAIN x.revs \ gone |-> x.revs[n]]
+  <1>1. Prune(x) = [x EXCEPT !.revs = nr]
+    BY DEF Prune
+  <1>2. x.cur \notin gone
+    OBVIOUS
+  <1> QED
+    BY <1>1, <1>2, ShapeRevs
 
 -----------------------------------------------------------------------------
 THEOREM InitInv == Init => IndInv
@@ -105,7 +148,7 @@ LEMMA StepBegin ==
   <1> DEFINE nxt == IF DOMAIN d.revs = {} THEN d.cur + 1 ELSE Newest(DOMAIN d.revs) + 1
              inp == [k |-> "begin", rev |-> nxt]
   <1>1. leader /\ Converging = {} /\ nxt <= MaxRevision
-        /\ d' = Step(d, inp, {}) /\ serves' = serves /\ leader' = leader
+        /\ d' = Step(d, inp) /\ serves' = serves /\ leader' = leader
     BY DEF Begin
   <1>2. nxt \in 1..MaxRevision /\ nxt \notin DOMAIN d.revs /\ nxt # d.cur
     <2>1. CASE DOMAIN d.revs = {}
@@ -129,7 +172,7 @@ LEMMA StepBegin ==
   <1>3. d' = SetRev(d, nxt, [result |-> "converging"])
     <2>1. inp.k \in RevisionInputs
       BY DEF RevisionInputs
-    <2>2. Step(d, inp, {}) = RevisionStep(d, inp)
+    <2>2. Step(d, inp) = RevisionStep(d, inp)
       BY <2>1, StepRevision
     <2> QED
       BY <1>1, <2>2 DEF RevisionStep
@@ -211,7 +254,7 @@ LEMMA StepConverge ==
   <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
   <1> DEFINE n == CHOOSE x \in Converging : TRUE
              inp == [k |-> "converged", rev |-> n]
-  <1>1. leader /\ Converging # {} /\ Allowed(d, inp) /\ d' = Step(d, inp, {})
+  <1>1. leader /\ Converging # {} /\ Allowed(d, inp) /\ d' = Step(d, inp)
         /\ serves' = n /\ leader' = leader
     BY DEF Converge
   <1>2. n \in DOMAIN d.revs /\ n \in 1..MaxRevision /\ ~UpdateFailed(d, n)
@@ -221,7 +264,7 @@ LEMMA StepConverge ==
   <1>3. d' = Prune(d1)
     <2>1. inp.k \in RevisionInputs
       BY DEF RevisionInputs
-    <2>2. Step(d, inp, {}) = RevisionStep(d, inp)
+    <2>2. Step(d, inp) = RevisionStep(d, inp)
       BY <2>1, StepRevision
     <2> QED
       BY <1>1, <2>2 DEF RevisionStep
@@ -231,7 +274,7 @@ LEMMA StepConverge ==
              d0.revs[m] = IF m = n THEN [d.revs[n] EXCEPT !.result = "converged"] ELSE d.revs[m]
     BY <1>2, SetRevShape
   <1>5. /\ DaemonShape(d1) /\ d1.active = FALSE /\ d1.cur = n /\ d1.ended = d.ended /\ d1.revs = d0.revs
-    BY <1>4 DEF DaemonShape
+    BY <1>4, ShapeCur
   <1>6. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = n /\ d'.ended = d.ended
         /\ DOMAIN d'.revs \subseteq DOMAIN d.revs
         /\ \A m \in DOMAIN d'.revs : d'.revs[m] = d0.revs[m]
@@ -257,14 +300,14 @@ LEMMA StepEnd ==
   <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
   <1> DEFINE n == CHOOSE x \in Converging : TRUE
              inp == [k |-> "ended", rev |-> n, outcome |-> "rolled_back"]
-  <1>1. leader /\ Converging # {} /\ d' = Step(d, inp, {}) /\ serves' = serves /\ leader' = leader
+  <1>1. leader /\ Converging # {} /\ d' = Step(d, inp) /\ serves' = serves /\ leader' = leader
     BY DEF End
   <1>2. n \in DOMAIN d.revs /\ d.revs[n].result = "converging" /\ n # d.cur
     BY <1>1 DEF Converging, CurrentConverged
   <1>3. d' = SetRev(d, n, [d.revs[n] EXCEPT !.result = "rolled_back"])
     <2>1. inp.k \in RevisionInputs
       BY DEF RevisionInputs
-    <2>2. Step(d, inp, {}) = RevisionStep(d, inp)
+    <2>2. Step(d, inp) = RevisionStep(d, inp)
       BY <2>1, StepRevision
     <2> QED
       BY <1>1, <2>2 DEF RevisionStep
@@ -311,12 +354,12 @@ LEMMA StepRestart ==
   PROVE  IndInv'
   <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
   <1> DEFINE abInp == [k |-> "abandon"]
-             d1 == Step(d, abInp, {})
+             d1 == Step(d, abInp)
   <1>1. ~leader /\ leader' = TRUE
         /\ IF d.cur = 0 THEN d' = d1 /\ serves' = 0
            ELSE LET n == d1.cur
                     inp == [k |-> "start", rev |-> n]
-                IN Allowed(d1, inp) /\ d' = Step(d1, inp, {}) /\ serves' = n
+                IN Allowed(d1, inp) /\ d' = Step(d1, inp) /\ serves' = n
     BY DEF Restart
   <1>2. d1 = [d EXCEPT !.revs = [m \in DOMAIN d.revs |->
                                    IF d.revs[m].result = "converging"
@@ -324,7 +367,7 @@ LEMMA StepRestart ==
                                    ELSE d.revs[m]]]
     <2>1. abInp.k \in RevisionInputs
       BY DEF RevisionInputs
-    <2>2. Step(d, abInp, {}) = RevisionStep(d, abInp)
+    <2>2. Step(d, abInp) = RevisionStep(d, abInp)
       BY <2>1, StepRevision
     <2> QED
       BY <2>2 DEF RevisionStep
@@ -334,7 +377,7 @@ LEMMA StepRestart ==
              d1.revs[m] = IF d.revs[m].result = "converging"
                           THEN [d.revs[m] EXCEPT !.result = "abandoned"]
                           ELSE d.revs[m]
-    BY <1>2 DEF DaemonShape
+    BY <1>2, ShapeRevs
   <1>4. d' = d1 /\ serves' = d.cur
     <2>1. CASE d.cur = 0
       BY <2>1, <1>1
@@ -342,7 +385,7 @@ LEMMA StepRestart ==
       <3> DEFINE inp == [k |-> "start", rev |-> d1.cur]
       <3>1. inp.k \in RevisionInputs
         BY DEF RevisionInputs
-      <3>2. Step(d1, inp, {}) = RevisionStep(d1, inp)
+      <3>2. Step(d1, inp) = RevisionStep(d1, inp)
         BY <3>1, StepRevision
       <3>3. RevisionStep(d1, inp) = d1
         BY DEF RevisionStep

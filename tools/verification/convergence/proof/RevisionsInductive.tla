@@ -16,7 +16,9 @@ EndPhases == {"committed", "rolled_back", "abandoned"}
 
 DaemonShape(x) ==
     x = [active |-> x.active, u |-> x.u, ended |-> x.ended, unavailable |-> x.unavailable,
-         retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> x.revs]
+         retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> x.revs,
+         asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
+         refusals |-> x.refusals]
 
 TypeInv ==
     /\ TypeOK
