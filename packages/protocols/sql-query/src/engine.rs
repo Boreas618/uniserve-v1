@@ -398,6 +398,24 @@ fn exec_select(
     }
     let mut group_by = Vec::with_capacity(select.group_by.len());
     for expr in &select.group_by {
+        // An integer is a 1-based ordinal of the projection's columns, as in `ORDER BY`:
+        // `GROUP BY 1` groups by the first column's expression, not by the constant.
+        let expr = match expr {
+            Expr::Int(ordinal) => {
+                let column = usize::try_from(*ordinal - 1)
+                    .ok()
+                    .and_then(|index| select.projection.get(index));
+                match column {
+                    Some(SelectItem::Expr { expr, .. }) => expr,
+                    _ => {
+                        return Err(format!(
+                            "GROUP BY ordinal {ordinal} names no column of the projection"
+                        ));
+                    }
+                }
+            }
+            expr => expr,
+        };
         group_by.push(resolve_subqueries(expr, tables, now_ns)?);
     }
     // Preserve whether each ORDER BY item was syntactically an integer column ordinal before
