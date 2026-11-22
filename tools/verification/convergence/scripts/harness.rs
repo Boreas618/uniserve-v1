@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1544,6 +1544,244 @@ fn check_revisions_scenarios(work_dir: &Path) {
     }
 }
 
+// =============================================================================
+// 4. Ends without proof and starts that failed (`Convergence.tla` C3 `Holding` and C4
+//    `RoutedStarted` in `MC_Unproven` and `MC_Recovery`), driven by the real `Updater`.
+//
+//    The nodes end every effect at once, as `drive` does, except that the stops of the
+//    launches in `unproven` end without proof (the node did not reap the process in time), the
+//    commands to the launches in `undeliverable` do not reach their engine, and every start of a
+//    recovery fails when `starts_fail`. An engine whose stop ended without proof may still run:
+//    a request it serves still holds its page of the engine's epoch on its host, so a claim that
+//    retires that epoch there, or a retention that releases the rest of its storage there,
+//    takes the page from under the request.
+// =============================================================================
+
+/// What the nodes made of the effects of one scenario.
+#[derive(Default)]
+struct Ends {
+    unproven: BTreeSet<u64>,
+    undeliverable: BTreeSet<u64>,
+    starts_fail: bool,
+    /// `(host, epoch)` whose storage a claim retired.
+    retired: Vec<(String, u64)>,
+    /// `(host, epoch)` whose weights a retention kept, releasing the rest of its storage.
+    kept: Vec<(String, u64)>,
+    /// The epochs requests were routed to.
+    served: Vec<u64>,
+    /// The launches a recovery started.
+    started: BTreeSet<u64>,
+}
+
+impl Ends {
+    /// Takes `input` and every end of the effects it gives: the ends come back in the order the
+    /// effects were asked for, each after the ends of the effects asked before it.
+    fn take(&mut self, u: &mut Updater, input: Input) {
+        let mut inputs = VecDeque::from([input]);
+        while let Some(input) = inputs.pop_front() {
+            u.take(input);
+            while let Some(o) = u.next() {
+                if let Some(end) = self.end(o) {
+                    inputs.push_back(end);
+                }
+            }
+        }
+    }
+
+    fn end(&mut self, o: Output) -> Option<Input> {
+        match o {
+            Output::CopySource(copy) => Some(copy.copied(0)),
+            Output::Spawn(spawn) => Some(spawn.started(0)),
+            Output::Claim(claim) => {
+                for epoch in claim.retire() {
+                    self.retired.push((claim.host().to_owned(), *epoch));
+                }
+                if claim.scopes().is_empty() {
+                    self.retired.push((claim.host().to_owned(), claim.epoch()));
+                }
+                Some(claim.claimed(0))
+            }
+            Output::Publish(publish) => Some(publish.published(0)),
+            Output::KeepWeights(keep) => {
+                self.kept.push((keep.host().to_owned(), keep.epoch()));
+                Some(keep.kept(0, String::new(), 0))
+            }
+            Output::Stop(stop) => {
+                if self.unproven.contains(&stop.launch()) {
+                    Some(stop.unknown("the node did not reap it in time".to_owned(), 0))
+                } else {
+                    Some(stop.exited(0))
+                }
+            }
+            Output::Command(command) => {
+                if self.undeliverable.contains(&command.launch()) {
+                    Some(command.undelivered("the engine's link closed".to_owned(), 0))
+                } else {
+                    None
+                }
+            }
+            Output::Relaunch(relaunch) => Some(relaunch.failed("no engine to start".to_owned(), 0)),
+            Output::Program(program) => Some(program.swapped(0)),
+            Output::AskRoom(room) => Some(room.made(0)),
+            Output::Restart(restart) => {
+                if self.starts_fail {
+                    Some(restart.failed("the replica's engine did not start".to_owned(), 0))
+                } else {
+                    let launch = 100 + restart.replica();
+                    self.started.insert(launch);
+                    Some(restart.started(launch, 0))
+                }
+            }
+            Output::Serve { epoch } => {
+                self.served.push(epoch);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// `Holding`: a request of the engine of `launch`, whose stop ended without proof, holds a
+    /// page of `epoch` on `host`; no claim retired that epoch there and no retention released it.
+    fn check_holding(&self, host: &str, epoch: u64, launch: u64) {
+        let taken = |(h, e): &(String, u64)| h == host && *e == epoch;
+        if self.retired.iter().any(taken) {
+            fail(
+                "Holding",
+                &format!("a claim retired epoch {epoch} on {host} while engine {launch} may still hold its page"),
+            );
+        }
+        if self.kept.iter().any(taken) {
+            fail(
+                "Holding",
+                &format!("a retention released epoch {epoch} on {host} while engine {launch} may still hold its page"),
+            );
+        }
+    }
+
+    /// `RoutedStarted`: requests are routed only to an epoch an engine of which started.
+    fn check_routed_started(&self, epoch: u64) {
+        if self.served.contains(&epoch) && self.started.is_empty() {
+            fail("RoutedStarted", &format!("requests are routed to epoch {epoch}, which no engine started"));
+        }
+    }
+}
+
+fn h(n: u64) -> String {
+    format!("h{n:04}")
+}
+
+fn check_unproven_scenarios() {
+    // Scenario 4a: ReclaimUnproven (MC_Unproven). An epoch update on one host: the drain does
+    // not reach the serving engine 1, which serves its request on; its stops end without proof,
+    // and the commit's claims reclaim the previous epoch's storage.
+    {
+        let mut u = serving_updater();
+        let mut ends = Ends {
+            unproven: BTreeSet::from([1]),
+            undeliverable: BTreeSet::from([1]),
+            ..Ends::default()
+        };
+        let spec = UpdateSpec {
+            number: 1,
+            digest: "target".to_owned(),
+            serving_epoch: 1,
+            group: "engine".to_owned(),
+            target_modules: "m2".to_owned(),
+            has_package_source: false,
+            nodes: vec![Node::new(h(1), 0, 1, 1, scope(0), "A".to_owned(), 1)],
+            trial_ns: 3_600_000_000_000,
+            form: UpdateForm::Epoch(Box::new(EpochPlan {
+                epoch: 2,
+                modules: "m2".to_owned(),
+                launches: vec![TargetLaunch {
+                    host: h(1),
+                    rank: 0,
+                    launch: 9,
+                    head: 9,
+                    scopes: scope(0),
+                    layout: "B".to_owned(),
+                    epoch: 2,
+                }],
+                keeps: KeepPrevious::Parked,
+                recompute: false,
+                drain_ms: 1000,
+                complete: false,
+                target_layouts: vec!["B".to_owned()],
+                bystanders: Vec::new(),
+            })),
+        };
+        ends.take(&mut u, Input::Apply { spec, now_ns: 1_000 });
+        let events = vec![
+            EngineEvent::Hello {
+                host: h(1),
+                launch: 9,
+                build: "build".to_owned(),
+            },
+            EngineEvent::Report {
+                host: h(1),
+                launch: 9,
+                report: EngineReport::Parked {
+                    generation: 1,
+                    shares_regions: Some(false),
+                },
+            },
+        ];
+        ends.take(&mut u, Input::Events { events, now_ns: 2_000 });
+        let serving = vec![EngineEvent::Report {
+            host: h(1),
+            launch: 9,
+            report: EngineReport::Serving { generation: 1 },
+        }];
+        ends.take(&mut u, Input::Events { events: serving, now_ns: 3_000 });
+        ends.take(&mut u, Input::Commit { now_ns: 4_000 });
+        ends.check_holding(&h(1), 1, 1);
+    }
+
+    // Scenario 4b: RetainUnproven (MC_Recovery). The weights of epoch 1, which no replica
+    // serves, are retained: the stop of its engine 1 ends without proof.
+    {
+        let mut u = serving_updater();
+        let mut ends = Ends {
+            unproven: BTreeSet::from([1]),
+            ..Ends::default()
+        };
+        let input = Input::Retain {
+            engines: vec![("engine".to_owned(), 1)],
+            ended: Vec::new(),
+            epochs: vec![1],
+            hosts: vec![h(1)],
+        };
+        ends.take(&mut u, input);
+        ends.check_holding(&h(1), 1, 1);
+    }
+
+    // Scenario 4c: ServeUnstarted (MC_Recovery). A recovery whose every start fails.
+    {
+        let mut u = serving_updater();
+        let mut ends = Ends {
+            starts_fail: true,
+            ..Ends::default()
+        };
+        let spec = UpdateSpec {
+            number: 1,
+            digest: "target".to_owned(),
+            serving_epoch: 1,
+            group: "engine".to_owned(),
+            target_modules: "m1".to_owned(),
+            has_package_source: false,
+            nodes: Vec::new(),
+            trial_ns: 3_600_000_000_000,
+            form: UpdateForm::Recovery {
+                epoch: 3,
+                replicas: vec![(1, h(1))],
+                hosts: vec![h(1)],
+            },
+        };
+        ends.take(&mut u, Input::Apply { spec, now_ns: 1_000 });
+        ends.check_routed_started(3);
+    }
+}
+
 fn main() {
     let work_dir = PathBuf::from(std::env::args().nth(1).expect("work_dir"));
     let filter = std::env::args().nth(2).unwrap_or_else(|| "all".to_owned());
@@ -1551,10 +1789,12 @@ fn main() {
         "MC_Generation" => check_generation_scenarios(),
         "MC_Epoch" | "MC_Replicas" => check_epoch_and_replicas_scenarios(),
         "MC_Revisions" => check_revisions_scenarios(&work_dir),
+        "MC_Unproven" | "MC_Recovery" => check_unproven_scenarios(),
         _ => {
             check_generation_scenarios();
             check_epoch_and_replicas_scenarios();
             check_revisions_scenarios(&work_dir);
+            check_unproven_scenarios();
         }
     }
 }
