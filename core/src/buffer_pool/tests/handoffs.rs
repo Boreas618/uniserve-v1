@@ -83,8 +83,12 @@ fn an_import_fills_blocks_of_its_own_from_the_lent_ones_which_it_holds_until_its
     assert_eq!(fixture.free(UNITS), before - 4);
     let work = fixture.pool.import_work((QUEUE, id)).unwrap();
     let region = fixture.pool.region_name(UNITS).to_owned();
-    let name = |unit: u32| vec![(region.clone(), unit, 1)];
-    let written: Vec<u32> = work.pages.iter().map(|(.., to, _)| to[0].1).collect();
+    let name = |unit: u32| vec![(region.clone(), u64::from(unit) * PAGE, PAGE)];
+    let written: Vec<u32> = work
+        .pages
+        .iter()
+        .map(|(.., to, _)| u32::try_from(to[0].1 / PAGE).unwrap())
+        .collect();
     assert_eq!(
         work.pages,
         [
@@ -285,8 +289,8 @@ fn a_borrow_holds_the_lent_blocks_until_its_peer_releases_them() {
     assert_eq!(
         blocks,
         [
-            (KV, 0, vec![(region.clone(), lent[0], 1)]),
-            (KV, 1, vec![(region, lent[1], 1)])
+            (KV, 0, vec![(region.clone(), u64::from(lent[0]) * PAGE, PAGE)]),
+            (KV, 1, vec![(region, u64::from(lent[1]) * PAGE, PAGE)])
         ]
     );
     assert_eq!(fixture.pool.borrow(7, SERVING, OwnerId(9)), None);
@@ -329,8 +333,11 @@ fn a_borrow_whose_connection_closes_keeps_its_blocks_until_its_revocation_is_ans
     assert_eq!(revoke.lend(), (SERVING, OwnerId(1)));
     assert_eq!(revoke.memories(), ["prefill".to_owned()]);
     assert_eq!(
-        revoke.runs(),
-        [(region.clone(), lent[0], 1), (region, lent[1], 1)]
+        revoke.pages(),
+        [
+            (region.clone(), u64::from(lent[0]) * PAGE, PAGE),
+            (region, u64::from(lent[1]) * PAGE, PAGE)
+        ]
     );
 
     // Nothing else is given the lent blocks while the revocation is not answered.
