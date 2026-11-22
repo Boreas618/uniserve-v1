@@ -333,9 +333,10 @@ pub(crate) fn kernels(
     let (changes, changed): (Vec<Change>, Vec<String>) = match (plan, options) {
         (Plan::Shapes(shapes), Some(options)) => {
             // The model a generation of other drafts or modules serves its shapes with loads into
-            // the room made for it, before any region is mapped.
+            // the room made for it, before any region is mapped, using `nexts` so any open-time
+            // kernel compiled for this generation runs on GPU during `Model::open`.
             let models = binding
-                .load_models(workers, generation, &options.runners)
+                .load_models(workers, generation, &options.runners, &nexts)
                 .context("loading the model the generation serves with")?;
             let reshapes = regions(workers, binding, generation, options, (&shapes, models));
             let reshapes = reshapes.map_err(given_back)?;
@@ -470,16 +471,24 @@ fn stage_kernels(
         Some(options) if options.reshapes => Plan::Shapes(measure(
             workers,
             binding,
+            Some(&held),
             &options.runners,
             sources.as_ref(),
         )?),
         Some(options) => match sourced(&held, &serving_keys, (generation, options), &sources)? {
             Some(plan) => plan,
-            None => match remodel(workers, binding, (generation, options), (moved, &sources))? {
+            None => match remodel(
+                workers,
+                binding,
+                &held,
+                (generation, options),
+                (moved, &sources),
+            )? {
                 Some(plan) => plan,
                 None => Plan::Shapes(measure(
                     workers,
                     binding,
+                    Some(&held),
                     &options.runners,
                     sources.as_ref(),
                 )?),
@@ -643,12 +652,43 @@ fn replaced_paths(
 fn remodel(
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
+    held: &[Arc<ops::Generation>],
     (generation, options): (u64, &Options),
     (moved, sources): (bool, &Option<Arc<ops::compute::Sources>>),
 ) -> Result<Option<Plan>> {
-    let models = binding
-        .load_models(workers, generation, &options.runners)
-        .context("loading the model the generation serves with")?;
+    // Key the serving generations against this update's kernel sources so `Model::open` launches
+    // unchanged open-time kernels directly from `held` and detects any new or source-modified
+    // open-time kernel that must first be compiled and loaded in `Plan::Shapes`.
+    let keyed: Vec<Arc<ops::Generation>> = held
+        .iter()
+        .map(|serving| match sources {
+            Some(sources) => Arc::new(
+                serving
+                    .next(serving.number())
+                    .with_sources(Arc::clone(sources)),
+            ),
+            None => Arc::clone(serving),
+        })
+        .collect();
+    let models = match binding.load_models(workers, generation, &options.runners, &keyed) {
+        Ok(models) => models,
+        Err(error)
+            if error
+                .to_string()
+                .contains("the generation loaded no module ") =>
+        {
+            tracing::info!(
+                generation,
+                %error,
+                "the generation's model open requires an unloaded module: staging it in shapes \
+                 of its own"
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).context("loading the model the generation serves with");
+        }
+    };
     // A video pipeline's runners reopen their pipelines in shapes of their own: only a causal
     // language model computes another model's forwards in the serving shapes' graphs.
     if models.iter().flatten().any(|model| model.text().is_none()) {
@@ -881,13 +921,18 @@ fn finish_prepared(
 pub(crate) fn measure(
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
+    held: Option<&[Arc<ops::Generation>]>,
     options: &GraphOptions,
     sources: Option<&Arc<ops::compute::Sources>>,
 ) -> Result<Shapes> {
     std::thread::scope(|scope| {
         let measured: Vec<_> = workers
             .iter()
-            .map(|worker| scope.spawn(move || measure_one(worker, binding, options, sources)))
+            .enumerate()
+            .map(|(index, worker)| {
+                let serving = held.and_then(|generations| generations.get(index));
+                scope.spawn(move || measure_one(worker, binding, serving, options, sources))
+            })
             .collect();
         measured
             .into_iter()
@@ -906,21 +951,35 @@ pub(crate) fn measure(
 fn measure_one(
     worker: &Arc<Worker>,
     binding: &WeightBinding,
+    serving: Option<&Arc<ops::Generation>>,
     options: &GraphOptions,
     sources: Option<&Arc<ops::compute::Sources>>,
 ) -> Result<Vec<Option<Measured>>> {
+    let keyed = serving.map(|serving| match sources {
+        Some(sources) => Arc::new(
+            serving
+                .next(serving.number())
+                .with_sources(Arc::clone(sources)),
+        ),
+        None => Arc::clone(serving),
+    });
     let model = binding
-        .meta_models(std::slice::from_ref(worker), options)
+        .meta_models(
+            std::slice::from_ref(worker),
+            options,
+            keyed.as_ref().map(std::slice::from_ref),
+        )
         .context("loading the model the generation serves with over meta weights")?
         .pop()
         .flatten();
-    let (model, weights) = match model {
-        Some((model, weights)) => (Some(model), weights),
-        None => (None, 0),
+    let (model, weights, open_keys) = match model {
+        Some((model, weights, open_keys)) => (Some(model), weights, open_keys),
+        None => (None, 0, crate::modules::kernels::Keys::new()),
     };
     let mut shapes = worker.measure(options, model, sources.cloned())?;
     if let Some(first) = shapes.iter_mut().flatten().next() {
         first.extra = first.extra.saturating_add(weights);
+        first.keys.extend(open_keys);
     }
     Ok(shapes)
 }
@@ -1042,7 +1101,9 @@ pub(crate) fn room(
     let shapes = match options {
         // The room a shape takes follows from its forwards' allocations, whatever keys its
         // modules are compiled under.
-        Some(options) if options.reshapes => measure(workers, binding, &options.runners, None)?,
+        Some(options) if options.reshapes => {
+            measure(workers, binding, None, &options.runners, None)?
+        }
         _ => Shapes::new(),
     };
     if !recapture && options.is_none() {
