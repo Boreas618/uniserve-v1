@@ -289,8 +289,8 @@ pub struct Bucket {
     #[serde(default)]
     pub capacity: u32,
     /// Capability flags describing the function's execution role without naming it:
-    /// [`Self::PROGRESS`], [`Self::VERIFY`], [`Self::JOIN`], [`Self::HOST`]. `0` denotes an
-    /// ingest step.
+    /// [`Self::PROGRESS`], [`Self::VERIFY`], [`Self::JOIN`], [`Self::HOST`]. `0` denotes a packed
+    /// step of staged rows (a prompt chunk).
     #[serde(default)]
     pub flags: u8,
     /// How many parts the base cuts a step of this shape into and runs interleaved, so that one
@@ -311,7 +311,9 @@ const fn whole() -> u32 {
 }
 
 impl Bucket {
-    /// Token-generating step (single-token decode or speculative verification).
+    /// Rows continue from their slots' progress on the device: their ids, parents, positions,
+    /// cache slots and draws come from `prepare_inputs` ([`crate::progress`]), and each takes
+    /// [`Self::stride`] tokens of the step.
     pub const PROGRESS: u8 = 1 << 0;
     /// Speculative verification step (verifies committed token plus drafts).
     pub const VERIFY: u8 = 1 << 1;
@@ -319,6 +321,17 @@ impl Bucket {
     pub const JOIN: u8 = 1 << 2;
     /// Host-side execution bucket outside device graph sizing.
     pub const HOST: u8 = 1 << 3;
+
+    /// The tokens each row of a [`Self::PROGRESS`] bucket takes, its stride: row `r` of a step
+    /// at this shape begins at token `r · stride`, its tokens past its own count padding. 0 for a
+    /// packed bucket, whose rows lie back to back at any number of tokens each.
+    pub fn stride(&self) -> u32 {
+        if self.flags & Self::PROGRESS != 0 {
+            self.tokens / self.requests.max(1)
+        } else {
+            0
+        }
+    }
 
     /// The forward that fills the bucket.
     pub fn forward(&self) -> Forward {
@@ -397,6 +410,9 @@ pub struct Group {
     pub(crate) free: u32,
     pub(crate) load: u32,
     pub(crate) running: Vec<Request>,
+    /// The functions the group's runner prepared shapes of ([`Group::serves`]).
+    #[serde(default)]
+    pub(crate) functions: Vec<String>,
 }
 
 impl Group {
@@ -408,6 +424,7 @@ impl Group {
             free,
             load,
             running,
+            functions: Vec::new(),
         }
     }
 
@@ -420,7 +437,16 @@ impl Group {
             free,
             load,
             running,
+            functions: Vec::new(),
         }
+    }
+
+    /// The group, whose runner prepared shapes of the functions `functions` (the functions of
+    /// the buckets its warm-up returned). A group the base states no function of serves none.
+    #[must_use]
+    pub fn serving<F: Into<String>>(mut self, functions: impl IntoIterator<Item = F>) -> Self {
+        self.functions = functions.into_iter().map(Into::into).collect();
+        self
     }
 
     /// The group's index.
@@ -428,7 +454,10 @@ impl Group {
         self.id
     }
 
-    /// The positions the group's free device memory still holds.
+    /// The positions the group's device memory still holds: the bytes of its arena no request
+    /// holds, over the fewest bytes a position of one of the group's appended contexts takes. An
+    /// estimate a schedule reads, not a promise: a step's reservation is placed when it
+    /// launches.
     pub fn free(&self) -> u32 {
         self.free
     }
@@ -447,6 +476,12 @@ impl Group {
     /// decision gains by choosing it.
     pub fn hit(&self, request: &Request) -> u32 {
         base::group_hit(self.id as u32, request.id().0)
+    }
+
+    /// Whether the group's runner prepared a shape of `function`: a step of a request whose
+    /// `Forward` names `function` runs on the group only then.
+    pub fn serves(&self, function: &str) -> bool {
+        self.functions.iter().any(|served| served == function)
     }
 }
 
@@ -656,5 +691,37 @@ mod tests {
         // More requests than any bucket of the function holds fit none.
         assert_eq!(Bucket::fit(&buckets, &Forward::new("prefill", 600), 5), None);
         assert_eq!(Bucket::fit(&buckets, &Forward::new("decode", 33), 33), None);
+    }
+
+    #[test]
+    fn a_progress_bucket_strides_its_rows_and_a_packed_bucket_does_not() {
+        let progress = |tokens, requests| Bucket {
+            flags: Bucket::PROGRESS,
+            ..bucket("verify", tokens, requests)
+        };
+
+        // Eight rows of a verification of three drafts each take four tokens.
+        assert_eq!(progress(32, 8).stride(), 4);
+        // A decode takes one token a row.
+        assert_eq!(progress(8, 8).stride(), 1);
+        // A shape of no rows is read as one row.
+        assert_eq!(progress(4, 0).stride(), 4);
+
+        // A prompt chunk's rows lie back to back at any count: no stride.
+        assert_eq!(bucket("prefill", 2048, 4).stride(), 0);
+    }
+
+    #[test]
+    fn a_group_serves_the_functions_its_runner_prepared_as_the_base_sent_them() {
+        let group = Group::new(1, 4096, Vec::new()).serving(["decode", "verify"]);
+
+        // The view crosses to the schedule's instance as the base encodes it.
+        let group: Group = crate::abi::decode(&crate::abi::encode(&group).unwrap()).unwrap();
+        assert!(group.serves("decode"));
+        assert!(group.serves("verify"));
+        assert!(!group.serves("prefill"));
+
+        // A group the base states no function of serves none.
+        assert!(!Group::new(0, 4096, Vec::new()).serves("decode"));
     }
 }
