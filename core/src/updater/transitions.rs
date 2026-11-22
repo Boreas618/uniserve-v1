@@ -29,6 +29,7 @@ impl Phases {
                 ClaimFinish::Commit { .. } => SpecContinuation::ClaimCommit,
                 ClaimFinish::Rollback { .. } => SpecContinuation::ClaimRollback,
             },
+            Some(Continuation::Programs { .. }) => SpecContinuation::Programs,
         }
     }
 
@@ -129,6 +130,7 @@ impl Phases {
                 Some(_) => *cursor < steps@.len(),
                 None => awaiting@.len() > 0,
             },
+            Some(Continuation::Programs { pending }) => pending@.len() > 0,
         }
         &&& match &self.active {
             None => true,
@@ -148,6 +150,11 @@ impl Phases {
                         None => true,
                         Some(Continuation::CopySources { .. }) =>
                             !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                        Some(Continuation::Programs { .. }) => u.program.is_some() && (
+                            u.stage == Stage::Preparing
+                            || u.stage == Stage::Switching
+                            || u.stage == Stage::Abandoned
+                        ),
                         _ => false,
                     },
                     ActiveForm::Epoch(t) => {
@@ -177,6 +184,7 @@ impl Phases {
                                 ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
                             },
                             Some(Continuation::CopySources { .. }) => false,
+                            Some(Continuation::Programs { .. }) => false,
                         }
                     }
                 }
@@ -592,6 +600,7 @@ impl Phases {
                     unserved: clone_unserved(u.unserved.as_slice()),
                     storage_kept: clone_string_vec(u.storage_kept.as_slice()),
                     publish_failed: clone_string_vec(u.publish_failed.as_slice()),
+                    program: u.program.is_some(),
                 }
             }
             ActiveForm::Epoch(t) => {
@@ -637,6 +646,7 @@ impl Phases {
                     unserved: clone_unserved(u.unserved.as_slice()),
                     storage_kept: clone_string_vec(u.storage_kept.as_slice()),
                     publish_failed: clone_string_vec(u.publish_failed.as_slice()),
+                    program: false,
                 }
             }
         }
@@ -802,6 +812,7 @@ impl Phases {
                 Some(_) => *cursor < steps@.len(),
                 None => awaiting@.len() > 0,
             },
+                Some(Continuation::Programs { pending }) => pending@.len() > 0,
             },
             match &old(self).active {
                 None => true,
@@ -820,6 +831,11 @@ impl Phases {
                             None => true,
                             Some(Continuation::CopySources { .. }) =>
                                 !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                            Some(Continuation::Programs { .. }) => u.program.is_some() && (
+                                u.stage == Stage::Preparing
+                                || u.stage == Stage::Switching
+                                || u.stage == Stage::Abandoned
+                            ),
                             _ => false,
                         },
                         ActiveForm::Epoch(t) => {
@@ -849,6 +865,7 @@ impl Phases {
                                     ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
                                 },
                                 Some(Continuation::CopySources { .. }) => false,
+                                Some(Continuation::Programs { .. }) => false,
                             }
                         }
                     }
@@ -2202,6 +2219,7 @@ impl Phases {
             final(self).active.unwrap().trial_began_ns == old(self).active.unwrap().trial_began_ns,
             final(self).active.unwrap().uncompared == old(self).active.unwrap().uncompared,
             final(self).active.unwrap().claim_failed == old(self).active.unwrap().claim_failed,
+            final(self).active.unwrap().program == old(self).active.unwrap().program,
     {
         if let Some(mut u) = self.active.take() {
             u.stage = stage;
@@ -2222,7 +2240,7 @@ impl Phases {
             final(self).wf(),
             old(self).active.is_some() ==> final(self).spec_view() == old(self).spec_view(),
             old(self).active.is_none() ==> match &spec.form {
-                UpdateForm::Generation => spec_updater_start_generation(
+                UpdateForm::Generation | UpdateForm::Program => spec_updater_start_generation(
                     old(self).spec_view(),
                     final(self).spec_view(),
                     spec.number,
@@ -2241,15 +2259,33 @@ impl Phases {
         }
         self.trial_observing = false;
         let is_gen = match &spec.form {
-            UpdateForm::Generation => true,
+            UpdateForm::Generation | UpdateForm::Program => true,
             UpdateForm::Epoch(_) => false,
         };
         let ghost spec_target_epoch: u64 = match &spec.form {
-            UpdateForm::Generation => spec.serving_epoch,
+            UpdateForm::Generation | UpdateForm::Program => spec.serving_epoch,
             UpdateForm::Epoch(plan) => plan.epoch,
         };
+        // A program update swaps the replicas' programs while one replica holds its world's
+        // first rank; with none, it is a generation's.
+        let program = match &spec.form {
+            UpdateForm::Program => {
+                let replicas = Self::program_replicas(spec.nodes.as_slice());
+                if replicas.len() > 0 {
+                    Some(ProgramSwap {
+                        replicas,
+                        swapped: Vec::new(),
+                        switched: false,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let swaps = program.is_some();
         let form = match spec.form {
-            UpdateForm::Generation => ActiveForm::Generation,
+            UpdateForm::Generation | UpdateForm::Program => ActiveForm::Generation,
             UpdateForm::Epoch(plan) => {
                 // The epochs earlier updates dropped, whose engines were proven ended: the
                 // update's first claim retires them.
@@ -2349,6 +2385,7 @@ impl Phases {
             unserved: Vec::new(),
             storage_kept: Vec::new(),
             publish_failed: Vec::new(),
+            program,
         };
         self.active = Some(active);
         self.emit(Output::StageEntered {
@@ -2356,7 +2393,9 @@ impl Phases {
             stage: Stage::Preparing,
         });
 
-        if is_gen {
+        if is_gen && swaps {
+            self.start_program();
+        } else if is_gen {
             self.prepare_generation(now_ns);
         } else {
             self.prepare_epoch(now_ns);
@@ -3096,6 +3135,7 @@ impl Phases {
                 };
                 self.handle_room_made(update, host, launch, id, made, now_ns);
             }
+            Effect::Program { .. } => self.program_done(ticket, outcome, now_ns),
         }
     }
 
@@ -3114,6 +3154,9 @@ impl Phases {
             } => self.reply_weights_kept(host, moved_bytes, refused, None),
             Outcome::Failed(reason) | Outcome::Unknown(reason) => {
                 self.reply_weights_kept(host, 0, String::new(), Some(reason))
+            }
+            Outcome::Declined => {
+                self.reply_weights_kept(host, 0, String::new(), Some(outcome_reason(Outcome::Declined)))
             }
             Outcome::Done | Outcome::Started(_) => {
                 self.reply_weights_kept(host, 0, String::new(), None)
@@ -3743,13 +3786,19 @@ impl Phases {
             final(self).wf(),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
-        let (stage, back) = match &self.active {
-            Some(u) => (u.stage, u.back),
+        let (stage, back, swaps) = match &self.active {
+            Some(u) => (u.stage, u.back, u.program.is_some()),
             None => {
                 proof { self.lemma_wf_implies_spec_inv(); }
                 return;
             }
         };
+        if swaps {
+            // A program update commands its engines nothing: a generation's report answers
+            // nothing it awaits.
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
         match (stage, back, report) {
             (
                 Stage::Preparing,
@@ -4210,6 +4259,32 @@ impl Phases {
                 return;
             }
         };
+        let swaps = match &self.active {
+            Some(u) => u.program.is_some(),
+            None => false,
+        };
+        if is_gen && swaps {
+            // The engine's replica restarts with the serving program; the others that took the
+            // target's are restored. While the first replica builds, the update is abandoned and
+            // that replica restored once it answers.
+            let switching = match &self.active {
+                Some(u) => u.switch_began_ns.is_some(),
+                None => false,
+            };
+            match (stage, back) {
+                (Stage::Preparing, _) => self.abandon(failure, now_ns),
+                (Stage::Switching, false) if switching => {
+                    let rest = match &self.continuation {
+                        Some(Continuation::Programs { pending }) => clone_pending(pending.as_slice()),
+                        _ => Vec::new(),
+                    };
+                    self.program_roll_back(failure, rest, now_ns);
+                }
+                _ => {}
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
         if is_gen {
             match stage {
                 Stage::Preparing => self.abandon(failure, now_ns),
@@ -4631,8 +4706,13 @@ impl Phases {
             self.active = Some(u);
         }
         if is_gen {
+            // A program update sent its engines no command: there is nothing to discard on them.
             let nodes = match &self.active {
-                Some(u) => clone_nodes(u.nodes.as_slice()),
+                Some(u) => if u.program.is_some() {
+                    Vec::new()
+                } else {
+                    clone_nodes(u.nodes.as_slice())
+                },
                 None => Vec::new(),
             };
             let mut i: usize = 0;
@@ -4653,6 +4733,7 @@ impl Phases {
                     self.active.unwrap().nodes == old(self).active.unwrap().nodes,
                     self.active.unwrap().acknowledged == old(self).active.unwrap().acknowledged,
                     self.active.unwrap().form == old(self).active.unwrap().form,
+                    self.active.unwrap().program == old(self).active.unwrap().program,
                 decreases nodes@.len() - i,
             {
                 self.emit(Output::Command(Command {
@@ -4791,6 +4872,24 @@ impl Phases {
         };
         if already_rolling {
             proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        // A program update switching its replicas' programs goes back by restoring them.
+        let swapping = match &self.active {
+            Some(u) => u.program.is_some()
+                && stage_eq(u.stage, Stage::Switching)
+                && match &u.form {
+                    ActiveForm::Generation => true,
+                    ActiveForm::Epoch(_) => false,
+                },
+            None => false,
+        };
+        if swapping {
+            let rest = match &self.continuation {
+                Some(Continuation::Programs { pending }) => clone_pending(pending.as_slice()),
+                _ => Vec::new(),
+            };
+            self.program_roll_back(failure, rest, now_ns);
             return;
         }
         let is_gen = match &self.active {
@@ -5025,6 +5124,762 @@ impl Phases {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
+    /// The replicas of `nodes`: each engine holding its world's first rank, by host and launch,
+    /// in the nodes' order.
+    fn program_replicas(nodes: &[Node]) -> Vec<(String, u64)> {
+        let mut replicas: Vec<(String, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < nodes.len()
+            invariant
+                0 <= i <= nodes@.len(),
+            decreases nodes@.len() - i,
+        {
+            if nodes[i].launch == nodes[i].head {
+                replicas.push((clone_string(&nodes[i].host), nodes[i].launch));
+            }
+            i = i + 1;
+        }
+        replicas
+    }
+
+    /// Has the first replica's engine build the target's modules and take its program.
+    fn start_program(&mut self)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+            old(self).active.unwrap().program.is_some(),
+        ensures
+            final(self).wf(),
+            final(self).active == old(self).active,
+            final(self).records == old(self).records,
+            final(self).ended == old(self).ended,
+            final(self).trial_observing == old(self).trial_observing,
+    {
+        let first = match &self.active {
+            Some(u) => match &u.program {
+                Some(swap) => if swap.replicas.len() > 0 {
+                    Some((clone_string(&swap.replicas[0].0), swap.replicas[0].1))
+                } else {
+                    None
+                },
+                None => None,
+            },
+            None => None,
+        };
+        if let Some((host, launch)) = first {
+            let ticket = self.issue();
+            self.emit(Output::Program(Program {
+                ticket,
+                host,
+                launch,
+                build: true,
+                restore: false,
+            }));
+            let mut pending: Vec<(Ticket, usize, bool)> = Vec::new();
+            pending.push((ticket, 0, false));
+            self.continuation = Some(Continuation::Programs { pending });
+        }
+    }
+
+    /// The program effects in flight but `ticket`'s, and the replica `ticket`'s was sent to with
+    /// whether it restores; `None` when `ticket` is none of them.
+    fn take_pending(pending: &[(Ticket, usize, bool)], ticket: Ticket)
+        -> (Option<(usize, bool)>, Vec<(Ticket, usize, bool)>)
+    {
+        let mut found: Option<(usize, bool)> = None;
+        let mut rest: Vec<(Ticket, usize, bool)> = Vec::new();
+        let mut i: usize = 0;
+        while i < pending.len()
+            invariant
+                0 <= i <= pending@.len(),
+            decreases pending@.len() - i,
+        {
+            if pending[i].0 == ticket && found.is_none() {
+                found = Some((pending[i].1, pending[i].2));
+            } else {
+                rest.push(pending[i]);
+            }
+            i = i + 1;
+        }
+        (found, rest)
+    }
+
+    /// The replicas of `u`'s program swap but replica `index`, by index.
+    fn program_others(u: &ActiveUpdate, index: usize) -> Vec<usize> {
+        let mut others: Vec<usize> = Vec::new();
+        if let Some(swap) = &u.program {
+            let mut j: usize = 0;
+            while j < swap.replicas.len()
+                invariant
+                    0 <= j <= swap.replicas@.len(),
+                decreases swap.replicas@.len() - j,
+            {
+                if j != index {
+                    others.push(j);
+                }
+                j = j + 1;
+            }
+        }
+        others
+    }
+
+    /// The host and launch of program replica `index` of `u`.
+    fn program_replica(u: &ActiveUpdate, index: usize) -> Option<(String, u64)> {
+        match &u.program {
+            Some(swap) => if index < swap.replicas.len() {
+                Some((clone_string(&swap.replicas[index].0), swap.replicas[index].1))
+            } else {
+                None
+            },
+            None => None,
+        }
+    }
+
+    /// Records replica `index` of the program update as executing the target's program, or, with
+    /// `swapped` false, as no longer executing it.
+    fn mark_swapped(&mut self, index: usize, swapped: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+            final(self).continuation == old(self).continuation,
+            final(self).active.is_some() == old(self).active.is_some(),
+            old(self).active.is_some() ==> {
+                &&& final(self).active.unwrap().number == old(self).active.unwrap().number
+                &&& final(self).active.unwrap().stage == old(self).active.unwrap().stage
+                &&& final(self).active.unwrap().back == old(self).active.unwrap().back
+                &&& final(self).active.unwrap().form == old(self).active.unwrap().form
+                &&& final(self).active.unwrap().switch_began_ns == old(self).active.unwrap().switch_began_ns
+                &&& final(self).active.unwrap().failure == old(self).active.unwrap().failure
+                &&& final(self).active.unwrap().rollback_asked == old(self).active.unwrap().rollback_asked
+                &&& final(self).active.unwrap().program.is_some() == old(self).active.unwrap().program.is_some()
+            },
+    {
+        let kept = match &self.active {
+            Some(u) => match &u.program {
+                Some(swap) => Self::swapped_but(swap.swapped.as_slice(), index, swapped),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        if let Some(mut u) = self.active.take() {
+            if let Some(mut swap) = u.program.take() {
+                swap.swapped = kept;
+                u.program = Some(swap);
+            }
+            self.active = Some(u);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// `swapped` without replica `index`, and with it again when `add`.
+    fn swapped_but(swapped: &[usize], index: usize, add: bool) -> Vec<usize> {
+        let mut kept: Vec<usize> = Vec::new();
+        let mut i: usize = 0;
+        while i < swapped.len()
+            invariant
+                0 <= i <= swapped@.len(),
+            decreases swapped@.len() - i,
+        {
+            if swapped[i] != index {
+                kept.push(swapped[i]);
+            }
+            i = i + 1;
+        }
+        if add {
+            kept.push(index);
+        }
+        kept
+    }
+
+    /// The serving epochs' records state the target's program, keeping the one they stated
+    /// before: the program update's first replica executes it.
+    fn switch_program_records(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            final(self).continuation == old(self).continuation,
+            final(self).ended == old(self).ended,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).active.is_some(),
+            final(self).active.unwrap().number == old(self).active.unwrap().number,
+            final(self).active.unwrap().stage == Stage::Preparing,
+            !final(self).active.unwrap().back,
+            final(self).active.unwrap().form == old(self).active.unwrap().form,
+            final(self).active.unwrap().switch_began_ns.is_some(),
+            final(self).active.unwrap().program.is_some() == old(self).active.unwrap().program.is_some(),
+            final(self).active.unwrap().rollback_asked == old(self).active.unwrap().rollback_asked,
+    {
+        let (epochs, modules) = match &self.active {
+            Some(u) => (self.previous_records(u), clone_string(&u.target_modules)),
+            None => return,
+        };
+        let mut i: usize = 0;
+        while i < epochs.len()
+            invariant
+                0 <= i <= epochs@.len(),
+                self.wf(),
+                self.continuation == old(self).continuation,
+                self.ended == old(self).ended,
+                self.trial_observing == old(self).trial_observing,
+                self.active == old(self).active,
+            decreases epochs@.len() - i,
+        {
+            let epoch = epochs[i];
+            if let Some(ridx) = records_find(&self.records, epoch) {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                let before = rec.modules;
+                rec.modules = clone_string(&modules);
+                rec.previous = Some(before);
+                if epoch_status_eq(rec.status, EpochStatus::Serving) {
+                    rec.status = EpochStatus::Trial;
+                }
+                records_insert(&mut self.records, epoch, rec);
+            }
+            self.emit(Output::EpochSwitched { epoch });
+            i = i + 1;
+        }
+        if let Some(mut u) = self.active.take() {
+            u.switch_began_ns = Some(now_ns);
+            if let Some(mut swap) = u.program.take() {
+                swap.switched = true;
+                u.program = Some(swap);
+            }
+            self.active = Some(u);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// Every replica executes the target's program: the serving epochs' records state it alone,
+    /// and the update is committed.
+    fn commit_program(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing
+                || old(self).active.unwrap().stage == Stage::Switching,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            final(self).active.is_none(),
+            !final(self).trial_observing,
+            final(self).continuation.is_none(),
+            final(self).ended@ == spec_ended_append(
+                old(self).ended@,
+                (old(self).active.unwrap().number, Stage::Committed),
+            ),
+    {
+        let epochs = match &self.active {
+            Some(u) => self.previous_records(u),
+            None => return,
+        };
+        let mut i: usize = 0;
+        while i < epochs.len()
+            invariant
+                0 <= i <= epochs@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.ended == old(self).ended,
+                self.trial_observing == old(self).trial_observing,
+                self.active == old(self).active,
+            decreases epochs@.len() - i,
+        {
+            let epoch = epochs[i];
+            if let Some(ridx) = records_find(&self.records, epoch) {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                rec.previous = None;
+                rec.status = EpochStatus::Serving;
+                records_insert(&mut self.records, epoch, rec);
+            }
+            self.emit(Output::EpochCommitted { epoch });
+            i = i + 1;
+        }
+        self.set_stage_and_emit(Stage::Committed);
+        self.finish_if_ended(now_ns);
+    }
+
+    /// No program effect of the rollback is in flight anymore: the serving epochs' records state
+    /// the serving program again, and the update is rolled back.
+    fn program_rolled_back(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Switching,
+            old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            final(self).active.is_none(),
+            !final(self).trial_observing,
+            final(self).continuation.is_none(),
+            final(self).ended@ == spec_ended_append(
+                old(self).ended@,
+                (old(self).active.unwrap().number, Stage::RolledBack),
+            ),
+    {
+        let (epochs, switched) = match &self.active {
+            Some(u) => (
+                self.previous_records(u),
+                match &u.program {
+                    Some(swap) => swap.switched,
+                    None => false,
+                },
+            ),
+            None => return,
+        };
+        if switched {
+            let mut i: usize = 0;
+            while i < epochs.len()
+                invariant
+                    0 <= i <= epochs@.len(),
+                    self.wf(),
+                    self.continuation.is_none(),
+                    self.ended == old(self).ended,
+                    self.trial_observing == old(self).trial_observing,
+                    self.active == old(self).active,
+                decreases epochs@.len() - i,
+            {
+                let epoch = epochs[i];
+                if let Some(ridx) = records_find(&self.records, epoch) {
+                    let mut rec = clone_epoch_record(&self.records[ridx].1);
+                    if let Some(previous) = rec.previous.take() {
+                        rec.modules = previous;
+                    }
+                    rec.status = EpochStatus::Serving;
+                    records_insert(&mut self.records, epoch, rec);
+                }
+                self.emit(Output::EpochRolledBack { epoch });
+                i = i + 1;
+            }
+        }
+        self.set_stage_and_emit(Stage::RolledBack);
+        self.finish_if_ended(now_ns);
+    }
+
+    /// Takes the program update back for `failure`: every replica executing the target's
+    /// program is restored to the serving one, beside the program effects `rest` still in flight.
+    fn program_roll_back(&mut self, failure: Failure, rest: Vec<(Ticket, usize, bool)>, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Switching,
+            !old(self).active.unwrap().back,
+            old(self).active.unwrap().switch_began_ns.is_some(),
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+            old(self).active.unwrap().program.is_some(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+            (final(self).active.is_some()
+                && final(self).active.unwrap().number == old(self).active.unwrap().number
+                && match &final(self).active.unwrap().form { ActiveForm::Generation => true, _ => false }
+                && final(self).active.unwrap().back
+                && final(self).ended@ == old(self).ended@)
+            || (final(self).active.is_none()
+                && !final(self).trial_observing
+                && final(self).continuation.is_none()
+                && final(self).ended@ == spec_ended_append(
+                    old(self).ended@,
+                    (old(self).active.unwrap().number, Stage::RolledBack),
+                )),
+    {
+        let swapped = match &self.active {
+            Some(u) => match &u.program {
+                Some(swap) => clone_usize_vec(swap.swapped.as_slice()),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        self.continuation = None;
+        if let Some(mut u) = self.active.take() {
+            if u.failure.is_none() {
+                u.failure = Some(clone_failure(&failure));
+            }
+            u.rollback_asked = None;
+            u.back = true;
+            self.active = Some(u);
+        }
+        self.set_stage_and_emit(Stage::Switching);
+        let mut pending = rest;
+        let mut i: usize = 0;
+        while i < swapped.len()
+            invariant
+                0 <= i <= swapped@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Switching,
+                self.active.unwrap().back,
+                match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
+                self.active.unwrap().program.is_some(),
+                self.ended == old(self).ended,
+                self.trial_observing == old(self).trial_observing,
+            decreases swapped@.len() - i,
+        {
+            let replica = match &self.active {
+                Some(u) => Self::program_replica(u, swapped[i]),
+                None => None,
+            };
+            if let Some((host, launch)) = replica {
+                let ticket = self.issue();
+                self.emit(Output::Program(Program {
+                    ticket,
+                    host,
+                    launch,
+                    build: false,
+                    restore: true,
+                }));
+                pending.push((ticket, swapped[i], true));
+            }
+            i = i + 1;
+        }
+        if pending.len() == 0 {
+            self.program_rolled_back(now_ns);
+        } else {
+            self.continuation = Some(Continuation::Programs { pending });
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The end of a [`Program`] effect of a program update, `ticket`: the engine executes the
+    /// program from its next step (`Outcome::Done`), declined it as a generation's change, or did
+    /// not take it. The first replica's end builds the update on; another replica's that did
+    /// not take the target's program takes the update back; a restore that did not end in the
+    /// serving program is reported in the update's failure.
+    fn program_done(&mut self, ticket: Ticket, outcome: Outcome, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let (found, rest) = match &self.continuation {
+            Some(Continuation::Programs { pending }) => Self::take_pending(pending.as_slice(), ticket),
+            _ => (None, Vec::new()),
+        };
+        let (index, restore) = match found {
+            Some(pair) => pair,
+            None => {
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+                return;
+            }
+        };
+        let (stage, back, is_program, replica) = match &self.active {
+            Some(u) => (u.stage, u.back, u.program.is_some(), Self::program_replica(u, index)),
+            None => {
+                proof {
+                    self.lemma_wf_implies_spec_inv();
+                    lemma_same_or_settled_refl(self.spec_view());
+                }
+                return;
+            }
+        };
+        let launch = match replica {
+            Some((_, launch)) => launch,
+            None => 0,
+        };
+        let ok = match &outcome {
+            Outcome::Done => true,
+            _ => false,
+        };
+        let declined = match &outcome {
+            Outcome::Declined => true,
+            _ => false,
+        };
+        let reason = outcome_reason(outcome);
+        if !is_program {
+            proof {
+                self.lemma_wf_implies_spec_inv();
+                lemma_same_or_settled_refl(self.spec_view());
+            }
+            return;
+        }
+        if !restore && stage_eq(stage, Stage::Preparing) && !back {
+            if ok {
+                self.program_built(index, rest, now_ns);
+            } else if declined && rest.len() == 0 {
+                self.program_declined(now_ns);
+            } else {
+                self.program_unbuilt(launch, reason, rest, now_ns);
+            }
+        } else if !restore && stage_eq(stage, Stage::Switching) && !back {
+            self.program_installed(index, rest, ok, launch, reason, now_ns);
+        } else {
+            self.program_restore_done(index, restore, rest, ok, launch, reason, now_ns);
+        }
+    }
+
+    /// The first replica executes the target's program: the serving epochs' records state it,
+    /// and every other replica installs the modules the first built; with none, the update is
+    /// committed.
+    fn program_built(&mut self, index: usize, rest: Vec<(Ticket, usize, bool)>, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+            old(self).active.unwrap().program.is_some(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        self.continuation = None;
+        self.mark_swapped(index, true);
+        self.switch_program_records(now_ns);
+        let others = match &self.active {
+            Some(u) => Self::program_others(u, index),
+            None => Vec::new(),
+        };
+        if others.len() == 0 && rest.len() == 0 {
+            self.commit_program(now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        self.set_stage_and_emit(Stage::Switching);
+        let mut pending = rest;
+        let mut k: usize = 0;
+        while k < others.len()
+            invariant
+                0 <= k <= others@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Switching,
+                !self.active.unwrap().back,
+                self.active.unwrap().switch_began_ns.is_some(),
+                match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
+                self.active.unwrap().program.is_some(),
+                self.ended@ == old(self).ended@,
+                self.trial_observing == old(self).trial_observing,
+            decreases others@.len() - k,
+        {
+            let replica = match &self.active {
+                Some(u) => Self::program_replica(u, others[k]),
+                None => None,
+            };
+            if let Some((host, launch)) = replica {
+                let ticket = self.issue();
+                self.emit(Output::Program(Program {
+                    ticket,
+                    host,
+                    launch,
+                    build: false,
+                    restore: false,
+                }));
+                pending.push((ticket, others[k], false));
+            }
+            k = k + 1;
+        }
+        if pending.len() == 0 {
+            self.commit_program(now_ns);
+        } else {
+            self.continuation = Some(Continuation::Programs { pending });
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The first replica found the modules computing otherwise on the devices: the update goes
+    /// on as a generation's.
+    fn program_declined(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        self.continuation = None;
+        if let Some(mut u) = self.active.take() {
+            u.program = None;
+            self.active = Some(u);
+        }
+        self.prepare_generation(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The first replica did not take the target's program, for `reason`: no replica executes
+    /// it, and the update is abandoned.
+    fn program_unbuilt(&mut self, launch: u64, reason: String, rest: Vec<(Ticket, usize, bool)>, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+            old(self).active.unwrap().program.is_some(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        if rest.len() == 0 {
+            self.continuation = None;
+        } else {
+            self.continuation = Some(Continuation::Programs { pending: rest });
+        }
+        let failure = Failure::new(
+            FailureKind::PrepareFailed,
+            fmt_program_failed(launch, reason.as_str()),
+        );
+        self.abandon(failure, now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// Another replica's install ended: once every replica executes the target's program the
+    /// update is committed; one that did not take it takes the update back.
+    #[verifier::rlimit(30)]
+    fn program_installed(
+        &mut self,
+        index: usize,
+        rest: Vec<(Ticket, usize, bool)>,
+        ok: bool,
+        launch: u64,
+        reason: String,
+        now_ns: u64,
+    )
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Switching,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+            old(self).active.unwrap().program.is_some(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        if !ok {
+            let failure = Failure::new(
+                FailureKind::Fault,
+                fmt_program_failed(launch, reason.as_str()),
+            );
+            self.program_roll_back(failure, rest, now_ns);
+            return;
+        }
+        self.mark_swapped(index, true);
+        let asked = match &self.active {
+            Some(u) => match &u.rollback_asked {
+                Some(failure) => Some(clone_failure(failure)),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(failure) = asked {
+            self.program_roll_back(failure, rest, now_ns);
+        } else if rest.len() == 0 {
+            self.continuation = None;
+            self.commit_program(now_ns);
+        } else {
+            self.continuation = Some(Continuation::Programs { pending: rest });
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// A program effect of a program update going back ended: a replica that took the target's
+    /// program is restored, and a restore that did not end in the serving program is reported in
+    /// the update's failure. Once none is in flight the update ends: rolled back, or abandoned
+    /// when it was abandoned.
+    #[verifier::rlimit(30)]
+    fn program_restore_done(
+        &mut self,
+        index: usize,
+        restore: bool,
+        rest: Vec<(Ticket, usize, bool)>,
+        ok: bool,
+        launch: u64,
+        reason: String,
+        now_ns: u64,
+    )
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().program.is_some(),
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let ghost pre = self.spec_view();
+        let (stage, back) = match &self.active {
+            Some(u) => (u.stage, u.back),
+            None => {
+                proof { self.lemma_wf_implies_spec_inv(); lemma_same_or_settled_refl(pre); }
+                return;
+            }
+        };
+        let going_back = (stage_eq(stage, Stage::Switching) && back) || stage_eq(stage, Stage::Abandoned);
+        if !going_back {
+            proof { self.lemma_wf_implies_spec_inv(); lemma_same_or_settled_refl(pre); }
+            return;
+        }
+        let mut pending = rest;
+        if !restore {
+            if ok {
+                // A replica took the target's program after the update went back: restored too.
+                let replica = match &self.active {
+                    Some(u) => Self::program_replica(u, index),
+                    None => None,
+                };
+                if let Some((host, launch)) = replica {
+                    self.mark_swapped(index, true);
+                    let ticket = self.issue();
+                    self.emit(Output::Program(Program {
+                        ticket,
+                        host,
+                        launch,
+                        build: false,
+                        restore: true,
+                    }));
+                    pending.push((ticket, index, true));
+                }
+            }
+        } else {
+            self.mark_swapped(index, false);
+            if !ok {
+                if let Some(mut u) = self.active.take() {
+                    if let Some(mut failure) = u.failure.take() {
+                        failure.reason.push_str(fmt_program_kept(launch, reason.as_str()).as_str());
+                        u.failure = Some(failure);
+                    }
+                    self.active = Some(u);
+                }
+            }
+        }
+        if pending.len() > 0 {
+            self.continuation = Some(Continuation::Programs { pending });
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
+        self.continuation = None;
+        if stage_eq(stage, Stage::Abandoned) {
+            self.finish_if_ended(now_ns);
+        } else {
+            self.program_rolled_back(now_ns);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
     fn prepared(u: &ActiveUpdate) -> (res: bool)
         ensures
             res ==> match &u.form {
@@ -5049,13 +5904,17 @@ impl Phases {
             proof { self.lemma_wf_implies_spec_inv(); }
             return;
         }
-        let (stage, back, is_prepared) = match &self.active {
-            Some(u) => (u.stage, u.back, Self::prepared(u)),
+        let (stage, back, is_prepared, swaps) = match &self.active {
+            Some(u) => (u.stage, u.back, Self::prepared(u), u.program.is_some()),
             None => {
                 proof { self.lemma_wf_implies_spec_inv(); }
                 return;
             }
         };
+        if swaps {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
         match (stage, back) {
             (Stage::Preparing, _) if is_prepared => self.switch(now_ns),
             (Stage::Switching, false) => self.progress_switch(now_ns),
@@ -5900,7 +6759,8 @@ pub open spec fn spec_updater_step_for_input(pre: SpecUpdater, post: SpecUpdater
                 post == pre
             } else {
                 match spec.form {
-                    UpdateForm::Generation => spec_updater_start_generation(pre, post, spec.number),
+                    UpdateForm::Generation | UpdateForm::Program =>
+                        spec_updater_start_generation(pre, post, spec.number),
                     UpdateForm::Epoch(plan) => spec_updater_start_epoch(pre, post, spec.number, plan.epoch),
                 }
             }
@@ -5929,6 +6789,7 @@ pub closed spec fn spec_ticket(output: Output) -> Option<Ticket> {
         Output::KeepWeights(e) => Some(e.ticket),
         Output::Relaunch(e) => Some(e.ticket),
         Output::AskRoom(e) => Some(e.ticket),
+        Output::Program(e) => Some(e.ticket),
         _ => None,
     }
 }
@@ -6115,7 +6976,7 @@ pub proof fn lemma_take_refines_spec_next(
                 assert(post_s == s);
             } else {
                 match spec.form {
-                    UpdateForm::Generation => {
+                    UpdateForm::Generation | UpdateForm::Program => {
                         assert(spec_start_generation(s, post_s));
                     }
                     UpdateForm::Epoch(_) => {

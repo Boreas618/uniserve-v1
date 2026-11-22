@@ -150,21 +150,6 @@ impl Epochs {
         });
     }
 
-    /// Records on serving epoch `epoch` the packages it serves after an in-place
-    /// [`proto::reload::Effect::Program`] swap, the built-in packages `builtins` and the
-    /// deployment's `package`, so later changes compare against the modules it serves.
-    pub fn set_packages(
-        &self,
-        epoch: EpochId,
-        builtins: proto::config::Package,
-        package: Option<proto::config::Package>,
-    ) {
-        self.change_record(epoch, |record| {
-            record.config.builtins = builtins;
-            record.config.package = package;
-        });
-    }
-
     /// Epoch `epoch`'s record, if the daemon keeps one.
     pub fn get(&self, epoch: u64) -> Option<EpochRecord> {
         service::lock(&self.records).get(&epoch).cloned()

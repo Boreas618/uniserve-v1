@@ -29,6 +29,8 @@ pub enum SpecContinuation {
     ClaimAbandon,
     ClaimCommit,
     ClaimRollback,
+    /// [`Program`] effects of a program update in flight.
+    Programs,
 }
 
 /// Pure abstract view of an active update (`Updater.tla` `u`).
@@ -135,6 +137,11 @@ pub open spec fn spec_updater_inv(d: SpecUpdater) -> bool {
                 SpecContinuation::ClaimAbandon => u.is_epoch && !u.back && u.stage == Stage::Abandoned,
                 SpecContinuation::ClaimCommit => u.is_epoch && !u.back && u.stage == Stage::Committed,
                 SpecContinuation::ClaimRollback => u.is_epoch && u.back && u.stage == Stage::Switching,
+                SpecContinuation::Programs => !u.is_epoch && (
+                    u.stage == Stage::Preparing
+                    || u.stage == Stage::Switching
+                    || u.stage == Stage::Abandoned
+                ),
             }
         }
     }
@@ -362,6 +369,8 @@ pub open spec fn spec_updater_effect_reply(pre: SpecUpdater, post: SpecUpdater) 
             ||| post == pre
             ||| match pre.continuation {
                 SpecContinuation::None => post == pre,
+                // A program effect's end moves the update on as an engine's event does.
+                SpecContinuation::Programs => post == pre,
                 SpecContinuation::CopySources => {
                     ||| {
                         &&& post.active.is_some()

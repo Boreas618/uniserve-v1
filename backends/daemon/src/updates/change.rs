@@ -78,8 +78,9 @@ pub(crate) enum Convergence {
     /// from the daemon's next request on.
     InPlace,
     /// Host-only package programs (`Schedule`, `Handler`, `Controller`, `Processor`, host-only
-    /// `Probe`s) were swapped atomically at the next step boundary without touching device graphs
-    /// or running a generation trial (`Effect::Program`).
+    /// `Probe`s) were swapped at the next step boundary by a committed program update, every
+    /// replica's engine having taken them, without touching device graphs or running a
+    /// generation trial (`Effect::Program`).
     Program,
     /// The daemon's own options change: the daemon executes its image again serving `config`,
     /// the current configuration with the target's daemon options, and the next image applies

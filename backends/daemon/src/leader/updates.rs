@@ -8,8 +8,10 @@
 //!   Server: an update in its epoch form, target engines started beside the serving ones;
 //! - an edit of host code alone in the modules (the root package's or the built-in packages': a
 //!   `Schedule`, `Handler`, `Controller`, `Processor`, `KvPolicy` or `Probe`, in whichever crate
-//!   it lies), which leaves every module's device slice and the device probes as they were:
-//!   swapped in place at the next step boundary (`Effect::Program`);
+//!   it lies), which leaves every module's device slice and the device probes as they were: an
+//!   update in its program form, each replica's engine taking the program at its next step
+//!   boundary (`Effect::Program`), the updater deciding from each replica's end whether the
+//!   update commits or every replica is restored;
 //! - any other change of the modules (code a `Model`, `Kernel`, `Runner` or `Tier` reaches, a
 //!   kernel source, a probe of another device function) or of graph options: an update in its
 //!   generation form, inside the serving engines;
@@ -83,7 +85,8 @@ const MODULES: [&str; 2] = ["package", "builtins"];
 /// generation-effect options `changes` names are the modules alone ([`MODULES`]), some module
 /// differs, the graph options other than the modules (buckets, logprobs, draft count) stay, and
 /// so does every kernel source, since another kernel source is another kernel. Whether it is one
-/// the engines tell from the modules' device slices (`Leader::try_program_swap`).
+/// the engines tell from the modules' device slices: the program update's first replica declines
+/// a program that computes otherwise, and the update goes on as a generation's.
 fn modules_alone(
     changes: &[proto::reload::Change],
     serving: &EngineConfig,
@@ -112,6 +115,93 @@ fn modules_alone(
         && modules(serving) != modules(target)
         && kernels(serving) == kernels(target)
         && graphs(serving) == graphs(target)
+}
+
+/// The target's program with the modules the first replica's engine built of it, once built.
+type Built = Arc<std::sync::Mutex<Option<Program>>>;
+
+/// How long a replica's engine may take a program: building the target's modules compiles them.
+const PROGRAM_BOUND: Duration = Duration::from_secs(600);
+
+/// Has the engine `program` names take it: the target's program `target`, which the first
+/// replica's engine builds into `built`, or the serving one again for a restore; returns how it
+/// took it.
+async fn take_program(
+    replicas: &[Arc<Replica>],
+    target: &Program,
+    built: &Built,
+    program: core::Program,
+) -> Ended {
+    let launch = program.launch();
+    let found = replicas.iter().find_map(|replica| {
+        let client = replica.client()?;
+        let holds = client.engine() == Some(launch)
+            || client
+                .processes()
+                .iter()
+                .any(|process| process.engine == launch);
+        holds.then(|| (Arc::clone(replica), client))
+    });
+    let Some((replica, client)) = found else {
+        let reason = format!("no replica's engine is launch generation {launch}");
+        return Ended::Failed(program, reason);
+    };
+    let taken = if program.restores() {
+        match replica.served() {
+            Some(served) => Program::of(&served.engine_config),
+            None => {
+                let reason = "the replica serves no launch to restore".to_owned();
+                return Ended::Failed(program, reason);
+            }
+        }
+    } else if program.builds() {
+        target.clone()
+    } else {
+        service::lock(built)
+            .clone()
+            .unwrap_or_else(|| target.clone())
+    };
+    let reply =
+        tokio::time::timeout(PROGRAM_BOUND, client.operate(EngineOp::ApplyProgram(taken))).await;
+    match reply {
+        Ok(Ok(EngineReply::ProgramApplied {
+            swapped: true,
+            built: made,
+        })) => {
+            if program.builds() {
+                *service::lock(built) = Some(target.clone().built(made));
+            }
+            Ended::Swapped(program)
+        }
+        Ok(Ok(EngineReply::ProgramApplied { swapped: false, .. })) => Ended::Declined(program),
+        Ok(Ok(_)) => Ended::Failed(program, "an unexpected reply to the program".to_owned()),
+        Ok(Err(error)) => Ended::Failed(program, error),
+        Err(_) => Ended::Failed(
+            program,
+            format!(
+                "the engine did not answer within {}s",
+                PROGRAM_BOUND.as_secs()
+            ),
+        ),
+    }
+}
+
+/// How a replica's engine took a program.
+enum Ended {
+    Swapped(core::Program),
+    Declined(core::Program),
+    Failed(core::Program, String),
+}
+
+impl Ended {
+    /// The program's end as the machine takes it, at the time the updater gives.
+    fn input(self) -> impl FnOnce(u64) -> core::Input {
+        move |now_ns| match self {
+            Self::Swapped(program) => program.swapped(now_ns),
+            Self::Declined(program) => program.declined(now_ns),
+            Self::Failed(program, reason) => program.failed(reason, now_ns),
+        }
+    }
 }
 
 /// Whether `changes` move a step value the schedulers read from their next step's snapshot.
@@ -353,118 +443,10 @@ impl Leader {
             {
                 return Ok(applied);
             }
-            if modules_alone(&changes, &record.config, &next.engine)
-                && self
-                    .try_program_swap(&target, &next, serving, revision)
-                    .await?
-            {
-                return Ok(Convergence::Program);
-            }
-            self.generation_update(number, next, serving, &options, revision)
+            let program = modules_alone(&changes, &record.config, &next.engine);
+            self.generation_update(number, next, serving, &options, revision, program)
                 .await
         }
-    }
-
-    /// Swaps the modules of `next` in place as [`Effect::Program`] when they differ from the
-    /// serving ones in host code alone, as the engines tell from their device slices; `Ok(false)`
-    /// when they compute otherwise on the devices, a generation's change.
-    ///
-    /// Replica 0's engine builds the modules and tells; on a swap the modules it built are
-    /// installed on every sibling replica and parked standby at once, so no other engine runs
-    /// `cargo`. A sibling that fails restores every replica to the serving packages, so replicas
-    /// never serve different programs.
-    async fn try_program_swap(
-        &self,
-        target: &Config,
-        next: &Epoch,
-        serving: crate::epoch::EpochId,
-        revision: u64,
-    ) -> Result<bool, UpdateError> {
-        let replicas = self.replicas();
-        let mut clients = Vec::with_capacity(replicas.len());
-        for replica in replicas {
-            let client = replica.client().ok_or(UpdateError::NoEngine)?;
-            clients.push((replica, client));
-        }
-        let Some((first, first_client)) = clients.first() else {
-            return Err(UpdateError::NoEngine);
-        };
-        let program = Program::of(&next.engine);
-        let previous = first
-            .served()
-            .map(|served| Program::of(&served.engine_config))
-            .ok_or_else(|| UpdateError::Refused("replica 0 serves no launch".to_owned()))?;
-
-        let reply = first_client
-            .operate(EngineOp::ApplyProgram(program.clone()))
-            .await
-            .map_err(|error| {
-                UpdateError::Failed(anyhow::anyhow!("applying the program: {error}"))
-            })?;
-        let built = match reply {
-            EngineReply::ProgramApplied {
-                swapped: true,
-                built,
-            } => built,
-            EngineReply::ProgramApplied { swapped: false, .. } => return Ok(false),
-            _ => {
-                return Err(UpdateError::Failed(anyhow::anyhow!(
-                    "unexpected reply applying the program"
-                )));
-            }
-        };
-        let program = program.built(built);
-
-        let siblings = futures::future::try_join_all(clients[1..].iter().map(|(_, client)| {
-            let program = program.clone();
-            async move {
-                match client.operate(EngineOp::ApplyProgram(program)).await {
-                    Ok(EngineReply::ProgramApplied { swapped: true, .. }) => Ok(()),
-                    Ok(EngineReply::ProgramApplied { swapped: false, .. }) => {
-                        Err(UpdateError::Failed(anyhow::anyhow!(
-                            "a replica found the program's modules computing otherwise after \
-                             replica 0 swapped them"
-                        )))
-                    }
-                    Ok(_) => Err(UpdateError::Failed(anyhow::anyhow!(
-                        "unexpected reply applying the program on a replica"
-                    ))),
-                    Err(error) => Err(UpdateError::Failed(anyhow::anyhow!(
-                        "applying the program on a replica: {error}"
-                    ))),
-                }
-            }
-        }))
-        .await;
-        if let Err(error) = siblings {
-            let _ = futures::future::join_all(clients.iter().map(|(_, client)| {
-                let previous = previous.clone();
-                async move {
-                    let _ = client.operate(EngineOp::ApplyProgram(previous)).await;
-                }
-            }))
-            .await;
-            return Err(error);
-        }
-
-        for (replica, _) in &clients {
-            replica.set_config(target.clone());
-            if let Some(mut served) = replica.served() {
-                served.engine_config.builtins.clone_from(&program.builtins);
-                served.engine_config.package.clone_from(&program.package);
-                served.revision = revision;
-                replica.set_served(served);
-            }
-            replica.sync_standby_program(program.clone()).await;
-        }
-        self.epochs
-            .set_packages(serving, program.builtins.clone(), program.package.clone());
-        info!(
-            revision,
-            replicas = clients.len(),
-            "the deployment swapped its program at the next step"
-        );
-        Ok(true)
     }
 
     /// Whether the serving epoch's engines run another build than this daemon's image.
@@ -697,7 +679,9 @@ impl Leader {
         Ok(false)
     }
 
-    /// Starts an update in its generation form.
+    /// Starts an update in its generation form, or in its program form when `program`: the
+    /// replicas' engines first try to take the target's modules as a program at their next step
+    /// ([`core::UpdateForm::Program`]), and the update decides each step from their ends.
     async fn generation_update(
         &self,
         number: u64,
@@ -705,32 +689,105 @@ impl Leader {
         serving: crate::epoch::EpochId,
         options: &crate::config::UpdateConfig,
         revision: u64,
+        program: bool,
     ) -> Result<Convergence, UpdateError> {
         let nodes = self.serving_nodes()?;
         if nodes.is_empty() {
             return Err(UpdateError::NoEngine);
         }
-        let update = Update::generation(
-            number,
-            next.clone(),
-            Arc::clone(&self.epochs),
-            serving,
-            crate::engine::control::ENGINE_GROUP.to_owned(),
-            nodes,
-            options.trial,
-        );
+        let group = crate::engine::control::ENGINE_GROUP.to_owned();
+        let update = if program {
+            Update::program(number, next.clone(), serving, group, nodes, options.trial)
+        } else {
+            Update::generation(
+                number,
+                next.clone(),
+                Arc::clone(&self.epochs),
+                serving,
+                group,
+                nodes,
+                options.trial,
+            )
+        };
         let report = self.updates.apply(update)?;
         self.replicas.retain_observer_span(observe_span(options));
+        // The target's program with the modules the first replica's engine built of it, once it
+        // built them: what every other replica, and every parked standby, installs.
+        let built: Built = Arc::default();
         for replica in self.replicas() {
             let (follower, updater) = (Arc::clone(&replica), Arc::clone(&self.updates));
             let (config, kept) = (next.config.clone(), options.clone());
+            let built = Arc::clone(&built);
             tokio::spawn(async move {
                 follower
-                    .follow_generation(&updater, number, &kept, config, revision)
+                    .follow_generation(&updater, number, &kept, config, revision, built)
                     .await;
             });
         }
-        Ok(Convergence::Update(Box::new(report)))
+        if !program {
+            return Ok(Convergence::Update(Box::new(report)));
+        }
+        Box::pin(self.swap_programs(number, Program::of(&next.engine), built)).await
+    }
+
+    /// Has the replicas' engines take the programs the program update `number` asks for, the
+    /// target's being `target`, until the update ends or goes on as a generation's: committed,
+    /// the deployment executes the target's program; taken back, the update's failure says why
+    /// and what each restore left.
+    async fn swap_programs(
+        &self,
+        number: u64,
+        target: Program,
+        built: Built,
+    ) -> Result<Convergence, UpdateError> {
+        let mut phases = self.updates.watch();
+        loop {
+            let wanted = self.updates.program_wanted();
+            for program in self.updates.programs() {
+                let (replicas, updater) = (self.replicas(), Arc::clone(&self.updates));
+                let (target, built) = (target.clone(), Arc::clone(&built));
+                tokio::spawn(async move {
+                    let ended = take_program(&replicas, &target, &built, program).await;
+                    updater.done(ended.input());
+                });
+            }
+            match self.updates.phase_of(number) {
+                Some(Phase::Committed) => return Ok(Convergence::Program),
+                Some(Phase::RolledBack | Phase::Abandoned) | None => {
+                    let reason = self
+                        .updates
+                        .status()
+                        .filter(|report| report.update == number)
+                        .and_then(|report| report.failure)
+                        .map_or_else(
+                            || "the program update did not commit".to_owned(),
+                            |failure| failure.reason,
+                        );
+                    return Err(UpdateError::Failed(anyhow::anyhow!(reason)));
+                }
+                Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
+            }
+            if !self.updates.swaps_program(number) {
+                // The first replica's engine found the modules computing otherwise on the
+                // devices: the update goes on as a generation's, which its followers follow.
+                let report = self
+                    .updates
+                    .status()
+                    .filter(|report| report.update == number)
+                    .ok_or(UpdateError::NoEngine)?;
+                return Ok(Convergence::Update(Box::new(report)));
+            }
+            tokio::select! {
+                () = wanted => {}
+                changed = phases.changed() => {
+                    if changed.is_err() {
+                        return Err(UpdateError::Failed(anyhow::anyhow!(
+                            "the updater ended before the program update did"
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     /// The serving engines, one node each.
@@ -1385,6 +1442,7 @@ impl Replica {
         options: &crate::config::UpdateConfig,
         config: Config,
         revision: u64,
+        built: Built,
     ) {
         let mut phases = updater.watch();
         let mut trial = Vec::new();
@@ -1481,7 +1539,13 @@ impl Replica {
                         args.engine_config.take_generation(target);
                         args.revision = revision;
                     }
-                    self.restart_standby();
+                    // A program the serving engines took is installed on the parked standby; a
+                    // generation's change starts it again.
+                    let swapped = service::lock(&built).clone();
+                    match swapped {
+                        Some(program) => self.sync_standby_program(program).await,
+                        None => self.restart_standby(),
+                    }
                     return;
                 }
                 Some(Phase::RolledBack | Phase::Abandoned) | None => return,

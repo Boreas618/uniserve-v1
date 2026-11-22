@@ -214,6 +214,11 @@ pub struct EpochPlan {
 pub enum UpdateForm {
     Generation,
     Epoch(Box<EpochPlan>),
+    /// A generation's change whose modules may differ from the serving ones in host code alone:
+    /// each replica's engine takes the target's program at its next step ([`Program`]), the first
+    /// replica's engine building the modules every other one installs. When that engine finds the
+    /// modules computing otherwise on the devices, the update goes on as [`UpdateForm::Generation`].
+    Program,
 }
 
 /// Immutable specification supplied when starting a new update.
@@ -432,6 +437,21 @@ pub struct Relaunch {
     pub(super) head: u64,
 }
 
+/// Have the engine of launch `launch` on `host`, which holds its replica's first rank, execute a
+/// program at its next step: the target's when `restore` is false, building its modules when
+/// `build` and installing the ones the building replica made otherwise; the serving one's again
+/// when `restore`. Only [`Updater`] constructs one; its result is [`Program::swapped`],
+/// [`Program::declined`] or [`Program::failed`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Program {
+    pub(super) ticket: Ticket,
+    pub(super) host: String,
+    pub(super) launch: u64,
+    pub(super) build: bool,
+    pub(super) restore: bool,
+}
+
 /// Make room in the serving engines' GPU quotas for the target of update `update`, launch
 /// `launch` on `host`, which asked for it with ask `id`, naming each GPU's identity and the bytes
 /// its quota must hold. Only [`Updater`] constructs one; its result is [`Room::made`] or
@@ -460,6 +480,7 @@ pub enum Effect {
     KeepWeights { host: String, epoch: u64 },
     Relaunch { launch: u64 },
     Room { update: u64, host: String, launch: u64, id: u64 },
+    Program { launch: u64, restore: bool },
 }
 
 /// How an effect ended, as the backend that carried it out saw it.
@@ -478,6 +499,9 @@ pub enum Outcome {
     /// Whether the effect took place is unknown (no reply in time, a node lost): it is not taken
     /// as done.
     Unknown(String),
+    /// The engine did not take the program: its modules compute otherwise on the devices than
+    /// the ones it executes, a generation's change.
+    Declined,
 }
 
 /// The end of one effect [`Updater`] asked for. Only the effect's own output constructs one, by
@@ -572,6 +596,9 @@ pub struct UpdateSnapshot {
     pub storage_kept: Vec<String>,
     /// The hosts that did not publish the committed epoch, each with why.
     pub publish_failed: Vec<String>,
+    /// Whether the update swaps the replicas' programs in place ([`UpdateForm::Program`]): its
+    /// first replica has not declined the target's program as a generation's change.
+    pub program: bool,
 }
 
 /// Every action [`Updater`] asks its backend to perform. Each effect on the deployment is a type
@@ -599,6 +626,7 @@ pub enum Output {
     KeepWeights(KeepWeights),
     Relaunch(Relaunch),
     AskRoom(Room),
+    Program(Program),
     /// Notify that update `update` entered `stage`.
     StageEntered { update: u64, stage: Stage },
     /// Notify that generation switch moved `epoch` to trial.
@@ -866,8 +894,33 @@ pub(super) fn outcome_reason(outcome: Outcome) -> String {
     match outcome {
         Outcome::Failed(reason) | Outcome::Unknown(reason) => reason,
         Outcome::Kept { refused, .. } => refused,
+        Outcome::Declined => {
+            let mut out = String::new();
+            out.push_str("its modules compute otherwise on the devices");
+            out
+        }
         Outcome::Done | Outcome::Started(_) => String::new(),
     }
+}
+
+/// Why update program replica `launch` on `host` failed: it did not take the target's program.
+pub(super) fn fmt_program_failed(launch: u64, reason: &str) -> String {
+    let mut out = String::new();
+    out.push_str("the engine of launch generation ");
+    push_u64(&mut out, launch);
+    out.push_str(" did not take the program: ");
+    out.push_str(reason);
+    out
+}
+
+/// What a failed restore of replica `launch` leaves: it may still execute the target's program.
+pub(super) fn fmt_program_kept(launch: u64, reason: &str) -> String {
+    let mut out = String::new();
+    out.push_str("; the engine of launch generation ");
+    push_u64(&mut out, launch);
+    out.push_str(" was not shown to execute the serving program again, and may execute the target's: ");
+    out.push_str(reason);
+    out
 }
 
 pub(super) fn clone_unserved(src: &[(u64, String)]) -> (res: Vec<(u64, String)>)
@@ -1071,6 +1124,45 @@ pub(super) fn clone_u64_vec(src: &[u64]) -> (res: Vec<u64>)
         res@ =~= src@,
 {
     let mut out: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+            out@.len() == i,
+            forall|k: int| 0 <= k < i ==> out@[k] == src@[k],
+        decreases src@.len() - i,
+    {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    out
+}
+
+pub(super) fn clone_usize_vec(src: &[usize]) -> (res: Vec<usize>)
+    ensures
+        res@ =~= src@,
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+            out@.len() == i,
+            forall|k: int| 0 <= k < i ==> out@[k] == src@[k],
+        decreases src@.len() - i,
+    {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    out
+}
+
+/// A copy of the program effects in flight `src`.
+pub(super) fn clone_pending(src: &[(Ticket, usize, bool)]) -> (res: Vec<(Ticket, usize, bool)>)
+    ensures
+        res@ =~= src@,
+{
+    let mut out: Vec<(Ticket, usize, bool)> = Vec::new();
     let mut i: usize = 0;
     while i < src.len()
         invariant
@@ -2031,6 +2123,18 @@ pub(super) enum ActiveForm {
 }
 
 /// State of the single update currently in flight.
+/// The replicas' swap of a [`UpdateForm::Program`] update to the target's program.
+#[derive(Clone, Debug)]
+pub(super) struct ProgramSwap {
+    /// Each replica, by the host and launch of the engine holding its world's first rank; the
+    /// first builds the modules.
+    pub(super) replicas: Vec<(String, u64)>,
+    /// The replicas whose engine executes the target's program, by index into `replicas`.
+    pub(super) swapped: Vec<usize>,
+    /// Whether the serving epochs' records state the target's program, kept previous.
+    pub(super) switched: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ActiveUpdate {
     pub(super) number: u64,
@@ -2059,6 +2163,8 @@ pub(super) struct ActiveUpdate {
     pub(super) storage_kept: Vec<String>,
     /// The hosts that did not publish the committed epoch, each with why.
     pub(super) publish_failed: Vec<String>,
+    /// The swap of a [`UpdateForm::Program`] update, until its first replica declines it.
+    pub(super) program: Option<ProgramSwap>,
 }
 
 #[derive(Clone, Debug)]
@@ -2128,6 +2234,11 @@ pub(super) enum Continuation {
         /// The stopped launches whose end is not resolved yet: the sequence starts once each was
         /// proven ended or its stop ended without proof.
         awaiting: Vec<u64>,
+    },
+    /// The [`Program`] effects in flight, each by its ticket, its replica's index into
+    /// [`ProgramSwap::replicas`], and whether it restores the serving program.
+    Programs {
+        pending: Vec<(Ticket, usize, bool)>,
     },
 }
 
@@ -2538,6 +2649,51 @@ impl Relaunch {
             launch: self.launch,
         };
         Done::of(self.ticket, effect, Outcome::Failed(reason), now_ns)
+    }
+}
+
+impl Program {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The launch of the engine holding the replica's first rank.
+    pub fn launch(&self) -> u64 {
+        self.launch
+    }
+
+    /// Whether the engine builds the target's modules, which every other replica then installs.
+    pub fn builds(&self) -> bool {
+        self.build
+    }
+
+    /// Whether the engine executes the serving program again.
+    pub fn restores(&self) -> bool {
+        self.restore
+    }
+
+    fn done(self, outcome: Outcome, now_ns: u64) -> Input {
+        let effect = Effect::Program {
+            launch: self.launch,
+            restore: self.restore,
+        };
+        Done::of(self.ticket, effect, outcome, now_ns)
+    }
+
+    /// The engine executes the program from its next step.
+    pub fn swapped(self, now_ns: u64) -> Input {
+        self.done(Outcome::Done, now_ns)
+    }
+
+    /// The engine found the program's modules computing otherwise on the devices than the ones
+    /// it executes: a generation's change, which it did not take.
+    pub fn declined(self, now_ns: u64) -> Input {
+        self.done(Outcome::Declined, now_ns)
+    }
+
+    /// The engine did not take the program, or whether it did is unknown, for `reason`.
+    pub fn failed(self, reason: String, now_ns: u64) -> Input {
+        self.done(Outcome::Failed(reason), now_ns)
     }
 }
 
