@@ -290,40 +290,42 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("de
 # The layer rules of the base, which `just rules` checks (`tools/ownership/rules.py`). Every crate
 # of the served system other than a backend forbids `unsafe` (the `unsafe_code` lint above),
 # depends on neither `platform` (the device boundary) nor `wasmtime` (the module runtime) directly
-# (`deny.toml`), and has a `clippy.toml` that disallows every method and type listed here. A
-# backend is a crate whose job is performing outputs: the core decides, and backends carry out.
+# (`deny.toml`), and has a `clippy.toml` of its own, in its directory, that disallows every method
+# and type listed here. A backend is a crate whose job is performing outputs: the core decides,
+# and backends carry out.
 [workspace.metadata.rules]
 # Clock reads, files, sockets, processes and threads, which only a backend performs, and the type
 # inspection that would let generic code tell its type parameters apart, which a decision lent as
-# candidates must not.
+# candidates must not. The entries are Clippy's: every package's `clippy.toml` states them as they
+# are here (`python3 -I tools/ownership/rules.py --write` generates it).
 disallowed-methods = [
-    "std::time::Instant::now",
-    "std::time::SystemTime::now",
-    "std::fs::read",
-    "std::fs::read_to_string",
-    "std::fs::write",
-    "std::fs::read_dir",
-    "std::fs::create_dir_all",
-    "std::fs::remove_file",
-    "std::process::Command::new",
-    "std::thread::spawn",
-    "std::thread::scope",
-    "std::any::TypeId::of",
-    "std::any::type_name",
-    "std::any::type_name_of_val",
+    { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
+    { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
+    { path = "std::fs::read", reason = "only a backend opens a file" },
+    { path = "std::fs::read_to_string", reason = "only a backend opens a file" },
+    { path = "std::fs::write", reason = "only a backend opens a file" },
+    { path = "std::fs::read_dir", reason = "only a backend opens a file" },
+    { path = "std::fs::create_dir_all", reason = "only a backend opens a file" },
+    { path = "std::fs::remove_file", reason = "only a backend opens a file" },
+    { path = "std::process::Command::new", reason = "only a backend starts a process" },
+    { path = "std::thread::spawn", reason = "only a backend starts a thread" },
+    { path = "std::thread::scope", reason = "only a backend starts a thread" },
+    { path = "std::any::TypeId::of", reason = "generic code does not tell its type parameters apart" },
+    { path = "std::any::type_name", reason = "generic code does not tell its type parameters apart" },
+    { path = "std::any::type_name_of_val", reason = "generic code does not tell its type parameters apart" },
 ]
 disallowed-types = [
-    "std::time::Instant",
-    "std::time::SystemTime",
-    "std::fs::File",
-    "std::fs::OpenOptions",
-    "std::net::TcpStream",
-    "std::net::TcpListener",
-    "std::net::UdpSocket",
-    "std::os::unix::net::UnixStream",
-    "std::os::unix::net::UnixListener",
-    "std::os::unix::net::UnixDatagram",
-    "std::thread::Builder",
+    { path = "std::time::Instant", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
+    { path = "std::time::SystemTime", reason = "only a backend reads the clock; a package reads the base's, `evoserve::time::Instant`" },
+    { path = "std::fs::File", reason = "only a backend opens a file" },
+    { path = "std::fs::OpenOptions", reason = "only a backend opens a file" },
+    { path = "std::net::TcpStream", reason = "only a backend opens a socket" },
+    { path = "std::net::TcpListener", reason = "only a backend opens a socket" },
+    { path = "std::net::UdpSocket", reason = "only a backend opens a socket" },
+    { path = "std::os::unix::net::UnixStream", reason = "only a backend opens a socket" },
+    { path = "std::os::unix::net::UnixListener", reason = "only a backend opens a socket" },
+    { path = "std::os::unix::net::UnixDatagram", reason = "only a backend opens a socket" },
+    { path = "std::thread::Builder", reason = "only a backend starts a thread" },
 ]
 
 # Every workspace member's class, by what the crate is for.

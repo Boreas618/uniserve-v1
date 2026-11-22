@@ -36,10 +36,12 @@ bench-build *cargo:
 
 # The base's layer rules (`[workspace.metadata.rules]` of `Cargo.toml`): every crate of the served
 # system other than a backend forbids `unsafe`, depends on neither `platform` nor `wasmtime`
-# directly, and disallows the clock, files, sockets, processes, threads and type inspection in its
-# `clippy.toml`. The check prints the crates that break each rule and fails when they differ from
-# the crates listed for it; cargo-deny enforces the dependency grants of `deny.toml`, the
-# workspace's `unsafe_code = "forbid"` every build, and Clippy each crate's disallowed paths.
+# directly, and disallows the clock, files, sockets, processes, threads and type inspection in a
+# `clippy.toml` of its own, which for a package is the one `tools/ownership/rules.py --write`
+# generates. The check prints the crates that break each rule and fails when they differ from the
+# crates listed for it or a package's file is not the generated one; cargo-deny enforces the
+# dependency grants of `deny.toml`, the workspace's `unsafe_code = "forbid"` every build, and
+# Clippy each crate's disallowed paths.
 [doc("Layer rules: the crates that break each rule, dependency bans and the core's disallowed paths")]
 rules:
     python3 -I tools/ownership/rules.py
