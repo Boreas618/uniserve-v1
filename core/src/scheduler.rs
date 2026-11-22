@@ -5318,7 +5318,8 @@ proof fn lemma_table_set_map(
     };
 }
 
-proof fn lemma_table_insert_map(
+/// Inserting `(pos, unit)` at its sorted index `ins` keeps the table sorted.
+proof fn lemma_table_insert_sorted(
     old_e: Seq<(Position, Unit)>,
     new_e: Seq<(Position, Unit)>,
     ins: int,
@@ -5333,72 +5334,88 @@ proof fn lemma_table_insert_map(
         new_e =~= old_e.insert(ins, (pos, unit)),
     ensures
         table_sorted(new_e),
+{
+    assert forall|a: int, b: int| 0 <= a < b < new_e.len() implies new_e[a].0 < new_e[b].0 by {
+        if b < ins {
+            assert(new_e[a] == old_e[a]);
+            assert(new_e[b] == old_e[b]);
+        } else if a > ins {
+            assert(new_e[a] == old_e[a - 1]);
+            assert(new_e[b] == old_e[b - 1]);
+        } else if b == ins {
+            assert(new_e[a] == old_e[a]);
+        } else if a == ins {
+            assert(new_e[b] == old_e[b - 1]);
+        } else {
+            assert(new_e[a] == old_e[a]);
+            assert(new_e[b] == old_e[b - 1]);
+            assert(old_e[a].0 < pos);
+            assert(pos < old_e[b - 1].0);
+        }
+    };
+}
+
+/// Inserting `(pos, unit)` at index `ins` of a table that stays sorted inserts `pos -> unit`
+/// into its map view.
+///
+/// Both tables' order and map view are hidden: every fact the proof uses about them comes from
+/// [`lemma_table_map_at`] and [`lemma_table_dom_index`] at the indices named below. Unfolded,
+/// the quadratic order quantifier of both tables and the `choose` of each map view instantiate
+/// against every index term of the query, a search whose cost depends on the queries the solver
+/// ran before it in the module.
+proof fn lemma_table_insert_map(
+    old_e: Seq<(Position, Unit)>,
+    new_e: Seq<(Position, Unit)>,
+    ins: int,
+    pos: Position,
+    unit: Unit,
+)
+    requires
+        table_sorted(old_e),
+        table_sorted(new_e),
+        0 <= ins <= old_e.len(),
+        new_e =~= old_e.insert(ins, (pos, unit)),
+    ensures
         spec_table_map(new_e) =~= spec_table_map(old_e).insert(pos, unit),
 {
+    hide(table_sorted);
+    hide(spec_table_map);
     let n = old_e.len();
-    assert(table_sorted(new_e)) by {
-        assert forall|a: int, b: int| 0 <= a < b < new_e.len() implies new_e[a].0 < new_e[b].0 by {
-            if b < ins {
-                assert(new_e[a] == old_e[a]);
-                assert(new_e[b] == old_e[b]);
-            } else if a > ins {
-                assert(new_e[a] == old_e[a - 1]);
-                assert(new_e[b] == old_e[b - 1]);
-            } else if b == ins {
-                assert(new_e[a] == old_e[a]);
-            } else if a == ins {
-                assert(new_e[b] == old_e[b - 1]);
-            } else {
-                assert(new_e[a] == old_e[a]);
-                assert(new_e[b] == old_e[b - 1]);
-                assert(old_e[a].0 < pos);
-                assert(pos < old_e[b - 1].0);
-            }
-        };
-    };
-    let target = spec_table_map(old_e).insert(pos, unit);
-    assert forall|k: Position| spec_table_map(new_e).dom().contains(k) <==> target.dom().contains(k) by {
-        if k == pos {
-            lemma_table_map_at(new_e, ins);
-        } else {
-            if spec_table_map(old_e).dom().contains(k) {
+    let old_m = spec_table_map(old_e);
+    let new_m = spec_table_map(new_e);
+    let target = old_m.insert(pos, unit);
+    lemma_table_map_at(new_e, ins);
+    assert forall|k: Position| new_m.dom().contains(k) <==> target.dom().contains(k) by {
+        if k != pos {
+            if old_m.dom().contains(k) {
                 lemma_table_dom_index(old_e, k);
                 let j = choose|j: int| 0 <= j < n && old_e[j].0 == k;
-                if j < ins {
-                    lemma_table_map_at(new_e, j);
-                } else {
-                    lemma_table_map_at(new_e, j + 1);
-                }
+                // Entry `j` of `old_e` is entry `j` of `new_e` below `ins` and `j + 1` from it on.
+                let nj = if j < ins { j } else { j + 1 };
+                assert(new_e[nj] == old_e[j]);
+                lemma_table_map_at(new_e, nj);
             }
-            if spec_table_map(new_e).dom().contains(k) {
+            if new_m.dom().contains(k) {
                 lemma_table_dom_index(new_e, k);
                 let j = choose|j: int| 0 <= j < n + 1 && new_e[j].0 == k;
-                if j < ins {
-                    lemma_table_map_at(old_e, j);
-                } else {
-                    lemma_table_map_at(old_e, j - 1);
-                }
+                // `new_e[ins]` holds `pos`, so `j` maps back to `j` or `j - 1` of `old_e`.
+                let oj = if j < ins { j } else { j - 1 };
+                assert(new_e[j] == old_e[oj]);
+                lemma_table_map_at(old_e, oj);
             }
         }
     };
-    assert forall|k: Position| spec_table_map(new_e).dom().contains(k) implies
-        spec_table_map(new_e)[k] == target[k]
-    by {
-        if k == pos {
-            lemma_table_map_at(new_e, ins);
-        } else {
-            assert(target.dom().contains(k));
-            assert(spec_table_map(old_e).dom().contains(k));
-            lemma_table_dom_index(old_e, k);
-            let j = choose|j: int| 0 <= j < n && old_e[j].0 == k;
-            lemma_table_map_at(old_e, j);
-            if j < ins {
-                lemma_table_map_at(new_e, j);
-            } else {
-                lemma_table_map_at(new_e, j + 1);
-            }
+    assert forall|k: Position| new_m.dom().contains(k) implies new_m[k] == target[k] by {
+        if k != pos {
+            lemma_table_dom_index(new_e, k);
+            let j = choose|j: int| 0 <= j < n + 1 && new_e[j].0 == k;
+            let oj = if j < ins { j } else { j - 1 };
+            assert(new_e[j] == old_e[oj]);
+            lemma_table_map_at(new_e, j);
+            lemma_table_map_at(old_e, oj);
         }
     };
+    assert(new_m =~= target);
 }
 
 fn table_search(entries: &Vec<(Position, Unit)>, pos: Position) -> (res: Result<usize, usize>)
@@ -5485,6 +5502,7 @@ fn table_insert(entries: &mut Vec<(Position, Unit)>, pos: Position, unit: Unit)
         Err(ins) => {
             entries.insert(ins, (pos, unit));
             proof {
+                lemma_table_insert_sorted(old(entries)@, entries@, ins as int, pos, unit);
                 lemma_table_insert_map(old(entries)@, entries@, ins as int, pos, unit);
             }
         }
