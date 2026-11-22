@@ -117,6 +117,12 @@ pub enum EngineOp {
         now_ns: u64,
         series: Vec<wire::SeriesSnapshot>,
     },
+    /// Routes `request` (prost-encoded `wire::Request` bytes) over the serving `slots` by the
+    /// deployment's `Schedule::pick`, as `HandleBytes` routes a request it lowers.
+    Route {
+        request: Vec<u8>,
+        slots: Vec<wire::ReplicaSlot>,
+    },
 }
 
 /// A generation's packages as a program replaces them ([`EngineOp::ApplyProgram`]): the
@@ -192,6 +198,12 @@ pub enum EngineReply {
     ControllerDecision {
         controller: String,
         proposed: Option<Vec<u8>>,
+    },
+    /// The slots, by their index in the [`EngineOp::Route`] that asked, the request's prompt and
+    /// its tokens are computed on; `None` when the schedule placed it nowhere.
+    Routed {
+        prefill: Option<u32>,
+        decode: Option<u32>,
     },
 }
 
@@ -1021,6 +1033,7 @@ impl EngineClient {
                 .await
             }
             EngineOp::FormatEvents { session, events } => self.format_events(session, events).await,
+            EngineOp::Route { request, slots } => self.route(request, slots).await,
             EngineOp::ApplyProgram(program) => self.apply_program(program).await,
             EngineOp::TuneControllers {
                 options,
@@ -1079,6 +1092,23 @@ impl EngineClient {
                 compute: handled.compute,
             }),
             other => Err(unexpected("handle_bytes", other)),
+        }
+    }
+
+    async fn route(
+        &self,
+        request: Vec<u8>,
+        slots: Vec<wire::ReplicaSlot>,
+    ) -> Result<EngineReply, String> {
+        match self
+            .ask(move |id| wire::engine_command::Kind::Route(wire::Route { id, request, slots }))
+            .await?
+        {
+            Some(wire::operated::Reports::Routed(routed)) => Ok(EngineReply::Routed {
+                prefill: routed.prefill_slot,
+                decode: routed.decode_slot,
+            }),
+            other => Err(unexpected("route", other)),
         }
     }
 

@@ -67,10 +67,8 @@ struct Candidate {
     slot: Slot,
 }
 
-fn least_loaded(candidates: &[Candidate]) -> Option<(usize, usize)> {
-    let least = (0..candidates.len()).min_by_key(|&index| candidates[index].slot.running)?;
-    Some((least, least))
-}
+/// How long a request the deployment's schedule placed nowhere waits before it is routed again.
+const ROUTED_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
 
 fn target(candidates: &[Candidate], (prefill, decode): (usize, usize)) -> (Arc<Replica>, Target) {
     let next = |candidate: &Candidate| candidate.replica.next_target(Some(candidate.scheduler));
@@ -270,47 +268,93 @@ impl Leader {
         self.replicas.push(replica);
     }
 
-    /// Routes a new request to the engine-chosen `(prefill, decode)` slot pair, falling back to
-    /// the least-loaded serving scheduler when no explicit slot matches.
+    /// Routes a new request to the `(prefill, decode)` schedulers its route names, the
+    /// `(replica, scheduler)` coordinates the deployment's `Schedule::pick` chose for it.
+    ///
+    /// The leader makes no routing decision of its own: a route that names no serving scheduler
+    /// (the schedule placed the request nowhere, or the scheduler it named stopped serving) is
+    /// decided again by the deployment's schedule, lent the request and the schedulers serving
+    /// now on a serving engine ([`EngineOp::Route`]). A request the schedule places nowhere waits
+    /// and is routed again, until a deadline the caller sets ends the wait.
     async fn route_to(
         &self,
-        prefill_slot: Option<(u32, u32)>,
-        decode_slot: Option<(u32, u32)>,
+        request: &Request,
+        mut prefill_slot: Option<(u32, u32)>,
+        mut decode_slot: Option<(u32, u32)>,
     ) -> Result<(Arc<Replica>, Target), SubmitError> {
-        let least = self.replicas.wait_ready().await?;
-        let serving = self.replicas.serving_now();
-        let candidates: Vec<Candidate> = serving
+        loop {
+            self.replicas.wait_ready().await?;
+            let candidates: Vec<Candidate> = self
+                .replicas
+                .serving_now()
+                .iter()
+                .flat_map(|replica| {
+                    replica
+                        .scheduler_slots()
+                        .into_iter()
+                        .map(|(scheduler, slot)| Candidate {
+                            replica: Arc::clone(replica),
+                            scheduler,
+                            slot,
+                        })
+                })
+                .collect();
+            let find = |pair: (u32, u32)| {
+                candidates
+                    .iter()
+                    .position(|c| c.slot.replica == pair.0 && c.slot.scheduler == pair.1)
+            };
+            if let Some(prefill) = prefill_slot.and_then(find) {
+                let decode = decode_slot.and_then(find).unwrap_or(prefill);
+                return Ok(target(&candidates, (prefill, decode)));
+            }
+
+            (prefill_slot, decode_slot) = self.routed(request, &candidates).await?;
+            if prefill_slot.is_none() {
+                tokio::time::sleep(ROUTED_AGAIN).await;
+            }
+        }
+    }
+
+    /// The route the deployment's schedule chooses for `request` over the serving `candidates`,
+    /// as `(replica, scheduler)` coordinates; `None` where it placed the request nowhere.
+    async fn routed(
+        &self,
+        request: &Request,
+        candidates: &[Candidate],
+    ) -> Result<(Option<(u32, u32)>, Option<(u32, u32)>), SubmitError> {
+        let slots: Vec<proto::request::wire::ReplicaSlot> = candidates
             .iter()
-            .flat_map(|replica| {
-                replica
-                    .scheduler_slots()
-                    .into_iter()
-                    .map(|(scheduler, slot)| Candidate {
-                        replica: Arc::clone(replica),
-                        scheduler,
-                        slot,
-                    })
+            .map(|candidate| proto::request::wire::ReplicaSlot {
+                replica: candidate.slot.replica,
+                scheduler: candidate.slot.scheduler,
+                running: u32::try_from(candidate.slot.running).unwrap_or(u32::MAX),
+                free: candidate.slot.free,
             })
             .collect();
-        let find = |pair: (u32, u32)| {
-            candidates
-                .iter()
-                .position(|c| c.slot.replica == pair.0 && c.slot.scheduler == pair.1)
+        let client = self.wait_client().await?;
+        let operation = EngineOp::Route {
+            request: request.encode_wire(),
+            slots,
         };
-        let chosen = prefill_slot.and_then(find).map(|prefill| {
-            let decode = decode_slot.and_then(find).unwrap_or(prefill);
-            (prefill, decode)
-        });
-        Ok(match chosen.or_else(|| least_loaded(&candidates)) {
-            Some(route) => target(&candidates, route),
-            None => {
-                let target = Target {
-                    first: least.next_target(None),
-                    decode: None,
-                };
-                (least, target)
+        let (prefill, decode) = match client.operate(operation).await {
+            Ok(EngineReply::Routed { prefill, decode }) => (prefill, decode),
+            Ok(other) => {
+                return Err(SubmitError::Unavailable(format!(
+                    "the engine answered a route with {other:?}"
+                )));
             }
-        })
+            Err(error) => {
+                return Err(SubmitError::Unavailable(format!(
+                    "the deployment's schedule did not route the request: {error}"
+                )));
+            }
+        };
+        let coordinates = |slot: Option<u32>| {
+            let candidate = candidates.get(usize::try_from(slot?).ok()?)?;
+            Some((candidate.slot.replica, candidate.slot.scheduler))
+        };
+        Ok((coordinates(prefill), coordinates(decode)))
     }
 
     /// Ends every replica's parked standby.
@@ -656,7 +700,9 @@ impl Leader {
 
         let trace = request.trace();
         let route = (trace != 0).then(|| enter(Stage::Route, trace));
-        let (replica, target) = self.route_to(prefill_slot, decode_slot).await?;
+        let (replica, target) = self
+            .route_to(&request, prefill_slot, decode_slot)
+            .await?;
         drop(route);
         let submit = (trace != 0).then(|| enter(Stage::Submit, trace));
         let (events, scheduler) = replica
@@ -669,7 +715,7 @@ impl Leader {
         Ok((events, (served, scheduler)))
     }
 
-    /// Submits one engine request using default least-loaded routing.
+    /// Submits one engine request routed by the deployment's schedule.
     #[cfg(test)]
     pub(crate) async fn submit(
         &self,

@@ -2624,7 +2624,8 @@ fn http_error_response(
 }
 
 /// Where one choice of a compute response is computed: the prefill and decode schedulers its
-/// route names, as `(replica, scheduler)` coordinates; none for the least loaded.
+/// route names, as `(replica, scheduler)` coordinates; none where the schedule placed it nowhere,
+/// and the leader has the schedule route it again.
 type ChoiceRoute = (Option<(u32, u32)>, Option<(u32, u32)>);
 
 /// Executes one lowered compute request through `Leader::submit_routed` (preserving multi-replica

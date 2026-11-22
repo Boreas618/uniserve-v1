@@ -1260,6 +1260,40 @@ impl MainProcess {
         }));
     }
 
+    /// `Route`: the leader's routing decision of a request whose route named no serving
+    /// scheduler, lent to the deployment's `Schedule::pick` over the slots the leader states, as
+    /// `HandleBytes` lends it for a request it lowers.
+    fn route(&mut self, front: usize, req: wire::Route) {
+        let router = Arc::clone(&self.router);
+        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+        let engine_config = self.launch.engine_config.clone();
+
+        self.work_pooled(Box::new(move || {
+            let result = (|| -> Result<Option<wire::operated::Reports>> {
+                let proto::request::Request::Generation(request) =
+                    proto::request::Request::decode_wire(&req.request)
+                        .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
+                let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
+                let routed = service::lock(&router).route(
+                    &engine_config,
+                    (&builtins, package.as_ref()),
+                    &request,
+                    &slots,
+                );
+                let index = |slot: usize| u32::try_from(slot).ok();
+                Ok(Some(wire::operated::Reports::Routed(wire::Routed {
+                    prefill_slot: routed.and_then(|(prefill, _)| index(prefill)),
+                    decode_slot: routed.and_then(|(_, decode)| index(decode)),
+                })))
+            })();
+            Completed::Operated {
+                front,
+                id: req.id,
+                result,
+            }
+        }));
+    }
+
     fn link_closed(&self) -> crate::worker::completion::Waker {
         let inbox = self.inbox.0.clone();
         Arc::new(move || {
@@ -2863,6 +2897,12 @@ impl MainProcess {
                 events = req.events.len(),
                 "an engine command (FormatEvents)"
             ),
+            Kind::Route(req) => tracing::debug!(
+                front,
+                id = req.id,
+                slots = req.slots.len(),
+                "an engine command (Route)"
+            ),
             _ => tracing::info!(front, command = ?kind, "an engine command"),
         }
         match kind {
@@ -2922,6 +2962,7 @@ impl MainProcess {
             Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::FormatEvents(format) => self.format_events(front, format),
+            Kind::Route(route) => self.route(front, route),
             Kind::ApplyProgram(program) => self.apply_program(front, program),
             Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
             Kind::Tune(tune) => self.tune(front, &tune),

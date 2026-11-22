@@ -60,35 +60,33 @@ async fn a_lost_engine_fails_later_requests() {
     ));
 }
 
+/// Reads `stream` to its end: whether it finished at the end of its sequence.
+async fn finishes(stream: &mut crate::leader::migration::RequestEvents) -> bool {
+    let mut finished = false;
+    while let Some(event) = stream.recv().await {
+        if let Event::Finished { reason, .. } = event {
+            assert_eq!(reason, FinishReason::Eos);
+            finished = true;
+        }
+    }
+    finished
+}
+
 #[tokio::test]
-async fn concurrent_requests_spread_over_engine_cores() {
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let release_rx = std::sync::Mutex::new(release_rx);
-    let (c0, _e0) = scripted_client(1, move |arrival| {
-        let _ = service::lock(&release_rx).recv();
-        eos_script(arrival)
-    });
+async fn a_request_with_no_route_goes_where_the_deployments_schedule_routes_it() {
+    // The schedule the scripted engines stand for routes every request to the last scheduler it
+    // is lent: of two replicas, the second.
+    let (c0, _e0) = scripted_client(1, eos_script);
     let (c1, _e1) = scripted_client(1, eos_script);
     let clients = vec![Arc::new(c0), Arc::new(c1)];
     let engine = leader_over("sim-model".into(), clients.clone());
 
-    let (mut stream0, core0) = engine.submit(text_request()).await.expect("submit 0");
-    let (mut stream1, core1) = engine.submit(text_request()).await.expect("submit 1");
-    let _ = release_tx.send(());
-    assert_ne!(core0, core1);
-    for stream in [&mut stream0, &mut stream1] {
-        let mut finished = false;
-        while let Some(event) = stream.recv().await {
-            if let Event::Finished { reason, .. } = event {
-                assert_eq!(reason, FinishReason::Eos);
-                finished = true;
-                break;
-            }
-        }
-        assert!(finished);
-    }
+    let (mut stream, (replica, _)) = engine.submit(text_request()).await.expect("submit");
+    assert_eq!(replica, 1);
+    assert!(finishes(&mut stream).await);
 
-    let lost = Arc::clone(&clients[0]);
+    // Once the second replica is lost, the schedule is lent the first alone, and routes there.
+    let lost = Arc::clone(&clients[1]);
     let mut states = lost.states();
     tokio::task::spawn_blocking(move || lost.shutdown())
         .await
@@ -98,16 +96,25 @@ async fn concurrent_requests_spread_over_engine_cores() {
     }
     assert!(engine.is_healthy());
     let (mut stream, (replica, _)) = engine.submit(text_request()).await.unwrap();
-    assert_eq!(replica, 1);
-    let mut finished = false;
-    while let Some(event) = stream.recv().await {
-        if let Event::Finished { reason, .. } = event {
-            assert_eq!(reason, FinishReason::Eos);
-            finished = true;
-        }
-    }
-    assert!(finished);
+    assert_eq!(replica, 0);
+    assert!(finishes(&mut stream).await);
     engine.shutdown().await.expect("shutdown replica");
+}
+
+#[tokio::test]
+async fn a_route_naming_a_scheduler_that_serves_no_more_is_routed_again() {
+    let (c0, _e0) = scripted_client(1, eos_script);
+    let (c1, _e1) = scripted_client(1, eos_script);
+    let engine = leader_over("sim-model".into(), vec![Arc::new(c0), Arc::new(c1)]);
+
+    // The route names replica 7, which does not serve: the schedule routes the request again.
+    let (mut stream, (replica, _)) = engine
+        .submit_routed(text_request(), Some((7, 0)), None)
+        .await
+        .expect("submit");
+    assert_eq!(replica, 1);
+    assert!(finishes(&mut stream).await);
+    engine.shutdown().await.expect("shutdown replicas");
 }
 
 fn rank_devices(ranks: std::ops::Range<u32>) -> Vec<String> {

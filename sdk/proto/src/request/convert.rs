@@ -65,6 +65,17 @@ impl Request {
         prost::Message::encode_to_vec(&self.to_wire())
     }
 
+    /// The request [`Self::encode_wire`] encoded as `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the bytes decode as no message, or as one [`Self::from_wire`] refuses.
+    pub fn decode_wire(bytes: &[u8]) -> Result<Self, WireError> {
+        let request: wire::Request = prost::Message::decode(bytes)
+            .map_err(|error| WireError::new(format!("a request message: {error}")))?;
+        Self::from_wire(request)
+    }
+
     /// The request a message states.
     ///
     /// # Errors
