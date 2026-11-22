@@ -16,7 +16,8 @@
 //! on. A supervised process states the error it ends with to its supervisor ([`exit_reason`]).
 //! A command that must end on an interrupt however it was started restores the signals' default
 //! action ([`default_stop_signals`]), and a process passes descriptors to a child it starts at
-//! their own numbers ([`inherit`]).
+//! their own numbers ([`inherit`]). A supervised process ends as the POSIX session it leads,
+//! every process group in it with it ([`session`]).
 //!
 //! Every process interface runs on one [`Connection`] over a Unix or TCP
 //! socket, framed by [`frame`], whose messages each protocol encodes
@@ -44,6 +45,7 @@ mod mapping;
 pub mod msgpack;
 mod readiness;
 mod runtime;
+pub mod session;
 pub mod span;
 mod versions;
 

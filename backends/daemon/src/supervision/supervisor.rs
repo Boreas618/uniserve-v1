@@ -771,46 +771,15 @@ fn child_exited(child: &mut Child, key: &Key) -> bool {
 /// Sends `signal` to every process group of the session process `leader` leads. The caller has
 /// not reaped `leader`, so its id names the session and no process that could take the id.
 fn signal_session(leader: u32, signal: libc::c_int) {
-    let Ok(leader) = libc::pid_t::try_from(leader) else {
-        return;
-    };
-    let mut groups = vec![leader];
-    for (_, group) in session_members(leader) {
-        if !groups.contains(&group) {
-            groups.push(group);
-        }
-    }
-    for group in groups {
-        // SAFETY: the call takes integers only; a group that is gone is ignored.
-        let _ = unsafe { libc::kill(-group, signal) };
+    if let Ok(leader) = libc::pid_t::try_from(leader) {
+        ::service::session::signal(leader, signal);
     }
 }
 
 /// Whether a process other than `leader` itself is still in the session `leader` leads.
 fn session_lives(leader: u32) -> bool {
-    libc::pid_t::try_from(leader).is_ok_and(|leader| !session_members(leader).is_empty())
-}
-
-/// Every process of the session `leader` leads but `leader` itself, each with its process group,
-/// as `/proc` states them.
-fn session_members(leader: libc::pid_t) -> Vec<(libc::pid_t, libc::pid_t)> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| {
-            let pid: libc::pid_t = entry.ok()?.file_name().to_str()?.parse().ok()?;
-            if pid == leader {
-                return None;
-            }
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            // The fields after the parenthesized name: state, parent, process group, session.
-            let mut fields = stat.rsplit_once(") ")?.1.split(' ');
-            let group: libc::pid_t = fields.nth(2)?.parse().ok()?;
-            let session: libc::pid_t = fields.next()?.parse().ok()?;
-            (session == leader).then_some((pid, group))
-        })
-        .collect()
+    libc::pid_t::try_from(leader)
+        .is_ok_and(|leader| !::service::session::members(leader).is_empty())
 }
 
 impl Supervisor {

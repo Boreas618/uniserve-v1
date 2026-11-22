@@ -1,12 +1,15 @@
 //! Shoot-down: ending a previous writer before its access passes on.
 //!
 //! The server sends SIGKILL to the victim's process group (the victim alone
-//! when it leads no group), waits for its exit on its pidfd, then waits until
-//! NVML no longer lists it on any GPU whose storage it held, which is when
-//! its context, and every mapping and queued kernel of it, is gone. A
-//! process that has not left a GPU by the deadline is a failed shoot-down,
-//! and so is one whose leaving NVML cannot tell: it keeps its access, and the
-//! requests that waited for it fail.
+//! when it leads no group) and, when the victim leads a session of its own as
+//! a supervised engine does, to every other process group of that session: a
+//! compile job the engine started leads a group of its own inside it. It waits
+//! for the victim's exit on its pidfd and for every other process of its
+//! session to be gone, then until NVML lists none of them on any GPU whose
+//! storage the victim held, which is when their contexts, and every mapping
+//! and queued kernel of them, are gone. A process that has not left a GPU by
+//! the deadline is a failed shoot-down, and so is one whose leaving NVML cannot
+//! tell: it keeps its access, and the requests that waited for it fail.
 //!
 //! The same evidence closes the session of an engine that is gone
 //! ([`super::sessions`]): the server follows its processes without killing
@@ -47,6 +50,12 @@ struct ShootDown {
     started: Instant,
     /// Whether the server killed the process, or only follows it.
     killed: bool,
+    /// Whether the process leads a session of its own (not the server's): its session's other
+    /// processes end with it, and it is out only once none of them is left.
+    session: bool,
+    /// Every other process of its session seen so far, by process id: each must have left the
+    /// GPUs too before the process is out.
+    members: Vec<i32>,
 }
 
 /// A followed process carried across an exec handover: its pid, pidfd index, and GPU UUIDs.
@@ -112,12 +121,22 @@ impl ShootDowns {
         {
             return;
         }
+        let session = leads_own_session(pid);
         if let Err(error) = kill_via_pidfd(pid, pidfd.as_fd())
             && error != rustix::io::Errno::SRCH
         {
             tracing::warn!(pid, %error, "the storage server could not kill a previous writer");
         }
-        tracing::warn!(pid, "shooting down a previous writer");
+        let members = if session {
+            kill_session(pid, pidfd.as_fd())
+        } else {
+            Vec::new()
+        };
+        tracing::warn!(
+            pid,
+            members = members.len(),
+            "shooting down a previous writer"
+        );
         self.running.push(ShootDown {
             pid,
             pidfd,
@@ -125,6 +144,8 @@ impl ShootDowns {
             exited: false,
             started: Instant::now(),
             killed: true,
+            session,
+            members,
         });
     }
 
@@ -144,11 +165,13 @@ impl ShootDowns {
         }
         self.running.push(ShootDown {
             pid,
+            session: leads_own_session(pid),
             pidfd,
             gpus,
             exited: false,
             started: Instant::now(),
             killed: false,
+            members: Vec::new(),
         });
     }
 
@@ -209,7 +232,22 @@ impl ShootDowns {
                     shot.started = Instant::now();
                 }
             }
-            let out = match shot.exited.then(|| self.left_every_gpu(&shot)) {
+            // A session's other processes keep the process from being out while any is left; one
+            // the server killed is killed again, as a member may have started another meanwhile.
+            let session_left = shot.session && {
+                let members = if shot.killed {
+                    kill_session(shot.pid, shot.pidfd.as_fd())
+                } else {
+                    alive_members(shot.pid, shot.pidfd.as_fd())
+                };
+                for member in &members {
+                    if !shot.members.contains(member) {
+                        shot.members.push(*member);
+                    }
+                }
+                !members.is_empty()
+            };
+            let out = match (shot.exited && !session_left).then(|| self.left_every_gpu(&shot)) {
                 None => false,
                 Some(Ok(left)) => left,
                 Some(Err(error)) => {
@@ -315,17 +353,18 @@ impl ShootDowns {
         self.finished.iter().any(|other| Arc::ptr_eq(other, pidfd))
     }
 
-    /// Whether no GPU of `shot` lists its process, through the shoot-downs' NVML session; a
-    /// failed question closes the session, so the next opens it again.
+    /// Whether no GPU of `shot` lists its process or a process of its session, through the
+    /// shoot-downs' NVML session; a failed question closes the NVML session, so the next opens it
+    /// again.
     fn left_every_gpu(&mut self, shot: &ShootDown) -> platform::Result<bool> {
         let nvml = match &mut self.nvml {
             Some(nvml) => nvml,
             slot @ None => slot.insert(Nvml::init()?),
         };
-        let listed = shot
-            .gpus
-            .iter()
-            .map(|gpu| nvml.lists_process(DeviceUuid(*gpu), shot.pid.unsigned_abs()))
+        let pids = std::iter::once(shot.pid).chain(shot.members.iter().copied());
+        let listed = pids
+            .flat_map(|pid| shot.gpus.iter().map(move |gpu| (pid, gpu)))
+            .map(|(pid, gpu)| nvml.lists_process(DeviceUuid(*gpu), pid.unsigned_abs()))
             .collect::<platform::Result<Vec<bool>>>();
         match listed {
             Ok(listed) => Ok(listed.iter().all(|listed| !listed)),
@@ -340,6 +379,62 @@ impl ShootDowns {
     pub(super) fn failed(&self, pidfd: &Arc<OwnedFd>) -> bool {
         self.failed.iter().any(|other| Arc::ptr_eq(other, pidfd))
     }
+}
+
+/// Whether process `pid` leads a session of its own, other than the server's: a supervised
+/// engine does (its daemon starts it with `setsid`), and its session holds what it started.
+fn leads_own_session(pid: i32) -> bool {
+    // SAFETY: `getsid` reads session metadata only.
+    let (own, theirs) = unsafe { (libc::getsid(0), libc::getsid(pid)) };
+    theirs == pid && theirs != own
+}
+
+/// Whether the process behind `pidfd` is unreaped (running or a zombie): only then does its id
+/// name its session. A signal of 0 checks without sending anything, and fails once the process
+/// was reaped.
+fn unreaped(pidfd: BorrowedFd<'_>) -> bool {
+    // SAFETY: `pidfd` is a valid open pidfd, the signal 0 sends nothing and `info` is null.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    rc == 0
+}
+
+/// The other processes of the session `leader` leads while the process behind `pidfd` (the
+/// leader) is unreaped, by process id; none once it was reaped. Its supervising daemon reaps it
+/// only once nothing of its session is left, so a reaped leader left no process behind.
+fn alive_members(leader: i32, pidfd: BorrowedFd<'_>) -> Vec<i32> {
+    if !unreaped(pidfd) {
+        return Vec::new();
+    }
+    let members = ::service::session::members(leader);
+    // Checked again after the read: a leader still unreaped kept its session's id throughout, so
+    // the processes read are of its session.
+    if !unreaped(pidfd) {
+        return Vec::new();
+    }
+    members.iter().map(|member| member.pid).collect()
+}
+
+/// Sends `SIGKILL` to every process group of the session `leader` (the process behind `pidfd`)
+/// leads, checking around the read of its members that the leader is unreaped, so no group of a
+/// session that later took the id is signalled. Returns the members signalled, by process id.
+fn kill_session(leader: i32, pidfd: BorrowedFd<'_>) -> Vec<i32> {
+    if !unreaped(pidfd) {
+        return Vec::new();
+    }
+    let members = ::service::session::members(leader);
+    if !unreaped(pidfd) {
+        return Vec::new();
+    }
+    ::service::session::signal_groups(leader, &members, libc::SIGKILL);
+    members.iter().map(|member| member.pid).collect()
 }
 
 /// Sends `SIGKILL` strictly via `pidfd_send_signal(2)`, eliminating any PID-reuse mis-kill window.
@@ -383,6 +478,70 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    /// Whether process `pid` still runs (exists and is no zombie).
+    fn runs(pid: libc::pid_t) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, fields)| fields.chars().next())
+            })
+            .is_some_and(|state| state != 'Z')
+    }
+
+    /// A shoot-down of a writer that leads a session of its own, as a supervised engine does,
+    /// kills the process its writer started in a process group of its own, as a compile job
+    /// leads one.
+    #[test]
+    fn a_shoot_down_kills_the_process_groups_of_the_writers_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("job");
+        let mut command = Command::new("sh");
+        // With job control on, the shell puts its background job in a process group of its own.
+        command.args([
+            "-c",
+            &format!("set -m; sleep 120 & echo $! > {}; wait", marker.display()),
+        ]);
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut writer = command.spawn().unwrap();
+        let writer_pid = writer.id().cast_signed();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let job: libc::pid_t = loop {
+            if let Ok(text) = std::fs::read_to_string(&marker)
+                && let Ok(pid) = text.trim().parse()
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the writer did not start its job"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let pid = rustix::process::Pid::from_child(&writer);
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+
+        let mut shoot_downs = ShootDowns::new(Duration::from_secs(30)).unwrap();
+        shoot_downs.start(writer_pid, Arc::new(pidfd), Vec::new());
+        assert_eq!(writer.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while runs(job) {
+            assert!(
+                Instant::now() < deadline,
+                "the writer's job outlived its shoot-down"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn kill_via_pidfd_terminates_live_group_leader_and_handles_exited_pidfd_safely() {
