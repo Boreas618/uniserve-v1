@@ -50,6 +50,7 @@ METRICS = (
     "reference_client_gap_ms",
     "window_ms",
     "command_ms",
+    "command_client_gap_ms",
 )
 
 
@@ -177,22 +178,24 @@ def window_of(cycle: dict[str, Any], side: str) -> tuple[int, int] | None:
     return (int(window[0]), int(window[1])) if window else None
 
 
-def command_ms(cycle: dict[str, Any], side: str) -> float | None:
-    """The operator's wait for the side: a scheduler command's whole life;
-    for the kernel's switch, from the command's start to its `trial` line;
-    for the kernel's rollback, its window (the command ends at the
+def command_interval(
+    cycle: dict[str, Any], side: str
+) -> tuple[int, int] | None:
+    """What the operator waits for the side: a scheduler command's whole
+    life; for the kernel's switch, from the command's start to its `trial`
+    line; for the kernel's rollback, its window (the command ends at the
     interrupt).
     """  # noqa: D205
     part = cycle.get(side) or {}
     if "spawned" in part and "ended" in part:
-        return ms(int(part["ended"]) - int(part["spawned"]))
+        return int(part["spawned"]), int(part["ended"])
     command = cycle.get("command") or {}
     window = window_of(cycle, side)
     if window is None:
         return None
     if side == "switch" and "spawned" in command:
-        return ms(window[1] - int(command["spawned"]))
-    return ms(window[1] - window[0])
+        return int(command["spawned"]), window[1]
+    return window
 
 
 def cycle_span(cycle: dict[str, Any]) -> tuple[int, int]:
@@ -230,6 +233,7 @@ def measure_cycles(
                 continue
             low, high = window
             length = high - low
+            command = command_interval(cycle, side)
             reference_high = issued - REFERENCE_GAP_NS
             reference_low = reference_high - min(length, REFERENCE_NS)
             row[side] = {
@@ -239,7 +243,10 @@ def measure_cycles(
                 "reference_client_gap_ms": ms(
                     client_gap(arrivals, reference_low, reference_high)
                 ),
-                "command_ms": command_ms(cycle, side),
+                "command_ms": ms(command[1] - command[0]) if command else None,
+                "command_client_gap_ms": ms(
+                    client_gap(arrivals, *command) if command else None
+                ),
             }
         rows.append(row)
     return rows
@@ -415,7 +422,8 @@ def cell(value: Any) -> str:
 
 #: The per-cycle table's columns.
 CYCLE_HEADER = (
-    "| Cycle | Side | Client gap ms | Reference ms | Window ms | Command ms |"
+    "| Cycle | Side | Client gap ms | Reference ms | Window ms | Command ms "
+    "| Command gap ms |"
 )
 
 
@@ -474,12 +482,12 @@ def markdown(result: dict[str, Any]) -> str:
             f"{consistency['agree_by_near_tie_rule']} by the near-tie rule."
         )
 
-    lines += ["", "## Cycles", "", CYCLE_HEADER, "| --- " * 6 + "|"]
+    lines += ["", "## Cycles", "", CYCLE_HEADER, "| --- " * 7 + "|"]
     for row in result["cycles"]:
         for side in SIDES:
             part = row.get(side)
             if not part:
-                lines.append(f"| {row['name']} | {side} |" + " — |" * 4)
+                lines.append(f"| {row['name']} | {side} |" + " — |" * 5)
                 continue
             lines.append(
                 f"| {row['name']} | {side} | "
