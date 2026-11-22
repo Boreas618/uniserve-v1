@@ -12,8 +12,8 @@
 
 use std::time::{Duration, Instant};
 
-use proto::process;
 use evoserve_core::updater as core;
+use proto::process;
 
 use crate::supervision::processes::{Processes, Unstarted};
 
