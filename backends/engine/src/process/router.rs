@@ -65,6 +65,8 @@ struct Fields {
     arrived_at: u64,
     generated: u32,
     pending: u32,
+    /// The isolation key of the request's cache, which names its tenant.
+    isolation_key: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -105,8 +107,13 @@ impl evoserve::objects::RequestStoreObject for Host {
         Vec::new()
     }
 
-    fn extra(&self, _request: u64, _name: &str) -> Option<String> {
-        None
+    fn extra(&self, request: u64, name: &str) -> Option<String> {
+        if name != crate::scheduler::ISOLATION_KEY {
+            return None;
+        }
+        let inputs = lock(&self.inputs);
+        let key = inputs.fields.get(&request)?.isolation_key?;
+        Some(key.to_string())
     }
 }
 
@@ -325,9 +332,10 @@ impl Router {
             arrived_at: now(),
             generated,
             pending: if continues { 1 } else { prompt.max(1) },
+            isolation_key: request.cache.isolation_key,
         };
 
-        let first = match self.ask(config, slots, &hits, id, fields, None) {
+        let first = match self.decided(config, slots, &hits, id, fields, None) {
             Ok(group) => group?,
             Err(fault) => {
                 warn!(%fault, "the deployment's schedule faulted on the request path");
@@ -344,7 +352,7 @@ impl Router {
                 pending: 1,
                 ..fields
             };
-            match self.ask(config, slots, &hits, id, running, Some(first)) {
+            match self.decided(config, slots, &hits, id, running, Some(first)) {
                 Ok(group) => group.unwrap_or(first),
                 Err(fault) => {
                     warn!(%fault, "the deployment's schedule faulted on the request path");
@@ -361,6 +369,39 @@ impl Router {
                 .insert(&chain);
         }
         Some((first, decode))
+    }
+
+    /// [`Self::ask`], and again after each call that ended without an answer: the call's lease
+    /// expired and the mount point fell back, so the implementation it covered decides, as long
+    /// as one is mounted. Each fault unmounts one registration, so the asking ends.
+    fn decided(
+        &mut self,
+        config: &EngineConfig,
+        slots: &[Slot],
+        hits: &[u32],
+        id: u64,
+        fields: Fields,
+        held: Option<usize>,
+    ) -> Result<Option<usize>, String> {
+        loop {
+            let unmounted = |served: Option<&Served>| {
+                served.map_or(0, |served| served.registry.taken_down().len())
+            };
+            let before = unmounted(self.served.as_ref());
+            let fault = match self.ask(config, slots, hits, id, fields, held) {
+                Ok(group) => return Ok(group),
+                Err(fault) => fault,
+            };
+            let fell_back = unmounted(self.served.as_ref()) > before
+                && self
+                    .served
+                    .as_ref()
+                    .is_some_and(|served| served.registry.resolves(INTERFACE, KEY));
+            if !fell_back {
+                return Err(fault);
+            }
+            warn!(%fault, "the deployment's schedule faulted on the request path; the one it covered routes");
+        }
     }
 
     fn ask(
@@ -407,7 +448,7 @@ impl Router {
         let mut call = |method: u32, input: &[u8]| {
             served
                 .registry
-                .invoke(INTERFACE, KEY, method, input)
+                .lease(INTERFACE, KEY, method, input)
                 .map_err(|error| evoserve::Error::new(error.to_string()))
         };
         let mut schedule =

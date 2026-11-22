@@ -27,13 +27,24 @@
 //! The schedule lives in a [`Binding`]: a kernel generation that changes the deployment's module
 //! or the built-in packages' module switches it at a step boundary and keeps the one it replaced
 //! until the commit.
+//!
+//! The binding's mount point is a resource on the permission map ([`MountTable`]): each side of
+//! the binding (a generation's registry) is an implementation mounted at it, the side a switch
+//! replaced covered by the one that replaced it. Every call of the serving schedule is a decision
+//! that holds a share of the mount point while it runs, within the share of the registration's own
+//! mount point its registry lends ([`Registry::lease`]), and a switch, a rollback, a commit and a
+//! recovery each need the whole: the permission map refuses a replacement while a decision is in
+//! progress (`evoserve_core::ledger::theorems::theorem_composition_in_time`). A call that ends
+//! without an answer makes the mount point fall back, to the side a trial kept when there is one.
+//! A switch hands the serving schedule's soft state to the one that replaces it
+//! (`Schedule::save`, `Schedule::restore`); a side that ends holds nothing in its name.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use proto::request::RequestId;
-use registry::{Access, Binding, Module, Objects, Registry};
+use registry::{Access, Binding, Module, MountTable, Objects, Registry};
 use service::lock;
 use evoserve::model::Forward;
 use evoserve::decision::Brand;
@@ -172,11 +183,17 @@ struct Served {
     builtins: Module,
     module: Option<Module>,
     model: Option<Next>,
+    /// The implementation number of this side at the binding's mount point.
+    side: u64,
 }
 
 /// The schedule a scheduler serves, and the one a switch replaced until its commit.
 pub(crate) struct Schedule {
     binding: Binding<Served>,
+    /// The binding's mount point on the permission map, each side mounted as an implementation.
+    mount_table: MountTable,
+    /// The implementation number the next side gets.
+    next_side: u64,
     /// What every registry's host serves its calls from: one [`Inputs`] per scheduler.
     records: Records,
     /// The fuel of each call into the deployment's module.
@@ -207,9 +224,15 @@ impl Schedule {
     pub(crate) fn new(builtins: Module, module: Option<Module>, fuel: u64) -> Result<Self, Fault> {
         let records = Records::default();
         let served = served((builtins, module), &records, fuel, None, 0)?;
+        let mut mount_table = MountTable::new();
+        mount_table
+            .mount(INTERFACE, KEY, served.side)
+            .map_err(refused)?;
 
         Ok(Self {
             binding: Binding::new(served),
+            mount_table,
+            next_side: 1,
             records,
             fuel,
             checkpoint: None,
@@ -227,13 +250,31 @@ impl Schedule {
     ///
     /// The new registry's fault; the serving schedule is then untouched.
     pub(crate) fn switch(&mut self, builtins: Module, module: Option<Module>) -> Result<(), Fault> {
-        let next = served(
+        let mut next = served(
             (builtins, module),
             &self.records,
             self.fuel,
             self.checkpoint.as_ref(),
             self.drafts,
         )?;
+        next.side = self.side();
+
+        // The serving schedule's soft state, taken over by the one that replaces it before it
+        // serves: a failure of either refuses the switch, the serving schedule untouched.
+        let state = self.decide(|schedule| schedule.save())?;
+        called(&mut next.registry, |schedule| schedule.restore(state))?;
+
+        // A binding on trial switches no further: the side is prepared and not mounted.
+        if !self.binding.on_trial() {
+            self.mount_table
+                .mount(INTERFACE, KEY, next.side)
+                .map_err(refused)?;
+            tracing::info!(
+                side = next.side,
+                covered = self.binding.serving().side,
+                "the schedule's mount point mounts the switched schedule over the serving one"
+            );
+        }
         self.binding.prepare(next);
         self.binding.switch();
         self.recovering = false;
@@ -251,21 +292,79 @@ impl Schedule {
         if std::mem::take(&mut self.restored) {
             return Ok(());
         }
-        match self.binding.rollback() {
-            Some(_) => {
-                self.recovering = false;
-                Ok(())
-            }
-            None => Err(super::Error::InvalidRequest(
+        if !self.binding.on_trial() {
+            return Err(super::Error::InvalidRequest(
                 "no replaced schedule is kept to roll back to".into(),
-            )),
+            ));
         }
+
+        // Unmounting the side on trial reveals the side it covered.
+        self.mount_table
+            .unmount(INTERFACE, KEY)
+            .map_err(|refusal| super::Error::Schedule(refused(refusal)))?;
+        if let Some(ended) = self.binding.rollback() {
+            tracing::info!(
+                side = self.binding.serving().side,
+                unmounted = ended.side,
+                "a rollback unmounts the schedule on trial and reveals the one it covered"
+            );
+            self.ended(&ended);
+        }
+        self.recovering = false;
+        Ok(())
     }
 
     /// The trial of the last switch ends in its favour: the schedule it replaced is dropped.
+    ///
+    /// The kept side leaves the mount point's stack with the whole of it: the serving side is
+    /// unmounted to reveal it, the kept side is unmounted in turn, and the serving side is
+    /// mounted again.
     pub(crate) fn commit(&mut self) {
-        self.binding.commit();
+        if let Some(kept) = self.binding.kept().map(|kept| kept.side) {
+            let serving = self.binding.serving().side;
+            let left = self
+                .mount_table
+                .unmount(INTERFACE, KEY)
+                .and_then(|_| self.mount_table.unmount(INTERFACE, KEY))
+                .and_then(|_| self.mount_table.mount(INTERFACE, KEY, serving));
+            match left {
+                Ok(()) => tracing::info!(
+                    side = serving,
+                    released = kept,
+                    "a commit releases the schedule the trial kept from its mount point"
+                ),
+                Err(refusal) => tracing::error!(
+                    kept,
+                    serving,
+                    ?refusal,
+                    "the kept schedule did not leave its mount point"
+                ),
+            }
+        }
+        if let Some(ended) = self.binding.commit() {
+            self.ended(&ended);
+        }
         self.restored = false;
+    }
+
+    /// The implementation number of a new side.
+    fn side(&mut self) -> u64 {
+        let side = self.next_side;
+        self.next_side += 1;
+        side
+    }
+
+    /// `side` ended: it is mounted no longer, so nothing is lent in its name; one that still held
+    /// a lease would be a defect of the base, which is logged.
+    fn ended(&self, side: &Served) {
+        let outstanding = self.mount_table.outstanding(side.side);
+        if outstanding > 0 {
+            tracing::error!(
+                side = side.side,
+                outstanding,
+                "an ended schedule holds leases"
+            );
+        }
     }
 
     /// Whether the serving schedule stands a trial: a switch kept the one it replaced.
@@ -296,29 +395,63 @@ impl Schedule {
     ///   implementation covered (typically `evoserve-builtins` `arrival`) takes over immediately
     ///   without failing any in-flight request. If nothing remained underneath, reload a fresh
     ///   registry instance.
+    ///
+    /// The mount point decides which: a fault that ended a call without an answer made it fall
+    /// back already (to the kept side on trial, and to nothing otherwise, while the
+    /// registration's own mount point in the serving registry fell back to what it covered); any
+    /// other fault (an answer refused on trial, a stall, the model's) replaces the serving side
+    /// now, with the whole of the mount point.
     pub(crate) fn recover(&mut self) -> Result<(), Fault> {
-        match self.binding.rollback() {
-            Some(_) => self.restored = true,
-            None => {
-                let serving = self.binding.serving_mut();
-                if serving.registry.resolves_in_deployment(INTERFACE, KEY)
-                    && serving.registry.unregister(INTERFACE, KEY)
+        let serving = self.binding.serving().side;
+        // Whether the serving registry still serves: after a call's expiry, where the
+        // registration's mount point covered an implementation; after any other fault outside a
+        // trial, never, since the registration that faulted is the one it serves.
+        let mut serves = true;
+        if self.mount_table.mounted(INTERFACE, KEY) == Some(serving) {
+            if !self.binding.on_trial() {
+                let registry = &mut self.binding.serving_mut().registry;
+                if registry.resolves_in_deployment(INTERFACE, KEY)
+                    && registry.unregister(INTERFACE, KEY)
                 {
                     tracing::warn!(
                         "unregistered faulted schedule; built-in `arrival` takes over seamlessly"
                     );
-                } else {
-                    let modules = (serving.builtins.clone(), serving.module.clone());
-                    let fresh = served(
-                        modules,
-                        &self.records,
-                        self.fuel,
-                        self.checkpoint.as_ref(),
-                        self.drafts,
-                    )?;
-                    *serving = fresh;
+                    self.recovering = true;
+                    return Ok(());
                 }
             }
+            // The kept side, or a fresh instance, replaces the serving one.
+            self.mount_table
+                .unmount(INTERFACE, KEY)
+                .map_err(refused)?;
+            serves = false;
+        }
+
+        if self.binding.on_trial() {
+            if let Some(ended) = self.binding.rollback() {
+                self.ended(&ended);
+            }
+            self.restored = true;
+        } else {
+            let side = self.side();
+            let serving = self.binding.serving_mut();
+            if !serves || !serving.registry.resolves(INTERFACE, KEY) {
+                let modules = (serving.builtins.clone(), serving.module.clone());
+                let mut fresh = served(
+                    modules,
+                    &self.records,
+                    self.fuel,
+                    self.checkpoint.as_ref(),
+                    self.drafts,
+                )?;
+                fresh.side = side;
+                let ended = std::mem::replace(serving, fresh);
+                self.ended(&ended);
+            }
+            let side = self.binding.serving().side;
+            self.mount_table
+                .mount(INTERFACE, KEY, side)
+                .map_err(refused)?;
         }
         self.recovering = true;
         Ok(())
@@ -387,26 +520,32 @@ impl Schedule {
         *lock(&self.records.0) = inputs;
     }
 
-    /// The stub of the serving schedule, called through the serving registry: each call's
-    /// failure is a [`Fault::Package`], each value outside the interface a [`Fault::Illegal`].
+    /// The stub of the serving schedule, called through the serving registry under a share of
+    /// the binding's mount point: each call's failure is a [`Fault::Package`], each value
+    /// outside the interface a [`Fault::Illegal`]. A call that ended without an answer expires
+    /// the share, and the mount point falls back.
     fn decide<R>(
         &mut self,
         decide: impl FnOnce(&mut Stub<'_, dyn evoserve::schedule::Schedule, Fault>) -> R,
     ) -> Result<R, Fault> {
         self.calls += 1;
 
-        let registry = &mut self.binding.serving_mut().registry;
-        let mut call = |method: u32, input: &[u8]| {
-            registry
-                .invoke(INTERFACE, KEY, method, input)
-                .map_err(Fault::Package)
+        let lease = self.mount_table.lease(INTERFACE, KEY).map_err(refused)?;
+        let answer = called(&mut self.binding.serving_mut().registry, decide);
+
+        let revealed = match &answer {
+            Err(Fault::Package(registry::Error::Fault(_) | registry::Error::Ended(_))) => {
+                self.mount_table.expired(lease)
+            }
+            _ => self.mount_table.returned(lease),
         };
-        let mut stub = Stub::new(&mut call);
-        let answer = decide(&mut stub);
-        match stub.failure() {
-            Some(fault) => Err(fault),
-            None => Ok(answer),
+        for (_, _, side) in revealed {
+            tracing::warn!(
+                revealed = ?side,
+                "the schedule's call ended without an answer: its mount point falls back"
+            );
         }
+        answer
     }
 
     /// `reject` of the serving schedule, lent `requests`, its fields responded from the inputs
@@ -480,6 +619,34 @@ impl Schedule {
     }
 }
 
+/// The stub of the schedule `registry` serves at [`KEY`], called under a share of the
+/// registration's mount point there ([`Registry::lease`]): each call's failure is a
+/// [`Fault::Package`], each value outside the interface a [`Fault::Illegal`].
+fn called<R>(
+    registry: &mut Registry,
+    decide: impl FnOnce(&mut Stub<'_, dyn evoserve::schedule::Schedule, Fault>) -> R,
+) -> Result<R, Fault> {
+    let mut call = |method: u32, input: &[u8]| {
+        registry
+            .lease(INTERFACE, KEY, method, input)
+            .map_err(Fault::Package)
+    };
+    let mut stub = Stub::new(&mut call);
+    let answer = decide(&mut stub);
+    match stub.failure() {
+        Some(fault) => Err(fault),
+        None => Ok(answer),
+    }
+}
+
+/// The permission map refused a change of the binding's mount point, or a share of it: a
+/// decision holds a share of it, or nothing is mounted there.
+fn refused(refusal: evoserve_core::ledger::Refusal) -> Fault {
+    Fault::Package(registry::Error::Ended(format!(
+        "the schedule's mount point refused: {refusal:?}"
+    )))
+}
+
 /// The model of `module` for `checkpoint` as [`Next`] opens it, or the one of the built-in
 /// packages' module `builtins`; `None` when neither registers one.
 fn opened(
@@ -523,8 +690,25 @@ fn served(
         builtins,
         module,
         model,
+        side: 0,
     })
 }
+
+/// The extra field a schedule reads of `request` (`Request::extra`): the isolation key of its
+/// cache, which names its tenant, in decimal.
+fn extras(inputs: &mut Inputs, request: &Request) {
+    let key = request
+        .generation()
+        .and_then(|input| input.cache.isolation_key);
+    if let Some(key) = key {
+        inputs
+            .extras
+            .insert(request.id.0, vec![(ISOLATION_KEY.to_owned(), key.to_string())]);
+    }
+}
+
+/// The extra field of a request that states the isolation key of its cache.
+pub(crate) const ISOLATION_KEY: &str = "isolation_key";
 
 /// One piece of a step's work as the scheduler applies it: the request, the group by its index
 /// in the scheduler's groups, and the tokens.
@@ -797,6 +981,7 @@ impl Scheduler {
             stated.running.insert(request.id, group);
             let fields = self.fields(request);
             stated.fields.insert(request.id.0, fields);
+            extras(&mut inputs, request);
             if let Some(group) = group {
                 held[group].push(View::new(ViewId(request.id.0), Some(group)));
                 // The positions a running request reads that its group holds: what it computed.
@@ -813,6 +998,7 @@ impl Scheduler {
                 stated.admitting.insert(request.id);
             }
             stated.fields.insert(request.id.0, fields);
+            extras(&mut inputs, request);
             queued.push(View::new(ViewId(request.id.0), None));
             stated.requests.push(request.id);
         }
