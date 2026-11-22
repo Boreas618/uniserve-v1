@@ -9,8 +9,8 @@
 //! transforms; the media and each case's expected bytes are embedded here
 //! from the files beside it.
 //!
-//! The images with transparency a vision model's content decode reads are the
-//! containers among the Qwen3-VL encode's fixtures
+//! The PNG files with transparency or 16-bit samples a vision model's content
+//! decode reads are the containers among the Qwen3-VL encode's fixtures
 //! (`packages/models/qwen3-vl/tests/fixtures/pixels`, written by its
 //! `generate.py` with transformers' image processor at the versions it pins),
 //! each beside the RGB rows that processor converts it to.
@@ -75,12 +75,20 @@ macro_rules! converted {
     };
 }
 
-/// PNG containers with transparency: an RGBA image, a luminance image with
-/// alpha and a palette image whose `tRNS` chunk makes entries transparent.
+/// PNG containers. With 8-bit samples and transparency: an RGBA image, a
+/// luminance image with alpha and a palette image whose `tRNS` chunk makes
+/// entries transparent. With 16-bit samples: a luminance image, one whose
+/// `tRNS` chunk keys a gray level transparent, an RGB image, a luminance image
+/// with alpha and an RGBA image.
 const CONVERTED: &[Embedded] = &[
     converted!("rgba"),
     converted!("gray_alpha"),
     converted!("palette"),
+    converted!("gray16"),
+    converted!("gray16_key"),
+    converted!("rgb16"),
+    converted!("gray_alpha16"),
+    converted!("rgba16"),
 ];
 
 const AUDIO_MANIFEST: &str = include_str!("fixtures/read/audio/cases.txt");
@@ -301,15 +309,19 @@ fn images_decode_and_fit_like_pillow() {
     }
 }
 
-/// An image with transparency decodes, at its own raster as a model's content
-/// decode reads it (the engine's `HostMedia::decode_image`), to the rows the
+/// A PNG container decodes, at its own raster as a model's content decode
+/// reads it (the engine's `HostMedia::decode_image`), to the rows the
 /// reference processor resizes and patches: its `convert_to_rgb`, Pillow's
 /// `convert("RGB")` at the pinned versions, keeps each pixel's color samples
 /// (a palette entry's color, a luminance sample in every channel) and discards
-/// alpha and a palette's transparency. The PNG's samples are 8-bit and both
-/// sides copy them with no arithmetic, so the rows are equal to the bit.
+/// alpha and a palette's transparency. Pillow reduces a 16-bit sample to 8
+/// bits as it opens and converts the file: a 16-bit luminance PNG, with or
+/// without a `tRNS` chunk, opens as `I;16`, whose conversion saturates each
+/// sample at 255, and the other 16-bit layouts keep each sample's high byte.
+/// Both sides copy an 8-bit sample and compute that integer function of a
+/// 16-bit one, with no rounding step, so the rows are equal to the bit.
 #[test]
-fn images_with_transparency_decode_to_the_rows_the_reference_processor_reads() {
+fn png_containers_decode_to_the_rows_the_reference_processor_reads() {
     for &(name, media, expected) in CONVERTED {
         let facts = media::probe::probe_image(media)
             .unwrap_or_else(|error| panic!("container case {name} does not probe: {error}"));
@@ -321,9 +333,20 @@ fn images_with_transparency_decode_to_the_rows_the_reference_processor_reads() {
         let mut actual = vec![0u8; width as usize * height as usize * 3];
         read_image(media, &transform, &mut actual)
             .unwrap_or_else(|error| panic!("container case {name} failed: {error}"));
-        assert_eq!(
-            actual, expected,
-            "container case {name} differs from the reference processor's rows"
+
+        // The differing samples' count and first offset, rather than both
+        // buffers, report a failure.
+        assert_eq!(actual.len(), expected.len(), "container case {name}");
+        let differing: Vec<usize> = (0..actual.len())
+            .filter(|&offset| actual[offset] != expected[offset])
+            .collect();
+        assert!(
+            differing.is_empty(),
+            "container case {name} differs from the reference processor's rows in {} of {} \
+             samples, the first at byte {}",
+            differing.len(),
+            expected.len(),
+            differing[0]
         );
     }
 }

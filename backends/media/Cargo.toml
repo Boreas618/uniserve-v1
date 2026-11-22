@@ -11,7 +11,7 @@ publish = false
 # `evoserve-media` subprocess binary and FFmpeg integration tests. Without this feature, the
 # library links zero FFmpeg C libraries and delegates FFmpeg-requiring operations to a supervised
 # `evoserve-media` subprocess over `service::Connection` + `SCM_RIGHTS` `memfd`.
-ffmpeg = []
+ffmpeg = ["dep:png"]
 # Build the pinned FFmpeg 8.1.2 and libx264 from their release sources into the build's output
 # directory instead of finding FFmpeg 8.1 through pkg-config (the `vendored` module of `build.rs`).
 vendored = ["ffmpeg"]
@@ -22,6 +22,10 @@ image.workspace = true
 libc.workspace = true
 # The greatest common divisor a video stream's display aspect is reduced by.
 num-integer.workspace = true
+# A PNG's own color type, which decides how Pillow reduces its 16-bit samples
+# to 8 bits; read by the `ffmpeg` build's in-process image decode
+# (`read::decode_rgb`).
+png = { workspace = true, optional = true }
 proto.workspace = true
 serde.workspace = true
 service.workspace = true

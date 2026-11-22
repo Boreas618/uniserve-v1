@@ -24,10 +24,11 @@
 //! Images are decoded by the `image` crate, in the supervised `evoserve-media`
 //! child when the crate is built without the `ffmpeg` feature (every serving
 //! binary): an image is a client's bytes, and a decoder's fault there ends only
-//! the child. Its lossless PNG decoder
-//! reproduces Pillow's bytes exactly, which the tests assert; JPEG rounds
-//! differently from libjpeg-turbo by a few units per channel, which the
-//! design's numerical tolerance allows and the §10 visual check covers. The
+//! the child. Its lossless PNG decoder, with 16-bit samples reduced to 8 bits
+//! as Pillow reduces them, reproduces Pillow's bytes exactly, which the tests
+//! assert; JPEG rounds differently from libjpeg-turbo by a few units per
+//! channel, which the design's numerical tolerance allows and the §10 visual
+//! check covers. The
 //! crate's other formats (BMP, GIF, WebP) have no fixtures here, so no
 //! equality is claimed for them. Every decoder that exposes EXIF metadata
 //! (JPEG, PNG's `eXIf` chunk, WebP, TIFF) has its orientation applied, all
@@ -164,7 +165,11 @@ fn clip_bytes(clip: &VideoClip) -> Result<(usize, usize)> {
 /// The conversion keeps each pixel's color samples and discards alpha and a
 /// palette's transparency, as Pillow's does: it is the RGB conversion of
 /// diffusers' `load_image` and of transformers' image processors
-/// (`convert_to_rgb`), which composite nothing onto a background.
+/// (`convert_to_rgb`), which composite nothing onto a background. A PNG's
+/// 16-bit samples are reduced to 8 bits by Pillow's [`Reduction`], not by the
+/// `image` crate's conversion, which rounds (`(v + 128) / 257`) and so differs
+/// from Pillow's in most samples. PNG's is the only decoder of this build that
+/// yields 16-bit samples.
 ///
 /// The size its header states is checked against
 /// [`crate::probe::readable::IMAGE_PIXELS`] before any pixel is decoded.
@@ -192,13 +197,92 @@ fn decode_rgb(encoded: &[u8]) -> Result<Rgb24> {
     let mut decoded = image::DynamicImage::from_decoder(decoder)
         .map_err(|error| Error::Codec(format!("decoding a condition image: {error}")))?;
     decoded.apply_orientation(orientation);
-    let rgb = decoded.to_rgb8();
-    let (width, height) = rgb.dimensions();
+
+    let (width, height) = (decoded.width(), decoded.height());
+    let pixels = match &decoded {
+        image::DynamicImage::ImageLuma16(image) => reduce(image, Reduction::of_png(encoded)?),
+        image::DynamicImage::ImageLumaA16(image) => reduce(image, Reduction::of_png(encoded)?),
+        image::DynamicImage::ImageRgb16(image) => reduce(image, Reduction::of_png(encoded)?),
+        image::DynamicImage::ImageRgba16(image) => reduce(image, Reduction::of_png(encoded)?),
+        // An 8-bit image's conversion copies its color samples.
+        _ => decoded.to_rgb8().into_raw(),
+    };
     Ok(Rgb24 {
         width,
         height,
-        pixels: rgb.into_raw(),
+        pixels,
     })
+}
+
+/// How Pillow 12.3.0 reduces a 16-bit PNG sample to the 8 bits of its RGB
+/// conversion.
+///
+/// Its PNG plugin (`PngImagePlugin._MODES`) opens a 16-bit luminance PNG as
+/// mode `I;16`, which keeps the 16-bit samples, and `convert("RGB")` of that
+/// mode (`I16_RGB` in `libImaging/Convert.c`) saturates them. It opens the
+/// other 16-bit layouts as 8-bit modes, through the raw modes `RGB;16B`
+/// (truecolor, to `RGB`), `LA;16B` (luminance with alpha, to `RGBA`) and
+/// `RGBA;16B` (to `RGBA`), whose unpackers (`libImaging/Unpack.c`) keep the
+/// first byte of each big-endian sample; the RGB conversion then copies those
+/// bytes. A `tRNS` chunk changes neither, since it only sets the image's
+/// `transparency` information.
+#[cfg(feature = "ffmpeg")]
+#[derive(Clone, Copy, Debug)]
+enum Reduction {
+    /// A sample under 256 is kept and a larger one becomes 255.
+    Saturate,
+    /// A sample's most significant byte is kept.
+    HighByte,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Reduction {
+    /// The reduction Pillow applies to the PNG file `encoded`.
+    ///
+    /// It follows the color type the file's header states, not the layout the
+    /// `image` decoder produces: that decoder expands a `tRNS` chunk into an
+    /// alpha channel, so a keyed 16-bit luminance PNG decodes with alpha as a
+    /// luminance-with-alpha PNG does, while Pillow still opens it as `I;16`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Codec`] when `encoded` has no valid PNG header.
+    fn of_png(encoded: &[u8]) -> Result<Self> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(encoded));
+        let header = decoder.read_header_info().map_err(|error| {
+            Error::Codec(format!(
+                "reading a 16-bit condition image's PNG header: {error}"
+            ))
+        })?;
+        Ok(match header.color_type {
+            png::ColorType::Grayscale => Self::Saturate,
+            _ => Self::HighByte,
+        })
+    }
+
+    /// The 8-bit value of a 16-bit sample.
+    fn apply(self, sample: u16) -> u8 {
+        match self {
+            Self::Saturate => u8::try_from(sample).unwrap_or(u8::MAX),
+            Self::HighByte => sample.to_be_bytes()[0],
+        }
+    }
+}
+
+/// The RGB24 rows of a 16-bit image: each pixel's luminance in every channel,
+/// or its red, green and blue, reduced by `reduction`; alpha is discarded.
+#[cfg(feature = "ffmpeg")]
+fn reduce<P>(image: &image::ImageBuffer<P, Vec<u16>>, reduction: Reduction) -> Vec<u8>
+where
+    P: image::Pixel<Subpixel = u16>,
+{
+    let mut rows = Vec::with_capacity(image.width() as usize * image.height() as usize * 3);
+    for pixel in image.pixels() {
+        // `to_rgb` repeats a luminance sample or drops alpha; it keeps the
+        // samples' 16-bit values.
+        rows.extend(pixel.to_rgb().0.map(|sample| reduction.apply(sample)));
+    }
+    rows
 }
 
 /// Decodes an image and puts it on its transform's raster.

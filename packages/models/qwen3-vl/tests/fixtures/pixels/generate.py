@@ -39,13 +39,22 @@ bits of each FP32 (comma-separated). Per case:
   are equal, as a still image repeats one frame.
 
 Most cases hand the processor an RGB image of their rows. The container cases
-(``rgba``, ``gray_alpha``, ``palette``) are PNG files with transparency, as a
-client sends them: an RGBA image, a luminance image with alpha, and a palette
-image whose ``tRNS`` chunk makes entries transparent. The processor is handed
-the image Pillow opens from the file, in its own mode, and converts it as its
+are PNG files as a client sends them. Three hold 8-bit samples with
+transparency (``rgba``, ``gray_alpha``, ``palette``): an RGBA image, a
+luminance image with alpha, and a palette image whose ``tRNS`` chunk makes
+entries transparent. Five hold 16-bit samples (``gray16``, ``gray16_key``,
+``rgb16``, ``gray_alpha16``, ``rgba16``): a luminance image, one whose
+``tRNS`` chunk keys a gray level transparent, an RGB image, a luminance image
+with alpha and an RGBA image; Pillow writes no 16-bit color PNG, so the script
+assembles these itself (:func:`wide_png`). The processor is handed the image
+Pillow opens from the file, in its own mode, and converts it as its
 ``do_convert_rgb`` does (``image_transforms.convert_to_rgb``, which at the
 pinned versions is Pillow's ``convert("RGB")``: alpha and a palette's
-transparency are discarded, not composited). Such a case also writes:
+transparency are discarded, not composited). Pillow reduces 16-bit samples to
+8 bits on the way: a 16-bit luminance PNG opens as ``I;16``, whose conversion
+saturates each sample at 255, and the other 16-bit layouts are unpacked into
+8-bit ``RGB`` or ``RGBA`` by each sample's most significant byte. Such a case
+also writes:
 
 - ``<name>.png``: the container;
 - ``<name>.in``:  the RGB rows of the converted image, the frame the processor
@@ -59,6 +68,8 @@ import io
 import os
 import struct
 import sys
+import zlib
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -79,9 +90,22 @@ CLIP = (
     [0.26862954, 0.26130258, 0.27577711],
 )
 
-#: name, width, height, min_pixels, max_pixels, normalization, and the mode of
-#: the PNG container the image is opened from (`None`: RGB rows handed over as
-#: they are).
+
+class Wide(NamedTuple):
+    """A 16-bit PNG container, which :func:`wide_png` writes."""
+
+    #: The PNG color type: 0 luminance, 2 RGB, 4 luminance with alpha, 6 RGBA.
+    color_type: int
+    #: The mode Pillow opens the file in (``PngImagePlugin._MODES``).
+    mode: str
+    #: Whether a ``tRNS`` chunk keys the first pixel's gray level transparent.
+    key: bool = False
+
+
+#: name, width, height, min_pixels, max_pixels, normalization, and the PNG
+#: container the image is opened from: the mode Pillow writes an 8-bit one
+#: from and opens it in, or a 16-bit :class:`Wide` one (`None`: RGB rows
+#: handed over as they are).
 CASES = [
     # 64 x 32 is whole merged tokens within its budget: the resize keeps it.
     ("identity", 64, 32, 1024, 16384, QWEN, None),
@@ -101,7 +125,22 @@ CASES = [
     ("gray_alpha", 40, 24, 1024, 16384, QWEN, "LA"),
     # A palette PNG whose `tRNS` chunk makes some entries transparent.
     ("palette", 33, 35, 1024, 16384, QWEN, "P"),
+    # 16-bit PNGs. A luminance one opens as `I;16`, whose conversion saturates
+    # at 255, and half of its samples are under 256; with a `tRNS` chunk it
+    # still opens as `I;16`. The others are unpacked by each sample's high
+    # byte, alpha's included.
+    ("gray16", 40, 24, 1024, 16384, QWEN, Wide(0, "I;16")),
+    ("gray16_key", 40, 24, 1024, 16384, QWEN, Wide(0, "I;16", key=True)),
+    ("rgb16", 48, 40, 1024, 16384, QWEN, Wide(2, "RGB")),
+    ("gray_alpha16", 40, 24, 1024, 16384, QWEN, Wide(4, "RGBA")),
+    ("rgba16", 48, 40, 1024, 16384, QWEN, Wide(6, "RGBA")),
 ]
+
+#: The samples per pixel of each PNG color type.
+CHANNELS = {0: 1, 2: 3, 4: 2, 6: 4}
+
+#: The eight bytes every PNG file begins with.
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 #: The entries of the palette case's palette.
 PALETTE_ENTRIES = 16
@@ -125,8 +164,81 @@ def alpha(height: int, width: int) -> np.ndarray:
     return ((y * width + x) * 97 % 256).astype(np.uint8)
 
 
-def container(mode: str, height: int, width: int) -> bytes:
-    """The PNG file of a `height` x `width` image of `mode`, transparent."""
+def wide(height: int, width: int, channels: int) -> np.ndarray:
+    """Deterministic 16-bit samples, ``[height, width, channels]``.
+
+    A sample's high byte is :func:`pattern`'s formula for its channel, or 0
+    on every other pixel (a checkerboard), so half the samples are under 256;
+    its low byte varies independently of the high byte.
+    """
+    y, x = np.mgrid[0:height, 0:width]
+    planes = []
+    for c in range(channels):
+        high = (x * 7 + y * 13 + c * 29 + (x * y) % 5 * 11) % 256
+        low = (x * 89 + y * 53 + c * 71) % 256
+        planes.append(np.where((x + y) % 2 == 0, 0, high) * 256 + low)
+    return np.stack(planes, axis=-1).astype(np.uint16)
+
+
+def stored(data: bytes) -> bytes:
+    """`data` as a zlib stream of stored deflate blocks.
+
+    The blocks copy `data` uncompressed (RFC 1951 §3.2.4), so the stream is
+    the same whichever zlib build the script runs with.
+    """
+    # A stored block holds at most 65535 bytes.
+    size = 0xFFFF
+    blocks = [data[start : start + size] for start in range(0, len(data), size)]
+    # CMF 0x78: deflate with a 32 KiB window; FLG 0x01 makes the pair a
+    # multiple of 31, with no preset dictionary.
+    stream = bytearray(b"\x78\x01")
+    for index, block in enumerate(blocks):
+        final = index == len(blocks) - 1
+        # BFINAL and BTYPE 00 padded to a byte, then LEN and its complement.
+        stream += struct.pack("<BHH", final, len(block), len(block) ^ 0xFFFF)
+        stream += block
+    stream += struct.pack(">I", zlib.adler32(data))
+    return bytes(stream)
+
+
+def wide_png(kind: Wide, height: int, width: int) -> bytes:
+    """The 16-bit PNG file of a `height` x `width` image of `kind`.
+
+    Its samples are :func:`wide`'s. The file is the signature, ``IHDR``,
+    ``tRNS`` when `kind` keys a gray level, one ``IDAT`` of unfiltered rows
+    and ``IEND``.
+    """
+    samples = wide(height, width, CHANNELS[kind.color_type])
+
+    def chunk(name: bytes, data: bytes) -> bytes:
+        crc = struct.pack(">I", zlib.crc32(name + data))
+        return struct.pack(">I", len(data)) + name + data + crc
+
+    # Width, height, bit depth, color type, and deflate compression, adaptive
+    # filtering and no interlace.
+    header = struct.pack(
+        ">IIBBBBB", width, height, 16, kind.color_type, 0, 0, 0
+    )
+    chunks = [chunk(b"IHDR", header)]
+    if kind.key:
+        chunks.append(chunk(b"tRNS", struct.pack(">H", int(samples[0, 0, 0]))))
+
+    # Each row is its filter type (0: none) and its big-endian samples.
+    rows = b"".join(
+        b"\x00" + row.astype(">u2").tobytes()
+        for row in samples.reshape(height, -1)
+    )
+    chunks.append(chunk(b"IDAT", stored(rows)))
+    chunks.append(chunk(b"IEND", b""))
+    return PNG_SIGNATURE + b"".join(chunks)
+
+
+def container(kind: str | Wide, height: int, width: int) -> bytes:
+    """The PNG file of a `height` x `width` image of `kind`."""
+    if isinstance(kind, Wide):
+        return wide_png(kind, height, width)
+
+    mode = kind
     colors = pattern(height, width)
     if mode == "RGBA":
         image = Image.fromarray(
@@ -177,7 +289,7 @@ def main() -> None:
     os.makedirs(ROOT, exist_ok=True)
     lines = []
     total = 0
-    for name, width, height, low, high, (mean, std), mode in CASES:
+    for name, width, height, low, high, (mean, std), kind in CASES:
         processor = Qwen2VLImageProcessor(
             patch_size=PATCH,
             temporal_patch_size=TEMPORAL,
@@ -187,12 +299,13 @@ def main() -> None:
             image_std=std,
         )
 
-        if mode is None:
+        if kind is None:
             pixels = pattern(height, width)
             image = Image.fromarray(pixels, "RGB")
         else:
-            encoded = container(mode, height, width)
+            encoded = container(kind, height, width)
             image = Image.open(io.BytesIO(encoded))
+            mode = kind.mode if isinstance(kind, Wide) else kind
             assert image.mode == mode, (name, image.mode)
             # The frame the processor reads: its own conversion of the image.
             pixels = np.asarray(convert_to_rgb(image))
@@ -204,7 +317,7 @@ def main() -> None:
         values = out["pixel_values"]
         [[grid_t, grid_h, grid_w]] = out["image_grid_thw"].tolist()
 
-        if mode is not None:
+        if kind is not None:
             # The frame is what the processor converted the container to: the
             # same rows handed over as RGB process into the same patches.
             again = processor(
