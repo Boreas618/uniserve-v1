@@ -438,6 +438,9 @@ pub(crate) struct StoreState {
     pub(crate) wasm_remaining_ticks: Option<u64>,
     /// Engine epoch observed when control last entered wasm execution for the active call.
     pub(crate) wasm_entered_epoch: Option<u64>,
+    /// The budget the active call was armed with, which a host object's delivery re-arms
+    /// ([`rearm_budget`]); `None` before the first call.
+    pub(crate) budget: Option<Budget>,
     pub(crate) limits: StoreLimits,
     pub(crate) observer: Option<Observer>,
     /// Every registration the modules' `main`s made, in order: what an instance of a module
@@ -498,6 +501,20 @@ impl StoreState {
 thread_local! {
     /// Boundary crossings on this thread since [`take_crossings`] last read them.
     static CROSSINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the host object being called on this thread delivered a batch of the input its
+    /// caller processes ([`rearm_budget`]).
+    static REARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// NAME-PENDING: `rearm_budget`.
+/// Called by a host object's implementation while it serves a call from an instance: the call
+/// delivers the instance a batch of the input the instance's call processes (the next rows of a
+/// table it reads through a cursor), and the instance's call is armed again with its whole
+/// budget once the object returns. A budget then bounds the work an instance does between two
+/// deliveries, so a call that consumes an input of any length, a batch at a time, runs while each
+/// batch is processed within the budget; a call that receives nothing is bounded as before.
+pub fn rearm_budget() {
+    REARMED.set(true);
 }
 
 /// The crossings of the module boundary the calling thread made since it last asked.
@@ -522,6 +539,7 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
         fault: None,
         wasm_remaining_ticks: None,
         wasm_entered_epoch: None,
+        budget: None,
         limits: StoreLimitsBuilder::new()
             .memory_size(budget.memory)
             .memories(16)
@@ -591,6 +609,7 @@ pub(crate) fn arm_budget(store: &mut Store<StoreState>, budget: Budget) -> Resul
     store
         .set_fuel(budget.fuel)
         .map_err(|error| Error::Ended(format!("setting the call's fuel: {error}")))?;
+    store.data_mut().budget = Some(budget);
     match budget.epoch_ticks() {
         Some(ticks) => {
             let state = store.data_mut();
@@ -1544,6 +1563,7 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
          input_len: u32|
          -> wasmtime::Result<i64> {
             let memory = active_memory(&mut caller)?;
+            REARMED.set(false);
             let outcome = {
                 let (data, state) = memory.data_and_store_mut(&mut caller);
                 let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
@@ -1552,6 +1572,15 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                     .objects
                     .dispatch_object(handle, interface, method, input)
             };
+            // The object delivered a batch of the call's input: the call's budget starts over.
+            if REARMED.replace(false)
+                && let Some(budget) = caller.data().budget
+            {
+                caller.set_fuel(budget.fuel)?;
+                let state = caller.data_mut();
+                state.wasm_remaining_ticks = budget.epoch_ticks();
+                state.wasm_entered_epoch = None;
+            }
 
             match outcome {
                 Err(fault) => Err(fault_trap(&mut caller, fault)),

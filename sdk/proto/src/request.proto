@@ -408,6 +408,12 @@ message EngineCommand {
     // that accepted it; responded with `FormattedEvents`. Sent on a connection
     // whose agreed version is `proto::SUBSCRIPTIONS` or later.
     Notify notify = 37;
+    // NAME-PENDING: `fetch_response`.
+    // Answer the `Fetch` a `HandleBytes`' handler reported with the next rows
+    // of its cursor; responded as that `HandleBytes` is (`HandledBytes`), or
+    // with the handler's next `Fetch`. Sent on a connection whose agreed
+    // version is `proto::FETCH` or later.
+    FetchResponse fetch_response = 38;
   }
 }
 
@@ -618,8 +624,40 @@ message ComputeChoice {
   optional uint32 decode_slot = 3;
 }
 
+// NAME-PENDING: `Fetch`.
+// The handler of a `HandleBytes` reads rows of the observation store's
+// `stats` table, which the daemon holds, through cursors: each `Fetch` asks
+// for the next rows of one, and the handler waits for the `FetchResponse`
+// that carries them. Reported as the response to the `HandleBytes`, or to the
+// `FetchResponse` that answered the handler's previous `Fetch`.
+message Fetch {
+  // The cursor, numbered by the handler within its `HandleBytes`: the first
+  // `Fetch` of a number declares it over `names`.
+  uint32 cursor = 1;
+  // The metrics whose rows the cursor reads; every metric when empty.
+  repeated string names = 2;
+}
+
+// NAME-PENDING: `FetchResponse`, `FetchResponse.correlation_id`.
+// The next rows of a cursor a handler fetched (`Fetch`): `stats` rows as a
+// JSON array of at most `proto::FETCH_MAX_BYTES` (one row at least, while any
+// is left), each series' rows read at one instant; an empty array once the
+// cursor read every row.
+message FetchResponse {
+  uint64 id = 1;
+  // The command whose response was the `Fetch` this answers: the
+  // `HandleBytes`, or the `FetchResponse` before this one.
+  uint64 correlation_id = 2;
+  bytes rows = 3;
+  // Why the rows could not be read, when they could not; the handler's read
+  // fails with it.
+  string error = 4;
+}
+
 // Raw client connection bytes handed from the daemon's shared-memory buffer to
-// the engine's wasm protocol `Handler`.
+// the engine's wasm protocol `Handler`. On a connection whose agreed version is
+// `proto::FETCH` or later, an admin request's handler reads `stats` through
+// `Fetch`es instead of `stats_json`.
 message HandleBytes {
   uint64 id = 1;
   uint64 connection = 2;
@@ -727,6 +765,9 @@ message Operated {
     ProgramApplied program_applied = 15;
     ControllerDecision controller_decision = 16;
     Routed routed = 17;
+    // `HandleBytes`' handler waits for the next rows of a cursor.
+    // NAME-PENDING: `fetch`.
+    Fetch fetch = 18;
   }
 }
 

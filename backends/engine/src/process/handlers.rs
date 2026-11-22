@@ -31,13 +31,36 @@ const RESPOND: u32 = 1;
 
 /// Shared metadata served to wasm `Handler` packages via `HandlerHostObject` and
 /// `ObservationObject`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct HandlerContext {
     pub models: Vec<String>,
     pub capabilities: Vec<u8>,
     pub stats_json: Vec<u8>,
     pub events_json: Vec<u8>,
     pub generation_config: Vec<u8>,
+    // NAME-PENDING: `fetch_stats`.
+    /// Reads the next rows of a cursor over the observation store's `stats`
+    /// (`ObservationObject::fetch_stats`): given the cursor's number and the metrics its first
+    /// fetch declares it over, a JSON array of rows, empty once the cursor read every row, or why
+    /// they could not be read. `None` for a request that reads no `stats`.
+    #[expect(
+        clippy::type_complexity,
+        reason = "one callable the host object calls, its signature that of the interface method"
+    )]
+    pub fetch_stats: Option<Arc<dyn Fn(u32, &[String]) -> Result<Vec<u8>, String> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for HandlerContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandlerContext")
+            .field("models", &self.models)
+            .field("capabilities", &self.capabilities.len())
+            .field("stats_json", &self.stats_json.len())
+            .field("events_json", &self.events_json.len())
+            .field("generation_config", &self.generation_config.len())
+            .field("fetch_stats", &self.fetch_stats.is_some())
+            .finish()
+    }
 }
 
 /// Lock-free snapshot container shared between [`HandlerHost`] and its wasm host objects.
@@ -70,6 +93,20 @@ impl ObservationObject for SharedContext {
             return Ok(ctx.stats_json.clone());
         }
         Ok(filter_stats_json(&ctx.stats_json, names))
+    }
+
+    fn fetch_stats(&self, cursor: u32, names: &[String]) -> evoserve::Result<Vec<u8>> {
+        let ctx = self.context.load();
+        let Some(fetch) = &ctx.fetch_stats else {
+            return Err(evoserve::Error::new(
+                "this request reads no `stats` of the observation store",
+            ));
+        };
+        let rows = fetch(cursor, names).map_err(evoserve::Error::new)?;
+        // Each batch of rows is input the handler's call processes: its budget bounds the work
+        // between two batches, so a statement over a table of any size runs to its end.
+        registry::rearm_budget();
+        Ok(rows)
     }
 
     fn events_snapshot(
@@ -268,7 +305,7 @@ fn dynamo_refusal(reason: &str) -> Vec<u8> {
 
 /// Filters a serialized `stats` JSON array in native Rust before crossing into wasm linear memory,
 /// keeping only rows whose `"name"` appears in `names`.
-fn filter_stats_json(data: &[u8], names: &[String]) -> Vec<u8> {
+pub(crate) fn filter_stats_json(data: &[u8], names: &[String]) -> Vec<u8> {
     let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else {
         return data.to_vec();
     };
@@ -1183,6 +1220,14 @@ mod tests {
 
     #[test]
     fn request_policy_isolates_admin_enforces_api_key_limits_and_rejects_malformed_http() {
+        let stats = br#"[{"time":1,"name":"request_success_total","instrument":"counter","labels":{},"value":7.0,"histogram":null,"revision":1}]"#;
+        // The daemon's side of the admin statement's cursor: its first fetch reads the row, its
+        // next none.
+        let fetched = std::sync::atomic::AtomicBool::new(false);
+        let fetch = move |_table: &str, _cursor: u32, _names: &[String]| {
+            let done = fetched.swap(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(if done { b"[]".to_vec() } else { stats.to_vec() })
+        };
         let mut host = HandlerHost::new(
             registry::tree_builtins().expect("the built-in packages build"),
             None,
@@ -1190,8 +1235,9 @@ mod tests {
             HandlerContext {
                 models: vec!["qwen3-test".to_owned()],
                 capabilities: br#"{"video":{},"video_jobs":{}}"#.to_vec(),
-                stats_json: br#"[{"time":1,"name":"request_success_total","instrument":"counter","labels":{},"value":7.0,"histogram":null,"revision":1}]"#.to_vec(),
+                stats_json: stats.to_vec(),
                 events_json: br#"[{"id":1,"time":10,"kind":"step","labels":{},"fields":{},"revision":1}]"#.to_vec(),
+                fetch: Some(Arc::new(fetch)),
                 ..HandlerContext::default()
             },
         )

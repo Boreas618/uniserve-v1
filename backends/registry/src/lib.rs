@@ -21,7 +21,7 @@ use std::time::Duration;
 pub use build::{built_kernel_directories, tree_builtins};
 pub use evoserve::abi::{Argument, Level};
 pub use evoserve_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
-pub use instance::{Budget, Entry, Instance, Module, Origin, PROBE, Span, take_crossings};
+pub use instance::{Budget, Entry, Instance, Module, Origin, PROBE, Span, rearm_budget, take_crossings};
 pub use mount_table::{Lease, MountTable};
 pub use objects::{
     InterfaceBackend, Koid, NativeObject, ObjectEntry, Objects, OperatorBackend, RegisteredObject,

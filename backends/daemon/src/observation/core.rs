@@ -241,6 +241,25 @@ impl Core {
         read(&table)
     }
 
+    /// The series of the metrics `names` selects (every metric when `None`) in the `stats` table
+    /// now, each by its name, label set and revision.
+    pub(super) fn stats_series(&self, names: Option<&[String]>) -> Vec<(String, Labels, u64)> {
+        let table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        table.series(names)
+    }
+
+    /// Ages one series of the `stats` table to now and visits its rows, under one hold of the
+    /// table's lock: a series reads at one instant, as one timeline without overlap.
+    pub(super) fn read_series(
+        &self,
+        series: (&str, &Labels, u64),
+        visit: impl FnMut(Instrument, &stats::Bucket),
+    ) {
+        let now = nanos(self.now());
+        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        table.read_series(series, now, visit);
+    }
+
     /// Ages the `events` table to now and reads it.
     pub(super) fn read_events<T>(&self, read: impl FnOnce(&events::Table) -> T) -> T {
         let now = self.now();

@@ -797,6 +797,14 @@ pub(crate) struct MainProcess {
     /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
     /// host), lazily instantiated over `evoserve-builtins` and the deployment's module.
     handlers: Arc<HandlerPool>,
+    /// The handlers waiting for the rows they fetched (`wire::Fetch`), by the id of the command
+    /// whose response was their fetch, each with the front the response comes from: a
+    /// `FetchResponse` naming that id resumes the handler, and the front's close fails it.
+    #[expect(
+        clippy::type_complexity,
+        reason = "each waiting handler's front and the channel its rows arrive on, by command id"
+    )]
+    fetches: Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<wire::FetchResponse>)>>>,
     /// Engine-hosted wasm `Controller` runtime, lazily opened over
     /// `evoserve-builtins` and the deployment's module when `TuneControllers` arrives.
     controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
@@ -926,6 +934,7 @@ impl MainProcess {
             rooms: BTreeMap::new(),
             next_room: 1,
             handlers: Arc::new(HandlerPool::new()),
+            fetches: Arc::default(),
             controller: Arc::new(std::sync::Mutex::new(None)),
             router: Arc::new(std::sync::Mutex::new(router::Router::default())),
             kept_program: None,
@@ -974,7 +983,7 @@ impl MainProcess {
     /// the engine-hosted wasm `Handler` (`evoserve-builtins` + optional deployment module), lowers
     /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,
     /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
-    fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
+    fn handle_bytes(&mut self, front: usize, mut req: wire::HandleBytes) {
         let handlers = Arc::clone(&self.handlers);
         let router_slot = Arc::clone(&self.router);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
@@ -991,6 +1000,71 @@ impl MainProcess {
 
         let is_observability =
             req.is_admin || !req.stats_json.is_empty() || !req.events_json.is_empty();
+        // The id the command's response names: the `HandleBytes`' own until its handler fetches,
+        // then that of the `FetchResponse` that answered the handler's last fetch.
+        let reply_to = Arc::new(AtomicU64::new(req.id));
+        // An admin request's handler reads `stats` from the daemon a message of rows at a time:
+        // each fetch reports a `Fetch` as the response to the command `reply_to` names, waits on
+        // the handler's thread for the `FetchResponse` that answers it, and makes that response
+        // the command the handler's next response answers.
+        #[expect(
+            clippy::type_complexity,
+            reason = "the callable `HandlerContext::fetch_stats` holds"
+        )]
+        let fetch_stats: Option<
+            Arc<dyn Fn(u32, &[String]) -> std::result::Result<Vec<u8>, String> + Send + Sync>,
+        > = if !req.is_admin {
+            None
+        } else if agreed.0 >= proto::FETCH {
+            let fetches = Arc::clone(&self.fetches);
+            let control = self.completed.0.clone();
+            let reply_to = Arc::clone(&reply_to);
+            Some(Arc::new(move |cursor: u32, names: &[String]| {
+                let asked = reply_to.load(Ordering::Acquire);
+                let (answer, answered) = crossbeam_channel::bounded(1);
+                // Registered before the fetch is sent, so a response that arrives at once finds
+                // it.
+                service::lock(&fetches).insert(asked, (front, answer));
+                let fetch = wire::Fetch {
+                    cursor,
+                    names: names.to_vec(),
+                };
+                let sent = control.send(Completed::Operated {
+                    front,
+                    id: asked,
+                    result: Ok(Some(wire::operated::Reports::Fetch(fetch))),
+                });
+                if sent.is_err() {
+                    service::lock(&fetches).remove(&asked);
+                    return Err("the engine's control thread ended".to_owned());
+                }
+                let response = answered.recv().map_err(|_| {
+                    "the daemon's link closed before it answered the fetch".to_owned()
+                })?;
+                reply_to.store(response.id, Ordering::Release);
+                if response.error.is_empty() {
+                    Ok(response.rows)
+                } else {
+                    Err(response.error)
+                }
+            }))
+        } else {
+            // A daemon of an earlier interface hands the table whole within the request: each
+            // cursor's first fetch reads the rows of its metrics, and its next none.
+            let table = std::mem::take(&mut req.stats_json);
+            let read = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            Some(Arc::new(move |cursor: u32, names: &[String]| {
+                if !service::lock(&read).insert(cursor) || table.is_empty() {
+                    return Ok(b"[]".to_vec());
+                }
+                Ok(if names.is_empty() {
+                    table.clone()
+                } else {
+                    handlers::filter_stats_json(&table, names)
+                })
+            }))
+        };
+        let job_reply_to = Arc::clone(&reply_to);
         let job: Job = Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
                 let context = handlers::HandlerContext {
@@ -998,6 +1072,7 @@ impl MainProcess {
                     capabilities: req.capabilities,
                     stats_json: req.stats_json,
                     events_json: req.events_json,
+                    fetch_stats,
                     generation_config: chat.generation_config().to_vec(),
                 };
                 let policy = handlers::RequestPolicy {
@@ -1253,7 +1328,7 @@ impl MainProcess {
             })();
             Completed::Operated {
                 front,
-                id: req.id,
+                id: job_reply_to.load(Ordering::Acquire),
                 result,
             }
         });
@@ -1267,6 +1342,22 @@ impl MainProcess {
             }
         } else {
             self.work_pooled(job);
+        }
+    }
+
+    /// `FetchResponse`: resumes the handler that waits for the rows it fetched.
+    fn fetch_response(&mut self, front: usize, response: wire::FetchResponse) {
+        let waiting = service::lock(&self.fetches).remove(&response.correlation_id);
+        match waiting {
+            Some((_, answer)) => {
+                let _ = answer.send(response);
+            }
+            None => tracing::warn!(
+                front,
+                id = response.id,
+                correlation_id = response.correlation_id,
+                "a fetch's response that no handler waits for"
+            ),
         }
     }
 
@@ -1654,6 +1745,8 @@ impl MainProcess {
                 {
                     connection.shutdown();
                 }
+                // A handler waiting for rows from this front fails its fetch: none will come.
+                service::lock(&self.fetches).retain(|_, (from, _)| *from != front);
                 self.end_when_unserved();
             }
             Input::Command(Some(command)) => self.command(*command),
@@ -3076,6 +3169,13 @@ impl MainProcess {
                 events_len = req.events_json.len(),
                 "an engine command (Notify)"
             ),
+            Kind::FetchResponse(response) => tracing::debug!(
+                front,
+                id = response.id,
+                correlation_id = response.correlation_id,
+                rows_len = response.rows.len(),
+                "an engine command (FetchResponse)"
+            ),
             _ => tracing::info!(front, command = ?kind, "an engine command"),
         }
         match kind {
@@ -3133,6 +3233,7 @@ impl MainProcess {
                 self.on_ranks(front, unload.id, Ok(operation));
             }
             Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
+            Kind::FetchResponse(response) => self.fetch_response(front, response),
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::FormatEvents(format) => self.format_events(front, format),
             Kind::Route(route) => self.route(front, route),

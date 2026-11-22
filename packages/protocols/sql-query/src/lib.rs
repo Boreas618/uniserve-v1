@@ -6,17 +6,18 @@
 pub mod engine;
 pub mod parser;
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
 use evoserve::handler::{Handler, Output, http};
 use evoserve::request::{Action, Request};
+use serde_json::{Map, Value, json};
 
 pub use engine::{
-    EventRow, HistogramBucket, HistogramValue, Snapshot, StatRow, execute, execute_at,
-    execute_statement,
+    EventRow, HistogramBucket, HistogramValue, Snapshot, StatRow, TableProvider, execute,
+    execute_at, execute_statement,
 };
-use parser::{BinaryOp, Expr, SelectItem, SelectStmt, Statement};
+use parser::{Expr, SelectItem, SelectStmt, Statement};
 
 /// The `/admin/query` SQL handler.
 pub struct SqlQuery;
@@ -222,13 +223,13 @@ fn notify_failed(error: &str) -> evoserve::handler::Response {
 }
 
 impl SqlQuery {
-    /// Executes `/admin/query` against `snapshot` and formats its JSON response.
-    pub fn handle_http(&self, req: &http::Request, snapshot: &Snapshot) -> http::Response {
+    /// Executes `/admin/query` over `tables` and formats its JSON response.
+    pub fn handle_http(&self, req: &http::Request, tables: &dyn TableProvider) -> http::Response {
         let sql = match extract_sql(req) {
             Ok(sql) => sql,
             Err(resp) => return resp,
         };
-        let rows = match execute(&sql, snapshot) {
+        let rows = match execute(&sql, tables) {
             Ok(rows) => rows,
             Err(error) => return error_response(400, "sql_error", error),
         };
@@ -236,11 +237,72 @@ impl SqlQuery {
     }
 }
 
-/// Which observation tables and pushed-down filter literals a parsed SQL statement needs.
+/// The observation store as the base lends it to the request's handler: `stats` read through a
+/// cursor of its own for each scan, a message of rows at a time (`evoserve::base::fetch_stats`),
+/// and `events` as the rows the request carries (`evoserve::base::observation_events`).
+#[derive(Default)]
+struct Observation {
+    /// The number the next scan of `stats` gives its cursor.
+    next_cursor: Cell<u32>,
+    /// Why the store's rows could not be read, once a read failed: the statement then fails as
+    /// the server's error, not the statement's.
+    failure: RefCell<Option<String>>,
+}
+
+impl Observation {
+    /// Records `error` as the read's failure and returns it.
+    fn failed(&self, error: String) -> String {
+        *self.failure.borrow_mut() = Some(error.clone());
+        error
+    }
+}
+
+impl TableProvider for Observation {
+    fn scan(
+        &self,
+        table: &str,
+        filter: &[String],
+        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match table.to_ascii_lowercase().as_str() {
+            "stats" => {
+                let cursor = self.next_cursor.get();
+                self.next_cursor.set(cursor.wrapping_add(1));
+                loop {
+                    let rows = evoserve::base::fetch_stats(cursor, filter)
+                        .map_err(|err| self.failed(format!("failed to read stats: {err}")))?;
+                    let rows = serde_json::from_slice::<Vec<StatRow>>(&rows)
+                        .map_err(|err| self.failed(format!("failed to decode stats: {err}")))?;
+                    // A cursor that read every row answers none.
+                    if rows.is_empty() {
+                        return Ok(());
+                    }
+                    for row in rows {
+                        visit(row.columns())?;
+                    }
+                }
+            }
+            "events" => {
+                let rows = evoserve::base::observation_events(filter, 0, 65_536)
+                    .map_err(|err| self.failed(format!("failed to read events snapshot: {err}")))?;
+                let rows = serde_json::from_slice::<Vec<EventRow>>(&rows).map_err(|err| {
+                    self.failed(format!("failed to decode events snapshot: {err}"))
+                })?;
+                rows.into_iter().try_for_each(|row| visit(row.columns()))
+            }
+            other => Err(format!(
+                "unknown table `{other}` (expected `stats` or `events`)"
+            )),
+        }
+    }
+}
+
+/// Which observation tables a parsed SQL statement reads, and the event kinds its reads of
+/// `events` admit (`None` when some read admits every kind): what a subscription checks of its
+/// statement and pushes down to the events it is notified of ([`subscribe`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TableDemand {
     stats: bool,
-    stats_names: Option<BTreeSet<String>>,
     events: bool,
     event_kinds: Option<BTreeSet<String>>,
 }
@@ -249,7 +311,6 @@ impl Default for TableDemand {
     fn default() -> Self {
         Self {
             stats: false,
-            stats_names: Some(BTreeSet::new()),
             events: false,
             event_kinds: Some(BTreeSet::new()),
         }
@@ -267,20 +328,10 @@ impl TableDemand {
 
     fn visit_select(&mut self, select: &SelectStmt) {
         match select.from.as_deref().map(str::to_ascii_lowercase).as_deref() {
-            Some("stats") => {
-                self.stats = true;
-                match extract_column_literals(select.filter.as_ref(), "name") {
-                    Some(names) => {
-                        if let Some(acc) = &mut self.stats_names {
-                            acc.extend(names);
-                        }
-                    }
-                    None => self.stats_names = None,
-                }
-            }
+            Some("stats") => self.stats = true,
             Some("events") => {
                 self.events = true;
-                match extract_column_literals(select.filter.as_ref(), "kind") {
+                match engine::extract_column_literals(select.filter.as_ref(), "kind") {
                     Some(kinds) => {
                         if let Some(acc) = &mut self.event_kinds {
                             acc.extend(kinds);
@@ -337,92 +388,6 @@ impl TableDemand {
     }
 }
 
-fn is_ident(expr: &Expr, name: &str) -> bool {
-    matches!(expr, Expr::Ident(ident) if ident.eq_ignore_ascii_case(name))
-}
-
-/// Extracts a sound finite superset of string literal values that `column` must equal for `filter`
-/// to hold, or `None` when the predicate does not constrain `column` to string literals.
-fn extract_column_literals(filter: Option<&Expr>, column: &str) -> Option<BTreeSet<String>> {
-    let expr = filter?;
-    match expr {
-        Expr::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => extract_column_literals(Some(left), column)
-            .or_else(|| extract_column_literals(Some(right), column)),
-        Expr::Binary {
-            left,
-            op: BinaryOp::Or,
-            right,
-        } => {
-            let mut lhs = extract_column_literals(Some(left), column)?;
-            let rhs = extract_column_literals(Some(right), column)?;
-            lhs.extend(rhs);
-            Some(lhs)
-        }
-        Expr::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } => {
-            if is_ident(left, column)
-                && let Expr::String(lit) = right.as_ref()
-            {
-                return Some(BTreeSet::from([lit.clone()]));
-            }
-            if is_ident(right, column)
-                && let Expr::String(lit) = left.as_ref()
-            {
-                return Some(BTreeSet::from([lit.clone()]));
-            }
-            None
-        }
-        Expr::InList {
-            expr,
-            list,
-            negated: false,
-        } if is_ident(expr, column) && !list.is_empty() => {
-            let mut out = BTreeSet::new();
-            for item in list {
-                let Expr::String(lit) = item else {
-                    return None;
-                };
-                out.insert(lit.clone());
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-fn load_snapshot_for(stmt: &Statement) -> Result<Snapshot, String> {
-    let demand = TableDemand::for_statement(stmt);
-    let stats = if demand.stats {
-        let names: Vec<String> = demand
-            .stats_names
-            .map(|set| set.into_iter().collect())
-            .unwrap_or_default();
-        let bytes = evoserve::base::observation_stats(&names)
-            .map_err(|err| format!("failed to read stats snapshot: {err}"))?;
-        serde_json::from_slice::<Vec<StatRow>>(&bytes)
-            .map_err(|err| format!("failed to decode stats snapshot: {err}"))?
-    } else {
-        Vec::new()
-    };
-    let events = if demand.events {
-        let kinds: Vec<String> = demand
-            .event_kinds
-            .map(|set| set.into_iter().collect())
-            .unwrap_or_default();
-        load_events(&kinds)?
-    } else {
-        Vec::new()
-    };
-    Ok(Snapshot { stats, events })
-}
-
 /// The `events` rows of the kinds `kinds` (every kind when empty) the base hands the handler:
 /// the rows a request may read, or the batch a subscription responds to.
 fn load_events(kinds: &[String]) -> Result<Vec<EventRow>, String> {
@@ -447,13 +412,16 @@ impl Handler for SqlQuery {
             Err(resp) => resp,
             Ok(sql) => match parser::parse(&sql) {
                 Err(error) => error_response(400, "sql_error", error),
-                Ok(stmt) => match load_snapshot_for(&stmt) {
-                    Err(error) => error_response(500, "snapshot_error", error),
-                    Ok(snapshot) => match execute_statement(&stmt, &snapshot) {
+                Ok(stmt) => {
+                    let observation = Observation::default();
+                    match execute_statement(&stmt, &observation) {
                         Ok(rows) => rows_response(rows),
-                        Err(error) => error_response(400, "sql_error", error),
-                    },
-                },
+                        Err(error) => match observation.failure.into_inner() {
+                            Some(failure) => error_response(500, "snapshot_error", failure),
+                            None => error_response(400, "sql_error", error),
+                        },
+                    }
+                }
             },
         };
         Ok(Some((consumed, Request::reply(response.to_http1_bytes()))))
@@ -950,51 +918,113 @@ mod tests {
         );
     }
 
+    /// The snapshot's tables as a provider that leaves out every row outside a scan's filter,
+    /// as the daemon's cursors over `stats` do.
+    struct Narrowed(Snapshot);
+
+    impl TableProvider for Narrowed {
+        fn scan(
+            &self,
+            table: &str,
+            filter: &[String],
+            visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let column = if table == "events" { "kind" } else { "name" };
+            self.0.scan(table, &[], &mut |row| {
+                let kept = filter.is_empty()
+                    || row[column]
+                        .as_str()
+                        .is_some_and(|value| filter.iter().any(|wanted| wanted == value));
+                if kept { visit(row) } else { Ok(()) }
+            })
+        }
+    }
+
+    /// A statement's rows are the same whether its provider narrows each scan to the names or
+    /// kinds the scan's filter lists or reads every row: the filter a scan is handed holds every
+    /// value the statement's rows may take.
     #[test]
-    fn table_demand_pushes_down_table_and_literal_filters_soundly() {
-        let demand = |sql: &str| TableDemand::for_statement(&parser::parse(sql).unwrap());
-
-        let show = demand("SHOW TABLES");
-        assert!(!show.stats && !show.events);
-
-        let clock = demand("SELECT CAST(now() AS BIGINT) AS now");
-        assert!(!clock.stats && !clock.events);
-
-        let gauge = demand(
-            "SELECT labels, value FROM stats \
-             WHERE name = 'evoserve_requests_admitted_total' \
-             AND time = (SELECT MAX(time) FROM stats WHERE name = 'evoserve_requests_admitted_total')",
-        );
-        assert!(gauge.stats && !gauge.events);
-        assert_eq!(
-            gauge.stats_names,
-            Some(BTreeSet::from(["evoserve_requests_admitted_total".to_owned()]))
-        );
-
-        let ev = demand(
-            "SELECT kind FROM events WHERE kind IN ('request', 'process') AND revision > 0",
-        );
-        assert!(!ev.stats && ev.events);
-        assert_eq!(
-            ev.event_kinds,
-            Some(BTreeSet::from(["process".to_owned(), "request".to_owned()]))
-        );
-
-        // Unconstrained OR must fall back to loading all stats rows.
-        let wide = demand("SELECT value FROM stats WHERE name = 'a' OR value > 1");
-        assert!(wide.stats && wide.stats_names.is_none());
-
-        // Subquery appearing before the outer `name` equality still pushes down cleanly.
-        let subquery_first = demand(
+    fn a_scan_s_filter_never_narrows_a_statement_s_rows() {
+        let mut snapshot = sample_snapshot();
+        snapshot.events.push(EventRow {
+            id: 3,
+            time: 3_000_000_000,
+            kind: "process".to_owned(),
+            labels: BTreeMap::new(),
+            fields: BTreeMap::new(),
+            revision: 2,
+        });
+        let narrowed = Narrowed(snapshot.clone());
+        for sql in [
+            "SELECT CAST(now() AS BIGINT) AS now",
+            "SELECT name, value FROM stats \
+             WHERE name = 'evoserve_requests_total' \
+             AND time = (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_total')",
+            "SELECT kind, id FROM events WHERE kind IN ('request', 'process') AND revision > 0",
+            "SELECT name, value FROM stats WHERE name = 'evoserve_requests_total' OR value < 1",
             "SELECT value FROM stats \
-             WHERE time = (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_held') \
-             AND name = 'evoserve_requests_held'",
-        );
-        assert!(subquery_first.stats && !subquery_first.events);
-        assert_eq!(
-            subquery_first.stats_names,
-            Some(BTreeSet::from(["evoserve_requests_held".to_owned()]))
-        );
+             WHERE time = (SELECT max(time) FROM stats WHERE name = 'evoserve_kv_cache_usage_ratio') \
+             AND name = 'evoserve_kv_cache_usage_ratio'",
+            "SELECT name, count(*) AS n FROM stats GROUP BY name ORDER BY name",
+            "SELECT count(*) AS n FROM events WHERE kind = 'log' OR revision = 1",
+        ] {
+            let now = 1_795_588_000_000_000_000;
+            assert_eq!(
+                execute_at(sql, &narrowed, now).unwrap(),
+                execute_at(sql, &snapshot, now).unwrap(),
+                "{sql}"
+            );
+        }
+    }
+
+    /// A grouped statement over a table read in many scans' worth of rows answers what it answers
+    /// over the rows at once: each group's aggregates fold its rows as they are read.
+    #[test]
+    fn aggregates_fold_every_row_of_a_scan() {
+        let stats: Vec<StatRow> = (0..10_000i64)
+            .map(|i| StatRow {
+                time: i * 1_000_000_000,
+                name: if i % 3 == 0 { "a" } else { "b" }.to_owned(),
+                labels: BTreeMap::from([("expert".to_owned(), (i % 7).to_string())]),
+                value: i as f64,
+                histogram: None,
+                revision: 1,
+            })
+            .collect();
+        let snapshot = Snapshot {
+            stats,
+            events: Vec::new(),
+        };
+        let rows = execute(
+            "SELECT name, count(*) AS n, sum(value) AS total, min(value) AS low, \
+             max(value) AS high, avg(value) AS mean, sum(value) / count(*) AS ratio \
+             FROM stats GROUP BY name ORDER BY name",
+            &snapshot,
+        )
+        .unwrap();
+        let expect = |name: &str, values: Vec<f64>| {
+            let total: f64 = values.iter().sum();
+            let n = values.len() as f64;
+            json!({
+                "name": name,
+                "n": values.len(),
+                "total": total,
+                "low": values[0],
+                "high": values[values.len() - 1],
+                "mean": total / n,
+                "ratio": total / n,
+            })
+        };
+        let a: Vec<f64> = (0..10_000).filter(|i| i % 3 == 0).map(f64::from).collect();
+        let b: Vec<f64> = (0..10_000).filter(|i| i % 3 != 0).map(f64::from).collect();
+        assert_eq!(rows, vec![expect("a", a), expect("b", b)]);
+
+        let none = execute(
+            "SELECT count(*) AS n, sum(value) AS total FROM stats WHERE name = 'c'",
+            &snapshot,
+        )
+        .unwrap();
+        assert_eq!(none, vec![json!({"n": 0, "total": null})]);
     }
 
     #[test]

@@ -558,6 +558,60 @@ impl Table {
         points
     }
 
+    /// The series of the metrics `names` selects (every metric when `None`), each by its name,
+    /// label set and revision.
+    pub(crate) fn series(&self, names: Option<&[String]>) -> Vec<(String, Labels, u64)> {
+        let mut series = Vec::new();
+        let mut each = |name: &str, metric: &Metric| {
+            for (labels, revisions) in &metric.series {
+                for &revision in revisions.keys() {
+                    series.push((name.to_owned(), labels.clone(), revision));
+                }
+            }
+        };
+        match names {
+            Some(names) => {
+                for name in names {
+                    if let Some(metric) = self.metrics.get(name.as_str()) {
+                        each(name, metric);
+                    }
+                }
+            }
+            None => {
+                for (name, metric) in &self.metrics {
+                    each(name, metric);
+                }
+            }
+        }
+        series
+    }
+
+    /// Ages the series of `name`, `labels` and `revision` to time `now` and visits its rows in
+    /// time order, each with the metric's instrument; visits nothing once the series is gone.
+    pub(crate) fn read_series(
+        &mut self,
+        (name, labels, revision): (&str, &Labels, u64),
+        now: i64,
+        mut visit: impl FnMut(Instrument, &Bucket),
+    ) {
+        let limits = &self.limits;
+        let Some(metric) = self.metrics.get_mut(name) else {
+            return;
+        };
+        let instrument = metric.instrument;
+        let Some(data) = metric
+            .series
+            .get_mut(labels)
+            .and_then(|revisions| revisions.get_mut(&revision))
+        else {
+            return;
+        };
+        data.prune(now, instrument, limits);
+        for bucket in data.rows(now, limits) {
+            visit(instrument, bucket);
+        }
+    }
+
     /// The instrument of a metric name, if it has been written.
     pub(crate) fn instrument(&self, name: &str) -> Option<Instrument> {
         self.metrics.get(name).map(|metric| metric.instrument)
