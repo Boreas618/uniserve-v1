@@ -31,7 +31,7 @@ Every package is named `e3-updates` and states the same options; their `[depende
 | `cuda_graph_config` | `prefill_token_sizes = [1024]`, `decode_batch_sizes = [1, 2, 4, 8, 16, 32, 64]` |
 | `kv_cache_config.host_gib` | 16 (bounds the host tier's host memory) |
 | `update_config.trial` | `"60s"`, longer than any hold below, so that no trial commits by itself |
-| `compile_config.peak_memory` | `{ triton = "8GiB", cute_dsl = "10GiB", cuda = "8GiB" }`: the default's CUDA bound of 4 GiB kills the compile job of one of Qwen3.6's CUDA modules on a cold compile cache (it peaked at 4,301,717,504 bytes on `rank-2`), so a start that compiles it fails; the bound reserves host memory for a compile job and changes nothing the job produces |
+| `compile_config.peak_memory` | `{ triton = "8GiB", cute_dsl = "10GiB", cuda = "8GiB" }`: the default's CUDA bound of 4 GiB kills the compile job of one of Qwen3.6's CUDA modules on a cold compile cache (it peaked at 4,301,717,504 bytes on `rank-2`), so a start that compiles it fails. The bound is raised only because of that open defect (the limit counts the job reaper's inherited resident memory, under repair together with a measurement of the build's real peak); it reserves host memory for a compile job and changes nothing the job produces |
 | `admin_config.port` | 18797 |
 | everything else | the defaults (prefix caching on, `mem_fraction_static = 0.7`) |
 
@@ -74,7 +74,7 @@ For a window `[a, b]`:
 
 Each metric is reported per kind and per side (switch, rollback) over the point's 20 cycles as median, p90 (linear interpolation between order statistics) and max, beside the same statistics of the references, and with the steady-state distribution of the run's gaps outside every cycle's span (from 1 s before its first command to 1 s after its end): p50, p99 and max of consecutive client arrival gaps and of engine launch gaps. The downtime of an update is its client gap and its engine gap; a gap no longer than its reference is indistinguishable from steady serving at this load.
 
-The engine's spans live in per-thread rings that keep their last 65,536 records, so `cycle.py` reads the spans of each window from `/admin/query` right after the window ends and those of the reference window before its first command; it prints them in its result line, which the harness keeps in `timeline.json`.
+The engine's spans live in per-thread rings that keep their last 65,536 records, so `cycle.py` reads them from `/admin/query` right after each window ends, never before a switch: once the switch ended, the spans from the reference window to the switch's end; once the rollback ended, the rollback's. Every read is bounded to 20 s and recorded with its duration and outcome; a window whose spans the store did not return has no engine gap, which the report counts. It prints them in its result line, which the harness keeps in `timeline.json`.
 
 ## 6. Control runs
 
@@ -96,7 +96,7 @@ Over every request of the point's measured load (warm-up excluded):
 A point is valid only if all hold; an invalid point's evidence moves to `artifacts/ownership/e3/superseded/<point>-<UTC>-<reason>/` and never enters a table.
 
 1. The harness completed the load and every change ran (each `cycle.py` exited 0 with its result line).
-2. Every window has the spans it is measured from: launch spans on both sides of the window and of its reference window.
+2. Every window has token arrivals on both sides of it and of its reference window. A window whose launch spans the store did not return (amendment 1) has no engine gap; the report states how many windows have one.
 3. During a formal point the measure lock was held, the GPU ran only the point's server, and no other benchmark server or harness ran on the host (`host-start.txt`, `host-end.txt`).
 4. After the point no process of it is left and its GPU holds no process.
 
@@ -122,3 +122,9 @@ What each published number measured (read from the papers):
 - **Bento, about 15 ms** (Miller et al., FAST 2021, §5.4 and Figure 5): an online upgrade of a kernel file system from Bento-fs to Bento-prov (provenance tracking), under one thread repeatedly creating and deleting files and, separately, ten threads writing and syncing 64 KB to random files, in a directory of 400,000 files, on two Xeon Gold 6138 sockets; the upgrade issued at 0.5 s of a 1 s run. Operation latencies converted into throughput per 5 ms interval show "the upgrade took around 15ms, during which time the file system was unavailable and a single operation per thread was blocked". The upgrade quiesces the file system (a write lock that waits for operations in progress) and transfers its state. One run per test is shown.
 
 The client gap is the counterpart of Bento's unavailability seen by the application; the engine gap is the counterpart of Theseus's system pause. As in Theseus, preparing the new implementation (building the module, compiling and capturing kernels, comparing the changed functions) happens beside serving and is outside both gaps; it is reported as the cycle's command latency. Unlike either, a step of this load is itself tens of milliseconds, so no gap can be resolved below the time between two deliveries: the reference windows state that floor.
+
+## 12. Amendments
+
+Each amendment is recorded before the runs it governs; where one conflicts with an earlier section, the amendment holds.
+
+1. Readiness and the store's subscription (2026-11-30, before any cycle was measured). The first slice that served (`scheduler-slice`, `rank-2` GPU 0) completed 3,136 requests, every one whole, but measured no cycle: the deployment's `/admin/query` stopped responding about 27 s into the load, while the harness, given the admin socket by the readiness record, polled the `events` table once a second, and every later admin query, a `stats`-only one included, waited until the deployment ended (five engine `HandleBytes` calls of the admin socket were still unanswered at its end, 25 minutes later). Each such poll gathers every event and every span the engine's rings hold, because the daemon recognizes only `kind = 'log'` and `kind = 'revision'` as a kind condition, not the harness's `kind IN (...)`, and the response is one message, so the harness reopens the subscription every second. The cause of the hang is not yet established; it is reported as a finding with its evidence (`artifacts/ownership/e3/superseded/scheduler-slice-20261130T0937Z-admin-query-hang/`). From this amendment on, the servers are ready by `ready_path = "/health"` instead of a readiness record, so the harness opens no subscription, and `cycle.py` reads the store with `GET` statements whose kind condition the daemon recognizes, reading the span rings only for the span statements of section 5 (three per cycle). The update phases' times still come from the store's `update` events, which `cycle.py` reads.

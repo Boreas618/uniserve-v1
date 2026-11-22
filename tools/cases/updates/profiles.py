@@ -52,7 +52,11 @@ def server(name: str, package: str) -> list[str]:
         f"[servers.{name}]",
         'host = "127.0.0.1"',
         f"port = {PORT}",
-        "ready_fd = true",
+        # Ready once the client API serves. With `ready_fd` the harness
+        # would subscribe to the store's events and poll them once a
+        # second, which reads every span ring each time (protocol.md,
+        # section 3); cycle.py reads the store itself.
+        'ready_path = "/health"',
         f"command = {toml([EVOSERVE, 'serve', f'{WORK}/packages/{package}'])}",
         "",
         f"[servers.{name}.environment]",
