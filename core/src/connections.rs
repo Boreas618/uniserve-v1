@@ -4512,6 +4512,10 @@ impl Connections {
             Self::spec_stutter_fault(*old(self), *final(self))
                 || Self::spec_close_conn(*old(self), *final(self), connection),
     {
+        // The closed ranges change only through `range_insert`, whose contract carries their
+        // well-formedness. Unfolded, its gap conjunct (triggered by `r[i]`, mentioning
+        // `r[i + 1]`) is a matching loop along the ranges.
+        hide(ranges_wf);
         if self.execing {
             self.fault(ConnectionFault::ExecInProgress);
             return;
@@ -4746,6 +4750,10 @@ impl Connections {
             final(self).refused == old(self).refused,
             Self::spec_resumed_writes(*old(self), *final(self), first),
     {
+        // The closed ranges are untouched, so their well-formedness carries through the loop as
+        // one fact of `inv`. Unfolded, its gap conjunct (triggered by `r[i]`, mentioning
+        // `r[i + 1]`) is a matching loop along the ranges in every iteration's query.
+        hide(ranges_wf);
         let ghost pre_out_len = old(self).outputs.view().len();
         let ghost first_val = first;
         self.outputs.push_back(first);
