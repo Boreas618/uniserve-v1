@@ -401,9 +401,16 @@ pub(crate) async fn exec(
         let control = match replica.client.as_ref() {
             Some(client) => match client.take_control() {
                 Some(control) if control.passes_on() => {
-                    let control = control
-                        .hand_over()
-                        .context("handing over an engine's control connection")?;
+                    // A connection that can pass on hands over; were it to fail, the controls
+                    // taken so far are given back before the exec gives up.
+                    let control = match control.hand_over() {
+                        Ok(control) => control,
+                        Err(error) => {
+                            give_back_controls(&mut descriptors, &replicas, controlled);
+                            return Err(anyhow::Error::new(error)
+                                .context("handing over an engine's control connection"));
+                        }
+                    };
                     controlled.push((index, Arc::clone(client)));
                     let at = descriptors.push(control.descriptor);
                     Some((at, control.unix, control.received))

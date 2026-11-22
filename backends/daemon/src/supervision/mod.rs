@@ -329,9 +329,8 @@ pub struct Daemon {
     passed: Option<(Option<service::Updater>, Stop)>,
 }
 
-/// How a service thread ended: stopped (`None`), or stopped for an exec with what it passes on;
-/// and the stop it read.
-type Served = (anyhow::Result<Option<service::Passed>>, Stop);
+/// How a service thread ended ([`service::Ended`]), and the stop it read.
+type Served = (anyhow::Result<service::Ended>, Stop);
 
 /// The ends of the leader's service: the service's own ([`service::Updater`]) and the
 /// updater's ([`processes::ProcessLink`]), with the token channel that wakes the updater's thread
@@ -651,7 +650,9 @@ impl Daemon {
     ///
     /// # Errors
     ///
-    /// Fails when the service ended or failed before it passed on.
+    /// Fails when the service ended or failed before it passed on, and when its handoff failed
+    /// with nothing passed on: the service then goes on serving every process and connection it
+    /// held, in a thread of its own again, and the error says why it did not pass on.
     pub(crate) fn hand_over(&mut self) -> anyhow::Result<(ServiceHandoff, Vec<OwnedFd>)> {
         self.handoff.store(true, Ordering::Release);
         self.wake.wake();
@@ -659,12 +660,30 @@ impl Daemon {
             .thread
             .take()
             .context("the daemon's service is not running")?;
-        let (served, stop) = thread
+        let (served, mut stop) = thread
             .join()
             .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))?;
-        let passed = served?.context("the daemon's service stopped before it passed on")?;
-        self.passed = Some((passed.updater, stop));
-        Ok((passed.handoff, passed.descriptors))
+        match served? {
+            service::Ended::Passed(passed) => {
+                self.passed = Some((passed.updater, stop));
+                Ok((passed.handoff, passed.descriptors))
+            }
+            service::Ended::Stopped => {
+                anyhow::bail!("the daemon's service stopped before it passed on")
+            }
+            service::Ended::Refused(service::Refused { error, serving }) => {
+                stop.handoff.store(false, Ordering::Release);
+                let thread = std::thread::Builder::new()
+                    .name("daemon".into())
+                    .spawn(move || {
+                        let served = serving(&mut stop);
+                        (served, stop)
+                    })
+                    .context("starting the daemon's service again after its handoff failed")?;
+                self.thread = Some(thread);
+                Err(error.context("the daemon's service did not pass on and goes on serving"))
+            }
+        }
     }
 
     /// Goes on with the service this daemon handed over ([`Daemon::hand_over`]) when the exec it
@@ -1022,12 +1041,70 @@ mod tests {
         }
     }
 
+    /// The variable that marks the process [`a_service_whose_handoff_fails_goes_on_serving`]
+    /// runs its case in.
+    const OWN_PROCESS: &str = "EVOSERVE_TEST_HANDOFF_WITHOUT_DESCRIPTORS";
+
+    /// A service whose handoff fails before it passed anything on (here: no descriptor of its
+    /// processes can be made) goes on serving in this image: the handoff fails, and the service
+    /// answers its connection, holds its reservation and ends it with the group's stop. The case
+    /// lowers the process's descriptor limit, so it runs in a process of its own.
+    #[test]
+    fn a_service_whose_handoff_fails_goes_on_serving() {
+        if std::env::var_os(OWN_PROCESS).is_some() {
+            resumed_service(false, Resumption::Refused);
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervision::tests::a_service_whose_handoff_fails_goes_on_serving",
+                "--test-threads=1",
+            ])
+            .env(OWN_PROCESS, "1")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the case failed in its own process: {status}"
+        );
+    }
+
     /// Which image goes on with a service handed over for an exec.
     enum Resumption {
         /// The next image, which the exec replaced this one with.
         NextImage,
         /// This image, whose exec did not happen.
         TakenBack,
+        /// This image, whose service never passed on: its handoff failed for want of
+        /// descriptors.
+        Refused,
+    }
+
+    /// Runs `during` with the process's limit of open descriptors at the number open now, so no
+    /// descriptor can be made meanwhile, and restores the limit after.
+    fn without_descriptors<T>(during: impl FnOnce() -> T) -> T {
+        let open = std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: reads this process's limit into `limit`.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        let lowered = libc::rlimit {
+            // The directory read above held one descriptor more than remain open.
+            rlim_cur: libc::rlim_t::try_from(open).unwrap().saturating_sub(1),
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: sets this process's soft limit, below its hard one.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+        let result = during();
+        // SAFETY: restores the limit read above.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        result
     }
 
     fn resumed_service(network: bool, resumption: Resumption) {
@@ -1083,15 +1160,21 @@ mod tests {
             panic!("the reservation got no socket: {reserved:?}");
         };
 
-        let (handoff, descriptors) = daemon.hand_over().unwrap();
+        if let Resumption::Refused = resumption {
+            let refused = without_descriptors(|| daemon.hand_over());
+            assert!(refused.is_err(), "the handoff made its descriptors");
+        }
         let mut next = match resumption {
+            Resumption::Refused => daemon,
             Resumption::NextImage => {
+                let (handoff, descriptors) = daemon.hand_over().unwrap();
                 // The daemon that passed on ends nothing and leaves its socket.
                 drop(daemon);
                 assert_eq!(socket.exists(), !network);
                 Daemon::resume("localhost".to_owned(), Some(address), handoff, descriptors).unwrap()
             }
             Resumption::TakenBack => {
+                let (handoff, descriptors) = daemon.hand_over().unwrap();
                 daemon
                     .take_back("localhost".to_owned(), handoff, descriptors)
                     .unwrap();

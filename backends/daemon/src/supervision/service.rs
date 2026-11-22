@@ -98,9 +98,31 @@ impl Local {
 
     /// Hands the supervisor's processes and the claims over: their state,
     /// and their descriptors appended to `descriptors`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a descriptor cannot be made. The supervisor then keeps every process, and the
+    /// claims are taken back from their handoff, so the service goes on serving them; a claim
+    /// whose own handoff failed is closed, which the error states.
     fn hand_over(&mut self, descriptors: &mut Vec<OwnedFd>) -> anyhow::Result<LocalHandoff> {
         let (claims, claim_descriptors) = self.claims.handoff()?;
-        let (processes, process_descriptors) = self.supervisor.hand_over()?;
+        let (processes, process_descriptors) = match self.supervisor.hand_over() {
+            Ok(handed) => handed,
+            Err(error) => {
+                // The supervisor changed nothing; the claims go on from their handoff, as the
+                // next image would take them.
+                match ClaimHolder::adopt(self.address, claims, claim_descriptors) {
+                    Ok(claims) => self.claims = claims,
+                    Err(again) => {
+                        return Err(anyhow::Error::new(error).context(format!(
+                            "handing the processes over; the claims were not taken back: \
+                             {again:#}"
+                        )));
+                    }
+                }
+                return Err(anyhow::Error::new(error).context("handing the processes over"));
+            }
+        };
         let handoff = LocalHandoff {
             claims,
             claim_descriptors: claim_descriptors.len(),
@@ -683,7 +705,7 @@ pub(crate) fn serve_leader(
     members: Vec<Membership>,
     updater: Updater,
     stop: &mut Stop,
-) -> anyhow::Result<Option<Passed>> {
+) -> anyhow::Result<Ended> {
     let mut nodes = vec![Node {
         node_rank: 0,
         host: host.to_owned(),
@@ -746,10 +768,7 @@ pub(crate) struct LeaderService {
 }
 
 /// Runs the leader's service from `service` until `stop`.
-pub(crate) fn run_leader(
-    mut service: LeaderService,
-    stop: &mut Stop,
-) -> anyhow::Result<Option<Passed>> {
+pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow::Result<Ended> {
     loop {
         // What this node supervises now, for the daemon's process table: the
         // loop turns on events, so a reader of the table sees the processes
@@ -768,11 +787,17 @@ pub(crate) fn run_leader(
         // The service hands over between two rounds at which every connection can pass on:
         // a round writes what a connection still had to write.
         if stop.handoff() && service.passes_on() {
-            return service.hand_over().map(Some);
+            return Ok(match service.hand_over()? {
+                Ok(passed) => Ended::Passed(passed),
+                Err((service, error)) => Ended::Refused(Refused {
+                    error,
+                    serving: Box::new(move |stop| run_leader(*service, stop)),
+                }),
+            });
         }
         if stop.requested() {
             service.local.supervisor.terminate_all();
-            return Ok(None);
+            return Ok(Ended::Stopped);
         }
         service.round()?;
         service.wait(stop)?;
@@ -1477,19 +1502,29 @@ impl PendingStop {
     }
 }
 
-/// Runs a member's service until the leader's connection closes or `stop`.
-/// Returns what it served when `stop` asks for an exec's handoff, and
-/// `None` once it stopped.
+/// Runs a member's service until the leader's connection closes or `stop`. Returns what it
+/// served when `stop` asks for an exec's handoff, itself when that handoff failed with nothing
+/// passed on, and `Stopped` once it stopped.
 pub(crate) fn serve_member(
     mut local: Local,
     mut leader: Connection,
     version: u32,
     stop: &mut Stop,
-) -> anyhow::Result<Option<Passed>> {
+) -> anyhow::Result<Ended> {
     loop {
-        if stop.handoff() {
+        // The service hands over between two rounds at which the leader's connection can pass
+        // on: a round writes what it still had to write.
+        if stop.handoff() && leader.passes_on() {
             let mut descriptors = Vec::new();
-            let local = local.hand_over(&mut descriptors)?;
+            let local = match local.hand_over(&mut descriptors) {
+                Ok(handed) => handed,
+                Err(error) => {
+                    return Ok(Ended::Refused(Refused {
+                        error,
+                        serving: Box::new(move |stop| serve_member(local, leader, version, stop)),
+                    }));
+                }
+            };
             let leader = leader.hand_over()?;
             let handoff = ServiceHandoff::Member {
                 local,
@@ -1498,7 +1533,7 @@ pub(crate) fn serve_member(
             };
             let mut ordered = vec![leader.descriptor];
             ordered.extend(descriptors);
-            return Ok(Some(Passed {
+            return Ok(Ended::Passed(Passed {
                 handoff,
                 descriptors: ordered,
                 updater: None,
@@ -1506,7 +1541,7 @@ pub(crate) fn serve_member(
         }
         if stop.requested() {
             local.supervisor.terminate_all();
-            return Ok(None);
+            return Ok(Ended::Stopped);
         }
         loop {
             match leader.try_recv::<ToMember>() {
@@ -1543,7 +1578,7 @@ pub(crate) fn serve_member(
                 Err(error) => {
                     tracing::info!(%error, "the leader's connection closed; ending this node's processes");
                     local.supervisor.terminate_all();
-                    return Ok(None);
+                    return Ok(Ended::Stopped);
                 }
             }
         }
@@ -1713,10 +1748,32 @@ impl LeaderService {
 
     /// The handoff of everything the service holds, with the updater's ends it held, which a
     /// failed exec gives back to it ([`super::Daemon::take_back`]).
-    fn hand_over(self) -> anyhow::Result<Passed> {
+    ///
+    /// # Errors
+    ///
+    /// Gives the service back unchanged with why (the inner `Err`) when a descriptor of its
+    /// processes or claims cannot be made: that part is handed over first, and changes nothing
+    /// when it fails. The connections hand over afterwards, which fails (the outer `Err`) only
+    /// for a connection with frames to write, which the handoff began only without
+    /// ([`Self::passes_on`]).
+    fn hand_over(mut self) -> anyhow::Result<Result<Passed, (Box<Self>, anyhow::Error)>> {
+        let mut local_descriptors = Vec::new();
+        match self.local.hand_over(&mut local_descriptors) {
+            Ok(local) => self.pass_connections(local, local_descriptors).map(Ok),
+            Err(error) => Ok(Err((Box::new(self), error))),
+        }
+    }
+
+    /// Hands every connection of the service over after its local part `local`, whose
+    /// descriptors `local_descriptors` follow the connections'.
+    fn pass_connections(
+        self,
+        local: LocalHandoff,
+        local_descriptors: Vec<OwnedFd>,
+    ) -> anyhow::Result<Passed> {
         let Self {
             host,
-            mut local,
+            local: _,
             listener,
             joins,
             members,
@@ -1766,7 +1823,8 @@ impl LeaderService {
             });
             descriptors.push(connection.descriptor);
         }
-        let local = local.hand_over(&mut descriptors)?;
+        // The claims' and processes' descriptors follow the members'.
+        descriptors.extend(local_descriptors);
         let handoff = (
             ServiceHandoff::Leader {
                 host,
@@ -1805,6 +1863,26 @@ impl LeaderService {
     }
 }
 
+/// How a service thread's serving ended.
+pub(crate) enum Ended {
+    /// It stopped, ending every process it supervised.
+    Stopped,
+    /// It stopped for an exec, passing on everything it served.
+    Passed(Passed),
+    /// Its handoff for an exec failed with nothing passed on: it is to go on serving.
+    Refused(Refused),
+}
+
+/// A service whose handoff failed before it passed anything on: why, and the service itself,
+/// which goes on serving every process and connection it held ([`Refused::serving`]).
+pub(crate) struct Refused {
+    pub(crate) error: anyhow::Error,
+    pub(crate) serving: Serving,
+}
+
+/// A service ready to go on serving until the stop it is given.
+pub(crate) type Serving = Box<dyn FnOnce(&mut Stop) -> anyhow::Result<Ended> + Send>;
+
 /// What a service thread passes on when it stops for an exec: its handoff, the descriptors it
 /// names in order, and, on the leader, the updater's ends it held, which an exec that does not
 /// happen gives back to it.
@@ -1822,7 +1900,7 @@ pub(crate) fn resume(
     descriptors: Vec<OwnedFd>,
     updater: Updater,
     stop: &mut Stop,
-) -> anyhow::Result<Option<Passed>> {
+) -> anyhow::Result<Ended> {
     let mut descriptors = descriptors.into_iter();
     let mut next = || {
         descriptors
