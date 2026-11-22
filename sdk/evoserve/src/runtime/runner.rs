@@ -149,11 +149,12 @@ fn same_shape(one: &Bucket, other: &Bucket) -> bool {
         && one.microbatches == other.microbatches
 }
 
-/// Default capability flags inferred by a runner package from its own function names.
+/// Default capability flags inferred by a runner package from its own function names: a
+/// function's name is a contract between the model and the runner package, and the base reads
+/// only the flags and the bucket's stride.
 fn function_flags(function: &str) -> u8 {
     match function {
-        "decode" => Bucket::PROGRESS,
-        "verify" => Bucket::PROGRESS | Bucket::VERIFY,
+        "decode" | "verify" => Bucket::PROGRESS,
         "expert_join" => Bucket::JOIN,
         _ => 0,
     }

@@ -289,8 +289,9 @@ pub struct Bucket {
     #[serde(default)]
     pub capacity: u32,
     /// Capability flags describing the function's execution role without naming it:
-    /// [`Self::PROGRESS`], [`Self::VERIFY`], [`Self::JOIN`], [`Self::HOST`]. `0` denotes a packed
-    /// step of staged rows (a prompt chunk).
+    /// [`Self::PROGRESS`], [`Self::JOIN`], [`Self::HOST`]. `0` denotes a packed step of staged
+    /// rows (a prompt chunk). A step that verifies proposals is a `PROGRESS` step of a stride
+    /// above one: the base reads the flags and the stride, never the function's name.
     #[serde(default)]
     pub flags: u8,
     /// How many parts the base cuts a step of this shape into and runs interleaved, so that one
@@ -315,8 +316,7 @@ impl Bucket {
     /// cache slots and draws come from `prepare_inputs` ([`crate::progress`]), and each takes
     /// [`Self::stride`] tokens of the step.
     pub const PROGRESS: u8 = 1 << 0;
-    /// Speculative verification step (verifies committed token plus drafts).
-    pub const VERIFY: u8 = 1 << 1;
+    // Bit `1 << 1` is retired and not reused.
     /// Auxiliary expert-parallel union join bucket.
     pub const JOIN: u8 = 1 << 2;
     /// Host-side execution bucket outside device graph sizing.

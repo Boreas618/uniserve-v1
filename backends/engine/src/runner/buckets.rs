@@ -243,7 +243,8 @@ impl Buckets {
                     Bucket::step(function, StepMode::HOST, shape.requests, shape.tokens)
                         .at_capacity(shape.capacity),
                 );
-            } else if shape.flags & Planned::VERIFY != 0 {
+            } else if shape.stride() > 1 {
+                // A progress shape of more than one token a row verifies proposals.
                 if shape.tokens < shape.requests {
                     return Err(Error::Invalid(format!(
                         "runner planned verification bucket `{}` with {} tokens for {} requests",
@@ -438,7 +439,7 @@ mod tests {
         use evoserve::schedule::Bucket as Planned;
         let flags = match function {
             "decode" => Planned::PROGRESS,
-            "verify" => Planned::PROGRESS | Planned::VERIFY,
+            "verify" => Planned::PROGRESS,
             "expert_join" => Planned::JOIN,
             _ => 0,
         };
