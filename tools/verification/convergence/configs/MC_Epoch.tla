@@ -16,7 +16,7 @@ MC_Plan == << [k |-> "apply", n |-> 1, form |-> "epoch", digest |-> "target", se
                nodes |-> << N(1) >>, tmods |-> "m2", te |-> 2,
                launches |-> << L(9, 1, "model/0"), L(10, 2, "model/1") >>,
                keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {"B"},
-               bystanders |-> << >>] >>
+               bystanders |-> << >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>, rhosts |-> << >>] >>
 MC_Info == (1 :> [host |-> 1, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])
         @@ (9 :> [host |-> 1, head |-> 9, epoch |-> 2, replica |-> 1, layout |-> "B", kind |-> "target"])
         @@ (10 :> [host |-> 2, head |-> 9, epoch |-> 2, replica |-> 1, layout |-> "B", kind |-> "target"])
@@ -27,4 +27,5 @@ Page(owners) == [owners |-> owners, holder |-> 0, content |-> None, key |-> None
 MC_Pages0 == (1 :> (1 :> Page({1}) @@ 2 :> Page({1}))) @@ (2 :> (1 :> Page({})))
 MC_Refusals == {[k |-> "claim", host |-> 2, epoch |-> 2]}
 EmptyFunction == [x \in {} |-> 0]
+RetainNothing == [engines |-> << >>, epochs |-> << >>, hosts |-> << >>]
 =============================================================================

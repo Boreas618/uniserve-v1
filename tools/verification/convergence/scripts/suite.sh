@@ -1,24 +1,28 @@
 #!/bin/bash
 # The suite of the convergence model: every configuration of the design completes with no
 # violation, every hazard violates the property stated for it, every witness of reachability
-# is violated, plus in-place Verus proof, Rust->TLC trace alignment (`steps.py`), TLC->Rust
+# is violated, plus in-place Verus proof, Rust->TLC transition alignment (`steps.py`), TLC->Rust
 # bidirectional replay (`tlc_drive.py`), and Rust-side hazards (`rust_hazards.py`).
 # Prints one line per run and exits non-zero when a run differs from what is stated here.
 #   suite.sh [design|hazards|validation|witnesses|verus|trace|bidirectional|rust-hazards]...
-# TLC_SCALE multiplies the workers and heap of the design's configurations (1 by default: about
-# 70 workers and 140 GB together).
+# TLC_THREADS bounds the TLC workers running at once (16 by default): the design's
+# configurations run one after another on all of them, the other parts four runs at a time.
 set -u
 cd "$(dirname "$0")"
 ROOT=$(cd ../../../.. && pwd)
 PYTHON=${PYTHON:-$ROOT/.venv/bin/python}
 export TLC_LOGS=${TLC_LOGS:-$ROOT/artifacts/verification/convergence/suite}
 parts=${*:-design hazards validation witnesses verus trace bidirectional rust-hazards}
-scale=${TLC_SCALE:-1}
+threads=${TLC_THREADS:-16}
+# The Rust drivers compile the shipped core against the Verus libraries a build of
+# `evoserve-core` left under `$CARGO_TARGET_DIR` (or the repository's `target/`).
+deps=()
+[ -n "${CARGO_TARGET_DIR:-}" ] && deps=(--deps-dir "$CARGO_TARGET_DIR/debug/deps")
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
-# The configurations of the design, each searched completely, with the TLC workers each takes.
-design="MC_Generation:24 MC_GenerationWake:16 MC_Epoch:24 MC_EpochFaults:16 MC_Shared:8 MC_Replicas:16 MC_Revisions:4"
+# The configurations of the design, each searched completely, cheapest first.
+design="MC_Program MC_Revisions MC_Unproven MC_GenerationWake MC_Recovery MC_Shared MC_Generation MC_Epoch MC_Replicas MC_EpochFaults"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
@@ -33,6 +37,9 @@ MC_Epoch ShrinkHeld Holding|Faithful
 MC_Epoch KeepPublishes Faithful
 MC_Epoch Rebind Holding|Faithful|KeptEpoch
 MC_Replicas RoleFlush Holding|Faithful|RoleOnly
+MC_Unproven ReclaimUnproven Holding|Faithful
+MC_Recovery RetainUnproven Holding|Faithful
+MC_Recovery ServeUnstarted RoutedStarted
 MC_Revisions EarlyCurrent CurrentConverged
 MC_Revisions PruneCurrent CurrentConverged
 MC_Revisions UncheckedConverge CurrentCommitted
@@ -56,6 +63,9 @@ MC_Generation NoCommit NoRollback NoNewBatch NoRunAfterRollback
 MC_Epoch NoCommit NoRollback NoGrow NoKeepRead NoTargetRequest
 MC_Shared NoCommit NoRollback NoSharedPage NoRelaunch
 MC_Replicas NoCommit NoRoleSwitch NoBystanderAfterCommit
+MC_Program NoCommit NoRollback NoAbandon NoDeclinedCommit
+MC_Recovery NoCommit NoAbandon NoPartialRecovery NoRecoveredRequest NoRetained NoHeldStorage
+MC_Unproven NoCommit NoHeldStorage
 MC_Revisions NoCurrent NoAbandoned NoCurrentAfterEnded
 "
 
@@ -78,27 +88,32 @@ run() {
     fi
 }
 
+# Starts `run` in the background once fewer than four runs of four workers are under way.
+pooled() {
+    while [ "$(jobs -rp | wc -l)" -ge $((threads / 4)) ]; do wait -n; done
+    TLC_WORKERS=4 TLC_HEAP=8g run "$@" &
+}
+
 for part in $parts; do
     case $part in
         design)
-            for entry in $design; do
-                config=${entry%:*}; workers=$((${entry#*:} * scale))
-                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g run "$config" "$config" none &
+            for config in $design; do
+                TLC_WORKERS=$threads TLC_HEAP=$((threads * 3))g run "$config" "$config" none
             done ;;
         hazards)
             while read -r config hazard expected; do
-                [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard run "$config $hazard" "$config" "$expected" &
+                [ -n "$config" ] && HAZARDS=$hazard pooled "$config $hazard" "$config" "$expected"
             done <<< "$hazards" ;;
         validation)
             while read -r config hazard expected; do
-                [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY="${expected//|/ }" \
-                    run "$config $hazard ${expected//|/ }" "$config" "$expected" &
+                [ -n "$config" ] && HAZARDS=$hazard ONLY="${expected//|/ }" \
+                    pooled "$config $hazard ${expected//|/ }" "$config" "$expected"
             done <<< "$validation" ;;
         witnesses)
             while read -r config names; do
                 [ -n "$config" ] || continue
                 for name in $names; do
-                    TLC_WORKERS=4 TLC_HEAP=8g ONLY=$name run "$config $name" "$config" "$name" &
+                    ONLY=$name pooled "$config $name" "$config" "$name"
                 done
             done <<< "$witnesses" ;;
         verus)
@@ -124,14 +139,14 @@ for part in $parts; do
                 echo "FAIL  rust->tlc convergence: see lines above" >> "$results"
             fi ;;
         bidirectional)
-            if out=$("$PYTHON" ./tlc_drive.py 2>&1); then
+            if out=$("$PYTHON" ./tlc_drive.py "${deps[@]}" 2>&1); then
                 echo "$out" >> "$results"
             else
                 echo "$out" >> "$results"
                 echo "FAIL  tlc->rust convergence: see lines above" >> "$results"
             fi ;;
         rust-hazards)
-            if out=$("$PYTHON" ./rust_hazards.py 2>&1); then
+            if out=$("$PYTHON" ./rust_hazards.py "${deps[@]}" 2>&1); then
                 echo "$out" >> "$results"
             else
                 echo "$out" >> "$results"

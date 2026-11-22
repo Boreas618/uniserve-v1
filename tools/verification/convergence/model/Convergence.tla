@@ -11,10 +11,20 @@
 (*   background; the scheduler node switches a bucket once every rank of   *)
 (*   its world installed it, by a job every rank takes between the same    *)
 (*   two batches of the world's stream; a rollback and a commit are jobs   *)
-(*   of the same stream (crates/engine/src/process/generation.rs).         *)
-(* - Nodes: each node's daemon spawns and stops processes (a stop returns  *)
-(*   once the process is reaped) and claims an epoch's storage on its      *)
-(*   host's Storage Server, which retires epochs and ends retentions.      *)
+(*   of the same stream (backends/engine/src/process/generation.rs).       *)
+(* - Effects: every effect the updater asks for queues at the node that    *)
+(*   carries it out (copies, spawns, stops, claims, publications,          *)
+(*   retentions of weights, and the relaunches and restarts that start an  *)
+(*   engine there, by host, in the order asked) or at the leader (rooms    *)
+(*   and programs); each performs the one at                               *)
+(*   the head of its queue, and its end queues to the daemon, which takes  *)
+(*   it as an input of its own. A node spawns (or refuses, or loses the    *)
+(*   reply), stops (reaping the process, which proves its end, or not in   *)
+(*   time) and claims an epoch's storage per host on its Storage Server    *)
+(*   (which retires epochs and ends retentions), or refuses as `Refusals`  *)
+(*   allows; a retention of weights releases the rest of the epoch's       *)
+(*   storage on its host. A command may fail to reach its engine           *)
+(*   (`Undeliverable`), which the daemon learns as an end of its own.      *)
 (* - Blocks: a host's device pages, owned by the storage of the epochs     *)
 (*   that claim them, written by requests, cached under the key of their   *)
 (*   content (the seed of the epoch that computed it and the prefix).      *)
@@ -23,8 +33,9 @@
 (*   `in_flight = keep` reads its committed page as it is.                 *)
 (* - Replicas: each follows the epoch the daemon routes to, one at a time  *)
 (*   (E4), and takes a role, which only selects what it takes (E1).        *)
-(* - The operator: applies the plan's updates one after another, commits,  *)
-(*   rolls back, and crosses the trial's thresholds.                       *)
+(* - The operator and the leader: apply the plan's updates one after       *)
+(*   another, commit, roll back and cross the trial's thresholds; stop an  *)
+(*   engine that serves no more and retain closed epochs' weights.         *)
 (*                                                                         *)
 (* Each hazard switches one guard off by name (`Hazards`); the            *)
 (* configuration that shows which property it breaks is in `log.md`.      *)
@@ -38,7 +49,13 @@ CONSTANTS
     Recs0,          \* the epoch records when the model starts
     Route0,         \* the epoch each replica serves when the model starts
     Pages0,         \* each host's pages: [owners, holder, content, key]
-    Refusals,       \* the requests the nodes may refuse
+    Refusals,       \* the effects a node or the leader may refuse or fail
+    Losses,         \* the effects whose end may be unknown: [k |-> "spawn" or "stop", launch]
+    Undeliverable,  \* the launches a command may not reach, each such loss a fault
+    Restarts,       \* each replica a recovery may start again: the launch its engine starts at
+    StopEngines,    \* the launches the leader may stop as serving its replica no more
+    Retention,      \* the retention of closed epochs' weights the leader may ask for
+    MaxReplies,     \* the most ends of effects queued to the daemon at once
     Builds,         \* the builds a target may greet with
     Buckets,        \* the graph buckets of a world
     Requests,       \* the requests of the model
@@ -53,6 +70,9 @@ Replicas == DOMAIN Route0
 Worlds == {l \in Launches : Info[l].head = l}
 RanksOf(w) == {l \in Launches : Info[l].head = w}
 EnginesOf(r, e) == {l \in Worlds : Info[l].replica = r /\ Info[l].epoch = e}
+\* What carries out effects: each node by its host, and the leader.
+Leader == 0
+Executors == {Info[l].host : l \in Launches} \cup {Leader}
 
 VARIABLES
     d,          \* the daemon's state (`Updater.tla`)
@@ -63,6 +83,10 @@ VARIABLES
     exits,
     eng,        \* each launch: [life, gst, gen, next, numbered, whole, shrink, helloed]
     faults,     \* faults, losses and failed captures still possible
+    asks,       \* each executor's effects to carry out, in the order asked
+    replies,    \* the ends of effects not yet taken by the daemon, in the order they ended
+    retained,   \* the ends of retentions of closed epochs' weights: whether the hosts kept them
+    issued,     \* what the leader asked of the updater outside the plan
     stream,     \* each world's jobs and batches, in the order every rank takes them
     pos,        \* each rank's next item of its world's stream
     graph,      \* each rank's graph generation per bucket
@@ -84,19 +108,21 @@ VARIABLES
 
 daemonVars == <<d, next>>
 engineVars == <<cmds, hellos, reports, exits, eng, faults>>
+effectVars == <<asks, replies, retained, issued>>
 batchVars == <<stream, pos, graph, installed, released, switching, ran, misrun, rolledAt, rolledGens>>
 blockVars == <<pages, req, route, served, role, misread, late, rolled>>
-vars == <<daemonVars, engineVars, batchVars, blockVars>>
+vars == <<daemonVars, engineVars, effectVars, batchVars, blockVars>>
 
 None == <<"none", "none">>
 P == "p"
 Content(e) == <<Seed[e], P>>
 Mixed == <<"mixed", P>>
-Alive(l) == eng[l].life \in {"starting", "parked", "serving", "draining"}
+Living == {"starting", "parked", "serving", "draining"}
+Alive(l) == eng[l].life \in Living
 
 (***************************************************************************)
-(* Initial state: every world serves generation 1 of its epoch; targets   *)
-(* and relaunches are not started.                                        *)
+(* Initial state: every world serves generation 1 of its epoch, a standby *)
+(* is parked; targets, relaunches and restarts are not started.           *)
 (***************************************************************************)
 Init ==
     /\ d = InitDaemon(Recs0)
@@ -104,10 +130,16 @@ Init ==
     /\ cmds = [l \in Launches |-> << >>]
     /\ hellos = << >> /\ reports = << >> /\ exits = << >>
     /\ eng = [l \in Launches |->
-                [life |-> IF Info[l].kind \in {"node", "bystander"} THEN "serving" ELSE "absent",
+                [life |-> CASE Info[l].kind \in {"node", "bystander"} -> "serving"
+                            [] Info[l].kind = "standby" -> "parked"
+                            [] OTHER -> "absent",
                  gst |-> "steady", gen |-> 1, next |-> 0, numbered |-> 1, whole |-> FALSE,
                  shrink |-> FALSE, helloed |-> FALSE]]
     /\ faults = Faults
+    /\ asks = [x \in Executors |-> << >>]
+    /\ replies = << >>
+    /\ retained = {}
+    /\ issued = {}
     /\ stream = [w \in Worlds |-> << >>]
     /\ pos = [l \in Launches |-> 1]
     /\ graph = [l \in Launches |-> [b \in Buckets |-> 1]]
@@ -129,7 +161,115 @@ Init ==
     /\ rolled = {}
 
 (***************************************************************************)
-(* What the daemon's outputs do to its environment, in the order sent.    *)
+(* What the daemon's outputs do, in the order sent: a command queues at   *)
+(* its engine, an effect at its executor, the routed epoch changes, and a *)
+(* retention's end is the leader's.                                       *)
+(***************************************************************************)
+CommandKinds == {"prepare", "switch", "commit", "rollback", "promote", "drain", "grow", "room"}
+EffectKinds == {"copy", "spawn", "stop", "claim", "publish", "keep", "relaunch", "ask_room", "program", "restart"}
+
+\* The leader's service routes every request that names a host to that host's node, which acts on
+\* them one at a time in the order they arrive (`supervision/service.rs`: the updater's requests
+\* first in each round, then the engine control's): so an engine a relaunch or a recovery starts
+\* is spawned on its host only after every effect asked of that host before it. A relaunch starts
+\* the world again in the place of the engine it names, on that engine's host. A relaunch is
+\* asked only after the rollback that follows the trial's retention of the same epoch's weights,
+\* whose release on the host therefore precedes the relaunched engine's storage.
+Executor(m) ==
+    CASE m.k \in {"copy", "claim", "publish", "keep"} -> m.host
+      [] m.k \in {"spawn", "stop"} -> Info[m.launch].host
+      [] m.k = "relaunch" -> Info[m.launch].host
+      [] m.k = "restart" -> Info[Restarts[m.replica]].host
+      [] OTHER -> Leader
+
+DeliverOne(env, m) ==
+    CASE m.k \in CommandKinds -> [env EXCEPT !.cmds[m.to] = Append(@, m)]
+      [] m.k \in EffectKinds -> [env EXCEPT !.asks[Executor(m)] = Append(@, m)]
+      [] m.k = "serve" -> [env EXCEPT !.served = m.epoch]
+      [] m.k = "retained" -> [env EXCEPT !.retained = @ \cup {m.kept}]
+      [] OTHER -> env
+
+Deliver(env, out) == Fold(out, env, DeliverOne)
+
+\* The daemon acts on `input` with the exits `xs` still queued after it took its own.
+DaemonActsOn(input, xs) ==
+    LET a == Act(d, input)
+        env == Deliver([cmds |-> cmds, asks |-> asks, served |-> served, retained |-> retained], a.out)
+        \* The update's rollback ended with this input.
+        ended == d.active /\ ~a.d.active /\ a.d.ended # << >>
+                  /\ a.d.ended[Len(a.d.ended)] = <<d.u.n, "rolled_back">>
+    IN /\ Allowed(d, input)
+       /\ d' = a.d
+       /\ cmds' = env.cmds /\ asks' = env.asks /\ served' = env.served /\ retained' = env.retained
+       /\ exits' = xs
+       /\ rolledAt' = IF ended THEN [w \in Worlds |-> Len(stream[w])] ELSE rolledAt
+       /\ rolledGens' = IF ended /\ d.u.form = "generation" /\ ~d.u.program.on
+                        THEN rolledGens \cup {d.u.nodes[i].gen : i \in DOMAIN d.u.nodes}
+                        ELSE rolledGens
+       /\ rolled' = IF ended /\ d.u.form = "epoch"
+                    THEN rolled \cup {d.u.targets[j].launch : j \in DOMAIN d.u.targets}
+                    ELSE rolled
+
+DaemonActs(input, xs) == DaemonActsOn(input, xs)
+
+OutsideDaemon == UNCHANGED <<eng, faults, stream, pos, graph, installed, released, switching, ran, misrun,
+                             pages, req, route, role, misread, late>>
+
+(***************************************************************************)
+(* The operator, the leader and the daemon's wakes.                       *)
+(***************************************************************************)
+Apply ==
+    /\ next <= Len(Plan) /\ ~d.active
+    /\ DaemonActs(Plan[next], exits)
+    /\ next' = next + 1
+    /\ UNCHANGED <<hellos, reports, replies, issued>> /\ OutsideDaemon
+
+Decide(kind) ==
+    /\ d.active
+    /\ kind = "threshold" => d.trial
+    /\ kind = "begin_trial" => d.u.phase = "trial" /\ ~d.trial
+    /\ DaemonActs([k |-> kind], exits)
+    /\ UNCHANGED <<next, hellos, reports, replies, issued>> /\ OutsideDaemon
+
+\* The daemon wakes and takes events: hellos first, then reports, then exits, each in order.
+Wake ==
+    \E a \in 0..Len(hellos), b \in 0..Len(reports), c \in 0..Len(exits) :
+        /\ a + b + c \in 1..MaxEvents
+        /\ DaemonActs([k |-> "advance",
+                       events |-> SubSeq(hellos, 1, a) \o SubSeq(reports, 1, b) \o SubSeq(exits, 1, c)],
+                      SubSeq(exits, c + 1, Len(exits)))
+        /\ hellos' = SubSeq(hellos, a + 1, Len(hellos))
+        /\ reports' = SubSeq(reports, b + 1, Len(reports))
+        /\ UNCHANGED <<next, replies, issued>> /\ OutsideDaemon
+
+\* The daemon takes the end of an effect, in the order the ends arrived.
+TakeEnd ==
+    /\ replies # << >>
+    /\ DaemonActs(Head(replies), exits)
+    /\ replies' = Tail(replies)
+    /\ UNCHANGED <<next, hellos, reports, issued>> /\ OutsideDaemon
+
+\* The leader stops an engine that serves its replica no more (`Input::StopEngine`).
+StopEngine(l) ==
+    /\ l \in StopEngines /\ [k |-> "stop_engine", launch |-> l] \notin issued
+    /\ DaemonActs([k |-> "stop_engine", launch |-> l], exits)
+    /\ issued' = issued \cup {[k |-> "stop_engine", launch |-> l]}
+    /\ UNCHANGED <<next, hellos, reports, replies>> /\ OutsideDaemon
+
+\* The leader retains the weights of the epochs no replica serves before it recovers closed
+\* replicas (`Input::Retain`): the engines its process table states stopped or failed are
+\* reaped already, which may be fewer than have ended.
+RetainWeights ==
+    /\ Retention.engines # << >> /\ [k |-> "retain", launch |-> 0] \notin issued /\ ~d.active
+    /\ \E reaped \in SUBSET {l \in Range(Retention.engines) : eng[l].life \in {"stopped", "exited"}} :
+          DaemonActs([k |-> "retain", engines |-> Retention.engines, reaped |-> reaped,
+                      epochs |-> Retention.epochs, hosts |-> Retention.hosts], exits)
+    /\ issued' = issued \cup {[k |-> "retain", launch |-> 0]}
+    /\ UNCHANGED <<next, hellos, reports, replies>> /\ OutsideDaemon
+
+(***************************************************************************)
+(* Effects carried out: each executor performs the effect at the head of  *)
+(* its queue, and its end queues to the daemon.                           *)
 (***************************************************************************)
 \* The requests a stopped or lost process held end; their pages stay their epoch's.
 EndRequests(env, l) ==
@@ -147,96 +287,113 @@ GiveUp(page, epochs) ==
     IN IF owners = {} THEN [page EXCEPT !.owners = {}, !.holder = 0, !.key = None]
        ELSE [page EXCEPT !.owners = owners]
 
+\* `epochs`' storage on `host` ends.
+GiveUpOn(env, host, epochs) ==
+    IF host \notin DOMAIN env.pages THEN env
+    ELSE [env EXCEPT !.pages[host] = [k \in DOMAIN env.pages[host] |-> GiveUp(env.pages[host][k], epochs)]]
+
 \* A claim of `epoch` on `host`: the retired epochs' storage there ends, and so does the
 \* epoch's own when the claim keeps none of its scopes there.
-ClaimEffect(env, m) ==
-    LET pg == env.pages
-        ends == m.retire \cup (IF m.scopes = {} THEN {m.epoch} ELSE {})
-    IN IF m.host \notin DOMAIN pg THEN env
-       ELSE [env EXCEPT !.pages[m.host] = [k \in DOMAIN pg[m.host] |-> GiveUp(pg[m.host][k], ends)]]
+ClaimEffect(env, m) == GiveUpOn(env, m.host, m.retire \cup (IF m.scopes = {} THEN {m.epoch} ELSE {}))
 
-\* A stop returns once the node reaped the process; the node reports its exit.
+\* A retention of an epoch's weights on a host releases the rest of its storage there.
+KeepEffect(env, m) == GiveUpOn(env, m.host, {m.epoch})
+
+\* A stop proves its end once the node reaped the process, whose exit the node reports.
 Stopped(env, l) ==
-    IF env.eng[l].life \in {"absent", "stopped", "exited"} THEN env
-    ELSE EndRequests([env EXCEPT !.eng[l].life = "stopped",
-                                 !.exits = Append(@, [k |-> "exit", host |-> Info[l].host, launch |-> l])], l)
+    EndRequests([env EXCEPT !.eng[l].life = "stopped",
+                            !.exits = Append(@, [k |-> "exit", host |-> Info[l].host, launch |-> l])], l)
 
-DeliverOne(env, m) ==
-    CASE m.k \in {"prepare", "switch", "commit", "rollback", "promote", "drain", "grow", "room"} ->
-           [env EXCEPT !.cmds[m.to] = Append(@, m)]
-      [] m.k = "spawn" ->
-           IF m.refused THEN env ELSE [env EXCEPT !.eng[m.launch].life = "starting"]
-      [] m.k = "claim" -> IF m.refused THEN env ELSE ClaimEffect(env, m)
-      [] m.k = "stop" -> Stopped(env, m.launch)
-      [] m.k = "serve" -> [env EXCEPT !.served = m.epoch]
-      [] OTHER -> env
+\* An engine started directly at a recovery's epoch, its storage claimed on its host from the
+\* memory no epoch's storage holds.
+Restarted(env, l) ==
+    LET h == Info[l].host
+        e == Info[l].epoch
+        env1 == [env EXCEPT !.eng[l].life = "serving"]
+    IN IF h \notin DOMAIN env.pages THEN env1
+       ELSE [env1 EXCEPT !.pages[h] = [k \in DOMAIN env.pages[h] |->
+                            IF env.pages[h][k].owners = {} THEN [env.pages[h][k] EXCEPT !.owners = {e}]
+                            ELSE env.pages[h][k]]]
 
-Deliver(env, out) == Fold(out, env, DeliverOne)
+Outcome(k) == [k |-> k, launch |-> 0]
+Started(l) == [k |-> "started", launch |-> l]
+End(o, env) == [o |-> o, env |-> env]
+\* The end `o` with nothing changed, when `allowed`.
+IfEnd(allowed, o, env) == IF allowed THEN {End(Outcome(o), env)} ELSE {}
 
-\* The daemon acts on `input` with the exits `xs` still queued after it took its own and the
-\* engines as `engines` states them; the nodes refuse any of `Refusals` meanwhile.
-DaemonActsOn(input, xs, engines) ==
-    \E refuse \in SUBSET Refusals :
-        LET a == Act(d, input, refuse)
-            env0 == [cmds |-> cmds, eng |-> engines, pages |-> pages, req |-> req, served |-> served,
-                     exits |-> xs]
-            env == Deliver(env0, a.out)
-            \* The update's rollback ended with this input.
-            ended == d.active /\ ~a.d.active /\ a.d.ended # << >>
-                      /\ a.d.ended[Len(a.d.ended)] = <<d.u.n, "rolled_back">>
-        IN /\ Allowed(d, input)
-           /\ d' = a.d
-           /\ cmds' = env.cmds /\ eng' = env.eng /\ pages' = env.pages /\ req' = env.req
-           /\ served' = env.served /\ exits' = env.exits
-           /\ rolledAt' = IF ended THEN [w \in Worlds |-> Len(stream[w])] ELSE rolledAt
-           /\ rolledGens' = IF ended /\ d.u.form = "generation"
-                            THEN rolledGens \cup {d.u.nodes[i].gen : i \in DOMAIN d.u.nodes}
-                            ELSE rolledGens
-           /\ rolled' = IF ended /\ d.u.form = "epoch"
-                        THEN rolled \cup {d.u.targets[j].launch : j \in DOMAIN d.u.targets}
-                        ELSE rolled
+\* Every way the effect `m` may end, each with what it leaves of the engines and pages.
+EndsOf(m, env) ==
+    LET alive == m.k \in {"spawn", "stop", "program"} /\ env.eng[m.launch].life \in Living
+    IN CASE m.k = "copy" ->
+              IfEnd(TRUE, "done", env) \cup IfEnd([k |-> "copy", host |-> m.host] \in Refusals, "failed", env)
+         [] m.k = "spawn" ->
+              LET started == [env EXCEPT !.eng[m.launch].life = "starting"]
+                  lost == [k |-> "spawn", launch |-> m.launch] \in Losses
+              IN {End(Outcome("done"), started)}
+                 \cup IfEnd([k |-> "spawn", launch |-> m.launch] \in Refusals, "failed", env)
+                 \cup IfEnd(lost, "unknown", env)
+                 \cup (IF lost THEN {End(Outcome("unknown"), started)} ELSE {})
+         [] m.k = "stop" ->
+              IF ~alive THEN IfEnd(TRUE, "unknown", env)
+              ELSE {End(Outcome("done"), Stopped(env, m.launch))}
+                   \cup IfEnd([k |-> "stop", launch |-> m.launch] \in Losses, "unknown", env)
+         [] m.k = "claim" ->
+              {End(Outcome("done"), ClaimEffect(env, m))}
+              \cup IfEnd([k |-> "claim", host |-> m.host, epoch |-> m.epoch] \in Refusals, "failed", env)
+         [] m.k = "publish" ->
+              IfEnd(TRUE, "done", env) \cup IfEnd([k |-> "publish", host |-> m.host] \in Refusals, "failed", env)
+         [] m.k = "keep" ->
+              {End(Outcome("kept"), KeepEffect(env, m))}
+              \cup IfEnd([k |-> "keep", host |-> m.host] \in Refusals, "failed", env)
+         [] m.k = "relaunch" ->
+              IF m.launch \in DOMAIN Relaunch /\ env.eng[Relaunch[m.launch]].life = "absent"
+              THEN {End(Started(Relaunch[m.launch]), [env EXCEPT !.eng[Relaunch[m.launch]].life = "serving"])}
+                   \cup IfEnd([k |-> "relaunch", launch |-> m.launch] \in Refusals, "failed", env)
+              ELSE IfEnd(TRUE, "failed", env)
+         [] m.k = "ask_room" ->
+              IfEnd(TRUE, "done", env) \cup IfEnd([k |-> "room", launch |-> m.launch] \in Refusals, "failed", env)
+         [] m.k = "program" ->
+              IF ~alive THEN IfEnd(TRUE, "failed", env)
+              ELSE IfEnd(TRUE, "done", env)
+                   \cup IfEnd([k |-> "program", launch |-> m.launch] \in Refusals, "failed", env)
+                   \cup IfEnd([k |-> "decline", launch |-> m.launch] \in Refusals, "declined", env)
+         [] m.k = "restart" ->
+              {End(Started(Restarts[m.replica]), Restarted(env, Restarts[m.replica]))}
+              \cup IfEnd([k |-> "restart", replica |-> m.replica] \in Refusals, "failed", env)
 
-DaemonActs(input, xs) == DaemonActsOn(input, xs, eng)
+\* The effect an end names, as the output it consumed named it.
+EffectOf(m) ==
+    CASE m.k = "copy" -> [k |-> "copy", host |-> m.host]
+      [] m.k = "spawn" -> [k |-> "spawn", launch |-> m.launch]
+      [] m.k = "stop" -> [k |-> "stop", launch |-> m.launch]
+      [] m.k = "claim" -> [k |-> "claim", host |-> m.host, epoch |-> m.epoch]
+      [] m.k = "publish" -> [k |-> "publish", host |-> m.host, epoch |-> m.epoch]
+      [] m.k = "keep" -> [k |-> "keep", host |-> m.host, epoch |-> m.epoch]
+      [] m.k = "relaunch" -> [k |-> "relaunch", launch |-> m.launch]
+      [] m.k = "ask_room" -> [k |-> "room", update |-> m.update, host |-> m.host, launch |-> m.launch, id |-> m.id]
+      [] m.k = "program" -> [k |-> "program", launch |-> m.launch, restore |-> m.restore]
+      [] m.k = "restart" -> [k |-> "restart", replica |-> m.replica]
 
-OutsideDaemon == UNCHANGED <<faults, stream, pos, graph, installed, released, switching, ran, misrun,
-                             route, role, misread, late>>
+Perform(x) ==
+    /\ asks[x] # << >> /\ Len(replies) < MaxReplies
+    /\ LET m == Head(asks[x])
+       IN \E e \in EndsOf(m, [eng |-> eng, pages |-> pages, req |-> req, exits |-> exits]) :
+            /\ asks' = [asks EXCEPT ![x] = Tail(@)]
+            /\ replies' = Append(replies, [k |-> "done", ticket |-> m.ticket, effect |-> EffectOf(m), outcome |-> e.o])
+            /\ eng' = e.env.eng /\ pages' = e.env.pages /\ req' = e.env.req /\ exits' = e.env.exits
+    /\ UNCHANGED <<daemonVars, cmds, hellos, reports, faults, retained, issued, batchVars,
+                   route, served, role, misread, late, rolled>>
 
-(***************************************************************************)
-(* The operator and the daemon's wakes.                                   *)
-(***************************************************************************)
-Apply ==
-    /\ next <= Len(Plan) /\ ~d.active
-    /\ DaemonActs(Plan[next], exits)
-    /\ next' = next + 1
-    /\ UNCHANGED <<hellos, reports>> /\ OutsideDaemon
-
-Decide(kind) ==
-    /\ d.active
-    /\ kind = "threshold" => d.trial
-    /\ kind = "begin_trial" => d.u.phase = "trial" /\ ~d.trial
-    /\ DaemonActs([k |-> kind], exits)
-    /\ UNCHANGED <<next, hellos, reports>> /\ OutsideDaemon
-
-\* The daemon wakes and takes events: hellos first, then reports, then exits, each in order.
-Wake ==
-    \E a \in 0..Len(hellos), b \in 0..Len(reports), c \in 0..Len(exits) :
-        /\ a + b + c \in 1..MaxEvents
-        /\ DaemonActs([k |-> "advance",
-                       events |-> SubSeq(hellos, 1, a) \o SubSeq(reports, 1, b) \o SubSeq(exits, 1, c)],
-                      SubSeq(exits, c + 1, Len(exits)))
-        /\ hellos' = SubSeq(hellos, a + 1, Len(hellos))
-        /\ reports' = SubSeq(reports, b + 1, Len(reports))
-        /\ UNCHANGED next /\ OutsideDaemon
-
-\* The owner of a previous-epoch engine the rollback needs starts it again on what it kept.
-RelaunchPrevious ==
-    \E l \in DOMAIN Relaunch :
-        /\ d.active /\ d.u.phase = "switching" /\ d.u.back
-        /\ \E i \in d.u.relaunchDue : d.u.nodes[i].launch = l
-        /\ eng[Relaunch[l]].life = "absent"
-        /\ DaemonActsOn([k |-> "relaunched", previous |-> l, launch |-> Relaunch[l]], exits,
-                        [eng EXCEPT ![Relaunch[l]].life = "serving"])
-        /\ UNCHANGED <<next, hellos, reports>> /\ OutsideDaemon
+\* A command at the head of an engine's queue does not reach it: the daemon learns it as an end
+\* of its own.
+Undeliver(l) ==
+    /\ l \in Undeliverable /\ cmds[l] # << >> /\ faults > 0 /\ Len(replies) < MaxReplies
+    /\ faults' = faults - 1
+    /\ cmds' = [cmds EXCEPT ![l] = Tail(@)]
+    /\ replies' = Append(replies, [k |-> "done", ticket |-> 0,
+                                   effect |-> [k |-> "command", host |-> Info[l].host, launch |-> l],
+                                   outcome |-> Outcome("failed")])
+    /\ UNCHANGED <<daemonVars, hellos, reports, exits, eng, asks, retained, issued, batchVars, blockVars>>
 
 (***************************************************************************)
 (* Engines: the daemon's commands, taken in order.                        *)
@@ -306,11 +463,8 @@ Receive(l) ==
                                       ELSE pages[h]]
                     /\ UNCHANGED <<eng, reports, stream, graph, released, switching>>
                [] OTHER -> UNCHANGED <<eng, reports, stream, graph, released, switching, pages>>
-    /\ UNCHANGED <<daemonVars, hellos, exits, faults, pos, installed, ran, misrun, rolledAt, rolledGens,
-                   req, route, served, role, misread, late, rolled>>
-
-EngineFrame == UNCHANGED <<daemonVars, cmds, hellos, exits, pos, installed, ran, misrun, rolledAt,
-                           rolledGens, req, route, served, role, misread, late, rolled>>
+    /\ UNCHANGED <<daemonVars, hellos, exits, faults, effectVars, pos, installed, ran, misrun, rolledAt,
+                   rolledGens, req, route, served, role, misread, late, rolled>>
 
 \* A preparation ends: every rank of the process began the generation beside the serving one.
 PrepareEnds(l) ==
@@ -321,15 +475,15 @@ PrepareEnds(l) ==
        \/ /\ faults > 0 /\ faults' = faults - 1
           /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].next = 0]
           /\ Report(l, [k |-> "prepare_failed"])
-    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, batchVars, blockVars>>
+    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, effectVars, batchVars, blockVars>>
 
 \* A rank's capture thread captures one bucket of the prepared generation.
 Install(l, b) ==
     /\ Alive(l) /\ eng[l].next > 0 /\ eng[l].gst \in {"prepared", "switching", "trial"}
     /\ <<b, eng[l].next>> \notin installed[l]
     /\ installed' = [installed EXCEPT ![l] = @ \cup {<<b, eng[l].next>>}]
-    /\ UNCHANGED <<daemonVars, engineVars, stream, pos, graph, released, switching, ran, misrun,
-                   rolledAt, rolledGens, blockVars>>
+    /\ UNCHANGED <<daemonVars, engineVars, effectVars, stream, pos, graph, released, switching, ran,
+                   misrun, rolledAt, rolledGens, blockVars>>
 
 \* The scheduler node switches bucket `b` once every rank of its world installed it.
 SwitchBucket(w, b) ==
@@ -343,16 +497,16 @@ SwitchBucket(w, b) ==
                /\ UNCHANGED stream
           ELSE /\ Job(w, [k |-> "bucket", b |-> b, g |-> g])
                /\ UNCHANGED graph
-       /\ UNCHANGED <<daemonVars, engineVars, pos, installed, released, ran, misrun, rolledAt,
-                      rolledGens, blockVars>>
+       /\ UNCHANGED <<daemonVars, engineVars, effectVars, pos, installed, released, ran, misrun,
+                      rolledAt, rolledGens, blockVars>>
 
 \* Every bucket switched: the workers switch to the generation whole at one boundary.
 SwitchWhole(w) ==
     /\ eng[w].gst = "switching" /\ switching[w] = Buckets /\ ~eng[w].whole /\ Alive(w)
     /\ eng' = [eng EXCEPT ![w].whole = TRUE]
     /\ Job(w, [k |-> "whole", g |-> eng[w].next])
-    /\ UNCHANGED <<daemonVars, cmds, hellos, reports, exits, faults, pos, graph, installed, released,
-                   switching, ran, misrun, rolledAt, rolledGens, blockVars>>
+    /\ UNCHANGED <<daemonVars, cmds, hellos, reports, exits, faults, effectVars, pos, graph, installed,
+                   released, switching, ran, misrun, rolledAt, rolledGens, blockVars>>
 
 \* Every rank took the whole switch: the trial begins and `Switched` is reported.
 WholeIndex(w) == CHOOSE i \in DOMAIN stream[w] :
@@ -363,8 +517,8 @@ SwitchEnds(w) ==
     /\ eng' = [eng EXCEPT ![w].gst = "trial"]
     /\ Report(w, [k |-> "switched", g |-> eng[w].next])
     /\ IF "ReleaseAtSwitch" \in Hazards THEN Job(w, [k |-> "release", g |-> eng[w].gen]) ELSE UNCHANGED stream
-    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, pos, graph, installed, released, switching,
-                   ran, misrun, rolledAt, rolledGens, blockVars>>
+    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, effectVars, pos, graph, installed, released,
+                   switching, ran, misrun, rolledAt, rolledGens, blockVars>>
 
 \* A capture fails while the switch runs, or the generation faults on trial: the scheduler
 \* node goes back to the kept generation by itself, by a job of its stream.
@@ -374,14 +528,14 @@ GoesBack(w) ==
     /\ eng' = [eng EXCEPT ![w].gst = "steady", ![w].next = 0]
     /\ Job(w, [k |-> "rollback", g |-> eng[w].next, kept |-> eng[w].gen])
     /\ Report(w, [k |-> "rolled_back"])
-    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, pos, graph, installed, released, switching,
+    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, effectVars, pos, graph, installed, released, switching,
                    ran, misrun, rolledAt, rolledGens, blockVars>>
 
 Fault(l) ==
     /\ Alive(l) /\ faults > 0
     /\ faults' = faults - 1
     /\ Report(l, [k |-> "fault"])
-    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, eng, batchVars, blockVars>>
+    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, eng, effectVars, batchVars, blockVars>>
 
 \* A process is lost; its node reports the exit.
 Lose(l) ==
@@ -390,7 +544,8 @@ Lose(l) ==
     /\ LET env == EndRequests([eng |-> [eng EXCEPT ![l].life = "exited"], req |-> req, pages |-> pages], l)
        IN /\ eng' = env.eng /\ req' = env.req /\ pages' = env.pages
     /\ exits' = Append(exits, [k |-> "exit", host |-> Info[l].host, launch |-> l])
-    /\ UNCHANGED <<daemonVars, cmds, hellos, reports, batchVars, route, served, role, misread, late, rolled>>
+    /\ UNCHANGED <<daemonVars, cmds, hellos, reports, effectVars, batchVars, route, served, role, misread,
+                   late, rolled>>
 
 (***************************************************************************)
 (* A target's start: it greets with its build and parks. A scheduler node *)
@@ -401,7 +556,7 @@ Greet(l) ==
     /\ eng[l].life = "starting" /\ ~eng[l].helloed
     /\ \E b \in Builds : hellos' = Append(hellos, [k |-> "hello", host |-> Info[l].host, launch |-> l, build |-> b])
     /\ eng' = [eng EXCEPT ![l].helloed = TRUE]
-    /\ UNCHANGED <<daemonVars, cmds, reports, exits, faults, batchVars, blockVars>>
+    /\ UNCHANGED <<daemonVars, cmds, reports, exits, faults, effectVars, batchVars, blockVars>>
 
 Sharing(l) ==
     {x \in Launches : Info[x].kind \in {"node", "bystander"} /\ Info[x].host = Info[l].host
@@ -418,7 +573,8 @@ Park(l) ==
                               IF @[k].owners \cap shared # {} THEN [@[k] EXCEPT !.owners = @ \cup {Info[l].epoch}]
                               ELSE @[k]]]
                       ELSE pages
-    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, batchVars, req, route, served, role, misread, late, rolled>>
+    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, effectVars, batchVars, req, route, served, role,
+                   misread, late, rolled>>
 
 (***************************************************************************)
 (* A drain: requests end or migrate; with `shrink` the engine gives back  *)
@@ -435,15 +591,15 @@ GiveBack(l) ==
              /\ pages[h][k].holder = 0 \/ "ShrinkHeld" \in Hazards
              /\ pages' = [pages EXCEPT ![h][k] = GiveUp(@, {Info[l].epoch})]
        /\ Report(l, [k |-> "shrunk", host |-> h])
-       /\ UNCHANGED <<daemonVars, cmds, hellos, exits, eng, faults, batchVars, req, route, served, role,
-                      misread, late, rolled>>
+       /\ UNCHANGED <<daemonVars, cmds, hellos, exits, eng, faults, effectVars, batchVars, req, route, served,
+                      role, misread, late, rolled>>
 
 Drained(l) ==
     /\ eng[l].life = "draining" /\ ~Holds(l)
     /\ eng[l].shrink => \A k \in Owned(l) : pages[Info[l].host][k].holder # 0
     /\ eng' = [eng EXCEPT ![l].life = "parked"]
     /\ Report(l, [k |-> "drained", epoch |-> Info[l].epoch])
-    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, batchVars, blockVars>>
+    /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, effectVars, batchVars, blockVars>>
 
 (***************************************************************************)
 (* Worlds and ranks: the scheduler node forms batches; every rank takes   *)
@@ -453,8 +609,8 @@ Batches(w) == Cardinality({i \in DOMAIN stream[w] : stream[w][i].k = "batch"})
 Batch(w, b) ==
     /\ eng[w].life = "serving" /\ Batches(w) < MaxBatches
     /\ Job(w, [k |-> "batch", b |-> b])
-    /\ UNCHANGED <<daemonVars, engineVars, pos, graph, installed, released, switching, ran, misrun,
-                   rolledAt, rolledGens, blockVars>>
+    /\ UNCHANGED <<daemonVars, engineVars, effectVars, pos, graph, installed, released, switching, ran,
+                   misrun, rolledAt, rolledGens, blockVars>>
 
 Run(r) ==
     LET w == Info[r].head
@@ -478,7 +634,8 @@ Run(r) ==
                  /\ released' = [released EXCEPT ![r] = @ \cup {j.g}]
                  /\ UNCHANGED <<ran, misrun, graph>>
             [] OTHER -> UNCHANGED <<ran, misrun, graph, released>>
-       /\ UNCHANGED <<daemonVars, engineVars, stream, installed, switching, rolledAt, rolledGens, blockVars>>
+       /\ UNCHANGED <<daemonVars, engineVars, effectVars, stream, installed, switching, rolledAt, rolledGens,
+                      blockVars>>
 
 (***************************************************************************)
 (* Requests and blocks.                                                   *)
@@ -521,7 +678,7 @@ Arrive(q, r) ==
                              /\ pages' = [pages EXCEPT ![h][k].holder = q, ![h][k].content = Content(e), ![h][k].key = None]
                              /\ req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e, engine |-> l,
                                                            host |-> h, page |-> k, keep |-> FALSE, was |-> was]]
-    /\ UNCHANGED <<daemonVars, engineVars, batchVars, route, served, role, rolled>>
+    /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, rolled>>
 
 Expected(q) == IF req[q].keep THEN Mixed ELSE Content(req[q].epoch)
 
@@ -532,7 +689,7 @@ Decode(q) ==
        /\ misread' = (misread \/ pages[x.host][x.page].content # Expected(q)
                              \/ pages[x.host][x.page].holder # q)
        /\ late' = (late \/ x.engine \in RolledTargets)
-       /\ UNCHANGED <<daemonVars, engineVars, batchVars, pages, req, route, served, role, rolled>>
+       /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, pages, req, route, served, role, rolled>>
 
 \* A request ends: its page is cached under the key of what it holds, except what a request
 \* that kept another epoch's state wrote, which reaches no shared tier.
@@ -543,7 +700,7 @@ Finish(q) ==
        /\ pages' = [pages EXCEPT ![x.host][x.page].holder = 0,
                                  ![x.host][x.page].key = IF x.keep /\ "KeepPublishes" \notin Hazards
                                                          THEN None ELSE Content(x.epoch)]
-       /\ UNCHANGED <<daemonVars, engineVars, batchVars, route, served, role, misread, late, rolled>>
+       /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, misread, late, rolled>>
 
 \* The drain's deadline ends a request as migratable, its page committed under its key; the
 \* daemon resubmits it to the epoch that serves.
@@ -553,7 +710,7 @@ Migrate(q) ==
        /\ req' = [req EXCEPT ![q].st = "migrating"]
        /\ pages' = [pages EXCEPT ![x.host][x.page].holder = 0,
                                  ![x.host][x.page].key = IF x.keep THEN None ELSE Content(x.epoch)]
-       /\ UNCHANGED <<daemonVars, engineVars, batchVars, route, served, role, misread, late, rolled>>
+       /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, misread, late, rolled>>
 
 (***************************************************************************)
 (* Replicas: each follows the routed epoch on its own; a role switch      *)
@@ -566,7 +723,7 @@ Follow(r) ==
               THEN [q \in Requests |-> IF req[q].st = "running" /\ req[q].replica = r
                                        THEN [req[q] EXCEPT !.epoch = served] ELSE req[q]]
               ELSE req
-    /\ UNCHANGED <<daemonVars, engineVars, batchVars, pages, served, role, misread, late, rolled>>
+    /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, pages, served, role, misread, late, rolled>>
 
 RoleSwitch(r, x) ==
     /\ x # role[r]
@@ -577,7 +734,7 @@ RoleSwitch(r, x) ==
                                                /\ req[q].page = k
                         THEN [pages[h][k] EXCEPT !.holder = 0] ELSE pages[h][k]]]
                 ELSE pages
-    /\ UNCHANGED <<daemonVars, engineVars, batchVars, req, route, served, misread, late, rolled>>
+    /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, req, route, served, misread, late, rolled>>
 
 (***************************************************************************)
 (* The specification.                                                     *)
@@ -586,9 +743,12 @@ Next ==
     \/ Apply
     \/ \E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind)
     \/ Wake
-    \/ RelaunchPrevious
+    \/ TakeEnd
+    \/ RetainWeights
+    \/ \E l \in StopEngines : StopEngine(l)
+    \/ \E x \in Executors : Perform(x)
     \/ \E l \in Launches :
-          Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
+          Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l) \/ Undeliver(l)
           \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     \/ \E w \in Worlds : SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w) \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
     \/ \E q \in Requests : Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)

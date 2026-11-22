@@ -1,31 +1,41 @@
 ------------------------------- MODULE Updater -------------------------------
 (***************************************************************************)
 (* The leader daemon's side of convergence as a function of its state and *)
-(* one input: the phase machine of one update in its two forms             *)
-(* (crates/daemon/src/updates/update.rs, `Update`), the updater that runs  *)
-(* one update at a time (updates/mod.rs, `Updater`), the epoch records it  *)
-(* writes (crates/daemon/src/epoch.rs, `Epochs`) and the deployment's      *)
-(* revisions in its state directory                                        *)
-(* (crates/daemon/src/package/revision.rs, `Revisions`, as                 *)
-(* crates/daemon/src/http/node.rs drives them).                            *)
+(* one input: the updater's phase machine (core/src/updater/,             *)
+(* `Updater::take`) in its four forms (a generation inside the serving    *)
+(* engines, a program swapped in place, an epoch started beside the       *)
+(* serving one, a recovery of closed replicas), the retention of closed   *)
+(* epochs' weights, the epoch records it keeps, and the deployment's      *)
+(* revisions in its state directory (backends/daemon/src/package/         *)
+(* revision.rs, as backends/daemon/src/http/node.rs drives them).         *)
 (*                                                                         *)
-(* `Step(d, input, refuse)` is the daemon state after `input`, and         *)
-(* `Sent(d, input, refuse)` what it sent doing so: commands to engines,    *)
-(* requests to nodes (each with whether the node refused it, `refuse`      *)
-(* being the set of refused requests), the epoch requests are routed to,   *)
-(* and the targets' asks for room handed to the leader. `Allowed(d,       *)
-(* input)` is the guard of an input the daemon itself decides (a revision *)
-(* that converges, a start of a stored revision); every other input is    *)
-(* the environment's and always allowed. `Convergence.tla` composes this   *)
-(* function with engines, nodes, batches and blocks; the implementation's *)
-(* transitions are checked equal to it (scripts/steps.py).                 *)
+(* `Act(d, input)` is the daemon state after `input` with what it sent    *)
+(* doing so (`out`): commands to engines, which are ordered messages whose *)
+(* delivery is not awaited, the routed epoch, and requests for effects.   *)
+(* Every effect is a request whose end is a separate input: the machine   *)
+(* gives it the next ticket (`Ask`, `Phases::issue`) and awaits it        *)
+(* (`asked`); the environment carries it out and its end comes back as   *)
+(* an input of kind "done" (ticket, effect, outcome). An end of nothing   *)
+(* awaited is refused and changes nothing but the count of refusals.      *)
+(* A command that did not reach its engine ends as a "done" of effect     *)
+(* "command", which carries no ticket and is checked against the update's *)
+(* engines instead. `Allowed(d, input)` is the guard of an input the      *)
+(* daemon itself decides (a revision that converges, a start of a stored  *)
+(* revision); every other input is the environment's and always allowed.  *)
+(* `Convergence.tla` composes this function with engines, nodes, the      *)
+(* leader, batches and blocks; the implementation's transitions are       *)
+(* checked equal to it (scripts/steps.py).                                 *)
 (*                                                                         *)
 (* An update's state `u` holds the serving engines (`nodes`), and for the  *)
 (* epoch form its targets as they were spawned (`targets`), each a record *)
 (* [launch, host, head, layout, epoch, scopes, gen, shares]; indices into  *)
 (* these sequences name engines in the sets (`acked`, `parked`, ...).      *)
 (* Hosts are numbered in their names' order, which is the order the        *)
-(* daemon visits them in.                                                  *)
+(* daemon visits them in. A sequence of effects that go out one at a time *)
+(* is the update's continuation (`cont`): source copies, target spawns,   *)
+(* claims (which first await the stops of the engines whose storage they  *)
+(* reclaim), a program swap's effects, a recovery's restarts and its       *)
+(* publications.                                                           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -57,13 +67,58 @@ FirstIndex(s, P(_)) == IF \E i \in DOMAIN s : P(s[i])
                        THEN CHOOSE i \in DOMAIN s : P(s[i]) /\ \A j \in 1..(i - 1) : ~P(s[j])
                        ELSE 0
 
+Filter(s, P(_)) == Fold(s, << >>, LAMBDA acc, x : IF P(x) THEN Append(acc, x) ELSE acc)
+
 (***************************************************************************)
-(* The world one input acts on: the daemon state `d`, what was sent so    *)
-(* far `out`, and the requests the nodes refuse `refuse`.                  *)
+(* The continuation, the retention and the program swap, each one record *)
+(* shape whatever its kind, and the update record when none is in flight. *)
+(*                                                                         *)
+(* `cont.k`: "none", "copies" (`hosts`, the copy in flight `ticket`, the   *)
+(* next host's index `next`), "spawns" (the spawn in flight `ticket` of    *)
+(* launch `next`), "claims" (`steps`, the claim in flight `cursor` with     *)
+(* `ticket`, 0 while the sequence awaits the stops `awaiting` of the       *)
+(* engines `stopped` whose storage it reclaims; `err` once a claim was     *)
+(* refused; `finish` what ends it), "programs", "restarts" and            *)
+(* "publications" (the effects in flight `pending`, each [ticket, index,   *)
+(* restore, replica]).                                                     *)
+(***************************************************************************)
+NoFinish == [k |-> "none", retire |-> {}, engines |-> << >>, growHosts |-> {}, epoch |-> 0, claimed |-> FALSE]
+NoCont == [k |-> "none", ticket |-> 0, next |-> 0, hosts |-> << >>, steps |-> << >>, cursor |-> 0,
+           err |-> FALSE, finish |-> NoFinish, stopped |-> {}, awaiting |-> {}, pending |-> << >>]
+\* The retention of the weights of epochs no replica serves (`Input::Retain`): the stops in
+\* flight `stopping` ([ticket, launch]), whether one ended without proof (`unproven`), whether
+\* the hosts were asked (`began`), the retentions in flight `keeping` and whether one failed.
+NoRetention == [on |-> FALSE, epochs |-> << >>, hosts |-> << >>, stopping |-> << >>,
+                unproven |-> FALSE, began |-> FALSE, keeping |-> << >>, failed |-> FALSE]
+\* A program update's swap: its replicas ([host, launch] of the engine holding each world's first
+\* rank, the first building), the indices of those executing the target's program in the order
+\* they took it, whether the serving records state the target's program, and the standbys.
+NoProgram == [on |-> FALSE, replicas |-> << >>, swapped |-> << >>, switched |-> FALSE, standbys |-> << >>]
+
+NoUpdate ==
+    [n |-> 0, form |-> "generation", digest |-> "", se |-> 0, phase |-> "committed", back |-> FALSE,
+     failed |-> FALSE, commitAsked |-> FALSE, rollbackAsked |-> FALSE, trialBegan |-> FALSE,
+     switchBegan |-> FALSE, nodes |-> << >>, acked |-> {}, tmods |-> "", source |-> FALSE, te |-> 0,
+     launches |-> << >>, targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {},
+     draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
+     prevStopped |-> FALSE, prevExited |-> {}, weightsKept |-> {}, relaunchDue |-> {},
+     claimed |-> FALSE, keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
+     retire |-> {}, bystanders |-> << >>, program |-> NoProgram, replicas |-> << >>, rhosts |-> << >>,
+     started |-> {}, rfailed |-> FALSE]
+
+(***************************************************************************)
+(* The world one input acts on: the daemon state `d` and what was sent so *)
+(* far `out`.                                                              *)
 (***************************************************************************)
 Send(w, m) == [w EXCEPT !.out = Append(@, m)]
 U(w) == w.d.u
 SetU(w, f, v) == [w EXCEPT !.d.u[f] = v]
+SetCont(w, c) == [w EXCEPT !.d.cont = c]
+
+\* `issue`: the next ticket, which the updater awaits from now on; `Ask(w, m)` sends the effect
+\* `m`, whose `ticket` the caller states as `Ticket(w)`.
+Ticket(w) == w.d.ticket
+Ask(w, m) == Send([w EXCEPT !.d.ticket = @ + 1, !.d.asked = @ \cup {w.d.ticket}], m)
 
 Cmd(w, node, kind) == Send(w, [k |-> kind, to |-> node.launch])
 SwitchCmd(w, node, g) == Send(w, [k |-> "switch", to |-> node.launch, g |-> g])
@@ -72,35 +127,31 @@ PromoteCmd(w, node, recompute, grow) ==
 DrainCmd(w, node, epoch, shrink) ==
     Send(w, [k |-> "drain", to |-> node.launch, epoch |-> epoch, shrink |-> shrink,
              complete |-> U(w).complete])
-Stop(w, launch) == Send(w, [k |-> "stop", launch |-> launch])
+Stop(w, launch) == Ask(w, [k |-> "stop", ticket |-> Ticket(w), launch |-> launch])
 Serve(w, epoch) == Send(w, [k |-> "serve", epoch |-> epoch])
 
-\* A claim of `epoch`'s storage on `host` for `scopes`, retiring `retire`'s epochs and ending
-\* the epoch's retention of `release`'s scopes; the node's answer is in `refuse`.
-ClaimReq(w, host, epoch, scopes, retire, release) ==
-    LET refused == [k |-> "claim", host |-> host, epoch |-> epoch] \in w.refuse
-    IN Send(w, [k |-> "claim", host |-> host, epoch |-> epoch, scopes |-> scopes,
-                retire |-> retire, release |-> release, refused |-> refused])
-ClaimRefused(w, host, epoch) == [k |-> "claim", host |-> host, epoch |-> epoch] \in w.refuse
-
 (***************************************************************************)
-(* Epoch records: [status, mods, prev, gen]. `mods` names the kernel and  *)
-(* policy modules the epoch executes, `prev` the ones a generation's trial *)
-(* keeps ("none" when none), `gen` the generation its engines numbered (0  *)
-(* when none reported it).                                                 *)
+(* Epoch records: [status, mods, prev, gen]. `mods` names the modules the *)
+(* epoch executes, `prev` the ones a generation's trial keeps ("none"     *)
+(* when none), `gen` the generation its engines numbered (0 when none     *)
+(* reported it). A record is changed only where one is kept.              *)
 (***************************************************************************)
 Record(w, e, r) == [w EXCEPT !.d.recs = [x \in DOMAIN @ \cup {e} |-> IF x = e THEN r ELSE @[x]]]
-SetRec(w, e, f, v) == Record(w, e, [w.d.recs[e] EXCEPT ![f] = v])
+SetRec(w, e, f, v) == IF e \in DOMAIN w.d.recs THEN Record(w, e, [w.d.recs[e] EXCEPT ![f] = v]) ELSE w
 
 Switched(w, e) ==
-    LET r == w.d.recs[e]
-    IN Record(w, e, [r EXCEPT !.prev = r.mods, !.mods = U(w).tmods,
-                              !.status = IF r.status = "serving" THEN "trial" ELSE r.status])
-CommittedRec(w, e) == Record(w, e, [w.d.recs[e] EXCEPT !.prev = "none", !.status = "serving"])
+    IF e \notin DOMAIN w.d.recs THEN w
+    ELSE LET r == w.d.recs[e]
+         IN Record(w, e, [r EXCEPT !.prev = r.mods, !.mods = U(w).tmods,
+                                   !.status = IF r.status = "serving" THEN "trial" ELSE r.status])
+CommittedRec(w, e) ==
+    IF e \notin DOMAIN w.d.recs THEN w
+    ELSE Record(w, e, [w.d.recs[e] EXCEPT !.prev = "none", !.status = "serving"])
 RolledBackRec(w, e) ==
-    LET r == w.d.recs[e]
-    IN Record(w, e, [r EXCEPT !.mods = IF r.prev # "none" THEN r.prev ELSE r.mods,
-                              !.prev = "none", !.status = "serving"])
+    IF e \notin DOMAIN w.d.recs THEN w
+    ELSE LET r == w.d.recs[e]
+         IN Record(w, e, [r EXCEPT !.mods = IF r.prev # "none" THEN r.prev ELSE r.mods,
+                                   !.prev = "none", !.status = "serving"])
 
 \* `op` ("switched", "committed" or "rolled_back") applied to the record of each epoch of `es`
 \* in turn.
@@ -132,8 +183,8 @@ DrainsAcross(u, s) ==
     ELSE ~\E j \in DOMAIN u.targets : SharesRegions(s, u.targets[j], u.targets)
 GrowsAcross(u, t) == ~\E i \in DOMAIN u.nodes : SharesRegions(u.nodes[i], t, u.targets)
 
-\* `grow_on`: `Grow` to the scheduler node of each world of `engines` with an engine on one of
-\* `hosts`, once per world, in the order the engines are listed.
+\* `emit_grow_on`: `Grow` to the scheduler node of each world of `engines` with an engine on one
+\* of `hosts`, once per world, in the order the engines are listed.
 Heads(engines, hosts, acc) ==
     Fold(engines, acc, LAMBDA a, e :
            IF e.host \in hosts /\ e.head \notin Range(a) THEN Append(a, e.head) ELSE a)
@@ -145,72 +196,165 @@ GrowHeads(w, heads, engines) ==
 
 GrowOn(w, hosts, engines) == GrowHeads(w, Heads(engines, hosts, << >>), engines)
 
-Filter(s, P(_)) == Fold(s, << >>, LAMBDA acc, x : IF P(x) THEN Append(acc, x) ELSE acc)
-
 (***************************************************************************)
-(* Claims (`claim_everywhere`, `claim_releasing`): one per host either    *)
-(* epoch runs on, in host order, stopping at the first refusal. The       *)
-(* result is [w, err].                                                     *)
+(* Hosts, scopes and claim steps (`build_claim_steps`): one claim per     *)
+(* host, in host order; the steps of one batch end at the first refusal.  *)
 (***************************************************************************)
-Hosts(u) == {u.nodes[i].host : i \in DOMAIN u.nodes} \cup {u.targets[j].host : j \in DOMAIN u.targets}
+NodeHosts(engines) == {engines[i].host : i \in DOMAIN engines}
+Hosts(u) == NodeHosts(u.nodes) \cup NodeHosts(u.targets)
 ScopesOn(engines, host) == UNION {engines[i].scopes : i \in {j \in DOMAIN engines : engines[j].host = host}}
-
-ClaimHosts(w, hosts, epoch, keeping, retire, releasing) ==
-    Fold(hosts, [w |-> w, err |-> FALSE], LAMBDA st, h :
-           IF st.err THEN st
-           ELSE LET scopes == ScopesOn(keeping, h)
-                    released == ScopesOn(releasing, h) \ scopes
-                    w1 == ClaimReq(st.w, h, epoch, scopes, retire, released)
-                IN [w |-> w1, err |-> ClaimRefused(st.w, h, epoch)])
-ClaimEverywhere(w, epoch, keeping, retire) ==
-    ClaimHosts(w, Sorted(Hosts(U(w))), epoch, keeping, retire, << >>)
-ClaimReleasing(w, epoch, keeping, retire, releasing) ==
-    ClaimHosts(w, Sorted(Hosts(U(w))), epoch, keeping, retire, releasing)
 
 BystandersOf(u, e) == Filter(u.bystanders, LAMBDA b : b.epoch = e)
 NodesOf(u, e) == Filter(u.nodes, LAMBDA n : n.epoch = e)
 
-\* `retire_everywhere`: each previous epoch, ascending, claimed keeping every scope it
-\* executes, retiring `retire`; the first refusal is the result's.
-RetireEach(w, previous, retire, err) ==
-    Fold(previous, [w |-> w, err |-> err], LAMBDA st, e :
-           LET c == ClaimEverywhere(st.w, e, NodesOf(U(st.w), e) \o BystandersOf(U(st.w), e), retire)
-           IN [w |-> c.w, err |-> st.err \/ c.err])
-RetireEverywhere(w, retire) == RetireEach(w, Sorted(PreviousEpochs(U(w))), retire, FALSE)
+ClaimSteps(hosts, epoch, keeping, retire, releasing, batch) ==
+    [i \in 1..Len(hosts) |->
+        LET scopes == ScopesOn(keeping, hosts[i])
+        IN [host |-> hosts[i], epoch |-> epoch, scopes |-> scopes, retire |-> retire,
+            release |-> ScopesOn(releasing, hosts[i]) \ scopes, batch |-> batch]]
 
-PublishHosts(w, hosts, epoch) ==
-    Fold(hosts, w, LAMBDA x, h :
-           Send(x, [k |-> "publish", host |-> h, epoch |-> epoch,
-                    refused |-> [k |-> "publish", host |-> h, epoch |-> epoch] \in x.refuse]))
+\* `retire_everywhere_steps`: each previous epoch, ascending, claimed on every host keeping every
+\* scope it executes, retiring `retire`; one batch per epoch.
+RetireSteps(w, retire) ==
+    LET u == U(w)
+        hosts == Sorted(Hosts(u))
+        previous == Sorted(PreviousEpochs(u))
+    IN FoldRange(Len(previous), << >>, LAMBDA acc, i :
+         acc \o ClaimSteps(hosts, previous[i], NodesOf(u, previous[i]) \o BystandersOf(u, previous[i]),
+                           retire, << >>, i - 1))
+
+\* Whether the engine of launch `l`, a serving engine or a target of the epoch update `u`, was
+\* proven ended: its node reaped it (`proven`).
+Proven(u, l) ==
+    IF u.form # "epoch" THEN FALSE
+    ELSE LET i == FirstIndex(u.nodes, LAMBDA n : n.launch = l)
+         IN IF i # 0 THEN i \in u.prevExited
+            ELSE (\E j \in DOMAIN u.targets : u.targets[j].launch = l) /\ l \in u.texited
+Unproven(u, ls) == {l \in ls : ~Proven(u, l)}
+\* The epochs whose storage claims do not reclaim: those of an engine among `ls` not proven ended.
+UnprovenEpochs(u, ls) ==
+    LET open == Unproven(u, ls)
+    IN {u.nodes[i].epoch : i \in {i \in DOMAIN u.nodes : u.nodes[i].launch \in open}}
+       \cup (IF u.form = "epoch" /\ \E j \in DOMAIN u.targets : u.targets[j].launch \in open
+             THEN {u.te} ELSE {})
+
+ClaimAsk(w, s) ==
+    Ask(w, [k |-> "claim", ticket |-> Ticket(w), host |-> s.host, epoch |-> s.epoch, scopes |-> s.scopes,
+            retire |-> s.retire, release |-> s.release])
+
+ClaimsCont(steps, cursor, err, finish, ticket, stopped, awaiting) ==
+    [NoCont EXCEPT !.k = "claims", !.steps = steps, !.cursor = cursor, !.err = err, !.finish = finish,
+                   !.ticket = ticket, !.stopped = stopped, !.awaiting = awaiting]
+
+\* `begin_claims`: the first claim of `steps` once nothing of `stopped` is awaited. No claim
+\* retires the storage of an epoch whose engines among `stopped` were not proven ended, nor
+\* releases its scopes; with no steps the sequence ends at once, as `Fin` states.
+\* Hazard `ReclaimUnproven`: the claims reclaim it all the same.
+BeginWith(w, steps, finish, stopped, Fin(_, _, _, _, _)) ==
+    LET open == IF "ReclaimUnproven" \in Hazards THEN {} ELSE UnprovenEpochs(U(w), stopped)
+        kept == [i \in DOMAIN steps |->
+                   [steps[i] EXCEPT !.retire = @ \ open,
+                                    !.release = IF steps[i].epoch \in open THEN {} ELSE @]]
+    IN IF kept # << >>
+       THEN ClaimAsk(SetCont(w, ClaimsCont(kept, 1, FALSE, finish, Ticket(w), stopped, {})), kept[1])
+       ELSE Fin(w, finish, stopped, FALSE, FALSE)
+
+\* `start_claim_seq`: the claims await the stops of the engines whose storage they reclaim that
+\* are not proven ended. Hazard `ReclaimUnproven`: they go out at once.
+StartWith(w, steps, finish, stopped, Fin(_, _, _, _, _)) ==
+    LET awaiting == IF "ReclaimUnproven" \in Hazards THEN {} ELSE Unproven(U(w), stopped)
+    IN IF awaiting # {} THEN SetCont(w, ClaimsCont(steps, 1, FALSE, finish, 0, stopped, awaiting))
+       ELSE BeginWith(w, steps, finish, stopped, Fin)
+
+(***************************************************************************)
+(* `finish_if_ended`: an update that ended and awaits no effect of its    *)
+(* continuation leaves; the updater keeps nothing of it but how it ended. *)
+(***************************************************************************)
+EndedKept == 16
+
+Settle(w) ==
+    IF ~w.d.active \/ ~Ended(U(w).phase) \/ w.d.cont.k # "none" THEN w
+    ELSE LET u == U(w)
+             marks == IF u.phase = "rolled_back" /\ u.failed THEN w.d.unavailable \cup {u.digest}
+                      ELSE w.d.unavailable
+             ended == IF Len(w.d.ended) = EndedKept THEN Tail(w.d.ended) ELSE w.d.ended
+         IN [w EXCEPT !.d.active = FALSE, !.d.unavailable = marks, !.d.retire = @ \cup u.retire,
+                      !.d.ended = Append(ended, <<u.n, u.phase>>), !.d.trial = FALSE,
+                      !.d.u = NoUpdate]
+
+\* `set_stage_and_emit`: the phase the update enters; the acknowledgements it waits for start
+\* empty.
+Enter(w, phase) == [w EXCEPT !.d.u.phase = phase, !.d.u.acked = {}]
 
 StopAll(w, engines) == Fold(engines, w, LAMBDA x, e : Stop(x, e.launch))
 
-\* Each previous epoch some bystander still executes: its moved engines' scopes released.
-ReleaseShared(w, shared, err) ==
-    Fold(shared, [w |-> w, err |-> err], LAMBDA st, e :
-           LET c == ClaimReleasing(st.w, e, BystandersOf(U(st.w), e), {}, NodesOf(U(st.w), e))
-           IN [w |-> c.w, err |-> st.err \/ c.err])
+(***************************************************************************)
+(* The claims of an abandoned epoch update (`abandon_claims` and the      *)
+(* abandon's end of `complete_claim_seq`): its target epoch, once claimed, *)
+(* is retired everywhere once its targets are proven ended; an unclaimed  *)
+(* one is retired by the next epoch update's first claim, as long as its  *)
+(* targets are proven ended, and its storage stays held otherwise.        *)
+(* `reply` tells the end of the last claim's reply from an end with no    *)
+(* claim sent.                                                            *)
+(***************************************************************************)
+AbandonEnd(w, f, stopped, err, reply) ==
+    IF (reply /\ ~err) \/ (~reply /\ f.claimed)
+    THEN Settle(GrowOn(w, f.growHosts, U(w).nodes))
+    ELSE LET proven == Unproven(U(w), stopped) = {}
+         IN Settle(IF proven THEN SetU(w, "retire", U(w).retire \cup {f.epoch}) ELSE w)
 
-(***************************************************************************)
-(* `enter`: the phase the update enters; the acknowledgements it waits    *)
-(* for start empty.                                                        *)
-(***************************************************************************)
-Enter(w, phase) == [w EXCEPT !.d.u.phase = phase, !.d.u.acked = {}]
+AbandonClaims(w) ==
+    LET u == U(w)
+        steps == IF u.claimed THEN RetireSteps(w, {u.te}) ELSE << >>
+        f == [NoFinish EXCEPT !.k = "abandon", !.epoch = u.te, !.growHosts = NodeHosts(u.targets),
+                              !.claimed = u.claimed]
+    IN IF u.form # "epoch" THEN w
+       ELSE StartWith(w, steps, f, {u.targets[j].launch : j \in DOMAIN u.targets}, AbandonEnd)
 
 (***************************************************************************)
 (* `abandon`: the new is dropped before anything served it.               *)
 (***************************************************************************)
 Abandon(w) ==
     LET w0 == SetU(w, "failed", TRUE)
-    IN IF U(w).form = "generation"
-       THEN Enter(Fold(U(w).nodes, w0, LAMBDA x, n : Cmd(x, n, "rollback")), "abandoned")
-       ELSE LET u == U(w)
-                w1 == StopAll(SetRec(w0, u.te, "status", "released"), u.targets)
+        u == U(w)
+    IN IF u.form # "epoch"
+       THEN \* A program update sent its engines no command: nothing is discarded on them.
+            LET w1 == IF u.program.on THEN w0 ELSE Fold(u.nodes, w0, LAMBDA x, n : Cmd(x, n, "rollback"))
+            IN Settle(Enter(w1, "abandoned"))
+       ELSE LET w1 == StopAll(SetRec(w0, u.te, "status", "released"), u.targets)
                 w2 == Enter(w1, "abandoned")
-                hosts == {u.targets[j].host : j \in DOMAIN u.targets}
-                r == IF u.claimed THEN RetireEverywhere(w2, {u.te}) ELSE [w |-> w2, err |-> TRUE]
-            IN IF u.claimed /\ ~r.err THEN GrowOn(r.w, hosts, u.nodes)
-               ELSE SetU(r.w, "retire", U(r.w).retire \cup {u.te})
+            \* With an effect in flight its end comes first, and the abandon's claims start then.
+            IN IF w2.d.cont.k = "none" THEN AbandonClaims(w2) ELSE w2
+
+(***************************************************************************)
+(* The end of a claim sequence (`complete_claim_seq`, and with no claim   *)
+(* sent `complete_claim_seq_ok`, `reply` FALSE).                          *)
+(***************************************************************************)
+PrepareClaimed(w, f) ==
+    LET w1 == SetU(SetU(w, "claimed", TRUE), "retire", {})
+    IN IF f.retire = {} THEN w1 ELSE GrowOn(w1, f.growHosts, f.engines)
+
+ClaimsEnd(w, f, stopped, err, reply) ==
+    CASE f.k = "prepare" ->
+            IF Ended(U(w).phase) THEN AbandonClaims(w)
+            ELSE IF err THEN Abandon(w)
+            ELSE PrepareClaimed(w, f)
+      [] f.k = "abandon" -> AbandonEnd(w, f, stopped, err, reply)
+      [] f.k = "commit" -> Settle(GrowOn(w, f.growHosts, f.engines))
+      [] f.k = "rollback" -> Settle(Enter(GrowOn(w, f.growHosts, U(w).nodes), "rolled_back"))
+
+BeginClaims(w, steps, finish, stopped) == BeginWith(w, steps, finish, stopped, ClaimsEnd)
+StartClaims(w, steps, finish, stopped) == StartWith(w, steps, finish, stopped, ClaimsEnd)
+
+\* `resolve_stops`: the stops the claim sequence awaits that are now resolved, `dropped`'s
+\* (a launch whose stop ended without proof, 0 for none) and every engine proven ended; its
+\* claims start once it awaits none.
+ResolveStops(w, dropped) ==
+    LET c == w.d.cont
+    IN IF ~w.d.active \/ c.k # "claims" \/ c.ticket # 0 \/ c.awaiting = {} THEN w
+       ELSE LET left == Unproven(U(w), c.awaiting) \ {dropped}
+            IN IF left # {} THEN [w EXCEPT !.d.cont.awaiting = left]
+               ELSE BeginClaims(SetCont(w, NoCont), c.steps, c.finish, c.stopped)
 
 (***************************************************************************)
 (* `previous_serves`: a previous-epoch engine serves again on the way      *)
@@ -230,8 +374,9 @@ PromotePrevious(w, i) ==
 (* `progress` and what it fires.                                           *)
 (***************************************************************************)
 Prepared(u) ==
-    IF u.form = "generation" THEN u.acked = DOMAIN u.nodes
-    ELSE u.targets # << >> /\ u.parked = DOMAIN u.targets
+    CASE u.form = "generation" -> u.acked = DOMAIN u.nodes
+      [] u.form = "epoch" -> u.targets # << >> /\ u.parked = DOMAIN u.targets
+      [] OTHER -> FALSE
 
 SwitchEach(w, ns) == Fold(ns, w, LAMBDA x, n : SwitchCmd(x, n, n.gen))
 PromoteTargets(w, ts) ==
@@ -239,27 +384,34 @@ PromoteTargets(w, ts) ==
 
 Switch(w) ==
     LET w1 == SetU(Enter(w, "switching"), "switchBegan", TRUE)
-    IN IF U(w).form = "generation" THEN SwitchEach(w1, U(w).nodes)
+    IN IF U(w).form # "epoch" THEN SwitchEach(w1, U(w).nodes)
        ELSE PromoteTargets(w1, U(w).targets)
 
-(***************************************************************************)
-(* `committed`: the decision is recorded, then the kept side released.    *)
-(***************************************************************************)
+PublishHosts(w, hosts, epoch) ==
+    Fold(hosts, w, LAMBDA x, h : Ask(x, [k |-> "publish", ticket |-> Ticket(x), host |-> h, epoch |-> epoch]))
+
 CommitEach(w, ns) == Fold(ns, w, LAMBDA x, n : Cmd(x, n, "commit"))
 
+\* `committed`: the decision is recorded, then the kept side released: in the epoch form every
+\* host publishes the epoch, the previous engines are stopped and their storage is reclaimed
+\* once they are proven ended (retired where no bystander executes the epoch, the moved
+\* engines' scopes released where one does).
 Committed(w) ==
     LET u == U(w)
-        w1 == IF u.form = "generation" THEN OnRecords(w, PreviousRecords(w), "committed")
-              ELSE SetRec(w, u.te, "status", "serving")
-        w2 == Enter(w1, "committed")
-    IN IF u.form = "generation" THEN CommitEach(w2, u.nodes)
-       ELSE LET w3 == PublishHosts(w2, Sorted(Hosts(u)), u.te)
-                w4 == StopAll(w3, u.nodes)
+    IN IF u.form # "epoch"
+       THEN Settle(CommitEach(Enter(OnRecords(w, PreviousRecords(w), "committed"), "committed"), u.nodes))
+       ELSE LET hosts == Sorted(Hosts(u))
+                w1 == Enter(SetRec(w, u.te, "status", "serving"), "committed")
+                w2 == StopAll(PublishHosts(w1, hosts, u.te), u.nodes)
                 retired == {e \in PreviousEpochs(u) : BystandersOf(u, e) = << >>}
-                shared == PreviousEpochs(u) \ retired
-                c == ClaimEverywhere(w4, u.te, u.targets, retired)
-                s == ReleaseShared(c.w, Sorted(shared), c.err)
-            IN GrowOn(s.w, {u.nodes[i].host : i \in DOMAIN u.nodes}, u.targets)
+                shared == Sorted(PreviousEpochs(u) \ retired)
+                steps == FoldRange(Len(shared), ClaimSteps(hosts, u.te, u.targets, retired, << >>, 0),
+                                   LAMBDA acc, s :
+                                     acc \o ClaimSteps(hosts, shared[s], BystandersOf(u, shared[s]), {},
+                                                       NodesOf(u, shared[s]), s))
+            IN StartClaims(w2, steps,
+                           [NoFinish EXCEPT !.k = "commit", !.growHosts = NodeHosts(u.nodes), !.engines = u.targets],
+                           {u.nodes[i].launch : i \in DOMAIN u.nodes})
 
 (***************************************************************************)
 (* `progress_rollback`, `roll_back`, `progress_switch`, `progress`.        *)
@@ -283,25 +435,147 @@ ProgressRollback(w) ==
     \* Hazard `EarlyRolledBack`: the rollback ends once it is decided, whatever the engines
     \* acknowledged and whichever targets still run.
     IN IF ~allServe /\ ~early THEN w
-       ELSE IF u.form = "generation"
-            THEN Enter(IF u.trialBegan THEN OnRecords(w, PreviousRecords(w), "rolled_back") ELSE w,
-                       "rolled_back")
+       ELSE IF u.form # "epoch"
+            THEN Settle(Enter(IF u.trialBegan THEN OnRecords(w, PreviousRecords(w), "rolled_back") ELSE w,
+                              "rolled_back"))
             ELSE LET w1 == IF ~u.tdraining THEN DrainTargets(SetU(w, "tdraining", TRUE)) ELSE w
-                 IN IF U(w1).tleft # DOMAIN u.targets THEN (IF early THEN Enter(w1, "rolled_back") ELSE w1)
-                    ELSE LET w2 == StopAll(w1, u.targets)
-                             retire == U(w2).retire \cup {u.te}
-                             r == RetireEverywhere(SetU(w2, "retire", {}), retire)
-                             hosts == {u.targets[j].host : j \in DOMAIN u.targets}
-                         IN Enter(GrowOn(r.w, hosts, u.nodes), "rolled_back")
+                 IN IF U(w1).tleft # DOMAIN u.targets
+                    THEN (IF early THEN Settle(Enter(w1, "rolled_back")) ELSE w1)
+                    \* Every target left: each is stopped, and the target epoch's storage is
+                    \* reclaimed once they are proven ended.
+                    ELSE LET retire == U(w1).retire \cup {u.te}
+                             w2 == StopAll(SetU(w1, "retire", {}), u.targets)
+                         IN StartClaims(w2, RetireSteps(w2, retire),
+                                        [NoFinish EXCEPT !.k = "rollback", !.growHosts = NodeHosts(u.targets)],
+                                        {u.targets[j].launch : j \in DOMAIN u.targets})
+
+(***************************************************************************)
+(* A program update (`UpdateForm::Program`): the first replica's engine   *)
+(* builds the target's modules and takes its program (`Program` effect),  *)
+(* every other replica then installs them; the update commits once every  *)
+(* replica took it, and its parked standbys install it then (effects whose *)
+(* ends no update awaits). A replica that does not take it takes the      *)
+(* update back by restoring every replica that did; a first replica that  *)
+(* declines it as a generation's change leaves a generation update.       *)
+(***************************************************************************)
+ProgramReplicas(nodes) ==
+    Fold(nodes, << >>, LAMBDA acc, n :
+           IF n.launch = n.head THEN Append(acc, [host |-> n.host, launch |-> n.launch]) ELSE acc)
+
+ProgramAsk(w, launch, build, restore) ==
+    Ask(w, [k |-> "program", ticket |-> Ticket(w), launch |-> launch, build |-> build, restore |-> restore])
+Pending(ticket, index, restore, replica) ==
+    [ticket |-> ticket, index |-> index, restore |-> restore, replica |-> replica]
+ProgramsCont(pending) == [NoCont EXCEPT !.k = "programs", !.pending = pending]
+
+MarkSwapped(w, i, add) ==
+    SetU(w, "program", [U(w).program EXCEPT !.swapped = Filter(@, LAMBDA x : x # i) \o (IF add THEN <<i>> ELSE << >>)])
+
+StartProgram(w) ==
+    LET first == U(w).program.replicas[1]
+    IN ProgramAsk(SetCont(w, ProgramsCont(<<Pending(Ticket(w), 1, FALSE, 0)>>)), first.launch, TRUE, FALSE)
+
+\* The serving epochs' records state the target's program, keeping the one they stated before.
+SwitchProgramRecords(w) ==
+    LET w1 == OnRecords(w, PreviousRecords(w), "switched")
+    IN SetU(SetU(w1, "switchBegan", TRUE), "program", [U(w1).program EXCEPT !.switched = TRUE])
+
+CommitProgram(w) ==
+    LET w1 == OnRecords(w, PreviousRecords(w), "committed")
+        w2 == Fold(U(w1).program.standbys, w1, LAMBDA x, s : ProgramAsk(x, s.launch, FALSE, FALSE))
+    IN Settle(Enter(w2, "committed"))
+
+ProgramRolledBack(w) ==
+    LET w1 == IF U(w).program.switched THEN OnRecords(w, PreviousRecords(w), "rolled_back") ELSE w
+    IN Settle(Enter(w1, "rolled_back"))
+
+\* `program_roll_back`: every replica executing the target's program is restored to the serving
+\* one, beside the program effects `rest` still in flight.
+ProgramRollBack(w, rest) ==
+    LET u == U(w)
+        w1 == Enter(SetU(SetU(SetU(SetCont(w, NoCont), "failed", TRUE), "rollbackAsked", FALSE), "back", TRUE),
+                    "switching")
+        st == Fold(u.program.swapped, [w |-> w1, p |-> rest], LAMBDA s, i :
+                     [w |-> ProgramAsk(s.w, u.program.replicas[i].launch, FALSE, TRUE),
+                      p |-> Append(s.p, Pending(Ticket(s.w), i, TRUE, 0))])
+    IN IF st.p = << >> THEN ProgramRolledBack(st.w) ELSE SetCont(st.w, ProgramsCont(st.p))
+
+ProgramBuilt(w, i, rest) ==
+    LET w1 == SwitchProgramRecords(MarkSwapped(SetCont(w, NoCont), i, TRUE))
+        replicas == U(w1).program.replicas
+        others == [j \in 1..(Len(replicas) - 1) |-> IF j < i THEN j ELSE j + 1]
+    IN IF others = << >> /\ rest = << >> THEN CommitProgram(w1)
+       ELSE LET st == Fold(others, [w |-> Enter(w1, "switching"), p |-> rest], LAMBDA s, j :
+                             [w |-> ProgramAsk(s.w, replicas[j].launch, FALSE, FALSE),
+                              p |-> Append(s.p, Pending(Ticket(s.w), j, FALSE, 0))])
+            IN IF st.p = << >> THEN CommitProgram(st.w) ELSE SetCont(st.w, ProgramsCont(st.p))
+
+PrepareEach(w, ns) == Fold(ns, w, LAMBDA x, n : Cmd(x, n, "prepare"))
+
+\* `prepare_generation`: with the deployment package's source the update copies it to every
+\* host of its engines first, one copy at a time, then has them prepare.
+PrepareGeneration(w) ==
+    LET u == U(w)
+        hosts == IF u.source THEN Sorted(NodeHosts(u.nodes)) ELSE << >>
+    IN IF hosts # << >>
+       THEN Ask(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hosts, !.next = 2, !.ticket = Ticket(w)]),
+                [k |-> "copy", ticket |-> Ticket(w), host |-> hosts[1]])
+       ELSE PrepareEach(w, u.nodes)
+
+ProgramDeclined(w) == PrepareGeneration(SetU(SetCont(w, NoCont), "program", NoProgram))
+
+ProgramUnbuilt(w, rest) == Abandon(SetCont(w, IF rest # << >> THEN ProgramsCont(rest) ELSE NoCont))
+
+ProgramInstalled(w, i, rest, ok) ==
+    IF ~ok THEN ProgramRollBack(w, rest)
+    ELSE LET w1 == MarkSwapped(w, i, TRUE)
+         IN IF U(w1).rollbackAsked THEN ProgramRollBack(w1, rest)
+            ELSE IF rest = << >> THEN CommitProgram(SetCont(w1, NoCont))
+            ELSE SetCont(w1, ProgramsCont(rest))
+
+\* A program effect of an update going back ended: a replica that took the target's program
+\* after the update went back is restored too; once none is in flight the update ends.
+ProgramRestoreDone(w, i, restore, rest, ok) ==
+    LET u == U(w)
+    IN IF ~((u.phase = "switching" /\ u.back) \/ u.phase = "abandoned") THEN w
+       ELSE LET st == IF ~restore /\ ok
+                      THEN LET w1 == MarkSwapped(w, i, TRUE)
+                           IN [w |-> ProgramAsk(w1, u.program.replicas[i].launch, FALSE, TRUE),
+                               p |-> Append(rest, Pending(Ticket(w1), i, TRUE, 0))]
+                      ELSE IF restore THEN [w |-> MarkSwapped(w, i, FALSE), p |-> rest]
+                      ELSE [w |-> w, p |-> rest]
+            IN IF st.p # << >> THEN SetCont(st.w, ProgramsCont(st.p))
+               ELSE IF u.phase = "abandoned" THEN Settle(SetCont(st.w, NoCont))
+               ELSE ProgramRolledBack(SetCont(st.w, NoCont))
+
+\* `program_done`: the end of a program effect of the update's swap.
+ProgramDone(w, ticket, outcome) ==
+    LET c == w.d.cont
+        at == FirstIndex(c.pending, LAMBDA p : p.ticket = ticket)
+        u == U(w)
+    IN IF c.k # "programs" \/ at = 0 \/ ~w.d.active \/ ~u.program.on THEN w
+       ELSE LET entry == c.pending[at]
+                rest == [j \in 1..(Len(c.pending) - 1) |-> IF j < at THEN c.pending[j] ELSE c.pending[j + 1]]
+                ok == outcome.k = "done"
+            IN IF ~entry.restore /\ u.phase = "preparing" /\ ~u.back
+               THEN IF ok THEN ProgramBuilt(w, entry.index, rest)
+                    ELSE IF outcome.k = "declined" /\ rest = << >> THEN ProgramDeclined(w)
+                    ELSE ProgramUnbuilt(w, rest)
+               ELSE IF ~entry.restore /\ u.phase = "switching" /\ ~u.back
+               THEN ProgramInstalled(w, entry.index, rest, ok)
+               ELSE ProgramRestoreDone(w, entry.index, entry.restore, rest, ok)
 
 \* `roll_back`: the switch run back, `failed` the index of the engine that is the failure
 \* (0 for none).
 RollBack(w, failed) ==
-    IF U(w).phase = "switching" /\ U(w).back THEN w
+    IF ~w.d.active \/ (U(w).phase = "switching" /\ U(w).back) THEN w
+    \* A program update switching its replicas' programs goes back by restoring them.
+    ELSE IF U(w).program.on /\ U(w).phase = "switching" /\ U(w).form # "epoch"
+    THEN ProgramRollBack(w, IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>)
     ELSE
     LET w1 == Enter(SetU(SetU(w, "failed", TRUE), "back", TRUE), "switching")
         u == U(w1)
-    IN IF u.form = "generation"
+    IN IF u.form # "epoch"
        THEN LET w2 == FoldRange(Len(u.nodes), w1, LAMBDA x, i :
                                   IF i = failed THEN SetU(x, "acked", U(x).acked \cup {i})
                                   ELSE Cmd(x, u.nodes[i], "rollback"))
@@ -310,22 +584,27 @@ RollBack(w, failed) ==
                 w3 == IF failed # 0 /\ failed \notin u.tleft
                       THEN Stop(SetU(w2, "tleft", u.tleft \cup {failed}), u.targets[failed].launch)
                       ELSE w2
-                \* The previous epoch first: one never drained serves on, one drained is
-                \* promoted again, one stopped or gone is started again by its owner.
-                p == FoldRange(Len(u.nodes), [w |-> w3, still |-> << >>], LAMBDA st, i :
-                                 IF U(st.w).prevStopped \/ i \in U(st.w).prevExited
-                                 THEN [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i})]
-                                 ELSE IF ~U(st.w).draining
-                                 THEN [st EXCEPT !.still = Append(@, i)]
-                                 ELSE IF i \in U(st.w).drained
-                                 THEN [st EXCEPT !.w = PromotePrevious(@, i)]
+                \* The previous epoch's engines: one stopped or gone is started again by its
+                \* owner, one drained is promoted again, one never drained serves on.
+                p == FoldRange(Len(u.nodes), [w |-> w3, relaunch |-> << >>, promote |-> << >>, still |-> << >>],
+                               LAMBDA st, i :
+                                 IF u.prevStopped \/ i \in u.prevExited
+                                 THEN IF i \in U(st.w).relaunchDue THEN st
+                                      ELSE [st EXCEPT !.w = SetU(@, "relaunchDue", U(@).relaunchDue \cup {i}),
+                                                      !.relaunch = Append(@, i)]
+                                 ELSE IF ~u.draining THEN [st EXCEPT !.still = Append(@, i)]
+                                 ELSE IF i \in u.drained THEN [st EXCEPT !.promote = Append(@, i)]
                                  ELSE st)
-                w4 == Fold(p.still, p.w, LAMBDA x, i : PreviousServes(x, i))
-                \* Hazard: the target's storage retired as soon as the rollback is decided.
-                w5 == IF "RetireEarly" \in Hazards
-                      THEN LET r == RetireEverywhere(w4, {u.te}) IN r.w
-                      ELSE w4
-            IN ProgressRollback(w5)
+                w4 == Fold(p.relaunch, p.w, LAMBDA x, i :
+                             Ask(x, [k |-> "relaunch", ticket |-> Ticket(x), launch |-> u.nodes[i].launch]))
+                w5 == Fold(p.promote, w4, LAMBDA x, i : PromotePrevious(x, i))
+                w6 == Fold(p.still, w5, LAMBDA x, i : PreviousServes(x, i))
+                \* Hazard `RetireEarly`: the target's storage retired as soon as the rollback is
+                \* decided.
+                w7 == IF "RetireEarly" \in Hazards
+                      THEN Fold(RetireSteps(w6, {u.te}), w6, LAMBDA x, s : ClaimAsk(x, s))
+                      ELSE w6
+            IN ProgressRollback(w7)
 
 ProgressSwitch(w) ==
     LET u == U(w)
@@ -335,18 +614,23 @@ ProgressSwitch(w) ==
         done == IF u.form = "epoch" THEN u1.draining /\ u1.drained = DOMAIN u1.nodes
                 ELSE u1.acked = DOMAIN u1.nodes
     IN IF ~done THEN w1
-       ELSE LET w2 == IF u.form = "generation" THEN OnRecords(w1, PreviousRecords(w1), "switched")
+       ELSE LET asked == u1.rollbackAsked
+                commit == ~asked /\ u1.commitAsked
+                \* The previous epoch is stopped for the trial unless it stays parked.
+                stops == u.form = "epoch" /\ ~asked /\ u.keeps # "parked"
+                w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                       ELSE SetRec(w1, u.te, "status", "trial")
-                w3 == Enter(SetU(w2, "trialBegan", TRUE), "trial")
-            IN IF U(w3).rollbackAsked THEN RollBack(SetU(w3, "rollbackAsked", FALSE), 0)
-               ELSE LET w4 == IF u.form = "epoch" /\ u.keeps # "parked"
-                              THEN StopAll(SetU(w3, "prevStopped", TRUE), U(w3).nodes)
-                              ELSE w3
-                    IN IF U(w4).commitAsked THEN Committed(SetU(w4, "commitAsked", FALSE)) ELSE w4
+                w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
+                                       !.d.u.rollbackAsked = FALSE,
+                                       !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial")
+            IN IF asked THEN RollBack(w3, 0)
+               ELSE LET w4 == IF stops THEN StopAll(w3, U(w3).nodes) ELSE w3
+                    IN IF commit THEN Committed(w4) ELSE w4
 
 Progress(w) ==
     LET u == U(w)
-    IN IF u.phase = "preparing" /\ Prepared(u) THEN Switch(w)
+    IN IF w.d.cont.k # "none" \/ ~w.d.active \/ u.program.on THEN w
+       ELSE IF u.phase = "preparing" /\ Prepared(u) THEN Switch(w)
        ELSE IF u.phase = "switching" /\ ~u.back THEN ProgressSwitch(w)
        ELSE IF u.phase = "switching" /\ u.back THEN ProgressRollback(w)
        ELSE w
@@ -362,17 +646,18 @@ NodeOf(u, host, launch) ==
 
 IsFailure(r) == r.k \in {"fault"}
 
-\* `refuse_room`: an ask for room no update makes room for is refused.
+\* An ask for room no update makes room for is refused.
 RefuseRoom(w, launch, r) ==
     IF r.k = "room_wanted" THEN Send(w, [k |-> "room", to |-> launch, id |-> r.id, refused |-> TRUE]) ELSE w
 
 GenerationReport(w, i, r) ==
     LET u == U(w)
-    IN IF u.phase = "preparing" THEN
+    \* A program update commands its engines nothing: no report answers what it awaits.
+    IN IF u.program.on THEN w
+       ELSE IF u.phase = "preparing" THEN
           IF r.k = "prepared"
           THEN SetU(SetU(w, "nodes", [u.nodes EXCEPT ![i].gen = r.g]), "acked", u.acked \cup {i})
-          ELSE IF r.k = "prepare_failed" THEN Abandon(w)
-          ELSE IF IsFailure(r) THEN Abandon(w) ELSE w
+          ELSE IF r.k = "prepare_failed" \/ IsFailure(r) THEN Abandon(w) ELSE w
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "switched" THEN SetU(w, "acked", u.acked \cup {i})
        ELSE IF (u.phase = "switching" /\ ~u.back /\ r.k = "rolled_back") \/ (u.phase = "trial" /\ r.k = "rolled_back")
             THEN RollBack(w, i)
@@ -389,8 +674,8 @@ TargetReport(w, j, r) ==
             IN SetU(w2, "parked", u.parked \cup {j})
        ELSE IF r.k = "room_wanted" /\ u.phase # "preparing" THEN RefuseRoom(w, t.launch, r)
        ELSE IF u.phase = "preparing" /\ r.k = "room_wanted"
-            THEN Send(w, [k |-> "room_wanted", launch |-> t.launch, id |-> r.id])
-       ELSE IF u.phase = "preparing" THEN (IF IsFailure(r) THEN Abandon(w) ELSE w)
+            THEN Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> u.n, host |-> t.host, launch |-> t.launch, id |-> r.id])
+       ELSE IF u.phase = "preparing" THEN (IF IsFailure(r) \/ r.k = "prepare_failed" THEN Abandon(w) ELSE w)
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "serving"
             THEN IF w.d.recs[u.te].gen # 0 /\ w.d.recs[u.te].gen # r.g THEN RollBack(w, j)
                  ELSE SetU(IF u.tserving = {} THEN Serve(w, u.te) ELSE w, "tserving", u.tserving \cup {j})
@@ -412,14 +697,12 @@ PreviousReport(w, i, r) ==
             THEN GrowOn(w, {r.host}, Filter(u.targets, LAMBDA t : GrowsAcross(u, t)))
        ELSE w
 
-AsksRoom(r) == r.k = "room_wanted"
-
 ReportArrived(w, host, launch, r) ==
     LET u == U(w)
         at == NodeOf(u, host, launch)
     IN IF at.i = 0 THEN RefuseRoom(w, launch, r)
-       ELSE IF ~at.target /\ AsksRoom(r) THEN RefuseRoom(w, launch, r)
-       ELSE IF u.form = "generation" THEN GenerationReport(w, at.i, r)
+       ELSE IF ~at.target /\ r.k = "room_wanted" THEN RefuseRoom(w, launch, r)
+       ELSE IF u.form # "epoch" THEN GenerationReport(w, at.i, r)
        ELSE IF at.target THEN TargetReport(w, at.i, r)
        ELSE PreviousReport(w, at.i, r)
 
@@ -431,170 +714,395 @@ Hello(w, host, launch, build) ==
        ELSE IF u.build = build THEN w
        ELSE Abandon(w)
 
-\* `keep_weights`: a host asked once to keep the previous epoch's weights.
+\* `keep_weights`: the previous epoch's engine `i`, stopped for the trial, was proven ended: once
+\* every engine of its epoch on its host is, the host keeps the epoch's weights and releases the
+\* rest of its exclusive storage there, once per host; a host where a bystander executes the
+\* epoch keeps its storage whole.
 KeepWeights(w, i) ==
     LET u == U(w)
         n == u.nodes[i]
         shared == \E b \in Range(BystandersOf(u, n.epoch)) : b.host = n.host
-    IN IF u.phase # "trial" \/ ~u.prevStopped THEN w
-       ELSE LET asked == \E k \in u.weightsKept : u.nodes[k].host = n.host
-                w1 == SetU(SetU(w, "prevExited", u.prevExited \cup {i}), "weightsKept", u.weightsKept \cup {i})
-            IN IF asked \/ shared THEN w1
-               ELSE Send(w1, [k |-> "keep", host |-> n.host, epoch |-> n.epoch, toHost |-> u.keeps = "host",
-                              refused |-> [k |-> "keep", host |-> n.host, epoch |-> n.epoch] \in w.refuse])
+        exited == u.prevExited \cup {i}
+        all == \A m \in DOMAIN u.nodes : u.nodes[m].epoch = n.epoch /\ u.nodes[m].host = n.host => m \in exited
+        asked == \E k \in u.weightsKept : u.nodes[k].host = n.host
+    IN IF u.phase # "trial" \/ u.form # "epoch" \/ ~u.prevStopped THEN w
+       ELSE LET w1 == SetU(w, "prevExited", exited)
+            IN IF ~all \/ asked THEN w1
+               ELSE LET w2 == SetU(w1, "weightsKept", u.weightsKept \cup {i})
+                    IN IF shared THEN w2
+                       ELSE Ask(w2, [k |-> "keep", ticket |-> Ticket(w2), host |-> n.host, epoch |-> n.epoch,
+                                     toHost |-> u.keeps = "host"])
+
+\* `prove_exit`: the engine of `launch` was proven ended: its node reaped it.
+ProveExit(w, launch) ==
+    LET u == U(w)
+        t == IF u.form = "epoch" THEN FirstIndex(u.targets, LAMBDA x : x.launch = launch) ELSE 0
+        i == FirstIndex(u.nodes, LAMBDA x : x.launch = launch)
+    IN IF t # 0 THEN SetU(w, "texited", u.texited \cup {launch})
+       ELSE IF i = 0 \/ u.form # "epoch" THEN w
+       ELSE IF u.phase = "trial" /\ u.prevStopped THEN KeepWeights(w, i)
+       ELSE SetU(w, "prevExited", u.prevExited \cup {i})
 
 Exit(w, host, launch) ==
     LET u == U(w)
         at == NodeOf(u, host, launch)
         i == at.i
     IN IF i = 0 THEN w
-       ELSE IF u.form = "generation"
+       ELSE IF u.form # "epoch" /\ u.program.on
+            \* A program update's replica exited: the update is abandoned while the first
+            \* replica builds, and goes back once the replicas switch.
             THEN IF u.phase = "preparing" THEN Abandon(w)
+                 ELSE IF u.phase = "switching" /\ ~u.back /\ u.switchBegan
+                 THEN ProgramRollBack(w, IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>)
+                 ELSE w
+       ELSE IF u.form # "epoch"
+            THEN IF u.phase = "preparing" THEN Abandon(w)
+                 \* An engine that exits while the rollback runs sends no `RolledBack`.
+                 ELSE IF u.phase = "switching" /\ u.back THEN SetU(w, "acked", u.acked \cup {i})
                  ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(w, i) ELSE w
        ELSE IF at.target
-            THEN LET w1 == SetU(w, "tleft", u.tleft \cup {i})
+            \* Its node reaped it: the target is proven ended.
+            THEN LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
                  IN IF u.phase = "preparing" THEN Abandon(w1)
                     ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(w1, i)
                     ELSE w1
        ELSE LET w1 == SetU(w, "prevExited", u.prevExited \cup {i})
-            IN IF u.phase = "preparing" THEN Abandon(w1)
-               ELSE IF u.phase = "switching" /\ ~u.back THEN SetU(w1, "drained", u.drained \cup {i})
-               ELSE IF u.phase = "switching" /\ u.back
-                    THEN LET w2 == SetU(w1, "drained", u.drained \ {i})
-                         IN IF i \notin u.acked THEN SetU(w2, "relaunchDue", u.relaunchDue \cup {i}) ELSE w2
-               ELSE IF u.phase = "trial" /\ u.prevStopped THEN KeepWeights(w1, i)
-               ELSE w1
+                w2 == IF u.phase = "switching" /\ ~u.back THEN SetU(w1, "drained", u.drained \cup {i})
+                      ELSE IF u.phase = "switching" /\ u.back
+                      THEN LET w3 == SetU(w1, "drained", u.drained \ {i})
+                           \* The previous epoch's engine exited during the rollback: it starts
+                           \* again.
+                           IN IF i \notin u.acked /\ i \notin u.relaunchDue
+                              THEN Ask(SetU(w3, "relaunchDue", u.relaunchDue \cup {i}),
+                                       [k |-> "relaunch", ticket |-> Ticket(w3), launch |-> launch])
+                              ELSE w3
+                      ELSE w1
+            IN IF u.phase = "preparing" THEN Abandon(w2)
+               ELSE IF u.phase = "trial" /\ u.prevStopped THEN KeepWeights(w2, i)
+               ELSE w2
 
-\* `Update::advance`: each event while the update has not ended, then `progress`.
+(***************************************************************************)
+(* The end of a stop, and a command that did not reach its engine.        *)
+(***************************************************************************)
+\* `stop_ended`: only a proven end lets the storage the engine used be reclaimed; a stop that
+\* ended without one leaves that storage held.
+StopEnded(w, launch, proven) ==
+    IF proven THEN ResolveStops(ProveExit(w, launch), 0) ELSE ResolveStops(w, launch)
+
+\* `undelivered`: an engine the update needs to go forward fails it, as a fault does; one it needs
+\* to go back by is stopped instead, and its replica serves nothing.
+Undelivered(w, host, launch) ==
+    LET u == U(w)
+        at == NodeOf(u, host, launch)
+        i == at.i
+    IN IF ~w.d.active \/ i = 0 THEN w
+       ELSE IF at.target
+            THEN IF u.phase = "preparing" THEN Abandon(w)
+                 ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(w, i)
+                 ELSE IF u.phase = "switching" /\ u.back /\ i \notin u.tleft
+                 THEN Stop(SetU(w, "tleft", u.tleft \cup {i}), launch)
+                 ELSE w
+       ELSE IF u.form # "epoch"
+            THEN IF u.phase = "preparing" THEN Abandon(w)
+                 ELSE IF u.phase = "switching" /\ u.back
+                 THEN IF i \notin u.acked THEN Stop(SetU(w, "acked", u.acked \cup {i}), launch) ELSE w
+                 ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(w, i)
+                 ELSE w
+       ELSE IF u.phase = "switching" /\ ~u.back /\ i \notin u.drained
+            THEN Stop(SetU(w, "drained", u.drained \cup {i}), launch)
+       ELSE IF u.phase = "switching" /\ u.back /\ i \notin u.acked
+            THEN Stop(SetU(w, "acked", u.acked \cup {i}), launch)
+       ELSE w
+
+(***************************************************************************)
+(* `Update::advance`: each event while the update has not left, an ended  *)
+(* update awaiting only the proof that the engines it stopped ended, then *)
+(* `progress`. With no update, or a recovery, in flight, an engine's ask  *)
+(* for room is refused and nothing else moves.                            *)
+(***************************************************************************)
 Events(w, es) ==
     Fold(es, w, LAMBDA x, e :
-           IF Ended(U(x).phase) THEN x
+           IF ~x.d.active THEN x
+           ELSE IF Ended(U(x).phase) THEN (IF e.k = "exit" THEN ProveExit(x, e.launch) ELSE x)
            ELSE CASE e.k = "hello" -> Hello(x, e.host, e.launch, e.build)
                   [] e.k = "report" -> ReportArrived(x, e.host, e.launch, e.r)
                   [] e.k = "exit" -> Exit(x, e.host, e.launch))
 
-Advance(w, es) ==
-    IF Ended(U(Events(w, es)).phase) THEN Events(w, es) ELSE Progress(Events(w, es))
+AdvanceUpdater(w, es) ==
+    IF ~w.d.active \/ U(w).form = "recovery"
+    THEN Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x)
+    ELSE Settle(Progress(ResolveStops(Events(w, es), 0)))
 
 (***************************************************************************)
-(* Starting an update (`Update::start`).                                  *)
+(* Starting an update (`apply_update`).                                   *)
 (***************************************************************************)
-PrepareEach(w, ns) == Fold(ns, w, LAMBDA x, n : Cmd(x, n, "prepare"))
+\* `prepare_epoch`: each target spawned in turn, then the target epoch claimed on every host.
+ClaimPrepared(w) ==
+    LET u == U(w)
+    IN StartClaims(w, ClaimSteps(Sorted(Hosts(u)), u.te, u.targets, u.retire, << >>, 0),
+                   [NoFinish EXCEPT !.k = "prepare", !.retire = u.retire, !.engines = u.nodes \o u.bystanders,
+                                    !.growHosts = Hosts(u)],
+                   {})
 
-\* Each target spawned in turn; a refused spawn abandons the update.
-SpawnTargets(w, ls) ==
-    Fold(ls, [w |-> w, err |-> FALSE], LAMBDA st, l :
-           IF st.err THEN st
-           ELSE LET refused == [k |-> "spawn", launch |-> l.launch] \in st.w.refuse
-                    w1 == Send(st.w, [k |-> "spawn", launch |-> l.launch, refused |-> refused])
-                IN IF refused THEN [w |-> w1, err |-> TRUE]
-                   ELSE [w |-> SetU(w1, "targets",
-                                    Append(U(w1).targets,
-                                           [launch |-> l.launch, host |-> l.host, head |-> l.head,
-                                            layout |-> l.layout, epoch |-> l.epoch, scopes |-> l.scopes,
-                                            gen |-> 0, shares |-> "none"])),
-                         err |-> FALSE])
+SpawnAsk(w, launch) == Ask(w, [k |-> "spawn", ticket |-> Ticket(w), launch |-> launch])
 
 PrepareEpoch(w) ==
     LET u == U(w)
-        w0 == Record(w, u.te, [status |-> "preparing", mods |-> u.tmods, prev |-> "none", gen |-> 0])
-        s == SpawnTargets(w0, u.launches)
-    IN IF s.err THEN Abandon(s.w)
-       ELSE LET retire == u.retire
-                c == ClaimEverywhere(s.w, u.te, U(s.w).targets, retire)
-            IN IF c.err THEN Abandon(c.w)
-               ELSE LET w1 == SetU(SetU(c.w, "claimed", TRUE), "retire", {})
-                    IN IF retire = {} THEN w1
-                       ELSE GrowOn(w1, Hosts(U(w1)), u.nodes \o u.bystanders)
+    IN IF u.launches # << >>
+       THEN SpawnAsk(SetCont(w, [NoCont EXCEPT !.k = "spawns", !.next = 1, !.ticket = Ticket(w)]), u.launches[1].launch)
+       ELSE ClaimPrepared(w)
 
-Start(w) == IF U(w).form = "generation" THEN PrepareEach(w, U(w).nodes) ELSE PrepareEpoch(w)
+\* The update `input` describes, as the apply constructed it, at its first phase.
+NewUpdate(input, d) ==
+    LET replicas == ProgramReplicas(input.nodes)
+    IN [NoUpdate EXCEPT
+          !.n = input.n,
+          !.form = IF input.form \in {"generation", "program"} THEN "generation" ELSE input.form,
+          !.digest = input.digest, !.se = input.se, !.phase = "preparing", !.nodes = input.nodes,
+          !.tmods = input.tmods, !.source = input.source, !.te = input.te, !.launches = input.launches,
+          !.keeps = input.keeps, !.recompute = input.recompute, !.complete = input.complete,
+          !.tlayouts = input.tlayouts,
+          \* An epoch update retires with its first claim the epochs earlier updates dropped.
+          !.retire = IF input.form = "epoch" THEN d.retire ELSE {},
+          !.bystanders = input.bystanders,
+          \* A program update swaps the programs of the replicas holding a world's first rank.
+          !.program = IF input.form = "program" /\ replicas # << >>
+                      THEN [NoProgram EXCEPT !.on = TRUE, !.replicas = replicas, !.standbys = input.standbys]
+                      ELSE NoProgram,
+          !.replicas = input.replicas, !.rhosts = input.rhosts]
 
 (***************************************************************************)
-(* The operator's and the trial's decisions.                              *)
+(* A recovery (`UpdateForm::Recovery`): its epoch is recorded preparing,  *)
+(* every closed replica's engine is started at it at once (`Restart`).    *)
+(* Once every start ended, an epoch some replica started serves: it is    *)
+(* recorded serving, routed to, published by every host, and the recovery *)
+(* commits, ending once every publication ended; with none started it is *)
+(* released and the recovery abandoned. A start that failed leaves its    *)
+(* replica serving nothing and is the recovery's failure. An engine that  *)
+(* started is adopted into supervision as serving the epoch.              *)
+(***************************************************************************)
+\* Hazard `ServeUnstarted`: the epoch is recorded serving and routed to with no replica started.
+RecoverySettle(w) ==
+    LET u == U(w)
+        started == u.started # {} \/ "ServeUnstarted" \in Hazards
+        w1 == IF u.rfailed \/ u.started = {} THEN SetU(w, "failed", TRUE) ELSE w
+        w2 == Record(w1, u.te, [status |-> IF started THEN "serving" ELSE "released", mods |-> u.tmods,
+                                prev |-> "none", gen |-> 0])
+    IN IF ~started THEN Settle(Enter(w2, "abandoned"))
+       ELSE LET st == Fold(u.rhosts, [w |-> Serve(w2, u.te), p |-> << >>], LAMBDA s, h :
+                             [w |-> Ask(s.w, [k |-> "publish", ticket |-> Ticket(s.w), host |-> h, epoch |-> u.te]),
+                              p |-> Append(s.p, Pending(Ticket(s.w), 0, FALSE, 0))])
+            IN IF st.p # << >>
+               THEN Enter(SetCont(st.w, [NoCont EXCEPT !.k = "publications", !.pending = st.p]), "committed")
+               ELSE Settle(Enter(st.w, "committed"))
+
+StartRecovery(w, input) ==
+    LET w1 == [w EXCEPT !.d.active = TRUE, !.d.u = NewUpdate(input, w.d), !.d.trial = FALSE]
+        w2 == Record(w1, input.te, [status |-> "preparing", mods |-> input.tmods, prev |-> "none", gen |-> 0])
+        \* Every replica starts at once: the starts are independent of one another.
+        st == Fold(input.replicas, [w |-> w2, p |-> << >>], LAMBDA s, r :
+                     [w |-> Ask(s.w, [k |-> "restart", ticket |-> Ticket(s.w), replica |-> r.replica, epoch |-> input.te]),
+                      p |-> Append(s.p, Pending(Ticket(s.w), 0, FALSE, r.replica))])
+    IN IF st.p # << >> THEN SetCont(st.w, [NoCont EXCEPT !.k = "restarts", !.pending = st.p])
+       ELSE RecoverySettle(st.w)
+
+RecoveryRestartDone(w, ticket, replica, outcome) ==
+    LET c == w.d.cont
+        u == U(w)
+        rest == Filter(c.pending, LAMBDA p : p.ticket # ticket)
+        started == outcome.k = "started"
+    IN IF c.k # "restarts" \/ rest = c.pending \/ u.form # "recovery" THEN w
+       ELSE LET w1 == IF started
+                      THEN Send(SetU(w, "started", u.started \cup {[replica |-> replica, launch |-> outcome.launch]}),
+                                [k |-> "adopt", launch |-> outcome.launch, epoch |-> u.te])
+                      ELSE SetU(w, "rfailed", TRUE)
+            IN IF rest # << >> THEN [w1 EXCEPT !.d.cont.pending = rest]
+               ELSE RecoverySettle(SetCont(w1, NoCont))
+
+RecoveryPublished(w, ticket) ==
+    LET c == w.d.cont
+        rest == Filter(c.pending, LAMBDA p : p.ticket # ticket)
+    IN IF c.k # "publications" \/ rest = c.pending THEN w
+       ELSE IF rest # << >> THEN [w EXCEPT !.d.cont.pending = rest]
+       ELSE Settle(SetCont(w, NoCont))
+
+ApplyUpdate(w, input) ==
+    IF w.d.active THEN w
+    ELSE IF input.form = "recovery" THEN StartRecovery(w, input)
+    ELSE LET w1 == [w EXCEPT !.d.active = TRUE, !.d.u = NewUpdate(input, w.d), !.d.trial = FALSE,
+                             !.d.retire = IF input.form = "epoch" THEN {} ELSE @]
+             w2 == IF input.form = "epoch"
+                   THEN Record(w1, input.te, [status |-> "preparing", mods |-> input.tmods, prev |-> "none", gen |-> 0])
+                   ELSE w1
+         IN IF U(w2).program.on THEN StartProgram(w2)
+            ELSE IF input.form = "epoch" THEN PrepareEpoch(w2)
+            ELSE PrepareGeneration(w2)
+
+(***************************************************************************)
+(* The retention of the weights of epochs no replica serves               *)
+(* (`Input::Retain`): every engine of theirs not reaped already is        *)
+(* stopped, and once every stop proved its end each host keeps the        *)
+(* weights of each epoch (`KeepWeights`); a stop that ended without proof *)
+(* keeps them from being kept. Its end is `retained`. A retention while   *)
+(* another is in flight is refused.                                       *)
+(***************************************************************************)
+Retains(w, ticket) ==
+    w.d.retention.on /\ (\/ \E i \in DOMAIN w.d.retention.stopping : w.d.retention.stopping[i].ticket = ticket
+                         \/ ticket \in Range(w.d.retention.keeping))
+
+Retained(w, kept) == Send([w EXCEPT !.d.retention = NoRetention], [k |-> "retained", kept |-> kept])
+
+\* Hazard `RetainUnproven`: the hosts keep the weights though a stop ended without proof.
+RetentionProgress(w) ==
+    LET r == w.d.retention
+    IN IF ~r.on \/ r.stopping # << >> \/ r.keeping # << >> THEN w
+       ELSE IF r.began THEN Retained(w, ~r.failed)
+       ELSE IF r.unproven /\ "RetainUnproven" \notin Hazards THEN Retained(w, FALSE)
+       ELSE LET pairs == FoldRange(Len(r.hosts), << >>, LAMBDA acc, h :
+                           acc \o [e \in 1..Len(r.epochs) |-> [host |-> r.hosts[h], epoch |-> r.epochs[e]]])
+                st == Fold(pairs, [w |-> w, p |-> << >>], LAMBDA s, x :
+                             [w |-> Ask(s.w, [k |-> "keep", ticket |-> Ticket(s.w), host |-> x.host, epoch |-> x.epoch,
+                                              toHost |-> FALSE]),
+                              p |-> Append(s.p, Ticket(s.w))])
+            IN IF st.p # << >> THEN [st.w EXCEPT !.d.retention.began = TRUE, !.d.retention.keeping = st.p]
+               ELSE Retained(st.w, ~r.failed)
+
+Retain(w, input) ==
+    IF w.d.retention.on THEN Send(w, [k |-> "retained", kept |-> FALSE])
+    ELSE LET st == Fold(input.engines, [w |-> w, s |-> << >>], LAMBDA x, l :
+                          IF l \in input.reaped THEN x
+                          ELSE [w |-> Stop(x.w, l), s |-> Append(x.s, [ticket |-> Ticket(x.w), launch |-> l])])
+         IN RetentionProgress([st.w EXCEPT !.d.retention = [NoRetention EXCEPT !.on = TRUE, !.epochs = input.epochs,
+                                                                 !.hosts = input.hosts, !.stopping = st.s]])
+
+RetentionStopped(w, ticket, outcome) ==
+    RetentionProgress([w EXCEPT !.d.retention.stopping = Filter(@, LAMBDA s : s.ticket # ticket),
+                                !.d.retention.unproven = @ \/ outcome.k # "done"])
+
+RetentionKept(w, ticket, outcome) ==
+    RetentionProgress([w EXCEPT !.d.retention.keeping = Filter(@, LAMBDA t : t # ticket),
+                                !.d.retention.failed = @ \/ outcome.k \notin {"kept", "done"}])
+
+(***************************************************************************)
+(* The ends of the effects (`handle_done`).                               *)
+(***************************************************************************)
+\* `reply_source_copied`: the next host's copy, then the preparation; a copy that failed
+\* abandons the update.
+SourceCopied(w, c, ok) ==
+    IF Ended(U(w).phase) THEN Settle(w)
+    ELSE IF ~ok THEN Settle(Enter(SetU(w, "failed", TRUE), "abandoned"))
+    ELSE IF c.next <= Len(c.hosts)
+    THEN Ask(SetCont(w, [c EXCEPT !.next = c.next + 1, !.ticket = Ticket(w)]),
+             [k |-> "copy", ticket |-> Ticket(w), host |-> c.hosts[c.next]])
+    ELSE PrepareEach(w, U(w).nodes)
+
+\* `reply_spawned`: a spawn that started an engine, or may have, makes it a target; one the
+\* node refused abandons the update. An update abandoned meanwhile stops what the spawn started.
+Spawned(w, c, ok, lost) ==
+    LET u == U(w)
+        l == u.launches[c.next]
+        w1 == IF ok \/ lost
+              THEN SetU(w, "targets", Append(u.targets, [launch |-> l.launch, host |-> l.host, head |-> l.head,
+                                                         layout |-> l.layout, epoch |-> l.epoch, scopes |-> l.scopes,
+                                                         gen |-> 0, shares |-> "none"]))
+              ELSE w
+    IN IF Ended(u.phase) THEN AbandonClaims(IF ok \/ lost THEN Stop(w1, l.launch) ELSE w1)
+       ELSE IF ~ok THEN Abandon(w1)
+       ELSE IF c.next < Len(u.launches)
+       THEN SpawnAsk(SetCont(w1, [NoCont EXCEPT !.k = "spawns", !.next = c.next + 1, !.ticket = Ticket(w1)]),
+                     u.launches[c.next + 1].launch)
+       ELSE ClaimPrepared(w1)
+
+\* `reply_claimed`: the next claim; one refused ends the claims of its batch.
+Claimed(w, c, ok) ==
+    LET batch == c.steps[c.cursor].batch
+        after == {j \in (c.cursor + 1)..Len(c.steps) : ok \/ c.steps[j].batch # batch}
+        cursor == IF after = {} THEN Len(c.steps) + 1 ELSE CHOOSE j \in after : \A x \in after : j <= x
+        err == c.err \/ ~ok
+    IN IF cursor <= Len(c.steps)
+       THEN ClaimAsk(SetCont(w, ClaimsCont(c.steps, cursor, err, c.finish, Ticket(w), c.stopped, {})), c.steps[cursor])
+       ELSE ClaimsEnd(w, c.finish, c.stopped, err, TRUE)
+
+\* `reply`: the end of the effect in flight of the update's continuation goes on with it; the end
+\* of any other changes nothing.
+Reply(w, ticket, effect, outcome) ==
+    LET c == w.d.cont
+        w0 == SetCont(w, NoCont)
+        ok == outcome.k = "done"
+    IN IF c.k = "copies" /\ effect.k = "copy" /\ c.ticket = ticket THEN SourceCopied(w0, c, ok)
+       ELSE IF c.k = "spawns" /\ effect.k = "spawn" /\ c.ticket = ticket THEN Spawned(w0, c, ok, outcome.k = "unknown")
+       ELSE IF c.k = "claims" /\ c.ticket # 0 /\ effect.k = "claim" /\ c.ticket = ticket THEN Claimed(w0, c, ok)
+       ELSE w
+
+\* `handle_relaunched`: the previous epoch's engine a rollback asked to start again serves at the
+\* launch it started at, or did not start: its replica then serves nothing, and the rollback
+\* goes on without it.
+Relaunched(w, previous, outcome) ==
+    LET u == U(w)
+        i == FirstIndex(u.nodes, LAMBDA n : n.launch = previous)
+    IN IF ~w.d.active \/ ~(u.phase = "switching" /\ u.back) \/ i = 0 THEN w
+       ELSE IF outcome.k = "started"
+       THEN LET launch == outcome.launch
+                nodes == [k \in DOMAIN u.nodes |->
+                            [u.nodes[k] EXCEPT !.launch = IF k = i THEN launch ELSE @,
+                                               !.head = IF @ = previous THEN launch ELSE @]]
+                w1 == SetU(SetU(w, "nodes", nodes), "relaunchDue", u.relaunchDue \ {i})
+            IN Settle(Progress(PreviousServes(w1, i)))
+       ELSE Settle(Progress(SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i})))
+
+\* `handle_room_made`: the target that asked is answered; a room not made abandons the update.
+RoomMade(w, e, outcome) ==
+    LET u == U(w)
+        at == NodeOf(u, e.host, e.launch)
+        made == outcome.k = "done"
+    IN IF ~w.d.active \/ u.n # e.update \/ u.phase # "preparing" \/ at.i = 0 \/ ~at.target THEN w
+       ELSE LET w1 == Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> ~made])
+            IN Settle(IF made THEN w1 ELSE Abandon(w1))
+
+HandleDone(w, input) ==
+    LET t == input.ticket
+        e == input.effect
+        o == input.outcome
+        w0 == IF e.k # "command" THEN [w EXCEPT !.d.asked = @ \ {t}] ELSE w
+    \* A recovery takes the ends of its own restarts and publications, the retention in flight
+    \* its own; any other end is of an effect nothing of the recovery depends on.
+    IN IF w0.d.active /\ U(w0).form = "recovery"
+       THEN CASE e.k = "restart" -> RecoveryRestartDone(w0, t, e.replica, o)
+              [] e.k = "publish" -> RecoveryPublished(w0, t)
+              [] e.k = "keep" /\ Retains(w0, t) -> RetentionKept(w0, t, o)
+              [] e.k = "stop" /\ Retains(w0, t) -> RetentionStopped(w0, t, o)
+              [] OTHER -> w0
+       ELSE CASE e.k \in {"copy", "spawn", "claim"} -> Reply(w0, t, e, o)
+              [] e.k = "keep" -> IF Retains(w0, t) THEN RetentionKept(w0, t, o) ELSE w0
+              [] e.k = "command" -> Settle(Progress(Undelivered(w0, e.host, e.launch)))
+              [] e.k = "stop" -> IF Retains(w0, t) THEN RetentionStopped(w0, t, o)
+                                 ELSE Settle(Progress(StopEnded(w0, e.launch, o.k = "done")))
+              [] e.k = "relaunch" -> Relaunched(w0, e.launch, o)
+              [] e.k = "room" -> RoomMade(w0, e, o)
+              [] e.k = "program" -> ProgramDone(w0, t, o)
+              [] e.k \in {"publish", "restart"} -> w0
+
+\* An end of nothing awaited: counted, and nothing else changes.
+Awaited(d, input) == input.effect.k = "command" \/ input.ticket \in d.asked
+
+(***************************************************************************)
+(* The operator's and the trial's decisions. A recovery commits once its  *)
+(* replicas started, which no decision changes.                           *)
 (***************************************************************************)
 CommitUpdate(w) ==
     LET u == U(w)
-    IN IF u.phase = "preparing" \/ (u.phase = "switching" /\ ~u.back) THEN SetU(w, "commitAsked", TRUE)
-       ELSE IF u.phase = "trial" THEN Committed(w)
+    IN IF ~w.d.active \/ u.form = "recovery" THEN w
+       ELSE IF u.phase = "preparing" \/ (u.phase = "switching" /\ ~u.back) THEN SetU(w, "commitAsked", TRUE)
+       ELSE IF u.phase = "trial" THEN Settle(Committed(w))
        ELSE w
 
 RollbackUpdate(w) ==
     LET u == U(w)
-    IN IF u.phase = "preparing" THEN Abandon(w)
+    IN IF ~w.d.active \/ u.form = "recovery" THEN w
+       ELSE IF u.phase = "preparing" THEN Settle(Abandon(w))
        ELSE IF u.phase = "switching" /\ ~u.back THEN SetU(w, "rollbackAsked", TRUE)
-       ELSE IF u.phase = "trial" THEN RollBack(w, 0)
+       ELSE IF u.phase = "trial" THEN Settle(RollBack(w, 0))
        ELSE w
-
-Relaunched(w, previous, launch) ==
-    LET u == U(w)
-        i == FirstIndex(u.nodes, LAMBDA n : n.launch = previous)
-    IN IF ~(u.phase = "switching" /\ u.back) \/ i = 0 THEN w
-       ELSE LET nodes == [k \in DOMAIN u.nodes |->
-                            [u.nodes[k] EXCEPT !.launch = IF k = i THEN launch ELSE @,
-                                               !.head = IF @ = previous THEN launch ELSE @]]
-                w1 == SetU(SetU(w, "nodes", nodes), "relaunchDue", u.relaunchDue \ {i})
-            IN Progress(PreviousServes(w1, i))
-
-RoomMade(w, host, launch, id, ok) ==
-    LET u == U(w)
-        at == NodeOf(u, host, launch)
-    IN IF u.phase # "preparing" \/ at.i = 0 \/ ~at.target THEN w
-       ELSE LET w1 == Send(w, [k |-> "room", to |-> launch, id |-> id, refused |-> ~ok])
-            IN IF ok THEN w1 ELSE Abandon(w1)
-
-\* The update record when none is in flight: the updater keeps nothing of an update that ended
-\* but how it ended.
-NoUpdate ==
-    [n |-> 0, form |-> "generation", digest |-> "", se |-> 0, phase |-> "committed", back |-> FALSE,
-     failed |-> FALSE, commitAsked |-> FALSE, rollbackAsked |-> FALSE, trialBegan |-> FALSE,
-     switchBegan |-> FALSE, nodes |-> << >>, acked |-> {}, tmods |-> "", te |-> 0, launches |-> << >>,
-     targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {}, draining |-> FALSE,
-     drained |-> {}, tdraining |-> FALSE, tleft |-> {}, prevStopped |-> FALSE, prevExited |-> {},
-     weightsKept |-> {}, relaunchDue |-> {}, claimed |-> FALSE, keeps |-> "parked",
-     recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {}, retire |-> {}, bystanders |-> << >>]
-
-(***************************************************************************)
-(* The updater (`Updater`): one update at a time, `settle` once an input  *)
-(* acted.                                                                  *)
-(***************************************************************************)
-EndedKept == 16
-
-Settle(w) ==
-    IF ~w.d.active \/ ~Ended(U(w).phase) THEN w
-    ELSE LET u == U(w)
-             marks == IF u.phase = "rolled_back" /\ u.failed THEN w.d.unavailable \cup {u.digest}
-                      ELSE w.d.unavailable
-             ended == IF Len(w.d.ended) = EndedKept THEN Tail(w.d.ended) ELSE w.d.ended
-         IN [w EXCEPT !.d.active = FALSE, !.d.unavailable = marks, !.d.retire = @ \cup u.retire,
-                      !.d.ended = Append(ended, <<u.n, u.phase>>), !.d.trial = FALSE,
-                      !.d.u = NoUpdate]
-
-\* The update `input` describes, as the apply constructed it, at its first phase.
-NewUpdate(input, d) ==
-    [n |-> input.n, form |-> input.form, digest |-> input.digest, se |-> input.se,
-     phase |-> "preparing", back |-> FALSE, failed |-> FALSE, commitAsked |-> FALSE,
-     rollbackAsked |-> FALSE, trialBegan |-> FALSE, switchBegan |-> FALSE,
-     nodes |-> input.nodes, acked |-> {}, tmods |-> input.tmods,
-     te |-> input.te, launches |-> input.launches, targets |-> << >>, build |-> "",
-     parked |-> {}, tserving |-> {}, draining |-> FALSE, drained |-> {}, tdraining |-> FALSE,
-     tleft |-> {}, prevStopped |-> FALSE, prevExited |-> {}, weightsKept |-> {},
-     relaunchDue |-> {}, claimed |-> FALSE, keeps |-> input.keeps, recompute |-> input.recompute,
-     complete |-> input.complete, tlayouts |-> input.tlayouts,
-     \* An epoch update retires with its first claim the epochs earlier updates dropped.
-     retire |-> IF input.form = "epoch" THEN d.retire ELSE {},
-     bystanders |-> input.bystanders]
-
-ApplyUpdate(w, input) ==
-    IF w.d.active THEN w
-    ELSE LET d1 == [w.d EXCEPT !.active = TRUE, !.u = NewUpdate(input, w.d), !.trial = FALSE,
-                               !.retire = IF input.form = "epoch" THEN {} ELSE @]
-         IN Settle(Start([w EXCEPT !.d = d1]))
-
-AdvanceUpdater(w, es) ==
-    IF w.d.active THEN Settle(Advance(w, es))
-    ELSE Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x)
-
-OnUpdate(w, Op(_)) == IF w.d.active THEN Settle(Op(w)) ELSE w
 
 (***************************************************************************)
 (* Revisions: `revs[n]` = [result], `cur` the revision `current` names (0  *)
@@ -651,32 +1159,40 @@ RevisionInputs == {"begin", "converged", "ended", "abandon", "start"}
 (***************************************************************************)
 (* One input.                                                             *)
 (***************************************************************************)
-Act(d, input, refuse) ==
-    LET w == [d |-> d, out |-> << >>, refuse |-> refuse]
-    IN CASE input.k = "apply" -> ApplyUpdate(w, input)
+Act(d, input) ==
+    LET w == [d |-> d, out |-> << >>]
+    IN CASE input.k = "adopt" ->
+               [w EXCEPT !.d.recs = [x \in DOMAIN @ \cup DOMAIN input.recs |->
+                                       IF x \in DOMAIN input.recs THEN input.recs[x] ELSE @[x]],
+                         !.d.unavailable = @ \cup input.unavailable]
+         [] input.k = "apply" -> ApplyUpdate(w, input)
          [] input.k = "advance" -> AdvanceUpdater(w, input.events)
-         [] input.k = "commit" -> OnUpdate(w, CommitUpdate)
-         [] input.k = "rollback" -> OnUpdate(w, RollbackUpdate)
+         [] input.k = "commit" -> CommitUpdate(w)
+         [] input.k = "rollback" -> RollbackUpdate(w)
          [] input.k = "threshold" ->
                IF w.d.active /\ U(w).phase = "trial" /\ w.d.trial THEN Settle(RollBack(w, 0)) ELSE w
          [] input.k = "begin_trial" ->
-               IF w.d.active /\ U(w).phase = "trial" /\ U(w).switchBegan THEN [w EXCEPT !.d.trial = TRUE] ELSE w
-         [] input.k = "relaunched" ->
-               IF w.d.active THEN Settle(Relaunched(w, input.previous, input.launch)) ELSE w
-         [] input.k = "room_made" ->
-               IF w.d.active /\ U(w).n = input.n
-               THEN Settle(RoomMade(w, input.host, input.launch, input.id, input.ok)) ELSE w
-         [] input.k = "promote" -> PromoteCmd(w, [launch |-> input.launch], FALSE, FALSE)
+               IF w.d.active /\ U(w).phase = "trial" THEN [w EXCEPT !.d.trial = TRUE] ELSE w
+         [] input.k = "done" ->
+               IF Awaited(d, input) THEN HandleDone(w, input) ELSE [w EXCEPT !.d.refusals = @ + 1]
+         \* A parked standby promoted outside an update; with `program` it then executes the
+         \* replica's serving program, an effect whose end no update awaits.
+         [] input.k = "promote" ->
+               LET w1 == PromoteCmd(w, [launch |-> input.launch], FALSE, FALSE)
+               IN IF input.program THEN ProgramAsk(w1, input.launch, FALSE, TRUE) ELSE w1
+         [] input.k = "stop_engine" -> Stop(w, input.launch)
+         [] input.k = "retain" -> Retain(w, input)
          [] input.k \in RevisionInputs -> [w EXCEPT !.d = RevisionStep(d, input)]
 
-Step(d, input, refuse) == Act(d, input, refuse).d
-Sent(d, input, refuse) == Act(d, input, refuse).out
+Step(d, input) == Act(d, input).d
+Sent(d, input) == Act(d, input).out
 
 (***************************************************************************)
 (* The state before any input: no update, no record but the serving       *)
-(* epoch's, no revision.                                                   *)
+(* epoch's, no revision, nothing asked.                                    *)
 (***************************************************************************)
 InitDaemon(recs) ==
     [active |-> FALSE, u |-> NoUpdate, ended |-> << >>, unavailable |-> {}, retire |-> {},
-     recs |-> recs, trial |-> FALSE, cur |-> 0, revs |-> [n \in {} |-> 0]]
+     recs |-> recs, trial |-> FALSE, cur |-> 0, revs |-> [n \in {} |-> 0],
+     asked |-> {}, ticket |-> 1, cont |-> NoCont, retention |-> NoRetention, refusals |-> 0]
 =============================================================================

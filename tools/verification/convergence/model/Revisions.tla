@@ -41,7 +41,7 @@ Init ==
 Begin ==
     LET next == IF DOMAIN d.revs = {} THEN d.cur + 1 ELSE Newest(DOMAIN d.revs) + 1
     IN /\ leader /\ Converging = {} /\ next <= MaxRevision
-       /\ d' = Step(d, [k |-> "begin", rev |-> next], {})
+       /\ d' = Step(d, [k |-> "begin", rev |-> next])
        /\ UNCHANGED <<serves, leader>>
 
 \* The change's update ends (abstracted: `Updater.tla` states how).
@@ -59,7 +59,7 @@ Converge ==
     /\ LET n == CHOOSE x \in Converging : TRUE
            input == [k |-> "converged", rev |-> n]
        IN /\ Allowed(d, input)
-          /\ d' = Step(d, input, {})
+          /\ d' = Step(d, input)
           /\ serves' = n
     /\ UNCHANGED leader
 
@@ -67,7 +67,7 @@ Converge ==
 End ==
     /\ leader /\ Converging # {}
     /\ LET n == CHOOSE x \in Converging : TRUE
-       IN d' = Step(d, [k |-> "ended", rev |-> n, outcome |-> "rolled_back"], {})
+       IN d' = Step(d, [k |-> "ended", rev |-> n, outcome |-> "rolled_back"])
     /\ UNCHANGED <<serves, leader>>
 
 \* The directory prunes a revision that is neither `current` nor converging.
@@ -89,12 +89,12 @@ Crash ==
 Restart ==
     /\ ~leader
     /\ leader' = TRUE
-    /\ LET d1 == Step(d, [k |-> "abandon"], {})
+    /\ LET d1 == Step(d, [k |-> "abandon"])
        IN IF d.cur = 0 THEN /\ d' = d1 /\ serves' = 0
           ELSE LET n == IF "StartNewest" \in Hazards THEN Newest(DOMAIN d1.revs) ELSE d1.cur
                    input == [k |-> "start", rev |-> n]
                IN /\ Allowed(d1, input)
-                  /\ d' = Step(d1, input, {})
+                  /\ d' = Step(d1, input)
                   /\ serves' = n
 
 Next ==

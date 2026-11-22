@@ -28,4 +28,22 @@ NoRelaunch == \A l \in DOMAIN Relaunch : eng[Relaunch[l]].life = "absent"
 NoRoleSwitch == \A r \in Replicas : role[r] = "mixed"
 \* The replica the update left as it was serves a request after the commit.
 NoBystanderAfterCommit == ~(Ends("committed") /\ \E q \in Requests : req[q].replica = 2 /\ req[q].st = "running")
+\* An update is abandoned.
+NoAbandon == ~Ends("abandoned")
+\* A recovery commits with a replica whose engine did not start: the replica serves nothing.
+NoPartialRecovery == ~(Ends("committed") /\ \E r \in DOMAIN Restarts : eng[Restarts[r]].life = "absent")
+\* A request computes on an engine a recovery started.
+NoRecoveredRequest == ~\E q \in Requests : req[q].st = "running" /\ Info[req[q].engine].kind = "restart"
+\* A retention of closed epochs' weights keeps them.
+NoRetained == TRUE \notin retained
+\* A stop of unknown end leaves the storage of the engine it stopped held: the engine runs on
+\* and its epoch still owns its pages after the retention or the update that stopped it ended.
+NoHeldStorage ==
+    ~\E l \in StopEngines \cup Undeliverable :
+        /\ Alive(l)
+        /\ (FALSE \in retained \/ Ends("committed"))
+        /\ \E h \in DOMAIN pages : \E k \in DOMAIN pages[h] : Info[l].epoch \in pages[h][k].owners
+\* A program update's first replica declines the target's program, and the generation update it
+\* leaves commits.
+NoDeclinedCommit == \A l \in Launches : eng[l].gen = 1
 =============================================================================

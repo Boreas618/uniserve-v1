@@ -13,11 +13,12 @@ Node(l, h) == [launch |-> l, host |-> h, head |-> 1, layout |-> "A", epoch |-> 1
 MC_Plan == << [k |-> "apply", n |-> 1, form |-> "generation", digest |-> "target", se |-> 1,
                nodes |-> << Node(1, 1), Node(2, 2) >>, tmods |-> "m2", te |-> 0, launches |-> << >>,
                keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
-               bystanders |-> << >>] >>
+               bystanders |-> << >>, source |-> FALSE, standbys |-> << >>, replicas |-> << >>, rhosts |-> << >>] >>
 MC_Info == (1 :> [host |-> 1, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])
         @@ (2 :> [host |-> 2, head |-> 1, epoch |-> 1, replica |-> 1, layout |-> "A", kind |-> "node"])
 MC_Recs0 == (1 :> [status |-> "serving", mods |-> "m1", prev |-> "none", gen |-> 1])
 MC_Route0 == (1 :> 1)
 MC_Seed == (1 :> "s1")
 EmptyFunction == [x \in {} |-> 0]
+RetainNothing == [engines |-> << >>, epochs |-> << >>, hosts |-> << >>]
 =============================================================================
