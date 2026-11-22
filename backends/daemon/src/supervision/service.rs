@@ -143,8 +143,8 @@ impl Local {
     /// Replies to one request for this node, served for `owner` as `asker` asked: a launch's exit
     /// report goes to its asker.
     ///
-    /// `None` for a preparation, which is responded to once it ends: its reply then
-    /// comes from [`Local::prepared`].
+    /// `None` for a stop, which is replied to once the processes it ended were reaped: its reply
+    /// then comes from [`Supervisor::stopped`].
     fn reply(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
         let mut reply = Reply {
             id: request.id,
@@ -157,8 +157,8 @@ impl Local {
             },
             Some(request::Kind::Stop(stop)) => {
                 self.supervisor
-                    .stop(owner, asker, &stop.group, stop.generation);
-                reply.kind = Some(reply::Kind::Stopped(Stopped {}));
+                    .stop(owner, asker, (&stop.group, stop.generation), request.id);
+                return None;
             }
             Some(request::Kind::Reserve(reserve)) => {
                 // A reservation is filed under the engine that will spawn the process inheriting
@@ -814,7 +814,8 @@ impl LeaderService {
 
         self.serve_members();
 
-        // This node's exits.
+        // This node's exits, then the stops they ended: a stop's asker reads each exit before the
+        // stop's reply.
         for (asker, exit) in self.local.supervisor.exits() {
             report_exit(
                 asker,
@@ -824,8 +825,36 @@ impl LeaderService {
                 &mut self.peers,
             );
         }
+        for (asker, reply) in self.local.supervisor.stopped() {
+            self.stopped_here(asker, reply);
+        }
 
         Ok(())
+    }
+
+    /// Takes this node's reply to a stop `asker` asked for: the stop is replied to once every
+    /// node replied ([`PendingStop`]).
+    fn stopped_here(&mut self, asker: Asker, reply: Reply) {
+        let key = (asker, reply.id);
+        let Some(stop) = self.stops.get_mut(&key) else {
+            self.deliver(asker, reply);
+            return;
+        };
+        stop.merge(&reply);
+        stop.here = true;
+        self.settle_stop(key);
+    }
+
+    /// Delivers the reply of the stop of `key` once this node and every member replied to it.
+    fn settle_stop(&mut self, key: (Asker, u64)) {
+        if self
+            .stops
+            .get(&key)
+            .is_some_and(|stop| stop.here && stop.awaiting.is_empty())
+            && let Some(stop) = self.stops.remove(&key)
+        {
+            self.deliver(key.0, stop.reply);
+        }
     }
 
     /// Reads everything connection `connection` sent: its hello, which states what it is, and
@@ -974,8 +1003,9 @@ impl LeaderService {
                     Ok(Some(_)) => {}
                     Ok(None) => break,
                     Err(error) => {
-                        // A lost node's processes died with its daemon; its
-                        // engines notice their workers' connections closing.
+                        // A lost node's processes are unknown from here on: its daemon may run
+                        // on (a partition, an expired keepalive) and end them only once it sees
+                        // the connection fail too, so nothing of the node counts as ended.
                         tracing::warn!(node_rank = member.node_rank, host = %member.host, %error, "the daemon of a node is lost");
                         lost.push(member.node_rank);
                         break;
@@ -992,16 +1022,10 @@ impl LeaderService {
                 self.deliver(asker, reply);
                 continue;
             };
-            // A stop gets its reply once every node stopped the group.
-            if !reply.error.is_empty() {
-                stop.reply.error = reply.error;
-            }
+            // A stop gets its reply once every node replied, naming every process each reaped.
+            stop.merge(&reply);
             stop.awaiting.retain(|&rank| rank != node_rank);
-            if stop.awaiting.is_empty()
-                && let Some(stop) = self.stops.remove(&key)
-            {
-                self.deliver(asker, stop.reply);
-            }
+            self.settle_stop(key);
         }
         for (asker, exit) in exits {
             report_exit(
@@ -1013,31 +1037,36 @@ impl LeaderService {
             );
         }
 
-        // A lost node runs nothing more: requests for it fail from here on, the
-        // requests it had not replied to fail now, naming it, and the stops that
-        // awaited it get their reply without it.
+        // A lost node is reached no more: requests for it fail from here on, and the requests it
+        // had not replied to fail now as lost, naming it, since whether it acted on them is
+        // unknown. The stops that awaited it get their reply without it: no process of the lost
+        // node is named as exited, and the reply's error says why.
         if lost.is_empty() {
             return;
         }
         let mut failures = Vec::new();
+        let mut unknown = Vec::new();
         for member in self
             .members
             .iter()
             .filter(|member| lost.contains(&member.node_rank))
         {
+            let why = format!(
+                "the daemon of node {} ({}) was lost before it replied",
+                member.node_rank, member.host
+            );
             for &(asker, id) in &member.forwarded {
                 failures.push((
                     asker,
                     Reply {
                         id,
-                        error: format!(
-                            "the daemon of node {} ({}) was lost before it replied",
-                            member.node_rank, member.host
-                        ),
+                        error: why.clone(),
                         kind: None,
+                        lost: true,
                     },
                 ));
             }
+            unknown.push((member.node_rank, why));
         }
         for (asker, failure) in failures {
             self.spawning.remove(&(asker, failure.id));
@@ -1046,22 +1075,23 @@ impl LeaderService {
         self.members
             .retain(|member| !lost.contains(&member.node_rank));
         self.nodes.retain(|node| !lost.contains(&node.node_rank));
-        let mut settled = Vec::new();
-        for (&key, stop) in &mut self.stops {
-            stop.awaiting.retain(|rank| !lost.contains(rank));
-            if stop.awaiting.is_empty() {
-                settled.push(key);
+        let keys: Vec<(Asker, u64)> = self.stops.keys().copied().collect();
+        for key in keys {
+            if let Some(stop) = self.stops.get_mut(&key) {
+                for (rank, why) in &unknown {
+                    if stop.awaiting.contains(rank) {
+                        stop.fail(&format!("{why}: whether its processes ended is unknown"));
+                    }
+                }
+                stop.awaiting.retain(|rank| !lost.contains(rank));
             }
-        }
-        for key in settled {
-            if let Some(stop) = self.stops.remove(&key) {
-                self.deliver(key.0, stop.reply);
-            }
+            self.settle_stop(key);
         }
     }
 
     /// Blocks until the service has something to act on: a connection's or a member's bytes or
-    /// close, a waiting connection or join, a supervised process's exit, or the waker. Frames a
+    /// close, a waiting connection or join, a supervised process's exit, the waker, or the time
+    /// to look at the sessions that are ending again ([`Supervisor::next_look`]). Frames a
     /// connection already buffered were taken this round, so the wait cannot sleep on work.
     fn wait(&self, stop: &mut Stop) -> anyhow::Result<()> {
         let mut descriptors = vec![readable(self.listener.as_raw_fd()), stop.waker.poll_fd()];
@@ -1079,7 +1109,7 @@ impl LeaderService {
                 .flat_map(|member| member.connection.poll_fds()),
         );
         descriptors.extend(self.local.descriptors().map(readable));
-        service::wait_ready(&mut descriptors, None)?;
+        service::wait_ready(&mut descriptors, self.local.supervisor.next_look())?;
         stop.waker.drain();
         Ok(())
     }
@@ -1163,8 +1193,8 @@ impl LeaderService {
 
     /// Routes one request, served for `owner` as `asker` asked: served here for this node,
     /// forwarded to the node's daemon otherwise, whose reply comes back later. A stop applies to
-    /// every node and gets its reply once every node stopped the group: it waits in `stops` for
-    /// the members' replies.
+    /// every node and gets its reply once every node replied to it: it waits in `stops` for this
+    /// node's and the members' replies.
     fn route(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
         if let Some(request::Kind::Nodes(_)) = &request.kind {
             return Some(Reply {
@@ -1249,8 +1279,8 @@ impl LeaderService {
         };
         match target {
             None => {
-                // A member whose connection fails is lost: its processes died
-                // with it, and the receive that follows removes it.
+                // A member whose connection fails is lost, and the receive that follows removes
+                // it, failing what awaits it.
                 let awaiting: Vec<u32> = self
                     .members
                     .iter_mut()
@@ -1262,14 +1292,27 @@ impl LeaderService {
                             .then_some(member.node_rank)
                     })
                     .collect();
-                // Only a stop and an empty request name no node, and both are responded to at once: the
-                // one request responded later, a preparation, names its node.
-                let reply = self.local.reply(owner, asker, request)?;
-                if awaiting.is_empty() {
+                // Only a stop and an empty request name no node. An empty request is refused at
+                // once; a stop is replied to here once this node reaped what it ended.
+                let here = self.local.reply(owner, asker, request);
+                if awaiting.is_empty()
+                    && let Some(reply) = here
+                {
                     return Some(reply);
                 }
-                self.stops
-                    .insert((asker, request.id), PendingStop { reply, awaiting });
+                let mut stop = PendingStop {
+                    reply: Reply {
+                        id: request.id,
+                        kind: Some(reply::Kind::Stopped(Stopped::default())),
+                        ..Reply::default()
+                    },
+                    here: here.is_some(),
+                    awaiting,
+                };
+                if let Some(reply) = &here {
+                    stop.merge(reply);
+                }
+                self.stops.insert((asker, request.id), stop);
                 None
             }
             Some(target) if target == self.host => self.local.reply(owner, asker, request),
@@ -1279,10 +1322,15 @@ impl LeaderService {
                         member.forwarded.push((asker, request.id));
                         None
                     } else {
-                        Some(failed(
-                            request,
-                            format!("the daemon of node {} is lost", member.node_rank),
-                        ))
+                        // The request may have reached the node in part: whether it acts on it
+                        // is unknown.
+                        Some(Reply {
+                            lost: true,
+                            ..failed(
+                                request,
+                                format!("the daemon of node {} is lost", member.node_rank),
+                            )
+                        })
                     }
                 }
                 None => Some(failed(
@@ -1294,12 +1342,43 @@ impl LeaderService {
     }
 }
 
-/// A stop the leader applied on its own node, awaiting the members' replies.
+/// A stop the leader applies on every node, awaiting this node's and the members' replies.
 struct PendingStop {
-    /// This node's reply, carrying the last error a member reports.
+    /// The reply so far: every launch generation a node that replied reaped for the stop, and
+    /// every node's error.
     reply: Reply,
+    /// Whether this node replied: it reaped what it ended, or its bound passed.
+    here: bool,
     /// The node ranks of the members that have not replied yet.
     awaiting: Vec<u32>,
+}
+
+impl PendingStop {
+    /// Takes one node's reply `reply` into the stop's: the processes it names as exited, and its
+    /// error.
+    fn merge(&mut self, reply: &Reply) {
+        if !reply.error.is_empty() {
+            self.fail(&reply.error);
+        }
+        if let (
+            Some(reply::Kind::Stopped(Stopped { exited })),
+            Some(reply::Kind::Stopped(merged)),
+        ) = (&reply.kind, &mut self.reply.kind)
+        {
+            merged.exited.extend_from_slice(exited);
+            merged.exited.sort_unstable();
+            merged.exited.dedup();
+        }
+    }
+
+    /// Adds `error` to the stop's reply.
+    fn fail(&mut self, error: &str) {
+        if self.reply.error.is_empty() {
+            error.clone_into(&mut self.reply.error);
+        } else {
+            self.reply.error = format!("{}; {error}", self.reply.error);
+        }
+    }
 }
 
 /// Runs a member's service until the leader's connection closes or `stop`.
@@ -1372,6 +1451,8 @@ pub(crate) fn serve_member(
                 }
             }
         }
+        // This node's exits, then the stops they ended, which the leader replies to once every
+        // node replied.
         for (asker, exit) in local.supervisor.exits() {
             leader.deliver(&FromMember {
                 kind: Some(from_member::Kind::Exited(Exited {
@@ -1380,12 +1461,20 @@ pub(crate) fn serve_member(
                 })),
             })?;
         }
-        // The leader's bytes or close, a process's exit, an ended preparation or a stop end the
-        // wait.
+        for (asker, reply) in local.supervisor.stopped() {
+            leader.deliver(&FromMember {
+                kind: Some(from_member::Kind::Replied(Replied {
+                    connection: asker.wire(),
+                    reply: Some(reply),
+                })),
+            })?;
+        }
+        // The leader's bytes or close, a process's exit, a stop, or the time to look at the
+        // sessions that are ending again end the wait.
         let mut descriptors = leader.poll_fds().to_vec();
         descriptors.push(stop.waker.poll_fd());
         descriptors.extend(local.descriptors().map(readable));
-        service::wait_ready(&mut descriptors, None)?;
+        service::wait_ready(&mut descriptors, local.supervisor.next_look())?;
         stop.waker.drain();
     }
 }
@@ -1409,9 +1498,13 @@ pub(crate) enum ServiceHandoff {
         members: Vec<MemberHandoff>,
         /// The deployment's nodes (`proto::process::Node`, encoded).
         nodes: Vec<Vec<u8>>,
-        /// Each pending stop: its asker and request, this node's reply (encoded) and the members
+        /// Each pending stop: its asker and request, its reply so far (encoded) and the members
         /// that have not replied.
         stops: Vec<(Asker, u64, Vec<u8>, Vec<u32>)>,
+        /// The pending stops this node has not replied to yet, by asker and request: their
+        /// processes are ending in the supervisor's handoff.
+        #[serde(default)]
+        stopping: Vec<(Asker, u64)>,
         /// The claims' and processes' descriptors follow the members'.
         local: LocalHandoff,
     },
@@ -1579,6 +1672,11 @@ impl LeaderService {
                 next_connection,
                 members: member_handoffs,
                 nodes: nodes.iter().map(prost::Message::encode_to_vec).collect(),
+                stopping: stops
+                    .iter()
+                    .filter(|(_, pending)| !pending.here)
+                    .map(|(key, _)| *key)
+                    .collect(),
                 stops: stops
                     .into_iter()
                     .map(|((asker, request), pending)| {
@@ -1636,6 +1734,7 @@ pub(crate) fn resume(
             members,
             nodes,
             stops,
+            stopping,
             local,
         } => {
             let listener = Listener::resume(next()?, &endpoint)?;
@@ -1679,6 +1778,7 @@ pub(crate) fn resume(
                         (asker, request),
                         PendingStop {
                             reply: Reply::decode(reply.as_slice())?,
+                            here: !stopping.contains(&(asker, request)),
                             awaiting,
                         },
                     ))
@@ -1742,6 +1842,7 @@ fn failed(request: &Request, error: String) -> Reply {
         id: request.id,
         error,
         kind: None,
+        lost: false,
     }
 }
 

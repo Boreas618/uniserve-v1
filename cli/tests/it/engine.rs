@@ -275,6 +275,7 @@ fn started(
                         tcp: String::new(),
                     },
                 )),
+                lost: false,
             })),
         })
         .unwrap();
