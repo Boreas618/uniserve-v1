@@ -2863,12 +2863,15 @@ impl MainProcess {
             };
             engine.set_bounds(shaped.bounds);
             self.kept_options = Some(kept);
-            self.announce(true);
             // The probes, handlers, and routing schedule of the packages that serve from now on.
             crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
             self.handlers.reset();
             service::lock(&self.router).clear();
         }
+        // What the engine serves from its switch on, to its daemons: the page seeds follow the
+        // generation's numerics, whose blocks the schedulers key from now on, and the bounds its
+        // graphs.
+        self.announce(true);
         self.report(lifecycle::report(proto::process::report::Kind::Switched(
             proto::process::Switched { generation },
         )));
@@ -3097,11 +3100,13 @@ impl MainProcess {
         if let (Some(kept), Some(engine)) = (self.kept_options.take(), self.engine.as_mut()) {
             self.options = kept.options;
             engine.set_bounds(kept.bounds);
-            self.announce(true);
             crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
             self.handlers.reset();
             service::lock(&self.router).clear();
         }
+        // What the engine serves again, to its daemons: the kept generation's page seeds and
+        // bounds.
+        self.announce(true);
         self.grow_after_update();
         self.report(lifecycle::rolled_back(reason));
     }
