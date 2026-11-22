@@ -3,14 +3,15 @@
 `python3 packages.py TREE OUT` writes `OUT/base`, `OUT/schedule` and
 `OUT/kernel` (protocol.md section 3): three packages named `e3-updates` with
 the same options and the same `[dependencies]` on the tree `TREE`'s crates,
-each with the tree's `Cargo.lock`, which differ only in what their `main`
-registers. Running it again rewrites the same bytes, so a package's digest,
-and the module the engines build from it, stays the same across points.
+each starting from the tree's `Cargo.lock`, which differ only in what their
+`main` registers. Running it again changes no byte it wrote before and keeps
+the lock file cargo completed for the package when the daemon first read it
+(it adds the package itself), so a package's digest, and the module the
+engines build from it, stays the same across points.
 """
 
 from __future__ import annotations
 
-import shutil
 import sys
 from pathlib import Path
 
@@ -101,15 +102,30 @@ def main_rs(schedule: str, chunk: int) -> str:
     )
 
 
+def place(path: Path, contents: bytes) -> None:
+    """Writes `contents` at `path` unless it already holds them, through a
+    rename, so that a daemon reading the package of a deployment that serves
+    (another point's, on another host of the shared file system) never reads
+    a file half written.
+    """  # noqa: D205
+    if path.exists() and path.read_bytes() == contents:
+        return
+    staged = path.with_name(f".{path.name}.staged")
+    staged.write_bytes(contents)
+    staged.replace(path)
+
+
 def write(tree: Path, out: Path) -> list[Path]:
     """Writes every package under `out` and returns their directories."""
     written = []
+    lock = (tree / "Cargo.lock").read_bytes()
     for package, (schedule, chunk) in MAINS.items():
         directory = out / package
         (directory / "src").mkdir(parents=True, exist_ok=True)
-        (directory / "Cargo.toml").write_text(manifest(tree))
-        (directory / "src" / "main.rs").write_text(main_rs(schedule, chunk))
-        shutil.copyfile(tree / "Cargo.lock", directory / "Cargo.lock")
+        place(directory / "Cargo.toml", manifest(tree).encode())
+        place(directory / "src" / "main.rs", main_rs(schedule, chunk).encode())
+        if not (directory / "Cargo.lock").exists():
+            place(directory / "Cargo.lock", lock)
         written.append(directory)
     return written
 
