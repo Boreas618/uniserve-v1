@@ -3,7 +3,9 @@
 //! `scripts/steps.py` there checks to be a step of `Updater.tla`.
 //!
 //! Each configuration is one update over fake engines and nodes (`testkit::process`): its
-//! serving engines, its targets and the nodes' responses. From the update's apply, every input of
+//! serving engines, its targets and the nodes' responses; a program update's replicas and
+//! standby take the program as the leader reports, a recovery's replicas start or fail to, and
+//! a retention of closed epochs' weights starts from no update at all. From the update's apply, every input of
 //! the configuration's alphabet (one event of one engine in a wake, the operator's commit and
 //! rollback, the trial's beginning and a threshold crossed, a relaunch, a response to an ask for
 //! room) is applied to every state reached, breadth first, until no new state is reached or the
@@ -28,7 +30,7 @@ use crate::supervision::processes::Processes;
 use crate::test_support::Engines;
 use crate::updates::Updater;
 use crate::updates::observe::Trial;
-use crate::updates::update::{EpochSwitch, Node, Update};
+use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
 
 const SERVING: u64 = 1;
 const TARGET: u64 = 2;
@@ -70,12 +72,35 @@ struct Configuration {
     depth: usize,
     /// Whether the nodes' refusal of claims changes between inputs.
     toggles_claims: bool,
+    /// Whether the nodes' failure to reap a stopped process in time changes between inputs.
+    toggles_stops: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
     Generation,
     Epoch,
+    /// A program update of the serving engines' replicas, with the parked standby `STANDBY`.
+    Program,
+    /// A recovery of the closed replicas `RECOVERED` at epoch `TARGET`.
+    Recovery,
+    /// No update: the leader retains the serving epoch's weights once its engines ended.
+    Retention,
+}
+
+/// A program update's parked standby: its host and launch generation.
+const STANDBY: (&str, u64) = (HOST, 7);
+
+/// A recovery's replicas: each one's ordinal, the host of its engine and the launch generation
+/// the leader starts the engine at.
+const RECOVERED: [(u64, &str, u64); 2] = [(0, HOST, 12), (1, OTHER, 13)];
+
+/// How the leader reports a program a replica's engine took.
+#[derive(Clone, Copy, Debug)]
+enum ProgramEnd {
+    Swapped,
+    Declined,
+    Failed,
 }
 
 /// One input of the alphabet.
@@ -90,8 +115,20 @@ enum Input {
     Threshold,
     Relaunched(u64, u64),
     RoomMade(u64, bool),
+    /// The leader reports how the engine of the launch took the program asked of it.
+    Program(u64, ProgramEnd),
+    /// The leader started the engine of the replica at the launch.
+    Restarted(u64, u64),
+    /// The leader did not start the engine of the replica.
+    RestartFailed(u64),
+    /// The leader retains the serving epoch's weights; with `true` its node reaped the engine.
+    Retain(bool),
+    /// The leader stops the engine of the launch as serving its replica no more.
+    StopEngine(u64),
     /// The nodes refuse every claim from now on, or none: no input of the updater.
     RefuseClaims(bool),
+    /// The nodes reap no stopped process in time from now on, or reap each: no input either.
+    RefuseStops(bool),
 }
 
 fn configurations() -> Vec<Configuration> {
@@ -114,7 +151,9 @@ fn configurations() -> Vec<Configuration> {
         relaunch: None,
         depth: 9,
         toggles_claims: false,
+        toggles_stops: false,
     };
+    let replicas = vec![engine(HOST, 4, 0, SERVING), engine(OTHER, 5, 1, SERVING)];
     vec![
         Configuration {
             name: "generation",
@@ -128,6 +167,7 @@ fn configurations() -> Vec<Configuration> {
             relaunch: None,
             depth: 9,
             toggles_claims: false,
+            toggles_stops: false,
         },
         epoch("epoch", PreviousEpoch::Parked),
         Configuration {
@@ -163,6 +203,28 @@ fn configurations() -> Vec<Configuration> {
             depth: 4,
             ..epoch("epoch-refused-spawn", PreviousEpoch::Parked)
         },
+        Configuration {
+            form: Form::Program,
+            serving: replicas.clone(),
+            targets: Vec::new(),
+            depth: 8,
+            ..epoch("program", PreviousEpoch::Parked)
+        },
+        Configuration {
+            form: Form::Recovery,
+            serving: Vec::new(),
+            targets: Vec::new(),
+            depth: 6,
+            ..epoch("recovery", PreviousEpoch::Parked)
+        },
+        Configuration {
+            form: Form::Retention,
+            serving: replicas,
+            targets: Vec::new(),
+            depth: 6,
+            toggles_stops: true,
+            ..epoch("retention", PreviousEpoch::Parked)
+        },
     ]
 }
 
@@ -175,6 +237,8 @@ struct Deployment {
     asks: tokio::sync::mpsc::UnboundedReceiver<evoserve_core::updater::Room>,
     /// The asks taken that no input answered yet.
     unanswered: Vec<evoserve_core::updater::Room>,
+    /// The recovery's starts taken that no input reported yet.
+    restarts: Vec<evoserve_core::updater::Restart>,
 }
 
 fn scopes(rank: u32) -> Vec<process::Scope> {
@@ -236,7 +300,41 @@ impl Deployment {
         };
         let nodes: Vec<Node> = configuration.serving.iter().map(node).collect();
         let update = match configuration.form {
-            Form::Generation => Update::generation(
+            Form::Retention => None,
+            Form::Program => Some(Update::program(
+                1,
+                target,
+                recorded,
+                "engine".to_owned(),
+                nodes,
+                vec![(STANDBY.0.to_owned(), STANDBY.1)],
+                LONG,
+            )),
+            Form::Recovery => {
+                let record = EpochRecord {
+                    config: target.engine.clone(),
+                    previous: None,
+                    status: EpochState::Preparing,
+                    generation: None,
+                };
+                let recovery = Recovery {
+                    epoch: TARGET,
+                    record,
+                    replicas: RECOVERED
+                        .iter()
+                        .map(|(replica, host, _)| (*replica, (*host).to_owned()))
+                        .collect(),
+                    hosts: vec![HOST.to_owned(), OTHER.to_owned()],
+                };
+                Some(Update::recovery(
+                    1,
+                    target,
+                    SERVING,
+                    "engine".to_owned(),
+                    recovery,
+                ))
+            }
+            Form::Generation => Some(Update::generation(
                 1,
                 target,
                 Arc::clone(&epochs),
@@ -244,7 +342,7 @@ impl Deployment {
                 "engine".to_owned(),
                 nodes,
                 LONG,
-            ),
+            )),
             Form::Epoch => {
                 let mut record = epochs.get(SERVING).expect("the serving record");
                 record.generation = None;
@@ -293,7 +391,7 @@ impl Deployment {
                     target_layouts,
                     bystanders: configuration.bystanders.iter().map(node).collect(),
                 };
-                Update::epoch(
+                Some(Update::epoch(
                     1,
                     target,
                     Arc::clone(&epochs),
@@ -302,7 +400,7 @@ impl Deployment {
                     nodes,
                     switch,
                     LONG,
-                )
+                ))
             }
         };
         let asks = updater.room_asks().expect("the asks are read once");
@@ -312,12 +410,15 @@ impl Deployment {
             trace,
             asks,
             unanswered: Vec::new(),
+            restarts: Vec::new(),
         };
         deployment.updater.trace_to(Arc::clone(&deployment.trace));
-        deployment
-            .updater
-            .apply(update)
-            .expect("no update is in flight");
+        if let Some(update) = update {
+            deployment
+                .updater
+                .apply(update)
+                .expect("no update is in flight");
+        }
         deployment
     }
 
@@ -405,6 +506,60 @@ impl Deployment {
                     ..configuration.refusals.clone()
                 });
             }
+            Input::RefuseStops(refuse) => {
+                self.engines.refuse(Refusals {
+                    stop: refuse.then(|| "the process did not end in time".to_owned()),
+                    ..configuration.refusals.clone()
+                });
+            }
+            Input::Program(launch, end) => {
+                // The leader has the engine of `launch` take each program asked of it; the
+                // others wait for their own input.
+                for program in self.updater.programs(|program| program.launch() == *launch) {
+                    self.updater.done(|now_ns| match end {
+                        ProgramEnd::Swapped => program.swapped(now_ns),
+                        ProgramEnd::Declined => program.declined(now_ns),
+                        ProgramEnd::Failed => {
+                            program.failed("the engine did not take it".to_owned(), now_ns)
+                        }
+                    });
+                }
+            }
+            Input::Restarted(replica, launch) => {
+                self.restarts.extend(self.updater.restarts());
+                let (started, waiting) = std::mem::take(&mut self.restarts)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|restart| restart.replica() == *replica);
+                self.restarts = waiting;
+                for restart in started {
+                    self.engines
+                        .start_controlled(restart.host(), *launch, BUILD);
+                    self.updater.restarted(restart, *launch, Some(3));
+                }
+            }
+            Input::RestartFailed(replica) => {
+                self.restarts.extend(self.updater.restarts());
+                let (failed, waiting) = std::mem::take(&mut self.restarts)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|restart| restart.replica() == *replica);
+                self.restarts = waiting;
+                for restart in failed {
+                    self.updater
+                        .done(|now_ns| restart.failed("no device is free".to_owned(), now_ns));
+                }
+            }
+            Input::Retain(reaped) => {
+                let ended = if *reaped { vec![4] } else { Vec::new() };
+                let _ = self.updater.retain(
+                    vec![("engine".to_owned(), 4)],
+                    ended,
+                    vec![SERVING],
+                    vec![HOST.to_owned()],
+                );
+            }
+            Input::StopEngine(launch) => {
+                self.updater.stop_engine("engine", *launch);
+            }
             Input::RoomMade(launch, ok) => {
                 // The leader answers the ask the target's launch made, when it made one; the
                 // others wait for their own input.
@@ -466,6 +621,28 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
                     inputs.push(Input::Report(launch, kind));
                 }
             }
+            Form::Program => {
+                for kind in [
+                    Kind::Prepared(process::Prepared {
+                        generation: 2,
+                        ..Default::default()
+                    }),
+                    Kind::Switched(process::Switched { generation: 2 }),
+                    Kind::RolledBack(process::RolledBack {
+                        reason: "a capture failed".to_owned(),
+                    }),
+                ] {
+                    inputs.push(Input::Report(launch, kind));
+                }
+                for end in [
+                    ProgramEnd::Swapped,
+                    ProgramEnd::Declined,
+                    ProgramEnd::Failed,
+                ] {
+                    inputs.push(Input::Program(launch, end));
+                }
+            }
+            Form::Recovery | Form::Retention => {}
             Form::Epoch => {
                 for kind in [
                     Kind::Drained(process::Drained {
@@ -546,6 +723,28 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
         inputs.push(Input::RefuseClaims(true));
         inputs.push(Input::RefuseClaims(false));
     }
+    match configuration.form {
+        Form::Program => {
+            inputs.push(Input::Program(STANDBY.1, ProgramEnd::Swapped));
+            inputs.push(Input::Program(STANDBY.1, ProgramEnd::Failed));
+        }
+        Form::Recovery => {
+            for (replica, _, launch) in RECOVERED {
+                inputs.push(Input::Restarted(replica, launch));
+                inputs.push(Input::RestartFailed(replica));
+            }
+        }
+        Form::Retention => {
+            inputs.push(Input::Retain(false));
+            inputs.push(Input::Retain(true));
+            inputs.push(Input::StopEngine(5));
+        }
+        Form::Generation | Form::Epoch => {}
+    }
+    if configuration.toggles_stops {
+        inputs.push(Input::RefuseStops(true));
+        inputs.push(Input::RefuseStops(false));
+    }
     inputs
 }
 
@@ -592,7 +791,7 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
             if recorded.is_empty() {
                 // A switch of the nodes' answers is no input of the updater; any other input it
                 // recorded nothing for leaves its state as it was.
-                if let Input::RefuseClaims(refuse) = input {
+                if let Input::RefuseClaims(refuse) | Input::RefuseStops(refuse) = input {
                     self.refusing = refuse;
                 } else {
                     self.transitions.push_back(serde_json::json!({
@@ -638,10 +837,13 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
     // The transition of the apply itself, from the state the trace opened with.
     let opened = daemon_of(&records[0]).expect("the trace opens with the updater's state");
     let last = &records[records.len() - 1];
-    write(&serde_json::json!({
-        "pre": opened, "input": last["input"], "out": last["out"], "post": initial,
-    }));
-    let mut transitions = 1usize;
+    let mut transitions = 0usize;
+    if records.len() > 1 {
+        write(&serde_json::json!({
+            "pre": opened, "input": last["input"], "out": last["out"], "post": initial,
+        }));
+        transitions += 1;
+    }
 
     let initial_machine = EnumMachine {
         configuration,
@@ -671,7 +873,7 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
             let mut deployment = Deployment::new(configuration);
             let mut refusing = false;
             for step in path {
-                if let Input::RefuseClaims(flag) = step {
+                if let Input::RefuseClaims(flag) | Input::RefuseStops(flag) = step {
                     refusing = *flag;
                 }
                 deployment.act(configuration, step);
@@ -790,4 +992,19 @@ fn epoch_claims() {
 #[test]
 fn epoch_refused_spawn() {
     enumerate_named("epoch-refused-spawn");
+}
+
+#[test]
+fn program() {
+    enumerate_named("program");
+}
+
+#[test]
+fn recovery() {
+    enumerate_named("recovery");
+}
+
+#[test]
+fn retention() {
+    enumerate_named("retention");
 }
