@@ -247,6 +247,25 @@ pub(crate) fn scripted_client_with(
                         };
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
+                    // The deployment's schedule this engine stands for routes every request to
+                    // the last slot it is lent, so a test tells its routing from any of the
+                    // leader's.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::Route(route)),
+                    })) => {
+                        let last = u32::try_from(route.slots.len())
+                            .ok()
+                            .and_then(|slots| slots.checked_sub(1));
+                        let routed = wire::Operated {
+                            id: route.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                                prefill_slot: last,
+                                decode_slot: last,
+                            })),
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(routed))
+                    }
                     Some(
                         wire::to_engine::Kind::Engine(_) | wire::to_engine::Kind::ConditionPart(_),
                     )

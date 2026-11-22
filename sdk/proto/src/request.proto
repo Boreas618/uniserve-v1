@@ -399,6 +399,10 @@ message EngineCommand {
     // optional update trial state, and series snapshot; responded with
     // `ControllerDecision`.
     TuneControllers tune_controllers = 35;
+    // Route a request the leader holds over the serving `(replica, scheduler)`
+    // slots by the deployment's `Schedule::pick`, as `HandleBytes` routes a
+    // request it lowers; responded with `Routed`.
+    Route route = 36;
   }
 }
 
@@ -588,6 +592,21 @@ message ComputeTask {
   repeated ComputeChoice choices = 8;
 }
 
+// A request the leader routes again: its route named no serving scheduler.
+message Route {
+  uint64 id = 1;
+  // Prost-encoded `wire::Request` bytes.
+  bytes request = 2;
+  repeated ReplicaSlot slots = 3;
+}
+
+// Indices into `Route.slots` chosen by the deployment's `Schedule::pick`:
+// unset when it placed the request nowhere.
+message Routed {
+  optional uint32 prefill_slot = 1;
+  optional uint32 decode_slot = 2;
+}
+
 // One further choice of a compute response: its engine request and its route.
 message ComputeChoice {
   // Prost-encoded `wire::Request` bytes.
@@ -677,6 +696,7 @@ message Operated {
     FormattedEvents formatted_events = 14;
     ProgramApplied program_applied = 15;
     ControllerDecision controller_decision = 16;
+    Routed routed = 17;
   }
 }
 
