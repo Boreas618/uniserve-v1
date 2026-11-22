@@ -4,74 +4,104 @@
 
 mod support;
 
-use support::{context_state, contexts, landed, step};
 use evoserve_core::Fault;
 use evoserve_core::contexts::{Input, Output};
-use evoserve_core::handles::{Access, Handles};
+use evoserve_core::handles::{Access, Extent, Handles};
+use evoserve_core::ledger::Term;
+use support::{context_state, contexts, landed, step};
 
 /// Audit finding 3: a model's code derives, from a tensor lent to it for reading, a view it then
-/// writes, keeps after the call returns, or hands to another module instance. A view has no more
-/// access than its source and the same term, and an instance names only its own handles: each
-/// use is refused, and a refused check changes no handle.
+/// writes, keeps after the call returns, makes reach past its source, or hands to another module
+/// instance. A view lies within its source's bytes, has no more access than its source and the
+/// same term, and an instance names only the handles of its own table: each use is refused, and
+/// a refused check changes no handle.
 #[test]
 fn u03_a_view_has_no_more_access_or_term_than_its_source_and_belongs_to_one_instance() {
-    const BUILT_IN: u32 = 1;
-    const DEPLOYMENT: u32 = 2;
-    let mut handles: Handles<&'static str> = Handles::new();
-    handles.enter(BUILT_IN);
-    let weight = handles.lend("Tensor", "past keys", Access::Read);
-    let view = match handles.derive(weight, "past keys viewed as bytes") {
+    let mut built_in: Handles<&'static str> = Handles::new();
+    let deployment: Handles<&'static str> = Handles::new();
+    let bytes = Extent {
+        offset: 0,
+        length: 64,
+    };
+    let weight = match built_in.lend("Tensor", "past keys", bytes, Access::Read, Term::Call) {
+        Ok(weight) => weight,
+        Err(fault) => panic!("{fault}"),
+    };
+
+    // A view that writes what was lent to read, or reaches past it, is refused.
+    assert_eq!(
+        built_in.derive(weight, "past keys written", bytes, Access::Write),
+        Err(Fault::ReadOnly(weight))
+    );
+    let beyond = Extent {
+        offset: 32,
+        length: 64,
+    };
+    assert_eq!(
+        built_in.derive(weight, "past keys and more", beyond, Access::Read),
+        Err(Fault::OutOfRange(weight))
+    );
+    let view = match built_in.derive(weight, "past keys viewed as bytes", bytes, Access::Read) {
         Ok(view) => view,
         Err(fault) => panic!("{fault}"),
     };
-    let held = handles.len();
+    let held = built_in.len();
 
     // Writing through the view is writing the source.
     assert_eq!(
-        handles.check_mut(view, "Tensor", Access::Write).err(),
+        built_in.check_mut(view, "Tensor", Access::Write).err(),
         Some(Fault::ReadOnly(view))
     );
     assert_eq!(
-        handles.borrow("Tensor", &[(view, Access::Write)]),
+        built_in.borrow("Tensor", &[(view, Access::Write)]),
         Err(Fault::ReadOnly(view))
     );
 
-    // Another module instance of the store names nothing by these numbers.
-    handles.enter(DEPLOYMENT);
+    // Another module instance names nothing by these numbers: its table holds none of them.
     assert_eq!(
-        handles.check(view, "Tensor", Access::Read).err(),
+        deployment.check(view, "Tensor", Access::Read).err(),
         Some(Fault::NoHandle(view))
     );
     assert_eq!(
-        handles.check(weight, "Tensor", Access::Read).err(),
+        deployment.check(weight, "Tensor", Access::Read).err(),
         Some(Fault::NoHandle(weight))
     );
-    handles.enter(BUILT_IN);
-    assert_eq!(handles.len(), held);
-    assert!(handles.check(view, "Tensor", Access::Read).is_ok());
+    assert_eq!(built_in.len(), held);
+    assert!(built_in.check(view, "Tensor", Access::Read).is_ok());
 
-    // The call that lent the source returned: the view ended with it.
-    handles.end_call();
+    // The call that lent the source returned: the view ended with it, and both are recognised
+    // as stale.
+    built_in.end_call();
     assert_eq!(
-        handles.check(view, "Tensor", Access::Read).err(),
-        Some(Fault::NoHandle(view))
+        built_in.check(view, "Tensor", Access::Read).err(),
+        Some(Fault::Stale(view))
     );
     assert_eq!(
-        handles.check(weight, "Tensor", Access::Read).err(),
-        Some(Fault::NoHandle(weight))
+        built_in.check(weight, "Tensor", Access::Read).err(),
+        Some(Fault::Stale(weight))
     );
 
-    // A number reused by a later lend is of a new generation: the stale one still names nothing.
-    let later = handles.lend("Tensor", "next call's tensor", Access::Write);
+    // A number given again by a later lend is of a new generation: the stale one still names
+    // nothing.
+    let later = match built_in.lend(
+        "Tensor",
+        "next call's tensor",
+        bytes,
+        Access::Write,
+        Term::Call,
+    ) {
+        Ok(later) => later,
+        Err(fault) => panic!("{fault}"),
+    };
     assert_ne!(later, view);
     assert_ne!(later, weight);
     assert_eq!(
-        handles.check(view, "Tensor", Access::Write).err(),
-        Some(Fault::NoHandle(view))
+        built_in.check(view, "Tensor", Access::Write).err(),
+        Some(Fault::Stale(view))
     );
     assert_eq!(
-        handles.check(weight, "Tensor", Access::Write).err(),
-        Some(Fault::NoHandle(weight))
+        built_in.check(weight, "Tensor", Access::Write).err(),
+        Some(Fault::Stale(weight))
     );
 }
 

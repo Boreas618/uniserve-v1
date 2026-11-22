@@ -21,9 +21,20 @@ pub type GroupId = u32;
 /// registration it covered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
-    /// The handle names nothing: it was never lent to this instance, or the call that lent it
-    /// returned.
+    /// The handle names nothing the instance reaches: it was never lent to it, or it is reborrowed
+    /// by another instance's call in progress.
     NoHandle(Handle),
+
+    // NAME-PENDING: Stale
+    /// The handle named an entry whose term ended (the call that lent it returned, it was
+    /// released or taken back): its slot's generation has moved past the handle's, as POSIX's
+    /// `ESTALE` names a handle whose object is gone.
+    Stale(Handle),
+
+    // NAME-PENDING: OutOfRange
+    /// A view of the handle's object reaches a byte the handle does not name, as Zircon's
+    /// `ZX_ERR_OUT_OF_RANGE` refuses an access past a VMO's range.
+    OutOfRange(Handle),
 
     /// The handle names an object of another interface than the function called.
     WrongInterface {
@@ -87,6 +98,8 @@ impl fmt::Display for Fault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoHandle(handle) => write!(formatter, "Fault::NoHandle({handle})"),
+            Self::Stale(handle) => write!(formatter, "Fault::Stale({handle})"),
+            Self::OutOfRange(handle) => write!(formatter, "Fault::OutOfRange({handle})"),
             Self::WrongInterface {
                 handle,
                 expected,

@@ -29,8 +29,9 @@ use evoserve_core::contexts::{
     Output as CtxOutput, RequestState,
 };
 use evoserve_core::fault::Fault;
-use evoserve_core::handles::{Access, Handle, Handles};
+use evoserve_core::handles::{Access, Extent, Handle, Handles};
 use evoserve_core::harness::{self, Mutation};
+use evoserve_core::ledger::Term;
 use evoserve_core::machine::{Machine, drain};
 use evoserve_core::registry::{Binding, Registry};
 use evoserve_core::requests::{
@@ -467,7 +468,7 @@ impl RegistryDriver {
 .iter()
 .map(|&h| {
                         let entry = match tbl.interface_of(h) {
-                            Some(iface) => {
+                            Ok(iface) => {
                                 let obj = match tbl.check(h, iface, Access::Read) {
                                     Ok(o) => *o,
                                     Err(err) => panic!("live handle check failed: {err}"),
@@ -484,7 +485,7 @@ impl RegistryDriver {
                                     ("access", Json::str(access)),
                                 ])
                             }
-                            None => Json::obj(vec![
+                            Err(_) => Json::obj(vec![
                                 ("present", Json::Bool(false)),
                                 ("obj", Json::str("none")),
                                 ("iface", Json::str("none")),
@@ -637,7 +638,10 @@ impl RegistryDriver {
         let Some(tbl) = self.handles.get_mut(inst) else {
             panic!("missing handles for {inst}");
         };
-        let h = tbl.lend(iface, obj, acc);
+        // A handle lent for the call in progress (`Registry.tla` `Lend`).
+        let h = tbl
+            .lend(iface, obj, Extent::whole(), acc, Term::Call)
+            .unwrap_or(0);
         let acc_s = match acc {
             Access::Read => "Read",
             Access::Write => "Write",
@@ -660,7 +664,10 @@ impl RegistryDriver {
         let Some(tbl) = self.handles.get_mut(inst) else {
             panic!("missing handles for {inst}");
         };
-        let h = tbl.adopt(iface, obj, acc);
+        // A handle the instance holds until it ends (`Registry.tla` `Adopt`).
+        let h = tbl
+            .lend(iface, obj, Extent::whole(), acc, Term::Mount)
+            .unwrap_or(0);
         let acc_s = match acc {
             Access::Read => "Read",
             Access::Write => "Write",
@@ -682,7 +689,10 @@ impl RegistryDriver {
         let Some(tbl) = self.handles.get_mut(inst) else {
             panic!("missing handles for {inst}");
         };
-        let res = tbl.derive(src, obj);
+        // A view of the whole of its source, with its source's access (`Registry.tla` `Derive`).
+        let res = tbl
+            .info(src)
+            .and_then(|info| tbl.derive(src, obj, info.extent, info.access));
         match &res {
             Ok(h_new) => self.record(
                 "Derive",
@@ -1010,16 +1020,17 @@ fn export_registry_traces() {
             Ok("o_buf")
         );
 
-        // End call cleans lent handles (h_buf, h_queue, h_view) and keeps owned h_weight.
+        // End call cleans lent handles (h_buf, h_queue, h_view), each then stale, and keeps
+        // owned h_weight.
         drv.end_call("i1");
         assert!(drv.invoke("i1", "op"));
         assert!(matches!(
             drv.base_call1("i1", "Tensor", h_buf, Access::Read),
-            Err(Fault::NoHandle(_))
+            Err(Fault::Stale(_))
         ));
         assert!(matches!(
             drv.base_call1("i1", "Tensor", h_view, Access::Read),
-            Err(Fault::NoHandle(_))
+            Err(Fault::Stale(_))
         ));
         assert_eq!(
             drv.base_call1("i1", "Tensor", h_weight, Access::Read),
@@ -1033,7 +1044,7 @@ fn export_registry_traces() {
         assert_eq!(h_reused, REUSED);
         assert!(matches!(
             drv.base_call1("i1", "Tensor", h_weight, Access::Read),
-            Err(Fault::NoHandle(_))
+            Err(Fault::Stale(_))
         ));
         assert_eq!(drv.downgrade("i1", h_reused), Ok(()));
         assert_eq!(drv.release("i1", h_reused), Some("o_buf"));
