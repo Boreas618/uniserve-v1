@@ -1520,6 +1520,15 @@ proof fn lemma_range_merge_right(
     };
 }
 
+/// Inserting the isolated singleton range `(id, id)` at `ins` keeps the range set well formed and
+/// adds exactly `id` to the covered identities.
+///
+/// The two conclusions are proved by separate lemmas, each in its own SMT query. `ranges_wf`'s
+/// adjacency quantifier is triggered by `r[i]` and itself mentions `r[i + 1]`, so in a query that
+/// knows `ranges_wf` every indexed term starts a chain of instantiations along the sequence. The
+/// membership proof indexes both sequences many times but needs no well-formedness, so it is proved
+/// without `ranges_wf` in context, and the well-formedness proof does not share its query with
+/// those indexed terms.
 proof fn lemma_range_insert_isolated(
     old_r: Seq<(ConnId, ConnId)>,
     new_r: Seq<(ConnId, ConnId)>,
@@ -1537,34 +1546,70 @@ proof fn lemma_range_insert_isolated(
         forall|x: ConnId|
             #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id),
 {
-    assert(ranges_wf(new_r)) by {
-        assert forall|i: int| 0 <= i < new_r.len() implies
-            (#[trigger] new_r[i]).0 <= new_r[i].1
-        by {
-            if i < ins {
-                assert(new_r[i] == old_r[i]);
-            } else if i > ins {
-                assert(new_r[i] == old_r[i - 1]);
-            }
-        };
-        assert forall|i: int| 0 <= i < new_r.len() - 1 implies
-            ((#[trigger] new_r[i]).1 as int) + 1 < (new_r[i + 1].0 as int)
-        by {
-            if i + 1 < ins {
-                assert(new_r[i] == old_r[i]);
-                assert(new_r[i + 1] == old_r[i + 1]);
-            } else if i + 1 == ins {
-                assert(new_r[i] == old_r[i]);
-                assert(new_r[i + 1].0 == id);
-            } else if i == ins {
-                assert(new_r[i].1 == id);
-                assert(new_r[i + 1] == old_r[ins]);
-            } else {
-                assert(new_r[i] == old_r[i - 1]);
-                assert(new_r[i + 1] == old_r[i]);
-            }
-        };
+    lemma_range_insert_isolated_wf(old_r, new_r, ins, id);
+    lemma_range_insert_contains(old_r, new_r, ins, id);
+}
+
+/// Well-formedness half of [`lemma_range_insert_isolated`]: the gaps to both neighbours of `ins`
+/// keep every adjacent pair of the extended sequence separated.
+proof fn lemma_range_insert_isolated_wf(
+    old_r: Seq<(ConnId, ConnId)>,
+    new_r: Seq<(ConnId, ConnId)>,
+    ins: int,
+    id: ConnId,
+)
+    requires
+        ranges_wf(old_r),
+        0 <= ins <= old_r.len(),
+        ins > 0 ==> (old_r[ins - 1].1 as int) + 1 < (id as int),
+        ins < old_r.len() ==> (id as int) + 1 < (old_r[ins].0 as int),
+        new_r =~= old_r.insert(ins, (id, id)),
+    ensures
+        ranges_wf(new_r),
+{
+    assert forall|i: int| 0 <= i < new_r.len() implies
+        (#[trigger] new_r[i]).0 <= new_r[i].1
+    by {
+        if i < ins {
+            assert(new_r[i] == old_r[i]);
+        } else if i > ins {
+            assert(new_r[i] == old_r[i - 1]);
+        }
     };
+    assert forall|i: int| 0 <= i < new_r.len() - 1 implies
+        ((#[trigger] new_r[i]).1 as int) + 1 < (new_r[i + 1].0 as int)
+    by {
+        if i + 1 < ins {
+            assert(new_r[i] == old_r[i]);
+            assert(new_r[i + 1] == old_r[i + 1]);
+        } else if i + 1 == ins {
+            assert(new_r[i] == old_r[i]);
+            assert(new_r[i + 1].0 == id);
+        } else if i == ins {
+            assert(new_r[i].1 == id);
+            assert(new_r[i + 1] == old_r[ins]);
+        } else {
+            assert(new_r[i] == old_r[i - 1]);
+            assert(new_r[i + 1] == old_r[i]);
+        }
+    };
+}
+
+/// Membership half of [`lemma_range_insert_isolated`]: inserting `(id, id)` at any position adds
+/// exactly `id`, whatever the shape of the other ranges, so `ranges_wf` is deliberately absent.
+proof fn lemma_range_insert_contains(
+    old_r: Seq<(ConnId, ConnId)>,
+    new_r: Seq<(ConnId, ConnId)>,
+    ins: int,
+    id: ConnId,
+)
+    requires
+        0 <= ins <= old_r.len(),
+        new_r =~= old_r.insert(ins, (id, id)),
+    ensures
+        forall|x: ConnId|
+            #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id),
+{
     assert forall|x: ConnId|
         #[trigger] ranges_contains(new_r, x) <==> (ranges_contains(old_r, x) || x == id)
     by {
