@@ -1,12 +1,12 @@
 -------------------------------- MODULE KvStep --------------------------------
 (***************************************************************************)
 (* The inductive step of IndInv for every step of Spec, from the theorems *)
-(* of the eleven groups of actions, and the safety of the design model:   *)
+(* of the twelve groups of actions, and the safety of the design model:   *)
 (*     Spec => []IndInv        Spec => []Safety        Spec => []P8        *)
 (* under the assumptions Design and Sizes.                                 *)
 (***************************************************************************)
 EXTENDS KvStep1, KvStep2, KvStep3, KvStep4, KvStep5, KvStep6, KvStep7, KvStep8, KvStep9,
-        KvStep10, KvStep11, TLAPS
+        KvStep10, KvStep11, KvStep12, TLAPS
 
 USE Sizes, Design
 
@@ -26,8 +26,8 @@ LEMMA Stutter ==
        BatchesOkFrame, CrossingsOkFrame, TrialVisibilityFrame, CopiesPlacedFrame,
        CrossingsPlacedFrame, ImportsPlacedFrame, NoBadFrame DEF IndInv
 
-(* Every step of Serving is a step of one of the groups 1 to 8 and 11;   *)
-(* the action of the hazard H14 is not a step of the design.              *)
+(* Every step of Serving is a step of one of the groups 1 to 8, 11 and   *)
+(* 12; the action of the hazard H14 is not a step of the design.          *)
 LEMMA ServingStep ==
   ASSUME IndInv, Serving, UNCHANGED rare
   PROVE  IndInv'
@@ -86,12 +86,22 @@ LEMMA ServingStep ==
       BY <1>10, <2>1, <2>2
   <1>12. CASE \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l)
               \/ \E o \in Owners : Borrow(o)
-              \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t)
-    BY <1>12, Step8
+              \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t) \/ BorrowerGone(t) \/ Revoked(t)
+    <2>1. CASE \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Import(o, ps, l)
+               \/ \E o \in Owners : Borrow(o)
+               \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t)
+      BY <2>1, Step8
+    <2>2. CASE \E t \in tasks : BorrowerGone(t) \/ Revoked(t)
+      BY <2>2, Step12
+    <2> QED
+      BY <1>12, <2>1, <2>2
+  <1>13. CASE \E t \in tasks : ImportLost(t) \/ LostEnd(t)
+    BY <1>13, Step12
   <1>11. ~\E g \in Groups, o \in Owners, p \in Positions : MapEarly(g, o, p)
     BY DEF MapEarly
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Serving
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13
+       DEF Serving
 
 THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE IndInv'

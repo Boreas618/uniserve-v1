@@ -134,7 +134,7 @@ LEMMA TierTypes ==
            /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup {NONE}
            /\ t.places \subseteq Positions \X Units
            /\ t.p \in Positions \cup {NONE}
-           /\ t.kind \in {"import", "lend", "borrow", "replicate"} <=> t.k = NONE
+           /\ t.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> t.k = NONE
            /\ t.kind = "prefetch" => t.to \in Groups
            /\ TaskRecord(t)
   PROVE  TypeInv'
@@ -163,13 +163,23 @@ LEMMA TierTaskStays ==
         /\ \A q : (\E y \in tasks : y.kind = "lend" /\ y.o = q) => (\E y \in tasks' : y.kind = "lend" /\ y.o = q)
     BY DEF Lending, Importing, CopyFor
   <1>2. /\ x.held
-        /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate"}
-        /\ x.kind \in {"import", "lend", "borrow"} =>
+        /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
+        /\ x.kind \in {"import", "lend", "borrow", "lost"} =>
              /\ x.h = NONE /\ x.p = NONE /\ x.to = NONE
              /\ x.o \in Owners /\ ostate'[x.o] # "new"
              /\ x.units \subseteq Units
         /\ x.kind \in {"lend", "borrow"} => x.writes = {} /\ x.places = {}
     BY DEF TaskOk
+  (* A lost import's blocks keep their holder: no task added holds a unit. *)
+  <1>8. x.kind = "lost" => OrphanOk(x)'
+    <2> SUFFICES ASSUME x.kind = "lost" PROVE OrphanOk(x)'
+      OBVIOUS
+    <2>1. OrphanOk(x)
+      BY DEF TaskOk
+    <2>2. \A u \in x.writes : u \in x.units /\ u # NONE
+      BY <2>1, <1>2 DEF OrphanOk
+    <2> QED
+      BY <2>1, <2>2 DEF OrphanOk
   <1>3. x.kind = "lend" =>
           /\ Live(x.o)' /\ x.units = {}
           /\ \A y \in tasks' : (y.kind = "lend" /\ y.o = x.o) => y = x
@@ -270,7 +280,7 @@ LEMMA TierTaskStays ==
         /\ x.kind = "put" => x.h \in HostUnits /\ hcache'[x.k] = x.h /\ vis'[x.k].h = NONE
     BY DEF TaskOk
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF TaskOk
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF TaskOk
 
 -----------------------------------------------------------------------------
 (* Prefetch                                                                *)
@@ -518,7 +528,7 @@ LEMMA StoreRemoteInv ==
             /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup {NONE}
             /\ t.places \subseteq Positions \X Units
             /\ t.p \in Positions \cup {NONE}
-            /\ t.kind \in {"import", "lend", "borrow", "replicate"} <=> t.k = NONE
+            /\ t.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> t.k = NONE
             /\ t.kind = "prefetch" => t.to \in Groups
             /\ TaskRecord(t)
       BY <1>1, WorkTypes DEF StoreRemoteAt, WorkTyped, Task, TaskRecord
@@ -585,7 +595,7 @@ LEMMA RelabelInv ==
             /\ y.o \in Owners \cup {NONE} /\ y.to \in Groups \cup {NONE}
             /\ y.places \subseteq Positions \X Units
             /\ y.p \in Positions \cup {NONE}
-            /\ y.kind \in {"import", "lend", "borrow", "replicate"} <=> y.k = NONE
+            /\ y.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> y.k = NONE
             /\ y.kind = "prefetch" => y.to \in Groups
             /\ TaskRecord(y)
       BY DEF IndInv, TypeInv, TaskRecord
@@ -725,8 +735,8 @@ LEMMA PrefetchSole ==
   <1>8. \A x \in tasks : x # t => t.h \notin x.units /\ t.h # x.h
     <2> SUFFICES ASSUME NEW x \in tasks, x # t PROVE t.h \notin x.units /\ t.h # x.h
       OBVIOUS
-    <2>1. /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate"}
-          /\ x.kind \in {"import", "lend", "borrow"} => x.units \subseteq Units /\ x.h = NONE
+    <2>1. /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
+          /\ x.kind \in {"import", "lend", "borrow", "lost"} => x.units \subseteq Units /\ x.h = NONE
           /\ x.kind \in {"prefetch", "put"} => x.units = {}
           /\ x.kind = "put" => hcache[x.k] = x.h
       BY DEF IndInv, TasksOk
@@ -780,7 +790,7 @@ LEMMA TasksWithout ==
   <1>5. y.kind = "prefetch" => y.h \in AllUnits
     BY <1>3 DEF IndInv, TasksOk, AllUnits
   <1>6. y.kind = "put" => y.k \in Keys /\ hcache[y.k] # NONE
-    <2>1. y.k \in Keys \cup {NONE} /\ (y.kind \in {"import", "lend", "borrow", "replicate"} <=> y.k = NONE)
+    <2>1. y.k \in Keys \cup {NONE} /\ (y.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> y.k = NONE)
       BY <1>3, WorkTypes DEF WorkTyped
     <2>2. y.kind = "put" => hcache[y.k] = y.h /\ y.h \in HostUnits
       BY <1>3 DEF IndInv, TasksOk
@@ -1241,7 +1251,7 @@ LEMMA PutEndInv ==
             /\ y.o \in Owners \cup {NONE} /\ y.to \in Groups \cup {NONE}
             /\ y.places \subseteq Positions \X Units
             /\ y.p \in Positions \cup {NONE}
-            /\ y.kind \in {"import", "lend", "borrow", "replicate"} <=> y.k = NONE
+            /\ y.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> y.k = NONE
             /\ y.kind = "prefetch" => y.to \in Groups
             /\ TaskRecord(y)
       BY <1>1 DEF IndInv, TypeInv, TaskRecord

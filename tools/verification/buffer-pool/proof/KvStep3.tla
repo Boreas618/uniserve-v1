@@ -157,18 +157,18 @@ LEMMA Evict_Owners ==
       BY <1>0 DEF WorkTyped, AllUnits
     <2>2. \A t \in tasks : \A x \in t.units : alloc'[x] = alloc[x]
       BY <2>1, Evict_Effect
-    <2>3. \A t \in tasks : t.kind = "import" =>
+    <2>3. \A t \in tasks : t.kind \in {"import", "lost"} =>
             \A x \in t.writes :
               /\ \A o \in Owners, p \in Positions : table'[o][p].u # x
               /\ \A j \in Keys : cache'[j] # x
-      <3> SUFFICES ASSUME NEW t \in tasks, t.kind = "import", NEW x \in t.writes
+      <3> SUFFICES ASSUME NEW t \in tasks, t.kind \in {"import", "lost"}, NEW x \in t.writes
                    PROVE  /\ \A o \in Owners, p \in Positions : table'[o][p].u # x
                           /\ \A j \in Keys : cache'[j] # x
         OBVIOUS
       <3>1. /\ \A o \in Owners, p \in Positions : table[o][p].u # x
             /\ \A j \in Keys : cache[j] # x
             /\ x \in Units
-        BY TasksOkEach DEF IndInv, TaskOk
+        BY DEF IndInv, TasksOk
       <3> QED
         BY <3>1, Evict_Effect
     <2>4. \A t \in tasks : t.kind = "prefetch" => alloc'[t.h] = alloc[t.h]
@@ -449,11 +449,11 @@ LEMMA EvictHost_Owners ==
         BY <2>1, <3>1, EvictHost_Effect
     <2>5. \A t \in tasks : t.kind = "put" => hcache'[t.k] = hcache[t.k]
       BY <2>2, EvictHost_Effect
-    <2>6. \A t \in tasks : t.kind = "import" =>
+    <2>6. \A t \in tasks : t.kind \in {"import", "lost"} =>
             \A x \in t.writes :
               /\ \A o \in Owners, p \in Positions : table'[o][p].u # x
               /\ \A j \in Keys : cache'[j] # x
-      BY EvictHost_Effect, TasksOkEach DEF IndInv, TaskOk
+      BY EvictHost_Effect DEF IndInv, TasksOk
     <2> QED
       BY <2>3, <2>4, <2>5, <2>6, EvictHost_Effect, TasksKeep DEF IndInv, TableUnits
   <1> QED

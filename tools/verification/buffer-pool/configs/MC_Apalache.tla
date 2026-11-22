@@ -57,7 +57,7 @@ IndInit ==
     /\ bad = Gen(1)
     /\ IndInv
 
-(* The actions in eleven groups, so that the inductive step is checked for *)
+(* The actions in twelve groups, so that the inductive step is checked for *)
 (* each group by a process of its own: Next is their disjunction.          *)
 Next1 == /\ \/ \E o \in Owners, g \in Groups : Attach(o, g)
             \/ \E o \in Owners, p \in Positions : Allocate(o, p)
@@ -98,6 +98,10 @@ Next10 == \E e \in Epochs : Lose(e)
 Next11 == /\ \/ \E r \in requests : TakeReplicate(r)
              \/ \E d \in deferred : ReplicateDue(d)
              \/ \E t \in tasks, ok \in BOOLEAN : ReplicateEnd(t, ok)
+          /\ UNCHANGED rare
+(* A borrow's connection closes and its revocation is answered; an         *)
+(* import's executor is lost and its end is reported after all.            *)
+Next12 == /\ \E t \in tasks : BorrowerGone(t) \/ Revoked(t) \/ ImportLost(t) \/ LostEnd(t)
           /\ UNCHANGED rare
 
 (* Witnesses that IndInit is satisfiable by states that hold work: each is  *)

@@ -35,9 +35,11 @@ LEMMA TaskStays ==
          \A u \in x.units : alloc'[u] = alloc[u],
          x.kind = "prefetch" => alloc'[x.h] = alloc[x.h],
          \A d \in deferred' :
-           d \in deferred \/ (d.kind = "replicate" /\ (x.kind = "import" => d.units \cap x.writes = {})),
+           \/ d \in deferred
+           \/ d.kind = "replicate" /\ (x.kind \in {"import", "lost"} => d.units \cap x.writes = {}),
          \A y \in tasks' :
-           y \in tasks \/ (y.kind = "replicate" /\ (x.kind = "import" => y.units \cap x.writes = {})),
+           \/ y \in tasks
+           \/ y.kind = "replicate" /\ (x.kind \in {"import", "lost"} => y.units \cap x.writes = {}),
          \A y \in tasks : y.kind # "replicate" => y \in tasks'
   PROVE  TaskOk(x)'
   <1>1. /\ \A q : Lending(q)' => Lending(q)
@@ -46,13 +48,24 @@ LEMMA TaskStays ==
         /\ \A q : (\E y \in tasks : y.kind = "lend" /\ y.o = q) => (\E y \in tasks' : y.kind = "lend" /\ y.o = q)
     BY DEF Lending, Importing, CopyFor
   <1>2. /\ x.held
-        /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate"}
-        /\ x.kind \in {"import", "lend", "borrow"} =>
+        /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
+        /\ x.kind \in {"import", "lend", "borrow", "lost"} =>
              /\ x.h = NONE /\ x.p = NONE /\ x.to = NONE
              /\ x.o \in Owners /\ ostate'[x.o] # "new"
              /\ x.units \subseteq Units
         /\ x.kind \in {"lend", "borrow"} => x.writes = {} /\ x.places = {}
     BY DEF TaskOk
+  (* A lost import's blocks are held by it alone: a crossing added holds    *)
+  (* none of them.                                                         *)
+  <1>8. x.kind = "lost" => OrphanOk(x)'
+    <2> SUFFICES ASSUME x.kind = "lost" PROVE OrphanOk(x)'
+      OBVIOUS
+    <2>1. OrphanOk(x)
+      BY DEF TaskOk
+    <2>2. \A u \in x.writes : u \in x.units
+      BY <2>1 DEF OrphanOk
+    <2> QED
+      BY <2>1, <2>2 DEF OrphanOk
   <1>3. x.kind = "lend" =>
           /\ Live(x.o)' /\ x.units = {}
           /\ \A y \in tasks' : (y.kind = "lend" /\ y.o = x.o) => y = x
@@ -154,7 +167,7 @@ LEMMA TaskStays ==
         /\ x.kind = "put" => x.h \in HostUnits /\ hcache'[x.k] = x.h /\ vis'[x.k].h = NONE
     BY DEF TaskOk
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF TaskOk
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF TaskOk
 
 -----------------------------------------------------------------------------
 (* TakeReplicate                                                           *)
@@ -578,8 +591,8 @@ LEMMA TakeReplicate_Wait ==
         BY <1>1, TasksOkEach
       <3>2. TaskOk(t)
         BY TasksOkEach DEF IndInv
-      <3>3. t.kind = "import" => u \notin t.writes
-        BY <1>2, <3>2 DEF TaskOk, Named
+      <3>3. t.kind \in {"import", "lost"} => u \notin t.writes
+        BY <1>2, <3>2 DEF TaskOk, OrphanOk, Named
       <3>4. t.units \subseteq AllUnits
         BY <1>0 DEF WorkTyped
       <3> QED
@@ -881,9 +894,10 @@ LEMMA ReplicateDue_Start ==
     <2>3. CASE t # t0
       <3>1. t \in tasks /\ TaskOk(t)
         BY <1>1, <2>3, TasksOkEach DEF IndInv
-      (* The block was a waiting crossing's, so no import writes it.         *)
-      <3>2. t.kind = "import" => u \notin t.writes
-        BY <1>2, <3>1 DEF TaskOk
+      (* The block was a waiting crossing's, so no import, nor a lost one,   *)
+      (* writes it.                                                         *)
+      <3>2. t.kind \in {"import", "lost"} => u \notin t.writes
+        BY <1>2, <3>1 DEF TaskOk, OrphanOk
       <3>3. t.units \subseteq AllUnits
         BY <1>0, <3>1 DEF WorkTyped
       <3> QED
