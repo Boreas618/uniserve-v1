@@ -809,7 +809,7 @@ impl Server {
             // Every reader the server knows of whose bytes the borrowed blocks share: when it
             // knows no place of the blocks (their ranks' places went), every reader of the
             // deployment's storage.
-            let unplaced = bytes.is_empty() && !revoke.runs().is_empty();
+            let unplaced = bytes.is_empty() && !revoke.pages().is_empty();
             let reached = |of: &str, ranges: &[Bytes]| {
                 of == deployment && (unplaced || overlap(&bytes, ranges))
             };
@@ -906,11 +906,11 @@ impl Server {
         }
     }
 
-    /// The bytes of the blocks a revocation asks about, on this host: each run's units, in
+    /// The bytes of the blocks a revocation asks about, on this host: the units of each page, in
     /// every tensor a rank of this host placed them in, as bytes of the tensor's allocation.
     fn lent_bytes(&self, deployment: &str, revoke: &Revoke) -> Vec<Bytes> {
         self.sessions
-            .run_bytes(deployment, revoke.memories(), revoke.runs())
+            .run_bytes(deployment, revoke.memories(), revoke.pages())
             .into_iter()
             .filter_map(|(key, location, start, end)| {
                 let region = Region::Tensor {

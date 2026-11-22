@@ -78,35 +78,18 @@ impl BufferPool {
         }
     }
 
-    /// The units of its region a place of a region covers, by the region's name: its first unit
-    /// and its count, the place rounded out to whole units of one rank's part.
-    pub fn units_of(&self, place: crate::storage::Page) -> (&str, u32, u32)
+    /// The bytes of one rank's part of a unit of region `region`, by the number the pool gave it:
+    /// a block of a unit region lies at a multiple of them. 0 for a number the pool gives no
+    /// region.
+    pub fn part_bytes(&self, region: u8) -> u64
         requires
             self.inv(),
     {
-        if place.arena > 255 || (place.arena as usize) >= self.regions.len() {
-            return ("", 0, 0);
-        }
-        let region = &self.regions[place.arena as usize];
-        let part = region.part_bytes;
-        if part == 0 {
-            return (region.name.as_str(), 0, 0);
-        }
-        let first = place.offset / part;
-        let end = if place.offset > u64::MAX - place.bytes {
-            u64::MAX
+        if (region as usize) < self.regions.len() {
+            self.regions[region as usize].part_bytes
         } else {
-            super::util::div_ceil_u64(place.offset + place.bytes, part)
-        };
-        let first32 = if first > u32::MAX as u64 { u32::MAX } else { first as u32 };
-        let count = if end <= first {
             0
-        } else if end - first > u32::MAX as u64 {
-            u32::MAX
-        } else {
-            (end - first) as u32
-        };
-        (region.name.as_str(), first32, count)
+        }
     }
 
     /// The host and the part index of the host part numbered `memory`; `None` for a memory.
@@ -751,6 +734,30 @@ impl BufferPool {
                 bj = bj + 1;
             }
             bi = bi + 1;
+        }
+
+        // A page set asked of a ledger and not yet placed or short holds one reference to each
+        // of its blocks.
+        let mut pi: usize = 0;
+        while pi < self.placing.len()
+            invariant
+                self.inv(),
+                states@.len() == n,
+                0 <= pi <= self.placing.keys_spec().len(),
+            decreases self.placing.keys_spec().len() - pi,
+        {
+            let listed = &self.placing.val_at(pi).blocks;
+            let mut pj: usize = 0;
+            while pj < listed.len()
+                invariant
+                    states@.len() == n,
+                    0 <= pj <= listed@.len(),
+                decreases listed@.len() - pj,
+            {
+                scan_record(&mut states, listed[pj].0, BlockState::Retired);
+                pj = pj + 1;
+            }
+            pi = pi + 1;
         }
 
         let mut cpi: usize = 0;

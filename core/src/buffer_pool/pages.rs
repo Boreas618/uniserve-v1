@@ -1609,3 +1609,30 @@ impl Move {
         })
     }
 }
+
+impl BufferPool {
+    /// The tokens of every question the ledgers have open and every move they have in flight
+    /// ([`arena::Arenas::outstanding`]), for a backend that resumes the pool from an image
+    /// ([`BufferPool::resume`]).
+    pub(crate) fn outstanding(&self) -> Vec<Output> {
+        let mut outstanding = Vec::new();
+        for (_, ledger) in self.ledgers.iter() {
+            for output in ledger.outstanding() {
+                match output {
+                    arena::Output::Allocate(question) => {
+                        outstanding.push(Output::Allocate(Allocate(question)));
+                    }
+                    arena::Output::Migrate(question) => {
+                        outstanding.push(Output::Migrate(Migrate(question)));
+                    }
+                    arena::Output::Move(inner) => outstanding.push(Output::Move(Move {
+                        owner: ledger.owner(),
+                        inner,
+                    })),
+                    _ => {}
+                }
+            }
+        }
+        outstanding
+    }
+}
