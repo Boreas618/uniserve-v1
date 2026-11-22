@@ -16,6 +16,7 @@ use wasmtime::{
     TypedFunc,
 };
 
+use crate::mount_table::MountTable;
 use crate::objects::Objects;
 use crate::{EPOCH_TICK_MS, Error, Result};
 
@@ -446,6 +447,16 @@ pub(crate) struct StoreState {
     /// the call in progress: the registration the trap is the fault of, whatever registration
     /// the base called.
     pub(crate) unwound: Option<String>,
+    /// The mount point of every path a registration was made at, on the permission map: what a
+    /// decision in progress holds a share of, and what a replacement needs the whole of
+    /// ([`MountTable`]).
+    pub(crate) mount_table: MountTable,
+    /// The registration each implementation number of [`Self::mount_table`] names, in the order
+    /// the modules' `main`s made them.
+    pub(crate) implementations: Vec<Entry>,
+    /// The registrations whose calls are in progress, the outermost first: a call into one of
+    /// them is refused, since its implementation is borrowed by the call in progress.
+    pub(crate) calls: Vec<Entry>,
 }
 
 impl StoreState {
@@ -519,6 +530,9 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
         observer: None,
         registered: Vec::new(),
         unwound: None,
+        mount_table: MountTable::new(),
+        implementations: Vec::new(),
+        calls: Vec::new(),
     };
     let mut store = Store::new(engine, state);
     store.limiter(|state| &mut state.limits);
@@ -1477,8 +1491,8 @@ fn compared_module(
 /// Inline stack buffer size for zero-allocation kernel key reads on the hot `evoserve::call` path.
 const INLINE_KEY_BYTES: usize = 128;
 
-/// Links the 7 unified `evoserve` boundary imports (`register`, `object`, `startup`, `call`,
-/// `error`, `panic`, `probe`) onto `linker`.
+/// Links the 8 unified `evoserve` boundary imports (`register`, `object`, `startup`, `call`,
+/// `invoke_mounted`, `error`, `panic`, `probe`) onto `linker`.
 pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
     const M: &str = abi::IMPORTS;
 
@@ -1715,6 +1729,95 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                 Ok(()) => abi::OK,
                 Err(error) => failed(&mut caller, error),
             })
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        abi::INVOKE_MOUNTED,
+        |mut caller: Caller<'_, StoreState>,
+         interface: u32,
+         interface_len: u32,
+         key: u32,
+         key_len: u32,
+         method: u32,
+         input: u32,
+         input_len: u32|
+         -> wasmtime::Result<i64> {
+            let memory = active_memory(&mut caller)?;
+            let (interface, key, input) = {
+                let data = memory.data(&caller);
+                let interface =
+                    std::str::from_utf8(memory_slice(data, interface, interface_len)?)?.to_owned();
+                let key = std::str::from_utf8(memory_slice(data, key, key_len)?)?.to_owned();
+                let input = memory_slice(data, input, input_len)?.to_vec();
+                (interface, key, input)
+            };
+            let failure = |caller: &mut Caller<'_, StoreState>, error: String| {
+                Ok(i64::from(failed(caller, error)))
+            };
+
+            // The implementation mounted at the path that covers `key`, as a kernel's call
+            // resolves its kernel by the longest registered path.
+            let resolved = caller
+                .data()
+                .table
+                .resolve_with_path(&interface, &key)
+                .map(|(path, entry)| (path.to_owned(), *entry));
+            let Some((path, entry)) = resolved else {
+                return failure(&mut caller, format!("no {interface} is mounted at `{key}`"));
+            };
+            // A registration whose call is in progress is borrowed by it: calling it again
+            // would alias its implementation. A path that resolves to its caller (a child path
+            // nothing is mounted at) is refused this way.
+            if caller.data().calls.contains(&entry) {
+                return failure(
+                    &mut caller,
+                    format!(
+                        "the {interface} covering `{key}` is mounted at `{path}`, whose call is in \
+                         progress"
+                    ),
+                );
+            }
+            let Some(exports) = caller.data().exports(entry.origin) else {
+                return failure(&mut caller, "the module of the implementation is not loaded".into());
+            };
+            // The call is a decision lent on: it holds a share of its mount point until it
+            // returns.
+            let lease = match caller.data_mut().mount_table.lease(&interface, &path) {
+                Ok(lease) => lease,
+                Err(refusal) => {
+                    return failure(
+                        &mut caller,
+                        format!(
+                            "the mount point of the {interface} at `{path}` lends no share: \
+                             {refusal:?}"
+                        ),
+                    );
+                }
+            };
+
+            let previous = caller.data().active_origin;
+            caller.data_mut().calls.push(entry);
+            caller.data_mut().activate(entry.origin);
+            let reply = exchange_respond(&mut caller, &exports, entry, method, &input);
+            let state = caller.data_mut();
+            state.activate(previous);
+            state.calls.pop();
+
+            // A call that trapped ended without an answer: its mount point falls back, and the
+            // trap goes on unwinding its caller.
+            let revealed = match &reply {
+                Ok(_) => state.mount_table.returned(lease),
+                Err(_) => state.mount_table.expired(lease),
+            };
+            for (interface, path, _) in revealed {
+                state.table.unregister(&interface, &path);
+            }
+            match reply? {
+                Ok(value) => Ok(give(&mut caller, &value)? as i64),
+                Err(error) => failure(&mut caller, error.to_string()),
+            }
         },
     )?;
 

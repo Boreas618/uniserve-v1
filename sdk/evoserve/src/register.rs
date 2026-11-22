@@ -282,10 +282,17 @@ pub fn kernel<O: Op>(path: &str, kernel: impl Kernel<O>) {
     interface::register::<dyn Kernel<O>>(&key, Box::new(kernel));
 }
 
-/// Registers the deployment's schedule.
+/// Registers the deployment's schedule, at `"schedule"`.
 pub fn schedule(schedule: impl Schedule + 'static) {
+    schedule_at("schedule", schedule);
+}
+
+/// Registers `schedule` at `path`: below `"schedule"`, a child path, where a schedule mounted
+/// above it lends it decisions on (`interface::mounted`). A later registration at the same path
+/// covers it, as at every path.
+pub fn schedule_at(path: &str, schedule: impl Schedule + 'static) {
     host(schedule, |schedule| {
-        interface::register::<dyn Schedule>("schedule", Box::new(schedule));
+        interface::register::<dyn Schedule>(path, Box::new(schedule));
     });
 }
 

@@ -93,6 +93,22 @@ pub trait Schedule {
     /// overload, a quota, a deadline it can no longer meet). A waiting request neither rejected
     /// nor placed in a batch waits; `pick` is then lent the requests without the rejected ones.
     fn reject<'s>(&mut self, requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>>;
+
+    /// The schedule's soft state (statistics, cached orderings, turns), encoded for the
+    /// implementation that replaces it at its mount point: the base calls it on the serving
+    /// implementation when an update replaces it, and hands the bytes to the new one's
+    /// [`Schedule::restore`]. A schedule holds no request's state, only what improves its
+    /// decisions, so a schedule that saves nothing is replaced correctly too.
+    fn save(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Takes over `state`, what the implementation this one replaces saved, where the two agree
+    /// on its encoding; a schedule that does not read it starts with soft state of its own,
+    /// which affects the quality of its decisions and not their correctness.
+    fn restore(&mut self, state: Vec<u8>) {
+        let _ = state;
+    }
 }
 
 /// The work of one group in one step, as a schedule chose it.

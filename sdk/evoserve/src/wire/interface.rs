@@ -293,6 +293,40 @@ pub fn picked<'s, T>(lent: &mut [Option<Pick<'s, T>>], position: u32) -> Result<
         .ok_or_else(|| Error::new(format!("the answer names candidate {position} twice")))
 }
 
+// NAME-PENDING: `mounted` (a Linux mount point: the implementation mounted at a path).
+/// Lends a decision on to the implementation of `I` mounted at the path that covers `key`: the
+/// composition of decisions. `decide` is handed that implementation's
+/// stub, the same one the base calls a package's implementation through, so the candidates it
+/// passes cross to the implementation as their views and the positions it answers come back as
+/// the picks of the candidates passed: a composing package divides its candidates with
+/// [`Candidates::partition`](crate::decision::Candidates::partition) and its budget with
+/// [`Budget::split_off`](crate::schedule::Budget::split_off), lends each part on to the
+/// implementation mounted at a child path, and answers with the union of their picks.
+///
+/// The base resolves `key` as it resolves a kernel's call, by the longest path that covers it,
+/// and lends the call a share of the mount point until it returns, so the implementation
+/// mounted there is replaced only between decisions. A child path nothing is mounted at
+/// resolves to a path above it; one that resolves to the implementation whose call is in
+/// progress is refused.
+///
+/// # Errors
+///
+/// The call's failure: nothing is mounted at a path that covers `key`, the call is refused, or
+/// its reply names no candidate it was lent or one twice. The answer `decide` returned is then
+/// what the stub answers a failed call with: nothing.
+pub fn mounted<I: Interface + ?Sized, R>(
+    key: &str,
+    decide: impl for<'a> FnOnce(&mut Stub<'a, I, Error>) -> R,
+) -> Result<R> {
+    let mut call = |method: u32, input: &[u8]| base::invoke_mounted(I::NAME, key, method, input);
+    let mut stub = Stub::new(&mut call);
+    let answer = decide(&mut stub);
+    match stub.failure() {
+        Some(failure) => Err(failure),
+        None => Ok(answer),
+    }
+}
+
 /// How a [`Stub`] reaches the implementation: the method's index and its encoded arguments, to
 /// the encoded value returned or the call's failure.
 type Call<'a, E> = dyn FnMut(u32, &[u8]) -> std::result::Result<Vec<u8>, E> + 'a;

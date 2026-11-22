@@ -14,6 +14,7 @@ use crate::instance::{
     Budget, Entry, Module, Origin, Span, StoreState, arm_budget, classify_trap, exchange,
     instantiate_and_run_main, new_store, observe, respond, shared_linker,
 };
+use crate::mount_table::MountTable;
 use crate::objects::Objects;
 use crate::{Error, Result};
 
@@ -86,12 +87,28 @@ impl Registry {
         if let Some(builtins) = builtins {
             instantiate_and_run_main(&mut store, linker, builtins, Origin::Builtin, budget)?;
         }
-        store.data_mut().registered.clear();
+        let builtins_registered = std::mem::take(&mut store.data_mut().registered);
         if let Some(deployment) = deployment {
             instantiate_and_run_main(&mut store, linker, deployment, Origin::Deployment, budget)?;
         }
         store.data_mut().table.seal();
         let deployment_registered = std::mem::take(&mut store.data_mut().registered);
+
+        // Every registration is mounted at its path in the order the table took it, so each
+        // mount point covers what the table's path covers.
+        let state = store.data_mut();
+        for (interface, key, entry) in builtins_registered.iter().chain(&deployment_registered) {
+            let implementation = state.implementations.len() as u64;
+            state.implementations.push(*entry);
+            state
+                .mount_table
+                .mount(interface, key, implementation)
+                .map_err(|refusal| {
+                    Error::Load(format!(
+                        "the {interface} registered at `{key}` is not mounted: {refusal:?}"
+                    ))
+                })?;
+        }
 
         Ok(Self {
             store,
@@ -195,12 +212,24 @@ impl Registry {
         self.deployment_ended.as_ref().map(ToString::to_string)
     }
 
-    /// Removes the currently active implementation for `(interface, key)`.
+    /// Removes the currently active implementation for `(interface, key)`: its mount point is
+    /// unmounted, which the permission map accepts only while no decision holds a share of it
+    /// ([`MountTable`]); a refused unmount removes nothing.
     ///
     /// Returns `true` if another implementation underneath now covers `(interface, key)` (for
     /// example, `evoserve-builtins`), or `false` if the key is now uncovered.
     pub fn unregister(&mut self, interface: &str, key: &str) -> bool {
-        self.store.data_mut().table.unregister(interface, key);
+        if let Some(path) = self.covering(interface, key) {
+            let state = self.store.data_mut();
+            match state.mount_table.unmount(interface, &path) {
+                Ok(_) => {
+                    state.table.unregister(interface, &path);
+                }
+                Err(refusal) => {
+                    tracing::warn!(interface, path, ?refusal, "the mount point is not unmounted");
+                }
+            }
+        }
         self.resolves(interface, key)
     }
 
@@ -212,14 +241,103 @@ impl Registry {
     /// whether it was unregistered; a registry built again from the same modules takes down the
     /// same registrations by the same calls ([`Self::taken_down`]).
     pub fn take_down(&mut self, interface: &str, key: &str) -> bool {
+        let Some(path) = self.covering(interface, key) else {
+            return false;
+        };
         let mut without = self.store.data().table.clone();
         let covered = without.unregister(interface, key).is_some()
             && without.resolve(interface, key).is_some();
+        // Taking an implementation down unmounts it, which needs the whole of its mount point.
+        let covered = covered
+            && self
+                .store
+                .data_mut()
+                .mount_table
+                .unmount(interface, &path)
+                .is_ok();
         if covered {
             self.store.data_mut().table = without;
             self.taken_down.push((interface.to_owned(), key.to_owned()));
         }
         covered
+    }
+
+    /// Calls method `method` of the implementation of `interface` covering `key` on `input`, as
+    /// [`Self::invoke`] does, under a lease of a share of its mount point ([`MountTable::lease`]):
+    /// the base lends a decision this way, so that the implementation is replaced only once the
+    /// decision returned.
+    ///
+    /// A call that ends without an answer (a trap, a boundary fault, exhausted fuel or a passed
+    /// deadline, or a call into an instance that ended) expires its lease: the mount point falls
+    /// back to the implementation it covered, which serves `key` from the next call on. An
+    /// implementation's error is an answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::invoke`]; and [`Error::Ended`] when the mount point lends no share.
+    pub fn lease(
+        &mut self,
+        interface: &str,
+        key: &str,
+        method: u32,
+        input: &[u8],
+    ) -> Result<Vec<u8>> {
+        let (path, entry) = self
+            .store
+            .data()
+            .table
+            .resolve_with_path(interface, key)
+            .map(|(path, entry)| (path.to_owned(), *entry))
+            .ok_or_else(|| Error::Unresolved {
+                interface: interface.to_owned(),
+                key: key.to_owned(),
+            })?;
+        let state = self.store.data_mut();
+        let lease = state.mount_table.lease(interface, &path).map_err(|refusal| {
+            Error::Ended(format!(
+                "the mount point of the {interface} at `{path}` lends no share: {refusal:?}"
+            ))
+        })?;
+        // The mount point names the registration the table resolves: both took the same
+        // registrations in the same order, and both unmount together.
+        if state.implementations.get(lease.implementation() as usize) != Some(&entry) {
+            let revealed = state.mount_table.returned(lease);
+            self.fall_back(revealed);
+            return Err(Error::Ended(format!(
+                "the mount point of the {interface} at `{path}` names another registration than \
+                 the table"
+            )));
+        }
+
+        let result = self.invoke(interface, key, method, input);
+
+        let state = self.store.data_mut();
+        let revealed = match &result {
+            Err(Error::Fault(_) | Error::Ended(_)) => state.mount_table.expired(lease),
+            _ => state.mount_table.returned(lease),
+        };
+        self.fall_back(revealed);
+        result
+    }
+
+    /// The mount points that fell back: the table unregisters each one's implementation, so its
+    /// path resolves to what the mount point now names.
+    fn fall_back(&mut self, revealed: Vec<crate::mount_table::Revealed>) {
+        for (interface, path, implementation) in revealed {
+            tracing::warn!(
+                interface,
+                path,
+                revealed = ?implementation,
+                "a call ended without an answer: its mount point falls back"
+            );
+            self.store.data_mut().table.unregister(&interface, &path);
+            self.taken_down.push((interface, path));
+        }
+    }
+
+    /// The mount points of this registry's registrations on the permission map.
+    pub fn mount_table(&self) -> &MountTable {
+        &self.store.data().mount_table
     }
 
     /// The `(interface, key)` of every registration this registry took down, in order: what a
@@ -334,7 +452,9 @@ impl Registry {
         self.store.data_mut().unwound = None;
 
         let start = observed.then(Clock::now);
+        self.store.data_mut().calls.push(entry);
         let result = exchange(&mut self.store, &exports, entry, method, input);
+        self.store.data_mut().calls.pop();
         if let Some(start) = start {
             let span = Span {
                 interface: interface.to_owned(),

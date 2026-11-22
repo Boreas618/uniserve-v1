@@ -8,6 +8,7 @@
 
 mod build;
 mod instance;
+pub mod mount_table;
 pub mod objects;
 mod probes;
 mod registry;
@@ -21,6 +22,7 @@ pub use build::{built_kernel_directories, tree_builtins};
 pub use evoserve::abi::{Argument, Level};
 pub use evoserve_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
 pub use instance::{Budget, Entry, Instance, Module, Origin, PROBE, Span, take_crossings};
+pub use mount_table::{Lease, MountTable};
 pub use objects::{
     InterfaceBackend, Koid, NativeObject, ObjectEntry, Objects, OperatorBackend, RegisteredObject,
     check_operator_arguments, decode_borrowed, koid, module_extra_borrows, ok_reply, reply,
