@@ -17,7 +17,7 @@ results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
 # workers each takes.
-design="MC_Text:16 MC_Hybrid:16 MC_Window:8 MC_Content:4 MC_Handoff:8 MC_Groups:32"
+design="MC_Text:24 MC_Hybrid:24 MC_Window:12 MC_Content:4 MC_Handoff:12 MC_Groups:24 MC_Mtp:12"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
@@ -34,16 +34,26 @@ MC_Handoff MoveAppended HandoffKeeps
 MC_Text FaultReleases FaultKeeps
 MC_Text ReserveLanded Reserved|Isolated
 MC_Text DiscardKeeps Released
+MC_Text ForwardUnplaced Placement
+MC_Hybrid WithdrawRan Coherent
+MC_Hybrid ShortPlaced Coherent
+MC_Mtp ForgetRunning Released
+MC_Mtp AheadUnreserved Reserved|Isolated
+MC_Mtp AheadKept Released
+MC_Mtp KeyShort Coherent|Keyed
+MC_Text KeepFilled Filled
+MC_Window WindowLate Windowed
 "
 
 # configuration and the witnesses it must violate.
 witnesses="
-MC_Text NoHit NoRejected NoDone NoDeduplicated NoReclaimed NoReplaced NoFaultCommit NoOverlapped NoBehind NoLandedBehind NoDiscarded
+MC_Text NoHit NoRejected NoDone NoDeduplicated NoReclaimed NoReplaced NoFaultCommit NoOverlapped NoBehind NoLandedBehind NoDiscarded NoWithdrawn NoShort NoLearned
 MC_Hybrid NoSnapshotHit NoFaultCommit
 MC_Window NoWindow NoHit
 MC_Content NoHit
 MC_Handoff NoMovedCommit
-MC_Groups NoMovedCommit
+MC_Groups NoMovedCommit NoLearned
+MC_Mtp NoHit NoRejected NoReused
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for

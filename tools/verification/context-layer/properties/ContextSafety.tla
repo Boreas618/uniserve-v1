@@ -4,39 +4,46 @@
 (*                                                                         *)
 (*   C1 Coherent    every position a running request reads holds what its  *)
 (*                  record names: an appended position the content of its  *)
-(*                  prefix (or of its own input, with `content`), an       *)
-(*                  overwritten value the value after the record's tokens  *)
+(*                  prefix (and the token after it, with `after`), or of   *)
+(*                  its own input with `content`; an overwritten value the *)
+(*                  value after the record's tokens                        *)
 (*   C2 Retained    a committed position of an appended context is never   *)
 (*                  dropped while its request runs, unless its window      *)
 (*                  passed it                                              *)
-(*   C3 Keyed       a shared block's content is a function of its key      *)
+(*   C3 Keyed       a shared block's content is a function of its key,     *)
+(*                  which covers `after` tokens past the block             *)
 (*   C4 Snapshotted a snapshot is of a committed position                  *)
-(*   C5 Isolated    a private block has one holder, a held block is in     *)
-(*                  use in its request's group, and a step writes only     *)
-(*                  private blocks of its own request                      *)
-(*   C6 Bounded     a group holds no more blocks than its memory           *)
+(*   C5 Isolated    a position not private to a request holds nothing it   *)
+(*                  wrote, a shared block a request holds is one its group *)
+(*                  knows, and every step's positions are reserved         *)
+(*   C6 Placement   a step runs only over positions the pool placed        *)
 (*   C7 HandoffKeeps a request that changes groups keeps every position    *)
 (*                  it holds: it computes nothing again                    *)
 (*   C8 FaultKeeps  a lost step costs a request nothing but its own        *)
 (*                  positions, unless it overwrote a value in place        *)
-(*   C9 Reserved    every step in flight has private blocks of its own     *)
+(*   C9 Reserved    every step in flight has private positions of its own  *)
 (*                  request for every position it computes when all its   *)
-(*                  proposals stand                                        *)
-(*   C10 Published  a shared block holds committed positions only          *)
+(*                  proposals stand, and for its contexts' `ahead` past it *)
+(*   C10 Published  a shared block holds committed positions only, never   *)
+(*                  one a step's `ahead` wrote                             *)
 (*   C11 Recorded   a request's record grows by committed tokens only:     *)
 (*                  each the token the model samples after the ones       *)
 (*                  before it                                              *)
-(*   C12 Released   a request that ends or loses its steps in flight keeps *)
-(*                  no reservation                                         *)
+(*   C12 Released   a request holds private positions only through its     *)
+(*                  committed ones and the reservation of its steps in     *)
+(*                  flight: none once it ends or loses them                *)
+(*   C13 Filled     no private block of a running request is filled by its *)
+(*                  committed positions: a commit publishes what it fills  *)
+(*   C14 Windowed   a running request holds no block its window passed: a  *)
+(*                  commit drops what leaves the window                    *)
 (***************************************************************************)
 EXTENDS Contexts
 
 TypeOK ==
-    /\ phase \in [Requests -> {"waiting", "running", "done"}]
+    /\ phase \in [Requests -> {"waiting", "running", "done", "free"}]
     /\ n \in [Requests -> 0 .. MaxLen]
     /\ grp \in [Requests -> Groups]
-    /\ bstate \in [Blocks -> {"free", "private", "shared"}]
-    /\ bgrp \in [Blocks -> Groups \cup {None}]
+    /\ live \in [Requests -> [Contexts -> BOOLEAN]]
     /\ ver \in 1 .. MaxVersions
 
 Running == {r \in Requests : phase[r] = "running"}
@@ -55,72 +62,89 @@ Coherent ==
         /\ n[r] <= DevN(r)
         /\ \A c \in Appended, i \in 1 .. DevN(r) :
               (Reads(r, c, i) /\ tab[r][c][BlockOf(i)] # None)
-                  => /\ i <= Len(DevRec(r))
-                     /\ bval[tab[r][c][BlockOf(i)]][SlotOf(i)] = PosContent(ver, c, DevRec(r), i)
+                  => /\ i + After[c] <= Len(DevRec(r))
+                     /\ Content(r, c, i) = PosContent(ver, c, DevRec(r), i)
         /\ \A c \in Overwritten :
-              /\ live[r][c] # None
+              /\ live[r][c]
               /\ DevN(r) <= Len(DevRec(r))
-              /\ bval[live[r][c]][1] = StateAt(ver, c, DevRec(r), DevN(r))
+              /\ lval[r][c] = StateAt(ver, c, DevRec(r), DevN(r))
 
 Retained ==
     \A r \in Running : \A c \in Appended, i \in 1 .. n[r] :
         Reads(r, c, i) =>
-            LET b == tab[r][c][BlockOf(i)] IN
-            b # None /\ bstate[b] # "free" /\ bval[b][SlotOf(i)] # Nothing
+            /\ tab[r][c][BlockOf(i)] # None
+            /\ Content(r, c, i) # Nothing
 
 Keyed ==
-    \A b \in Blocks : bstate[b] = "shared" => bval[b] = KeyContent(bkey[b])
+    \A s \in shared : s[3] = KeyContent(s[2])
 
 Snapshotted ==
-    \A b \in Blocks :
-        (bstate[b] = "shared" /\ bkey[b][3] = "snapshot") => bkey[b][4] \in ever
+    \A s \in shared : s[2][3] = "snapshot" => s[2][4] \in ever
 
-\* The blocks of every position past a running request's committed ones
-\* through the bound of its steps in flight are private blocks of its own:
-\* each step's positions whatever the steps before it commit, all its
-\* proposals standing included.
+\* The positions past a running request's committed ones through the bound of
+\* its steps in flight, and each appended context's `ahead` past them, are
+\* private positions of its own: each step's positions whatever the steps
+\* before it commit, all its proposals standing included.
 Reserved ==
     \A r \in Running :
-        \A c \in Appended, k \in StepIndices(n[r], Upper(r)) :
-            LET b == tab[r][c][k] IN
-            b # None /\ bstate[b] = "private" /\ HoldersOf(b) = {r}
+        \A c \in Appended : \A k \in StepIndices(n[r], UpperC(r, c)) : tab[r][c][k] = Own
 
 Isolated ==
-    /\ \A b \in Blocks : bstate[b] = "private" => Cardinality(HoldersOf(b)) <= 1
-    /\ \A r \in Requests : \A b \in Held(r) : bstate[b] # "free" /\ bgrp[b] = grp[r]
+    \* A step writes only private positions of its own request.
+    /\ \A r \in Requests, c \in Contexts, k \in Indices :
+          tab[r][c][k] # Own => pval[r][c][k] = Blank
+    /\ \A r \in Requests, c \in Contexts : ~live[r][c] => lval[r][c] = Nothing
+    \* A shared block a request holds is one of its group.
+    /\ \A r \in Requests, c \in Contexts, k \in Indices :
+          IsRef(tab[r][c][k]) => Found(grp[r], KeyOf(tab[r][c][k]))
     /\ Reserved
-    \* A step in flight writes only private blocks of its own request: each
-    \* position it may compute, past the committed ones through its bound and
-    \* the bounds of the steps before it.
-    /\ \A r \in Requests : \A j \in 1 .. Len(steps[r]) :
-          \A c \in Appended, k \in StepIndices(n[r], n[r] + SumBounds(SubSeq(steps[r], 1, j))) :
-              LET b == steps[r][j].blk[c][k] IN
-              b # None => (bstate[b] = "private" /\ HoldersOf(b) = {r})
 
-Bounded == \A g \in Groups : Used(g) <= Cap[g]
+Placement ==
+    \A r \in Requests : \A j \in 1 .. Len(steps[r]) :
+        steps[r][j].fwd => steps[r][j].placed
 
 \* A shared block of a prefix or a snapshot holds positions some request
 \* committed: a step in flight publishes nothing.
 Published ==
-    \A b \in Blocks :
-        (bstate[b] = "shared" /\ bkey[b][3] \in {"prefix", "snapshot"}) => bkey[b][4] \in ever
+    \A s \in shared : s[2][3] \in {"prefix", "snapshot"} => s[2][4] \in ever
 
-\* A request's record only grows, by tokens the model samples.
+\* A request's record only grows, by tokens the model samples; a reused slot
+\* starts the record of the request that arrives in it.
 Recorded ==
     [][\A r \in Requests :
+          ~(phase[r] = "free" /\ phase'[r] = "waiting") =>
           /\ Len(rec'[r]) >= Len(rec[r])
           /\ Prefix(rec'[r], Len(rec[r])) = rec[r]
           /\ \A i \in (Len(rec[r]) + 1) .. Len(rec'[r]) :
                  rec'[r][i] = NextToken(Prefix(rec'[r], i - 1))]_vars
 
-\* A request that ends, is preempted or loses its steps in flight holds no
-\* step in flight and no block past its committed positions.
+\* A request holds private positions only through its committed ones and
+\* the reservation of its steps in flight; one that ends, is preempted or
+\* loses its steps in flight holds no step in flight and no private position.
 Released ==
     \A r \in Requests :
-        phase[r] # "running" =>
-            /\ steps[r] = <<>> \/ "PreemptStep" \in Hazards
-            /\ \A c \in Contexts, k \in Indices :
-                   tab[r][c][k] # None => bstate[tab[r][c][k]] = "shared"
+        /\ phase[r] # "running" =>
+              /\ steps[r] = <<>> \/ "PreemptStep" \in Hazards
+              /\ \A c \in Contexts, k \in Indices : tab[r][c][k] # Own
+        /\ phase[r] = "running" =>
+              \A c \in Appended, k \in Indices :
+                  tab[r][c][k] = Own => (k - 1) * B < UpperC(r, c)
+
+\* No private block of a running request lies wholly within its committed
+\* positions: each commit publishes the blocks it fills (or maps the shared
+\* block of the same key), so the blocks below the committed positions are
+\* shared or dropped and a commit changes none of them but those the window
+\* passes.
+Filled ==
+    \A r \in Running : \A c \in Appended, k \in Indices :
+        tab[r][c][k] = Own => k * B > n[r]
+
+\* A running request holds no block of an appended context its window passed:
+\* each commit drops the blocks that left the window, so a commit changes only
+\* the blocks from the committed positions less the window on.
+Windowed ==
+    \A r \in Running : \A c \in Appended, k \in Indices :
+        tab[r][c][k] # None => (Window[c] = 0 \/ k * B > n[r] - Window[c])
 
 HandoffKeeps ==
     [][\A r \in Requests :
