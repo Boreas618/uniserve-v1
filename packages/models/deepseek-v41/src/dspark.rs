@@ -387,10 +387,20 @@ pub struct Dspark {
     pub target_layers: Vec<usize>,
     noise_token_id: usize,
     hidden_size: usize,
+    /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
+    /// (`Checkpoint::acceptance`).
+    rates: Tensor,
 }
 
 impl Dspark {
-    pub fn open(config: &Config, weights: &Weights<'_>, mesh: &DeviceMesh) -> Result<Self> {
+    /// Opens the drafter at `weights`' `mtp.{0,1,2}`, whose verifications accept its drafts by
+    /// `rates` (`Checkpoint::acceptance`, one a draft depth).
+    pub fn open(
+        config: &Config,
+        weights: &Weights<'_>,
+        mesh: &DeviceMesh,
+        rates: &[f32],
+    ) -> Result<Self> {
         let n_layers = config.num_nextn_predict_layers.unwrap_or(0);
         if n_layers != 3 {
             return Err(Error::new(format!(
@@ -432,6 +442,13 @@ impl Dspark {
             )?,
         };
 
+        let markov_embed = mtp2
+            .at("markov_head")
+            .at("embed")
+            .at("weight")
+            .tensor(&[config.vocab_size, markov_rank], Parallel::None)?;
+        let rates = Tensor::host(rates, &[rates.len()])?.to_device(&markov_embed)?;
+
         Ok(Self {
             main_proj: BlockScaled::new(
                 mtp0.with_dtype(DType::Fp8).at("main_proj"),
@@ -442,16 +459,19 @@ impl Dspark {
             main_norm: RmsNorm::new(mtp0.at("main_norm"), hidden, eps)?,
             blocks,
             norm: RmsNorm::new(mtp2.at("norm"), hidden, eps)?,
-            markov_embed: mtp2
-                .at("markov_head")
-                .at("embed")
-                .at("weight")
-                .tensor(&[config.vocab_size, markov_rank], Parallel::None)?,
+            markov_embed,
             markov_head: Head::new(markov_proj, config.vocab_size, ranks, split.index as usize),
             target_layers: config.dspark_target_layer_ids.clone(),
             noise_token_id: config.dspark_noise_token_id.unwrap_or(128799) as usize,
             hidden_size: hidden,
+            rates,
         })
+    }
+
+    /// The rates a verification accepts this drafter's proposals by, one a draft depth
+    /// (`AcceptArgs::rates`).
+    pub fn rates(&self) -> &Tensor {
+        &self.rates
     }
 
     /// Combines the three captured target layer hyper-connection stream tensors into `main_x`

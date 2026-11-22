@@ -8,7 +8,7 @@ use layers::ops::{
     VALUES, VocabUnpad, VocabUnpadArgs,
 };
 use layers::prelude::*;
-use evoserve::compute::{self, collective};
+use evoserve::compute::collective;
 
 use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
 use crate::config::Config;
@@ -306,7 +306,12 @@ impl Model for DeepseekV41 {
         };
 
         let dspark = match checkpoint.drafts() > 0 && config.has_dspark() {
-            true => Some(Dspark::open(&config, &weights, mesh)?),
+            true => Some(Dspark::open(
+                &config,
+                &weights,
+                mesh,
+                &checkpoint.acceptance(),
+            )?),
             false => None,
         };
 
@@ -436,7 +441,6 @@ impl Model for DeepseekV41 {
 
         if is_verify {
             let tokens = ids.len();
-            let rates = compute::accept_rates()?;
             let mut commit = Tensor::temporary(&[tokens], DType::U32);
             let mut committed = Tensor::temporary(&[tokens], DType::U32);
             call::<Accept>(AcceptArgs {
@@ -444,12 +448,12 @@ impl Model for DeepseekV41 {
                 ids,
                 parents,
                 offsets,
-                rates: &rates,
+                rates: dspark.rates(),
                 draws,
                 commit: &mut commit,
                 committed: &mut committed,
             })?;
-            drop((chosen, rates));
+            drop(chosen);
 
             let proposal = dspark.propose(
                 ids,

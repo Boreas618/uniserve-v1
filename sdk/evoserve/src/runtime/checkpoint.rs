@@ -82,6 +82,21 @@ impl Checkpoint {
         base::checkpoint_drafts(self.id) as usize
     }
 
+    /// The rates the deployment's verifications accept drafts by
+    /// (`speculative_config.rejection_sample_method`), as the acceptance operator takes them
+    /// ([`AcceptArgs::rates`](crate::progress::AcceptArgs::rates)): under vLLM's synthetic
+    /// method the conditional acceptance rate of each draft depth, the draft at depth `j + 1`
+    /// standing when its parent's acceptance draw is below rate `j`; under the standard method,
+    /// which accepts a draft its parent's choice equals, `-1` at every depth. One rate a draft
+    /// depth, at least one. A model reads them when it opens.
+    pub fn acceptance(&self) -> Vec<f32> {
+        let synthetic = base::checkpoint_acceptance(self.id);
+        if synthetic.is_empty() {
+            return vec![-1.0; self.drafts().max(1)];
+        }
+        synthetic
+    }
+
     /// The checkpoint's weights in the model's default compute element type `dtype`.
     pub fn weights(&self, dtype: DType) -> Weights<'_> {
         Weights {
