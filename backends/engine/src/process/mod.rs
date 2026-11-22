@@ -3291,6 +3291,13 @@ impl MainProcess {
                 rows_len = response.rows.len(),
                 "an engine command (FetchResponse)"
             ),
+            // The daemon calls the controllers every period while the deployment serves.
+            Kind::TuneControllers(req) => tracing::debug!(
+                front,
+                id = req.id,
+                judged = req.trial.is_some(),
+                "an engine command (TuneControllers)"
+            ),
             _ => tracing::info!(front, command = ?kind, "an engine command"),
         }
         match kind {
