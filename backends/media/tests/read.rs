@@ -8,6 +8,12 @@
 //! videos' frames. Each kind's `cases.txt` names its cases and their
 //! transforms; the media and each case's expected bytes are embedded here
 //! from the files beside it.
+//!
+//! The images with transparency a vision model's content decode reads are the
+//! containers among the Qwen3-VL encode's fixtures
+//! (`packages/models/qwen3-vl/tests/fixtures/pixels`, written by its
+//! `generate.py` with transformers' image processor at the versions it pins),
+//! each beside the RGB rows that processor converts it to.
 
 // Always true in an integration test crate; it makes clippy treat the helpers
 // below as test code, where a failed unwrap is the test's failure report.
@@ -44,6 +50,37 @@ const IMAGES: &[Embedded] = &[
     case!("images", "rotated", "rotated.jpeg"),
     case!("images", "upside", "upside.jpeg"),
     case!("images", "mirrored", "mirrored.jpeg"),
+];
+
+/// The container case `$name` of the Qwen3-VL encode's fixtures: its PNG file
+/// and the RGB rows, `[height, width, 3]`, transformers' image processor
+/// converts the image Pillow opens from it to (`$name.in`).
+macro_rules! converted {
+    ($name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!(
+                "../../../packages/models/qwen3-vl/tests/fixtures/pixels/",
+                $name,
+                ".png"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                "../../../packages/models/qwen3-vl/tests/fixtures/pixels/",
+                $name,
+                ".in"
+            ))
+            .as_slice(),
+        )
+    };
+}
+
+/// PNG containers with transparency: an RGBA image, a luminance image with
+/// alpha and a palette image whose `tRNS` chunk makes entries transparent.
+const CONVERTED: &[Embedded] = &[
+    converted!("rgba"),
+    converted!("gray_alpha"),
+    converted!("palette"),
 ];
 
 const AUDIO_MANIFEST: &str = include_str!("fixtures/read/audio/cases.txt");
@@ -261,6 +298,33 @@ fn images_decode_and_fit_like_pillow() {
                 case.tolerance
             );
         }
+    }
+}
+
+/// An image with transparency decodes, at its own raster as a model's content
+/// decode reads it (the engine's `HostMedia::decode_image`), to the rows the
+/// reference processor resizes and patches: its `convert_to_rgb`, Pillow's
+/// `convert("RGB")` at the pinned versions, keeps each pixel's color samples
+/// (a palette entry's color, a luminance sample in every channel) and discards
+/// alpha and a palette's transparency. The PNG's samples are 8-bit and both
+/// sides copy them with no arithmetic, so the rows are equal to the bit.
+#[test]
+fn images_with_transparency_decode_to_the_rows_the_reference_processor_reads() {
+    for &(name, media, expected) in CONVERTED {
+        let facts = media::probe::probe_image(media)
+            .unwrap_or_else(|error| panic!("container case {name} does not probe: {error}"));
+        let (width, height) = (facts.width, facts.height);
+        let transform = ImageTransform {
+            resized: (width, height),
+            window: (0, 0, width, height),
+        };
+        let mut actual = vec![0u8; width as usize * height as usize * 3];
+        read_image(media, &transform, &mut actual)
+            .unwrap_or_else(|error| panic!("container case {name} failed: {error}"));
+        assert_eq!(
+            actual, expected,
+            "container case {name} differs from the reference processor's rows"
+        );
     }
 }
 

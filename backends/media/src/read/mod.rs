@@ -161,6 +161,11 @@ fn clip_bytes(clip: &VideoClip) -> Result<(usize, usize)> {
 /// Decodes an image to RGB24 with its EXIF orientation applied, as Pillow's
 /// `ImageOps.exif_transpose` and `convert("RGB")` do.
 ///
+/// The conversion keeps each pixel's color samples and discards alpha and a
+/// palette's transparency, as Pillow's does: it is the RGB conversion of
+/// diffusers' `load_image` and of transformers' image processors
+/// (`convert_to_rgb`), which composite nothing onto a background.
+///
 /// The size its header states is checked against
 /// [`crate::probe::readable::IMAGE_PIXELS`] before any pixel is decoded.
 #[cfg(feature = "ffmpeg")]

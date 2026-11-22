@@ -13,7 +13,7 @@
 This is a code generator, not a test: it runs transformers' Qwen2-VL image
 processor (``Qwen2VLImageProcessor``, the torchvision backend that Qwen3-VL's
 and Qwen3.6's processors load) at the versions the script's metadata pins, on
-small fixed RGB images, and writes what it computes beside the inputs. The
+small fixed images, and writes what it computes beside the inputs. The
 outputs are checked in beside this script; regenerate them with
 ``uv run generate.py .`` from this directory.
 
@@ -37,10 +37,25 @@ bits of each FP32 (comma-separated). Per case:
 - ``<name>.out``: the processor's ``pixel_values``, ``[patches, 3, 16, 16]``
   little-endian FP32: one of the two temporal frames, which the script checks
   are equal, as a still image repeats one frame.
+
+Most cases hand the processor an RGB image of their rows. The container cases
+(``rgba``, ``gray_alpha``, ``palette``) are PNG files with transparency, as a
+client sends them: an RGBA image, a luminance image with alpha, and a palette
+image whose ``tRNS`` chunk makes entries transparent. The processor is handed
+the image Pillow opens from the file, in its own mode, and converts it as its
+``do_convert_rgb`` does (``image_transforms.convert_to_rgb``, which at the
+pinned versions is Pillow's ``convert("RGB")``: alpha and a palette's
+transparency are discarded, not composited). Such a case also writes:
+
+- ``<name>.png``: the container;
+- ``<name>.in``:  the RGB rows of the converted image, the frame the processor
+  resized and patched, which the script checks by processing them again into
+  the same ``pixel_values``.
 """
 
 from __future__ import annotations
 
+import io
 import os
 import struct
 import sys
@@ -48,6 +63,7 @@ import sys
 import numpy as np
 import torch
 from PIL import Image
+from transformers.image_transforms import convert_to_rgb
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
 )
@@ -63,21 +79,32 @@ CLIP = (
     [0.26862954, 0.26130258, 0.27577711],
 )
 
-#: name, width, height, min_pixels, max_pixels, normalization.
+#: name, width, height, min_pixels, max_pixels, normalization, and the mode of
+#: the PNG container the image is opened from (`None`: RGB rows handed over as
+#: they are).
 CASES = [
     # 64 x 32 is whole merged tokens within its budget: the resize keeps it.
-    ("identity", 64, 32, 1024, 16384, QWEN),
+    ("identity", 64, 32, 1024, 16384, QWEN, None),
     # 21 x 13 falls under the budget and grows to 96 x 64 on both axes.
-    ("enlarge", 21, 13, 4096, 16384, QWEN),
+    ("enlarge", 21, 13, 4096, 16384, QWEN, None),
     # 300 x 90 exceeds the budget and shrinks to 160 x 32.
-    ("reduce", 300, 90, 1024, 8192, QWEN),
+    ("reduce", 300, 90, 1024, 8192, QWEN, None),
     # 37 x 150 narrows to 32 columns and lengthens to 160 rows.
-    ("tall", 37, 150, 4096, 16384, QWEN),
+    ("tall", 37, 150, 4096, 16384, QWEN, None),
     # 130 x 70 shrinks to 128 x 64 under the class's default normalization.
-    ("clip", 130, 70, 4096, 16384, CLIP),
+    ("clip", 130, 70, 4096, 16384, CLIP, None),
     # 97 x 61 rounds to 96 x 64, each axis by under a pixel's width.
-    ("rounding", 97, 61, 4096, 16384, QWEN),
+    ("rounding", 97, 61, 4096, 16384, QWEN, None),
+    # An RGBA PNG whose alpha takes every value, 0 and 255 among them.
+    ("rgba", 48, 40, 1024, 16384, QWEN, "RGBA"),
+    # A luminance PNG with alpha.
+    ("gray_alpha", 40, 24, 1024, 16384, QWEN, "LA"),
+    # A palette PNG whose `tRNS` chunk makes some entries transparent.
+    ("palette", 33, 35, 1024, 16384, QWEN, "P"),
 ]
+
+#: The entries of the palette case's palette.
+PALETTE_ENTRIES = 16
 
 
 def pattern(height: int, width: int) -> np.ndarray:
@@ -87,6 +114,55 @@ def pattern(height: int, width: int) -> np.ndarray:
         (x * 7 + y * 13 + c * 29 + (x * y) % 5 * 11) % 256 for c in range(3)
     ]
     return np.stack(channels, axis=-1).astype(np.uint8)
+
+
+def alpha(height: int, width: int) -> np.ndarray:
+    """A deterministic alpha plane, unrelated to :func:`pattern`'s colors.
+
+    Over an image of at least 256 pixels it takes every value from 0 to 255.
+    """
+    y, x = np.mgrid[0:height, 0:width]
+    return ((y * width + x) * 97 % 256).astype(np.uint8)
+
+
+def container(mode: str, height: int, width: int) -> bytes:
+    """The PNG file of a `height` x `width` image of `mode`, transparent."""
+    colors = pattern(height, width)
+    if mode == "RGBA":
+        image = Image.fromarray(
+            np.dstack([colors, alpha(height, width)]), "RGBA"
+        )
+        options = {}
+    elif mode == "LA":
+        image = Image.fromarray(
+            np.dstack([colors[..., 0], alpha(height, width)]), "LA"
+        )
+        options = {}
+    elif mode == "P":
+        # Indices over a palette of distinct colors; every third entry is
+        # transparent, the others opaque or half covered.
+        y, x = np.mgrid[0:height, 0:width]
+        indices = ((x * 3 + y * 5) % PALETTE_ENTRIES).astype(np.uint8)
+        image = Image.fromarray(indices, "P")
+        image.putpalette(
+            [
+                (entry * 53 + channel * 91) % 256
+                for entry in range(PALETTE_ENTRIES)
+                for channel in range(3)
+            ]
+        )
+        options = {
+            "transparency": bytes(
+                0 if entry % 3 == 0 else 128 if entry % 3 == 1 else 255
+                for entry in range(PALETTE_ENTRIES)
+            )
+        }
+    else:
+        raise ValueError(f"no container of mode {mode}")
+
+    encoded = io.BytesIO()
+    image.save(encoded, "PNG", **options)
+    return encoded.getvalue()
 
 
 def bits(values: torch.Tensor) -> str:
@@ -101,7 +177,7 @@ def main() -> None:
     os.makedirs(ROOT, exist_ok=True)
     lines = []
     total = 0
-    for name, width, height, low, high, (mean, std) in CASES:
+    for name, width, height, low, high, (mean, std), mode in CASES:
         processor = Qwen2VLImageProcessor(
             patch_size=PATCH,
             temporal_patch_size=TEMPORAL,
@@ -110,12 +186,31 @@ def main() -> None:
             image_mean=mean,
             image_std=std,
         )
-        pixels = pattern(height, width)
-        out = processor(
-            images=[Image.fromarray(pixels, "RGB")], return_tensors="pt"
-        )
+
+        if mode is None:
+            pixels = pattern(height, width)
+            image = Image.fromarray(pixels, "RGB")
+        else:
+            encoded = container(mode, height, width)
+            image = Image.open(io.BytesIO(encoded))
+            assert image.mode == mode, (name, image.mode)
+            # The frame the processor reads: its own conversion of the image.
+            pixels = np.asarray(convert_to_rgb(image))
+            with open(os.path.join(ROOT, f"{name}.png"), "wb") as file:
+                file.write(encoded)
+            total += len(encoded)
+
+        out = processor(images=[image], return_tensors="pt")
         values = out["pixel_values"]
         [[grid_t, grid_h, grid_w]] = out["image_grid_thw"].tolist()
+
+        if mode is not None:
+            # The frame is what the processor converted the container to: the
+            # same rows handed over as RGB process into the same patches.
+            again = processor(
+                images=[Image.fromarray(pixels, "RGB")], return_tensors="pt"
+            )
+            assert torch.equal(again["pixel_values"], values), name
 
         # Each row is [channel, frame, y, x]; a still image's two frames are
         # one.
