@@ -256,7 +256,7 @@ pub(super) fn launch(
                     name,
                     Value::Type {
                         name: "i64",
-                        aligned: value % 16 == 0,
+                        aligned: false,
                     },
                 ));
                 arguments.push(Arg::from(value));

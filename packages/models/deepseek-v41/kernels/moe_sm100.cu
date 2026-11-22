@@ -5,10 +5,8 @@
 // standalone zero-scratch, zero-spill cubins via `uniserve_compile.cuda.cubin`).
 //
 // Architecture (TP4 Intermediate-Sharded MoE, `E=384/128, I=576, H=5120`):
-//   - `align_and_pack_sm100`: fused 1-CTA route aligner + self-initializing
-//     one-time UE8M0 scale packer (`state[0] == 0` packs once on first call,
-//     then skips on a cached scalar read in ~2 ns — eliminates all 43
-//     `ensure_packed_expert_scales` kernel launches per step). Packs `up_gate`
+//   - `pack_scales_sm100`: one-time load-time UE8M0 scale packer invoked during
+//     `Model::open` before model weights are sealed read-only. Packs `up_gate`
 //     into `[held, 2*(I/128) + has_half, H/128, 512]` (stacking the trailing
 //     64-row gate + 64-row up slices into one 128-row tile) and `down` into
 //     `[held, H/128, ceil(I/128), 512]` (padding K-tail scales with 0x7F).
@@ -369,22 +367,15 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
 #endif
 
 // ============================================================================
-// 1b. Fused `align_and_pack_sm100`: 1-CTA route aligner + self-initializing
-//     one-time UE8M0 scale packer (ZERO separate `ensure_packed` launches!).
+// 1b. `pack_scales_sm100`: 1-CTA load-time UE8M0 scale packer invoked during
+//     `Model::open` so the packed scale tables remain immutable during forward.
 // ============================================================================
-#ifdef UNISERVE_KERNEL_ALIGN_AND_PACK
-extern "C" __global__ void __launch_bounds__(256) align_and_pack_sm100(
-    const int32_t* __restrict__ routes_ptr,
-    int32_t* __restrict__ out_ptr,
+#ifdef UNISERVE_KERNEL_PACK_SCALES
+extern "C" __global__ void __launch_bounds__(256) pack_scales_sm100(
     const uint8_t* __restrict__ up_raw,
     uint8_t* __restrict__ up_pack,
     const uint8_t* __restrict__ dn_raw,
     uint8_t* __restrict__ dn_pack,
-    int32_t* __restrict__ state,
-    int64_t routes,
-    int64_t capacity,
-    int64_t block_count,
-    int64_t first,
     int64_t held,
     int64_t inter,
     int64_t up_ks,
@@ -395,7 +386,7 @@ extern "C" __global__ void __launch_bounds__(256) align_and_pack_sm100(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  if (__builtin_expect(state[0] == 0, 0)) {
+  {
     // 1. Pack `up_raw [held, 2*inter, up_ks]` -> `[held, 2*full_n + has_half, up_ks/4, 512]`.
     //    When `inter % 128 == 64` (e.g., TP4 `inter = 576`), the trailing 64 rows of gate (`w1`)
     //    and 64 rows of up (`w3`) are stacked into rows `[0..64)` and `[64..128)` of the final
@@ -544,14 +535,7 @@ extern "C" __global__ void __launch_bounds__(256) align_and_pack_sm100(
 
     __threadfence();
     __syncthreads();
-    if (tid == 0) {
-      asm volatile("st.global.wt.s32 [%0], 1;" : : "l"(state) : "memory");
-    }
-    __syncthreads();
   }
-
-  align_body<UNISERVE_TOP, UNISERVE_BLOCK_M>(
-      s_buf, routes_ptr, out_ptr, routes, capacity, block_count, first, held);
 }
 #endif
 

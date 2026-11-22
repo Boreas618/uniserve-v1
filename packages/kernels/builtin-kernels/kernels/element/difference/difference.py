@@ -62,8 +62,9 @@ def _difference_kernel(
     candidate_at = strided.offsets(
         index, d1, d2, d3, d4, d5, t0, t1, t2, t3, t4, t5, RANK
     )
-    real = tl.load(reference + reference_at, mask=live, other=0).to(tl.float32)
-    shadow = tl.load(candidate + candidate_at, mask=live, other=0).to(tl.float32)
+    zero = tl.zeros((), dtype=reference.dtype.element_ty)
+    real = tl.load(reference + reference_at, mask=live, other=zero).to(tl.float32)
+    shadow = tl.load(candidate + candidate_at, mask=live, other=zero).to(tl.float32)
 
     # Two NaN agree as two equal numbers do; any other pair differs by the
     # magnitude of its difference, NaN where exactly one of them is NaN.
