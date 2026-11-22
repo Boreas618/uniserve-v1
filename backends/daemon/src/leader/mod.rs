@@ -480,7 +480,7 @@ impl Leader {
 
         // Downloads run on the blocking pool, bounded and cancelled with this start; the
         // preparation then reads the fetched checkpoints from the cache.
-        fetch_checkpoints(config).await?;
+        fetch_checkpoints(config, prepare::FETCH_DEADLINE).await?;
         let engine_config = prepare_engine(config, stated)?;
         let hosts = epoch_hosts(&engine_config)?;
         info!(parallel = ?engine_config.parallel, "starting the engine process");
