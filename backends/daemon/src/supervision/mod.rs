@@ -666,6 +666,7 @@ impl Daemon {
             .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))?;
         match served? {
             service::Ended::Passed(passed) => {
+                let passed = *passed;
                 self.passed = Some((passed.updater, stop));
                 Ok((passed.handoff, passed.descriptors))
             }
@@ -1091,10 +1092,8 @@ mod tests {
             rlim_max: 0,
         };
         // SAFETY: reads this process's limit into `limit`.
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-            0
-        );
+        let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(read, 0);
         let lowered = libc::rlimit {
             // The directory read above held one descriptor more than remain open.
             rlim_cur: libc::rlim_t::try_from(open).unwrap().saturating_sub(1),

@@ -788,7 +788,7 @@ pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow:
         // a round writes what a connection still had to write.
         if stop.handoff() && service.passes_on() {
             return Ok(match service.hand_over()? {
-                Ok(passed) => Ended::Passed(passed),
+                Ok(passed) => Ended::Passed(Box::new(passed)),
                 Err((service, error)) => Ended::Refused(Refused {
                     error,
                     serving: Box::new(move |stop| run_leader(*service, stop)),
@@ -1534,11 +1534,11 @@ pub(crate) fn serve_member(
             };
             let mut ordered = vec![leader.descriptor];
             ordered.extend(descriptors);
-            return Ok(Ended::Passed(Passed {
+            return Ok(Ended::Passed(Box::new(Passed {
                 handoff,
                 descriptors: ordered,
                 updater: None,
-            }));
+            })));
         }
         if stop.requested() {
             local.supervisor.terminate_all();
@@ -1869,7 +1869,7 @@ pub(crate) enum Ended {
     /// It stopped, ending every process it supervised.
     Stopped,
     /// It stopped for an exec, passing on everything it served.
-    Passed(Passed),
+    Passed(Box<Passed>),
     /// Its handoff for an exec failed with nothing passed on: it is to go on serving.
     Refused(Refused),
 }
