@@ -59,12 +59,6 @@ pub enum NodeOp<'a> {
         epochs: &'a [u64],
         hosts: &'a [String],
     },
-    /// Keeps retained weights alone for `epochs` on every host in `hosts`, releasing private
-    /// caches (KV/state/MTP) so a recovering epoch has room without reloading weights from disk.
-    KeepWeights {
-        epochs: &'a [u64],
-        hosts: &'a [String],
-    },
     /// Halves (`true`) or restores (`false`) transfer link byte budgets on every node.
     ThrottleTransfers { halve: bool },
     /// Updates Storage Server settings on every joined node.
@@ -695,10 +689,6 @@ impl EngineControl {
                 self.publish_epochs(epochs, hosts)?;
                 Ok(NodeReply::Empty)
             }
-            NodeOp::KeepWeights { epochs, hosts } => {
-                self.keep_weights(epochs, hosts)?;
-                Ok(NodeReply::Empty)
-            }
             NodeOp::ThrottleTransfers { halve } => self
                 .throttle_transfers(halve)
                 .map(NodeReply::ThrottledHosts),
@@ -790,43 +780,6 @@ impl EngineControl {
             anyhow::ensure!(
                 matches!(reply.kind, Some(reply::Kind::EpochsPublished(_))),
                 "the daemon returned no publication result"
-            );
-        }
-        Ok(())
-    }
-
-    /// Has the Storage Server on each node of `hosts` retain the shared weights alone of
-    /// `epochs` and release their private caches (`Request::KeepWeights`), freeing GPU quota for
-    /// a recovering epoch without reloading weights from disk.
-    fn keep_weights(&self, epochs: &[u64], hosts: &[String]) -> anyhow::Result<()> {
-        let (mut connection, _) = self.processes.connect()?;
-        for host in hosts {
-            connection.deliver(&process::Upstream {
-                kind: Some(upstream::Kind::Request(process::Request {
-                    id: 1,
-                    kind: Some(request::Kind::KeepWeights(process::KeepWeights {
-                        host: host.clone(),
-                        deployment: self.processes.deployment.clone(),
-                        epochs: epochs.to_vec(),
-                        to_host: false,
-                        cache_keys: Vec::new(),
-                    })),
-                })),
-            })?;
-            let message: process::Downstream = connection
-                .recv_next()
-                .context("the daemon closed the connection before it reported weight retention")?;
-            let Some(downstream::Kind::Reply(reply)) = message.kind else {
-                anyhow::bail!("the daemon did not reply to weight retention");
-            };
-            anyhow::ensure!(
-                reply.error.is_empty(),
-                "keeping weights at {host}: {}",
-                reply.error
-            );
-            anyhow::ensure!(
-                matches!(reply.kind, Some(reply::Kind::WeightsKept(_))),
-                "the daemon returned no weight retention result"
             );
         }
         Ok(())

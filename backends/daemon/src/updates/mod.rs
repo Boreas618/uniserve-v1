@@ -192,6 +192,8 @@ struct State {
     /// The programs the machine asked replicas' engines to take, which the leader has them take
     /// and reports.
     programs: Vec<core::Program>,
+    /// Where the end of the retention in flight goes ([`Updater::retain`]).
+    retained: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
 /// Notifications accumulated while the machine takes inputs.
@@ -252,6 +254,7 @@ impl Updater {
                 configs: BTreeMap::new(),
                 relaunches: Vec::new(),
                 programs: Vec::new(),
+                retained: None,
             }),
             phase: tokio::sync::watch::Sender::new(None),
             transitions,
@@ -500,6 +503,11 @@ impl Updater {
             }
             core::Output::RefusedInProgress => {
                 driven.refused_in_progress = true;
+            }
+            core::Output::Retained { kept, reason, .. } => {
+                if let Some(retained) = state.retained.take() {
+                    let _ = retained.send(if kept { Ok(()) } else { Err(reason) });
+                }
             }
             // Effects are carried out by `perform`.
             _ => {}
@@ -791,6 +799,38 @@ impl Updater {
         );
         self.record(&mut state, json!({"k": "stop_engine", "launch": launch}));
         self.publish(&state, driven, now_ns);
+    }
+
+    /// Keeps the weights of `epochs`, which no replica serves, on `hosts` and releases the rest of
+    /// their storage there once every engine of theirs, `engines` by group and launch, is proven
+    /// ended: the machine stops each that is not among `ended`, which their nodes reaped
+    /// already, and asks the hosts to keep the weights only after each stop proved its end.
+    /// Resolves with the retention's end: `Err` says why the weights were not kept, or not on
+    /// every host.
+    pub(crate) fn retain(
+        &self,
+        engines: Vec<(String, u64)>,
+        ended: Vec<u64>,
+        epochs: Vec<u64>,
+        hosts: Vec<String>,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        let (retained, end) = tokio::sync::oneshot::channel();
+        let mut state = self.lock();
+        state.retained = Some(retained);
+        let now_ns = self.now_ns();
+        let record = json!({"k": "retain", "epochs": epochs});
+        let driven = self.drive(
+            &mut state,
+            core::Input::Retain {
+                engines,
+                ended,
+                epochs,
+                hosts,
+            },
+        );
+        self.record(&mut state, record);
+        self.publish(&state, driven, now_ns);
+        end
     }
 
     /// The number and phase of the update in flight, as they change.

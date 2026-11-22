@@ -120,6 +120,10 @@ fn modules_alone(
 /// The target's program with the modules the first replica's engine built of it, once built.
 type Built = Arc<std::sync::Mutex<Option<Program>>>;
 
+/// How long the retention of closed epochs' weights may take: each engine's stop, then each
+/// host's retention.
+const RETAIN_BOUND: Duration = Duration::from_secs(660);
+
 /// How long a replica's engine may take a program: building the target's modules compiles them.
 const PROGRAM_BOUND: Duration = Duration::from_secs(600);
 
@@ -344,9 +348,10 @@ impl Leader {
                     config: Box::new(next),
                 });
             }
-            if self
-                .recover_closed_replicas(&replicas, &current, &target, &stated, revision)
-                .await?
+            if Box::pin(
+                self.recover_closed_replicas(&replicas, &current, &target, &stated, revision),
+            )
+            .await?
             {
                 return Ok(Convergence::InPlace);
             }
@@ -378,8 +383,8 @@ impl Leader {
             // zero KV shrink on a healthy engine, while bypassing the `room == 0` control-thread
             // fast path). If a predecessor engine's operations thread is unresponsive (cannot
             // yield KV segments or complete `MakeRoom`), stop that wedged launch and recover into
-            // the target epoch via `recover_closed_replicas`, retaining all shared model weights
-            // zero-copy in VRAM via `NodeOp::KeepWeights`.
+            // the target epoch via `recover_closed_replicas`, which has the updater keep the
+            // closed epochs' shared model weights in VRAM once their engines are proven ended.
             let mut wedged = false;
             for replica in &replicas {
                 if let Some(client) = replica.client() {
@@ -420,9 +425,10 @@ impl Leader {
             }
             if wedged {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if self
-                    .recover_closed_replicas(&replicas, &current, &target, &stated, revision)
-                    .await?
+                if Box::pin(
+                    self.recover_closed_replicas(&replicas, &current, &target, &stated, revision),
+                )
+                .await?
                 {
                     return Ok(Convergence::InPlace);
                 }
@@ -574,23 +580,51 @@ impl Leader {
                 && target.device_config.device != proto::config::DeviceKind::Cuda)
             || !target.device_config.devices.is_empty();
         if !dead_epochs.is_empty() {
-            let dead: Vec<u64> = dead_epochs.into_iter().collect();
-            let keeping = Arc::clone(&control);
-            let keep_hosts = hosts.clone();
-            let keep_result = tokio::task::spawn_blocking(move || {
-                keeping
-                    .node_op(NodeOp::KeepWeights {
-                        epochs: &dead,
-                        hosts: &keep_hosts,
-                    })
-                    .map(drop)
-            })
-            .await
-            .map_err(|error| UpdateError::Failed(anyhow::anyhow!("{error}")))?;
-            if let Err(error) = keep_result {
-                warn!(
-                    "retaining weights alone for closed epochs before recovery failed: {error:#}"
-                );
+            // The updater keeps the weights of the epochs no replica serves only once every
+            // engine of theirs is proven ended, the daemon's process table naming them; an epoch
+            // whose engines it names none of is left as it is, since nothing proves they ended.
+            let rows = self.epochs.processes();
+            let of_dead: Vec<&proto::admin::ManagedProcess> = rows
+                .iter()
+                .filter(|row| {
+                    row.generation != 0
+                        && row.epoch.is_some_and(|epoch| dead_epochs.contains(&epoch))
+                })
+                .collect();
+            let epochs: Vec<u64> = dead_epochs
+                .iter()
+                .copied()
+                .filter(|epoch| of_dead.iter().any(|row| row.epoch == Some(*epoch)))
+                .collect();
+            let engines = of_dead
+                .iter()
+                .map(|row| (row.group.clone(), row.generation))
+                .collect();
+            let ended = of_dead
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.state,
+                        proto::admin::ProcessState::Stopped | proto::admin::ProcessState::Failed(_)
+                    )
+                })
+                .map(|row| row.generation)
+                .collect();
+            if !epochs.is_empty() {
+                let retained = self.updates.retain(engines, ended, epochs, hosts.clone());
+                match tokio::time::timeout(RETAIN_BOUND, retained).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(reason))) => {
+                        warn!(
+                            "the weights of closed epochs are not kept before recovery: {reason}"
+                        );
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        warn!(
+                            "the retention of closed epochs' weights did not end before recovery"
+                        );
+                    }
+                }
             }
         }
 
