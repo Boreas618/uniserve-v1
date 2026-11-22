@@ -44,6 +44,17 @@ pub trait Interface {
 ///
 /// `#[interface]` implements `Trait` for `Proxy<dyn Trait>`, generating the caller side of the
 /// boundary directly from the trait signature.
+///
+/// A package reaches a base object only through a handle the base lent its instance: a service
+/// through [`Proxy::startup`], every other object through the handles the base's calls return
+/// and lend. It cannot make a proxy of a number it was not lent:
+///
+/// ```compile_fail,E0624
+/// use evoserve::interface::Proxy;
+/// use evoserve::objects::ClockObject;
+///
+/// let clock = Proxy::<dyn ClockObject>::new(0);
+/// ```
 #[derive(Debug)]
 pub struct Proxy<I: ?Sized> {
     handle: u32,
@@ -51,8 +62,8 @@ pub struct Proxy<I: ?Sized> {
 }
 
 impl<I: ?Sized> Proxy<I> {
-    /// A proxy naming handle `handle` (`0` for an instance's ambient capability of `I`).
-    pub const fn new(handle: u32) -> Self {
+    /// A proxy naming handle `handle` of the instance's table.
+    pub(crate) const fn new(handle: u32) -> Self {
         Self {
             handle,
             marker: PhantomData,
@@ -62,6 +73,27 @@ impl<I: ?Sized> Proxy<I> {
     /// The underlying handle passed to the base's `object` boundary import.
     pub const fn handle(&self) -> u32 {
         self.handle
+    }
+}
+
+impl<I: Interface + ?Sized> Proxy<I> {
+    /// A proxy of the service of `I` the base lent this instance when it started, which the
+    /// instance holds until it ends ([`base::startup`]).
+    ///
+    /// ```no_run
+    /// use evoserve::interface::Proxy;
+    /// use evoserve::objects::ClockObject;
+    ///
+    /// let clock = Proxy::<dyn ClockObject>::startup()?;
+    /// let now = clock.now();
+    /// # Ok::<(), evoserve::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The base lent this instance no `I`.
+    pub fn startup() -> Result<Self> {
+        base::startup(I::NAME).map(Self::new)
     }
 }
 

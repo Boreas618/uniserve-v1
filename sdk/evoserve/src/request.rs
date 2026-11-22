@@ -422,6 +422,11 @@ mod tests {
             };
             output(&value)
         }
+
+        fn startup(&mut self, interface: &str) -> crate::Result<u32> {
+            assert_eq!(interface, "RequestStore");
+            Ok(1)
+        }
     }
 
     #[test]

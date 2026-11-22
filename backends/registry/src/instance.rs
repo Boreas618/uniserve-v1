@@ -1,16 +1,16 @@
 //! The wasmtime backend for package modules: compiles modules (rejecting non-`evoserve` imports
 //! per W1), hosts `evoserve-builtins` and the deployment module in one `Store`, enforces fuel,
-//! memory, and epoch deadlines, checks every handle call in `evoserve_core::Handles`, and seals
-//! the registration table when `main` returns.
+//! memory, and epoch deadlines, checks every handle call in the calling instance's own
+//! `evoserve_core::Handles` table, and seals the registration table when `main` returns.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant as Clock;
 
+use evoserve::abi::{self, ARG_ENTRY, ArgKind, Argument};
+use evoserve_core::{Access, Fault, Handle, Registry as CoreRegistry};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use evoserve::abi::{self, ARG_ENTRY, ArgKind, Argument};
-use evoserve_core::{Access, Fault, Handle, Holder, Passed, Registry as CoreRegistry};
 use wasmtime::{
     AsContextMut, CallHook, Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder,
     TypedFunc,
@@ -414,14 +414,12 @@ impl ModuleExports {
 pub(crate) struct StoreState {
     pub(crate) objects: Objects,
     pub(crate) table: CoreRegistry<Entry>,
-    /// Which origin is currently running `main` or executing an active frame.
+    /// Which origin is currently current `main` or executing an active frame.
     pub(crate) active_origin: Origin,
-    /// The holder of each origin's module instance in `objects`' handle table, by origin
-    /// (`Builtin`, `Deployment`): each instance of a module has its own, so an instance reaches
-    /// only the handles lent to it or made by it.
-    holders: [Holder; 2],
-    /// The holder the next module instance of the store gets.
-    next_holder: Holder,
+    /// The number in `objects` of each origin's module instance, by origin (`Builtin`,
+    /// `Deployment`): each instance has a handle table of its own, so an instance reaches only
+    /// the handles lent to it or made by it.
+    instances: [usize; 2],
     /// Exported handles of the instantiated modules, indexed by [`Origin`].
     pub(crate) builtins_exports: Option<ModuleExports>,
     pub(crate) deployment_exports: Option<ModuleExports>,
@@ -458,24 +456,31 @@ impl StoreState {
         }
     }
 
-    /// The holder of `origin`'s module instance in the handle table.
-    pub(crate) fn holder(&self, origin: Origin) -> Holder {
-        self.holders[origin as usize]
+    /// The number in `objects` of `origin`'s module instance.
+    pub(crate) fn instance(&self, origin: Origin) -> usize {
+        self.instances[origin as usize]
     }
 
     /// Makes `origin`'s module instance the one whose code runs: its exports serve the
-    /// boundary's imports, and its handles are the only ones a call reaches.
+    /// boundary's imports, and its handle table is the only one a call reaches.
     pub(crate) fn activate(&mut self, origin: Origin) {
         self.active_origin = origin;
-        let holder = self.holder(origin);
-        self.objects.handles_mut().enter(holder);
+        let instance = self.instance(origin);
+        self.objects.enter(instance);
     }
 
-    /// Gives `origin`'s module a holder of its own for the instance about to run its `main`:
-    /// what an instance of the module that ended held stays unreachable to the new one.
-    fn renew(&mut self, origin: Origin) {
-        self.holders[origin as usize] = self.next_holder;
-        self.next_holder += 1;
+    /// Gives `origin`'s module a handle table of its own for the instance about to run its
+    /// `main`, lent the store's services until it ends: what an instance of the module that
+    /// ended held ends with it.
+    fn renew(&mut self, origin: Origin) -> Result<()> {
+        self.objects.exit(self.instance(origin));
+        let instance = self.objects.instantiate().map_err(|fault| {
+            Error::Load(format!(
+                "the store's services do not fit a new instance: {fault}"
+            ))
+        })?;
+        self.instances[origin as usize] = instance;
+        Ok(())
     }
 }
 
@@ -497,9 +502,8 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
         objects,
         table: CoreRegistry::new(),
         active_origin: Origin::Builtin,
-        // Holder 0 is the base's own: no module instance holds a handle under it.
-        holders: [0; 2],
-        next_holder: 1,
+        // Table 0 is the base's own: no module instance reaches it.
+        instances: [0; 2],
         builtins_exports: None,
         deployment_exports: None,
         error: String::new(),
@@ -618,7 +622,7 @@ pub(crate) fn instantiate_and_run_main(
         Origin::Builtin => store.data_mut().builtins_exports = Some(exports.clone()),
         Origin::Deployment => store.data_mut().deployment_exports = Some(exports.clone()),
     }
-    store.data_mut().renew(origin);
+    store.data_mut().renew(origin)?;
     store.data_mut().activate(origin);
     store.data_mut().fault = None;
     store.data_mut().panic = None;
@@ -1059,8 +1063,9 @@ fn entry_of(entry: &[u8; ARG_ENTRY]) -> (u32, u128) {
     (u32::from_le_bytes(kind), u128::from_le_bytes(value))
 }
 
-/// Validates raw [`ARG_ENTRY`] argument kinds and checks every referenced tensor handle in
-/// `evoserve_core::Handles` directly from linear memory without allocating `Vec<Argument>`.
+/// Validates raw [`ARG_ENTRY`] argument kinds and checks every referenced handle in the calling
+/// instance's `evoserve_core::Handles` table directly from linear memory without allocating
+/// `Vec<Argument>`: tensors read or written together, and objects lent to read.
 fn check_raw_operator_arguments(
     data: &[u8],
     handles: &evoserve_core::Handles<crate::objects::ObjectEntry>,
@@ -1084,6 +1089,16 @@ fn check_raw_operator_arguments(
         let borrow = match ArgKind::of(kind) {
             Some(ArgKind::Read) => (value as u32, Access::Read),
             Some(ArgKind::Write) => (value as u32, Access::Write),
+            Some(ArgKind::Borrow) => {
+                let handle = value as u32;
+                let checked = handles
+                    .interface_of(handle)
+                    .and_then(|interface| handles.check(handle, interface, Access::Read).map(drop));
+                if let Err(fault) = checked {
+                    return Ok(Err(fault));
+                }
+                continue;
+            }
             Some(ArgKind::Float | ArgKind::Integer | ArgKind::Output | ArgKind::Text) => continue,
             None => return Err(wasmtime::Error::msg(format!("an argument of kind {kind}"))),
         };
@@ -1130,6 +1145,7 @@ fn decode_arguments(
         arguments.push(match ArgKind::of(kind) {
             Some(ArgKind::Read) => Argument::Read(value as u32),
             Some(ArgKind::Write) => Argument::Write(value as u32),
+            Some(ArgKind::Borrow) => Argument::Borrow(value as u32),
             Some(ArgKind::Float) => Argument::Float(f64::from_bits(value as u64)),
             Some(ArgKind::Integer) => Argument::Integer(value as i128),
             Some(ArgKind::Output) => {
@@ -1205,12 +1221,13 @@ fn launch_same_instance(
 /// Invokes a registered wasm kernel in ANOTHER instance (e.g. `builtins` model calling
 /// `deployment` kernel) via method 1 (`launch_arguments(Vec<Argument>) -> Vec<u32>`).
 ///
-/// The callee is another module instance, with handles of its own: each tensor argument is
-/// passed to it in place for the call (`Handles::pass`), with the access its kind states, so the
-/// callee reaches the arguments and nothing else the caller holds, and the caller reaches none of
-/// them while the callee runs. When the call returns, or traps, what was lent for it ends
-/// (`Handles::unnest`), the tensors the callee made for its outputs become the caller's
-/// (`Handles::give`), and the arguments are the caller's again (`Handles::restore`).
+/// The callee is another module instance, with a handle table of its own: each handle argument
+/// is lent on to it for the call (`Objects::reborrow`), under a handle of the callee's table, with
+/// the access its kind states, so the callee reaches the arguments and nothing else the caller
+/// holds, and the caller reaches none of them while the callee runs. When the call returns, or
+/// traps, the tensors the callee made for its outputs become the caller's (`Objects::transfer`),
+/// under handles of the caller's table, the arguments are the caller's again
+/// (`Objects::inherit`), and what else was lent for the call ends (`Handles::unnest`).
 fn launch_cross_instance(
     caller: &mut Caller<'_, StoreState>,
     caller_mem: &Memory,
@@ -1222,34 +1239,59 @@ fn launch_cross_instance(
     let Some(exports) = caller.data().exports(entry.origin) else {
         return Ok(Err("target module exports are unavailable".to_owned()));
     };
-    let input =
-        abi::encode(arguments).map_err(|error| wasmtime::Error::msg(error.to_string()))?;
     let previous = caller.data().active_origin;
-    let callee = caller.data().holder(entry.origin);
+    let here = caller.data().objects.current();
+    let there = caller.data().instance(entry.origin);
 
-    let mut passed: Vec<(Handle, Passed)> = Vec::new();
+    // The callee's call begins: what is lent to it from here on ends when it returns.
+    caller.data_mut().objects.enter(there);
+    caller.data_mut().objects.handles_mut().nest();
+
+    // Each argument is lent on under the callee's handle, which its list names instead.
+    let mut lent: Vec<(Handle, Handle)> = Vec::new();
+    let mut listed = Vec::with_capacity(arguments.len());
     for argument in arguments {
         let (handle, access) = match argument {
-            Argument::Read(handle) => (*handle, Access::Read),
+            Argument::Read(handle) | Argument::Borrow(handle) => (*handle, Access::Read),
             Argument::Write(handle) => (*handle, Access::Write),
-            _ => continue,
+            other => {
+                listed.push(other.clone());
+                continue;
+            }
         };
-        // A handle named twice is read twice (the borrow check refused a written alias): it is
-        // passed once.
-        if passed.iter().any(|(named, _)| *named == handle) {
+        // The same instance calls itself through its argument list: its handles are the
+        // callee's.
+        if here == there {
+            listed.push(argument.clone());
             continue;
         }
-        let state = caller.data_mut();
-        match state.objects.handles_mut().pass(handle, callee, access) {
-            Ok(previous) => passed.push((handle, previous)),
-            Err(fault) => {
-                take_back(state, &passed);
-                return Err(fault_trap(caller, fault));
+        // A handle named twice is read twice (the borrow check refused a written alias): it is
+        // lent on once.
+        let callee_handle = match lent.iter().find(|(named, _)| *named == handle) {
+            Some((_, callee_handle)) => *callee_handle,
+            None => {
+                let state = caller.data_mut();
+                match state.objects.reborrow(here, there, handle, access) {
+                    Ok(callee_handle) => {
+                        lent.push((handle, callee_handle));
+                        callee_handle
+                    }
+                    Err(fault) => {
+                        inherit(state, (here, there), &lent);
+                        state.activate(previous);
+                        return Err(fault_trap(caller, fault));
+                    }
+                }
             }
-        }
+        };
+        listed.push(match argument {
+            Argument::Read(_) => Argument::Read(callee_handle),
+            Argument::Write(_) => Argument::Write(callee_handle),
+            _ => Argument::Borrow(callee_handle),
+        });
     }
+    let input = abi::encode(&listed).map_err(|error| wasmtime::Error::msg(error.to_string()))?;
 
-    caller.data_mut().objects.handles_mut().nest();
     caller.data_mut().activate(entry.origin);
     let reply = exchange_respond(&mut *caller, &exports, entry, 1, &input);
 
@@ -1266,28 +1308,31 @@ fn launch_cross_instance(
         }
     });
 
-    // The call ended: what was lent for it ends with it, and the tensors it made for the outputs
-    // are handed to the caller while the callee still holds them.
+    // The call ended: the tensors it made for the outputs become the caller's, the arguments
+    // come back, and what else was lent for it ends with it.
     let state = caller.data_mut();
-    state.objects.handles_mut().unnest();
-    let holder = state.holder(previous);
     let mut given = Vec::new();
     let mut refused = None;
     if let Ok(Ok(made)) = &made {
-        let handles = state.objects.handles_mut();
         for &handle in made {
-            if let Err(fault) = handles.give(handle, holder) {
-                refused = Some(format!(
-                    "the kernel at `{key}` returned tensor {handle} for an output, which is no \
-                     tensor it made: {fault}"
-                ));
-                break;
+            if here == there {
+                given.push(handle);
+                continue;
             }
-            given.push(handle);
+            match state.objects.transfer(there, here, handle) {
+                Ok(caller_handle) => given.push(caller_handle),
+                Err(fault) => {
+                    refused = Some(format!(
+                        "the kernel at `{key}` returned tensor {handle} for an output, which is \
+                         no tensor it made: {fault}"
+                    ));
+                    break;
+                }
+            }
         }
     }
+    inherit(state, (here, there), &lent);
     state.activate(previous);
-    take_back(state, &passed);
 
     let made = match made? {
         Ok(made) => made,
@@ -1301,26 +1346,28 @@ fn launch_cross_instance(
         }
         return Ok(Err(refusal));
     }
-    for (address, handle) in outputs.iter().zip(made) {
+    debug_assert_eq!(made.len(), given.len());
+    for (address, handle) in outputs.iter().zip(given) {
         caller_mem.write(&mut *caller, *address as usize, &handle.to_le_bytes())?;
     }
     Ok(Ok(()))
 }
 
-/// Gives the caller back every argument `passed` lent to a callee (`Handles::pass`), with the
-/// holder and the access it had.
-fn take_back(state: &mut StoreState, passed: &[(Handle, Passed)]) {
-    let handles = state.objects.handles_mut();
-    for (handle, previous) in passed {
-        // A passed handle is the callee's while it runs, and the callee can neither release one
-        // (`Handles::release`) nor take one (only the base takes its outputs), so it is live and
-        // passed here.
-        let restored = handles.restore(*handle, *previous);
+/// Ends the callee's call of a [`launch_cross_instance`]: every argument `lent` on from the
+/// caller's table (`here`) to the callee's (`there`) comes back to the caller, and what else was
+/// lent to the callee for the call ends.
+fn inherit(state: &mut StoreState, (here, there): (usize, usize), lent: &[(Handle, Handle)]) {
+    for (handle, callee_handle) in lent {
+        // The callee can neither release an argument (it is lent for its call) nor take one
+        // (only the base takes back what it lent), so each is in its table to come back.
+        let returned = state.objects.inherit(there, here, *callee_handle, *handle);
         debug_assert!(
-            restored.is_ok(),
-            "the passed handle {handle} was not given back"
+            returned.is_ok(),
+            "the argument {handle} lent on as {callee_handle} did not come back: {returned:?}"
         );
     }
+    state.objects.enter(there);
+    state.objects.handles_mut().unnest();
 }
 
 /// Paired shadow-comparison launch of a module kernel during an update.
@@ -1430,8 +1477,8 @@ fn compared_module(
 /// Inline stack buffer size for zero-allocation kernel key reads on the hot `evoserve::call` path.
 const INLINE_KEY_BYTES: usize = 128;
 
-/// Links the 6 unified `evoserve` boundary imports (`register`, `object`, `call`, `error`,
-/// `panic`, `probe`) onto `linker`.
+/// Links the 7 unified `evoserve` boundary imports (`register`, `object`, `startup`, `call`,
+/// `error`, `panic`, `probe`) onto `linker`.
 pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
     const M: &str = abi::IMPORTS;
 
@@ -1503,6 +1550,30 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                 }
                 Ok(Err(error)) => Ok(i64::from(failed(&mut caller, error.to_string()))),
             }
+        },
+    )?;
+
+    linker.func_wrap(
+        M,
+        abi::STARTUP,
+        |mut caller: Caller<'_, StoreState>,
+         interface: u32,
+         interface_len: u32|
+         -> wasmtime::Result<i64> {
+            let memory = active_memory(&mut caller)?;
+            let lent = {
+                let data = memory.data(&caller);
+                let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
+                caller
+                    .data()
+                    .objects
+                    .startup(interface)
+                    .ok_or_else(|| format!("the base lent this instance no `{interface}`"))
+            };
+            Ok(match lent {
+                Ok(handle) => i64::from(handle),
+                Err(error) => i64::from(failed(&mut caller, error)),
+            })
         },
     )?;
 

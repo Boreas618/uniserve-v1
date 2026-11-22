@@ -8,10 +8,12 @@
 //! # Values
 //!
 //! - **Handles.** Every base object a package names (a tensor, a checkpoint, a compiled module, a
-//!   graph, a queue, a time series, a span) crosses as a `u32` handle of the instance's handle
-//!   table (`evoserve_core::Handles`); `0` names an ambient capability of the interface (or
-//!   nothing if the instance holds none). A lent handle ends when the call returns; an owned
-//!   handle ends when the package releases it.
+//!   graph, a queue, a time series, a span, a service of the base) crosses as a `u32` handle of
+//!   the instance's own handle table (`evoserve_core::Handles`): the number of the table's slot
+//!   (from 1) and the slot's generation. A handle names the bytes of its object it was lent with,
+//!   the access its holder has, and its term: a handle lent for a call ends when the call
+//!   returns, one the instance made or was lent when it started ([`STARTUP`]) when it releases
+//!   it or ends. A handle whose term ended is refused as expired, and `0` names nothing.
 //! - **Bytes.** Buffers cross linear memory allocated by [`ALLOC`] and freed by [`FREE`], packed
 //!   as `(pointer << 32) | length` ([`pack`]).
 //! - **Messages.** Arguments and results of interface calls ([`INVOKE`] and [`OBJECT`]) are
@@ -40,6 +42,13 @@ pub const INVOKE: &str = "evoserve_invoke";
 /// The import that calls a method of a registered native base object by handle:
 /// `(handle: u32, interface: u32, interface_len: u32, method: u32, input: u32, len: u32) -> i64`.
 pub const OBJECT: &str = "object";
+
+// NAME-PENDING: startup
+/// The import that names the service of an interface the base lent the instance when it started
+/// (the device, the clock, the scheduler's queue), which the instance holds until it ends:
+/// `(interface: u32, interface_len: u32) -> i64`, the handle, or [`FAILED`] when the base lent the
+/// instance none.
+pub const STARTUP: &str = "startup";
 
 /// The deployment's `main`, which the base runs once in each instance: `(argc: i32, argv: i32)
 /// -> i32`.
@@ -84,6 +93,11 @@ pub enum Argument {
     Read(u32),
     /// A tensor the kernel writes (`Access::Write`).
     Write(u32),
+    // NAME-PENDING: Borrow
+    /// An object of another interface than a tensor's that the kernel reads (`Access::Read`),
+    /// such as the checkpoint a `load` kernel reads: lent on to a kernel of another instance for
+    /// its call like a tensor.
+    Borrow(u32),
     /// A floating value, which a launch converts to its parameter's floating type.
     Float(f64),
     /// An integer, which a launch passes to a parameter whose range holds it.
@@ -156,6 +170,9 @@ pub enum ArgKind {
     Output = 4,
     /// A string: the value is its pointer and length, packed ([`pack`]).
     Text = 5,
+    /// An object of another interface than a tensor's that the kernel reads: the value is its
+    /// handle.
+    Borrow = 6,
 }
 
 impl ArgKind {
@@ -168,6 +185,7 @@ impl ArgKind {
             3 => Self::Integer,
             4 => Self::Output,
             5 => Self::Text,
+            6 => Self::Borrow,
             _ => return None,
         })
     }

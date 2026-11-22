@@ -2,9 +2,9 @@
 //!
 //! Every package — the built-in packages (`evoserve-builtins`, which the base builds from its
 //! source as it builds a deployment's root crate) and a deployment's own module — runs through one
-//! WebAssembly path over `evoserve_core::Registry` and `evoserve_core::Handles`. Every base object
-//! a package calls is registered natively as a `#[interface]` implementation in [`Objects`];
-//! `trait Host` and native package execution do not exist.
+//! WebAssembly path over `evoserve_core::Registry` and one `evoserve_core::Handles` table per
+//! module instance. Every base object a package calls is registered natively as a `#[interface]`
+//! implementation in [`Objects`]; `trait Host` and native package execution do not exist.
 
 mod build;
 mod instance;
@@ -18,10 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub use build::{built_kernel_directories, tree_builtins};
+pub use evoserve::abi::{Argument, Level};
+pub use evoserve_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
 pub use instance::{Budget, Entry, Instance, Module, Origin, PROBE, Span, take_crossings};
 pub use objects::{
-    InterfaceBackend, NativeObject, ObjectEntry, Objects, OperatorBackend, RegisteredObject,
-    check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply, reply,
+    InterfaceBackend, Koid, NativeObject, ObjectEntry, Objects, OperatorBackend, RegisteredObject,
+    check_operator_arguments, decode_borrowed, koid, module_extra_borrows, ok_reply, reply,
     tensor_extra_borrows,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,8 +33,6 @@ pub use probes::{
     kernel_function,
 };
 pub use registry::Registry;
-pub use evoserve::abi::{Argument, Level};
-pub use evoserve_core::{Access, Binding, Fault, Handle, Handles, Holder};
 
 /// Wall-clock period of one wasmtime epoch tick, in milliseconds.
 pub const EPOCH_TICK_MS: u64 = 10;

@@ -1,9 +1,10 @@
-//! Native base objects registered in a [`crate::Registry`]'s handle table.
+//! Native base objects, and the handle tables of the module instances that name them.
 //!
 //! Every base call a package makes (`evoserve::objects::*`) crosses the single `evoserve::object`
-//! import with `(handle, interface, method, input)`. [`Objects`] verifies the handle in
-//! `evoserve_core::Handles` (`NoHandle`, `WrongInterface`, `ReadOnly`, `Aliased`) before
-//! dispatching to the native implementation registered for that handle or interface.
+//! import with `(handle, interface, method, input)`. [`Objects`] verifies the handle in the
+//! calling instance's own `evoserve_core::Handles` table (`NoHandle`, `Expired`,
+//! `WrongInterface`, `ReadOnly`, `Aliased`) before dispatching to the native implementation
+//! registered for that handle or interface.
 
 use std::any::Any;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +13,7 @@ use evoserve::abi::Argument;
 use evoserve::interface::Interface;
 use evoserve::objects::{ClockObject, ModuleObject, TensorObject};
 use evoserve::{Error as PackageError, Result as PackageResult};
-use evoserve_core::{Access, Fault, Handle, Handles};
+use evoserve_core::{Access, Extent, Fault, Handle, Handles, Term};
 
 /// A native implementation of one `#[interface]` trait stored directly in `Handles`.
 pub trait NativeObject: Send + 'static {
@@ -53,14 +54,30 @@ impl<I: Interface + ?Sized + Send + 'static> NativeObject for RegisteredObject<I
     }
 }
 
-/// One entry held in an instance's [`Handles`] table: either a standalone [`NativeObject`] or an
-/// opaque typed payload served by an [`InterfaceBackend`].
+// NAME-PENDING: Koid
+/// The identity of an object a handle names, apart from the name (Zircon's kernel object id, the
+/// `koid` of `zx_info_handle_basic_t`): every handle that names the object, in the table of any
+/// instance, has the same while the object lives, and no other live object has it. A number
+/// means something only in its own instance's table, so what a base keeps of an object it lent
+/// (the context a present half names, say) is kept by the object's identity: the handle a call
+/// of another instance is lent for the object ([`Objects::reborrow`]) has another number and
+/// the same identity.
+pub type Koid = usize;
+
+/// One entry held in an instance's [`Handles`] table: a standalone [`NativeObject`], an opaque
+/// typed payload served by an [`InterfaceBackend`], or a service of the [`Objects`].
 pub enum ObjectEntry {
     /// A standalone native `#[interface]` object (e.g. `Queue`, `RequestStore`, `Log`, `Clock`).
     Object(Box<dyn NativeObject>),
     /// A handle-table payload managed by a registered [`InterfaceBackend`] (e.g. `Tensor`,
     /// `Module`, `Graph`, `Checkpoint`, `Series`).
     Payload(Box<dyn Any + Send>),
+    /// The service of the [`Objects`] at this index ([`Objects::register_service`],
+    /// [`Objects::register_backend_service`]), which the base lent the instance when it started.
+    Service(usize),
+    /// What stands in an entry whose object is lent on to another instance's call
+    /// ([`Handles::reborrow`]): it names nothing until the object comes back.
+    Reborrowed,
 }
 
 impl ObjectEntry {
@@ -68,7 +85,7 @@ impl ObjectEntry {
     pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
         match self {
             Self::Payload(payload) => payload.downcast_ref::<T>(),
-            Self::Object(_) => None,
+            Self::Object(_) | Self::Service(_) | Self::Reborrowed => None,
         }
     }
 
@@ -76,7 +93,7 @@ impl ObjectEntry {
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
         match self {
             Self::Payload(payload) => payload.downcast_mut::<T>(),
-            Self::Object(_) => None,
+            Self::Object(_) | Self::Service(_) | Self::Reborrowed => None,
         }
     }
 
@@ -84,9 +101,33 @@ impl ObjectEntry {
     pub fn into_payload<T: 'static>(self) -> Option<T> {
         match self {
             Self::Payload(payload) => payload.downcast::<T>().ok().map(|boxed| *boxed),
-            Self::Object(_) => None,
+            Self::Object(_) | Self::Service(_) | Self::Reborrowed => None,
         }
     }
+
+    /// The identity of the object the entry holds: the address of its boxed object or payload,
+    /// which moves with the box when the object is lent on, given back or given to another
+    /// instance, and which no other live allocation has. `None` for a service, an entry whose
+    /// object is lent on, and an object of no bytes, whose box has no address of its own.
+    pub fn koid(&self) -> Option<Koid> {
+        match self {
+            Self::Payload(payload) => address(&**payload),
+            Self::Object(object) => address(&**object),
+            Self::Service(_) | Self::Reborrowed => None,
+        }
+    }
+}
+
+/// The address of a boxed object of at least one byte.
+fn address<T: ?Sized>(object: &T) -> Option<Koid> {
+    (std::mem::size_of_val(object) != 0).then(|| std::ptr::from_ref(object).cast::<()>() as Koid)
+}
+
+/// The identity of the object `handle` names in `handles` ([`Koid`]); `None` when it names none
+/// the table's instance reaches, or one with no identity ([`ObjectEntry::koid`]).
+pub fn koid(handles: &Handles<ObjectEntry>, handle: Handle) -> Option<Koid> {
+    let interface = handles.interface_of(handle).ok()?;
+    handles.check(handle, interface, Access::Read).ok()?.koid()
 }
 
 /// Grouped per-interface handle borrows verified by `evoserve_core::Handles::borrow` before an
@@ -165,7 +206,7 @@ pub trait OperatorBackend: Send + 'static {
         false
     }
 
-    /// Binds shadow outputs in place of `written` before running the candidate side.
+    /// Binds shadow outputs in place of `written` before current the candidate side.
     fn lend(
         &mut self,
         _handles: &mut Handles<ObjectEntry>,
@@ -387,33 +428,44 @@ pub fn check_operator_arguments(
     }
 }
 
-/// An ambient capability of the store: what handle `0` names for its interface, to every module
-/// instance of the store alike (the rank's device, its checkpoint, the scheduler's queue).
-///
-/// A service is no entry of the handle table: no module holds it, so no module can pass it to
-/// another, release it, or name it by a number another module was given.
+/// A service of the base (the rank's device, the scheduler's queue, the clock): an object the base
+/// lends every module instance of the store when the instance starts, until it ends
+/// ([`Term::Mount`]), each in its own table and under a handle of its own.
 enum Service {
     /// A standalone native `#[interface]` object.
     Object(Box<dyn NativeObject>),
-    /// The ambient object of the [`InterfaceBackend`] registered for the interface.
+    /// The object of the [`InterfaceBackend`] registered for the interface.
     Backend,
 }
 
-/// The base objects and native interface backends held by one [`crate::Registry`] or
-/// [`crate::Instance`].
-///
-/// Replaces the monolithic 52-method `Host` trait: each role registers only the base objects it
-/// actually provides, and every call from a package is checked against `evoserve_core::Handles`.
-/// The table holds the handles of every module instance of the store, each reaching only its
-/// own (`Handles::enter` names the instance whose code runs); the ambient services are outside
-/// it, every instance's.
-pub struct Objects {
+/// One module instance's handle table, and the handles of the services the base lent it when it
+/// started.
+#[derive(Default)]
+struct CSpace {
     handles: Handles<ObjectEntry>,
-    /// Ambient services (what a package names by `handle == 0`) with the access their holder
-    /// has, stored inline in a compact slice because an instance typically registers only 1–6.
+    services: Vec<(&'static str, Handle)>,
+}
+
+/// The base objects and native interface backends held by one [`crate::Registry`] or
+/// [`crate::Instance`], and the handle table of every module instance of the store.
+///
+/// Each role registers only the base objects it actually provides, and every call from a package
+/// is checked against the handle table of the instance whose code runs: an instance names only
+/// what the base lent it, what it made, and the arguments another instance's call lends it, and a
+/// number means nothing outside the table of the instance that holds it.
+pub struct Objects {
+    /// The handle table of every module instance, by the instance's number. Number 0 is the
+    /// base's own table, which no module instance reaches; the table of an instance that ended
+    /// is empty.
+    tables: Vec<CSpace>,
+    /// The number of the instance whose code runs.
+    current: usize,
+    /// The services, each with the access every instance is lent it with, stored inline in a
+    /// compact slice because an instance typically registers only 1–6.
     services: Vec<(&'static str, Access, Service)>,
     /// Handle-backed interface backends, stored in a compact slice so `dispatch_object` can
-    /// split-borrow `&mut self.backends` and `&mut self.handles` without removing and reinserting.
+    /// split-borrow `&mut self.backends` and the current table without removing and
+    /// reinserting.
     backends: Vec<(&'static str, Box<dyn InterfaceBackend>)>,
     operators: Option<Box<dyn OperatorBackend>>,
     probe: Option<Box<dyn FnMut(u32, bool) + Send>>,
@@ -437,7 +489,8 @@ impl Objects {
     /// registration table).
     pub fn empty() -> Self {
         Self {
-            handles: Handles::new(),
+            tables: vec![CSpace::default()],
+            current: 0,
             services: Vec::new(),
             backends: Vec::new(),
             operators: None,
@@ -445,7 +498,67 @@ impl Objects {
         }
     }
 
-    /// Inserts or replaces the ambient service for `interface`.
+    /// Opens the handle table of a module instance about to start, lending it every service
+    /// until it ends, and returns the instance's number. Services registered after an instance
+    /// opened are not lent to it.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Full`] when the new table cannot name every service.
+    pub fn instantiate(&mut self) -> Result<usize, Fault> {
+        let mut table = CSpace::default();
+        for (index, (interface, access, _)) in self.services.iter().enumerate() {
+            let handle = table.handles.lend(
+                interface,
+                ObjectEntry::Service(index),
+                Extent::whole(),
+                *access,
+                Term::Mount,
+            )?;
+            table.services.push((interface, handle));
+        }
+        self.tables.push(table);
+        Ok(self.tables.len() - 1)
+    }
+
+    /// Ends the instance `instance`: every handle its table holds ends with it, the services
+    /// lent to it among them.
+    pub fn exit(&mut self, instance: usize) {
+        if instance != 0
+            && let Some(table) = self.tables.get_mut(instance)
+        {
+            *table = CSpace::default();
+        }
+    }
+
+    /// Makes `instance` the module instance whose code runs: its table is the one every call
+    /// from here on is checked against, and what the base lends from here on is lent to it.
+    pub fn enter(&mut self, instance: usize) {
+        debug_assert!(
+            instance < self.tables.len(),
+            "no instance {instance} was opened"
+        );
+        if instance < self.tables.len() {
+            self.current = instance;
+        }
+    }
+
+    /// The number of the instance whose code runs.
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
+    /// The handle under which the base lent the current instance the service of `interface`
+    /// when the instance started.
+    pub fn startup(&self, interface: &str) -> Option<Handle> {
+        self.tables[self.current]
+            .services
+            .iter()
+            .find(|(name, _)| interface_eq(name, interface))
+            .map(|(_, handle)| *handle)
+    }
+
+    /// Inserts or replaces the service for `interface`.
     fn set_service(&mut self, interface: &'static str, access: Access, service: Service) {
         if let Some((_, held, existing)) = self
             .services
@@ -472,8 +585,8 @@ impl Objects {
         }
     }
 
-    /// Registers a standalone native `#[interface]` object as the ambient capability (handle `0`)
-    /// for `I::NAME`, every module instance of the store reaching it with `access`.
+    /// Registers a standalone native `#[interface]` object as the service of `I::NAME`, which
+    /// every module instance of the store opened from now on is lent with `access` until it ends.
     pub fn register_service<I: Interface + ?Sized + Send + 'static>(
         &mut self,
         implementation: Box<I>,
@@ -489,85 +602,188 @@ impl Objects {
         self.set_backend(interface, Box::new(backend));
     }
 
-    /// Registers `backend` and its ambient object (what a package names by `handle == 0` for its
-    /// interface), every module instance of the store reaching it with `access`.
+    /// Registers `backend` and its object as the service of its interface, which every module
+    /// instance of the store opened from now on is lent with `access` until it ends.
     pub fn register_backend_service<B: InterfaceBackend>(&mut self, backend: B, access: Access) {
         let interface = backend.interface();
         self.set_backend(interface, Box::new(backend));
         self.set_service(interface, access, Service::Backend);
     }
 
-    /// Adopts a standalone native `#[interface]` object into `Handles`, returning its handle.
-    pub fn adopt_object<I: Interface + ?Sized + Send + 'static>(
-        &mut self,
-        implementation: Box<I>,
-        access: Access,
-    ) -> Handle {
-        self.handles.adopt(
-            I::NAME,
-            ObjectEntry::Object(Box::new(RegisteredObject::new(implementation))),
-            access,
-        )
-    }
-
-    /// Lends a standalone native `#[interface]` object for the call in progress.
+    /// Lends the current instance a standalone native `#[interface]` object with `access` until
+    /// `term` ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Full`] when the current instance's table is full.
     pub fn lend_object<I: Interface + ?Sized + Send + 'static>(
         &mut self,
         implementation: Box<I>,
         access: Access,
-    ) -> Handle {
-        self.handles.lend(
+        term: Term,
+    ) -> std::result::Result<Handle, Fault> {
+        self.handles_mut().lend(
             I::NAME,
             ObjectEntry::Object(Box::new(RegisteredObject::new(implementation))),
+            Extent::whole(),
             access,
+            term,
         )
     }
 
-    /// Adopts a typed payload under `interface` with `access`.
-    pub fn adopt_payload<T: Send + 'static>(
-        &mut self,
-        interface: &'static str,
-        value: T,
-        access: Access,
-    ) -> Handle {
-        self.handles
-            .adopt(interface, ObjectEntry::Payload(Box::new(value)), access)
-    }
-
-    /// Lends a typed payload under `interface` with `access` for the call in progress.
+    /// Lends the current instance a typed payload under `interface`, the bytes `extent` of it,
+    /// with `access` until `term` ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Full`] when the current instance's table is full.
     pub fn lend_payload<T: Send + 'static>(
         &mut self,
         interface: &'static str,
         value: T,
+        extent: Extent,
         access: Access,
-    ) -> Handle {
-        self.handles
-            .lend(interface, ObjectEntry::Payload(Box::new(value)), access)
+        term: Term,
+    ) -> std::result::Result<Handle, Fault> {
+        self.handles_mut().lend(
+            interface,
+            ObjectEntry::Payload(Box::new(value)),
+            extent,
+            access,
+            term,
+        )
     }
 
-    /// Derives a new payload handle from `source`, inheriting its interface, access, and hold.
+    /// Derives for the current instance a view of `source` holding `value`, the bytes `extent`
+    /// of `source`'s object with `access`: within `source`'s bytes and access, of its interface
+    /// and term.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handles::derive`].
     pub fn derive_payload<T: Send + 'static>(
         &mut self,
         source: Handle,
         value: T,
+        extent: Extent,
+        access: Access,
     ) -> std::result::Result<Handle, Fault> {
-        self.handles
-            .derive(source, ObjectEntry::Payload(Box::new(value)))
+        self.handles_mut().derive(
+            source,
+            ObjectEntry::Payload(Box::new(value)),
+            extent,
+            access,
+        )
     }
 
-    /// Downgrades `handle` to `Access::Read`.
+    /// Ends the current instance's right to write `handle`'s object.
     pub fn downgrade(&mut self, handle: Handle) -> std::result::Result<(), Fault> {
-        self.handles.downgrade(handle)
+        self.handles_mut().downgrade(handle)
     }
 
-    /// Downgrades every owned handle of `interface` to `Access::Read`.
+    /// Ends every instance's right to write each handle of `interface` it holds until it ends.
     pub fn downgrade_owned(&mut self, interface: &'static str) {
-        self.handles.downgrade_owned(interface);
+        for table in &mut self.tables {
+            table.handles.downgrade_owned(interface);
+        }
     }
 
-    /// Ends every lent handle (and views derived from lent handles) from the completed call.
+    /// Ends every handle lent for the completed call, whichever instance it was lent to.
     pub fn end_call(&mut self) {
-        self.handles.end_call();
+        for table in &mut self.tables {
+            table.handles.end_call();
+        }
+    }
+
+    /// The tables of the instances `from` and `to`, apart.
+    fn cspaces(&mut self, from: usize, to: usize) -> Option<(&mut CSpace, &mut CSpace)> {
+        if from == to || from >= self.tables.len() || to >= self.tables.len() {
+            return None;
+        }
+        if from < to {
+            let (low, high) = self.tables.split_at_mut(to);
+            Some((&mut low[from], &mut high[0]))
+        } else {
+            let (low, high) = self.tables.split_at_mut(from);
+            Some((&mut high[0], &mut low[to]))
+        }
+    }
+
+    /// Lends on, for a call of the instance `to` that the instance `from` makes, the object
+    /// `handle` names in `from`'s table: `from`'s handle stays named and reaches nothing until
+    /// [`Objects::inherit`], and `to` is lent the same bytes with `access` for its innermost
+    /// call ([`Handles::nest`]). Returns `to`'s handle.
+    ///
+    /// # Errors
+    ///
+    /// What [`Handles::reborrow`] refuses of `from`'s handle, or [`Fault::Full`] when `to`'s
+    /// table is full, in which case `from`'s handle is as it was.
+    pub fn reborrow(
+        &mut self,
+        from: usize,
+        to: usize,
+        handle: Handle,
+        access: Access,
+    ) -> std::result::Result<Handle, Fault> {
+        let (caller, callee) = self.cspaces(from, to).ok_or(Fault::NoHandle(handle))?;
+        if !callee.handles.can_lend() {
+            return Err(Fault::Full);
+        }
+        let (object, info) = caller
+            .handles
+            .reborrow(handle, access, ObjectEntry::Reborrowed)?;
+        callee
+            .handles
+            .lend(info.interface, object, info.extent, access, Term::Call)
+    }
+
+    /// Gives back to `handle` of the instance `to` the object [`Objects::reborrow`] lent on to
+    /// the instance `from` as `there`, taking `there` out of `from`'s table.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::NoHandle`] when `there` names nothing in `from`'s table or `handle` is not lent
+    /// on in `to`'s.
+    pub fn inherit(
+        &mut self,
+        from: usize,
+        to: usize,
+        there: Handle,
+        handle: Handle,
+    ) -> std::result::Result<(), Fault> {
+        let (callee, caller) = self.cspaces(from, to).ok_or(Fault::NoHandle(there))?;
+        let interface = callee.handles.interface_of(there)?;
+        let object = callee.handles.take(there, interface)?;
+        caller.handles.inherit(handle, object).map(drop)
+    }
+
+    /// Gives the tensor `handle` the instance `from` made (one it holds until it ends) to the
+    /// instance `to`, as `to`'s own: the output of a kernel `from` computed for `to`'s call.
+    /// Returns `to`'s handle.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::NoHandle`] or [`Fault::Stale`] when `handle` names no tensor `from` made;
+    /// [`Fault::Full`] when `to`'s table is full.
+    pub fn transfer(
+        &mut self,
+        from: usize,
+        to: usize,
+        handle: Handle,
+    ) -> std::result::Result<Handle, Fault> {
+        let (callee, caller) = self.cspaces(from, to).ok_or(Fault::NoHandle(handle))?;
+        let info = callee.handles.info(handle)?;
+        if info.term != Term::Mount || !interface_eq(info.interface, Self::TENSOR_INTERFACE) {
+            return Err(Fault::NoHandle(handle));
+        }
+        let object = callee.handles.take(handle, info.interface)?;
+        caller.handles.lend(
+            info.interface,
+            object,
+            info.extent,
+            info.access,
+            Term::Mount,
+        )
     }
 
     /// Installs the base operator backend used by `evoserve::call`.
@@ -580,14 +796,14 @@ impl Objects {
         self.probe = Some(Box::new(probe));
     }
 
-    /// Read access to the underlying verified handle table.
+    /// The handle table of the instance whose code runs.
     pub fn handles(&self) -> &Handles<ObjectEntry> {
-        &self.handles
+        &self.tables[self.current].handles
     }
 
-    /// Mutable access to the underlying verified handle table.
+    /// Mutable access to the handle table of the instance whose code runs.
     pub fn handles_mut(&mut self) -> &mut Handles<ObjectEntry> {
-        &mut self.handles
+        &mut self.tables[self.current].handles
     }
 
     /// Whether an operator profiler/comparison backend is installed.
@@ -607,7 +823,10 @@ impl Objects {
         &mut Handles<ObjectEntry>,
         Option<&mut (dyn OperatorBackend + 'static)>,
     ) {
-        (&mut self.handles, self.operators.as_deref_mut())
+        (
+            &mut self.tables[self.current].handles,
+            self.operators.as_deref_mut(),
+        )
     }
 
     /// Invokes the probe bracket callback if installed.
@@ -618,8 +837,8 @@ impl Objects {
     }
 
     /// Checks handle existence, interface identity, receiver access, and multi-handle borrows in
-    /// `evoserve_core::Handles`, then dispatches `method` on `handle` to the native object or
-    /// interface backend.
+    /// the current instance's table, then dispatches `method` on `handle` to the native object,
+    /// the service, or the interface backend.
     ///
     /// Returns `Err(Fault)` for any boundary violation (before invoking the backend), or
     /// `Ok(PackageResult<Vec<u8>>)` for the native implementation's reply.
@@ -630,15 +849,10 @@ impl Objects {
         method: u32,
         input: &[u8],
     ) -> std::result::Result<PackageResult<Vec<u8>>, Fault> {
-        if handle == 0 {
-            return self.dispatch_service(interface, method, input);
-        }
         let resolved = handle;
+        let handles = &mut self.tables[self.current].handles;
 
-        let found_interface = self
-            .handles
-            .interface_of(resolved)
-            .ok_or(Fault::NoHandle(resolved))?;
+        let found_interface = handles.interface_of(resolved)?;
         if !interface_eq(found_interface, interface) {
             return Err(Fault::WrongInterface {
                 handle: resolved,
@@ -657,14 +871,18 @@ impl Objects {
             .find(|(name, _)| interface_eq(name, found_interface))
         {
             let required = backend.access(method);
-            self.handles.check(resolved, found_interface, required)?;
-            return backend.dispatch(&mut self.handles, resolved, method, input);
+            handles.check(resolved, found_interface, required)?;
+            return backend.dispatch(handles, resolved, method, input);
         }
 
-        // Standalone `NativeObject` path.
-        let required = match self.handles.check(resolved, found_interface, Access::Read)? {
+        // Standalone `NativeObject` path, the object in the entry or a service of the store.
+        let required = match handles.check(resolved, found_interface, Access::Read)? {
             ObjectEntry::Object(object) => object.access(method),
-            ObjectEntry::Payload(_) => {
+            ObjectEntry::Service(index) => match self.services.get(*index) {
+                Some((_, _, Service::Object(object))) => object.access(method),
+                _ => return Err(Fault::NoHandle(resolved)),
+            },
+            ObjectEntry::Payload(_) | ObjectEntry::Reborrowed => {
                 return Err(Fault::WrongInterface {
                     handle: resolved,
                     expected: interface.to_owned(),
@@ -672,46 +890,13 @@ impl Objects {
                 });
             }
         };
-        let entry = self
-            .handles
-            .check_mut(resolved, found_interface, required)?;
-        match entry {
+        match handles.check_mut(resolved, found_interface, required)? {
             ObjectEntry::Object(object) => Ok(object.dispatch(method, input)),
-            ObjectEntry::Payload(_) => Err(Fault::NoHandle(resolved)),
-        }
-    }
-
-    /// Dispatches `method` on the ambient service of `interface` (handle `0`), after checking
-    /// that the access the service was registered with covers the method's receiver.
-    fn dispatch_service(
-        &mut self,
-        interface: &str,
-        method: u32,
-        input: &[u8],
-    ) -> std::result::Result<PackageResult<Vec<u8>>, Fault> {
-        let (name, held, service) = self
-            .services
-            .iter_mut()
-            .find(|(name, ..)| interface_eq(name, interface))
-            .ok_or(Fault::NoHandle(0))?;
-        let allowed = |required: Access| match (*held, required) {
-            (Access::Read, Access::Write) => Err(Fault::ReadOnly(0)),
-            _ => Ok(()),
-        };
-        match service {
-            Service::Object(object) => {
-                allowed(object.access(method))?;
-                Ok(object.dispatch(method, input))
-            }
-            Service::Backend => {
-                let (_, backend) = self
-                    .backends
-                    .iter_mut()
-                    .find(|(registered, _)| interface_eq(registered, name))
-                    .ok_or(Fault::NoHandle(0))?;
-                allowed(backend.access(method))?;
-                backend.dispatch(&mut self.handles, 0, method, input)
-            }
+            ObjectEntry::Service(index) => match self.services.get_mut(*index) {
+                Some((_, _, Service::Object(object))) => Ok(object.dispatch(method, input)),
+                _ => Err(Fault::NoHandle(resolved)),
+            },
+            ObjectEntry::Payload(_) | ObjectEntry::Reborrowed => Err(Fault::NoHandle(resolved)),
         }
     }
 
@@ -743,6 +928,7 @@ pub fn reply<T: serde::Serialize>(value: std::result::Result<T, String>) -> Pack
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evoserve_core::handles;
 
     struct CounterBackend {
         calls: u32,
@@ -789,7 +975,15 @@ mod tests {
     fn backend_dispatch_reuses_registered_backend_without_removal() {
         let mut objects = Objects::empty();
         objects.register_backend(CounterBackend { calls: 0 });
-        let handle = objects.adopt_payload(Objects::TENSOR_INTERFACE, 10u32, Access::Write);
+        let handle = objects
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                10u32,
+                Extent::whole(),
+                Access::Write,
+                Term::Mount,
+            )
+            .unwrap();
 
         let first = objects
             .dispatch_object(handle, Objects::TENSOR_INTERFACE, 1, &[])
@@ -815,12 +1009,222 @@ mod tests {
         assert_eq!((v3, c3), (11, 101));
     }
 
+    /// The value the payload `handle` names in the current instance's table, read through the
+    /// boundary's dispatch.
+    fn read(objects: &mut Objects, handle: Handle) -> std::result::Result<u32, Fault> {
+        let reply = objects.dispatch_object(handle, Objects::TENSOR_INTERFACE, 0, &[])?;
+        let (value, _calls): (u32, u32) = evoserve::abi::decode(&reply.unwrap()[1..]).unwrap();
+        Ok(value)
+    }
+
+    /// Lends the current instance `value` as a tensor of `bytes` with `access` until `term` ends.
+    fn lend(
+        objects: &mut Objects,
+        value: u32,
+        bytes: Extent,
+        access: Access,
+        term: Term,
+    ) -> Handle {
+        objects
+            .lend_payload(Objects::TENSOR_INTERFACE, value, bytes, access, term)
+            .expect("the table has room")
+    }
+
+    #[test]
+    fn an_instance_reaches_only_what_its_own_table_names() {
+        let mut objects = Objects::empty();
+        objects.register_backend(CounterBackend { calls: 0 });
+        let first = objects.instantiate().unwrap();
+        let second = objects.instantiate().unwrap();
+
+        objects.enter(first);
+        let lent = lend(
+            &mut objects,
+            10,
+            Extent::whole(),
+            Access::Write,
+            Term::Mount,
+        );
+
+        // The number names nothing in the other instance's table ...
+        objects.enter(second);
+        assert_eq!(read(&mut objects, lent), Err(Fault::NoHandle(lent)));
+
+        // ... until that table names an object of its own by it, which is all it reaches there.
+        let own = lend(
+            &mut objects,
+            20,
+            Extent::whole(),
+            Access::Write,
+            Term::Mount,
+        );
+        assert_eq!(own, lent);
+        assert_eq!(read(&mut objects, own), Ok(20));
+
+        objects.enter(first);
+        assert_eq!(read(&mut objects, lent), Ok(10));
+    }
+
+    #[test]
+    fn an_object_lent_on_to_another_instance_keeps_its_identity() {
+        let mut objects = Objects::empty();
+        objects.register_backend(CounterBackend { calls: 0 });
+        let caller = objects.instantiate().unwrap();
+        let callee = objects.instantiate().unwrap();
+
+        objects.enter(caller);
+        let lent = lend(
+            &mut objects,
+            10,
+            Extent::whole(),
+            Access::Write,
+            Term::Mount,
+        );
+        let other = lend(
+            &mut objects,
+            20,
+            Extent::whole(),
+            Access::Write,
+            Term::Mount,
+        );
+        let identity = koid(objects.handles(), lent).expect("a payload has an identity");
+        assert_ne!(koid(objects.handles(), other), Some(identity));
+
+        // The callee's handle, in the callee's own table, names the same object.
+        objects.enter(callee);
+        let there = objects
+            .reborrow(caller, callee, lent, Access::Write)
+            .unwrap();
+        assert_eq!(koid(objects.handles(), there), Some(identity));
+        objects.enter(caller);
+        assert_eq!(koid(objects.handles(), lent), None);
+
+        objects.inherit(callee, caller, there, lent).unwrap();
+        assert_eq!(koid(objects.handles(), lent), Some(identity));
+    }
+
+    #[test]
+    fn a_handle_whose_term_ended_is_refused_as_stale() {
+        let mut objects = Objects::empty();
+        objects.register_backend(CounterBackend { calls: 0 });
+        let instance = objects.instantiate().unwrap();
+        objects.enter(instance);
+
+        let lent = lend(&mut objects, 10, Extent::whole(), Access::Read, Term::Call);
+        assert_eq!(read(&mut objects, lent), Ok(10));
+        objects.end_call();
+        assert_eq!(read(&mut objects, lent), Err(Fault::Stale(lent)));
+
+        // The slot names the next object under another generation, and the ended handle stays
+        // refused as stale rather than reaching it.
+        let next = lend(&mut objects, 20, Extent::whole(), Access::Read, Term::Call);
+        assert_ne!(next, lent);
+        assert_eq!(next & handles::MAX_NUMBER, lent & handles::MAX_NUMBER);
+        assert_eq!(read(&mut objects, next), Ok(20));
+        assert_eq!(read(&mut objects, lent), Err(Fault::Stale(lent)));
+    }
+
+    #[test]
+    fn a_view_outside_its_source_or_with_more_access_is_refused() {
+        let mut objects = Objects::empty();
+        objects.register_backend(CounterBackend { calls: 0 });
+        let instance = objects.instantiate().unwrap();
+        objects.enter(instance);
+        let bytes = Extent {
+            offset: 64,
+            length: 16,
+        };
+        let source = lend(&mut objects, 10, bytes, Access::Read, Term::Call);
+
+        let past = Extent {
+            offset: 72,
+            length: 16,
+        };
+        let before = Extent {
+            offset: 0,
+            length: 8,
+        };
+        for outside in [past, before, Extent::whole()] {
+            assert_eq!(
+                objects.derive_payload(source, 11u32, outside, Access::Read),
+                Err(Fault::OutOfRange(source))
+            );
+        }
+        let head = Extent {
+            offset: 64,
+            length: 8,
+        };
+        assert_eq!(
+            objects.derive_payload(source, 11u32, head, Access::Write),
+            Err(Fault::ReadOnly(source))
+        );
+
+        // A view within the source's bytes and access names them for the source's term.
+        let view = objects
+            .derive_payload(source, 11u32, head, Access::Read)
+            .unwrap();
+        let info = objects.handles().info(view).unwrap();
+        assert_eq!(
+            (info.extent, info.access, info.term),
+            (head, Access::Read, Term::Call)
+        );
+        assert_eq!(read(&mut objects, view), Ok(11));
+        objects.end_call();
+        assert_eq!(read(&mut objects, view), Err(Fault::Stale(view)));
+    }
+
+    #[test]
+    fn no_handle_is_0_and_services_are_lent_when_an_instance_starts() {
+        const CLOCK: &str = <dyn ClockObject as Interface>::NAME;
+        let mut objects = Objects::new();
+        objects.register_backend(CounterBackend { calls: 0 });
+        let first = objects.instantiate().unwrap();
+        let second = objects.instantiate().unwrap();
+
+        for instance in [first, second] {
+            objects.enter(instance);
+            let clock = objects
+                .startup(CLOCK)
+                .expect("the clock is lent to every instance when it starts");
+            assert_ne!(clock, 0);
+            let lent: Vec<Handle> = (0..64)
+                .map(|value| {
+                    lend(
+                        &mut objects,
+                        value,
+                        Extent::whole(),
+                        Access::Read,
+                        Term::Call,
+                    )
+                })
+                .collect();
+            assert!(!lent.contains(&0));
+            assert_eq!(read(&mut objects, 0), Err(Fault::NoHandle(0)));
+            objects.end_call();
+        }
+
+        // The services lent to an instance end with it.
+        objects.enter(first);
+        let clock = objects.startup(CLOCK).unwrap();
+        objects.exit(first);
+        assert_eq!(objects.startup(CLOCK), None);
+        assert!(objects.handles().info(clock).is_err());
+    }
+
     #[test]
     fn check_operator_arguments_handles_inline_and_overflow_counts() {
         let mut objects = Objects::empty();
         let mut args = Vec::new();
         for i in 0..20u32 {
-            let h = objects.adopt_payload(Objects::TENSOR_INTERFACE, i, Access::Read);
+            let h = objects
+                .lend_payload(
+                    Objects::TENSOR_INTERFACE,
+                    i,
+                    Extent::whole(),
+                    Access::Read,
+                    Term::Mount,
+                )
+                .unwrap();
             args.push(Argument::Read(h));
         }
         assert_eq!(check_operator_arguments(objects.handles(), &args[..4]), Ok(()));
@@ -895,8 +1299,24 @@ mod tests {
 
         let mut objects = Objects::empty();
         objects.register_backend(SinglePassCopy { decodes: 0 });
-        let dst = objects.adopt_payload(Objects::TENSOR_INTERFACE, 1u32, Access::Write);
-        let src = objects.adopt_payload(Objects::TENSOR_INTERFACE, 2u32, Access::Read);
+        let dst = objects
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                1u32,
+                Extent::whole(),
+                Access::Write,
+                Term::Mount,
+            )
+            .unwrap();
+        let src = objects
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                2u32,
+                Extent::whole(),
+                Access::Read,
+                Term::Mount,
+            )
+            .unwrap();
 
         // Read-only receiver is rejected before dispatch runs.
         let ro = objects

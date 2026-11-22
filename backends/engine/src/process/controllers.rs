@@ -135,11 +135,16 @@ impl InterfaceBackend for ControllerStats {
         match method {
             0 => {
                 let (name,): (String,) = evoserve::abi::decode(input)?;
-                let handle = handles.adopt(
-                    <dyn SeriesObject as Interface>::NAME,
-                    ObjectEntry::Payload(Box::new(name)),
-                    Access::Read,
-                );
+                // The series is the instance's until it ends.
+                let handle = handles
+                    .lend(
+                        <dyn SeriesObject as Interface>::NAME,
+                        ObjectEntry::Payload(Box::new(name)),
+                        registry::Extent::whole(),
+                        Access::Read,
+                        registry::Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 registry::ok_reply(&handle)
             }
             1 => {

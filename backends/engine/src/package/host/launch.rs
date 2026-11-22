@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex};
 
 use nn::TokenBatch;
 use registry::{
-    Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
-    OperatorBackend, check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply,
-    reply, tensor_extra_borrows,
+    Access, Argument, Fault, Handle, Handles, InterfaceBackend, Koid, ObjectEntry, Objects,
+    OperatorBackend, check_operator_arguments, decode_borrowed, koid, module_extra_borrows,
+    ok_reply, reply, tensor_extra_borrows,
 };
 use service::lock;
 use tensor::{DType, Device, Shape, Tensor};
@@ -49,13 +49,13 @@ fn live_tokens<'a>(batch: &'a TokenBatch, mesh: &DeviceMesh) -> Option<&'a Tenso
 
 fn state_elements(
     overwritten: &[Overwritten],
-    present: u32,
+    (present, identity): (u32, Option<Koid>),
     _layer: u64,
     field: &str,
 ) -> Result<usize, String> {
     overwritten
         .iter()
-        .find(|context| context.present == present)
+        .find(|context| Some(context.present) == identity)
         .and_then(|context| {
             let index = context.fields.iter().position(|name| *name == field)?;
             context.elements.get(index).copied()
@@ -263,13 +263,13 @@ impl TensorHost {
     /// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`,
     /// `Graph`, `RequestStore`), profiler/comparison hooks, and probe brackets into [`Objects`].
     ///
-    /// The checkpoint is an ambient service (handle 0) of every module instance of the store, as
-    /// the device is: a model opens from it, and a kernel of the other module that a load
-    /// resolves to reads the same checkpoint.
+    /// The device is a service every module instance of the store is lent when it starts. The
+    /// checkpoint is lent to a model for the call that opens it, and lent on to a kernel of the
+    /// other module that a load in that call resolves to.
     pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
         let host = Arc::new(Mutex::new(self));
         let mut objects = Objects::new();
-        objects.register_backend_service(CheckpointBackend(Arc::clone(&host)), Access::Read);
+        objects.register_backend(CheckpointBackend(Arc::clone(&host)));
         objects.register_backend(TensorBackend(Arc::clone(&host)));
         objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ModuleBackend(Arc::clone(&host)));
@@ -562,8 +562,11 @@ impl TensorHost {
             .reshape(Shape::from(shape))
             .map_err(|error| format!("reshaping tensor {tensor}: {error}"))?;
         let handle = derive_slot(handles, tensor, Slot::Bound(viewed))?;
-        if let Some(plane) = self.index_planes.get(&tensor).cloned() {
-            self.index_planes.insert(handle, plane);
+        if let Some(plane) =
+            koid(handles, tensor).and_then(|of| self.index_planes.get(&of).cloned())
+            && let Some(view) = koid(handles, handle)
+        {
+            self.index_planes.insert(view, plane);
         }
         Ok(handle)
     }
@@ -681,7 +684,7 @@ impl TensorHost {
     ) -> Result<(), String> {
         let src = self.resolve_tensor(handles, from)?;
         if let Some((present, kept)) = &mut self.rows
-            && *present == to
+            && Some(*present) == koid(handles, to)
         {
             *kept = Some(from);
             return Ok(());
@@ -779,7 +782,7 @@ impl TensorHost {
         layer: u64,
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        let (batch, view) = self.recurrent(present, layer, name)?;
+        let (batch, view) = self.recurrent(handles, present, layer, name)?;
         let (Some(offsets), Some(lengths), Some(blocks), Some(checkpoints), Some(kept)) = (
             &batch.state_offsets,
             &batch.state_lens,
@@ -802,7 +805,8 @@ impl TensorHost {
         // the block after each token) are kept first, on the device from the lent columns, so
         // the comparison puts them back before the other side runs.
         if !self.lent.is_empty() {
-            let elements = state_elements(&self.overwritten, present, layer, name)?;
+            let identity = koid(handles, present);
+            let elements = state_elements(&self.overwritten, (present, identity), layer, name)?;
             let frames = lent[5].dims().first().copied().unwrap_or(0) as u64;
             let mut held = Vec::new();
             for column in [Some(&lent[2]), Some(&lent[4]), token_blocks.as_ref()]
@@ -860,7 +864,7 @@ impl TensorHost {
         layer: u64,
         name: &str,
     ) -> Result<(Vec<u32>, Vec<u64>), String> {
-        let (batch, pages, page_fields) = self.pages(present)?;
+        let (batch, pages, page_fields) = self.pages(handles, present)?;
         let field = page_fields
             .iter()
             .position(|field| field == name)
@@ -926,8 +930,10 @@ impl TensorHost {
         });
         // The index keys are written by the model's own kernels at rows it computes from the
         // tables; a paired forward keeps the rows its tokens' slots address first.
-        if matches!(field, context::PageField::Index) {
-            self.index_planes.insert(lent[0], (slots, ratio));
+        if matches!(field, context::PageField::Index)
+            && let Some(keys) = koid(handles, lent[0])
+        {
+            self.index_planes.insert(keys, (slots, ratio));
         }
         Ok((lent, numbers))
     }
@@ -1162,21 +1168,36 @@ impl TensorHost {
         message: &[u8],
     ) -> Result<u32, String> {
         let module = super::super::compute::module(message)?;
-        // Each module instance holds its own handle of a compiled module: the one another
-        // instance holds names nothing for it.
-        let key = (handles.holder(), module.key().to_string());
-        if let Some(&handle) = self.module_handles.get(&key) {
+        // Each module instance holds its own handle of a compiled module, in its own table: of
+        // the handles kept for the key, the one this instance holds is the one that names the
+        // module in its table.
+        let held = self
+            .module_handles
+            .entry(module.key().to_string())
+            .or_default();
+        let own = held.iter().copied().find(|&handle| {
+            handles
+                .check(handle, Objects::MODULE_INTERFACE, Access::Read)
+                .ok()
+                .and_then(ObjectEntry::downcast_ref::<ops::compute::Module>)
+                .is_some_and(|named| named.key() == module.key())
+        });
+        if let Some(handle) = own {
             handles
                 .replace_object(handle, ObjectEntry::Payload(Box::new(module)))
                 .map_err(|fault| fault.to_string())?;
             return Ok(handle);
         }
-        let handle = handles.adopt(
-            Objects::MODULE_INTERFACE,
-            ObjectEntry::Payload(Box::new(module)),
-            Access::Read,
-        );
-        self.module_handles.insert(key, handle);
+        let handle = handles
+            .lend(
+                Objects::MODULE_INTERFACE,
+                ObjectEntry::Payload(Box::new(module)),
+                registry::Extent::whole(),
+                Access::Read,
+                registry::Term::Mount,
+            )
+            .map_err(|fault| fault.to_string())?;
+        held.push(handle);
         Ok(handle)
     }
 
@@ -1351,13 +1372,14 @@ impl TensorHost {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
         self.saved_planes.clear();
-        let written = &self.outputs(written);
+        let written = &self.outputs(handles, written);
         let mut operands = Vec::with_capacity(written.len());
         let mut to_bind: Vec<(usize, u32, Tensor)> = Vec::new();
 
         for (index, &handle) in written.iter().enumerate() {
             let tensor = self.storage(handles, handle)?;
-            if let Some((slots_tensor, ratio)) = self.index_planes.get(&handle).cloned()
+            if let Some((slots_tensor, ratio)) =
+                koid(handles, handle).and_then(|of| self.index_planes.get(&of).cloned())
                 && tensor.is_contiguous()
                 && let Some(&row_elems) = tensor.dims().last()
                 && row_elems > 0
@@ -1406,7 +1428,7 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         written: &[u32],
     ) -> Result<(), String> {
-        let written = &self.outputs(written);
+        let written = &self.outputs(handles, written);
         if !self.saved.is_empty() {
             let stream = ops::comparison::current()
                 .map(|(_, stream)| stream)
@@ -1499,7 +1521,7 @@ impl TensorHost {
     ) -> Result<DeferredCompare, String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a paired forward".to_owned())?;
-        let written = &self.outputs(written);
+        let written = &self.outputs(handles, written);
 
         let Some(reference) = self.launch_replaced(handles, key, arguments)? else {
             return Err(format!("no replaced reference kernel covers `{key}`"));
@@ -1541,7 +1563,7 @@ impl TensorHost {
             ops::comparison::lock(&comparison).refuse(key, &reason);
             return Ok(None);
         }
-        let written = &self.outputs(written);
+        let written = &self.outputs(handles, written);
         self.prepare_compare_written(handles, key, "kept", written, &(comparison, stream))
             .map(Some)
     }

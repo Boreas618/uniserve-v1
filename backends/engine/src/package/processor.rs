@@ -6,13 +6,15 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use registry::{Access, Budget, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Objects};
-use registry::{Registry, decode_borrowed, reply};
-use serde::{Deserialize, Serialize};
-use service::lock;
 use evoserve::interface::Interface;
 use evoserve::objects::{CheckpointObject, MediaObject};
 use evoserve::processor::{Completion, Messages, Prompt, Refusal};
+use registry::{
+    Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Objects, Term,
+};
+use registry::{Registry, decode_borrowed, reply};
+use serde::{Deserialize, Serialize};
+use service::lock;
 
 use super::host::Files;
 use super::media::HostMedia;
@@ -140,19 +142,19 @@ impl Processors {
             return Ok(());
         };
         let mut objects = Objects::new();
-        objects.register_backend_service(
-            FileBackend(Files::at(self.checkpoint.clone())),
-            Access::Read,
-        );
+        objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
         objects.register_service::<dyn MediaObject>((self.media)(), Access::Read);
-        // The checkpoint is the store's ambient service, which every module instance reads.
-        let checkpoint: Handle = 0;
-        let mut registry =
-            Registry::with_builtins(&pool.builtins, pool.package.as_ref(), objects, Budget::MODEL)
-                .map_err(|error| error.to_string())?;
+        let mut registry = Registry::with_builtins(
+            &pool.builtins,
+            pool.package.as_ref(),
+            objects,
+            Budget::MODEL,
+        )
+        .map_err(|error| error.to_string())?;
         if !registry.resolves(PROCESSOR, &pool.architecture) {
             return Ok(());
         }
+        let checkpoint = lend_checkpoint(&mut registry, &pool.architecture)?;
         let _: u64 = registry
             .call(PROCESSOR, &pool.architecture, OPEN, &checkpoint)
             .map_err(|error| format!("opening the processor of {}: {error}", pool.architecture))?;
@@ -254,16 +256,15 @@ impl Pool {
 
     fn open(&self) -> Result<Instance, String> {
         let mut objects = Objects::new();
-        objects.register_backend_service(
-            FileBackend(Files::at(self.checkpoint.clone())),
-            Access::Read,
-        );
+        objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
         objects.register_service::<dyn MediaObject>((self.media)(), Access::Read);
-        // The checkpoint is the store's ambient service, which every module instance reads.
-        let checkpoint: Handle = 0;
-        let mut registry =
-            Registry::with_builtins(&self.builtins, self.package.as_ref(), objects, Budget::MODEL)
-                .map_err(|error| error.to_string())?;
+        let mut registry = Registry::with_builtins(
+            &self.builtins,
+            self.package.as_ref(),
+            objects,
+            Budget::MODEL,
+        )
+        .map_err(|error| error.to_string())?;
         if !registry.resolves(PROCESSOR, &self.architecture) {
             return Err(format!(
                 "no processor is registered for {}",
@@ -271,6 +272,7 @@ impl Pool {
             ));
         }
 
+        let checkpoint = lend_checkpoint(&mut registry, &self.architecture)?;
         let processor: u64 = registry
             .call(PROCESSOR, &self.architecture, OPEN, &checkpoint)
             .map_err(|error| format!("opening the processor of {}: {error}", self.architecture))?;
@@ -280,6 +282,21 @@ impl Pool {
             processor,
         })
     }
+}
+
+/// Lends the instance of the processor registered for `architecture` the checkpoint for the call
+/// that opens it (`Processor::open`); it ends with that call's lending (`Registry::end_call`).
+fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> Result<Handle, String> {
+    registry
+        .objects_for(PROCESSOR, architecture)
+        .lend_payload(
+            <dyn CheckpointObject as Interface>::NAME,
+            (),
+            Extent::whole(),
+            Access::Read,
+            Term::Call,
+        )
+        .map_err(|fault| format!("lending the processor of {architecture} its checkpoint: {fault}"))
 }
 
 /// The checkpoint a processor is opened over: its files, and no tensor.

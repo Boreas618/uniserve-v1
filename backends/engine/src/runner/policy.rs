@@ -233,11 +233,16 @@ impl InterfaceBackend for RunnerBackend {
                 {
                     state.captured.push(bucket.clone());
                 }
-                let graph = handles.adopt(
-                    <dyn GraphObject as Interface>::NAME,
-                    ObjectEntry::Payload(Box::new(bucket)),
-                    Access::Read,
-                );
+                // The graph is the runner's instance's until it ends.
+                let graph = handles
+                    .lend(
+                        <dyn GraphObject as Interface>::NAME,
+                        ObjectEntry::Payload(Box::new(bucket)),
+                        registry::Extent::whole(),
+                        Access::Read,
+                        registry::Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 reply(Ok(graph))
             }
             // execute(&mut self, call: &[u8], batch: u32) -> Result<()>

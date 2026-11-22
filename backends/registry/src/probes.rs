@@ -1,7 +1,7 @@
 //! The core's fifth thing to every call: probes.
 //!
 //! Probes live in `evoserve-builtins` (`step-probes`, `request-probes`) and optionally in the
-//! deployment's module, running through the single wasm path in [`Registry`]. Their base objects
+//! deployment's module, current through the single wasm path in [`Registry`]. Their base objects
 //! (`SpanStore`, `RequestStore`, `Stats`, `Series`) are registered natively in [`Objects`].
 
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use evoserve::interface::Interface;
 use evoserve::objects::{RequestStoreObject, SeriesObject, SpanStoreObject, StatsObject};
 use evoserve::probe::{Function, Span};
-use evoserve_core::{Access, Handle, Handles};
+use evoserve_core::{Access, Extent, Handle, Handles, Term};
 
 use crate::Result;
 use crate::objects::{InterfaceBackend, ObjectEntry, Objects, decode_borrowed, ok_reply};
@@ -248,11 +248,21 @@ pub fn close_probe(probe: &mut dyn evoserve::probe::Probe, closed: Closed) -> Ve
                 .dispatch_object(handle, interface, method, input)
                 .map_err(|fault| evoserve::Error::new(fault.to_string()))?
         }
+
+        fn startup(&mut self, interface: &str) -> evoserve::Result<u32> {
+            self.0.startup(interface).ok_or_else(|| {
+                evoserve::Error::new(format!("the base lent this instance no `{interface}`"))
+            })
+        }
     }
 
     let observer = Observer::new(Box::new(Unread));
     let mut objects = Objects::new();
     observer.register_on(&mut objects);
+    // The probe runs as an instance of its own, lent the observer's services.
+    if let Ok(instance) = objects.instantiate() {
+        objects.enter(instance);
+    }
     let span = span_of(&closed, 1);
     observer.begin_close(Arc::new(closed));
     let _ = evoserve::base::test_objects::scope(Box::new(ObjectsDispatcher(objects)), || {
@@ -452,11 +462,16 @@ impl InterfaceBackend for ObserverStats {
             // series(&mut self, name: &str) -> u32
             0 => {
                 let (name,): (&str,) = decode_borrowed(input)?;
-                let handle = handles.adopt(
-                    <dyn SeriesObject as Interface>::NAME,
-                    ObjectEntry::Payload(Box::new(name.to_owned())),
-                    Access::Read,
-                );
+                // The series is the instance's until it ends.
+                let handle = handles
+                    .lend(
+                        <dyn SeriesObject as Interface>::NAME,
+                        ObjectEntry::Payload(Box::new(name.to_owned())),
+                        Extent::whole(),
+                        Access::Read,
+                        Term::Mount,
+                    )
+                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             // metric(&mut self, kind: u32, message: &[u8], value: f64)

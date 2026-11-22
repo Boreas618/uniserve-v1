@@ -12,14 +12,24 @@ use crate::tensor::{DType, Tensor};
 use crate::{Error, Result, base};
 
 /// A checkpoint directory, which the base resolved from the `model` option.
+///
+/// The base lends a model or a processor its checkpoint for the call that opens it, and a model
+/// lends it on to the `load` kernels that call reads weights through. A package holds a
+/// checkpoint only as the base lent it, and cannot name one by a number of its own:
+///
+/// ```compile_fail,E0624
+/// use evoserve::checkpoint::Checkpoint;
+///
+/// let checkpoint = Checkpoint::from_handle(0);
+/// ```
 #[derive(Debug)]
 pub struct Checkpoint {
     pub(crate) id: u32,
 }
 
 impl Checkpoint {
-    /// Wraps a checkpoint handle from the instance's handle table.
-    pub fn from_handle(id: u32) -> Self {
+    /// Wraps a checkpoint handle the base lent the instance.
+    pub(crate) fn from_handle(id: u32) -> Self {
         Self { id }
     }
 
@@ -376,10 +386,10 @@ pub struct LoadArgs<'a> {
     pub loaded: &'a mut Option<Tensor>,
 }
 
-/// Wire payload carrying [`LoadArgs`] across wasm instance boundaries.
+/// Wire payload carrying [`LoadArgs`] across wasm instance boundaries; the checkpoint crosses
+/// as a handle of its own ([`Arg::Borrow`]), which the base lends on to the callee.
 #[derive(Serialize, Deserialize)]
 struct LoadWire {
-    checkpoint: u32,
     path: String,
     dtype: DType,
     selection: Option<Vec<crate::abi::Part>>,
@@ -414,7 +424,6 @@ impl Op for Load {
             Parallel::Row(split) => (2_u8, split),
         };
         let wire = LoadWire {
-            checkpoint: arguments.weights.checkpoint.id,
             path: arguments.weights.path.clone(),
             dtype: arguments.weights.dtype,
             selection: arguments.weights.selection.clone(),
@@ -431,6 +440,7 @@ impl Op for Load {
 
         let mut list = [
             Arg::Text(cross_texts[0].as_str()),
+            Arg::Borrow(arguments.weights.checkpoint.id),
             Arg::Output(&mut cross_outputs[0]),
         ];
         entries(&mut list)
@@ -445,16 +455,21 @@ impl Op for Load {
     }
 
     fn launch_listed(kernel: &dyn Kernel<Self>, listed: &[Argument]) -> Result<Vec<u32>> {
-        let [Argument::Text(encoded), Argument::Output] = listed else {
+        // The checkpoint is the caller's, lent on to this instance for the call under a handle
+        // of its own table.
+        let [
+            Argument::Text(encoded),
+            Argument::Borrow(checkpoint),
+            Argument::Output,
+        ] = listed
+        else {
             return Err(Error::new(format!(
-                "`load` cross-instance call expects [Text, Output], got {} arguments",
+                "`load` cross-instance call expects [Text, Object, Output], got {} arguments",
                 listed.len()
             )));
         };
         let wire: LoadWire = serde_json::from_str(encoded)?;
-        let checkpoint = Checkpoint {
-            id: wire.checkpoint,
-        };
+        let checkpoint = Checkpoint { id: *checkpoint };
         let weights = Weights {
             checkpoint: &checkpoint,
             path: wire.path,
