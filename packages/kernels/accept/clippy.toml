@@ -1,0 +1,37 @@
+# The tests of `accept` read its kernel's source file (`src/lib.rs`), so this configuration
+# omits `std::fs::read_to_string`; the crate is pending in the workspace's
+# `[[workspace.metadata.rules.pending.disallowed]]` until its tests take the source at build time.
+# Otherwise it repeats `packages/clippy.toml`, which Clippy does not read for a crate that has a
+# `clippy.toml` of its own.
+disallowed-methods = [
+  { path = "std::time::Instant::now", reason = "a package reads the clock through the base" },
+  { path = "std::time::SystemTime::now", reason = "a package reads the clock through the base" },
+  { path = "std::fs::read", reason = "a package opens no file" },
+  { path = "std::fs::write", reason = "a package opens no file" },
+  { path = "std::fs::read_dir", reason = "a package opens no file" },
+  { path = "std::fs::create_dir_all", reason = "a package opens no file" },
+  { path = "std::fs::remove_file", reason = "a package opens no file" },
+  { path = "std::process::Command::new", reason = "a package starts no process" },
+  { path = "std::thread::spawn", reason = "a package starts no thread" },
+  { path = "std::thread::scope", reason = "a package starts no thread" },
+  { path = "std::any::TypeId::of", reason = "generic code does not tell its type parameters apart" },
+  { path = "std::any::type_name", reason = "generic code does not tell its type parameters apart" },
+  { path = "std::any::type_name_of_val", reason = "generic code does not tell its type parameters apart" },
+]
+disallowed-types = [
+  { path = "std::time::Instant", reason = "a package reads the clock through the base" },
+  { path = "std::time::SystemTime", reason = "a package reads the clock through the base" },
+  { path = "std::fs::File", reason = "a package opens no file" },
+  { path = "std::fs::OpenOptions", reason = "a package opens no file" },
+  { path = "std::net::TcpStream", reason = "a package opens no socket" },
+  { path = "std::net::TcpListener", reason = "a package opens no socket" },
+  { path = "std::net::UdpSocket", reason = "a package opens no socket" },
+  { path = "std::os::unix::net::UnixStream", reason = "a package opens no socket" },
+  { path = "std::os::unix::net::UnixListener", reason = "a package opens no socket" },
+  { path = "std::os::unix::net::UnixDatagram", reason = "a package opens no socket" },
+  { path = "std::thread::Builder", reason = "a package starts no thread" },
+]
+
+# A failed unwrap in a test is the test's failure report (the workspace's `clippy.toml`).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
