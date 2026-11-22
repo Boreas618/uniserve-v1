@@ -78,8 +78,11 @@ pub(crate) type AsyncByteConsumer = Arc<
 /// commit the machine refused.
 pub(crate) type StreamStart = Box<dyn FnOnce(Delivered) + Send + 'static>;
 
+/// What handles the connections' bytes under one engine generation of the machine: the handler
+/// calls of the generation each hand it the unread bytes of a connection
+/// ([`ConnectionManager::set_consumer`]).
 #[derive(Clone)]
-enum Consumer {
+pub(crate) enum Consumer {
     Sync(ByteConsumer),
     Async(AsyncByteConsumer),
 }
@@ -242,7 +245,6 @@ enum Outbound {
 /// Daemon-side connection manager backing [`Connections`] with OS sockets.
 pub(crate) struct ConnectionManager {
     state: Mutex<ManagerState>,
-    consumer: Mutex<Option<Consumer>>,
     max_buffer_bytes: AtomicUsize,
     /// The listeners' intake as the machine states it after its last step, `(open, taking)`
     /// (`Connections::intake_open`, `Connections::taking`): what wakes the accept loops when an
@@ -356,6 +358,10 @@ struct ManagerState {
     /// Cancelled once an exec's grace for the handler calls in flight ran out: each call still
     /// waiting is abandoned, its bytes left unread.
     abandon: CancellationToken,
+    /// What handles the bytes under the machine's live generation, `None` until one is set
+    /// ([`ConnectionManager::set_consumer`]): read with each call's `AcceptStart` under this
+    /// state's lock, so a call is handled by the consumer of its own generation.
+    consumer: Option<Consumer>,
 }
 
 impl ManagerState {
@@ -395,6 +401,18 @@ impl ManagerState {
             .engine_alive()
             .then(|| self.machine.engine_gen())
     }
+
+    /// Ends the machine's live engine generation (`LoseEngine`), refusing from then on every
+    /// handler call in flight under it and every response formatted under it, and starts the next
+    /// (`RestartEngine`). Every connection keeps its unread bytes, which the next generation's
+    /// calls are handed. Returns the next generation.
+    fn restart_engine(&mut self) -> Option<EngineGen> {
+        if self.machine.engine_alive() {
+            let _ = self.step(Input::LoseEngine);
+        }
+        let _ = self.step(Input::RestartEngine);
+        self.engine()
+    }
 }
 
 /// The refusal among `outputs`, if the machine refused the input that gave them.
@@ -423,7 +441,8 @@ fn payload_too_large_response(max_bytes: usize) -> Vec<u8> {
 }
 
 impl ConnectionManager {
-    /// Creates a new connection manager with an empty [`Connections`] state machine.
+    /// Creates a new connection manager with an empty [`Connections`] state machine, whose
+    /// connections keep their bytes unread until a consumer is set ([`Self::set_consumer`]).
     pub(crate) fn new(max_buffer_bytes: usize) -> Arc<Self> {
         let machine = Connections::new([CLIENT_LISTENER, ADMIN_LISTENER]);
         let engine = machine.engine_alive().then(|| machine.engine_gen());
@@ -435,8 +454,8 @@ impl ConnectionManager {
                 accept_open: true,
                 accept_inflight: 0,
                 abandon: CancellationToken::new(),
+                consumer: None,
             }),
-            consumer: Mutex::new(None),
             max_buffer_bytes: AtomicUsize::new(max_buffer_bytes),
             intake: watch::Sender::new((true, 0)),
             accept_gate: watch::Sender::new((true, 0)),
@@ -449,11 +468,11 @@ impl ConnectionManager {
     /// each connection's buffered bytes back from its memfds into the machine it restores
     /// (so the handoff file carries none of them), starts each connection's reader and writer
     /// under `shutdown`, and reports the adoption (`DaemonExecFinish`), whose writes hand every
-    /// unwritten byte to the writers once.
+    /// unwritten byte to the writers once. The connections keep their bytes unread until a
+    /// consumer is set ([`Self::set_consumer`]).
     pub(crate) fn resume(
         mut handoff: ConnectionsHandoff,
         fds: Vec<(OwnedFd, OwnedFd, OwnedFd)>,
-        consumer: Option<ByteConsumer>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
         let max_live_id = handoff.connections.iter().map(|c| c.id).max().unwrap_or(0);
@@ -493,8 +512,8 @@ impl ConnectionManager {
                 accept_open: true,
                 accept_inflight: 0,
                 abandon: CancellationToken::new(),
+                consumer: None,
             }),
-            consumer: Mutex::new(consumer.map(Consumer::Sync)),
             max_buffer_bytes: AtomicUsize::new(default_limit),
             intake: watch::Sender::new(intake),
             accept_gate: watch::Sender::new((true, 0)),
@@ -532,20 +551,29 @@ impl ConnectionManager {
             .store(max_buffer_bytes, Ordering::Relaxed);
     }
 
-    /// Returns whether a byte-stream consumer is currently installed.
-    pub(crate) fn has_consumer(&self) -> bool {
-        service::lock(&self.consumer).is_some()
+    /// Sets `consumer` to handle every connection's bytes from the machine's next engine
+    /// generation on ([`Self::restart_engine`]). A call the previous consumer has in flight is
+    /// refused whatever it decides, its bytes left unread for a call of `consumer`, so no request
+    /// is answered by a consumer that no longer handles the connections.
+    pub(crate) fn set_consumer(self: &Arc<Self>, consumer: Consumer) {
+        let engine = {
+            let mut state = service::lock(&self.state);
+            state.consumer = Some(consumer);
+            state.restart_engine()
+        };
+        self.engine.send_replace(engine);
+        self.drive_pending();
     }
 
-    /// Installs or replaces a synchronous byte-stream consumer.
-    pub(crate) fn set_consumer(&self, consumer: Option<ByteConsumer>) {
-        *service::lock(&self.consumer) = consumer.map(Consumer::Sync);
-    }
-
-    /// Installs or replaces an asynchronous byte-stream consumer awaited directly inside each
-    /// connection's reader task without `tokio::task::block_in_place`.
-    pub(crate) fn set_async_consumer(&self, consumer: Option<AsyncByteConsumer>) {
-        *service::lock(&self.consumer) = consumer.map(Consumer::Async);
+    /// Starts the machine's next engine generation, handled by the same consumer, once the engine
+    /// processes the consumer hands the connections' bytes to changed (C3): every handler call in
+    /// flight and every response formatted under the generation that ends are refused, their
+    /// request bytes left unread, and every connection's unread bytes are handed to the next
+    /// generation's calls. Sockets stay open and no byte is dropped.
+    pub(crate) fn restart_engine(self: &Arc<Self>) {
+        let engine = service::lock(&self.state).restart_engine();
+        self.engine.send_replace(engine);
+        self.drive_pending();
     }
 
     /// Returns which listener accepted `id`, if `id` is currently live.
@@ -756,7 +784,10 @@ impl ConnectionManager {
     }
 
     /// The generation of the engine the machine states alive, once it states one: what an
-    /// engine's formatted response is written under ([`Self::respond`]).
+    /// engine's formatted response is written under ([`Self::respond`]). While no engine process
+    /// serves, the live generation's consumer answers by itself; a response formatted then is
+    /// refused once the engines' generation starts ([`Self::restart_engine`]), and is formatted
+    /// again under it.
     pub(crate) async fn serving_generation(&self) -> EngineGen {
         let mut engine = self.engine.subscribe();
         loop {
@@ -989,36 +1020,9 @@ impl ConnectionManager {
         self.engine.send_replace(engine);
     }
 
-    /// Notifies [`Connections`] that the engine processes it answers to were lost (C2/C3: sockets
-    /// stay open, unread bytes remain buffered, handler calls in flight are dropped).
-    pub(crate) fn lose_engine(&self) {
-        let engine = {
-            let mut state = service::lock(&self.state);
-            if state.machine.engine_alive() {
-                let _ = state.step(Input::LoseEngine);
-            }
-            state.engine()
-        };
-        self.engine.send_replace(engine);
-    }
-
-    /// Notifies [`Connections`] that a new engine generation is attached and ready to accept
-    /// buffered bytes, and drives every connection with unread bytes. When the engine is already
-    /// marked alive, drives the buffered connections without a new generation.
-    pub(crate) fn restart_engine(self: &Arc<Self>) {
-        let engine = {
-            let mut state = service::lock(&self.state);
-            if !state.machine.engine_alive() {
-                let _ = state.step(Input::RestartEngine);
-            }
-            state.engine()
-        };
-        self.engine.send_replace(engine);
-        self.drive_pending();
-    }
-
-    /// Drives buffered unread bytes on every live connection without transitioning engine
-    /// liveness (used when a consumer attaches on startup/resume or after a live engine switch).
+    /// Drives buffered unread bytes on every live connection to the live generation's consumer,
+    /// without starting another generation (used when another engine joins those that handle the
+    /// live one).
     pub(crate) fn drive_pending(self: &Arc<Self>) {
         let pending_ids: Vec<ConnId> = {
             let state = service::lock(&self.state);
@@ -1283,12 +1287,8 @@ impl ConnectionManager {
     /// refused (an engine generation it no longer serves) leaves the bytes unread for the next
     /// call.
     async fn drive_accept(self: &Arc<Self>, id: ConnId) {
-        let consumer = service::lock(&self.consumer).clone();
-        let Some(consumer) = consumer else {
-            return;
-        };
         loop {
-            let (call, abandon, _flight) = {
+            let (call, consumer, abandon, _flight) = {
                 let mut state = service::lock(&self.state);
                 if !state.accept_open || !state.live.contains_key(&id) {
                     return;
@@ -1297,6 +1297,11 @@ impl ConnectionManager {
                 if len == 0 {
                     return;
                 }
+                // The consumer of the call's own generation: a consumer set later starts the
+                // next generation, which refuses this call's decision.
+                let Some(consumer) = state.consumer.clone() else {
+                    return;
+                };
                 let outputs = state.step(Input::AcceptStart {
                     connection: id,
                     len,
@@ -1314,6 +1319,7 @@ impl ConnectionManager {
                 self.accept_gate.send_replace(published);
                 (
                     call,
+                    consumer,
                     abandon,
                     AcceptFlightGuard {
                         manager: Arc::clone(self),
@@ -1567,7 +1573,7 @@ mod tests {
         let addr = listener.endpoint().unwrap().to_string();
 
         let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Some(answering("ok")));
+        manager.set_consumer(Consumer::Sync(answering("ok")));
 
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
@@ -1599,7 +1605,7 @@ mod tests {
         let manager = ConnectionManager::new(64 * 1024);
         // The first image's handler always needs more: the request is not complete before the
         // handover.
-        manager.set_consumer(Some(Arc::new(|_id, _generation, _bytes| {
+        manager.set_consumer(Consumer::Sync(Arc::new(|_id, _generation, _bytes| {
             ByteDecision::NeedMore
         })));
         manager
@@ -1621,24 +1627,18 @@ mod tests {
         let committed = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&committed);
         let next = CancellationToken::new();
-        let resumed = ConnectionManager::resume(
-            handoff,
-            fds,
-            Some(Arc::new(move |_id, _generation, bytes| {
-                let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    return ByteDecision::NeedMore;
-                };
-                service::lock(&seen).push(bytes[..end + 4].to_vec());
-                ByteDecision::Commit {
-                    consumed: end + 4,
-                    response: b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_vec(),
-                    close_after: true,
-                }
-            })),
-            next.clone(),
-        )
-        .unwrap();
-        resumed.drive_pending();
+        let resumed = ConnectionManager::resume(handoff, fds, next.clone()).unwrap();
+        resumed.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
+            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return ByteDecision::NeedMore;
+            };
+            service::lock(&seen).push(bytes[..end + 4].to_vec());
+            ByteDecision::Commit {
+                consumed: end + 4,
+                response: b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_vec(),
+                close_after: true,
+            }
+        })));
 
         let response = read_all(&mut client).await;
         assert!(response.starts_with(b"HTTP/1.1 204"));
@@ -1659,7 +1659,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let manager = ConnectionManager::new(64 * 1024);
         let response = body.clone();
-        manager.set_consumer(Some(Arc::new(move |_id, _generation, bytes| {
+        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
             let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
                 return ByteDecision::NeedMore;
             };
@@ -1689,7 +1689,7 @@ mod tests {
         replaced(held, driving, accepting);
 
         let next = CancellationToken::new();
-        let resumed = ConnectionManager::resume(handoff, fds, None, next.clone()).unwrap();
+        let resumed = ConnectionManager::resume(handoff, fds, next.clone()).unwrap();
         let mut received = vec![0_u8; body.len()];
         tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut received))
             .await
@@ -1712,7 +1712,7 @@ mod tests {
         let sock_path = dir.path().join("client.sock");
         let listener = Listener::bind_over(&sock_path, 0o600).unwrap();
         let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Some(answering("served")));
+        manager.set_consumer(Consumer::Sync(answering("served")));
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
 
@@ -1751,7 +1751,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let manager = ConnectionManager::new(64 * 1024);
         let response = body.clone();
-        manager.set_consumer(Some(Arc::new(move |_id, _generation, bytes| {
+        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
             let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
                 return ByteDecision::NeedMore;
             };
@@ -1792,7 +1792,7 @@ mod tests {
         let listener = Listener::bind_over(&sock_path, 0o600).unwrap();
 
         let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Some(answering("served")));
+        manager.set_consumer(Consumer::Sync(answering("served")));
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
 
@@ -1827,7 +1827,7 @@ mod tests {
 
         let manager = ConnectionManager::new(64 * 1024);
         let mgr_weak = Arc::downgrade(&manager);
-        manager.set_consumer(Some(Arc::new(move |id, generation, bytes| {
+        manager.set_consumer(Consumer::Sync(Arc::new(move |id, generation, bytes| {
             let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
                 return ByteDecision::NeedMore;
             };
@@ -1883,7 +1883,7 @@ mod tests {
         let started = Arc::new(AtomicUsize::new(0));
         let mgr_weak = Arc::downgrade(&manager);
         let (counted, starts) = (Arc::clone(&calls), Arc::clone(&started));
-        manager.set_consumer(Some(Arc::new(move |id, generation, bytes| {
+        manager.set_consumer(Consumer::Sync(Arc::new(move |id, generation, bytes| {
             let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
                 return ByteDecision::NeedMore;
             };
@@ -1892,7 +1892,6 @@ mod tests {
             };
             if counted.fetch_add(1, Ordering::SeqCst) == 0 {
                 // The engine that ran this call is replaced before it answers.
-                mgr.lose_engine();
                 mgr.restart_engine();
             }
             let starts = Arc::clone(&starts);
@@ -1913,10 +1912,14 @@ mod tests {
             .await
             .unwrap();
 
+        // The response is the call's under the generation that replaced the first call's.
         let resp = read_all(&mut client).await;
         assert_eq!(
             String::from_utf8(resp).unwrap(),
-            "HTTP/1.1 200 OK\r\n\r\ngeneration 1\n"
+            format!(
+                "HTTP/1.1 200 OK\r\n\r\ngeneration {}\n",
+                manager.engine_generation()
+            )
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(started.load(Ordering::SeqCst), 1);
@@ -1928,7 +1931,9 @@ mod tests {
         let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
         let shutdown = CancellationToken::new();
         let manager = ConnectionManager::new(128);
-        manager.set_consumer(Some(Arc::new(|_id, _gen, _bytes| ByteDecision::NeedMore)));
+        manager.set_consumer(Consumer::Sync(Arc::new(|_id, _gen, _bytes| {
+            ByteDecision::NeedMore
+        })));
         manager
             .accept_stream(Either::Right(server_sock), shutdown.clone())
             .unwrap();
@@ -1955,7 +1960,7 @@ mod tests {
     async fn exec_handoff_with_only_closed_connections_does_not_reuse_closed_conn_ids() {
         let shutdown = CancellationToken::new();
         let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Some(answering("ok")));
+        manager.set_consumer(Consumer::Sync(answering("ok")));
 
         // Open and close a connection before `exec`, leaving zero live connections at handoff.
         {
@@ -1979,9 +1984,8 @@ mod tests {
         assert!(handoff.next_id > 1);
 
         let next_shutdown = CancellationToken::new();
-        let resumed =
-            ConnectionManager::resume(handoff, fds, Some(answering("ok")), next_shutdown.clone())
-                .unwrap();
+        let resumed = ConnectionManager::resume(handoff, fds, next_shutdown.clone()).unwrap();
+        resumed.set_consumer(Consumer::Sync(answering("ok")));
         let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
         resumed
             .accept_stream_on(
@@ -2000,16 +2004,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handoff_omits_duplicate_rx_tx_bytes_and_restart_when_alive_is_idempotent() {
+    async fn handoff_omits_duplicate_rx_tx_bytes() {
         let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
         let shutdown = CancellationToken::new();
+        // No consumer is set, so the request stays unread until the next image's.
         let manager = ConnectionManager::new(64 * 1024);
-        // Calling restart_engine when already alive must not bump generation or fault.
-        assert_eq!(manager.engine_generation(), 0);
-        manager.restart_engine();
-        assert_eq!(manager.engine_generation(), 0);
-
-        manager.lose_engine();
         let conn_id = manager
             .accept_stream(Either::Right(server_sock), shutdown.clone())
             .unwrap();
@@ -2033,10 +2032,10 @@ mod tests {
 
         // Resume with an async consumer and verify buffered rx bytes are rehydrated from memfd.
         let next_shutdown = CancellationToken::new();
-        let resumed = ConnectionManager::resume(handoff, fds, None, next_shutdown.clone()).unwrap();
+        let resumed = ConnectionManager::resume(handoff, fds, next_shutdown.clone()).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = Arc::clone(&seen);
-        resumed.set_async_consumer(Some(Arc::new(move |_id, _gen, bytes| {
+        resumed.set_consumer(Consumer::Async(Arc::new(move |_id, _gen, bytes| {
             let seen_clone = Arc::clone(&seen_clone);
             Box::pin(async move {
                 *service::lock(&seen_clone) = bytes.clone();
@@ -2049,8 +2048,6 @@ mod tests {
                 }
             })
         })));
-        resumed.restart_engine();
-        assert_eq!(resumed.engine_generation(), 1);
 
         let resp = read_all(&mut client_sock).await;
         assert_eq!(*service::lock(&seen), payload);

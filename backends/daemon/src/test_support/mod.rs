@@ -217,6 +217,36 @@ pub(crate) fn scripted_client_with(
                         let _ = write(&mut engine, wire::from_engine::Kind::State(stopped));
                         break;
                     }
+                    // A connection's bytes, which the engine's handlers answer as `http-api`
+                    // answers `/health`: a complete request head with `200 OK`, after which the
+                    // connection closes.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+                    })) => {
+                        let head = handle
+                            .input
+                            .windows(4)
+                            .position(|window| window == b"\r\n\r\n");
+                        let handled = wire::HandledBytes {
+                            need_more: head.is_none(),
+                            consumed: head.map_or(0, |head| head as u64 + 4),
+                            response: head
+                                .map(|_| {
+                                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\
+                                      \r\n\r\nok"
+                                        .to_vec()
+                                })
+                                .unwrap_or_default(),
+                            close_after: head.is_some(),
+                            compute: None,
+                        };
+                        let operated = wire::Operated {
+                            id: handle.id,
+                            reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
                     Some(
                         wire::to_engine::Kind::Engine(_) | wire::to_engine::Kind::ConditionPart(_),
                     )

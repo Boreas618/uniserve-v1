@@ -107,8 +107,10 @@ fn awaiting_options() -> (String, u16) {
 
 /// A daemon whose package asks for port 0 binds its client listener and its admin sockets, in
 /// an instance directory of its own inside the runtime directory, before its deployment starts,
-/// and states them in its readiness record. Its admin socket responds to a query of its observation
-/// store while the deployment comes up, and its instance directory goes with it.
+/// and states them in its readiness record. While the deployment comes up, before any engine serves
+/// its query package, its admin socket answers a query of its observation store at once with `503
+/// Service Unavailable`, a `Retry-After` and an error naming the reason (`docs/admin.md`, Nodes),
+/// and its instance directory goes with it.
 #[test]
 fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     let runtime = tempfile::tempdir().unwrap();
@@ -130,10 +132,10 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     let admin = listening.endpoints.admin.clone().expect("an admin socket");
     assert_eq!(admin, Endpoint::unix(instance.join("admin.sock")));
 
-    // The admin API responds while the deployment comes up (`docs/admin.md`, Nodes). The read is
-    // bounded, so a query left unanswered fails within the test's bound rather than when the
-    // join timeout ends the deployment's start, and the daemon is stopped before any assertion,
-    // so a failure leaves no daemon behind.
+    // The deployment awaits its second host, so no engine serves while the query is asked. The
+    // read is bounded, so a query left unanswered fails within the test's bound rather than when
+    // the join timeout ends the deployment's start, and the daemon is stopped before any
+    // assertion, so a failure leaves no daemon behind.
     let mut stream = std::os::unix::net::UnixStream::connect(admin.path().unwrap()).unwrap();
     stream.set_read_timeout(Some(START)).unwrap();
     std::io::Write::write_all(
@@ -148,8 +150,25 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     terminate(&daemon);
     let status = daemon.wait().unwrap();
     assert!(
-        read.is_ok() && response.starts_with("HTTP/1.1 200"),
+        read.is_ok() && response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
         "the admin socket's response while the deployment comes up: {read:?}, {response:?}"
+    );
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .expect("a complete response");
+    // A field name is case-insensitive, and `Retry-After` states delay-seconds (RFC 9110,
+    // sections 5.1 and 10.2.3).
+    let retry = head.lines().skip(1).find_map(|field| {
+        let (name, value) = field.split_once(':')?;
+        name.eq_ignore_ascii_case("retry-after")
+            .then(|| value.trim().parse::<u64>())
+    });
+    assert!(matches!(retry, Some(Ok(_))), "{head}");
+    let error: serde_json::Value = serde_json::from_str(body).unwrap();
+    let message = error["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("query package") && message.contains("not serving"),
+        "{body}"
     );
     assert!(status.success(), "{status:?}");
     assert!(!instance.exists());
