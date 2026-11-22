@@ -17,7 +17,8 @@ use evoserve::objects::{
 };
 use evoserve::options::Options;
 use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Budget, Group, GroupId, Queue, Victim};
+use evoserve::decision::Brand;
+use evoserve::schedule::{Block, Budget, Group, GroupId, Queue, Schedule, Shortage, Victim};
 use evoserve::time::Instant;
 use evoserve::{Error, Result};
 
@@ -174,35 +175,123 @@ impl Base {
 
     /// The queue of the recorded requests over groups with `free` positions each, indexed as
     /// given: running and waiting requests in arrival order (ties by identifier), each group's
-    /// running requests those whose record names it.
+    /// running requests those whose record names it. What a probe of a step reads.
     pub fn queue(&self, free: &[u32]) -> Queue {
-        let ordered = self.arrival_order();
-        let view = |id: u64| Request::new(RequestId(id), self.records[&id].group);
+        let (running, waiting) = self.requests();
+        Queue::new(
+            running,
+            waiting,
+            self.groups(free),
+            Instant::from_nanos(self.now),
+        )
+    }
 
-        let running = ordered
-            .iter()
-            .filter(|id| self.records[id].group.is_some())
-            .map(|&id| view(id))
+    /// The step's decision, lent to `schedule` as the base lends it: the recorded requests
+    /// (the running ones, then the waiting ones, each in arrival order) and groups with `free`
+    /// positions each, within `budget`. Its answer, each work as (group, request, tokens) in the
+    /// order its batches state them.
+    pub fn pick<S: Schedule + ?Sized>(
+        &mut self,
+        schedule: &mut S,
+        free: &[u32],
+        budget: Budget,
+    ) -> Vec<(GroupId, u64, u32)> {
+        let (running, waiting) = self.requests();
+        let requests: Vec<Request> = running.into_iter().chain(waiting).collect();
+        let ids: Vec<u64> = requests.iter().map(|request| request.id().0).collect();
+        let groups = self.groups(free);
+        let numbers: Vec<GroupId> = groups.iter().map(Group::id).collect();
+
+        self.run(|| {
+            Brand::new(|brand| {
+                let answer = schedule.pick(brand.lend(requests), brand.lend(groups), budget);
+                let mut work = Vec::new();
+                for batch in answer {
+                    let group = numbers[brand.index(batch.group)];
+                    for entry in batch.work {
+                        work.push((group, ids[brand.index(entry.request)], entry.tokens.get()));
+                    }
+                }
+                work
+            })
+        })
+    }
+
+    /// The step's rejection, lent to `schedule` as the base lends it: the waiting requests whose
+    /// admission has not started, in arrival order. The requests it ends.
+    pub fn reject<S: Schedule + ?Sized>(&mut self, schedule: &mut S) -> Vec<u64> {
+        let (_, waiting) = self.requests();
+        let requests: Vec<Request> = waiting
+            .into_iter()
+            .filter(|request| !self.records[&request.id().0].admitting)
             .collect();
-        let waiting = ordered
-            .iter()
-            .filter(|id| self.records[id].group.is_none())
-            .map(|&id| view(id))
-            .collect();
-        let groups = free
-            .iter()
+        let ids: Vec<u64> = requests.iter().map(|request| request.id().0).collect();
+
+        self.run(|| {
+            Brand::new(|brand| {
+                let rejected = schedule.reject(brand.lend(requests));
+                rejected
+                    .into_iter()
+                    .map(|request| ids[brand.index(request)])
+                    .collect()
+            })
+        })
+    }
+
+    /// A shortage of a group, lent to `schedule` as the base lends it: the running requests and
+    /// the shared `blocks`. Each victim as `"block <id>"` or `"request <id>"`, in the order the
+    /// schedule gave them up.
+    pub fn preempt<S: Schedule + ?Sized>(
+        &mut self,
+        schedule: &mut S,
+        shortage: Shortage,
+        blocks: Vec<Block>,
+    ) -> Vec<String> {
+        let (running, _) = self.requests();
+        let ids: Vec<u64> = running.iter().map(|request| request.id().0).collect();
+        let named: Vec<u64> = blocks.iter().map(|block| block.id().0).collect();
+
+        self.run(|| {
+            Brand::new(|brand| {
+                let victims = schedule.preempt(brand.lend(running), brand.lend(blocks), shortage);
+                victims
+                    .into_iter()
+                    .map(|victim| match victim {
+                        Victim::Block(block) => format!("block {}", named[brand.index(block)]),
+                        Victim::Request(request) => {
+                            format!("request {}", ids[brand.index(request)])
+                        }
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    /// The recorded requests' views, the running ones and the waiting ones, each in arrival
+    /// order.
+    fn requests(&self) -> (Vec<Request>, Vec<Request>) {
+        let view = |id: u64| Request::new(RequestId(id), self.records[&id].group);
+        self.arrival_order()
+            .into_iter()
+            .map(view)
+            .partition(|request| request.group().is_some())
+    }
+
+    /// Groups with `free` positions each, indexed as given, each one's running requests those
+    /// whose record names it.
+    fn groups(&self, free: &[u32]) -> Vec<Group> {
+        let ordered = self.arrival_order();
+        free.iter()
             .enumerate()
             .map(|(group, &free)| {
                 let running = ordered
                     .iter()
                     .filter(|id| self.records[id].group == Some(group))
-                    .map(|&id| view(id))
+                    .map(|&id| Request::new(RequestId(id), Some(group)))
                     .collect();
                 Group::new(group, free, running)
             })
-            .collect();
-
-        Queue::new(running, waiting, groups, Instant::from_nanos(self.now))
+            .collect()
     }
 
     /// Runs `call`, a call of the base into a package, with this base serving the package's
@@ -384,29 +473,4 @@ pub fn budget(tokens: u32, requests: u32) -> Budget {
         requests,
         buckets: Vec::new(),
     }
-}
-
-/// Every work entry of `batches` as (group, request, tokens), in the order the batches state
-/// them.
-pub fn work(batches: &[Batch]) -> Vec<(GroupId, u64, u32)> {
-    batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .work
-                .iter()
-                .map(|work| (batch.group, work.request.0, work.tokens))
-        })
-        .collect()
-}
-
-/// Each victim as `"block <id>"` or `"request <id>"`, in the order the schedule gave them up.
-pub fn victims(victims: &[Victim]) -> Vec<String> {
-    victims
-        .iter()
-        .map(|victim| match victim {
-            Victim::Block(block) => format!("block {}", block.0),
-            Victim::Request(request) => format!("request {}", request.0),
-        })
-        .collect()
 }

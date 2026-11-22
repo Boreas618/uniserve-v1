@@ -17,10 +17,12 @@
 //! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
+use std::num::NonZeroU32;
 
+use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
-use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::request::Request;
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 
 /// Decodes first; prefill bounded to `share` of the step's tokens.
 pub struct PrefillShare {
@@ -43,94 +45,128 @@ impl PrefillShare {
     }
 }
 
+/// The index among the lent `groups` of the group that holds `request`; `None` for a waiting
+/// request or one whose group is not lent.
+fn holding(groups: &[Group], request: &Request) -> Option<usize> {
+    let group = request.group()?;
+    groups.iter().position(|candidate| candidate.id() == group)
+}
+
 impl Schedule for PrefillShare {
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
-        let chunk = queue.options().chunked_prefill_size.max(1);
-        let mut batches: Vec<Batch> = queue.groups().iter().map(Batch::new).collect();
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let chunk =
+            NonZeroU32::new(schedule::options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
+        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
+            groups.split().into_iter().unzip();
+        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
 
+        // What the step may still compute: tokens, and requests.
         let mut tokens = budget.tokens;
-        let mut requests = budget.requests;
-        let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
+        let mut requests_left = budget.requests;
+        let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
 
-        for request in queue.running().filter(|request| request.generated() > 0) {
-            let Some(group) = request.group().filter(|&group| group < batches.len()) else {
+        let (running, waiting) = requests.partition(|request| request.group().is_some());
+        let (decodes, prompts) = running.partition(|request| request.generated() > 0);
+
+        for (pick, request) in decodes.split() {
+            let Some(index) = holding(&groups, &request) else {
                 continue;
             };
             let take = request.pending().min(tokens);
-            if take == 0 || requests == 0 {
+            let Some(take) = NonZeroU32::new(take).filter(|_| requests_left > 0) else {
                 continue;
-            }
+            };
 
-            batches[group].push(request, take);
-            free[group] = free[group].saturating_sub(take);
-            tokens -= take;
-            requests -= 1;
+            batches[index].push(pick, take);
+            free[index] = free[index].saturating_sub(take.get());
+            tokens -= take.get();
+            requests_left -= 1;
         }
 
         // Prefill's part of the step: its share, within what the decodes left.
         let mut prefill = self.bound(budget.tokens).min(tokens);
 
-        for request in queue.running().filter(|request| request.generated() == 0) {
-            let Some(group) = request.group().filter(|&group| group < batches.len()) else {
+        for (pick, request) in prompts.split() {
+            let Some(index) = holding(&groups, &request) else {
                 continue;
             };
-            let take = request.pending().min(chunk).min(prefill);
-            if take == 0 || requests == 0 {
+            let take = request.pending().min(chunk.get()).min(prefill);
+            let Some(take) = NonZeroU32::new(take).filter(|_| requests_left > 0) else {
                 continue;
-            }
+            };
 
-            batches[group].push(request, take);
-            free[group] = free[group].saturating_sub(take);
-            prefill -= take;
-            requests -= 1;
+            batches[index].push(pick, take);
+            free[index] = free[index].saturating_sub(take.get());
+            prefill -= take.get();
+            requests_left -= 1;
         }
 
-        for request in queue.waiting().filter(|request| request.pending() > 0) {
-            if prefill == 0 || requests == 0 {
+        for (pick, request) in waiting.split() {
+            let Some(pending) = NonZeroU32::new(request.pending()) else {
+                continue;
+            };
+            // Once prefill's part or the step's requests are spent, every later request waits
+            // too.
+            let Some(room) = NonZeroU32::new(prefill).filter(|_| requests_left > 0) else {
                 break;
-            }
+            };
 
-            let Some(group) = (0..free.len()).max_by_key(|&group| (free[group], Reverse(group)))
+            let Some(index) = (0..free.len()).max_by_key(|&index| (free[index], Reverse(index)))
             else {
                 break;
             };
-            if request.pending() > free[group] {
+            if pending.get() > free[index] {
                 break;
             }
 
-            let take = request.pending().min(chunk).min(prefill);
-            batches[group].push(request, take);
-            free[group] -= request.pending();
-            prefill -= take;
-            requests -= 1;
+            let take = pending.min(chunk).min(room);
+            batches[index].push(pick, take);
+            free[index] -= pending.get();
+            prefill -= take.get();
+            requests_left -= 1;
         }
 
         batches
     }
 
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
-        let mut blocks: Vec<&Block> = shortage
-            .blocks()
-            .iter()
-            .filter(|block| block.holders() == 0)
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks
+            .split()
+            .into_iter()
+            .filter(|(_, block)| block.holders() == 0)
             .collect();
-        blocks.sort_by_key(|block| block.used_at());
+        blocks.sort_by_key(|(_, block)| block.used_at());
 
-        let mut requests: Vec<&Request> = queue
-            .groups()
-            .get(shortage.group())
-            .map(|group| group.running().collect())
-            .unwrap_or_default();
-        requests.sort_by_key(|request| (request.generated() > 0, Reverse(request.arrived_at())));
+        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
+            .split()
+            .into_iter()
+            .filter(|(_, request)| request.group() == Some(shortage.group()))
+            .collect();
+        requests
+            .sort_by_key(|(_, request)| (request.generated() > 0, Reverse(request.arrived_at())));
 
         blocks
             .into_iter()
-            .map(Victim::from)
-            .chain(requests.into_iter().map(Victim::from))
+            .map(|(block, _)| Victim::Block(block))
+            .chain(
+                requests
+                    .into_iter()
+                    .map(|(request, _)| Victim::Request(request)),
+            )
             .collect()
     }
 
-    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
 }
@@ -144,7 +180,7 @@ pub fn register(share: f64) {
 mod tests {
     use evoserve::schedule::BlockId;
     use evoserve::time::Instant;
-    use evoserve_testing::{Base, Record, budget, victims, work};
+    use evoserve_testing::{Base, Record, budget};
 
     use super::*;
 
@@ -172,12 +208,10 @@ mod tests {
         base.record(1, decoding(1));
         base.record(2, waiting(2, 3000));
         base.record(3, waiting(3, 3000));
-        let queue = base.queue(&[16384]);
-
-        let batches = base.run(|| PrefillShare::new(0.25).pick(&queue, &budget(2048, 256)));
+        let work = base.pick(&mut PrefillShare::new(0.25), &[16384], budget(2048, 256));
 
         // A quarter of 2048 is 512, all of it to the first prompt.
-        assert_eq!(work(&batches), [(0, 1, 1), (0, 2, 512)]);
+        assert_eq!(work, [(0, 1, 1), (0, 2, 512)]);
     }
 
     #[test]
@@ -186,11 +220,9 @@ mod tests {
         base.options_mut().chunked_prefill_size = 300;
         base.record(1, waiting(1, 1000));
         base.record(2, waiting(2, 1000));
-        let queue = base.queue(&[16384]);
+        let work = base.pick(&mut PrefillShare::new(0.5), &[16384], budget(1000, 256));
 
-        let batches = base.run(|| PrefillShare::new(0.5).pick(&queue, &budget(1000, 256)));
-
-        assert_eq!(work(&batches), [(0, 1, 300), (0, 2, 200)]);
+        assert_eq!(work, [(0, 1, 300), (0, 2, 200)]);
     }
 
     #[test]
@@ -200,13 +232,11 @@ mod tests {
             base.record(id, decoding(id));
         }
         base.record(7, waiting(7, 100));
-        let queue = base.queue(&[16384]);
-
-        let batches = base.run(|| PrefillShare::new(0.5).pick(&queue, &budget(8, 256)));
+        let work = base.pick(&mut PrefillShare::new(0.5), &[16384], budget(8, 256));
 
         // Six decodes leave two tokens; the share would allow four.
-        assert_eq!(work(&batches).last(), Some(&(0, 7, 2)));
-        assert_eq!(work(&batches).len(), 7);
+        assert_eq!(work.last(), Some(&(0, 7, 2)));
+        assert_eq!(work.len(), 7);
     }
 
     #[test]
@@ -222,11 +252,9 @@ mod tests {
             },
         );
         base.record(2, decoding(2));
-        let queue = base.queue(&[16384]);
+        let work = base.pick(&mut PrefillShare::new(0.1), &[16384], budget(1000, 256));
 
-        let batches = base.run(|| PrefillShare::new(0.1).pick(&queue, &budget(1000, 256)));
-
-        assert_eq!(work(&batches), [(0, 2, 1), (0, 1, 100)]);
+        assert_eq!(work, [(0, 2, 1), (0, 1, 100)]);
     }
 
     #[test]
@@ -243,18 +271,10 @@ mod tests {
             },
         );
         base.record(3, decoding(3));
-        let queue = base.queue(&[0]);
-        let shortage = Shortage::new(
-            0,
-            16,
-            vec![Block::new(BlockId(1), 0, Instant::from_nanos(4), 16)],
-        );
+        let blocks = vec![Block::new(BlockId(1), 0, Instant::from_nanos(4), 16)];
 
-        let given = base.run(|| PrefillShare::new(0.25).preempt(&queue, &shortage));
+        let given = base.preempt(&mut PrefillShare::new(0.25), Shortage::new(0, 16), blocks);
 
-        assert_eq!(
-            victims(&given),
-            ["block 1", "request 2", "request 3", "request 1"]
-        );
+        assert_eq!(given, ["block 1", "request 2", "request 3", "request 1"]);
     }
 }

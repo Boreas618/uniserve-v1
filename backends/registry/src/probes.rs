@@ -190,7 +190,7 @@ pub struct Closed {
     pub step: u64,
     pub request: Option<u64>,
     pub queue: Option<evoserve::schedule::Queue>,
-    pub batch: Option<evoserve::schedule::Batch>,
+    pub batch: Option<evoserve::probe::Batch>,
     pub records: Vec<Record>,
     pub tokens: Vec<u32>,
     pub candidates: Vec<Vec<u32>>,

@@ -60,6 +60,24 @@ fn is_str_type(ty: &Type) -> bool {
     matches!(ty, Type::Path(path) if path.path.is_ident("str"))
 }
 
+/// The view type `T` when `ty` is `Candidates<'s, T>`: a parameter that lends a decision.
+fn candidates_view(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    if last.ident != "Candidates" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    args.args.iter().find_map(|arg| match arg {
+        GenericArgument::Type(view) => Some(view),
+        _ => None,
+    })
+}
+
 /// Marks a trait as an interface: both packages and base objects implement and register under it,
 /// and every call across the module boundary goes through the generated two-sided dispatch.
 ///
@@ -69,6 +87,19 @@ fn is_str_type(ty: &Type) -> bool {
 /// 2. `impl Trait for ::evoserve::interface::Proxy<dyn Trait>` (caller side: encodes each call's
 ///    arguments, crosses the unified object boundary with the receiver handle, and decodes the
 ///    result).
+///
+/// A decision interface, one with a method that takes `Candidates<'s, T>`, is the base's decision
+/// lent to a package (`evoserve::decision`), and for it the macro generates instead:
+/// 1. in `dispatch`, a decision of the package's own: the candidates' views decode as `Vec<T>`,
+///    are lent under a fresh `Brand` and passed as `Candidates`, and the picks the method returns
+///    are encoded as positions (`evoserve::interface::Answer::encode`);
+/// 2. `impl Trait for ::evoserve::interface::Stub<'_, dyn Trait, E>`, the host's implementation:
+///    it splits each `Candidates` it is lent, encodes the views in the order lent, calls the
+///    package's implementation, and decodes the positions answered into the picks it split,
+///    refusing a position out of range or named twice (`Answer::decode`). The method's lifetime
+///    parameter brands its candidates and its answer.
+///
+/// No `Proxy` implementation is generated for a decision interface: no base object decides.
 #[proc_macro_attribute]
 pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(arguments as InterfaceArgs);
@@ -83,6 +114,8 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let mut methods = Vec::new();
     let mut accesses = Vec::new();
     let mut proxy_methods = Vec::new();
+    let mut stub_methods = Vec::new();
+    let mut decides = false;
 
     for (index, method) in item
         .items
@@ -110,6 +143,9 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
         let mut passed = Vec::new();
         let mut proxy_params = Vec::new();
         let mut proxy_args = Vec::new();
+        // The parameters that lend candidates, and what the stub sends for each parameter.
+        let mut lent = Vec::new();
+        let mut sent = Vec::new();
 
         for (position, argument) in method.sig.inputs.iter().enumerate() {
             match argument {
@@ -121,6 +157,18 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
                     let ty = &argument.ty;
                     proxy_params.push(quote!(#local: #ty));
                     proxy_args.push(quote!(#local));
+
+                    if let Some(view) = candidates_view(ty) {
+                        let picks = format_ident!("lent_{position}");
+                        let views = format_ident!("views_{position}");
+                        owned.push(quote!(::std::vec::Vec<#view>));
+                        passed.push(quote!(#local));
+                        names.push(local.clone());
+                        lent.push((local, picks, views.clone()));
+                        sent.push(quote!(&#views));
+                        continue;
+                    }
+                    sent.push(quote!(&#local));
 
                     match &**ty {
                         Type::Reference(reference) => {
@@ -155,7 +203,23 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
             ReturnType::Default => false,
         };
 
-        let call = if returns_result {
+        let decision = !lent.is_empty();
+        decides |= decision;
+
+        let call = if decision {
+            let lent_locals = lent.iter().map(|(local, _, _)| local);
+            quote! {
+                #[allow(unused_mut)]
+                let (#(mut #names,)*): (#(#owned,)*) = ::evoserve::abi::decode(input)?;
+                // The views lent across the boundary are this instance's decision: the
+                // implementation chooses among them, and its picks cross back as positions.
+                let result = ::evoserve::decision::Brand::new(|brand| {
+                    #(let #lent_locals = brand.lend(#lent_locals);)*
+                    let answer = implementation.#ident(#(#passed),*);
+                    ::evoserve::interface::Answer::encode(answer, &brand)
+                });
+            }
+        } else if returns_result {
             quote! {
                 #[allow(unused_mut)]
                 let (#(mut #names,)*): (#(#owned,)*) = ::evoserve::abi::decode(input)?;
@@ -211,7 +275,82 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
                 #proxy_body
             }
         });
+
+        let generics = &method.sig.generics;
+        let stub_body = if decision {
+            let Some(brand) = generics.lifetimes().next().map(|param| &param.lifetime) else {
+                return syn::Error::new_spanned(
+                    &method.sig,
+                    "a decision method names the lifetime that brands its candidates",
+                )
+                .to_compile_error()
+                .into();
+            };
+            let ReturnType::Type(_, answer) = &method.sig.output else {
+                return syn::Error::new_spanned(&method.sig, "a decision method answers")
+                    .to_compile_error()
+                    .into();
+            };
+            let splits = lent.iter().map(|(local, picks, views)| {
+                quote! {
+                    let (#picks, #views): (::std::vec::Vec<_>, ::std::vec::Vec<_>) = #local
+                        .split()
+                        .into_iter()
+                        .map(|(pick, view)| (::std::option::Option::Some(pick), view))
+                        .unzip();
+                }
+            });
+            let tables = lent.iter().map(|(_, picks, _)| picks);
+            quote! {
+                // The candidates cross as their views in the order lent; the answer comes back
+                // as positions into them, each turned back into the pick split here once.
+                #(#splits)*
+                let ::std::option::Option::Some(wire) = self
+                    .invoke::<_, <#answer as ::evoserve::interface::Answer<#brand>>::Wire>(
+                        #index,
+                        &(#(#sent,)*),
+                    )
+                else {
+                    return ::std::default::Default::default();
+                };
+                let mut lent = (#(#tables,)*);
+                match <#answer as ::evoserve::interface::Answer<#brand>>::decode(wire, &mut lent) {
+                    ::std::result::Result::Ok(answer) => answer,
+                    ::std::result::Result::Err(error) => {
+                        self.fail(::std::convert::From::from(error));
+                        ::std::default::Default::default()
+                    }
+                }
+            }
+        } else {
+            quote! {
+                self.invoke(#index, &(#(#sent,)*)).unwrap_or_default()
+            }
+        };
+        stub_methods.push(quote! {
+            fn #ident #generics (#(#proxy_params),*) #ret {
+                #stub_body
+            }
+        });
     }
+
+    // A decision interface is implemented on the host by the stub alone, and by no base object.
+    let sides = if decides {
+        quote! {
+            impl<'stub, E> #name for ::evoserve::interface::Stub<'stub, dyn #name, E>
+            where
+                E: ::std::convert::From<::evoserve::Error>,
+            {
+                #(#stub_methods)*
+            }
+        }
+    } else {
+        quote! {
+            impl #name for ::evoserve::interface::Proxy<dyn #name> {
+                #(#proxy_methods)*
+            }
+        }
+    };
 
     quote! {
         #item
@@ -233,9 +372,7 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
 
-        impl #name for ::evoserve::interface::Proxy<dyn #name> {
-            #(#proxy_methods)*
-        }
+        #sides
     }
     .into()
 }

@@ -12,11 +12,14 @@
 //! - `Faulty`: a probe that attaches to nothing and traps when asked about the function
 //!   `registry_deployment::faults`.
 
+use std::num::NonZeroU32;
+
 use layers::ops::{Add, AddArgs, Cat, CatArgs};
 use layers::prelude::*;
 use evoserve::compute::Arg;
-use evoserve::request::RequestId;
-use evoserve::schedule::{Batch as Work, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::decision::{Candidates, Pick};
+use evoserve::request::Request;
+use evoserve::schedule::{self, Block, Budget, Group, Schedule, Shortage, Victim};
 
 /// `out = 2 x`, by one of two kernels.
 struct Double;
@@ -169,39 +172,54 @@ impl Model for Toy {
 /// Every waiting request whole into group 0.
 struct Fifo;
 
-/// The batch of every waiting request of `queue`, one token each, into `group`: a function of
-/// its own, which a probe attaches to by its name.
+/// The batch of every request of `waiting`, one token each, into `group`: a function of its own,
+/// which a probe attaches to by its name.
 #[inline(never)]
-fn waiting_first(queue: &Queue, group: &evoserve::schedule::Group) -> Work {
-    let mut batch = Work::new(group);
-    for request in queue.waiting() {
-        batch.work.push(evoserve::schedule::Work {
-            request: request.id(),
-            tokens: 1,
-        });
+fn waiting_first<'s>(
+    waiting: Candidates<'s, Request>,
+    group: Pick<'s, Group>,
+) -> schedule::Batch<'s> {
+    let mut batch = schedule::Batch::new(group);
+    for (request, _) in waiting.split() {
+        batch.push(request, NonZeroU32::MIN);
     }
     batch
 }
 
 impl Schedule for Fifo {
-    fn pick(&mut self, queue: &Queue, _budget: &Budget) -> Vec<Work> {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        _budget: Budget,
+    ) -> Vec<schedule::Batch<'s>> {
+        let (_, waiting) = requests.partition(|request| request.group().is_some());
         // Trigger a forbidden kernel launch inside `Schedule::pick` when request 999 is queued.
-        if queue.waiting().any(|request| request.id().0 == 999) {
+        if waiting.iter().any(|request| request.id().0 == 999) {
             let _ = evoserve::base::launch(1, [1, 1, 1], &[]);
             return Vec::new();
         }
-        let Some(group) = queue.groups().first() else {
+        let Some((group, _)) = groups.split().into_iter().next() else {
             return Vec::new();
         };
 
-        vec![waiting_first(queue, group)]
+        vec![waiting_first(waiting, group)]
     }
 
-    fn preempt(&mut self, queue: &Queue, _shortage: &Shortage) -> Vec<Victim> {
-        queue.running().map(Victim::from).collect()
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        _blocks: Candidates<'s, Block>,
+        _shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        requests
+            .split()
+            .into_iter()
+            .map(|(request, _)| Victim::Request(request))
+            .collect()
     }
 
-    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
 }

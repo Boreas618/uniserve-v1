@@ -6,7 +6,8 @@ use crate::base::{self, SpanField};
 use crate::interface;
 use crate::kernel::{Arg, Op};
 use crate::request::{Request, RequestId};
-use crate::schedule::{Batch, Queue};
+use crate::request::GroupId;
+use crate::schedule::Queue;
 use crate::tensor::Tensor;
 use crate::time::{Duration, Instant};
 
@@ -19,6 +20,45 @@ pub trait Probe {
 
     /// A call of a function the probe attached to returned.
     fn on_close(&mut self, span: &Span);
+}
+
+/// The work of one group in one step, as the base computed it: what a probe reads of a span's
+/// batch ([`Span::batch`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Batch {
+    pub group: GroupId,
+    pub work: Vec<Work>,
+    /// The tokens of the batch that belong to requests still in prefill.
+    prefill: u32,
+}
+
+impl Batch {
+    /// The batch the base computed for `group`: `work`, of which `prefill` tokens belong to
+    /// requests that had generated nothing.
+    pub fn computed(group: GroupId, work: Vec<Work>, prefill: u32) -> Self {
+        Self {
+            group,
+            work,
+            prefill,
+        }
+    }
+
+    /// The tokens the batch computes for requests that have generated nothing yet.
+    pub fn prefill_tokens(&self) -> u32 {
+        self.prefill
+    }
+
+    /// The tokens the batch computes.
+    pub fn tokens(&self) -> u32 {
+        self.work.iter().map(|work| work.tokens).sum()
+    }
+}
+
+/// The tokens one request computed in one step.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Work {
+    pub request: RequestId,
+    pub tokens: u32,
 }
 
 /// A function a probe may attach to: a function of an interface, another function of a

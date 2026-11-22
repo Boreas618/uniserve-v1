@@ -732,39 +732,74 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
 #: asks one token more than pending of a request of priority -2: a value the
 #: interface refuses.
 EXCESS_MAIN = """
+use std::num::NonZeroU32;
+
+use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
-use evoserve::request::RequestId;
-use evoserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::request::Request;
+use evoserve::schedule::{
+    Batch, Block, Budget, Group, Schedule, Shortage, Victim,
+};
 
 struct Excess;
 
 impl Schedule for Excess {
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
-        let groups = queue.groups().iter();
-        let mut batches: Vec<Batch> = groups.map(Batch::new).collect();
-        let (mut tokens, mut requests) = (budget.tokens, budget.requests);
-        for request in queue.running().chain(queue.waiting()) {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
+            groups.split().into_iter().unzip();
+        let mut batches: Vec<Batch<'s>> =
+            picks.into_iter().map(Batch::new).collect();
+        let (mut tokens, mut left) = (budget.tokens, budget.requests);
+        for (pick, request) in requests.split() {
             let pending = request.pending();
             let take = match request.priority() {
                 -2 => pending + 1,
                 _ => pending.min(tokens),
             };
-            if pending == 0 || take == 0 || take > tokens || requests == 0 {
+            let Some(take) = NonZeroU32::new(take) else {
+                continue;
+            };
+            if pending == 0 || take.get() > tokens || left == 0 {
                 continue;
             }
-            batches[request.group().unwrap_or(0)].push(request, take);
-            tokens -= take;
-            requests -= 1;
+            let group = request.group().unwrap_or(0);
+            let Some(index) = groups.iter().position(|lent| lent.id() == group)
+            else {
+                continue;
+            };
+            batches[index].push(pick, take);
+            tokens -= take.get();
+            left -= 1;
         }
         batches
     }
 
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
-        let blocks = shortage.blocks().iter().map(Victim::from);
-        blocks.chain(queue.running().map(Victim::from)).collect()
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        _shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        let blocks = blocks
+            .split()
+            .into_iter()
+            .map(|(block, _)| Victim::Block(block));
+        let running = requests
+            .split()
+            .into_iter()
+            .map(|(request, _)| Victim::Request(request));
+        blocks.chain(running).collect()
     }
 
-    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+    fn reject<'s>(
+        &mut self,
+        _requests: Candidates<'s, Request>,
+    ) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
 }
@@ -850,9 +885,12 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
 #: count of steps starts over.
 TRAP_MAIN = """
 use arrival::Arrival;
+use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
-use evoserve::request::RequestId;
-use evoserve::schedule::{Batch, Budget, Queue, Schedule, Shortage, Victim};
+use evoserve::request::Request;
+use evoserve::schedule::{
+    Batch, Block, Budget, Group, Schedule, Shortage, Victim,
+};
 
 #[derive(Default)]
 struct Trapping {
@@ -861,23 +899,38 @@ struct Trapping {
 }
 
 impl Schedule for Trapping {
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
-        let marked = queue.running().any(|request| {
-            request.priority() == -3 && request.generated() == 16
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let marked = requests.iter().any(|request| {
+            request.group().is_some()
+                && request.priority() == -3
+                && request.generated() == 16
         });
         if self.picks > 0 && marked {
             panic!("a step after {} holds the marked request", self.picks);
         }
         self.picks += 1;
-        self.arrival.pick(queue, budget)
+        self.arrival.pick(requests, groups, budget)
     }
 
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
-        self.arrival.preempt(queue, shortage)
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        self.arrival.preempt(requests, blocks, shortage)
     }
 
-    fn reject(&mut self, queue: &Queue) -> Vec<RequestId> {
-        self.arrival.reject(queue)
+    fn reject<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+    ) -> Vec<Pick<'s, Request>> {
+        self.arrival.reject(requests)
     }
 }
 

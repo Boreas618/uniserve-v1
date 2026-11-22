@@ -23,10 +23,9 @@ use crate::harness::{Deployment, Harness, builtins, token};
 const TRAP: i32 = -1;
 const EXCESS: i32 = -2;
 
-/// The priority of a request `Ranked` rejects while it waits, panicking should `pick` be handed
-/// it, and of one whose rejection it names twice.
+/// The priority of a request `Ranked` rejects while it waits, panicking should `pick` be lent
+/// it.
 const REJECTED: i32 = -3;
-const TWICE: i32 = -4;
 
 /// The suite's deployment module, built once for wasm32 with the cargo that runs the suite.
 fn ranked() -> registry::Module {
@@ -207,49 +206,6 @@ fn a_request_the_schedule_rejects_ends_rejected_before_any_pick() {
         .sum();
     assert_eq!(refused, 0);
     assert!(rolled_back(&harness).is_empty());
-    assert_eq!(harness.failure(), None);
-}
-
-/// A `reject` answer that names a waiting request twice is refused whole: outside a trial it is
-/// counted and the serving schedule is asked again at the next step, so no request is rejected,
-/// not even the one it names once, and the step forms nothing.
-#[test]
-fn a_rejection_the_interface_refuses_rejects_nothing() {
-    let mut harness = Deployment::tokens().schedule(ranked()).build();
-    let twice = harness.submit(ranked_token(1, TWICE));
-    let once = harness.submit(ranked_token(2, REJECTED));
-    for _ in 0..20 {
-        harness.step();
-    }
-
-    harness.next_report();
-    let refused: u64 = harness
-        .reports()
-        .into_iter()
-        .map(|report| report.schedule_refusals)
-        .sum();
-    assert!(refused > 1, "{refused} refusals");
-    for id in [twice, once] {
-        assert!(harness.terminal(id).is_none(), "request {}", id.0);
-        assert!(harness.tokens(id).is_empty(), "request {}", id.0);
-    }
-    assert!(rolled_back(&harness).is_empty());
-    assert_eq!(harness.failure(), None);
-}
-
-/// A refused `reject` answer of a switched schedule on trial serves the schedule the trial kept,
-/// which computes the request the answer named twice.
-#[test]
-fn a_refused_rejection_on_trial_serves_the_kept_schedule() {
-    let mut harness = Deployment::tokens().build();
-    switch(&mut harness, Some(ranked())).unwrap();
-    let id = harness.submit(ranked_token(1, TWICE));
-    harness.settle(200);
-
-    let faults = rolled_back(&harness);
-    assert_eq!(faults.len(), 1, "{faults:?}");
-    assert!(faults[0].contains("twice"), "{faults:?}");
-    assert_eq!(harness.tokens(id).len(), 3);
     assert_eq!(harness.failure(), None);
 }
 

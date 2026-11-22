@@ -18,7 +18,8 @@ use registry::{Closed, Record};
 use service::lock;
 use evoserve::probe::Function;
 use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve::schedule::{Batch as Computed, Group, Queue, Work};
+use evoserve::probe::{Batch as Computed, Work};
+use evoserve::schedule::{Group, Queue};
 use evoserve::time::Instant as At;
 
 use super::Scheduler;

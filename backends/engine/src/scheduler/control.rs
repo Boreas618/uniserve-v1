@@ -7,9 +7,10 @@ use crossbeam_channel::Sender;
 use proto::request::{Event, FinishReason, Lend, MigrationCause, RequestId};
 use storage::runtime::{self, Lender, OwnerId};
 use evoserve::kv::{Medium, Path};
-use evoserve::schedule::{BlockId, Victim};
+use evoserve::schedule::BlockId;
 
 use super::Scheduler;
+use super::package::Victim;
 use super::kv::{self, Step};
 use super::request::RequestStatus;
 use super::types::{Output, migratable};

@@ -18,10 +18,12 @@
 //! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
+use std::num::NonZeroU32;
 
+use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
-use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Block, Budget, Group, Queue, Schedule, Shortage, Victim};
+use evoserve::request::Request;
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 use evoserve::time::Instant;
 
 /// Priority, then least service, then arrival.
@@ -36,16 +38,32 @@ fn order(request: &Request) -> (i32, u32, Instant) {
     )
 }
 
-impl Schedule for Priority {
-    fn pick(&mut self, queue: &Queue, budget: &Budget) -> Vec<Batch> {
-        let options = queue.options();
-        let chunk = options.chunked_prefill_size.max(1);
-        let mut batches: Vec<Batch> = queue.groups().iter().map(Batch::new).collect();
+/// The index among the lent `groups` of the group that holds `request`; `None` for a waiting
+/// request or one whose group is not lent.
+fn holding(groups: &[Group], request: &Request) -> Option<usize> {
+    let group = request.group()?;
+    groups.iter().position(|candidate| candidate.id() == group)
+}
 
+impl Schedule for Priority {
+    fn pick<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        groups: Candidates<'s, Group>,
+        budget: Budget,
+    ) -> Vec<Batch<'s>> {
+        let options = schedule::options();
+        let chunk = NonZeroU32::new(options.chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
+        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
+            groups.split().into_iter().unzip();
+        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
+
+        // What the step may still compute: tokens, and requests.
         let mut tokens = budget.tokens;
-        let mut requests = budget.requests;
-        let mut free: Vec<u32> = queue.groups().iter().map(Group::free).collect();
-        let running_count = u32::try_from(queue.running().count()).unwrap_or(u32::MAX);
+        let mut requests_left = budget.requests;
+        let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
+        let running = requests.iter().filter(|request| request.group().is_some());
+        let running_count = u32::try_from(running.count()).unwrap_or(u32::MAX);
         // Never spend step request budget admitting waiting requests when the deployment is
         // already at `max_running_requests`; otherwise a waiting request of equal or higher
         // priority could consume the sole budget slot while the scheduler cannot admit it,
@@ -57,73 +75,88 @@ impl Schedule for Priority {
         };
         let mut admitting = true;
 
-        let mut ordered: Vec<&Request> = queue
-            .running()
-            .chain(queue.waiting())
-            .filter(|request| request.pending() > 0)
+        // Running and waiting requests with tokens pending, in the one order.
+        let mut ordered: Vec<(Pick<'s, Request>, Request, NonZeroU32)> = requests
+            .split()
+            .into_iter()
+            .filter_map(|(pick, request)| {
+                let pending = NonZeroU32::new(request.pending())?;
+                Some((pick, request, pending))
+            })
             .collect();
-        ordered.sort_by_cached_key(|request| order(request));
+        ordered.sort_by_cached_key(|(_, request, _)| order(request));
 
-        for request in ordered {
-            if tokens == 0 || requests == 0 {
+        for (pick, request, pending) in ordered {
+            let Some(room) = NonZeroU32::new(tokens).filter(|_| requests_left > 0) else {
                 break;
-            }
-            let take = request.pending().min(chunk).min(tokens);
+            };
+            let take = pending.min(chunk).min(room);
 
             match request.group() {
-                Some(group) if group < batches.len() => {
-                    batches[group].push(request, take);
-                    free[group] = free[group].saturating_sub(take);
+                Some(_) => {
+                    let Some(index) = holding(&groups, &request) else {
+                        continue;
+                    };
+                    batches[index].push(pick, take);
+                    free[index] = free[index].saturating_sub(take.get());
                 }
-                Some(_) => continue,
                 None if !admitting || admission_slots == 0 => continue,
                 None => {
-                    let Some(group) =
-                        (0..free.len()).max_by_key(|&group| (free[group], Reverse(group)))
+                    let Some(index) =
+                        (0..free.len()).max_by_key(|&index| (free[index], Reverse(index)))
                     else {
                         continue;
                     };
-                    if request.pending() > free[group] {
+                    if pending.get() > free[index] {
                         admitting = false;
                         continue;
                     }
 
-                    batches[group].push(request, take);
-                    free[group] -= request.pending();
+                    batches[index].push(pick, take);
+                    free[index] -= pending.get();
                     admission_slots -= 1;
                 }
             }
 
-            tokens -= take;
-            requests -= 1;
+            tokens -= take.get();
+            requests_left -= 1;
         }
 
         batches
     }
 
-    fn preempt(&mut self, queue: &Queue, shortage: &Shortage) -> Vec<Victim> {
-        let mut blocks: Vec<&Block> = shortage
-            .blocks()
-            .iter()
-            .filter(|block| block.holders() == 0)
+    fn preempt<'s>(
+        &mut self,
+        requests: Candidates<'s, Request>,
+        blocks: Candidates<'s, Block>,
+        shortage: Shortage,
+    ) -> Vec<Victim<'s>> {
+        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks
+            .split()
+            .into_iter()
+            .filter(|(_, block)| block.holders() == 0)
             .collect();
-        blocks.sort_by_key(|block| block.used_at());
+        blocks.sort_by_key(|(_, block)| block.used_at());
 
-        let mut requests: Vec<&Request> = queue
-            .groups()
-            .get(shortage.group())
-            .map(|group| group.running().collect())
-            .unwrap_or_default();
-        requests.sort_by_cached_key(|request| Reverse(order(request)));
+        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
+            .split()
+            .into_iter()
+            .filter(|(_, request)| request.group() == Some(shortage.group()))
+            .collect();
+        requests.sort_by_cached_key(|(_, request)| Reverse(order(request)));
 
         blocks
             .into_iter()
-            .map(Victim::from)
-            .chain(requests.into_iter().map(Victim::from))
+            .map(|(block, _)| Victim::Block(block))
+            .chain(
+                requests
+                    .into_iter()
+                    .map(|(request, _)| Victim::Request(request)),
+            )
             .collect()
     }
 
-    fn reject(&mut self, _queue: &Queue) -> Vec<RequestId> {
+    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
         Vec::new()
     }
 }
@@ -136,7 +169,7 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use evoserve::schedule::BlockId;
-    use evoserve_testing::{Base, Record, budget, victims, work};
+    use evoserve_testing::{Base, Record, budget};
 
     use super::*;
 
@@ -166,12 +199,10 @@ mod tests {
         base.record(1, decoding(1, 0, 10));
         base.record(2, decoding(2, 0, 4));
         base.record(3, waiting(3, -5, 30));
-        let queue = base.queue(&[4096]);
-
-        let batches = base.run(|| Priority.pick(&queue, &budget(8192, 2)));
+        let work = base.pick(&mut Priority, &[4096], budget(8192, 2));
 
         // Two requests a step: the urgent prompt, then the decode that has generated less.
-        assert_eq!(work(&batches), [(0, 3, 30), (0, 2, 1)]);
+        assert_eq!(work, [(0, 3, 30), (0, 2, 1)]);
     }
 
     #[test]
@@ -180,11 +211,9 @@ mod tests {
         base.record(1, decoding(1, 0, 7));
         base.record(2, decoding(2, 0, 3));
         base.record(3, decoding(3, 0, 5));
-        let queue = base.queue(&[4096]);
+        let work = base.pick(&mut Priority, &[4096], budget(8192, 1));
 
-        let batches = base.run(|| Priority.pick(&queue, &budget(8192, 1)));
-
-        assert_eq!(work(&batches), [(0, 2, 1)]);
+        assert_eq!(work, [(0, 2, 1)]);
     }
 
     #[test]
@@ -194,11 +223,9 @@ mod tests {
         base.record(1, waiting(1, 3, 400));
         base.record(2, waiting(2, 1, 400));
         base.record(3, waiting(3, 2, 400));
-        let queue = base.queue(&[8192]);
+        let work = base.pick(&mut Priority, &[8192], budget(600, 256));
 
-        let batches = base.run(|| Priority.pick(&queue, &budget(600, 256)));
-
-        assert_eq!(work(&batches), [(0, 2, 400), (0, 3, 200)]);
+        assert_eq!(work, [(0, 2, 400), (0, 3, 200)]);
     }
 
     #[test]
@@ -207,11 +234,9 @@ mod tests {
         base.record(1, waiting(1, 0, 500));
         base.record(2, waiting(2, 1, 50));
         base.record(3, decoding(3, 2, 9));
-        let queue = base.queue(&[300]);
+        let work = base.pick(&mut Priority, &[300], budget(8192, 256));
 
-        let batches = base.run(|| Priority.pick(&queue, &budget(8192, 256)));
-
-        assert_eq!(work(&batches), [(0, 3, 1)]);
+        assert_eq!(work, [(0, 3, 1)]);
     }
 
     #[test]
@@ -220,22 +245,14 @@ mod tests {
         base.record(1, decoding(1, 0, 3));
         base.record(2, decoding(2, 4, 1));
         base.record(3, decoding(3, 0, 8));
-        let queue = base.queue(&[0]);
-        let shortage = Shortage::new(
-            0,
-            16,
-            vec![
-                Block::new(BlockId(1), 1, Instant::from_nanos(1), 16),
-                Block::new(BlockId(2), 0, Instant::from_nanos(2), 16),
-            ],
-        );
+        let blocks = vec![
+            Block::new(BlockId(1), 1, Instant::from_nanos(1), 16),
+            Block::new(BlockId(2), 0, Instant::from_nanos(2), 16),
+        ];
 
-        let given = base.run(|| Priority.preempt(&queue, &shortage));
+        let given = base.preempt(&mut Priority, Shortage::new(0, 16), blocks);
 
-        assert_eq!(
-            victims(&given),
-            ["block 2", "request 2", "request 3", "request 1"]
-        );
+        assert_eq!(given, ["block 2", "request 2", "request 3", "request 1"]);
     }
 
     #[test]
@@ -247,10 +264,8 @@ mod tests {
         base.record(3, waiting(3, 1, 12));
         base.record(4, waiting(4, 2, 12));
         base.record(5, waiting(5, 0, 12));
-        let queue = base.queue(&[4096]);
+        let work = base.pick(&mut Priority, &[4096], budget(8192, 1));
 
-        let batches = base.run(|| Priority.pick(&queue, &budget(8192, 1)));
-
-        assert_eq!(work(&batches), [(0, 1, 1)]);
+        assert_eq!(work, [(0, 1, 1)]);
     }
 }

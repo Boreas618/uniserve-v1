@@ -9,9 +9,9 @@
 #![cfg(test)]
 
 use registry::{Budget, Closed, Kind, Record, Runtime, Sample, Unread, close_probe};
-use evoserve::probe::{Function, Probe};
+use evoserve::probe::{Batch, Function, Probe, Work};
 use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{Batch, Group, Queue, Work};
+use evoserve::schedule::{Group, Queue};
 use evoserve::time::Instant;
 
 const MS: u64 = 1_000_000;

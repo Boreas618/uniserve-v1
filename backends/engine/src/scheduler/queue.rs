@@ -8,11 +8,12 @@ use std::time::Instant;
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Cause, Completion, GroupId, Medium, OwnerId};
-use evoserve::schedule::{BlockId, Victim};
+use evoserve::schedule::BlockId;
 
 use crate::batch::Batch;
 
 use super::kv::{self, Kv, Step};
+use super::package::Victim;
 use super::types::{Error, overlap, owner_of, stamps_of, storage_error};
 use super::{LENGTH_WORD, Request, RequestStatus, Scheduler, WorkerGroup};
 
