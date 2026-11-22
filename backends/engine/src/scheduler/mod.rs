@@ -84,6 +84,7 @@ pub(crate) use group::WorkerGroup;
 use group::resolved;
 use kv::Kv;
 pub use package::Fault;
+pub(crate) use package::ISOLATION_KEY;
 use package::Schedule;
 pub(crate) use request::{Blocks, Request, RequestStatus};
 use schedule::Deferred;
