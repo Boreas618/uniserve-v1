@@ -2,67 +2,25 @@
 //! runner copies into its input tensors (SD §2.3, §3.4 "What the three row functions write", §7.2
 //! "Sampling address"), restated on the batches `schedule` hands to the executor.
 //!
-//! A row's commit cells follow the commit table's meaning (`evoserve::sampling::commit`): its slot; its
-//! mode (a prefill that samples states its lengths explicitly, a decode advances them by one, a
-//! verification by the span it accepts, any other row leaves them as they are); the task it
-//! sampled, numbered over the batch's sampling rows; the cache length a prefill or refill states;
-//! the logical and sampling positions an explicit or verification row installs; a
-//! verification's visible base; whether the row's tokens count for its penalties. A request's
-//! sampling position counts its draws: one for the prompt's token and one per decode, none for a
-//! verification (SD §7.2 "Sampling address").
+//! A batch states one row per request, on the request's slot (the row contract between the
+//! scheduler and the runner, `engine::batch::Columns`). A prompt chunk's row is staged: it states
+//! its prompt tokens, their rotary and cache positions, the draw position of the token it samples
+//! and, for a chunk that does not end its prompt, the prompt token after it. A row of a progress
+//! step (a decode, a verification) continues from its slot's progress on the device, which
+//! computes its tokens, positions and cache slots; what the host states of it is where it expects
+//! the row to start. A row that samples names its logits row, and states whether the tokens it
+//! commits count toward its penalties. The device commits each row (`evoserve::progress::Commit`):
+//! no batch states how a slot's progress advances.
 
 use std::borrow::Cow;
 
 use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::request_sampling_key;
 use engine::batch::{Batch, NewSlot, Row, StateCopy, StepMode, VisionRows};
-use evoserve::sampling::commit::{COMMIT_FIELDS, column, mode};
 use proto::request::{GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
 
 use crate::harness::{BLOCK, Deployment, Harness, chat_image, prompt, token};
-
-/// The draws a request has made after its prompt's token: its sampling position after it.
-const PROMPT_DRAW: i64 = 1;
-
-/// Cell `field` of call `call` of `batch`'s commit table, which is column-major over its calls.
-fn cell(batch: &Batch, field: usize, call: usize) -> i64 {
-    let calls = batch.requests.len();
-    assert_eq!(batch.columns.commit.len(), COMMIT_FIELDS * calls);
-    batch.columns.commit[field * calls + call]
-}
-
-/// The commit cells of call `call` of `batch`, in the table's field order.
-fn cells(batch: &Batch, call: usize) -> [i64; COMMIT_FIELDS] {
-    std::array::from_fn(|field| cell(batch, field, call))
-}
-
-/// Commit cells: slot, mode, task, cache length, logical, sampling, visible, penalties.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per field of the table"
-)]
-fn commit(
-    slot: u32,
-    mode: i64,
-    task: i64,
-    cache_length: i64,
-    logical: i64,
-    sampling: i64,
-    visible: i64,
-    penalties: bool,
-) -> [i64; COMMIT_FIELDS] {
-    let mut cells = [0; COMMIT_FIELDS];
-    cells[column::SLOT] = i64::from(slot);
-    cells[column::MODE] = mode;
-    cells[column::TASK] = task;
-    cells[column::CACHE_LENGTH] = cache_length;
-    cells[column::LOGICAL] = logical;
-    cells[column::SAMPLING] = sampling;
-    cells[column::VISIBLE] = visible;
-    cells[column::PENALTIES] = i64::from(penalties);
-    cells
-}
 
 /// The slot rows the buffer pool gave the session's owners, in the order it gave them.
 fn attached(harness: &Harness) -> Vec<u32> {
@@ -105,7 +63,7 @@ const GREEDY: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
 /// in its own stream, and each starting its request's sampling state on its slot (SD §2.3,
 /// §3.4 `push_token_rows`, `seal`; §7.2 "Sampling address").
 #[test]
-fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_commit() {
+fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_penalties() {
     let mut harness = Deployment::tokens().build();
     let plain = harness.submit(token(1, 6, 2));
     let tuned = harness.submit(tuned(2, 10, 2));
@@ -157,16 +115,10 @@ fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_commit() {
     );
     assert_ne!(columns.draws[0].key, columns.draws[1].key);
 
-    // A prefill that samples states its cache length, its logical position after the prompt and
-    // its sampling position after the prompt's draw.
-    assert_eq!(
-        cells(&batch, 0),
-        commit(slots[0], mode::EXPLICIT, 0, 6, 6, PROMPT_DRAW, 0, false)
-    );
-    assert_eq!(
-        cells(&batch, 1),
-        commit(slots[1], mode::EXPLICIT, 1, 10, 10, PROMPT_DRAW, 0, true)
-    );
+    // Both chunks end their prompts: each samples its last token, the token after it is the
+    // one it chooses, and only the tuned request's committed tokens count toward its penalties.
+    assert!(columns.following.is_empty());
+    assert_eq!(columns.penalties, [false, true]);
 
     // Both rows start their requests on their slots, with nothing generated before them.
     let mut new_slots: Vec<NewSlot> = slots
@@ -197,7 +149,7 @@ fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_commit() {
 /// lengths by one; its request's slot has seen it, so it starts nothing (SD §3.4
 /// `push_token_rows`).
 #[test]
-fn a_decode_row_reads_its_last_token_and_advances_its_slot_by_one() {
+fn a_decode_row_continues_its_slot_one_token_on() {
     let mut harness = Deployment::tokens().build();
     let plain = harness.submit(token(1, 6, 3));
     let tuned = harness.submit(tuned(2, 10, 3));
@@ -237,14 +189,7 @@ fn a_decode_row_reads_its_last_token_and_advances_its_slot_by_one() {
     assert_eq!(columns.draws[1].key, prefill.columns.draws[1].key);
     assert_eq!(columns.draws[0].position, 7);
     assert_eq!(columns.draws[1].position, 11);
-    assert_eq!(
-        cells(&batch, 0),
-        commit(slots[0], mode::DECODE, 0, 0, 0, 0, 0, false)
-    );
-    assert_eq!(
-        cells(&batch, 1),
-        commit(slots[1], mode::DECODE, 1, 0, 0, 0, 0, true)
-    );
+    assert_eq!(columns.penalties, [false, true]);
     assert!(batch.new_slots.is_empty());
     assert_eq!(batch.shape.mode, StepMode::DECODE_SAMPLED);
 }
@@ -298,12 +243,12 @@ fn a_decode_behind_a_call_in_flight_reads_the_token_its_slot_sampled_last() {
     assert_eq!(harness.tokens(id).len(), 12);
 }
 
-/// A verification is one row of its request's committed token and the drafts it carries, at
-/// consecutive positions, which asks the drafter for the deployment's proposals and states the
-/// base its accepted span advances from (SD §3.4 "Speculation rows", `push_token_rows`; §7.2
-/// "Sampling address": a verification draws nothing).
+/// A verification is one row of its request's committed token and the tokens proposed after it,
+/// at consecutive positions, continued from its slot's progress on the device: the host holds
+/// none of the proposals, which the step before proposed on the device, and the row is a
+/// progress step's of as many tokens (SD §3.4 "Speculation rows", `push_token_rows`).
 #[test]
-fn a_verification_row_carries_its_token_and_drafts_and_asks_for_proposals() {
+fn a_verification_row_continues_its_slot_with_the_proposals_on_the_device() {
     let mut harness = Deployment::tokens().speculative(2).build();
     let id = harness.submit(token(1, 6, 12));
     harness.settle(200);
@@ -327,22 +272,17 @@ fn a_verification_row_carries_its_token_and_drafts_and_asks_for_proposals() {
         }]
     );
 
-    // Its first token is the request's token at `start`; its drafts are the drafter's
-    // proposals, which the harness's drafter numbers from 900.
+    // Its first token is the request's token at `start`; its proposals are the device's alone.
     let tokens: Vec<u32> = prompt(1, 6).into_iter().chain(harness.tokens(id)).collect();
-    assert_eq!(columns.input_ids, [tokens[start as usize] as i32, 900, 901]);
+    assert_eq!(columns.input_ids, [tokens[start as usize] as i32, -1, -1]);
     assert_eq!(rows.positions, [start, start + 1, start + 2]);
     assert_eq!(rows.cache_positions, [start, start + 1, start + 2]);
     assert_eq!(rows.seq_lens, [start + 3]);
     assert_eq!(rows.query_offsets, [0, 3]);
     assert_eq!(rows.logits_rows, [0]);
     assert_eq!(columns.draws[0].position, (start + 3) as u64);
-    let start = i64::from(start);
-    assert_eq!(
-        cells(batch, 0),
-        commit(slot, mode::VERIFY, 0, 0, start, PROMPT_DRAW, start, false)
-    );
-    assert_eq!(batch.shape.mode, StepMode::VERIFY_GREEDY);
+    assert!(columns.penalties.is_empty());
+    assert_eq!(batch.shape.mode, StepMode::DECODE_GREEDY);
     assert_eq!(batch.shape.tokens, 3);
 }
 

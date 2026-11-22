@@ -62,8 +62,8 @@ pub struct TokenBatch {
     pub query_offsets: Tensor,
     /// `[rows]` U32: the queries each row holds in this step, the first tokens of its span, at
     /// the positions `seq_lens[r] − queries[r] .. seq_lens[r]`; zero for a row of no tokens. A
-    /// verification's row holds its committed token and the drafts it carries, however many
-    /// fewer than the span those are.
+    /// row laid out at a stride holds its next token and the tokens proposed after it, however
+    /// many fewer than the span those are.
     pub queries: Tensor,
     /// `[rows]` U32 hidden rows whose logits are produced.
     pub logits_rows: Tensor,
@@ -99,11 +99,10 @@ pub struct TokenBatch {
     /// not state: nothing is kept, checkpointed or committed for it.
     pub token_history: Option<Tensor>,
     /// `[state rows + 1]` U32: the packed offsets of each **state row**'s tokens, for a batch of
-    /// a model that declares an overwritten context, whose kernels
-    /// advance one request's state over its consecutive tokens in order. The state rows are the
-    /// batch's rows except in a verification, whose tokens attend as one row each (a decode's
-    /// shape) while one state row covers them all. The five state columns are present together,
-    /// and absent for a batch of a model that declares no overwritten context.
+    /// a model that declares an overwritten context, whose kernels advance one request's state
+    /// over its consecutive tokens in order. The state rows are the batch's rows. The five state
+    /// columns are present together, and absent for a batch of a model that declares no
+    /// overwritten context.
     pub state_offsets: Option<Tensor>,
     /// `[state rows]` U32: the tokens each state row has seen, its new ones included.
     pub state_lens: Option<Tensor>,
@@ -117,9 +116,9 @@ pub struct TokenBatch {
     pub checkpoints: Option<Tensor>,
     /// `[state rows]` U32: the block each row's checkpoint is written into.
     pub checkpoint_blocks: Option<Tensor>,
-    /// `[state tokens]` U32: in a verification, the block that receives the state after each
-    /// token, from which the base takes the state after the last token it accepts; absent in
-    /// every other batch.
+    /// `[state tokens]` U32: in a batch laid out at a stride above one, the block that receives
+    /// the state after each token, from which the base takes the state after the last token
+    /// that stands ([`NO_SLOT`] where none is kept); absent in every other batch.
     pub token_blocks: Option<Tensor>,
     /// `[tokens]` I32: each token's parent among its row's tokens (`-1` for a root token),
     /// produced by `prepare_inputs` and lent to `Model::forward` as `Batch::parents`.
@@ -127,12 +126,15 @@ pub struct TokenBatch {
     /// `[2, tokens]` F32: per-token sampling and acceptance Philox draws, produced by
     /// `prepare_inputs` and lent to `Model::forward` as `Batch::draws`.
     pub draws: Option<Tensor>,
-    /// `[rows]` U32: the input after each row's tokens where its request already holds it, the
-    /// prompt token after a chunk that does not end its prompt, [`NO_SLOT`] where the token the
-    /// step chooses comes next; lent to `Model::forward` as `Batch::next`.
-    pub next_ids: Option<Tensor>,
-    /// `[drafts]` F32: per-offset conditional acceptance rates (`< 0` for standard token-equality
-    /// acceptance), lent to models through `compute::accept_rates()`.
+    /// `[tokens]` U32: the token after each token where the step does not choose it: a staged
+    /// token's next staged one, and after a staged row's last the prompt token after its chunk
+    /// where the request holds it; [`NO_SLOT`] where the step chooses it (a row continued from
+    /// the device, a prompt's last token). Produced by `prepare_inputs` and lent to
+    /// `Model::forward` as `Batch::following`.
+    pub following: Option<Tensor>,
+    /// `[stride − 1]` F32: the conditional acceptance rate of a proposed token at each depth of
+    /// a batch laid out at a stride above one (`< 0` for standard token-equality acceptance),
+    /// lent to models through `compute::accept_rates()`.
     pub accept_rates: Option<Tensor>,
 }
 
@@ -176,9 +178,9 @@ impl TokenBatch {
         self.num_tokens as usize
     }
 
-    /// The tokens of every row's span in a batch laid out at one stride: a decode's one token a
-    /// row, a verification's committed token and drafts, row `r`'s span beginning at token `r ·
-    /// span`; zero for a prefill, whose rows' spans are packed by `query_offsets`. A kernel
+    /// The tokens of every row's span in a batch laid out at one stride: a row's next token and
+    /// the tokens proposed after it, row `r`'s span beginning at token `r · span`; zero for a
+    /// prefill, whose rows' spans are packed by `query_offsets`. A kernel
     /// chooses its programs from it, and each row then computes its own `queries` on the device.
     pub fn span(&self) -> usize {
         match self.decode {
@@ -258,7 +260,7 @@ impl TokenBatch {
         }
 
         // A row names one hidden row for its logits, and a step of one stride may name one for
-        // every token of its spans (a verification samples each of its tokens).
+        // every token of its spans, each choosing the token after it.
         let logits = rows * self.span().max(1);
         if self.logits_rows.elem_count() > logits || self.logits_rows.dtype() != DType::U32 {
             return Err(Error::shape(
@@ -281,15 +283,15 @@ impl TokenBatch {
             ));
         }
 
-        if let Some(next) = &self.next_ids
-            && (next.elem_count() != rows || next.dtype() != DType::U32)
+        if let Some(following) = &self.following
+            && (following.elem_count() != tokens || following.dtype() != DType::U32)
         {
             return Err(Error::shape(
                 OWNER,
                 format!(
-                    "next_ids is {} {} elements, {rows} u32 expected",
-                    next.elem_count(),
-                    ops::abi::name(next.dtype())
+                    "following is {} {} elements, {tokens} u32 expected",
+                    following.elem_count(),
+                    ops::abi::name(following.dtype())
                 ),
             ));
         }
@@ -440,7 +442,7 @@ impl TokenBatch {
             checkpoint_blocks: by_row(&self.checkpoint_blocks)?,
             token_blocks: by_token(&self.token_blocks)?,
             parents: by_token(&self.parents)?,
-            next_ids: by_row(&self.next_ids)?,
+            following: by_token(&self.following)?,
             // `[2, tokens]`: each draw's row, its part's tokens laid out whole.
             draws: self
                 .draws
@@ -719,7 +721,7 @@ mod tests {
             token_blocks: None,
             parents: None,
             draws: None,
-            next_ids: None,
+            following: None,
             accept_rates: None,
         }
     }
@@ -767,14 +769,14 @@ mod tests {
         assert!(queries.check().is_err());
 
         // A decode's tokens are whole spans of its rows: four rows of three tokens are, five
-        // tokens are not; a verification of four rows of span three names each token's logits.
-        let mut verification = batch(4);
-        verification.num_tokens = 12;
-        verification.positions = column(DType::I32, 12);
-        verification.slot_mapping = column(DType::U32, 12);
-        verification.logits_rows = column(DType::U32, 12);
-        verification.check().expect("four rows of three tokens");
-        assert_eq!(verification.span(), 3);
+        // tokens are not; a step of four rows of span three names each token's logits.
+        let mut strided = batch(4);
+        strided.num_tokens = 12;
+        strided.positions = column(DType::I32, 12);
+        strided.slot_mapping = column(DType::U32, 12);
+        strided.logits_rows = column(DType::U32, 12);
+        strided.check().expect("four rows of three tokens");
+        assert_eq!(strided.span(), 3);
         let mut ragged = batch(4);
         ragged.num_tokens = 5;
         ragged.positions = column(DType::I32, 5);

@@ -433,8 +433,8 @@ impl Graphs {
     }
 
     /// Graphs of another shape of the runner, in these graphs' place (`Runner::reshape`): a
-    /// kernel generation that captures the runner's graphs for other buckets, candidates or
-    /// drafts lays its input tensors and its allocations out otherwise. Their forwards issue on
+    /// kernel generation that captures the runner's graphs for other buckets or candidates lays
+    /// its input tensors and its allocations out otherwise. Their forwards issue on
     /// the same stream, through the same groups, expert exchange and expert load, under
     /// `kernels`, the generation's; `inputs` is the bytes of the shape's input tensors, which lie
     /// at the start of `region`, the allocator's region following them, and `values` and the
@@ -616,7 +616,7 @@ impl Graphs {
         state.align_step = Some(step);
     }
 
-    /// Brackets a multi-graph step (such as a target forward followed by its speculative drafter)
+    /// Brackets a multi-graph step (such as a forward followed by another graph on its stream)
     /// under a single `[STEP_BEGIN, STEP_END]` marker pair so range markers captured inside every
     /// graph of the step are attributed to the step and published into `probe_seconds`.
     ///
@@ -1193,7 +1193,7 @@ impl Graphs {
     }
 
     /// Replays `bucket` directly over the input block already copied to the device by an
-    /// immediately preceding replay on the same stream (such as a drafter behind its target).
+    /// immediately preceding replay on the same stream (such as one graph behind another).
     ///
     /// When the graph has no host-computed input copies, skips both host staging and HtoD
     /// transfers entirely. When it does have input copies, computes and copies only those values.
@@ -1326,7 +1326,10 @@ impl Graphs {
         if let Some(buf) = &pinned {
             // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
             // synchronizes below and the buffer pointer is cleared.
-            unsafe { cuda.launching.set_input_buffer(buf.as_ptr(), buf.len() as u64) };
+            unsafe {
+                cuda.launching
+                    .set_input_buffer(buf.as_ptr(), buf.len() as u64)
+            };
         }
         cuda.launching.reset();
         let out = {
@@ -1808,11 +1811,7 @@ impl Graphs {
                 .ok_or(Error::State("the graphs were given no shadow region"))?;
             (Arc::clone(&state.serving), Arc::clone(next), comparison)
         };
-        ops::comparison::lock(&comparison).begin(
-            changed.to_vec(),
-            Arc::clone(&serving),
-            judge,
-        );
+        ops::comparison::lock(&comparison).begin(changed.to_vec(), Arc::clone(&serving), judge);
 
         self.with_buffer(|buffer| {
             buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])

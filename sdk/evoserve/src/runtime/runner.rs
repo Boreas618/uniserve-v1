@@ -75,8 +75,8 @@ impl Interface for dyn Runner {
                 output(&runner.warm_up(&prepared)?)
             }
 
-            // run(forward, batch, [ids, parents, positions, offsets, logits, next, draws,
-            // sampling], requests): the step's function and tokens, and the batch's inputs lent
+            // run(forward, batch, [ids, parents, positions, offsets, logits, draws, sampling,
+            // following], requests): the step's function and tokens, and the batch's inputs lent
             // for the call.
             2 => {
                 type Lent = (Forward, u32, [u32; 8], Vec<Request>);
@@ -87,28 +87,26 @@ impl Interface for dyn Runner {
                     positions,
                     offsets,
                     logits,
-                    next,
                     draws,
                     sampling,
+                    following,
                 ] = inputs.map(Tensor::from_handle);
 
-                runner.run(
-                    &mut Batch {
-                        ids: &ids,
-                        parents: &parents,
-                        positions: &positions,
-                        offsets: &offsets,
-                        logits: &logits,
-                        next: &next,
-                        draws: &draws,
-                        sampling: &sampling,
-                        requests: &requests,
-                        contexts: &mut (),
-                        function: forward.function(),
-                        tokens: forward.positions(),
-                        id,
-                    },
-                )?;
+                runner.run(&mut Batch {
+                    ids: &ids,
+                    parents: &parents,
+                    positions: &positions,
+                    offsets: &offsets,
+                    logits: &logits,
+                    draws: &draws,
+                    sampling: &sampling,
+                    following: &following,
+                    requests: &requests,
+                    contexts: &mut (),
+                    function: forward.function(),
+                    tokens: forward.positions(),
+                    id,
+                })?;
                 output(&())
             }
 

@@ -340,10 +340,7 @@ impl Deployment {
             Some(class) => fake.with_checkpoints(class, BLOCK),
             None => fake,
         };
-        let rule = Arc::new(Mutex::new(Rule {
-            proposals: self.drafts,
-            ..Rule::default()
-        }));
+        let rule = Arc::new(Mutex::new(Rule::default()));
         let responding = Arc::clone(&rule);
         let fake = fake.with_output(Arc::new(move |batch: &Batch| respond(&responding, batch)));
 
@@ -591,7 +588,7 @@ impl Deployment {
             let tokens = self.rows * (1 + self.drafts);
             buckets.push(Shape::step(
                 "verify",
-                StepMode::VERIFY_SAMPLED,
+                StepMode::DECODE_SAMPLED,
                 self.rows,
                 tokens,
             ));
@@ -767,13 +764,11 @@ struct Rule {
     text: HashMap<RequestId, VecDeque<u32>>,
     /// Per request, the failure every later call of it returns.
     failing: HashMap<RequestId, (ErrorCode, Option<String>)>,
-    /// The drafts the drafter proposes with every token a call samples.
-    proposals: u32,
 }
 
-/// A batch's output: the fake's rule, with each call of a failing request failed, a
-/// verification's drafts accepted, a scripted token in place of the one the call samples, and the
-/// drafter's proposals beside every sampled token.
+/// A batch's output: the fake's rule, with each call of a failing request failed, the tokens a
+/// verification's row holds past its first accepted where the host staged them, and a scripted
+/// token in place of the one the call samples.
 fn respond(rule: &Mutex<Rule>, batch: &Batch) -> Result<BatchOutput, engine::Error> {
     let mut output = output_of(batch, None);
     let mut rule = lock(rule);
@@ -791,7 +786,6 @@ fn respond(rule: &Mutex<Rule>, batch: &Batch) -> Result<BatchOutput, engine::Err
                 tokens: Vec::new(),
                 token_logprobs: Vec::new(),
                 prompt_logprobs: Vec::new(),
-                draft_token_ids: Vec::new(),
                 ..call.clone()
             };
             continue;
@@ -813,7 +807,6 @@ fn respond(rule: &Mutex<Rule>, batch: &Batch) -> Result<BatchOutput, engine::Err
         tokens.push(sampled);
         call.token_logprobs = tokens.iter().map(|token| scored(*token)).collect();
         call.tokens = tokens;
-        call.draft_token_ids = (0..rule.proposals).map(|draft| 900 + draft).collect();
     }
     Ok(output)
 }

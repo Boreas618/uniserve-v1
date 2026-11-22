@@ -8,10 +8,9 @@
 //! | --- | --- | --- |
 //! | `counts` | I32 `[slots, vocabulary]` | how often the slot's request has seen each token |
 //! | `bias` | F32 `[slots, vocabulary]` | the request's logit bias, `-inf` outside its allowed set |
-//! | `future` | U32 `[slots + 1, width]` | the tokens the slot's next step holds: column 0 the token it continues from, the others the drafter's proposals after it |
+//! | `future` | U32 `[slots + 1, width]` | the tokens the slot's next step holds: column 0 the token it continues from, the others the tokens a function proposed after it |
 //! | `parents` | I32 `[slots + 1, width]` | each future token's parent among the slot's future tokens, −1 for column 0 |
-//! | `predicates` | U8 `[slots]` | whether the slot's request continues |
-//! | `logical`, `sampling`, `verified` | I32 `[slots + 1]` | the slot's logical and sampling positions and its verified cache length |
+//! | `logical`, `sampling`, `lengths` | I32 `[slots + 1]` | the rotary and draw positions of the slot's first future token, and the slot's length: the cache positions it committed |
 //! | `bans` | U32 `[rows, ceil(vocabulary / 32)]` | the ban masks of the step being issued |
 //! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`evoserve::base::token_history`) |
 //!
@@ -20,8 +19,8 @@
 //!
 //! The tables a forward gathers by a row's slot hold one row more than the request slots: the
 //! **padding row**, which a row without a slot gathers. It stays as the state starts it (zero),
-//! because a commit is given the tables' request rows alone
-//! ([`Slots::committed`]) and a forward's writes skip a row on no slot.
+//! because the commit (`evoserve::progress::Commit`) and a forward's writes skip a row on no
+//! slot.
 //!
 //! ## Writes
 //!
@@ -64,7 +63,7 @@ use super::columns::slot_row;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 
-/// A future column that holds no proposal (`evoserve::progress`): no step verifies it, and
+/// A future column that holds no proposal (`evoserve::progress`): no step computes it, and
 /// `prepare_inputs` embeds id 0 for it.
 pub(crate) const NO_PROPOSAL: u32 = u32::MAX;
 
@@ -82,10 +81,9 @@ enum Table {
     Bias,
     Future,
     Parents,
-    Predicates,
     Logical,
     Sampling,
-    Verified,
+    Lengths,
     Bans,
     Context,
 }
@@ -106,8 +104,7 @@ impl Table {
             Self::Bias => ((slots, vocabulary).into(), DType::F32),
             Self::Future => ((slots + 1, width).into(), DType::U32),
             Self::Parents => ((slots + 1, width).into(), DType::I32),
-            Self::Predicates => (slots.into(), DType::U8),
-            Self::Logical | Self::Sampling | Self::Verified => ((slots + 1).into(), DType::I32),
+            Self::Logical | Self::Sampling | Self::Lengths => ((slots + 1).into(), DType::I32),
             Self::Bans => {
                 let words = ban_words(vocabulary as u32) as usize;
                 ((rows, words).into(), DType::U32)
@@ -127,10 +124,9 @@ struct Held {
     bias: Tensor,
     future: Tensor,
     parents: Tensor,
-    predicates: Tensor,
     logical: Tensor,
     sampling: Tensor,
-    verified: Tensor,
+    lengths: Tensor,
     bans: Tensor,
 }
 
@@ -142,7 +138,8 @@ pub(crate) struct Slots {
     vocabulary: u32,
     /// The rows of the largest bucket: the masks `bans` holds.
     rows: u32,
-    /// The next input tokens a slot holds: one, and one per draft of a runner that speculates.
+    /// The tokens a slot's next step holds: its next token, and the tokens a function may
+    /// propose after it.
     width: u32,
     /// Each table every runner holds.
     tables: Held,
@@ -419,10 +416,9 @@ impl Slots {
             bias: table(Table::Bias)?,
             future: table(Table::Future)?,
             parents: table(Table::Parents)?,
-            predicates: table(Table::Predicates)?,
             logical: table(Table::Logical)?,
             sampling: table(Table::Sampling)?,
-            verified: table(Table::Verified)?,
+            lengths: table(Table::Lengths)?,
             bans: table(Table::Bans)?,
         };
         let context = context
@@ -462,11 +458,6 @@ impl Slots {
         &self.tables.parents
     }
 
-    /// The continuation predicates, `[slots]` U8.
-    pub(crate) const fn predicates(&self) -> &Tensor {
-        &self.tables.predicates
-    }
-
     /// The logical positions, `[slots + 1]` I32, the padding row included.
     pub(crate) const fn logical(&self) -> &Tensor {
         &self.tables.logical
@@ -477,10 +468,10 @@ impl Slots {
         &self.tables.sampling
     }
 
-    /// The verified lengths, `[slots + 1]` I32, the padding row included: the cache position
+    /// The lengths, `[slots + 1]` I32, the padding row included: the cache position
     /// each slot's first future token takes.
-    pub(crate) const fn verified(&self) -> &Tensor {
-        &self.tables.verified
+    pub(crate) const fn lengths(&self) -> &Tensor {
+        &self.tables.lengths
     }
 
     /// The ban masks, `[rows, ceil(vocabulary / 32)]` U32.
@@ -493,26 +484,6 @@ impl Slots {
     /// `None` for a runner whose model reads no token ids.
     pub(crate) fn context(&self) -> Option<&Tensor> {
         self.context.as_ref().map(|(table, _)| table)
-    }
-
-    /// The state a commit advances, as `Sampler::commit_` takes it: `[future, predicates,
-    /// logical, sampling, verified]` over the request slots alone, so no commit writes the
-    /// padding row.
-    ///
-    /// # Errors
-    ///
-    /// What the tensor library refuses of a view.
-    pub(crate) fn committed(&self) -> Result<[Tensor; 5]> {
-        let slots = self.slots as usize;
-        let requests = |table: &Tensor| table.narrow(0, 0, slots);
-
-        Ok([
-            requests(&self.tables.future)?,
-            self.tables.predicates.clone(),
-            requests(&self.tables.logical)?,
-            requests(&self.tables.sampling)?,
-            requests(&self.tables.verified)?,
-        ])
     }
 
     /// Begins a step's writes into a staging turn no copy in flight reads.
@@ -603,9 +574,8 @@ impl Slots {
     /// - In a decode batch (`decode`), a new slot's request continues from a token another
     ///   engine sampled, so the slot's commit state starts as that engine's commit left it:
     ///   the row's input token as the next input token, the token's position as the logical
-    ///   position, the row's draw position as the sampling position, the keys before the token
-    ///   as the verified length, and the predicate set. A prefill's commit states the slot's
-    ///   state itself.
+    ///   position, the row's draw position as the sampling position, and the token's cache
+    ///   position as the slot's length. A prefill's commit states the slot's state itself.
     ///
     /// # Errors
     ///
@@ -666,8 +636,8 @@ impl Slots {
             }
             // The slot's request has proposed nothing yet: its future row holds the token it
             // continues from (the commit or the decode start below installs it) and no
-            // proposal, so no step verifies the drafts of the slot's earlier request. The
-            // drafter proposes a chain: each future token follows the one before it.
+            // proposal, so no step computes the proposals of the slot's earlier request. Its
+            // future tokens start as a chain: each follows the one before it.
             let row = u64::from(own) * 4 * u64::from(self.width);
             let empty = vec![NO_PROPOSAL; self.width as usize - 1];
             self.write(Table::Future, row + 4, &empty)?;
@@ -702,7 +672,9 @@ impl Slots {
         self.write(Table::Bans, 0, masks)
     }
 
-    /// Starts request slot `slot`'s commit state from its row of the decode batch `columns`.
+    /// Starts request slot `slot`'s progress from its row of the progress batch `columns`: the
+    /// row's first token, the token another engine committed, as its next token, at that
+    /// token's rotary, draw and cache positions. The row's other tokens are the device's.
     fn start_decode(&mut self, slot: u32, columns: &Columns) -> Result<()> {
         let own = u64::from(slot_row(slot, self.slots)?);
         let rows = &columns.rows;
@@ -714,20 +686,22 @@ impl Slots {
                 Error::Invalid(format!("new slot {slot} has no row in its decode batch"))
             })?;
 
-        // A decode row is one token: its query offset is the token's index.
+        // The row's draw address names its last token's choice, `count − 1` past its first's.
         let stated = || -> Option<(u32, i32, i32, i32)> {
             let token = usize::try_from(*rows.query_offsets.get(row)?).ok()?;
+            let end = usize::try_from(*rows.query_offsets.get(row + 1)?).ok()?;
             let id = u32::try_from(*columns.input_ids.get(token)?).ok()?;
-            let sampling = i32::try_from(columns.draws.get(row)?.position).ok()?;
+            let last = u64::try_from(end.checked_sub(token)?.checked_sub(1)?).ok()?;
+            let sampling = columns.draws.get(row)?.position.checked_sub(last)?;
 
             Some((
                 id,
                 *rows.positions.get(token)?,
-                sampling,
-                rows.seq_lens.get(row)?.checked_sub(1)?,
+                i32::try_from(sampling).ok()?,
+                *rows.cache_positions.get(token)?,
             ))
         };
-        let (id, logical, sampling, verified) = stated().ok_or_else(|| {
+        let (id, logical, sampling, length) = stated().ok_or_else(|| {
             Error::Invalid(format!(
                 "row {row} of the decode batch states no input token, position, draw or length \
                  that slot {slot} can start from"
@@ -737,8 +711,7 @@ impl Slots {
         self.write(Table::Future, own * u64::from(self.width) * 4, &[id])?;
         self.write(Table::Logical, own * 4, &[logical])?;
         self.write(Table::Sampling, own * 4, &[sampling])?;
-        self.write(Table::Verified, own * 4, &[verified])?;
-        self.write(Table::Predicates, own, &[1_u8])
+        self.write(Table::Lengths, own * 4, &[length])
     }
 
     /// Copies `values` to byte `offset` of `table`, on the stream, from the step's staging turn.

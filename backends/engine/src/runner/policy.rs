@@ -20,17 +20,15 @@
 //! measures for each (`evoserve::schedule::Budget::buckets`).
 //!
 //! The built-in package `graph-runner` captures every prepared shape and replays the smallest
-//! that holds a step, the drafter's after the step's own when the deployment speculates
-//! (`evoserve::speculative::SpeculativeRunner`); the deployment's module covers it at the same
-//! key. The base checks every value: a capture of a shape it did not prepare, a served shape it
+//! that holds a step; the deployment's module covers it at the same key. The base checks every value: a capture of a shape it did not prepare, a served shape it
 //! did not prepare, a replay of a graph the runner did not capture or one that does not hold the
 //! step, and a `run` that leaves a function of the step neither replayed nor executed are refused
 //! as the package's fault.
 //!
-//! A step's function is the kind of step the base computes the model's `forward` in: `prefill`,
-//! `decode` or `verify`; a speculating deployment's step computes `draft` after it, the
-//! drafter's forward over the same rows and tokens. The shapes of an expert join and of an
-//! expert union's capacity classes follow the step's and are not the runner's.
+//! A step's function is the model's function the base computes `forward` of, a name the model and
+//! the runner package agree on; the base reads only a shape's flags and stride. The shapes of an
+//! expert join and of an expert union's capacity classes follow the step's and are not the
+//! runner's.
 
 use std::sync::{Arc, Mutex};
 
@@ -405,7 +403,7 @@ impl Policy {
             .any(|bucket| !bucket.mode.greedy && !bucket.mode.host);
         let decode_rows: Vec<u32> = base
             .iter()
-            .filter(|bucket| bucket.is_decode() || bucket.is_verify())
+            .filter(|bucket| bucket.is_decode())
             .map(|bucket| bucket.rows)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -417,15 +415,17 @@ impl Policy {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let drafts = base
+        // The tokens a row proposes after its next one: the widest stride's beyond its first.
+        let proposed = base
             .iter()
-            .find(|bucket| bucket.is_verify() && bucket.rows > 0)
-            .map_or(0, |bucket| (bucket.tokens / bucket.rows).saturating_sub(1));
+            .map(|bucket| bucket.stride().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
         let (rows_bound, tokens_bound) = base.bounds();
         let options = RunnerOptions {
             decode_batch_sizes: (!decode_rows.is_empty()).then_some(decode_rows),
             prefill_token_sizes: (!prefill_tokens.is_empty()).then_some(prefill_tokens),
-            drafts,
+            drafts: proposed,
             expert_capacity: capacity,
             expert_beside: beside,
         };
@@ -576,22 +576,25 @@ mod tests {
         registry::tree_builtins().expect("the built-in packages build")
     }
 
-    /// A verification of two rows of eight tokens and a decode of one row.
+    /// A progress step of two rows of four tokens and a decode of one row.
     fn buckets() -> [Bucket; 2] {
-        [Bucket::verify(2, 3, true), Bucket::decode(1, true)]
+        [
+            Bucket::strided("chain", 2, 4, true),
+            Bucket::decode(1, true),
+        ]
     }
 
     #[test]
-    fn the_built_in_runner_replays_a_speculating_step_as_one_verify_graph() {
+    fn the_built_in_runner_replays_a_strided_step_as_one_graph() {
         let buckets = buckets();
         let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
         assert!(buckets.iter().all(|bucket| policy.captures(bucket)));
 
         let requests = [proto::request::RequestId(1), proto::request::RequestId(2)];
-        let decisions = policy.run("verify", 8, &requests, 7).unwrap();
+        let decisions = policy.run("chain", 8, &requests, 7).unwrap();
 
         let shape = Shape {
-            function: "verify".into(),
+            function: "chain".into(),
             tokens: 8,
             requests: 2,
             micros: 0,
@@ -599,7 +602,7 @@ mod tests {
             flags: Shape::PROGRESS,
             microbatches: 1,
         };
-        assert_eq!(decisions.of("verify", 7).unwrap(), Decision::Replay(shape));
+        assert_eq!(decisions.of("chain", 7).unwrap(), Decision::Replay(shape));
     }
 
     #[test]

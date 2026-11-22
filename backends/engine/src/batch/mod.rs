@@ -12,9 +12,9 @@
 //!
 //! A [`BatchOutput`] responds to a batch with one [`CallOutput`] per request, in the batch's order.
 //!
-//! Everything here is host data: no device, no kernel, no model. The commit table's and the
-//! sampler's columns are the module vocabulary's (`proto::module::{commit, sampler}`), and a
-//! denoising step's latent layout is the video vocabulary's (`proto::video::Layout`).
+//! Everything here is host data: no device, no kernel, no model. The sampler's columns are the
+//! module vocabulary's (`evoserve::sampling::parameters`), and a denoising step's latent layout
+//! is the video vocabulary's (`proto::video::Layout`).
 //!
 //! [`Capacity`] is what a worker group's workers serve, stated once they are ready, with the cache
 //! groups it names ([`cache`]) and a media group's pipeline, whose products a request's phases
@@ -214,18 +214,14 @@ pub struct CallOutput {
     pub error_code: Option<ErrorCode>,
     /// What this rank said about a refused input, when it refused one.
     pub error_message: Option<String>,
-    /// The tokens the sampler accepted for this call, in the order the call's sampling rows took
-    /// them. A call whose rows sampled nothing (a prefill chunk that ends no prompt) has none,
-    /// which is not the same as a failure.
+    /// The tokens the call committed, in order: the token its function chose after each position
+    /// that stands. A call whose rows sampled nothing (a prefill chunk that ends no prompt) has
+    /// none, which is not the same as a failure.
     pub tokens: Vec<u32>,
-    /// The slot's commit count after the call, read from the commit table's sampling position:
-    /// a text slot advances it once per committed token, a latent slot once per denoising step.
-    pub step_index: u32,
-    /// The cache extent execution initialized, rejected speculative positions included: the slot's
-    /// logical position after the commit.
-    pub cache_computed_len: u32,
-    /// The accepted prefix a successor may read: the slot's sampling position after the commit.
-    pub cache_visible_len: u32,
+    /// The positions the call committed on the device (`evoserve::progress::Commit`): a prompt
+    /// chunk's tokens, or the positions of a row continued from the device that stand. Zero for
+    /// a call on no request slot, and for one that failed.
+    pub committed: u32,
     /// The scores of each accepted token, aligned with [`CallOutput::tokens`], on the raw
     /// distribution: `log_softmax` of the model's logits before penalties, temperature and
     /// filtering (vLLM's default `raw_logprobs`).
@@ -243,8 +239,6 @@ pub struct CallOutput {
     pub prompt_logprobs: Vec<Vec<TokenLogprob>>,
     /// The finished artifact, when the call produced one.
     pub media_output: Option<MediaOutput>,
-    /// The drafter's proposals after the last committed token.
-    pub draft_token_ids: Vec<u32>,
 }
 
 /// Terminal status of one call's output.
@@ -430,8 +424,8 @@ mod image_bytes {
 /// The scheduler writes these from the request state it owns; the runner stages them into its
 /// pinned arena, uploads them on the batch's stream and builds the device views the model reads.
 /// The runner pads to the bucket it serves and never reorders what the scheduler wrote; a padded
-/// row carries a cache position of `-1` and a commit slot below zero, so it writes no cache entry
-/// and keeps no token state.
+/// row runs on no request slot and carries a cache position of `-1`, so it writes no cache entry
+/// and commits nothing.
 ///
 /// # The three counts
 ///
@@ -441,15 +435,19 @@ mod image_bytes {
 /// - **tokens** ([`Columns::tokens`]): `input_ids` and the `[tokens]` columns of `rows`:
 ///   positions and cache positions;
 /// - **rows** ([`Columns::rows`]): the sequences. `slots`, `parameters`, `draws` and the `[rows]`
-///   columns of `rows` (lengths, the sampling rows) are one entry per row, and a call may own
-///   several: a verification of three candidates is one call with three rows, and the call's
-///   [`Row::rows`] span names them;
-/// - **calls** ([`Columns::calls`]): the commit table, one row per call, because a call states
-///   once how its step advances the slot's device state however many rows it evaluated.
+///   columns of `rows` (lengths, the sampling rows) are one entry per row, and the call's
+///   [`Row::rows`] span names the rows it owns;
+/// - **calls** ([`Columns::calls`]): the requests the batch advances, one call each.
+///
+/// A row continues either from what the host stages (a prompt chunk: its ids, positions and
+/// cache positions) or from its request's progress on the device (a row of a progress step,
+/// [`StepMode::progress`], whose ids, positions and cache slots `prepare_inputs` computes from
+/// the slot's progress; the host's values for such a row state where the scheduler expects it to
+/// start, which the device does not read).
 ///
 /// Beside them a batch states values of the whole batch, which follow none of the counts: the page
-/// size, the bound on a sequence's keys, and the synthetic acceptance rates of its verifications'
-/// draft offsets.
+/// size, the bound on a sequence's keys, and the synthetic acceptance rates a progress step of
+/// more than one token a row accepts its proposals at.
 ///
 /// The scheduler that fills these columns and the runner that stages them both read this, so the
 /// rule is stated once; [`Batch::check`] enforces it before a launch.
@@ -470,9 +468,6 @@ pub struct Columns {
     /// before the replay, so a sampled token depends on its request's seed and position alone. A
     /// greedy row and a row that samples nothing carry one too; its draw is never read.
     pub draws: Vec<DrawAddress>,
-    /// `slot_commit` (`evoserve::sampling::commit`)'s column table, column-major `[columns][calls]`
-    /// i64; a negative commit slot belongs to a padded row and keeps its token state.
-    pub commit: Vec<i64>,
     /// The KV page size in tokens, the same number the policy sees in `Room`.
     pub page_size: u32,
     /// The attention descriptor's static bound on a sequence's KV length.
@@ -501,17 +496,22 @@ pub struct Columns {
     /// [`NewSlot::allowed`]) to its logits before penalties, temperature and filtering; empty when
     /// no row does.
     pub biased: Vec<bool>,
+    /// `[rows]` whether the tokens each row commits count toward its slot's penalties (a row
+    /// that samples under a repetition, frequency or presence penalty); empty when no row's do.
+    #[serde(default)]
+    pub penalties: Vec<bool>,
     /// `[rows]` the tokens each row may not sample, strictly increasing, whose logits are `-inf`:
     /// the end-of-sequence tokens under a `min_tokens` floor and the last token of every bad word
     /// whose prefix the generated tokens end with. They move with a row's history, so they are
     /// stated per batch; empty when no row bans any.
     pub banned: Vec<Vec<u32>>,
-    /// `[rows]` the input after each row's tokens where its request already holds it, `-1` where
-    /// the token the row chooses comes next: a chunk of a prompt that does not end it states the
-    /// prompt token after it, which a context that reads ahead of its positions embeds at the
-    /// chunk's last one (`evoserve::model::Batch::next`). Empty when no row states one.
+    /// `[rows]` the token after each staged row's last token where its request already holds it,
+    /// `-1` where the token the row chooses comes next: a chunk of a prompt that does not end it
+    /// states the prompt token after it (`evoserve::progress::PrepareArgs::staged_following`),
+    /// which a context whose positions depend on the input after them embeds at the chunk's last
+    /// position (`evoserve::context::Context::after`). Empty when no row states one.
     #[serde(default)]
-    pub next_ids: Vec<i32>,
+    pub following: Vec<i32>,
     /// `[tokens]` the prompt token each token's logits score, `-1` for a token that scores none;
     /// empty for a batch that scores no prompt token. A call that scores its prompt names, for
     /// each of its tokens, the prompt token after it: the next input token, and for its last the
@@ -519,11 +519,11 @@ pub struct Columns {
     /// however it is chunked (vLLM's alignment). A batch that names one is served by
     /// [`StepMode::PREFILL_SCORED`].
     pub targets: Vec<i32>,
-    /// `[drafts]` the conditional acceptance rate of each draft offset of a verification under
-    /// synthetic rejection sampling (`speculative_config.rejection_sample_method`), as of the
-    /// batch's revision; empty under the standard method. A verification's acceptance reads them
-    /// from a device column with each token's acceptance draw, which its [`DrawAddress`] states,
-    /// so every rank of the group decides alike and a change of method or rates needs no graph.
+    /// The conditional acceptance rate of each proposed token's depth under synthetic rejection
+    /// sampling (`speculative_config.rejection_sample_method`), as of the batch's revision; empty
+    /// under the standard method. A model's acceptance reads them from a device column lent to a
+    /// progress step of more than one token a row, with each token's acceptance draw, so every
+    /// rank of the group decides alike and a change of method or rates needs no graph.
     pub synthetic_conditional_rates: Vec<f32>,
 }
 
@@ -593,12 +593,10 @@ pub struct StepMode {
     pub host: bool,
     /// Host batch executed in every process holding ranks of its group.
     pub dealt: bool,
-    /// Advances a request's generated sequence (single-token decode or speculative verification).
+    /// Continues each row from its request's progress on the device: the rows are strided, row
+    /// `r` at token `r · stride`, and `prepare_inputs` computes their inputs.
     #[serde(default)]
     pub progress: bool,
-    /// Speculatively verifies drafted tokens alongside the committed token.
-    #[serde(default)]
-    pub verifies: bool,
     /// Auxiliary expert-parallel union join step.
     #[serde(default)]
     pub join: bool,
@@ -612,7 +610,6 @@ impl StepMode {
         host: false,
         dealt: false,
         progress: false,
-        verifies: false,
         join: false,
     };
 
@@ -623,7 +620,6 @@ impl StepMode {
         host: false,
         dealt: false,
         progress: false,
-        verifies: false,
         join: true,
     };
 
@@ -634,7 +630,6 @@ impl StepMode {
         host: false,
         dealt: false,
         progress: true,
-        verifies: false,
         join: false,
     };
 
@@ -645,29 +640,6 @@ impl StepMode {
         host: false,
         dealt: false,
         progress: true,
-        verifies: false,
-        join: false,
-    };
-
-    pub const VERIFY_GREEDY: Self = Self {
-        greedy: true,
-        scores: false,
-        outputs: true,
-        host: false,
-        dealt: false,
-        progress: true,
-        verifies: true,
-        join: false,
-    };
-
-    pub const VERIFY_SAMPLED: Self = Self {
-        greedy: false,
-        scores: false,
-        outputs: true,
-        host: false,
-        dealt: false,
-        progress: true,
-        verifies: true,
         join: false,
     };
 
@@ -678,7 +650,6 @@ impl StepMode {
         host: false,
         dealt: false,
         progress: false,
-        verifies: false,
         join: false,
     };
 
@@ -689,7 +660,6 @@ impl StepMode {
         host: false,
         dealt: false,
         progress: false,
-        verifies: false,
         join: false,
     };
 
@@ -700,7 +670,6 @@ impl StepMode {
         host: false,
         dealt: false,
         progress: false,
-        verifies: false,
         join: false,
     };
 
@@ -711,7 +680,6 @@ impl StepMode {
         host: false,
         dealt: false,
         progress: false,
-        verifies: false,
         join: false,
     };
 
@@ -722,7 +690,6 @@ impl StepMode {
         host: true,
         dealt: false,
         progress: false,
-        verifies: false,
         join: false,
     };
 
@@ -733,7 +700,6 @@ impl StepMode {
         host: true,
         dealt: true,
         progress: false,
-        verifies: false,
         join: false,
     };
 
@@ -830,19 +796,14 @@ impl Shape {
         }
     }
 
-    /// Whether this shape is a non-speculative progress (decode) forward.
+    /// Whether this shape continues its rows from their progress on the device.
     pub fn is_decode(&self) -> bool {
-        self.mode.progress && !self.mode.verifies
+        self.mode.progress
     }
 
     /// Whether this shape is an ingest (prefill) forward.
     pub fn is_prefill(&self) -> bool {
         !self.mode.host && !self.mode.progress && !self.mode.join
-    }
-
-    /// Whether this shape is a speculative verification forward.
-    pub fn is_verify(&self) -> bool {
-        self.mode.verifies
     }
 
     /// Whether this shape is an expert-union join.
@@ -889,14 +850,14 @@ impl Shape {
         }
     }
 
-    /// A verification forward of `rows` rows holding `tokens` tokens.
+    /// A progress forward of the function `verify` over `rows` rows holding `tokens` tokens.
     pub const fn verify(rows: u32, tokens: u32, greedy: bool) -> Self {
         Self {
             function: Cow::Borrowed("verify"),
             mode: if greedy {
-                StepMode::VERIFY_GREEDY
+                StepMode::DECODE_GREEDY
             } else {
-                StepMode::VERIFY_SAMPLED
+                StepMode::DECODE_SAMPLED
             },
             rows,
             tokens,
@@ -1194,9 +1155,8 @@ fn increasing(tokens: &[u32]) -> bool {
 impl Columns {
     /// The number of rows (sequences) the columns describe.
     ///
-    /// A row is one sequence's query, which is not the same as a call: a verify batch carries
-    /// several rows for one call, and the per-row columns (`slots`, `parameters`) are as long as
-    /// the rows.
+    /// A row is one sequence's query, which is not the same as a call: a call may own several
+    /// rows, and the per-row columns (`slots`, `parameters`) are as long as the rows.
     pub fn rows(&self) -> usize {
         self.rows.rows()
     }
@@ -1233,11 +1193,6 @@ impl Columns {
             ("slots", self.slots.len(), rows),
             ("parameters", self.parameters.len(), rows * parameters),
             ("draws", self.draws.len(), rows),
-            (
-                "commit",
-                self.commit.len(),
-                evoserve::sampling::commit::COMMIT_FIELDS * calls,
-            ),
         ] {
             ensure_valid!(
                 actual == expected,
@@ -1261,7 +1216,8 @@ impl Columns {
         for (name, actual, expected) in [
             ("targets", self.targets.len(), tokens),
             ("checkpoints", self.checkpoints.len(), rows),
-            ("next_ids", self.next_ids.len(), rows),
+            ("following", self.following.len(), rows),
+            ("penalties", self.penalties.len(), rows),
             ("state_flags", self.state_flags.len(), rows),
             ("biased", self.biased.len(), rows),
             ("banned", self.banned.len(), rows),
@@ -1295,19 +1251,15 @@ impl Columns {
         Ok(())
     }
 
-    /// Checks the recurrent-state restores against the calls of the batch: a restore runs on the
-    /// slot of one of the batch's calls, and a slot restores at most once.
-    /// Checks that every call's rows and commit run on the call's slot: each call owns rows of
-    /// the batch that no other call owns, each of them on the call's slot ([`Columns::slots`]),
-    /// and its commit names that slot or commits nothing (a negative slot).
+    /// Checks that every call's rows run on the call's slot: each call owns rows of the batch
+    /// that no other call owns, each of them on the call's slot ([`Columns::slots`]).
     ///
     /// A runner checks a call's writes against the call's slot (the call's entries of the
     /// device block table), while the device gathers a row's page tables, slot state and
-    /// recurrent state by the row's slot and commits at the commit's: a row on another slot than
-    /// its call's would write entries the check never saw, and a commit on another slot would
-    /// advance another request.
+    /// recurrent state, and commits, by the row's slot: a row on another slot than its call's
+    /// would write entries the check never saw and advance another request.
     fn check_call_slots(&self) -> ValidationResult<()> {
-        let (rows, calls) = (self.rows(), self.calls());
+        let rows = self.rows();
         let mut owner = vec![None; rows];
 
         for (index, call) in self.rows.calls.iter().enumerate() {
@@ -1330,17 +1282,12 @@ impl Columns {
                     self.slots[row]
                 );
             }
-
-            let committed = self.commit[evoserve::sampling::commit::column::SLOT * calls + index];
-            ensure_valid!(
-                committed < 0 || committed == i64::from(call.slot),
-                "call {index} on slot {} commits on slot {committed}",
-                call.slot
-            );
         }
         Ok(())
     }
 
+    /// Checks the recurrent-state restores against the calls of the batch: a restore runs on the
+    /// slot of one of the batch's calls, and a slot restores at most once.
     fn check_state_copies(&self, slots: &HashSet<u32>) -> ValidationResult<()> {
         let mut restored = HashSet::with_capacity(self.state_copies.len());
         for copy in &self.state_copies {
@@ -1381,10 +1328,6 @@ impl CallOutput {
     /// phase of its call belong to the scheduler, which holds the request.
     fn check(&self) -> ValidationResult<()> {
         ensure_valid!(
-            self.cache_visible_len <= self.cache_computed_len,
-            "a call output's visible cache length exceeds its computed length"
-        );
-        ensure_valid!(
             self.error_code.is_some() == (self.status == CallStatus::Error),
             "a call output carries an error code exactly when it failed"
         );
@@ -1402,14 +1345,13 @@ impl CallOutput {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::sampling::commit::COMMIT_FIELDS;
     use evoserve::sampling::parameters::PARAMETER_COLUMNS;
 
     use super::*;
 
-    /// A verification of two requests: the first verifies two candidates, the second one, so the
-    /// batch has 2 calls, 3 rows and, with a committed token and a draft per row but the last,
-    /// 5 tokens. The three counts differ, so a column sized by the wrong one is caught.
+    /// A progress step of two requests: the first owns two rows, the second one, so the batch has
+    /// 2 calls, 3 rows and 5 tokens. The three counts differ, so a column sized by the wrong one
+    /// is caught.
     fn verification() -> Batch {
         let tokens = 5;
         let rows = 3;
@@ -1450,7 +1392,6 @@ mod tests {
                 slots: vec![1, 1, 2],
                 parameters: vec![0.0; rows * PARAMETER_COLUMNS as usize],
                 draws: vec![DrawAddress::default(); rows],
-                commit: commit(&[1, 2]),
                 page_size: 16,
                 max_kv_len: 4096,
                 ..Columns::default()
@@ -1458,14 +1399,6 @@ mod tests {
             media: Vec::new(),
             new_slots: Vec::new(),
         }
-    }
-
-    /// The commit table of calls on `slots`, every other field zero.
-    fn commit(slots: &[i64]) -> Vec<i64> {
-        let mut table = vec![0; COMMIT_FIELDS * slots.len()];
-        let at = evoserve::sampling::commit::column::SLOT * slots.len();
-        table[at..at + slots.len()].copy_from_slice(slots);
-        table
     }
 
     fn refusal(batch: &Batch) -> String {
@@ -1478,8 +1411,7 @@ mod tests {
     }
 
     /// Each count is checked against the columns that follow it: a token column, a row column
-    /// and the commit table each refused when one entry is missing, and the commit table refused
-    /// when it is sized by rows rather than calls.
+    /// and an optional row column each refused when one entry is missing.
     #[test]
     fn a_column_that_disagrees_with_its_count_is_refused() {
         let mut short_tokens = verification();
@@ -1490,14 +1422,14 @@ mod tests {
         short_rows.columns.slots.pop();
         assert!(refusal(&short_rows).contains("slots"));
 
-        let mut per_row_commit = verification();
-        per_row_commit.columns.commit = vec![0; COMMIT_FIELDS * 3];
-        assert!(refusal(&per_row_commit).contains("commit"));
+        let mut short_penalties = verification();
+        short_penalties.columns.penalties = vec![true; 2];
+        assert!(refusal(&short_penalties).contains("penalties"));
     }
 
-    /// A call's rows run on its slot and belong to it alone, and its commit names its slot or
-    /// commits nothing: the device gathers a row's tables and state by the row's slot and commits
-    /// at the commit's, while a call's writes are checked against the call's.
+    /// A call's rows run on its slot and belong to it alone: the device gathers a row's tables and
+    /// state, and commits, by the row's slot, while a call's writes are checked against the
+    /// call's.
     #[test]
     fn a_row_or_a_commit_on_another_slot_than_its_call_s_is_refused() {
         let mut moved = verification();
@@ -1511,15 +1443,6 @@ mod tests {
         let mut outside = verification();
         outside.columns.rows.calls[1].rows = 2..4;
         assert!(refusal(&outside).contains("call 1 owns rows 2..4 of a batch of 3 rows"));
-
-        let mut committed = verification();
-        committed.columns.commit = commit(&[2, 2]);
-        assert!(refusal(&committed).contains("call 0 on slot 1 commits on slot 2"));
-
-        // A commit of no slot commits nothing.
-        let mut inert = verification();
-        inert.columns.commit = commit(&[-1, 2]);
-        inert.check().unwrap();
     }
 
     /// The counts must fit the shape the bucket is chosen by, and a token batch names one call
@@ -1593,13 +1516,10 @@ mod tests {
             error_code: None,
             error_message: None,
             tokens: vec![5],
-            step_index: 1,
-            cache_computed_len: 13,
-            cache_visible_len: 12,
+            committed: 1,
             token_logprobs: Vec::new(),
             prompt_logprobs: Vec::new(),
             media_output: None,
-            draft_token_ids: Vec::new(),
         };
         let mut output = BatchOutput {
             calls: vec![call.clone(), call],

@@ -474,12 +474,6 @@ impl ShapeHost {
                 MetaTensor::contiguous(vec![1], DType::U32),
                 Access::Read,
             ),
-            // The input after the one row's tokens.
-            lend_meta(
-                handles,
-                MetaTensor::contiguous(vec![1], DType::U32),
-                Access::Read,
-            ),
             lend_meta(
                 handles,
                 MetaTensor::contiguous(vec![2, 1], DType::F32),
@@ -488,6 +482,12 @@ impl ShapeHost {
             lend_meta(
                 handles,
                 MetaTensor::contiguous(vec![1], DType::F32),
+                Access::Read,
+            ),
+            // The token after the one token.
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::U32),
                 Access::Read,
             ),
         ];

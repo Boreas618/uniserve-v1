@@ -102,10 +102,13 @@ impl Mtp {
     }
 
     /// The single-layer appended KV context kept for the MTP drafter. Its entry at a position
-    /// embeds the token after it, so the context reads one input ahead of its positions.
+    /// embeds the token after it, so a position depends on the input one after it; a step's
+    /// chain writes it at the `drafts - 1` positions after the last one the step commits.
     pub fn context(&self) -> Context {
         let (kv_heads, head_dim, dtype) = self.kv;
-        attention_context(1, kv_heads, head_dim, dtype).reads_ahead(1)
+        attention_context(1, kv_heads, head_dim, dtype)
+            .ahead(self.drafts.saturating_sub(1))
+            .after(1)
     }
 
     /// Number of speculative draft tokens proposed per step.
@@ -219,15 +222,15 @@ impl Mtp {
     }
 
     /// Runs the MTP entry pass over the step's hidden states followed by `self.drafts - 1`
-    /// chained draft steps, returning the `[rows, drafts]` [`Proposal`]. `next` is the input
-    /// after each row's tokens where the request holds it (`Batch::next`), which the entry at a
-    /// prompt chunk's last position embeds; `chosen_or_committed` the tokens the step chose, or
-    /// committed in a verification.
+    /// chained draft steps, returning the `[rows, drafts]` [`Proposal`]. `following` is the token
+    /// after each token where the step does not choose it (`Batch::following`), which the entry
+    /// at a prompt chunk's last position embeds; `chosen_or_committed` the tokens the step chose,
+    /// or committed in a verification.
     #[allow(clippy::too_many_arguments)]
     pub fn propose(
         &self,
         target: &Qwen36,
-        (ids, next): (&Tensor, &Tensor),
+        (ids, following): (&Tensor, &Tensor),
         positions: &Tensor,
         entry_rope: (&Tensor, &Tensor),
         offsets: &Tensor,
@@ -294,7 +297,7 @@ impl Mtp {
                 Arg::Read(&writable),
                 Arg::Read(chosen_or_committed),
                 Arg::Read(commit_arg),
-                Arg::Read(next),
+                Arg::Read(following),
                 Arg::Write(&mut next_ids),
                 Arg::Write(&mut entry_slots),
                 Arg::Write(&mut last_idx),

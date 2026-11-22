@@ -205,27 +205,28 @@ impl ModelRunner {
 
         // Secondary appended contexts (such as embedded MTP/DSpark KV layers) share the same
         // unit pool as spanned attention groups with their own pooled page tables, each with
-        // the inputs ahead of its positions its entries read. The context of every layer's keys
-        // and values reads none: its blocks' keys are those every other group's chain follows.
-        let ahead = |name: &str| {
+        // the input positions after its own its entries depend on. The context of every layer's
+        // keys and values depends on none: its blocks' keys are those every other group's chain
+        // follows.
+        let after = |name: &str| {
             contexts
                 .iter()
                 .find(|context| context.name == name)
-                .map_or(0, |context| context.ahead)
+                .map_or(0, |context| context.after)
         };
         let mut pages = context::all_pages(&contexts).into_iter();
         if let Some((name, _)) = pages.next()
-            && ahead(name) > 0
+            && after(name) > 0
         {
             bail!(
-                "the model's context `{name}` of every layer's keys and values reads inputs ahead \
-                 of its positions"
+                "the model's context `{name}` of every layer's keys and values depends on the \
+                 input after its positions"
             );
         }
         let mut layout = layout;
         for (name, (layers, kv_heads, head_dim, _)) in pages {
             layout = layout
-                .with_appended(name, layers, kv_heads, head_dim, ahead(name))
+                .with_appended(name, layers, kv_heads, head_dim, after(name))
                 .with_context(|| format!("describing the model's appended context `{name}`"))?;
         }
 
@@ -953,7 +954,6 @@ impl ModelRunner {
         layout: &CacheLayout,
         _units: u32,
     ) -> Result<StepConfig> {
-        let drafts = self.engine_config().speculative.num_draft_tokens;
         // A state field's frames are the cells its bytes fill (`CacheLayout::state`).
         let state_class = layout
             .state_group()
@@ -972,7 +972,6 @@ impl ModelRunner {
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: self.engine_config().max_logprobs,
             scratch_pages,
-            drafts,
             state_class,
             state_frames,
             state_units,

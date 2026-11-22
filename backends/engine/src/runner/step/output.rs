@@ -3,44 +3,43 @@
 //! ## The outputs of a forward
 //!
 //! `StepRunner::forward` returns its outputs in one order, of which a bucket's variant and
-//! the runner's config select the entries present. `rows` and `tokens` are the bucket's.
+//! the runner's config select the entries present. `rows` and `tokens` are the bucket's, and
+//! `logits` its logits rows (`Bucket::logits`: a strided bucket's every token, a packed bucket's
+//! rows).
 //!
 //! | Entry | Type and extent | Present |
 //! | --- | --- | --- |
-//! | the chosen tokens | U32 `[rows]` | always |
-//! | their log-probabilities | F32 `[rows]` | always |
-//! | their ranks | I32 `[rows]` | always |
-//! | each call's logical position after the commit | I32 `[rows]` | always |
-//! | each call's sampling position after the commit | I32 `[rows]` | always |
-//! | each row's most likely tokens' log-probabilities, then their ids | F32 and U32 `[rows, candidates]` | when the runner reports candidates |
-//! | whether each row's candidates formed a distribution | I32 `[rows]` | in a bucket that draws |
+//! | the chosen tokens: the token the function chose after each logits row's position | U32 `[logits]` | always |
+//! | their log-probabilities, then their ranks | F32 and I32 `[logits]` | in a bucket that draws |
+//! | each logits row's most likely tokens' log-probabilities, then their ids | F32 and U32 `[logits, candidates]` | in a bucket that draws, when the runner reports candidates |
+//! | whether each logits row's candidates formed a distribution | I32 `[logits]` | in a bucket that draws |
 //! | each token's target's log-probability, then its rank | F32 and I32 `[tokens]` | in a bucket that scores its prompt |
 //! | each token's most likely tokens' log-probabilities, then their ids | F32 and U32 `[tokens, candidates]` | in a bucket that scores its prompt, when the runner reports candidates |
+//! | the positions each row committed, `u32::MAX` for a row error (`evoserve::progress::Commit`) | U32 `[rows]` | always |
+//! | whether each logits row's position stands (`evoserve::model::Outputs::commit`, every one where the function states none) | U32 `[logits]` | always |
+//! | each row's write refusal (`prepare_inputs`) | U32 `[rows]` | always |
 //!
-//! The first three and the candidates are indexed by row, the positions by call (a call's
-//! entry is its slot's), and the prompt scores by token. The join bucket of an expert union
-//! returns no output.
-//!
-//! A verification bucket returns the entries above up to the validity flags, the rows being
-//! its tokens and the calls its verifications, then each verification's agreed length, U32
-//! `[verifications]`. The drafter's bucket returns one entry per chained step: the draft each
-//! row proposes at that step, U32 `[rows]`. A runner that speculates returns its sampling
-//! outputs from the memory it keeps them in, in the same order.
+//! The join bucket of an expert union returns no output. A paired forward returns the same
+//! entries, its committed positions zero: it commits nothing.
 //!
 //! ## The completion
 //!
 //! [`calls_output`] names one [`CallOutput`] per call of the batch, in the batch's order:
 //!
-//! - a call's tokens are those of the rows it owns whose logits the batch asked for, in row
-//!   order, each with its scores; a row the batch asked nothing of contributes nothing, though
-//!   the forward chose a token for it;
-//! - a call's state is its slot's positions after the commit, and the default for a call that
-//!   runs on no slot;
+//! - a staged call's tokens are those of the rows it owns whose logits the batch asked for, in
+//!   row order, each with its scores; a row the batch asked nothing of contributes nothing,
+//!   though the forward chose a token for it;
+//! - a strided call's tokens are the tokens its row's standing logits rows chose, in order, as
+//!   many as the commit states its row committed, each with its scores;
+//! - a call's committed positions are the commit's for its rows;
 //! - a call that scores its prompt reports, for each of its tokens that names a target, the
 //!   target's scores, in token order;
-//! - a call one of whose rows could not be sampled (no candidate formed a distribution, or the
-//!   greedy choice is no token of the vocabulary) fails alone, as a numerical fault: the other
+//! - a call one of whose logits rows could not be sampled (no candidate formed a distribution,
+//!   or the choice is no token of the vocabulary) fails alone, as a numerical fault: the other
 //!   calls of the batch complete;
+//! - a call whose row the commit refused otherwise (its standing positions are no path of its
+//!   tree, or more than its tokens) fails alone, as an invariant violation: its function stated
+//!   a commit the base cannot apply;
 //! - a call whose tokens name a cache entry the batch may not write (`columns::slot_mapping`)
 //!   wrote nothing and fails alone, as an invariant violation ([`refuse`]): the control plane
 //!   scheduled a row outside the entries its owner may write;
@@ -48,13 +47,6 @@
 //!   whose writable bit is clear (`prepare_inputs`), wrote nothing there and fails alone the
 //!   same way ([`deny`]): the device's progress of the slot left the entries its owner may
 //!   write.
-//!
-//! Every forward's last output, after those above, is that refusal of each `prepare_inputs` row,
-//! U32 `[rows]`; the landing reads it apart from the step's own outputs.
-//!
-//! [`verification_output`] names the same for a verification batch: a call's tokens are its
-//! accepted prefix, the drafts its acceptance let stand and the sample after them, each with
-//! its scores (the forward keeps the tokens it commits, `speculation`). The drafts a call proposes are added by `speculation::propose`.
 
 use super::columns::Refusal;
 use super::readback::HostSlice;
@@ -65,230 +57,253 @@ use crate::runner::buckets::Bucket;
 use crate::runner::performed;
 use tensor::DType;
 
+/// The positions a row committed when the commit refused it (`evoserve::progress::Commit`).
+const ROW_ERROR: u32 = u32::MAX;
+
 /// A position the device holds as I32, which is never negative.
 const fn length(value: i32) -> u32 {
     if value < 0 { 0 } else { value as u32 }
 }
 
-/// Entry `index` of a column of positions; zero for an entry the column does not hold, so a
-/// call past the column reads no other call's position.
+/// Entry `index` of a column of positions; zero for an entry the column does not hold.
 fn position(column: &[i32], index: usize) -> u32 {
     length(column.get(index).copied().unwrap_or(0))
 }
 
-/// Parsed typed slice views of one causal forward's outputs, zero-copy when read from pinned
-/// readback memory or backed by owned vectors when read from host tensors.
-struct OutputSlices<'a> {
+/// Typed views of one causal forward's outputs (module documentation), zero-copy over the
+/// page-locked memory they were read back into.
+pub(crate) struct Read<'a> {
     tokens: &'a [u32],
     logprobs: &'a [f32],
     ranks: &'a [i32],
-    logical: &'a [i32],
-    sampling: &'a [i32],
     top_values: &'a [f32],
     top_ids: &'a [u32],
     valid: Option<&'a [i32]>,
     prompt: Option<(&'a [f32], &'a [i32])>,
     prompt_values: &'a [f32],
     prompt_ids: &'a [u32],
+    committed: &'a [u32],
+    stands: &'a [u32],
+    /// Each row's write refusal.
+    pub(crate) refused: &'a [u32],
 }
 
-fn parse_host_slices<'a>(
+/// The outputs of a forward of `bucket` for a runner that reports `candidates` candidates a
+/// scored row, as [`Read`] views them.
+///
+/// # Errors
+///
+/// [`Error::Invariant`] for fewer outputs than the bucket's variant states, or one of another
+/// element type.
+pub(crate) fn read<'a>(
     bucket: &Bucket,
     candidates: u32,
     outputs: &'a [HostSlice<'a>],
-) -> Result<OutputSlices<'a>> {
-    let width = candidates as usize;
-    let mut entries = outputs.iter();
-    let mut next = || {
-        entries.next().ok_or_else(|| {
-            Error::Invariant(format!(
-                "the forward of bucket {bucket} returned {} outputs, fewer than its variant \
-                 states",
-                outputs.len()
-            ))
-        })
-    };
-
-    // When a model's `sample` operator selects tokens directly on device (e.g. distributed TP
-    // argmax or `packages/mock::Fixed`) without invoking the runner's built-in scorer, the
-    // output list omits `[logprobs, ranks]` (and `[top_values, top_ids]` when `width > 0`).
-    let is_verify = bucket.is_verify();
-    let prompt_len = if bucket.mode.scores {
-        2 + if width > 0 { 2 } else { 0 }
-    } else {
-        0
-    };
-    let valid_len = usize::from(!bucket.mode.greedy);
-    let agreed_len = usize::from(is_verify);
-    let unscored_len = 3 + valid_len + prompt_len + agreed_len;
-    let unscored = outputs.len() == unscored_len;
-
-    let tokens = next()?.as_slice::<u32>(DType::U32)?;
-    let (logprobs, ranks) = if unscored {
-        (&[][..], &[][..])
-    } else {
-        (
-            next()?.as_slice::<f32>(DType::F32)?,
-            next()?.as_slice::<i32>(DType::I32)?,
-        )
-    };
-    let logical = next()?.as_slice::<i32>(DType::I32)?;
-    let sampling = next()?.as_slice::<i32>(DType::I32)?;
-
-    let (top_values, top_ids) = if !unscored && width > 0 {
-        (
-            next()?.as_slice::<f32>(DType::F32)?,
-            next()?.as_slice::<u32>(DType::U32)?,
-        )
-    } else {
-        (&[][..], &[][..])
-    };
-    let valid = if bucket.mode.greedy {
-        None
-    } else {
-        Some(next()?.as_slice::<i32>(DType::I32)?)
-    };
-
-    let prompt = if bucket.mode.scores {
-        Some((
-            next()?.as_slice::<f32>(DType::F32)?,
-            next()?.as_slice::<i32>(DType::I32)?,
+) -> Result<Read<'a>> {
+    let short = || {
+        Error::Invariant(format!(
+            "the forward of bucket {bucket} returned {} outputs, fewer than its variant states",
+            outputs.len()
         ))
-    } else {
-        None
     };
-    let (prompt_values, prompt_ids) = if prompt.is_some() && width > 0 {
-        (
+    let split = outputs.len().checked_sub(3).ok_or_else(short)?;
+    let (stated, tail) = outputs.split_at(split);
+    let mut entries = stated.iter();
+    let mut next = || entries.next().ok_or_else(short);
+
+    // A bucket that draws scores its chosen tokens and states their validity.
+    let drawn = !bucket.mode.greedy;
+    let tokens = next()?.as_slice::<u32>(DType::U32)?;
+    let (logprobs, ranks) = match drawn {
+        true => (
+            next()?.as_slice::<f32>(DType::F32)?,
+            next()?.as_slice::<i32>(DType::I32)?,
+        ),
+        false => (&[][..], &[][..]),
+    };
+    let (top_values, top_ids) = match drawn && candidates > 0 {
+        true => (
             next()?.as_slice::<f32>(DType::F32)?,
             next()?.as_slice::<u32>(DType::U32)?,
-        )
-    } else {
-        (&[][..], &[][..])
+        ),
+        false => (&[][..], &[][..]),
+    };
+    let valid = match drawn {
+        true => Some(next()?.as_slice::<i32>(DType::I32)?),
+        false => None,
     };
 
-    Ok(OutputSlices {
+    let prompt = match bucket.mode.scores {
+        true => Some((
+            next()?.as_slice::<f32>(DType::F32)?,
+            next()?.as_slice::<i32>(DType::I32)?,
+        )),
+        false => None,
+    };
+    let (prompt_values, prompt_ids) = match prompt.is_some() && candidates > 0 {
+        true => (
+            next()?.as_slice::<f32>(DType::F32)?,
+            next()?.as_slice::<u32>(DType::U32)?,
+        ),
+        false => (&[][..], &[][..]),
+    };
+
+    Ok(Read {
         tokens,
         logprobs,
         ranks,
-        logical,
-        sampling,
         top_values,
         top_ids,
         valid,
         prompt,
         prompt_values,
         prompt_ids,
+        committed: tail[0].as_slice::<u32>(DType::U32)?,
+        stands: tail[1].as_slice::<u32>(DType::U32)?,
+        refused: tail[2].as_slice::<u32>(DType::U32)?,
     })
 }
 
-/// Core completion builder over borrowed typed output slices, running in O(T) via an advancing
-/// cursor over `columns.rows.calls` rather than O(T * R) linear scans.
-fn calls_output_from_slices(
+/// One [`CallOutput`] per call of `columns`, a batch a step of `bucket` served, from the step's
+/// outputs `read` (module documentation, the completion).
+///
+/// # Errors
+///
+/// [`Error::Invariant`] for outputs of fewer rows or logits rows than the batch holds.
+pub(crate) fn calls_output(
     columns: &Columns,
+    bucket: &Bucket,
     vocabulary: u32,
     candidates: u32,
-    slices: &OutputSlices<'_>,
+    read: &Read<'_>,
 ) -> Result<Vec<CallOutput>> {
     let rows = &columns.rows;
     let width = candidates as usize;
-
-    if rows.logits_rows.len() > slices.tokens.len() || rows.calls.len() > slices.logical.len() {
+    let stride = bucket.stride() as usize;
+    let logits = match stride {
+        0 => rows.rows(),
+        _ => rows.rows() * stride,
+    };
+    if read.tokens.len() < logits
+        || read.stands.len() < logits
+        || read.committed.len() < rows.rows()
+    {
         return Err(Error::Invariant(format!(
-            "the bucket chose {} tokens and the batch holds {} rows in {} calls",
-            slices.tokens.len(),
-            rows.logits_rows.len(),
-            rows.calls.len()
+            "the bucket chose {} tokens and committed {} rows, and the batch holds {} rows and \
+             {logits} logits rows",
+            read.tokens.len(),
+            read.committed.len(),
+            rows.rows()
         )));
     }
 
-    let mut output: Vec<CallOutput> = Vec::with_capacity(rows.calls.len());
-    for (index, call) in rows.calls.iter().enumerate() {
+    // The scores of the token logits row `logit` chose.
+    let scores = |token: u32, logit: usize| {
+        let (values, ids) = match width {
+            0 => (&[][..], &[][..]),
+            _ => {
+                let span = logit * width..(logit + 1) * width;
+                (
+                    read.top_values.get(span.clone()).unwrap_or_default(),
+                    read.top_ids.get(span).unwrap_or_default(),
+                )
+            }
+        };
+        scored(
+            token,
+            read.logprobs.get(logit).copied().unwrap_or(0.0),
+            position(read.ranks, logit),
+            values,
+            ids,
+            vocabulary,
+        )
+    };
+    // Whether logits row `logit` chose a token of the vocabulary from a distribution.
+    let sampled = |logit: usize| {
+        let drawable = read
+            .valid
+            .is_none_or(|valid| valid.get(logit).is_some_and(|flag| *flag != 0));
+        read.tokens[logit] < vocabulary && drawable
+    };
+    let failed = |code: ErrorCode| CallOutput {
+        status: CallStatus::Error,
+        error_code: Some(code),
+        ..performed()
+    };
+
+    let mut output = Vec::with_capacity(rows.calls.len());
+    for call in &rows.calls {
+        let owned = call.rows.start as usize..call.rows.end as usize;
         let mut entry = performed();
-        let slot = columns.slots.get(call.rows.start as usize);
-        if slot.is_some_and(|slot| *slot > 0) {
-            entry.step_index = position(slices.sampling, index);
-            entry.cache_computed_len = position(slices.logical, index);
-            entry.cache_visible_len = position(slices.sampling, index);
+
+        // The logits rows of the call's rows: a staged row's own when it samples, a strided
+        // row's every token.
+        let mut chosen = Vec::new();
+        for row in owned.clone() {
+            match stride {
+                0 => {
+                    if rows.logits_rows.get(row).is_some_and(|held| *held >= 0) {
+                        chosen.push((row, row));
+                    }
+                }
+                _ => {
+                    let count = rows
+                        .query_offsets
+                        .get(row..row + 2)
+                        .map_or(0, |span| usize::try_from(span[1] - span[0]).unwrap_or(0));
+                    chosen.extend((0..count.min(stride)).map(|t| (row, row * stride + t)));
+                }
+            }
+        }
+        if chosen.iter().any(|&(_, logit)| !sampled(logit)) {
+            output.push(failed(ErrorCode::NumericalFault));
+            continue;
+        }
+
+        // What the commit made of the call's rows: a row error with every token sampled is a
+        // statement of the function's the base could not apply.
+        let committed: Vec<u32> = owned.clone().map(|row| read.committed[row]).collect();
+        let held = |row: usize| chosen.iter().filter(|(of, _)| *of == row).count();
+        let beyond = owned
+            .clone()
+            .zip(&committed)
+            .any(|(row, &count)| count != ROW_ERROR && stride > 0 && count as usize > held(row));
+        if committed.contains(&ROW_ERROR) || beyond {
+            tracing::error!(
+                slot = call.slot,
+                ?committed,
+                "the commit refused a row of the call: its standing positions are no path of \
+                 its tokens"
+            );
+            output.push(failed(ErrorCode::InvariantViolation));
+            continue;
+        }
+        entry.committed = committed.iter().sum();
+
+        // A staged row's choice is its committed token; a strided row's committed tokens are its
+        // standing logits rows' choices, in order, as many as it committed.
+        for row in owned {
+            let of_row = chosen
+                .iter()
+                .filter(|(of, _)| *of == row)
+                .map(|(_, logit)| *logit);
+            let standing: Vec<usize> = match stride {
+                0 => of_row.collect(),
+                _ => of_row
+                    .filter(|&logit| read.stands[logit] != 0)
+                    .take(read.committed[row] as usize)
+                    .collect(),
+            };
+            for logit in standing {
+                let token = read.tokens[logit];
+                entry.tokens.push(token);
+                entry.token_logprobs.push(scores(token, logit));
+            }
         }
         output.push(entry);
     }
 
-    let candidates_of = |values: &[f32], ids: &[u32], index: usize| {
-        if width == 0 {
-            return (Vec::new(), Vec::new());
-        }
-        let span = index * width..(index + 1) * width;
-        (
-            values.get(span.clone()).unwrap_or_default().to_vec(),
-            ids.get(span).unwrap_or_default().to_vec(),
-        )
-    };
-
-    // Advance a single cursor across `rows.calls` in O(1) amortized time per row, falling back
-    // to a scan only if call row ranges are non-monotone.
-    let mut owner_cursor = 0_usize;
-    let calls = &rows.calls;
-    for (row, logits_row) in rows.logits_rows.iter().copied().enumerate() {
-        let Ok(logits_row) = u32::try_from(logits_row) else {
-            continue;
-        };
-        let row_u32 = row as u32;
-        while owner_cursor < calls.len() && calls[owner_cursor].rows.end <= row_u32 {
-            owner_cursor += 1;
-        }
-        let owner = if owner_cursor < calls.len() && calls[owner_cursor].rows.contains(&row_u32) {
-            owner_cursor
-        } else {
-            calls
-                .iter()
-                .position(|call| call.rows.contains(&row_u32))
-                .ok_or_else(|| {
-                    Error::Invariant(format!("no call of the batch owns sampling row {row}"))
-                })?
-        };
-
-        // Fast path: almost always `logits_row` lies within `calls[owner].rows` (including 100%
-        // of decode and verification rows).
-        if !calls[owner].rows.contains(&logits_row)
-            && !calls.iter().any(|call| call.rows.contains(&logits_row))
-        {
-            return Err(Error::Invariant(format!(
-                "sampling row {logits_row} names a row the batch does not hold"
-            )));
-        }
-
-        let entry = &mut output[owner];
-        let token = slices.tokens[row];
-        let drawable = slices
-            .valid
-            .is_none_or(|valid| valid.get(row).is_some_and(|flag| *flag != 0));
-        let sampled = token < vocabulary && drawable;
-        if !sampled {
-            entry.status = CallStatus::Error;
-            entry.error_code = Some(ErrorCode::NumericalFault);
-            continue;
-        }
-
-        let (values, ids) = candidates_of(slices.top_values, slices.top_ids, row);
-        entry.tokens.push(token);
-        entry.token_logprobs.push(scored(
-            token,
-            slices.logprobs.get(row).copied().unwrap_or(0.0),
-            position(slices.ranks, row),
-            &values,
-            &ids,
-            vocabulary,
-        ));
-    }
-
-    for entry in &mut output {
-        if entry.status == CallStatus::Error {
-            entry.tokens.clear();
-            entry.token_logprobs.clear();
-        }
-    }
-
-    if let Some((prompt_logprobs, prompt_ranks)) = slices.prompt {
+    if let Some((prompt_logprobs, prompt_ranks)) = read.prompt {
         let offset = |row: u32| {
             rows.query_offsets
                 .get(row as usize)
@@ -296,6 +311,9 @@ fn calls_output_from_slices(
         };
 
         for (call, entry) in rows.calls.iter().zip(&mut output) {
+            if entry.status == CallStatus::Error {
+                continue;
+            }
             for token in offset(call.rows.start)..offset(call.rows.end) {
                 let Some(target) = columns
                     .targets
@@ -308,13 +326,22 @@ fn calls_output_from_slices(
                     continue;
                 };
 
-                let (values, ids) = candidates_of(slices.prompt_values, slices.prompt_ids, token);
+                let (values, ids) = match width {
+                    0 => (&[][..], &[][..]),
+                    _ => {
+                        let span = token * width..(token + 1) * width;
+                        (
+                            read.prompt_values.get(span.clone()).unwrap_or_default(),
+                            read.prompt_ids.get(span).unwrap_or_default(),
+                        )
+                    }
+                };
                 entry.prompt_logprobs.push(scored(
                     target,
                     *logprob,
                     position(prompt_ranks, token),
-                    &values,
-                    &ids,
+                    values,
+                    ids,
                     vocabulary,
                 ));
             }
@@ -322,198 +349,15 @@ fn calls_output_from_slices(
     }
 
     Ok(output)
-}
-
-/// Zero-copy verification completion over borrowed slices without constructing `token_rows(columns)`.
-fn verification_output_from_slices(
-    columns: &Columns,
-    bucket: &Bucket,
-    vocabulary: u32,
-    candidates: u32,
-    slices: &OutputSlices<'_>,
-    agreed: &[u32],
-) -> Result<Vec<CallOutput>> {
-    let rows = &columns.rows;
-    let tokens_total = rows.tokens();
-    let width = candidates as usize;
-
-    if tokens_total > slices.tokens.len() || rows.calls.len() > slices.logical.len() {
-        return Err(Error::Invariant(format!(
-            "the bucket chose {} tokens and the batch holds {} rows in {} calls",
-            slices.tokens.len(),
-            tokens_total,
-            rows.calls.len()
-        )));
-    }
-    if agreed.len() < rows.calls.len() {
-        return Err(Error::Invariant(format!(
-            "the forward of bucket {bucket} agreed lengths for {} verifications of {}",
-            agreed.len(),
-            rows.calls.len()
-        )));
-    }
-
-    let candidates_of = |values: &[f32], ids: &[u32], index: usize| {
-        if width == 0 {
-            return (Vec::new(), Vec::new());
-        }
-        let span = index * width..(index + 1) * width;
-        (
-            values.get(span.clone()).unwrap_or_default().to_vec(),
-            ids.get(span).unwrap_or_default().to_vec(),
-        )
-    };
-
-    let offset = |index: usize| rows.query_offsets.get(index).copied().unwrap_or(0).max(0) as usize;
-    let stride_q = (bucket.tokens / bucket.rows.max(1)) as usize;
-
-    let mut output: Vec<CallOutput> = Vec::with_capacity(rows.calls.len());
-    for (index, call) in rows.calls.iter().enumerate() {
-        let mut entry = performed();
-        let row = call.rows.start as usize;
-        if columns.slots.get(row).is_some_and(|slot| *slot > 0) {
-            entry.step_index = position(slices.sampling, index);
-            entry.cache_computed_len = position(slices.logical, index);
-            entry.cache_visible_len = position(slices.sampling, index);
-        }
-
-        let first = offset(row);
-        let last = offset(row + 1).min(tokens_total);
-        let real_len = last.saturating_sub(first).min(stride_q);
-        let slot_base = index * stride_q;
-        // A verification of `real_len` tokens holds `real_len - 1` drafts, so it accepts at most
-        // `real_len` tokens. A longer agreed length is no acceptance of this row: the device
-        // commit advanced the slot past the tokens it verified, so the call fails as an
-        // invariant violation rather than completing with the tokens the row holds.
-        let accepted = (agreed[index] as usize).saturating_add(1);
-        if accepted > real_len {
-            tracing::error!(
-                call = index,
-                agreed = agreed[index],
-                tokens = real_len,
-                "a verification agreed past the drafts its row holds"
-            );
-            output.push(CallOutput {
-                status: CallStatus::Error,
-                error_code: Some(ErrorCode::InvariantViolation),
-                ..performed()
-            });
-            continue;
-        }
-
-        // Check every token of the verification for sampling faults (matching `calls_output`
-        // semantics where a fault on any token fails the call) while collecting only the accepted
-        // prefix (`agreed + 1` tokens).
-        entry.tokens.reserve(accepted.min(real_len));
-        entry.token_logprobs.reserve(accepted.min(real_len));
-
-        for ahead in 0..real_len {
-            let token_idx = slot_base + ahead;
-            let token = slices.tokens[token_idx];
-            let drawable = slices
-                .valid
-                .is_none_or(|valid| valid.get(token_idx).is_some_and(|flag| *flag != 0));
-            if token >= vocabulary || !drawable {
-                entry.status = CallStatus::Error;
-                entry.error_code = Some(ErrorCode::NumericalFault);
-                entry.tokens.clear();
-                entry.token_logprobs.clear();
-                break;
-            }
-            if ahead < accepted {
-                let (values, ids) = candidates_of(slices.top_values, slices.top_ids, token_idx);
-                entry.tokens.push(token);
-                entry.token_logprobs.push(scored(
-                    token,
-                    slices.logprobs.get(token_idx).copied().unwrap_or(0.0),
-                    position(slices.ranks, token_idx),
-                    &values,
-                    &ids,
-                    vocabulary,
-                ));
-            }
-        }
-        output.push(entry);
-    }
-
-    Ok(output)
-}
-
-/// Zero-copy completion over pinned readback slices for a non-verification step.
-pub(crate) fn calls_output_slices(
-    columns: &Columns,
-    bucket: &Bucket,
-    vocabulary: u32,
-    candidates: u32,
-    outputs: &[HostSlice<'_>],
-) -> Result<Vec<CallOutput>> {
-    let slices = parse_host_slices(bucket, candidates, outputs)?;
-    calls_output_from_slices(columns, vocabulary, candidates, &slices)
-}
-
-/// Zero-copy completion over pinned readback slices for a verification step.
-pub(crate) fn verification_output_slices(
-    columns: &Columns,
-    bucket: &Bucket,
-    vocabulary: u32,
-    candidates: u32,
-    outputs: &[HostSlice<'_>],
-) -> Result<Vec<CallOutput>> {
-    let slices = parse_host_slices(bucket, candidates, outputs)?;
-    let agreed = match outputs.last() {
-        Some(agreed) => agreed.as_slice::<u32>(DType::U32)?,
-        None => &[],
-    };
-    verification_output_from_slices(columns, bucket, vocabulary, candidates, &slices, agreed)
-}
-
-/// Attaches the `[rows, drafts]` proposal tensor read back from a speculative forward to each
-/// call's [`CallOutput::draft_token_ids`].
-pub(crate) fn attach_proposals(
-    columns: &Columns,
-    vocabulary: u32,
-    drafts: usize,
-    proposals: &[u32],
-    calls: &mut [CallOutput],
-) -> Result<()> {
-    if drafts == 0 {
-        return Ok(());
-    }
-    for (call, output) in columns.rows.calls.iter().zip(calls) {
-        if output.status != CallStatus::Ok || output.tokens.is_empty() {
-            continue;
-        }
-        let Some(row) = (call.rows.end as usize).checked_sub(1) else {
-            continue;
-        };
-        let base = row * drafts;
-        let slice = proposals.get(base..base + drafts).ok_or_else(|| {
-            Error::Invariant(format!(
-                "proposals hold {} entries and row {row} needs {drafts} drafts",
-                proposals.len()
-            ))
-        })?;
-        for &token in slice {
-            if token >= vocabulary {
-                break;
-            }
-            output.draft_token_ids.push(token);
-        }
-    }
-    Ok(())
 }
 
 /// Fails every call one of whose `prepare_inputs` rows the device refused (`denied[row]` set):
 /// a token of the row the device placed named an entry it may not write and wrote nothing, so
-/// the call fails as an invariant violation, as one the host refused ([`refuse`]). A
-/// verification's `prepare_inputs` rows are its calls, any other step's the batch's rows, which
-/// their calls own.
-pub(crate) fn deny(calls: &mut [CallOutput], columns: &Columns, verify: bool, denied: &[u32]) {
+/// the call fails as an invariant violation, as one the host refused ([`refuse`]). A step's
+/// `prepare_inputs` rows are the batch's rows, which their calls own.
+pub(crate) fn deny(calls: &mut [CallOutput], columns: &Columns, denied: &[u32]) {
     for (index, call) in columns.rows.calls.iter().enumerate() {
-        let rows = match verify {
-            true => index..index + 1,
-            false => call.rows.start as usize..call.rows.end as usize,
-        };
+        let rows = call.rows.start as usize..call.rows.end as usize;
         let refused = rows
             .into_iter()
             .any(|row| denied.get(row).is_some_and(|flag| *flag != 0));
@@ -562,93 +406,134 @@ mod tests {
     use super::*;
     use crate::batch::{Row, Rows};
 
-    /// A call one of whose `prepare_inputs` rows the device refused fails as an invariant
-    /// violation, the calls beside it untouched: a decode's rows are the batch's, a verification's
-    /// its calls.
-    #[test]
-    fn a_call_whose_row_the_device_refused_fails() {
-        let call = |slot, rows| Row {
-            slot,
-            function: Cow::Borrowed("decode"),
-            cache_group: 0,
-            rows,
-        };
-        let columns = Columns {
+    /// The columns of calls on slots `1..` whose rows hold `counts` tokens, each sampling.
+    fn calls(function: &'static str, counts: &[i32]) -> Columns {
+        let mut offsets = vec![0];
+        for count in counts {
+            offsets.push(offsets.last().unwrap() + count);
+        }
+        let tokens = *offsets.last().unwrap() as usize;
+        Columns {
             rows: Rows {
-                calls: vec![call(1, 0..1), call(2, 1..3)],
-                ..Rows::default()
+                calls: (0..counts.len() as u32)
+                    .map(|row| Row {
+                        slot: row + 1,
+                        function: Cow::Borrowed(function),
+                        cache_group: 0,
+                        rows: row..row + 1,
+                    })
+                    .collect(),
+                positions: vec![0; tokens],
+                cache_positions: vec![0; tokens],
+                seq_lens: counts.to_vec(),
+                query_offsets: offsets,
+                logits_rows: (0..counts.len() as i32).collect(),
             },
+            slots: (1..=counts.len() as i32).collect(),
             ..Columns::default()
-        };
-        let completed = || vec![performed(), performed()];
-
-        let mut calls = completed();
-        deny(&mut calls, &columns, false, &[0, 0, 1]);
-        assert_eq!(calls[0].status, CallStatus::Ok);
-        assert_eq!(calls[1].status, CallStatus::Error);
-        assert_eq!(calls[1].error_code, Some(ErrorCode::InvariantViolation));
-
-        // A verification's second `prepare_inputs` row is its second call.
-        let mut calls = completed();
-        deny(&mut calls, &columns, true, &[0, 1, 0]);
-        assert_eq!(calls[0].status, CallStatus::Ok);
-        assert_eq!(calls[1].status, CallStatus::Error);
-
-        let mut calls = completed();
-        deny(&mut calls, &columns, false, &[0, 0, 0]);
-        assert!(calls.iter().all(|call| call.status == CallStatus::Ok));
+        }
     }
 
-    /// A verification of one draft stands at most that draft: an agreed length past it (here 5,
-    /// with the device's positions advanced by 6) fails the call as an invariant violation,
-    /// reporting no token and no position, instead of completing with the tokens the row holds.
-    #[test]
-    fn an_agreed_length_past_the_rows_drafts_fails_the_call() {
-        const DRAFTS: u32 = 1;
-        let bucket = Bucket::verify(1, DRAFTS, true);
-        let columns = Columns {
-            rows: Rows {
-                calls: vec![Row {
-                    slot: 1,
-                    function: Cow::Borrowed("verify"),
-                    cache_group: 0,
-                    rows: 0..1,
-                }],
-                positions: vec![10, 11],
-                cache_positions: vec![10, 11],
-                seq_lens: vec![12],
-                query_offsets: vec![0, 2],
-                logits_rows: vec![0],
-            },
-            slots: vec![1],
-            ..Columns::default()
-        };
-        let slices = |logical: &'static [i32]| OutputSlices {
-            tokens: &[7, 8],
-            logprobs: &[0.0, 0.0],
-            ranks: &[1, 1],
-            logical,
-            sampling: logical,
+    /// Outputs of a greedy step: its chosen tokens, committed positions and standing flags.
+    fn outputs<'a>(tokens: &'a [u32], committed: &'a [u32], stands: &'a [u32]) -> Read<'a> {
+        Read {
+            tokens,
+            logprobs: &[],
+            ranks: &[],
             top_values: &[],
             top_ids: &[],
             valid: None,
             prompt: None,
             prompt_values: &[],
             prompt_ids: &[],
-        };
+            committed,
+            stands,
+            refused: &[],
+        }
+    }
 
-        let past = slices(&[16]);
-        let calls = verification_output_from_slices(&columns, &bucket, 32, 0, &past, &[5]).unwrap();
-        assert_eq!(calls[0].status, CallStatus::Error);
-        assert_eq!(calls[0].error_code, Some(ErrorCode::InvariantViolation));
-        assert!(calls[0].tokens.is_empty());
-        assert_eq!(calls[0].cache_computed_len, 0);
+    /// A call one of whose `prepare_inputs` rows the device refused fails as an invariant
+    /// violation, the calls beside it untouched.
+    #[test]
+    fn a_call_whose_row_the_device_refused_fails() {
+        let mut columns = calls("decode", &[1, 1, 1]);
+        columns.rows.calls = vec![
+            columns.rows.calls[0].clone(),
+            Row {
+                rows: 1..3,
+                ..columns.rows.calls[1].clone()
+            },
+        ];
+        let completed = || vec![performed(), performed()];
 
-        // The draft standing is the most the row accepts.
-        let stood = slices(&[12]);
-        let calls = verification_output_from_slices(&columns, &bucket, 32, 0, &stood, &[1]).unwrap();
+        let mut calls = completed();
+        deny(&mut calls, &columns, &[0, 0, 1]);
         assert_eq!(calls[0].status, CallStatus::Ok);
-        assert_eq!(calls[0].tokens, [7, 8]);
-        assert_eq!(calls[0].cache_computed_len, 12);
+        assert_eq!(calls[1].status, CallStatus::Error);
+        assert_eq!(calls[1].error_code, Some(ErrorCode::InvariantViolation));
+
+        let mut calls = completed();
+        deny(&mut calls, &columns, &[0, 0, 0]);
+        assert!(calls.iter().all(|call| call.status == CallStatus::Ok));
+    }
+
+    /// A strided row's committed tokens are the choices of its standing logits rows, in order,
+    /// as many as the commit states it committed: a chain's prefix, a tree's path past a
+    /// rejected sibling, the token chosen after the last one included.
+    #[test]
+    fn a_strided_rows_tokens_are_its_standing_positions_choices() {
+        let bucket = Bucket::strided("chain", 2, 4, true);
+        let columns = calls("chain", &[4, 3]);
+        let tokens = [10, 11, 12, 13, 20, 21, 22, 0];
+        // Row 0 stands 0 and 1; row 1 stands 0 and 2, its token 1 a rejected sibling.
+        let stands = [1, 1, 0, 0, 1, 0, 1, 0];
+        let read = outputs(&tokens, &[2, 2], &stands);
+
+        let calls = calls_output(&columns, &bucket, 32, 0, &read).unwrap();
+        assert_eq!(calls[0].tokens, [10, 11]);
+        assert_eq!(calls[1].tokens, [20, 22]);
+        assert_eq!((calls[0].committed, calls[1].committed), (2, 2));
+    }
+
+    /// A row the commit refused, or one that commits more positions than it holds, fails as an
+    /// invariant violation, reporting no token; a token past the vocabulary is a numerical
+    /// fault. The calls beside it complete.
+    #[test]
+    fn a_row_the_commit_refused_fails_its_call() {
+        let bucket = Bucket::strided("chain", 2, 2, true);
+        let columns = calls("chain", &[2, 1]);
+        let stands = [1, 1, 1, 0];
+
+        for (committed, tokens, code) in [
+            ([ROW_ERROR, 1], [5, 6, 7, 0], ErrorCode::InvariantViolation),
+            ([1, 2], [5, 6, 7, 0], ErrorCode::InvariantViolation),
+            ([2, 1], [5, 99, 7, 0], ErrorCode::NumericalFault),
+        ] {
+            let read = outputs(&tokens, &committed, &stands);
+            let calls = calls_output(&columns, &bucket, 32, 0, &read).unwrap();
+            let (failed, served) = match code {
+                ErrorCode::NumericalFault => (0, 1),
+                _ if committed[0] == ROW_ERROR => (0, 1),
+                _ => (1, 0),
+            };
+            assert_eq!(calls[failed].status, CallStatus::Error, "{committed:?}");
+            assert_eq!(calls[failed].error_code, Some(code));
+            assert!(calls[failed].tokens.is_empty());
+            assert_eq!(calls[served].status, CallStatus::Ok);
+        }
+    }
+
+    /// A staged call's token is its row's choice, and it commits its row's tokens.
+    #[test]
+    fn a_staged_call_reports_its_choice_and_its_tokens_committed() {
+        let bucket = Bucket::prefill(2, 8, crate::batch::StepMode::PREFILL_GREEDY);
+        let mut columns = calls("prefill", &[3, 2]);
+        columns.rows.logits_rows = vec![-1, 1];
+        let read = outputs(&[4, 9], &[3, 2], &[1, 1]);
+
+        let calls = calls_output(&columns, &bucket, 32, 0, &read).unwrap();
+        assert!(calls[0].tokens.is_empty());
+        assert_eq!(calls[1].tokens, [9]);
+        assert_eq!((calls[0].committed, calls[1].committed), (3, 2));
     }
 }

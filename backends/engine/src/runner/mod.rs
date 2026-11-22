@@ -79,7 +79,7 @@
 //!
 //! | Runner | Model | Phases |
 //! | --- | --- | --- |
-//! | [`StepRunner`] | `crate::runner::model::TextModel` | prefill, decode, verification |
+//! | [`StepRunner`] | `crate::runner::model::TextModel` | every token step: prompt chunks, and steps continued from the device |
 //! | [`EncoderRunner`](encoder::EncoderRunner) | `nn::family::VideoModel` (`encode`) | a video request's text encoding |
 //! | [`VisionRunner`](vision::VisionRunner) | `TextModel::images`, `TextModel::encode_image` | a token request's image encoding |
 //! | [`MediaHost`](media::MediaHost) | none | a video request's host work: reading its condition media, encoding its video and audio, muxing its artifact |
@@ -158,18 +158,18 @@ impl CopyWait {
 pub type Pair = (Box<dyn Forward>, Box<dyn Forward>);
 
 /// The options a kernel generation captures a causal runner's graphs for: the deployment's
-/// the buckets (`cuda_graph_config`, with the bounds of the deployment's batches), the
-/// candidates a scored row reports (`max_logprobs`) and the drafts a verification holds at most
-/// (`speculative_config.num_draft_tokens`). A runner's shape follows from them
-/// ([`Runner::reshape`]).
+/// buckets (`cuda_graph_config`, with the bounds of the deployment's batches, and the stride the
+/// runner package lays a step continued from the device out at) and the candidates a scored row
+/// reports (`max_logprobs`). A runner's shape follows from them ([`Runner::reshape`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphOptions {
-    /// The buckets of a rank outside an expert union, before the drafts make its decode buckets
-    /// verifications (`Buckets::for_batch`).
+    /// The buckets of a rank outside an expert union (`Buckets::from_planned`).
     pub buckets: buckets::Buckets,
     /// The most likely tokens a scored row reports beside its own.
     pub candidates: u32,
-    /// The drafts a verification holds at most; zero for a runner that speculates nothing.
+    /// The tokens the deployment's model proposes after a row's next one
+    /// (`speculative_config.num_draft_tokens`), for which the process loads the model's proposer
+    /// (`crate::process::binding`); the runner reads its buckets' strides alone.
     pub drafts: u32,
     /// The deployment's root package whose module's model the runner computes with; `None`
     /// for the engine's own family.
@@ -285,7 +285,7 @@ pub trait Runner: Forward {
     /// of it is made (`Runner::reshape`). `None` for a runner whose computation no option of a
     /// generation shapes: it takes a generation's kernels in its graphs as they are.
     ///
-    /// `model` is the model a generation of other drafts or another deployment module loads for
+    /// `model` is the model a generation of other options or another deployment module loads for
     /// the shape, loaded over meta weights (`None` for the serving one), and `kernels` the
     /// generation the profile run keys its modules under: the serving one with the generation's
     /// kernel sources.
@@ -747,13 +747,10 @@ pub(crate) fn performed() -> CallOutput {
         error_code: None,
         error_message: None,
         tokens: Vec::new(),
-        step_index: 0,
-        cache_computed_len: 0,
-        cache_visible_len: 0,
+        committed: 0,
         token_logprobs: Vec::new(),
         prompt_logprobs: Vec::new(),
         media_output: None,
-        draft_token_ids: Vec::new(),
     }
 }
 

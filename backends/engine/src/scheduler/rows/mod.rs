@@ -33,11 +33,8 @@ use std::sync::Arc;
 
 use crate::batch::ValidationResult;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
-use crate::batch::{
-    Batch, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode, VisionRows,
-};
+use crate::batch::{Batch, Extent, MediaRow, NewSlot, Row, Shape, StateCopy, StepMode, VisionRows};
 use proto::request::{GenerationRequest, RequestId, SamplingParams};
-use evoserve::sampling::commit::{self, COMMIT_FIELDS};
 use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 
 use super::kv::{kept_for, kept_from, restored};
@@ -167,11 +164,11 @@ impl Scheduler {
         };
         let generated = request.generated_ids();
 
-        // A chunk of a prompt that does not end it states the input after it, the prompt's next
-        // token, which a context that reads ahead of its positions embeds at the chunk's last
-        // one; the row that samples, and one whose next position holds no token id (an image
-        // block's), states none.
-        let next = if is_ingest && !samples {
+        // A chunk of a prompt that does not end it states the token after it, the prompt's next
+        // one, which a context whose positions depend on the input after them embeds at the
+        // chunk's last position; the row that samples, and one whose next position holds no
+        // token id (an image block's), states none.
+        let following = if is_ingest && !samples {
             let mut held = Vec::new();
             let range = end..end.checked_add(1)?;
             context(
@@ -256,50 +253,12 @@ impl Scheduler {
             key: request_sampling_key(input.sampling.seed, 0, id.0, 0),
             position: u64::from(after),
         };
-        let decoded = capacity
-            .progress_function()
-            .filter(|progress| !capacity.is_verify(progress))
-            .and_then(|progress| request.completed.get(progress).copied())
-            .unwrap_or(0);
-        let drawn = decoded + u32::from(start >= prompt && !image_end);
-
-        // The commit row: how the step advances the slot's device state.
-        let mode = if is_decode {
-            commit::mode::DECODE
-        } else if is_verify {
-            commit::mode::VERIFY
-        } else if is_ingest && samples {
-            commit::mode::EXPLICIT
-        } else {
-            commit::mode::CACHE
-        };
         let columns = &batch.columns;
         let row = u32::try_from(columns.rows.calls.len()).ok()?;
         let first_token = u32::try_from(columns.input_ids.len()).ok()?;
-        let tasks = columns.rows.logits_rows.iter().filter(|row| **row >= 0);
-        let task = if samples {
-            i64::try_from(tasks.count()).ok()?
-        } else {
-            -1
-        };
-
-        // A sampling prefill installs its token at the host's coordinates and a verification the
-        // base its accepted span advances from; a decode advances from the slot's own state.
-        let (logical, sampling, visible) = match mode {
-            commit::mode::EXPLICIT => (i64::from(after), i64::from(drawn) + 1, 0),
-            commit::mode::VERIFY => (i64::from(*rotary.first()?), i64::from(drawn), start.into()),
-            _ => (0, 0, 0),
-        };
-        let mut cells = [0_i64; COMMIT_FIELDS];
-        cells[commit::column::SLOT] = i64::from(slot);
-        cells[commit::column::MODE] = mode;
-        cells[commit::column::TASK] = task;
-        // A prefill states its cache extent.
-        cells[commit::column::CACHE_LENGTH] = if is_ingest { i64::from(end) } else { 0 };
-        cells[commit::column::LOGICAL] = logical;
-        cells[commit::column::SAMPLING] = sampling;
-        cells[commit::column::VISIBLE] = visible;
-        cells[commit::column::PENALTIES] = i64::from(samples && uses_penalties(&input.sampling));
+        // The tokens a sampling row commits count toward its slot's penalties when its request's
+        // sampling weighs them.
+        let penalties = samples && uses_penalties(&input.sampling);
 
         // The request's first row on the group starts its sampling state there: the tokens its
         // penalties count, its bias row, and the token ids before the row its model reads,
@@ -382,14 +341,14 @@ impl Scheduler {
         columns.slots.push(slot_column);
         columns.parameters.extend(parameters(&input.sampling));
         columns.draws.push(draw);
-        push_commit(&mut columns.commit, calls, cells);
         columns.page_size = page_size(capacity);
         columns.max_kv_len = capacity.max_model_len;
         columns.state_interval = state_interval_tokens;
 
         // The optional columns: each stays empty until a row needs it.
         put(&mut columns.checkpoints, calls, vec![checkpoint], 0);
-        put(&mut columns.next_ids, calls, vec![next], -1);
+        put(&mut columns.following, calls, vec![following], -1);
+        put(&mut columns.penalties, calls, vec![penalties], false);
         put(&mut columns.state_flags, calls, vec![state_flag], 0);
         // A restore copies the checkpoint into the request's live block before the forward; a
         // kept boundary is written by the forward itself into its block, which the row's
@@ -554,12 +513,6 @@ impl Scheduler {
                 StepMode::PREFILL_GREEDY
             } else {
                 StepMode::PREFILL_OUTPUT
-            }
-        } else if capacity.is_verify(f) {
-            if greedy_rows {
-                StepMode::VERIFY_GREEDY
-            } else {
-                StepMode::VERIFY_SAMPLED
             }
         } else if capacity.is_progress(f) {
             if greedy_rows {
@@ -831,7 +784,7 @@ fn parameters(sampling: &SamplingParams) -> [f32; PARAMETERS] {
 }
 
 /// Whether a request's token-count penalties shape its selection: vLLM's
-/// `SamplingParams::uses_penalties`, which the commit table states per sampling row.
+/// `SamplingParams::uses_penalties`, which a batch states per sampling row (`Columns::penalties`).
 fn uses_penalties(sampling: &SamplingParams) -> bool {
     sampling.repetition_penalty != 1.0
         || sampling.frequency_penalty != 0.0
@@ -857,14 +810,6 @@ fn state_block(capacity: &Capacity) -> Option<u32> {
         .find(|(kind, _)| kind.is_overwrite())
         .map(|&(_, block)| block)
         .filter(|block| *block > 0)
-}
-
-/// Appends one call's cells to a commit table laid out column-major over `calls` calls: cell
-/// `c` ends column `c`, which then holds `calls + 1` cells.
-fn push_commit(table: &mut Vec<i64>, calls: usize, cells: [i64; COMMIT_FIELDS]) {
-    for (column, cell) in cells.into_iter().enumerate() {
-        table.insert(column * (calls + 1) + calls, cell);
-    }
 }
 
 /// Appends `values` to an optional column of `before` entries when it is full: the column stays

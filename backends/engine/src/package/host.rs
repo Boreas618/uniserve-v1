@@ -1707,7 +1707,7 @@ mod tests {
             parents: None,
             draws: None,
             accept_rates: None,
-            next_ids: None,
+            following: None,
         };
         let blocks = crate::memory::pool::Blocks {
             tables: meta(&[rows, 1], DType::U32),

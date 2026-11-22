@@ -93,17 +93,20 @@ pub struct Batch<'step, S = ()> {
     /// The tokens of the step whose next token is chosen: each request's last, and every
     /// position a verification step checks.
     pub logits: &'step Tensor,
-    /// The input after each request's tokens of the step where the request already holds it
-    /// (`[rows]` U32): the prompt token after a chunk of a prompt that does not end it, which a
-    /// context that reads ahead of its positions ([`Context::reads_ahead`]) embeds at the
-    /// chunk's last position. `u32::MAX` where the token the step chooses comes next: a prompt's
-    /// last chunk, a decode, a verification.
-    pub next: &'step Tensor,
     /// The step's Philox uniform draws (`[2, tokens]` F32): row 0 for sampling, row 1 for
     /// verification acceptance.
     pub draws: &'step Tensor,
     /// Each request's sampling parameters and seed, from its record.
     pub sampling: &'step Tensor,
+    /// The token after each token of the step where the step does not choose it (`[tokens]`
+    /// U32, `prepare_inputs`' `following`, [`crate::progress`]): a staged token's next staged
+    /// one, and after a prompt chunk's last the prompt token after the chunk, which a context
+    /// whose positions depend on the input after them ([`Context::after`]) embeds there.
+    /// `u32::MAX` where the step chooses it: a token continued from the device, a prompt's
+    /// last.
+    ///
+    /// [`Context::after`]: crate::context::Context::after
+    pub following: &'step Tensor,
     /// The batch's requests in its order: what a function reads of their records beyond the
     /// tensors, such as the steps a request computed ([`Request::generated`]) and the fields its
     /// client stated ([`Request::extra`]).
@@ -125,9 +128,9 @@ impl<S> Batch<'_, S> {
             positions: self.positions,
             offsets: self.offsets,
             logits: self.logits,
-            next: self.next,
             draws: self.draws,
             sampling: self.sampling,
+            following: self.following,
             requests: self.requests,
             contexts: part(self.contexts),
             function: self.function,

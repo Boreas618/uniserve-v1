@@ -2,7 +2,7 @@
 //!
 //! Replaces the fixed `CacheGroupKind` enum with [`ContextPolicy`], parameterized solely by the
 //! properties a model's `Model::state` declares (`Kind::{Append, Overwrite}`, `window`,
-//! `by_content`, `ahead`). Every context group draws its pages from the same unified unit pool.
+//! `by_content`, `after`). Every context group draws its pages from the same unified unit pool.
 
 use serde::{Deserialize, Serialize};
 use evoserve_core::contexts::Kind;
@@ -24,12 +24,12 @@ pub struct ContextPolicy {
     pub window: u32,
     /// Whether positions are keyed by content alone rather than prefix.
     pub by_content: bool,
-    /// The inputs after a position its entry depends on beside every input up to it, as a
-    /// drafter's entry embeds the token after its position
-    /// (`evoserve::context::Context::reads_ahead`): the key of a block also covers the inputs
-    /// after it its last position reads. Zero for an entry of the inputs up to its position.
+    /// The input positions after a position its entry depends on beside every input up to it,
+    /// as a drafter's entry embeds the token after its position
+    /// (`evoserve::context::Context::after`): the key of a block `k` of `B` positions covers the
+    /// prefix through `k · B + after`. Zero for an entry of the inputs up to its position.
     #[serde(default)]
-    pub ahead: u32,
+    pub after: u32,
 }
 
 impl Default for ContextPolicy {
@@ -45,7 +45,7 @@ impl ContextPolicy {
             kind: Kind::Append,
             window: 0,
             by_content: false,
-            ahead: 0,
+            after: 0,
         }
     }
 
@@ -55,7 +55,7 @@ impl ContextPolicy {
             kind: Kind::Append,
             window,
             by_content: false,
-            ahead: 0,
+            after: 0,
         }
     }
 
@@ -65,14 +65,15 @@ impl ContextPolicy {
             kind: Kind::Overwrite,
             window: 0,
             by_content: false,
-            ahead: 0,
+            after: 0,
         }
     }
 
-    /// This policy for entries that also depend on the `inputs` inputs after their position.
+    /// This policy for entries that also depend on the `positions` input positions after their
+    /// own.
     #[must_use]
-    pub const fn reading_ahead(mut self, inputs: u32) -> Self {
-        self.ahead = inputs;
+    pub const fn after(mut self, positions: u32) -> Self {
+        self.after = positions;
         self
     }
 
@@ -117,10 +118,12 @@ impl ContextPolicy {
 pub const LIVE: u32 = 1 << 30;
 
 /// The blocks of an overwritten context a running request holds from [`LIVE`] on, beside its
-/// checkpoints, in a deployment that drafts `drafts` tokens a step: its live block, and when it
-/// speculates one block per token of a verification (`drafts + 1`).
-pub const fn state_blocks(drafts: u32) -> u32 {
-    if drafts > 0 { 1 + drafts + 1 } else { 1 }
+/// checkpoints, in a deployment whose function proposes `proposed` tokens after a row's next
+/// one, so that a row continued from the device takes a stride of `proposed + 1` tokens: its
+/// live block, and for a stride above one a block per token beside it, which keeps the state
+/// after that token (`runner::step::columns`, state blocks).
+pub const fn state_blocks(proposed: u32) -> u32 {
+    if proposed > 0 { 1 + proposed + 1 } else { 1 }
 }
 
 /// One context group of a worker's unit pool, reported at handshake.

@@ -460,7 +460,7 @@ impl Kv {
 
     /// Per cache class, the key of every complete block of a token request's `token_ids`
     /// (SD §4.3): `Request::keys`. A block of a class whose entries read inputs ahead of their
-    /// positions (`ContextPolicy::ahead`, a drafter's entry embedding the token after it) is
+    /// positions (`ContextPolicy::after`, a drafter's entry embedding the token after it) is
     /// keyed over those inputs too, once the request holds them. A request without keys has one
     /// empty chain per class.
     pub(crate) fn keys_of(&self, request: &Request, groups: &[WorkerGroup]) -> Vec<Vec<Key>> {
@@ -481,7 +481,7 @@ impl Kv {
         let keyed = self.keyed_tokens(request) as usize;
         let shapes = shapes(request, groups).iter().zip(keys.iter_mut());
         for (class, (&(policy, block), chain)) in (0u32..).zip(shapes) {
-            let (block, ahead) = ((block as usize).max(1), policy.ahead as usize);
+            let (block, ahead) = ((block as usize).max(1), policy.after as usize);
             let complete = (tokens.len().saturating_sub(ahead) / block).min(keyed / block);
             let mut parent = match chain.last() {
                 Some(key) => *key,
@@ -607,7 +607,7 @@ impl Kv {
 
     /// The key of a request's partial last block of class `class` when its tokens end at `end`
     /// (SD §4.3 "A tail"): the key of `token_ids[full * block..end]` after its complete blocks,
-    /// and of the inputs after `end` the class's entries read ahead (`ContextPolicy::ahead`).
+    /// and of the inputs after `end` the class's entries read ahead (`ContextPolicy::after`).
     /// `None` past the tokens its keys may name ([`Kv::keyed_tokens`]), and where the request
     /// does not hold the inputs ahead yet.
     pub(super) fn tail_key(
@@ -627,7 +627,7 @@ impl Kv {
         };
         let tokens = request
             .token_ids
-            .get((full * block) as usize..end.checked_add(policy.ahead)? as usize)?;
+            .get((full * block) as usize..end.checked_add(policy.after)? as usize)?;
         Some(page_key(&parent, u32::try_from(class).ok()?, 0, tokens))
     }
 
