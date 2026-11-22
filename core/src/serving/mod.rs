@@ -1,0 +1,842 @@
+//! The serving machine: one scheduler's [`Requests`], [`Contexts`] and [`Scheduler`], composed
+//! as the one machine the engine's scheduler runs as a backend of.
+//!
+//! The three machines hold the three ledgers of the serving path: [`Requests`] each request's
+//! token record and the steps it has in flight, [`Contexts`] the positions each request holds in
+//! its contexts, its reservations and the shared blocks its group knows, and [`Scheduler`] the
+//! step loop's facts (the positions the model stated for each request's next step, the steps
+//! each request and each group have in flight). [`Serving`] turns what reaches it into the
+//! inputs of the three, in an order that keeps their records of one request's steps aligned, and
+//! turns their outputs into the effects its backend performs. The backend keeps no table that
+//! decides anything: whatever it needs to perform an effect is in the effect.
+//!
+//! # A request's life
+//!
+//! - **Arrival** ([`Input::Arrived`]): `Contexts` registers the request and admits it, mapping
+//!   the deepest cached prefix every context reaches ([`Map`]); `Requests` admits and mounts its
+//!   record, which reaches the cached prefix with no step. The backend's execution cache takes
+//!   the request's immutable parameters ([`Admit`]), and the model is asked what the request
+//!   computes next ([`Next`]).
+//! - **The model's answer** ([`Next::answer`]) states the positions of the request's next step,
+//!   clamped to the step bound and the request's length (a resource limit), as the scheduler's
+//!   `Demand`. Every model reads the same facts: the prompt, the positions computed and in
+//!   flight, the tokens generated.
+//! - **The step's decision** ([`Serving::decide`]): the schedule answers with picks of the
+//!   candidates the scheduler lends. An answer the scheduler refuses changes nothing. An accepted
+//!   one reserves each work's positions in `Contexts`, and each reservation is asked of the
+//!   buffer pool ([`Grow`]). Nothing launches yet.
+//! - **Placement**: the pool answers each [`Grow`] with [`Grow::placed`] or [`Grow::short`]. A
+//!   short reservation's step is dropped and its positions released ([`Release`]); the request
+//!   stays ready, with the positions the model stated. Once every remaining reservation is
+//!   placed, the scheduler launches the answer, `Requests` records each work's step in flight,
+//!   and each group's batch leaves as a [`Launch`]: a `Launch` exists only after the core
+//!   accepted its step and the pool placed every position it writes.
+//! - **The end of a batch** ([`Launch::finished`]): for each row, `Contexts` records what the
+//!   device computed and commits the step (publishing filled blocks, [`Publish`]; mapping blocks
+//!   the group already holds, [`Map`]; releasing what no step in flight still reserves,
+//!   [`Release`]), and `Requests` commits the same positions and records the tokens. The tokens
+//!   that reach the client are the ones `Requests` committed ([`Emit`]); a token that meets one
+//!   of the request's stop facts ends its record.
+//! - **The end of a request**: a stop fact met, the record reaching the length limit, a
+//!   cancellation ([`Input::Cancelled`]), or a failed row ends it in all three machines. The
+//!   positions it held are released once no launched step of it still runs on the device, and
+//!   its slot, record and execution-cache entry are forgotten then ([`Forget`]).
+//!
+//! # What the composition keeps
+//!
+//! Each machine's invariant holds after every input: `Serving` changes a machine only through
+//! its own transitions. The questions and answers between `Serving` and its backend are tokens
+//! (`Next`, `Grow`, `Launch`, `Publish`): each has private fields, no public constructor and no
+//! `Clone`, so an answer is made only by consuming the question it answers, once.
+//!
+//! A backend that forges the pool's answer to a reservation does not compile:
+//!
+//! ```compile_fail,E0451
+//! use evoserve_core::serving::Grown;
+//! let forged = Grown { request: 1, slot: 0, through: 4, placed: true };
+//! ```
+//!
+//! Nor does one that answers a question twice:
+//!
+//! ```compile_fail,E0382
+//! fn twice(next: evoserve_core::serving::Next) {
+//!     let _ = next.answer(None);
+//!     let _ = next.answer(None);
+//! }
+//! ```
+//!
+//! The backend's assumptions are named in `specs/core.md` §6.4: H1 (chain digests do not
+//! collide), E1 (the executor applies the buffer pool's placement of a step's positions before
+//! the step's `Launch` runs), and E2 (`Launch::finished` is reported only after every rank of
+//! the group ended the batch).
+
+mod ops;
+pub use ops::Answer;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use vstd::prelude::*;
+
+use crate::collections::{DenseMap, FifoQueue};
+use crate::contexts::{
+    BlockKey, ContextDecl, Contexts, Input as CtxInput, Output as CtxOutput, RequestState,
+};
+use crate::fault::{Fault, GroupId, RequestId};
+use crate::key::Key;
+use crate::machine::Machine;
+use crate::requests::{Input as ReqInput, Output as ReqOutput, RecordState, Requests, Stop, Token};
+use crate::scheduler::{
+    Batch, Budget, Input as SchedInput, Launch as SchedLaunch, Output as SchedOutput, Scheduler,
+};
+
+verus! {
+
+// ---------------------------------------------------------------------------
+// What reaches the machine and what leaves it
+// ---------------------------------------------------------------------------
+
+/// A request the daemon routed to this scheduler.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Arrival {
+    pub request: RequestId,
+    /// The prompt's tokens (non-empty, shorter than the length limit).
+    pub prompt: Vec<Token>,
+    pub seed: u64,
+    /// The stop facts the protocol package stated for the request.
+    pub stop: Stop,
+    /// The group whose ranks compute the request's steps.
+    pub home: GroupId,
+    /// The request's immutable execution parameters (sampling, bias, bad words, extras), opaque
+    /// to the core: they reach the backend's execution cache through [`Admit`].
+    pub params: Vec<u8>,
+}
+
+/// Why a request's record ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// A committed token met one of the request's stop facts.
+    Stopped,
+    /// The record reached the length limit.
+    Length,
+    /// The client cancelled the request.
+    Cancelled,
+    /// A step of the request failed, or its result was one no machine takes.
+    Failed,
+    /// The arrival was refused: a request of that number is served already, its prompt is empty
+    /// or no shorter than the length limit, or its group does not exist.
+    Refused,
+}
+
+/// What a client of a request is told.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Tokens `Requests` committed to the request's record, in order.
+    Tokens(Vec<Token>),
+    /// The record ended.
+    End(End),
+}
+
+/// How one row of a launched batch ended on the device.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RowOutcome {
+    /// The row computed: the tokens it committed past the record (empty for a prompt chunk that
+    /// ends before the prompt does), with the model's named outputs for them.
+    Done { tokens: Vec<Token>, named: BTreeMap<String, Vec<u8>> },
+    /// The row failed; the request ends.
+    Failed,
+}
+
+/// One request's row of a launched batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchRow {
+    pub request: RequestId,
+    /// The request's slot: the row of the device's tables its positions are mapped in.
+    pub slot: usize,
+    /// The function the model stated for the step (an index into the deployment's function table).
+    pub function: u32,
+    /// The positions the step computes at most.
+    pub bound: usize,
+    /// The first position the step computes.
+    pub base: usize,
+    /// The positions of the prompt the host stages, `[start, end)`; `None` for a row that
+    /// continues from the device's progress.
+    pub staged: Option<(usize, usize)>,
+    /// Whether the row samples a token after its last position.
+    pub samples: bool,
+}
+
+/// A request's facts, as the model's `next` reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestView {
+    /// The prompt's positions.
+    pub prompt: usize,
+    /// The positions whose results reached the host.
+    pub computed: usize,
+    /// The positions steps still on the device may commit at most.
+    pub in_flight: usize,
+    /// The tokens the request generated, as far as the host knows.
+    pub generated: usize,
+}
+
+/// The model's answer to a [`Next`]. Only [`Next::answer`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Nexted {
+    asked: u64,
+    request: RequestId,
+    forward: Option<(u32, u32)>,
+}
+
+/// The pool's answer to a [`Grow`]. Only [`Grow::placed`] and [`Grow::short`] construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Grown {
+    request: RequestId,
+    slot: usize,
+    through: usize,
+    placed: bool,
+}
+
+/// The end of a launched batch. Only [`Launch::finished`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Finished {
+    launch: SchedLaunch,
+    rows: Vec<LaunchRow>,
+    outcomes: Vec<RowOutcome>,
+}
+
+/// The pool's identities of the blocks a [`Publish`] named. Only [`Publish::learned`] constructs
+/// one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Learned {
+    group: GroupId,
+    blocks: Vec<(usize, BlockKey)>,
+}
+
+/// Everything that reaches [`Serving`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input {
+    Arrived(Arrival),
+    /// The client cancelled the request.
+    Cancelled { request: RequestId },
+    /// The time.
+    Tick { now: u64 },
+    /// The buffer pool would reclaim unheld shared block `block`: it is granted ([`Reclaim`])
+    /// when no request of its group holds it.
+    Reclaim { block: usize },
+    Nexted(Nexted),
+    Grown(Grown),
+    Finished(Finished),
+    Learned(Learned),
+}
+
+/// The execution-cache entry of a request: inserted by consuming it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Admit {
+    request: RequestId,
+    params: Vec<u8>,
+}
+
+/// The question `Model::next` answers for a request.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Next {
+    asked: u64,
+    request: RequestId,
+    view: RequestView,
+}
+
+/// A step's reservation, asked of the buffer pool: place every page of the request's appended
+/// contexts through the positions it names.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Grow {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+    base: usize,
+    top: usize,
+    reserve: Vec<(usize, usize)>,
+}
+
+/// A group's batch of a step the core accepted, every position it writes placed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Launch {
+    launch: SchedLaunch,
+    rows: Vec<LaunchRow>,
+}
+
+/// Blocks a committed step filled, to be published under their keys (read-only shared blocks).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Publish {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+    blocks: Vec<(usize, usize, BlockKey)>,
+}
+
+/// Shared blocks a request's table maps: `(context, index, digest)`, and the overwritten contexts
+/// whose live value is copied from the snapshot at the request's committed prefix.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Map {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+    prefix: usize,
+    blocks: Vec<(usize, usize, Key)>,
+    live: Vec<usize>,
+}
+
+/// Cells of a request's table that it no longer holds: `(context, index)`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Release {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+    cells: Vec<(usize, usize)>,
+}
+
+/// The answer to [`Input::Reclaim`]: whether the pool may free the shared block.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reclaim {
+    block: usize,
+    granted: bool,
+}
+
+/// What a request's client is told.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Emit {
+    request: RequestId,
+    event: Event,
+}
+
+/// The execution-cache entry of a request leaves: removed by consuming it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Forget {
+    request: RequestId,
+}
+
+/// Everything [`Serving`] asks its backend to do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Output {
+    Admit(Admit),
+    Next(Next),
+    Grow(Grow),
+    Launch(Launch),
+    Publish(Publish),
+    Map(Map),
+    Release(Release),
+    Reclaim(Reclaim),
+    Emit(Emit),
+    Forget(Forget),
+    /// The schedule in effect is at fault; the registry unregisters it.
+    Fault(Fault),
+}
+
+impl Next {
+    /// The request the question is about.
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    /// The request's facts the model reads.
+    pub fn view(&self) -> RequestView {
+        self.view
+    }
+
+    /// The model's answer: the function and the positions of the request's next step, or none.
+    pub fn answer(self, forward: Option<(u32, u32)>) -> Input {
+        Input::Nexted(Nexted { asked: self.asked, request: self.request, forward })
+    }
+}
+
+impl Grow {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The step's positions, `[base, top)`.
+    pub fn positions(&self) -> (usize, usize) {
+        (self.base, self.top)
+    }
+
+    /// Per appended context, the position through which its pages must be placed
+    /// (`(context, through)`).
+    pub fn reserve(&self) -> &Vec<(usize, usize)> {
+        &self.reserve
+    }
+
+    /// The pool placed every page the reservation names.
+    pub fn placed(self) -> Input {
+        Input::Grown(Grown { request: self.request, slot: self.slot, through: self.top, placed: true })
+    }
+
+    /// The pool could not place the reservation.
+    pub fn short(self) -> Input {
+        Input::Grown(Grown { request: self.request, slot: self.slot, through: self.top, placed: false })
+    }
+}
+
+impl Launch {
+    /// The group whose ranks run the batch.
+    pub fn group(&self) -> GroupId {
+        self.launch.group()
+    }
+
+    /// The step whose answer launched the batch.
+    pub fn step(&self) -> u64 {
+        self.launch.step()
+    }
+
+    /// The batch's rows, one per request.
+    pub fn rows(&self) -> &Vec<LaunchRow> {
+        &self.rows
+    }
+
+    /// The batch ended on every rank of its group, with each row's outcome (in the order of
+    /// [`Launch::rows`]; a row with no outcome failed).
+    pub fn finished(self, outcomes: Vec<RowOutcome>) -> Input {
+        Input::Finished(Finished { launch: self.launch, rows: self.rows, outcomes })
+    }
+}
+
+impl Publish {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// `(context, index, key)` of each block to publish.
+    pub fn blocks(&self) -> &Vec<(usize, usize, BlockKey)> {
+        &self.blocks
+    }
+
+    /// The pool published the blocks under the identities `ids`, one per block in order; a block
+    /// with no identity was not published.
+    pub fn learned(self, ids: Vec<usize>) -> Input {
+        let mut blocks: Vec<(usize, BlockKey)> = Vec::new();
+        let mut keys = self.blocks;
+        while keys.len() > ids.len()
+            decreases keys@.len(),
+        {
+            let _ = keys.pop();
+        }
+        let n = keys.len();
+        let mut i: usize = n;
+        while i > 0
+            invariant
+                i <= n,
+                n <= ids@.len(),
+                keys@.len() == i,
+            decreases i,
+        {
+            i -= 1;
+            match keys.pop() {
+                Some((_, _, key)) => blocks.push((ids[i], key)),
+                None => {},
+            }
+        }
+        Input::Learned(Learned { group: self.group, blocks })
+    }
+}
+
+impl Map {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The request's committed prefix when the map is of its admission.
+    pub fn prefix(&self) -> usize {
+        self.prefix
+    }
+
+    pub fn blocks(&self) -> &Vec<(usize, usize, Key)> {
+        &self.blocks
+    }
+
+    pub fn live(&self) -> &Vec<usize> {
+        &self.live
+    }
+}
+
+impl Release {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    pub fn cells(&self) -> &Vec<(usize, usize)> {
+        &self.cells
+    }
+}
+
+impl Reclaim {
+    pub fn block(&self) -> usize {
+        self.block
+    }
+
+    pub fn granted(&self) -> bool {
+        self.granted
+    }
+}
+
+impl Admit {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    /// The parameters, taken into the execution cache.
+    pub fn into_params(self) -> Vec<u8> {
+        self.params
+    }
+}
+
+impl Emit {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn event(&self) -> &Event {
+        &self.event
+    }
+
+    pub fn into_event(self) -> Event {
+        self.event
+    }
+}
+
+impl Forget {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The machine's state
+// ---------------------------------------------------------------------------
+
+/// What `Serving` keeps of the request in one `Contexts` slot.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) id: RequestId,
+    pub(crate) group: GroupId,
+    /// The prompt's positions: the ones a step stages from the host.
+    pub(crate) prompt: usize,
+    /// Why the record ended, once it did.
+    pub(crate) ended: Option<End>,
+    /// Whether the request's newest `Contexts` step is a reservation of the pending answer, not
+    /// yet launched.
+    pub(crate) reserved: bool,
+    /// Launched rows of the request whose batch has not ended.
+    pub(crate) rows: usize,
+    /// The open `Next` question, by number.
+    pub(crate) question: Option<u64>,
+    /// `(computed, in_flight)` when the model was last asked.
+    pub(crate) asked_at: (usize, usize),
+    /// The function the model stated for the request's next step.
+    pub(crate) function: u32,
+    /// Cells the request released while launched rows of it still ran: released once they end.
+    pub(crate) deferred: Vec<(usize, usize)>,
+}
+
+/// A work of the pending answer, as its row will launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Planned {
+    pub(crate) group: GroupId,
+    pub(crate) row: LaunchRow,
+}
+
+/// The serving machine of one scheduler.
+#[derive(Debug)]
+pub struct Serving {
+    pub(crate) requests: Requests,
+    pub(crate) contexts: Contexts,
+    pub(crate) scheduler: Scheduler,
+    /// Per `Contexts` slot, the request that holds it.
+    pub(crate) entries: Vec<Option<Entry>>,
+    /// The slot of each request `Serving` holds.
+    pub(crate) ids: DenseMap<RequestId, usize>,
+    /// The accepted answer whose reservations the pool has not all answered: its batches, and its
+    /// works as their rows will launch.
+    pub(crate) pending: Option<(Vec<Batch>, Vec<Planned>)>,
+    /// The overwritten contexts a commit snapshots at the block boundary it crosses.
+    pub(crate) snapshots: Vec<usize>,
+    /// The number the next question is put under.
+    pub(crate) asked: u64,
+    /// Inputs that answered or reported nothing `Serving` asked for, or that a machine refused.
+    /// Each changed nothing of what it named.
+    pub(crate) refused: u64,
+    pub(crate) outputs: FifoQueue<Output>,
+}
+
+impl Serving {
+    /// Structural well-formedness: every machine's invariant, and the tables of `Serving`.
+    pub open(crate) spec fn wf(&self) -> bool {
+        &&& self.requests.inv()
+        &&& self.contexts.inv()
+        &&& self.scheduler.inv()
+        &&& self.ids.wf()
+        &&& self.outputs.wf()
+    }
+
+    /// What every input of `Serving` keeps: each machine stepped only through its own
+    /// transitions, so each one's invariant holds after it.
+    pub open(crate) spec fn spec_composed(pre: Serving, post: Serving) -> bool {
+        &&& post.requests.inv()
+        &&& post.contexts.inv()
+        &&& post.scheduler.inv()
+    }
+
+    /// `post` is `pre` with nothing but its counters and its queued outputs changed.
+    pub open(crate) spec fn spec_same_tables(pre: Serving, post: Serving) -> bool {
+        &&& post.requests == pre.requests
+        &&& post.contexts == pre.contexts
+        &&& post.scheduler == pre.scheduler
+        &&& post.entries@ == pre.entries@
+        &&& post.ids == pre.ids
+        &&& post.pending == pre.pending
+        &&& post.snapshots@ == pre.snapshots@
+    }
+
+    /// Counts an input that changed nothing it named.
+    fn refuse(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_tables(*old(self), *final(self)),
+    {
+        if self.refused < u64::MAX {
+            self.refused = self.refused + 1;
+        }
+    }
+
+    fn emit(&mut self, output: Output)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_tables(*old(self), *final(self)),
+    {
+        self.outputs.push_back(output);
+    }
+
+    /// The number of a new question.
+    fn question(&mut self) -> (res: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_tables(*old(self), *final(self)),
+    {
+        let asked = self.asked;
+        if self.asked < u64::MAX {
+            self.asked = self.asked + 1;
+        }
+        asked
+    }
+
+    /// The slot of `request`, if `Serving` holds it.
+    fn slot_of(&self, request: RequestId) -> (res: Option<usize>)
+        requires
+            self.wf(),
+        ensures
+            match res {
+                Some(slot) => slot < self.entries@.len() && self.entries@[slot as int].is_some()
+                    && slot < self.contexts.reqs@.len(),
+                None => true,
+            },
+    {
+        match self.ids.get(&request) {
+            Some(slot) => {
+                let slot = *slot;
+                if slot < self.entries.len() && self.entries[slot].is_some() && slot < self.contexts.reqs.len() {
+                    Some(slot)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Takes the entry of `slot` out, leaving `None`.
+    fn take_entry(&mut self, slot: usize) -> (res: Option<Entry>)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            final(self).entries@.len() == old(self).entries@.len(),
+            final(self).contexts == old(self).contexts,
+    {
+        let mut entry: Option<Entry> = None;
+        self.entries.set_and_swap(slot, &mut entry);
+        entry
+    }
+
+    /// Puts `entry` back into `slot`.
+    fn put_entry(&mut self, slot: usize, entry: Option<Entry>)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            final(self).entries@.len() == old(self).entries@.len(),
+            final(self).contexts == old(self).contexts,
+    {
+        let mut entry = entry;
+        self.entries.set_and_swap(slot, &mut entry);
+    }
+}
+
+/// `items` in the reverse order: popping the result yields them in their order.
+pub(crate) fn reversed<T>(items: Vec<T>) -> (res: Vec<T>)
+    ensures
+        res@.len() == items@.len(),
+{
+    let mut items = items;
+    let mut out: Vec<T> = Vec::with_capacity(items.len());
+    let ghost n = items@.len();
+    while items.len() > 0
+        invariant
+            out@.len() + items@.len() == n,
+        decreases items@.len(),
+    {
+        match items.pop() {
+            Some(item) => out.push(item),
+            None => {},
+        }
+    }
+    out
+}
+
+/// A copy of `indices`.
+fn copy_indices(indices: &Vec<usize>) -> (res: Vec<usize>)
+    ensures
+        res@ == indices@,
+{
+    let mut out: Vec<usize> = Vec::with_capacity(indices.len());
+    let mut i: usize = 0;
+    while i < indices.len()
+        invariant
+            i <= indices@.len(),
+            out@ == indices@.subrange(0, i as int),
+        decreases indices@.len() - i,
+    {
+        out.push(indices[i]);
+        i += 1;
+        proof {
+            assert(out@ =~= indices@.subrange(0, i as int));
+        }
+    }
+    proof {
+        assert(out@ =~= indices@);
+    }
+    out
+}
+
+/// A copy of `tokens`.
+fn copy_tokens(tokens: &Vec<Token>) -> (res: Vec<Token>)
+    ensures
+        res@ == tokens@,
+{
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut i: usize = 0;
+    while i < tokens.len()
+        invariant
+            i <= tokens@.len(),
+            out@ == tokens@.subrange(0, i as int),
+        decreases tokens@.len() - i,
+    {
+        out.push(tokens[i]);
+        i += 1;
+        proof {
+            assert(out@ =~= tokens@.subrange(0, i as int));
+        }
+    }
+    proof {
+        assert(out@ =~= tokens@);
+    }
+    out
+}
+
+impl Serving {
+    /// A serving machine over `groups` groups within `budget`, holding contexts of `decls` in
+    /// blocks of `block_size` positions for requests of at most `max_len` positions, `stall` the
+    /// steps a ready request may be passed over. A request has at most `budget.call_window`
+    /// steps in flight, each of at most `max_bound` positions; `snapshots` names the overwritten
+    /// contexts a commit snapshots at a block boundary. `None` when a dimension is `0` or a
+    /// declaration is one the context layer cannot run.
+    pub fn try_new(
+        groups: u32,
+        budget: Budget,
+        stall: u32,
+        block_size: usize,
+        max_len: usize,
+        max_bound: usize,
+        decls: Vec<ContextDecl>,
+        snapshots: Vec<usize>,
+    ) -> (res: Option<Serving>)
+        ensures
+            match res {
+                Some(s) => s.wf(),
+                None => true,
+            },
+    {
+        if groups == 0 || budget.call_window == 0 {
+            return None;
+        }
+        let window = budget.call_window as usize;
+        let contexts = match Contexts::try_new(block_size, max_len, max_bound, window, decls, groups as usize) {
+            Some(c) => c,
+            None => return None,
+        };
+        let mut ranks: Vec<u32> = Vec::new();
+        ranks.push(0);
+        let requests = Requests::from_ranks(ranks, window);
+        let scheduler = Scheduler::new(groups, budget, stall);
+        Some(Serving {
+            requests,
+            contexts,
+            scheduler,
+            entries: Vec::new(),
+            ids: DenseMap::new(),
+            pending: None,
+            snapshots,
+            asked: 0,
+            refused: 0,
+            outputs: FifoQueue::new(),
+        })
+    }
+}
+
+} // verus!

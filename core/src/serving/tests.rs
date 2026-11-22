@@ -1,0 +1,454 @@
+//! Behaviour of the serving machine through its inputs and outputs: a request's life from arrival
+//! to forgetting, what a refused answer, a short reservation, a cancellation and a reclaim leave
+//! behind, and that what a client is told is what `Requests` committed.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU32;
+
+use super::*;
+use crate::contexts::Kind;
+use crate::decision::{Candidates, Pick};
+use crate::machine::{Machine, drain};
+
+/// The outputs of the last input, once the machines' invariants and the agreements between
+/// them were checked.
+fn settled(s: &mut Serving) -> Vec<Output> {
+    if let Err(err) = s.check() {
+        panic!("the machines disagree: {err}");
+    }
+    drain(s)
+}
+
+/// Block size of the tests' contexts.
+const B: usize = 4;
+
+fn serving(window: u32) -> Serving {
+    let budget = Budget {
+        tokens: 64,
+        requests: 8,
+        queue_depth: 2,
+        call_window: window,
+    };
+    Serving::try_new(
+        1,
+        budget,
+        1000,
+        B,
+        64,
+        16,
+        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        Vec::new(),
+    )
+    .expect("valid parameters")
+}
+
+fn stop(max_tokens: u32) -> Stop {
+    Stop {
+        max_tokens,
+        min_tokens: 0,
+        eos: vec![99],
+        ignore_eos: false,
+    }
+}
+
+fn arrive(s: &mut Serving, request: RequestId, prompt: &[Token], max_tokens: u32) -> Vec<Output> {
+    s.take(Input::Arrived(Arrival {
+        request,
+        prompt: prompt.to_vec(),
+        seed: 0,
+        stop: stop(max_tokens),
+        home: 0,
+        params: vec![request as u8],
+    }));
+    settled(s)
+}
+
+/// Every output of `outputs` that is a question to the model, answered with `positions` of
+/// function 0 for each, and the outputs that answer gives.
+fn answer_next(s: &mut Serving, outputs: Vec<Output>, positions: u32) -> Vec<Output> {
+    let mut rest = Vec::new();
+    for output in outputs {
+        match output {
+            Output::Next(next) => {
+                s.take(next.answer(Some((0, positions))));
+                rest.extend(settled(s));
+            }
+            other => rest.push(other),
+        }
+    }
+    rest
+}
+
+/// A schedule that computes `tokens` of every lent request on the first lent group.
+fn every<'s>(
+    tokens: &BTreeMap<RequestId, u32>,
+) -> impl FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s> + '_ {
+    move |requests, groups| {
+        let Some((group, _)) = groups.split().into_iter().next() else {
+            return Vec::new();
+        };
+        let work: Vec<(Pick<'s, RequestId>, NonZeroU32)> = requests
+            .split()
+            .into_iter()
+            .map(|(pick, id)| (pick, NonZeroU32::new(tokens[&id]).expect("a token")))
+            .collect();
+        vec![(group, work)]
+    }
+}
+
+fn decide(s: &mut Serving, tokens: &[(RequestId, u32)]) -> Vec<Output> {
+    let tokens: BTreeMap<RequestId, u32> = tokens.iter().copied().collect();
+    s.decide(|requests, groups| every(&tokens)(requests, groups));
+    settled(s)
+}
+
+/// Places every reservation of `outputs` and returns the outputs that gives (the launches among
+/// them).
+fn place(s: &mut Serving, outputs: Vec<Output>) -> Vec<Output> {
+    let mut rest = Vec::new();
+    for output in outputs {
+        match output {
+            Output::Grow(grow) => {
+                s.take(grow.placed());
+                rest.extend(settled(s));
+            }
+            other => rest.push(other),
+        }
+    }
+    rest
+}
+
+fn launches(outputs: &mut Vec<Output>) -> VecDeque<Launch> {
+    let mut found = VecDeque::new();
+    let mut rest = Vec::new();
+    for output in outputs.drain(..) {
+        match output {
+            Output::Launch(launch) => found.push_back(launch),
+            other => rest.push(other),
+        }
+    }
+    *outputs = rest;
+    found
+}
+
+fn finish(s: &mut Serving, launch: Launch, tokens: &[&[Token]]) -> Vec<Output> {
+    let outcomes = tokens
+        .iter()
+        .map(|t| RowOutcome::Done {
+            tokens: t.to_vec(),
+            named: BTreeMap::new(),
+        })
+        .collect();
+    s.take(launch.finished(outcomes));
+    settled(s)
+}
+
+/// What the client of each request is told, in order.
+fn told(outputs: &[Output]) -> Vec<(RequestId, &Event)> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Emit(emit) => Some((emit.request(), emit.event())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn contains<F: Fn(&Output) -> bool>(outputs: &[Output], f: F) -> bool {
+    outputs.iter().any(f)
+}
+
+/// A request's prompt is computed in one step, then one token a step: what its client is told
+/// is each token `Requests` committed, ending at its token limit, and the request then leaves
+/// every machine and the execution cache.
+#[test]
+fn a_request_is_served_from_arrival_to_forgetting() {
+    let mut s = serving(2);
+
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 3);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Admit(a) if a.request() == 7)
+    ));
+    let next = out.iter().find_map(|o| match o {
+        Output::Next(next) => Some(next.view()),
+        _ => None,
+    });
+    assert_eq!(
+        next,
+        Some(RequestView {
+            prompt: 5,
+            computed: 0,
+            in_flight: 0,
+            generated: 0
+        })
+    );
+
+    // The prompt: the model states 5 positions; the schedule gives them; the pool places them.
+    let out = answer_next(&mut s, out, 5);
+    assert!(
+        out.iter()
+            .all(|o| matches!(o, Output::Admit(_) | Output::Map(_)))
+    );
+    let out = decide(&mut s, &[(7, 5)]);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Grow(g) if g.positions() == (0, 5))
+    ));
+    assert!(
+        !contains(&out, |o| matches!(o, Output::Launch(_))),
+        "nothing launches before placement"
+    );
+    let mut out = place(&mut s, out);
+    let mut launched = launches(&mut out);
+    let launch = launched.pop_front().expect("the prompt step launches");
+    assert_eq!(launch.rows()[0].staged, Some((0, 5)));
+    assert!(launch.rows()[0].samples);
+    // The model is asked again once the step is in flight.
+    let _ = answer_next(&mut s, out, 1);
+
+    // The step ends with the token it sampled.
+    let out = finish(&mut s, launch, &[&[10]]);
+    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![10]))]);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Publish(p) if p.blocks().len() == 1)
+    ));
+    let out = answer_next(&mut s, out, 1);
+
+    // Two more decode steps; the second meets the token limit.
+    let mut all = Vec::new();
+    for token in [11, 12] {
+        let out = decide(&mut s, &[(7, 1)]);
+        let mut out = place(&mut s, out);
+        let launch = launches(&mut out)
+            .pop_front()
+            .expect("a decode step launches");
+        assert_eq!(launch.rows()[0].staged, None);
+        // The model is asked again once the step is in flight.
+        all.extend(answer_next(&mut s, out, 1));
+        let out = finish(&mut s, launch, &[&[token]]);
+        all.extend(answer_next(&mut s, out, 1));
+    }
+    assert_eq!(
+        told(&all),
+        vec![
+            (7, &Event::Tokens(vec![11])),
+            (7, &Event::Tokens(vec![12])),
+            (7, &Event::End(End::Stopped))
+        ]
+    );
+    assert!(contains(
+        &all,
+        |o| matches!(o, Output::Forget(f) if f.request() == 7)
+    ));
+    assert!(!s.ids.contains_key(&7));
+    assert_eq!(s.refused, 0);
+    let _ = out;
+}
+
+/// An answer that computes more tokens than the model stated is refused whole: it reserves
+/// nothing, asks the pool nothing and launches nothing, and the next answer is lent the same
+/// candidates.
+#[test]
+fn a_refused_answer_leaves_no_effect() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3], 8);
+    let _ = answer_next(&mut s, out, 3);
+    let before = s.candidates();
+    let steps = s.contexts.requests()[0].steps.len();
+
+    let out = decide(&mut s, &[(1, 4)]);
+    assert_eq!(out.len(), 1);
+    assert!(matches!(
+        &out[0],
+        Output::Fault(Fault::BeyondPending {
+            request: 1,
+            tokens: 4,
+            ..
+        })
+    ));
+    assert!(!s.deciding());
+    assert_eq!(s.contexts.requests()[0].steps.len(), steps);
+    assert_eq!(s.candidates(), before);
+
+    // The same request with what the model stated is accepted.
+    let out = decide(&mut s, &[(1, 3)]);
+    assert!(contains(&out, |o| matches!(o, Output::Grow(_))));
+}
+
+/// A reservation the pool cannot place launches nothing: its positions are released, and the
+/// request is lent again with the positions the model stated.
+#[test]
+fn a_short_reservation_launches_nothing_and_releases_its_positions() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5, 6], 8);
+    let _ = answer_next(&mut s, out, 6);
+    let out = decide(&mut s, &[(1, 6)]);
+    let mut released = Vec::new();
+    for output in out {
+        if let Output::Grow(grow) = output {
+            s.take(grow.short());
+            released.extend(settled(&mut s));
+        }
+    }
+    assert!(contains(
+        &released,
+        |o| matches!(o, Output::Release(r) if !r.cells().is_empty())
+    ));
+    assert!(!contains(&released, |o| matches!(o, Output::Launch(_))));
+    assert!(!s.deciding());
+    assert_eq!(s.contexts.requests()[0].steps.len(), 0);
+    assert_eq!(s.candidates().0, vec![1]);
+}
+
+/// A request cancelled while a step of it runs is told it ended at once, but the positions it
+/// held are released, and it is forgotten, only once that step's batch ended: until then the
+/// device may still write them.
+#[test]
+fn a_cancelled_request_releases_its_positions_once_its_batch_ended() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(1, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("launched");
+
+    s.take(Input::Cancelled { request: 1 });
+    let out = settled(&mut s);
+    assert_eq!(told(&out), vec![(1, &Event::End(End::Cancelled))]);
+    assert!(!contains(&out, |o| matches!(
+        o,
+        Output::Release(_) | Output::Forget(_)
+    )));
+
+    let out = finish(&mut s, launch, &[&[10]]);
+    assert!(
+        told(&out).is_empty(),
+        "a cancelled request's tokens reach no client"
+    );
+    assert!(contains(&out, |o| matches!(o, Output::Release(_))));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+    ));
+}
+
+/// A shared block a request holds is never reclaimed; once nothing holds it the pool may free it,
+/// and a later request with the same prompt does not map it.
+#[test]
+fn a_reclaimed_block_cannot_be_mapped() {
+    let mut s = serving(2);
+    let prompt = [1, 2, 3, 4, 5, 6];
+    let out = arrive(&mut s, 1, &prompt, 2);
+    let _ = answer_next(&mut s, out, 6);
+    let out = decide(&mut s, &[(1, 6)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("launched");
+    let out = finish(&mut s, launch, &[&[10]]);
+
+    // The pool publishes the filled block under identity 100.
+    let mut rest = Vec::new();
+    for output in out {
+        match output {
+            Output::Publish(publish) => {
+                assert_eq!(publish.blocks().len(), 1);
+                s.take(publish.learned(vec![100]));
+                rest.extend(settled(&mut s));
+            }
+            other => rest.push(other),
+        }
+    }
+    s.take(Input::Reclaim { block: 100 });
+    let out = settled(&mut s);
+    assert!(matches!(&out[..], [Output::Reclaim(r)] if r.block() == 100 && !r.granted()));
+
+    // A second request with the same prompt maps it.
+    let out = arrive(&mut s, 2, &prompt, 2);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.prefix() == B && m.blocks().len() == 1)
+    ));
+    s.take(Input::Cancelled { request: 2 });
+    let _ = settled(&mut s);
+
+    // The first request ends; nothing holds the block, and the pool may free it.
+    s.take(Input::Cancelled { request: 1 });
+    let _ = settled(&mut s);
+    s.take(Input::Reclaim { block: 100 });
+    let out = settled(&mut s);
+    assert!(matches!(&out[..], [Output::Reclaim(r)] if r.block() == 100 && r.granted()));
+
+    // A third request with the same prompt maps nothing.
+    let out = arrive(&mut s, 3, &prompt, 2);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.prefix() == 0 && m.blocks().is_empty())
+    ));
+}
+
+/// An arrival the core cannot serve is refused and told so: a request number served already, an
+/// empty prompt, one no shorter than the length limit, a group that does not exist.
+#[test]
+fn an_arrival_the_core_cannot_serve_is_refused() {
+    let mut s = serving(2);
+    let _ = arrive(&mut s, 1, &[1, 2], 8);
+    for (request, prompt, home) in [
+        (1, vec![1, 2], 0),
+        (2, vec![], 0),
+        (3, vec![0; 64], 0),
+        (4, vec![1], 5),
+    ] {
+        s.take(Input::Arrived(Arrival {
+            request,
+            prompt,
+            seed: 0,
+            stop: stop(8),
+            home,
+            params: Vec::new(),
+        }));
+        let out = settled(&mut s);
+        assert_eq!(told(&out), vec![(request, &Event::End(End::Refused))]);
+    }
+    assert_eq!(
+        s.contexts
+            .requests()
+            .iter()
+            .filter(|r| r.state != RequestState::Free)
+            .count(),
+        1
+    );
+}
+
+/// Two steps of a request are in flight at once; each lands in order and its token reaches the
+/// client in order.
+#[test]
+fn two_steps_of_a_request_in_flight_land_in_order() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3], 8);
+    let _ = answer_next(&mut s, out, 3);
+    let out = decide(&mut s, &[(1, 3)]);
+    let mut out = place(&mut s, out);
+    let first = launches(&mut out).pop_front().expect("first step");
+    // The model is asked again with the step in flight, and states one more position.
+    let out = answer_next(&mut s, out, 1);
+    assert!(out.is_empty());
+    let out = decide(&mut s, &[(1, 1)]);
+    let mut out = place(&mut s, out);
+    let second = launches(&mut out).pop_front().expect("second step");
+    assert_eq!(second.rows()[0].base, 3);
+    assert_eq!(second.rows()[0].staged, None);
+
+    let mut told_all = Vec::new();
+    let out = finish(&mut s, first, &[&[10]]);
+    told_all.extend(told(&out).into_iter().map(|(r, e)| (r, format!("{e:?}"))));
+    let out = finish(&mut s, second, &[&[11]]);
+    told_all.extend(told(&out).into_iter().map(|(r, e)| (r, format!("{e:?}"))));
+    assert_eq!(
+        told_all,
+        vec![
+            (1, "Tokens([10])".to_owned()),
+            (1, "Tokens([11])".to_owned())
+        ]
+    );
+}

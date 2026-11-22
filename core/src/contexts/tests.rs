@@ -418,6 +418,30 @@ fn withdraw_and_short_release_their_reservations() {
     );
 }
 
+/// A request ends whatever it has in flight: a waiting one and a running one with no step in
+/// flight are discarded too, holding nothing afterwards, and their slots are then reusable. A
+/// request that ended is not discarded again.
+#[test]
+fn a_waiting_or_idle_running_request_is_discarded() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let waiting = add(&mut m, 0, vec![1, 2, 3]);
+    let idle = add(&mut m, 0, vec![4, 5, 6]);
+    admit_request(&mut m, idle);
+
+    for r in [waiting, idle] {
+        assert!(matches!(
+            take(&mut m, Input::Discard { request: r }).as_slice(),
+            [Output::Discarded { request, .. }] if *request == r
+        ));
+        assert_eq!(m.requests()[r].state, RequestState::Done);
+        assert!(refused(&take(&mut m, Input::Discard { request: r })));
+        assert_eq!(
+            take(&mut m, Input::Forget { request: r }),
+            vec![Output::Forgotten { request: r }]
+        );
+    }
+}
+
 #[test]
 fn forget_then_add_request_reuses_the_slot() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);

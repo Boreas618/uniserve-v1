@@ -1677,6 +1677,24 @@ fn trim_request(
 // ---------------------------------------------------------------------------
 
 impl Contexts {
+    /// `Upper(r)`: the committed positions of request `request` and the bounds of its steps in
+    /// flight, the position the next `Pick` reserves from.
+    pub(crate) fn upper_of(&self, request: usize) -> (res: usize)
+        requires
+            self.wf(),
+            request < self.reqs@.len(),
+        ensures
+            res as int == spec_upper(self.reqs@[request as int]),
+    {
+        let ghost p = self.reqs@[request as int];
+        proof {
+            lemma_req_inv(*self);
+            assert(req_body(*self, p));
+            assert(p.steps@.subrange(0, p.steps@.len() as int) =~= p.steps@);
+        }
+        upper_through(&self.reqs[request], self.reqs[request].steps.len())
+    }
+
     /// `Input::Pick`: queues a step of running request `request` with `bound` positions past
     /// `Upper(r)` (`1 <= bound <= max_bound`, at most `max_in_flight` steps in flight, through
     /// at most `max_len`). In each appended context every empty cell of a block holding one of
@@ -1689,6 +1707,7 @@ impl Contexts {
         ensures
             final(self).wf(),
             spec_pick(*old(self), *final(self), request, bound) || spec_stutter(*old(self), *final(self)),
+            spec_pick_enabled(*old(self), request, bound) ==> spec_pick(*old(self), *final(self), request, bound),
     {
         let ghost pre = *self;
 
@@ -1900,6 +1919,7 @@ impl Contexts {
         ensures
             final(self).wf(),
             spec_withdraw(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+            spec_withdraw_enabled(*old(self), request) ==> spec_withdraw(*old(self), *final(self), request),
     {
         let ghost pre = *self;
 

@@ -1652,6 +1652,162 @@ impl Scheduler {
         self.now
     }
 
+    /// The outputs queued and not yet taken.
+    pub(crate) fn queued(&self) -> (res: usize)
+        requires
+            self.inv(),
+        ensures
+            res as nat == self.spec_outputs().len(),
+    {
+        self.outputs.len()
+    }
+
+    /// The step the next question names: `u64::MAX` once every step number is spent.
+    pub(crate) fn question(&self) -> (res: u64)
+        ensures
+            res == self.spec_question(),
+    {
+        self.step
+    }
+
+    /// Whether the end of the batch launched at `step` on `group` is the end of the oldest batch
+    /// in flight there, the only end [`Input::Finished`] takes.
+    pub(crate) fn finishes_oldest(&self, step: u64, group: GroupId) -> (res: bool)
+        ensures
+            res == self.spec_finishes_oldest(step, group),
+    {
+        let g = group as usize;
+        g < self.group_steps.len() && self.group_steps[g].len() > 0 && self.group_steps[g][0] == step
+    }
+
+    /// Whether `batches` has the form an answer of the step's decision has
+    /// ([`Self::spec_batches_formed`]): what the decision's brand gives a schedule's answer, checked
+    /// for an answer held across inputs, whose candidates may since have changed.
+    pub(crate) fn formed(&self, batches: &Vec<Batch>) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res ==> self.spec_batches_formed(batches@),
+    {
+        let n = batches.len();
+        let mut bi: usize = 0;
+        while bi < n
+            invariant
+                self.inv(),
+                bi <= n,
+                n == batches@.len(),
+                forall|i: int| 0 <= i < bi ==> self.spec_group_free(#[trigger] batches@[i].group),
+                forall|i: int, j: int| 0 <= i < bi && 0 <= j < n && i != j ==>
+                    #[trigger] batches@[i].group != #[trigger] batches@[j].group,
+                forall|i: int, wi: int| 0 <= i < bi && 0 <= wi < batches@[i].work@.len() ==> {
+                    let w = #[trigger] batches@[i].work@[wi];
+                    &&& self.spec_requests_map().dom().contains(w.request)
+                    &&& self.spec_requests_map()[w.request].2 < self.spec_budget().call_window
+                    &&& w.tokens >= 1
+                },
+                forall|i: int, wi: int, j: int, wj: int|
+                    0 <= i < bi && 0 <= wi < batches@[i].work@.len()
+                    && 0 <= j < n && 0 <= wj < batches@[j].work@.len() && (i != j || wi != wj) ==>
+                        #[trigger] batches@[i].work@[wi].request != #[trigger] batches@[j].work@[wj].request,
+            decreases n - bi,
+        {
+            let group = batches[bi].group;
+            if !self.is_group_free(group) {
+                return false;
+            }
+            let mut bj: usize = 0;
+            while bj < n
+                invariant
+                    bj <= n,
+                    n == batches@.len(),
+                    group == batches@[bi as int].group,
+                    forall|j: int| 0 <= j < bj && j != bi ==> batches@[j].group != group,
+                decreases n - bj,
+            {
+                if bj != bi && batches[bj].group == group {
+                    return false;
+                }
+                bj += 1;
+            }
+
+            let work = &batches[bi].work;
+            let m = work.len();
+            let mut wi: usize = 0;
+            while wi < m
+                invariant
+                    self.inv(),
+                    wi <= m,
+                    bi < n,
+                    n == batches@.len(),
+                    *work == batches@[bi as int].work,
+                    m == work@.len(),
+                    forall|k: int| 0 <= k < wi ==> {
+                        let w = #[trigger] work@[k];
+                        &&& self.spec_requests_map().dom().contains(w.request)
+                        &&& self.spec_requests_map()[w.request].2 < self.spec_budget().call_window
+                        &&& w.tokens >= 1
+                    },
+                    forall|k: int, j: int, wj: int|
+                        0 <= k < wi && 0 <= j < n && 0 <= wj < batches@[j].work@.len()
+                        && (bi as int != j || k != wj) ==>
+                            #[trigger] work@[k].request != #[trigger] batches@[j].work@[wj].request,
+                decreases m - wi,
+            {
+                let request = work[wi].request;
+                if work[wi].tokens == 0 || self.pending(request).is_none()
+                    || self.request_in_flight(request) >= self.budget.call_window
+                {
+                    return false;
+                }
+
+                // No other piece of work of the answer names the request.
+                let mut bj: usize = 0;
+                while bj < n
+                    invariant
+                        bj <= n,
+                        bi < n,
+                        wi < m,
+                        n == batches@.len(),
+                        *work == batches@[bi as int].work,
+                        m == work@.len(),
+                        request == work@[wi as int].request,
+                        forall|j: int, wj: int| 0 <= j < bj && 0 <= wj < batches@[j].work@.len()
+                            && (bi as int != j || wi as int != wj) ==>
+                                #[trigger] batches@[j].work@[wj].request != request,
+                    decreases n - bj,
+                {
+                    let other = &batches[bj].work;
+                    let mut wj: usize = 0;
+                    while wj < other.len()
+                        invariant
+                            bj < n,
+                            wi < m,
+                            n == batches@.len(),
+                            *other == batches@[bj as int].work,
+                            *work == batches@[bi as int].work,
+                            m == work@.len(),
+                            request == work@[wi as int].request,
+                            forall|j: int, wj2: int| 0 <= j < bj && 0 <= wj2 < batches@[j].work@.len()
+                                && (bi as int != j || wi as int != wj2) ==>
+                                    #[trigger] batches@[j].work@[wj2].request != request,
+                            forall|wj2: int| 0 <= wj2 < wj && (bi != bj || wi as int != wj2) ==>
+                                #[trigger] other@[wj2].request != request,
+                        decreases other@.len() - wj,
+                    {
+                        if (bj != bi || wj != wi) && other[wj].request == request {
+                            return false;
+                        }
+                        wj += 1;
+                    }
+                    bj += 1;
+                }
+                wi += 1;
+            }
+            bi += 1;
+        }
+        true
+    }
+
     /// Binary search over sorted `self.requests` returning either `Ok(idx)` where
     /// `requests[idx].0 == id` or `Err(pos)` where `id` should be inserted to preserve sortedness.
     fn search_request(&self, id: RequestId) -> (res: Result<usize, usize>)
@@ -2393,7 +2549,7 @@ impl Scheduler {
     /// # Errors
     ///
     /// The first fault found, in the order the answer lists its work.
-    fn check(&self, batches: &[Batch]) -> (res: Result<(), Fault>)
+    pub(crate) fn check(&self, batches: &[Batch]) -> (res: Result<(), Fault>)
         requires
             self.inv(),
             self.spec_batches_formed(batches@),
@@ -4527,7 +4683,7 @@ impl Scheduler {
     /// judges the step and its batches launch under the decision's step.
     #[verifier::spinoff_prover]
     #[verifier::rlimit(200)]
-    fn apply(&mut self, batches: Vec<Batch>)
+    pub(crate) fn apply(&mut self, batches: Vec<Batch>)
         requires
             old(self).inv(),
             old(self).spec_batches_formed(batches@),
@@ -4759,6 +4915,25 @@ impl Machine for Scheduler {
     }
 
     fn next(&mut self) -> Option<Output> {
+        self.take_output()
+    }
+}
+
+impl Scheduler {
+    /// The next output, in the order the machine produced them ([`Machine::next`]): taking it
+    /// changes nothing but the output queue.
+    pub(crate) fn take_output(&mut self) -> (res: Option<Output>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_same_config(*old(self), *final(self)),
+            Self::spec_same_groups(*old(self), *final(self)),
+            final(self).spec_requests_map() == old(self).spec_requests_map(),
+            final(self).spec_question() == old(self).spec_question(),
+            final(self).spec_now() == old(self).spec_now(),
+            final(self).spec_refused() == old(self).spec_refused(),
+    {
         self.outputs.pop_front()
     }
 }
@@ -7568,7 +7743,7 @@ impl Scheduler {
 
     /// The batches `decide` answers the step's decision with, each pick read back as the request
     /// or group it names.
-    fn answered<F>(&self, decide: F) -> Vec<Batch>
+    pub(crate) fn answered<F>(&self, decide: F) -> Vec<Batch>
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {

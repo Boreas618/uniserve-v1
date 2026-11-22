@@ -272,14 +272,14 @@ THEOREM StepReclaim ==
     BY <1>2, <1>3, <1>5, RInvIndInvPrime
 
 -----------------------------------------------------------------------------
-(* Discard: a request ends with steps in flight and releases everything.   *)
+(* Discard: a waiting or running request ends and releases everything.    *)
 
 THEOREM StepDiscard ==
   ASSUME IndInv, NEW r \in Requests, Discard(r)
   PROVE  IndInv'
   <1>0. TypeInv /\ CatalogInv
     BY DEF IndInv
-  <1>1. /\ phase[r] = "running" /\ steps[r] # <<>>
+  <1>1. /\ phase[r] \in {"waiting", "running"}
         /\ tab' = [x \in Requests |-> IF x \in {r} THEN Empty ELSE tab[x]]
         /\ live' = [x \in Requests |-> IF x \in {r} THEN NoLive ELSE live[x]]
         /\ pval' = [x \in Requests |-> IF x \in {r} THEN BlankTab ELSE pval[x]]

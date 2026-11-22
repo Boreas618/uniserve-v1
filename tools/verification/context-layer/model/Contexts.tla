@@ -501,13 +501,12 @@ Commit(r) ==
               \cup (IF ("faultKept" \o r) \in seen THEN {"faultCommit"} ELSE {})
     /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
 
-\* The request ends while steps are in flight (a stop string matched, the
-\* client cancelled): no step in flight commits, and every position it
-\* reserved is released with the request's other private positions.
-\* `DiscardKeeps` keeps the request's positions.
+\* A waiting or running request ends, whatever steps it has in flight (a stop
+\* fact met, the client cancelled, a step of it failed): no step in flight
+\* commits, and every position it reserved is released with the request's
+\* other private positions. `DiscardKeeps` keeps the request's positions.
 Discard(r) ==
-    /\ phase[r] = "running"
-    /\ steps[r] # <<>>
+    /\ phase[r] \in {"waiting", "running"}
     /\ IF "DiscardKeeps" \in Hazards THEN UNCHANGED <<tab, live, pval, lval>> ELSE ReleaseAll({r})
     /\ phase' = [phase EXCEPT ![r] = "done"]
     /\ n' = [n EXCEPT ![r] = 0]

@@ -310,8 +310,8 @@ proof fn lemma_forget_preserves(pre: Contexts, post: Contexts, r: usize)
     };
 }
 
-/// `Discard` and `Preempt` preserve the invariant, C7 and C11: running request `r` ends or waits
-/// with its record, holding nothing, and every other request is unchanged.
+/// `Discard` and `Preempt` preserve the invariant, C7 and C11: waiting or running request `r`
+/// ends or waits with its record, holding nothing, and every other request is unchanged.
 proof fn lemma_end_preserves(pre: Contexts, post: Contexts, r: int)
     requires
         pre.state_wf(),
@@ -321,7 +321,7 @@ proof fn lemma_end_preserves(pre: Contexts, post: Contexts, r: int)
         spec_shared_same(pre, post),
         0 <= r < pre.reqs@.len(),
         spec_others_same(pre, post, r),
-        pre.reqs@[r].state == RequestState::Running,
+        pre.reqs@[r].state == RequestState::Running || pre.reqs@[r].state == RequestState::Waiting,
         ({
             let q = post.reqs@[r];
             &&& q.state == RequestState::Done || q.state == RequestState::Waiting
@@ -740,7 +740,7 @@ impl Contexts {
     }
 
     /// The lowest `Free` slot, or `reqs.len()` when none is free (`spec_first_free`).
-    fn first_free(&self) -> (r: usize)
+    pub(crate) fn first_free(&self) -> (r: usize)
         ensures
             r as int == spec_first_free(self.reqs@, 0),
     {
@@ -854,6 +854,7 @@ impl Contexts {
         ensures
             final(self).wf(),
             spec_forget(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+            spec_forget_enabled(*old(self), request) ==> spec_forget(*old(self), *final(self), request),
     {
         if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Done) {
             self.emit(Output::Rejected { reason: "forget: no ended request" });
@@ -1304,18 +1305,20 @@ impl Contexts {
         }
     }
 
-    /// `Input::Discard`.
+    /// `Input::Discard`: waiting or running request `request` ends; none of its steps in flight
+    /// commits and every position it holds is released. Accepted whenever it is enabled.
     pub(crate) fn discard(&mut self, request: usize)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             spec_discard(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+            spec_discard_enabled(*old(self), request) ==> spec_discard(*old(self), *final(self), request),
     {
-        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running)
-            || self.reqs[request].steps.len() == 0
+        if request >= self.reqs.len()
+            || !matches!(self.reqs[request].state, RequestState::Running | RequestState::Waiting)
         {
-            self.emit(Output::Rejected { reason: "discard: no running request with steps in flight" });
+            self.emit(Output::Rejected { reason: "discard: no waiting or running request" });
             return;
         }
 
