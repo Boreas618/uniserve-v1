@@ -346,8 +346,17 @@ impl Op for VerifyCommit {
 ///
 /// A kernel chooses each row's token from its logits under the record: a step with no draws
 /// takes each row's largest shaped logit; any other draws from each row's shaped distribution
-/// and states which rows' draws are valid. Every field but the draws, the extra tokens and the
-/// validity is lent by every step that lends a record.
+/// and states which rows' draws are valid. Every field but the draws, the extra tokens, the
+/// validity, the scores and a strided step's tree is lent by every step that lends a record.
+///
+/// In a step whose bucket has a stride above one ([`Bucket::stride`]), every token is a sampling
+/// row: row `r · stride + u` is token `u` of request `r`, whose `stride` tokens form a tree
+/// ([`Self::inputs`], [`Self::parents`]). Its penalties weigh its slot's counts plus the ids of
+/// the tokens on its path to the root, `inputs[r, v]` for `v = u`, `parents[r, u]`, … up to the
+/// root, which is not added: the slot's counts already hold the root, the token the commit before
+/// installed.
+///
+/// [`Bucket::stride`]: crate::schedule::Bucket::stride
 pub struct Sampling {
     /// `[rows, PARAMETER_COLUMNS]` F32: each row's parameters ([`parameters`]).
     pub parameters: Tensor,
@@ -391,6 +400,14 @@ pub struct Sampling {
     pub draft_logprobs: Tensor,
     /// `[rows]` I32, written: each draft's rank in its row.
     pub draft_ranks: Tensor,
+    /// `[requests, stride]` U32: each request's token ids in a strided step (`Batch::ids`), the
+    /// tree its rows' penalty histories follow; unbound for a step of stride one or a packed
+    /// step.
+    pub inputs: Tensor,
+    /// `[requests, stride]` I32: each token's parent among its request's tokens
+    /// (`Batch::parents`), −1 for the root and for a column of no proposal; unbound with
+    /// `inputs`.
+    pub parents: Tensor,
 }
 
 /// The sampling record the step in progress lends, `None` where it lends none (a step outside
@@ -424,10 +441,12 @@ pub fn lent() -> Result<Option<Sampling>> {
         drafts,
         draft_logprobs,
         draft_ranks,
+        inputs,
+        parents,
     ] = handles[..]
     else {
         return Err(Error::new(format!(
-            "a sampling record of {} fields, where it has sixteen",
+            "a sampling record of {} fields, where it has eighteen",
             handles.len()
         )));
     };
@@ -448,6 +467,8 @@ pub fn lent() -> Result<Option<Sampling>> {
         drafts: tensor(drafts),
         draft_logprobs: tensor(draft_logprobs),
         draft_ranks: tensor(draft_ranks),
+        inputs: tensor(inputs),
+        parents: tensor(parents),
     }))
 }
 
@@ -506,5 +527,93 @@ impl Op for Logprobs {
             values: values.write()?,
             ids: ids.write()?,
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::base::test_objects::{Dispatcher, scope};
+    use crate::interface::{Interface, output};
+    use crate::objects::{DeviceObject, TensorObject};
+
+    /// Lends a step's sampling record of the handles `record`, and releases what it lent.
+    struct Step {
+        record: Vec<u32>,
+    }
+
+    impl Dispatcher for Step {
+        fn call(
+            &mut self,
+            _handle: u32,
+            interface: &str,
+            method: u32,
+            _input: &[u8],
+        ) -> Result<Vec<u8>> {
+            let method = method as usize;
+            match interface {
+                "Device" if <dyn DeviceObject as Interface>::METHODS[method] == "sampling" => {
+                    output(&Some(self.record.clone()))
+                }
+                "Tensor" if <dyn TensorObject as Interface>::METHODS[method] == "release" => {
+                    output(&())
+                }
+                other => panic!("a sampling record's lending calls no {other} method {method}"),
+            }
+        }
+
+        fn startup(&mut self, interface: &str) -> Result<u32> {
+            assert_eq!(interface, "Device");
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_sampling_record_lends_a_strided_steps_tree_last_and_unbound_elsewhere() {
+        // A strided step: every field bound, the tree last.
+        let strided = Step {
+            record: (1..=18).collect(),
+        };
+        let _ = scope(Box::new(strided), || {
+            let record = lent().unwrap().unwrap();
+            let fields = [
+                &record.parameters,
+                &record.slots,
+                &record.counts,
+                &record.bias,
+                &record.adjustments,
+                &record.bans,
+                &record.draws,
+                &record.extras,
+                &record.valid,
+                &record.logprobs,
+                &record.ranks,
+                &record.values,
+                &record.ids,
+                &record.drafts,
+                &record.draft_logprobs,
+                &record.draft_ranks,
+                &record.inputs,
+                &record.parents,
+            ]
+            .map(Tensor::handle);
+            assert_eq!(fields, std::array::from_fn(|index| index as u32 + 1));
+        });
+
+        // A decode lends no tree: its handles are 0, and the record holds them unbound.
+        let mut handles: Vec<u32> = (1..=16).collect();
+        handles.extend([0, 0]);
+        let _ = scope(Box::new(Step { record: handles }), || {
+            let record = lent().unwrap().unwrap();
+            assert!(!record.inputs.is_bound());
+            assert!(!record.parents.is_bound());
+            assert_eq!(record.draft_ranks.handle(), 16);
+        });
+
+        // A record of the sixteen fields before the tree is refused.
+        let short = Step {
+            record: (1..=16).collect(),
+        };
+        let _ = scope(Box::new(short), || assert!(lent().is_err()));
     }
 }
