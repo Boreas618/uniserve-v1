@@ -50,6 +50,12 @@ pub const OBJECT: &str = "object";
 /// instance none.
 pub const STARTUP: &str = "startup";
 
+/// The import that calls a method of the implementation of an interface mounted at the path
+/// that covers a key, a decision a composing package lends on to a child path:
+/// `(interface: u32, interface_len: u32, key: u32, key_len: u32, method: u32, input: u32,
+/// len: u32) -> i64`, the reply's value packed ([`pack`]) or [`FAILED`].
+pub const INVOKE_MOUNTED: &str = "invoke_mounted";
+
 /// The deployment's `main`, which the base runs once in each instance: `(argc: i32, argv: i32)
 /// -> i32`.
 pub const MAIN: &str = "main";

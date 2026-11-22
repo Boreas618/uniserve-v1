@@ -48,6 +48,15 @@ mod imports {
             arguments: *const u8,
             count: usize,
         ) -> i32;
+        pub(super) fn invoke_mounted(
+            interface: *const u8,
+            interface_len: usize,
+            key: *const u8,
+            key_len: usize,
+            method: u32,
+            input: *const u8,
+            input_len: usize,
+        ) -> i64;
         pub(super) fn error() -> u64;
         pub(super) fn panic(message: *const u8, len: usize);
     }
@@ -325,6 +334,49 @@ pub(crate) fn object_call(
     #[cfg(not(target_arch = "wasm32"))]
     {
         test_objects::call(handle, interface, method, input)
+    }
+}
+
+/// Calls method `method` of the implementation of the interface named `interface` mounted at
+/// the path that covers `key`, on the encoded arguments `input`: the encoded value it returned.
+///
+/// The base resolves `key` as it resolves a kernel's (the longest registered path that covers
+/// it) and lends the call a share of the mount point, which it holds until the call returns.
+///
+/// # Errors
+///
+/// Nothing is mounted at a path that covers `key`, the implementation mounted there is the one
+/// whose call is in progress (a child path nothing is mounted at resolves to its parent), its
+/// mount point lends no share, or the implementation's error.
+pub fn invoke_mounted(interface: &str, key: &str, method: u32, input: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the strings and the input outlive the call, which copies them; `FAILED` signals
+        // an error, any other value is a packed `(ptr, len)` buffer `evoserve_alloc` allocated
+        // (`0` for an empty value).
+        let packed = unsafe {
+            imports::invoke_mounted(
+                interface.as_ptr(),
+                interface.len(),
+                key.as_ptr(),
+                key.len(),
+                method,
+                input.as_ptr(),
+                input.len(),
+            )
+        };
+        if packed == i64::from(crate::abi::FAILED) {
+            return Err(failure());
+        }
+        Ok(crate::abi::guest::take(packed as u64))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (method, input);
+        Err(Error::new(format!(
+            "the {interface} mounted at `{key}` is called inside a package's wasm module"
+        )))
     }
 }
 
