@@ -1256,7 +1256,9 @@ fn profile_instances(
 /// The meta owner of a text rank's cache over `layout`, at the fewest units the cache serves
 /// with, and the config of its runner of `model` over it, as `model_runner` sizes them (steps
 /// 6-7): what the rank's profile run computes over, and what its statement reads until its
-/// opening.
+/// opening. The owner holds the config's scratch page set over the meta device, which a runner
+/// over it is lent, so the profile run computes each bucket's paired forwards
+/// (`Forward::paired_forwards`) as the rank's shadow passes do.
 ///
 /// # Errors
 ///
@@ -1268,12 +1270,12 @@ fn meta_owners(
 ) -> Result<(StepConfig, Arc<Mutex<KvCacheMemory>>)> {
     let least = fewest_units(layout);
     let config = model_runner.causal_config(model, layout, least)?;
-    let cache = Arc::new(Mutex::new(KvCacheMemory::meta(model_runner.cache_config(
-        Arc::clone(layout),
-        least,
-        None,
-    ))?));
-    Ok((config, cache))
+    let mut cache =
+        KvCacheMemory::meta(model_runner.cache_config(Arc::clone(layout), least, None))?;
+    if config.scratch_pages > 0 {
+        cache.open_scratch(config.scratch_pages, None)?;
+    }
+    Ok((config, Arc::new(Mutex::new(cache))))
 }
 
 /// The device bytes of the region of encoder outputs of a rank that encodes `model`'s content of

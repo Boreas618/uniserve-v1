@@ -316,8 +316,9 @@ pub(crate) struct Profiled {
     /// none), with the graph's launches, in the order the runner states them: what the capture
     /// thread captures again.
     pub(crate) changed: Vec<(Bucket, Option<Launches>)>,
-    /// Every launch-table entry the model's forwards of every bucket, eager ones included,
-    /// launch, as `(operator, entry)`: the modules a generation loads before its captures.
+    /// Every launch-table entry the model's forwards of every bucket, eager ones and paired ones
+    /// included, launch, as `(operator, entry)`: the modules a generation loads before its
+    /// captures and its shadow pass.
     pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
     /// The kernel paths of the calls whose launches differ, in a bucket the runner serves from a
     /// graph: the functions the model changes, which its paired forwards compare.
@@ -1445,7 +1446,6 @@ fn profiled(
     let eager = capture.eager_buckets();
 
     let mut changed = Vec::new();
-    let mut keys = BTreeSet::new();
     let mut paths = BTreeSet::new();
     let mut fits = true;
     for (bucket, replays) in captured
@@ -1455,13 +1455,6 @@ fn profiled(
     {
         let (launches, peak) = graphs.forward_launches(&**capture, bucket, kernels)?;
         fits &= graphs.holds(peak)?;
-        keys.extend(
-            launches
-                .table
-                .iter()
-                .filter(|(operator, _, _)| operator.as_ref() != ops::breaks::BREAK)
-                .map(|(operator, key, _)| (operator.clone(), key.clone())),
-        );
         if !replays {
             continue;
         }
@@ -1484,6 +1477,9 @@ fn profiled(
         fits,
         "a runner's buckets were profiled with another model"
     );
+    // Every bucket's launch tables, its paired forwards' among them, are the model's now that
+    // each was profiled with it (`Graphs::forward_launches`).
+    let keys = graphs.keys();
     Ok(Profiled {
         instances,
         changed,

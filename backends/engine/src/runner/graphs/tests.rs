@@ -508,6 +508,84 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
     );
 }
 
+/// A runner of [`Tiny`] whose paired forward of a bucket first fills a row of 512 FP32 elements
+/// for each of its rows, a kernel no step of it launches, as a model that keeps a recurrent
+/// state copies each row's live state into the block its paired forward advances, and then
+/// computes the step's forward.
+struct Pairing {
+    runner: TinyRunner,
+}
+
+impl Forward for Pairing {
+    fn buckets(&self) -> Vec<Bucket> {
+        self.runner.buckets()
+    }
+
+    fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        self.runner.forward(bucket)
+    }
+
+    fn paired_forwards(&self, bucket: &Bucket) -> Result<()> {
+        let _packages = ops::packages::enter(packages());
+        let staged = ops::empty((bucket.rows as usize, 512), DType::F32)?;
+        ops::call::<fill::Fill>(fill::Args {
+            destination: ops::operand(&staged)?,
+            bits: 0,
+        })?;
+        self.runner.forward(bucket).map(drop)
+    }
+
+    fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
+        self.runner.idle_inputs(bucket, columns)
+    }
+
+    fn graphs(&self) -> &Graphs {
+        self.runner.graphs()
+    }
+}
+
+/// The kernels graphs state for a generation ([`Graphs::keys`]) are every one their buckets'
+/// forwards launch, the paired forwards' a shadow pass computes included: as the start's
+/// profile run and the graphs that adopt it state them, and as a generation of another model
+/// profiles them over a capture instance ([`Graphs::forward_launches`]). No bucket's launch
+/// table, which its captures are checked against, holds a paired forward's kernel.
+#[test]
+fn the_kernels_graphs_state_include_those_of_their_paired_forwards() {
+    let fills = |keys: &std::collections::BTreeSet<(Cow<'static, str>, String)>| {
+        keys.iter()
+            .filter(|(operator, _)| *operator == "fill")
+            .count()
+    };
+    let pairing = Pairing {
+        runner: TinyRunner::new(Arc::new(crate::modules::kernels::generation(0))),
+    };
+
+    pairing.graphs().profile_run(&pairing).unwrap();
+    let keys = pairing.graphs().keys();
+    assert!(fills(&keys) > 0, "{keys:?}");
+    for bucket in pairing.buckets() {
+        let table = pairing.graphs().launch_table(&bucket).unwrap();
+        assert!(!operators(&table).contains(&"fill"), "{table:?}");
+    }
+
+    // Graphs beside the profiled ones adopt its profiles, and state the same kernels.
+    let beside = pairing.graphs().beside().unwrap();
+    assert_eq!(beside.keys(), keys);
+
+    // Graphs that profile each bucket under a generation's kernels state its paired forwards'.
+    let profiled = Pairing {
+        runner: TinyRunner::new(Arc::new(crate::modules::kernels::generation(0))),
+    };
+    let next = Arc::new(crate::modules::kernels::generation(2));
+    for bucket in profiled.buckets() {
+        profiled
+            .graphs()
+            .forward_launches(&profiled, &bucket, &next)
+            .unwrap();
+    }
+    assert!(fills(&profiled.graphs().keys()) > 0);
+}
+
 /// A runner whose forward writes outputs of known sizes with two operators: `norms`
 /// normalizations of its rows of 64 BF16 elements, then one fill of a row of 512 FP32 elements
 /// each, in decode buckets of four and two rows.
