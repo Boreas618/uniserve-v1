@@ -43,10 +43,11 @@ what the HTTP responds and the observation store (``/admin/query``) state:
   gets alone.
 - **a refused value.** A deployment served by the built-in schedule is
   updated to a module whose schedule asks one token more than a request has
-  pending for the requests of priority ``-2``, while requests of that
-  priority arrive: the scheduler refuses the value as the package's fault,
-  serves the schedule the trial kept, and the update rolls back; every
-  request is responded to.
+  pending for the requests of priority ``-2``, a program that converges at
+  once; then requests arrive, one of that priority: the scheduler refuses
+  every answer that names it, counting each refusal, the requests make no
+  progress until the starvation bound makes the stall the package's fault,
+  the built-in schedule serves on, and every request is responded to.
 
 Each case records what it observed as the junit property ``observed``.
 """
@@ -55,6 +56,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -729,8 +731,8 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
 
 
 #: A schedule that serves requests by arrival, each its pending tokens, but
-#: asks one token more than pending of a request of priority -2: a value the
-#: interface refuses.
+#: asks one token more than pending of a request of priority -2: an answer
+#: the scheduler refuses at every step that lends such a request.
 EXCESS_MAIN = """
 use std::num::NonZeroU32;
 
@@ -810,14 +812,42 @@ fn main() {
 """
 
 
-def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
+#: The prompts of the refused-value case, sent together; the first is asked
+#: at priority -2, which the updated schedule over-asks.
+REFUSED_PROMPTS = [
+    "Count to five.",
+    "Name three colors.",
+    "Spell the word cat.",
+]
+
+#: The scheduler's count of answers the interface refused.
+REFUSALS = "evoserve_schedule_refusals_total"
+
+#: A refusal as the scheduler states its fault, its tokens, request and
+#: pending tokens captured, and the stall that follows.
+REFUSED = re.compile(
+    r"the schedule faulted .*the schedule returned (\d+) tokens of request "
+    r"(\d+), which has (\d+) pending"
+)
+STALLED = re.compile(
+    r"the schedule faulted .*the schedule stalled ready request \d+"
+)
+TAKEN_OVER = "built-in `arrival` takes over"
+
+#: The escapes of a colored log line.
+COLORS = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def test_a_schedule_whose_answers_are_refused_gives_way_to_the_built_in_one(
     deployments: Deployments, repository: Path, record_property: Record
 ) -> None:
-    """An update to a schedule that asks more tokens than a request has
-    pending rolls back once such a request arrives, and every request is
-    responded.
+    """An update to a schedule that asks one token more than a request of
+    priority -2 has pending is a program and converges at once. Once such a
+    request arrives, every answer that names it is refused and counted, the
+    step forms nothing, and the stall the starvation bound then states is
+    the package's fault: the built-in schedule the deployment's covered
+    serves on, and every request is responded to.
     """  # noqa: D205
-    config = deployment(update_config={"trial": "60s"})
     # The deployment starts on the built-in schedule, registered by its
     # module, which the update replaces.
     dependencies = {
@@ -826,57 +856,76 @@ def test_a_value_the_interface_refuses_rolls_the_schedules_trial_back(
             "path": str(repository / "packages" / "schedules" / "arrival")
         },
     }
-    responses: list[str] = []
+    responses: dict[int, str] = {}
     failures: list[str] = []
-    done = threading.Event()
 
     with deployments.serve(
-        config,
+        deployment(),
         name="refused",
         dependencies=dependencies,
         main="fn main() {\n    arrival::register();\n}\n",
     ) as server:
-
-        def ask_marked() -> None:
-            while not done.is_set():
-                try:
-                    response = ask(
-                        server.base_url, "Count to five.", 8, priority=-2
-                    )
-                    responses.append(chat.content(response))
-                except Exception as error:  # noqa: BLE001
-                    failures.append(repr(error))
-                time.sleep(0.5)
-
         assert server.package is not None
         (server.package / "src" / "main.rs").write_text(EXCESS_MAIN)
-        asking = threading.Thread(target=ask_marked, daemon=True)
-        asking.start()
-        try:
-            applied = admin.change(server, {})
-        finally:
-            done.set()
-            asking.join(chat.COMPLETION_S)
-        log = Path(server.log_path).read_text(errors="replace")
+        applied = admin.revision(admin.change(server, {}))
+        before = admin.counter(server, REFUSALS)
 
+        def send(index: int) -> None:
+            try:
+                response = ask(
+                    server.base_url,
+                    REFUSED_PROMPTS[index],
+                    8,
+                    priority=-2 if index == 0 else 0,
+                )
+                responses[index] = chat.content(response)
+            except httpx.HTTPError as error:
+                failures.append(f"{index}: {error!r}")
+
+        threads = [
+            threading.Thread(target=send, args=(index,), daemon=True)
+            for index in range(len(REFUSED_PROMPTS))
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(chat.COMPLETION_S)
+
+        def counted() -> bool:
+            return admin.counter(server, REFUSALS) > before
+
+        server.wait_until(counted, REPORTED_S, "no refusal was reported")
+        refusals = admin.counter(server, REFUSALS) - before
+        log = COLORS.sub("", Path(server.log_path).read_text(errors="replace"))
+
+    refused = [match.groups() for match in REFUSED.finditer(log)]
     record_property(
         "observed",
         json.dumps(
             {
-                "refused": applied.refused,
-                "responded": len(responses),
+                "effect": applied["effect"],
+                "refusals": refusals,
+                "refused": refused[:4],
+                "stalled": len(STALLED.findall(log)),
+                "taken_over": log.count(TAKEN_OVER),
+                "responded": sorted(responses),
                 "failures": failures,
-                "faulted": log.count("the schedule faulted"),
             }
         ),
     )
-    # The update is refused by the rollback the schedule's fault took, and
-    # the deployment serves on at the revision it served.
-    assert applied.code != 0, applied.output
-    assert (applied.refused or "").startswith("schedule_rolled_back"), applied
-    assert "the schedule faulted" in log
-    assert responses
+    # A schedule's edit is host code alone: no trial.
+    assert applied["effect"] == "program", applied
     assert not failures, failures
+    assert sorted(responses) == list(range(len(REFUSED_PROMPTS))), responses
+    # Each refusal names the over-asked request: one token beyond pending.
+    assert refusals >= 1, refusals
+    assert refused, "no refusal was logged"
+    assert all(
+        int(tokens) == int(pending) + 1 for tokens, _, pending in refused
+    )
+    # The stall is the package's fault, and the built-in schedule serves on.
+    assert STALLED.search(log), "no stall was logged"
+    assert log.count(TAKEN_OVER) == 1, log.count(TAKEN_OVER)
 
 
 #: The built-in schedule, whose instance traps in a step after its first
