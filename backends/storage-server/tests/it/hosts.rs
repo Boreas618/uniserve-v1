@@ -22,8 +22,8 @@ use ::storage::protocol::{
     self, ClientMessage, Event, Response, ServerMessage, TaskStatus, UnitRun, Welcome,
 };
 use ::storage::runtime::{
-    Cause, Class, Completion, Group, GroupId, Lender, Medium, Open, OwnerId, Request, RequestId,
-    VERSIONS,
+    Cause, Class, Completion, Context, Group, GroupId, Lender, Medium, Open, OwnerId, Page,
+    Request, RequestId, VERSIONS,
 };
 use ::storage::{Claimant, Key, Location, Sharing};
 use service::Connection;
@@ -165,8 +165,8 @@ const RECEIVING: usize = 3;
 /// The layout of an epoch whose main processes lie on two hosts: the
 /// writer's rank backs products in the product buffer of process `a`, and
 /// the reader's ranks, in process `b`, read them there, receiving them in
-/// the product buffer of the reader's rank there. Each group is a scheduler
-/// of its own.
+/// the product buffer of the reader's rank there. Each buffer is an arena of its group, and
+/// one scheduler's allocator answers for both.
 fn processes() -> Open {
     let region =
         |name: &str, unit_bytes, reserved, units, memory: &str| ::storage::runtime::Region {
@@ -205,6 +205,8 @@ fn processes() -> Open {
             host: None,
             tensors: [1; 32],
             encoding: [0; 32],
+            context: Some(Context::Appended { positions: 1 }),
+            pages: vec![(PRODUCT_BYTES, UNIT_BYTES)],
         }],
         trajectory: PRODUCT,
         groups: vec![
@@ -219,11 +221,33 @@ fn processes() -> Open {
                 READER,
                 "process b",
                 1,
-                vec![Vec::new()],
                 vec![vec![RECEIVING as u8]],
+                Vec::new(),
             ),
         ],
-        schedulers: vec![vec![WRITER], vec![READER]],
+        schedulers: vec![vec![WRITER, READER]],
+    }
+}
+
+/// The bytes of a unit of the product buffers, and of a product: two units.
+const UNIT_BYTES: u64 = 256;
+const PRODUCT_BYTES: u64 = 2 * UNIT_BYTES;
+
+/// The writer's scheduler of [`processes`], whose allocator answers for both product buffers of
+/// four units.
+fn product_scheduler(mut schedulers: Vec<Scheduler>, written: u8, receiving: u8) -> Scheduler {
+    let mut writer = schedulers.remove(0);
+    writer.arena(written, 4 * UNIT_BYTES);
+    writer.arena(receiving, 4 * UNIT_BYTES);
+    writer
+}
+
+/// The product at unit `first` of the product buffer numbered `region`.
+fn product(region: u8, first: u32) -> Page {
+    Page {
+        arena: u32::from(region),
+        offset: u64::from(first) * UNIT_BYTES,
+        bytes: PRODUCT_BYTES,
     }
 }
 
@@ -291,26 +315,15 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         )
         .unwrap();
     let (written, receiving) = (opened.regions[WRITTEN].0, opened.regions[RECEIVING].0);
-    let mut schedulers = Scheduler::all(&opened, descriptors);
-    let writer = &mut schedulers[0];
+    let writer = &mut product_scheduler(Scheduler::all(&opened, descriptors), written, receiving);
 
     // The writer's batch wrote a product of two units in its rank's buffer.
     writer.ask(Request::Attach {
         owner: OwnerId(1),
         group: WRITER,
     });
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: PRODUCT,
-        at: 0,
-        count: 1,
-        units: 2,
-    };
-    let allocated = Completion::Allocated {
-        runs: vec![(written, 0, 2)],
-        evicted: Vec::new(),
-    };
-    assert_eq!(writer.ask(allocate), allocated);
+    let placed = vec![(PRODUCT, 0, vec![product(written, 0)])];
+    assert_eq!(writer.grow(1, WRITER, 1, 1), Some(placed));
     let product = pattern(512, 7);
     buffers[0].write_all_at(&product, 0).unwrap();
 
@@ -324,11 +337,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         group: READER,
         after: Vec::new(),
     };
-    let replicated = Completion::Replicated {
-        runs: vec![(receiving, 0, 2)],
-        evicted: Vec::new(),
-    };
-    assert_eq!(writer.ask(crossing), replicated);
+    assert_eq!(writer.ask(crossing), replicated(receiving, 0));
     assert_eq!(read(&buffers[1], 0, 512), product);
     assert_eq!(read(&buffers[1], 512, 512), [0; 512], "only the run moves");
 }
@@ -420,11 +429,11 @@ fn crossing(at: u32, from: u8) -> Request {
     }
 }
 
-/// The crossing's reply of the run it filled in the receiving region `receiving` from `first`.
+/// The crossing's reply of the product it filled in the receiving buffer `receiving` from unit
+/// `first`.
 fn replicated(receiving: u8, first: u32) -> Completion {
     Completion::Replicated {
-        runs: vec![(receiving, first, 2)],
-        evicted: Vec::new(),
+        pages: vec![product(receiving, first)],
     }
 }
 
@@ -439,7 +448,7 @@ fn copying(server: &Running, request: RequestId) -> bool {
 /// The writer of [`processes`] on `here`, whose reader's rank lies on the host at `peer`: the
 /// writer's rank holds its product buffer here, and the head states where the reader's lies.
 /// The writer's owner 1 holds a product of two units at positions 0 and 1. Returns the writer's
-/// scheduler, the numbers of the written and the receiving regions, and what the server serves
+/// scheduler, the numbers of the written and the receiving buffers, and what the server serves
 /// on while the test holds it.
 fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn std::any::Any>>) {
     let buffer = memfd(&[0; 1024]);
@@ -473,32 +482,18 @@ fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn st
         )
         .unwrap();
     let (written, receiving) = (opened.regions[WRITTEN].0, opened.regions[RECEIVING].0);
-    let mut schedulers = Scheduler::all(&opened, descriptors);
-    let mut writer = schedulers.remove(0);
+    let mut writer = product_scheduler(Scheduler::all(&opened, descriptors), written, receiving);
     writer.ask(Request::Attach {
         owner: OwnerId(1),
         group: WRITER,
     });
-    for at in 0..2 {
-        let allocate = Request::Allocate {
-            owner: OwnerId(1),
-            class: PRODUCT,
-            at,
-            count: 1,
-            units: 2,
-        };
-        let allocated = Completion::Allocated {
-            runs: vec![(written, 2 * at, 2)],
-            evicted: Vec::new(),
-        };
-        assert_eq!(writer.ask(allocate), allocated);
-    }
-    let held: Vec<Box<dyn std::any::Any>> = vec![
-        Box::new(buffer),
-        Box::new(worker),
-        Box::new(engine),
-        Box::new(schedulers),
+    let placed = vec![
+        (PRODUCT, 0, vec![product(written, 0)]),
+        (PRODUCT, 1, vec![product(written, 2)]),
     ];
+    assert_eq!(writer.grow(1, WRITER, 1, 2), Some(placed));
+    let held: Vec<Box<dyn std::any::Any>> =
+        vec![Box::new(buffer), Box::new(worker), Box::new(engine)];
     (writer, written, receiving, held)
 }
 
