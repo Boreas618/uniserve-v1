@@ -635,9 +635,17 @@ impl Kv {
     /// `encoder_output(name, identity, inputs)` bound to the numerics the scheduler serves
     /// ([`Numerics::key`]), `identity` being that of the weights that compute the scheduler's
     /// encoder outputs (`Kv::encoder_identity`). A token request's outputs are its
-    /// images', in context order, each over the image's digest and, for an encoder that samples
+    /// images', in context order, each over the image's digest, the engine build that decodes
+    /// the image's container into the frame its encoder reads, and, for an encoder that samples
     /// its posterior, the input's draw among the request's latent encodings under a seed of 0
     /// (`S/encodings.rs:35-72`); no group states an encoder that samples yet, so none has a draw.
+    ///
+    /// An output is thereby keyed by everything that decides its bytes: the client's container
+    /// and cache partition (the image's digest), the base code that decodes it (the media
+    /// reader, which no generation's numerics name: `proto::ENGINE_BUILD` digests the sources an
+    /// engine runs, that reader among them, and the lockfile that fixes its decoders'
+    /// versions), the weights, and the device code and kernels of the generation that encodes
+    /// it. An output another build decoded or other kernels encoded is another block.
     /// A video request's one output is its conditioning, over the digest of what its text encoder
     /// reads (`EncoderInputs::text`: its prompt and the conditions its vision blocks present, which
     /// the daemon computes from the request's facts); a request that names no digests has none, and
@@ -652,6 +660,7 @@ impl Kv {
                 let name = encoder.encoder.output();
                 let mut digest = Digest::new(b"image-encoding");
                 digest.bytes(&image.digest);
+                digest.text(proto::ENGINE_BUILD);
                 if samples && encoder.encoder == ImageEncoder::Latent {
                     digest.number(1);
                     digest.number(0);
