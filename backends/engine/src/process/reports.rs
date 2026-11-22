@@ -431,6 +431,29 @@ impl MainProcess {
         reports: Result<Option<wire::operated::Reports>>,
     ) {
         let operated = match reports {
+            Ok(Some(wire::operated::Reports::HandledBytes(mut handled)))
+                if handled.response.len() > proto::FETCH_MAX_BYTES
+                    && self.agreed.0 >= proto::FETCH =>
+            {
+                // A response longer than a message crosses in parts, each written whole before
+                // the next, its last part within the `Operated` itself.
+                let tail =
+                    (handled.response.len() - 1) / proto::FETCH_MAX_BYTES * proto::FETCH_MAX_BYTES;
+                let rest = handled.response.split_off(tail);
+                for data in handled.response.chunks(proto::FETCH_MAX_BYTES) {
+                    let part = wire::ResponsePart {
+                        id,
+                        data: data.to_vec(),
+                    };
+                    self.send(front, from_engine::Kind::ResponsePart(part), None);
+                }
+                handled.response = rest;
+                wire::Operated {
+                    id,
+                    error: String::new(),
+                    reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                }
+            }
             Ok(reports) => wire::Operated {
                 id,
                 error: String::new(),

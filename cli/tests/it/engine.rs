@@ -476,8 +476,15 @@ fn admin_query(
     let mut cursors = std::collections::HashMap::new();
     let mut fetches = 0;
     loop {
+        // A response longer than a message arrives in parts ahead of its `Operated`.
+        let mut parts = Vec::new();
         let operated = until(requests, LONG, |kind| match kind {
             from_engine::Kind::Operated(operated) if operated.id == asked => Some(operated),
+            from_engine::Kind::ResponsePart(part) if part.id == asked => {
+                assert!(part.data.len() <= proto::FETCH_MAX_BYTES);
+                parts.extend(part.data);
+                None
+            }
             _ => None,
         });
         assert_eq!(operated.error, "", "{sql}");
@@ -511,7 +518,8 @@ fn admin_query(
                     .unwrap();
             }
             Some(wire::operated::Reports::HandledBytes(handled)) => {
-                let text = String::from_utf8(handled.response).unwrap();
+                parts.extend(handled.response);
+                let text = String::from_utf8(parts).unwrap();
                 let (head, body) = text.split_once("\r\n\r\n").unwrap();
                 let status = head.lines().next().unwrap().to_owned();
                 return (status, serde_json::from_str(body).unwrap(), fetches);
@@ -529,7 +537,8 @@ fn admin_query(
 /// counter of 40 layers of 256 experts every second for 32 seconds, 327,680 rows. Its count, and
 /// the counter totals the evaluation harness reads of a server (`tools/eval`, its telemetry),
 /// answer as the store's rows state them, and a statement that reads no table fetches nothing.
-/// The `events` table reads the same way, all of its 300,002 events.
+/// The `events` table reads the same way, all of its 300,002 events, and a result longer than a
+/// message crosses back in parts.
 #[test]
 fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row() {
     let directory = tempfile::tempdir().unwrap();
@@ -620,6 +629,22 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
     assert_eq!(status, "HTTP/1.1 200 OK");
     assert_eq!(rows, serde_json::json!([{"col_0": 1}]));
     assert_eq!(fetches, 0);
+
+    // A result longer than a message crosses in parts: every row of the table, its labels twice.
+    let (status, rows, _) = admin_query(
+        &mut requests,
+        &store,
+        &mut ids,
+        "SELECT time, name, labels, value, revision, labels AS again FROM stats \
+         WHERE name = 'evoserve_expert_tokens_total'",
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 40 * 256 * 32);
+    let length = serde_json::to_vec(rows).unwrap().len();
+    assert!(length > bound, "a result of {length} bytes fits a message");
+    let total: f64 = rows.iter().map(|row| row["value"].as_f64().unwrap()).sum();
+    assert_eq!(total, totals.values().sum::<f64>());
 
     // `events` reads the same way: 300,000 log events, more than a message of rows and more than
     // the 65,536 a request once carried, between two revision events.

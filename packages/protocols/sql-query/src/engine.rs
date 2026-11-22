@@ -449,8 +449,18 @@ fn exec_select(
     // projected, as it is read; no row is kept beyond what the result needs.
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut projected: Vec<ProjectedRow> = Vec::new();
+    // What the result's order reads of each row it keeps.
+    let ordinals = order_by.iter().any(|(ordinal, _, _)| ordinal.is_some());
+    let expressions = order_by.iter().any(|(ordinal, _, _)| ordinal.is_none());
+    // Without an order, the first `LIMIT` rows are the result: no later row is kept.
+    let enough = (!is_grouped && order_by.is_empty())
+        .then_some(select.limit)
+        .flatten();
     {
         let mut accept = |row: Map<String, Value>| -> Result<(), String> {
+            if enough.is_some_and(|limit| projected.len() >= limit) {
+                return Ok(());
+            }
             let keep = match &filter {
                 Some(filter) => truthy(&eval_scalar(filter, &row, tables, now_ns)?),
                 None => true,
@@ -465,6 +475,8 @@ fn exec_select(
                     select.from.as_deref(),
                     tables,
                     now_ns,
+                    ordinals,
+                    expressions,
                 )?);
                 return Ok(());
             }
@@ -654,12 +666,19 @@ pub(crate) fn extract_column_literals(filter: Option<&Expr>, column: &str) -> Op
 }
 
 /// The projection of one row of an ungrouped statement.
+///
+/// A result holds every row it projects until it is sorted and written, so a row keeps what its
+/// `ORDER BY` reads alone: its columns in projection order when an item is an ordinal
+/// (`ordinals`), and its source row with the projected aliases when an item is an expression
+/// (`expressions`).
 fn project(
     row: &Map<String, Value>,
     projection: &[SelectItem],
     from: Option<&str>,
     tables: &dyn TableProvider,
     now_ns: i64,
+    ordinals: bool,
+    expressions: bool,
 ) -> Result<ProjectedRow, String> {
     let mut obj = Map::new();
     let mut cols = Vec::new();
@@ -674,9 +693,15 @@ fn project(
             }
         }
     }
-    let mut order_ctx = row.clone();
-    for (k, v) in &obj {
-        order_ctx.insert(k.clone(), v.clone());
+    if !ordinals {
+        cols = Vec::new();
+    }
+    let mut order_ctx = Map::new();
+    if expressions {
+        order_ctx = row.clone();
+        for (k, v) in &obj {
+            order_ctx.insert(k.clone(), v.clone());
+        }
     }
     Ok(ProjectedRow {
         output: obj,
