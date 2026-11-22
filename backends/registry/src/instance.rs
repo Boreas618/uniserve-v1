@@ -289,6 +289,13 @@ impl Module {
 }
 
 /// What every call the base makes into an instance runs within.
+///
+/// A call is armed with the whole budget when it starts, and armed again with it each time a
+/// host object it calls delivers it a batch of the input it processes ([`rearm_budget`]): the
+/// budget bounds the instance's work between two batches the host delivers, not over the call,
+/// so a call that consumes an input of any length a batch at a time (a statement reading a table
+/// through cursors) runs to its end while each batch is processed within the budget. A call that
+/// receives no batch is bounded by one budget whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// Roughly the wasm instructions one call from the base may execute.
