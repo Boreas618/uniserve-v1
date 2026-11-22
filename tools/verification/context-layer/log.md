@@ -150,3 +150,15 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - TLC → Rust: 2,000 behaviours of depth 60 per configuration, 0 mismatches: `MC_Text` 45,792 steps, `MC_Hybrid` 40,002, `MC_Window` 39,826, `MC_Content` 31,902, `MC_Handoff` 23,133, `MC_Groups` 39,548, `MC_Mtp` 57,379.
   - Rust-side hazards: the baseline holds (13 workloads; Verus on the 11 modules, 357 verified, 0 errors; the engine's state-frame settle verified verbatim), and each of the 22 hazards breaks its stated property: by a runtime workload for `ReclaimHeld`, `WindowEarly`, `MapDeepest`, `Versionless`, `PreemptStep`, `MoveAppended`, `FaultReleases`, `ReserveLanded`, `DiscardKeeps`, `ForwardUnplaced`, `ForgetRunning`, `AheadUnreserved`, `AheadKept`, `KeyShort`, `KeepFilled`, `WindowLate`, and by Verus rejecting the mutated operation for `CommitAll`, `KeepLive`, `SnapshotDraft`, `FaultKeep`, `WithdrawRan`, `ShortPlaced`.
   - `cargo test -p evoserve-core`: 162 passed, 0 failed, including the 10,000-commit footprint test.
+
+## 13. `Discard` of a waiting or idle request, 2026-11-30
+
+- **Model and code:** `Discard(r)` is enabled for a waiting or running request whatever steps it has in flight (it required a running request with a step in flight), so that a request whose committed token met a stop fact, or that is cancelled, between steps or before its admission, ends in the context layer. `spec_discard` and the shipped `Contexts::discard` follow; `pick`, `withdraw`, `discard` and `forget` additionally guarantee that an enabled input is accepted (`spec_*_enabled ==> spec_*`), which the serving machine relies on.
+- **Prediction:** none recorded before the runs.
+- **Outcome:**
+  - TLAPS: 6,479/6,479 obligations proved (`ContextProof` 1,795, `ContextStep1` 1,623, `ContextStep2` 1,255, `ContextStep3` 1,340, `ContextStep` 466).
+  - Verus: `scripts/verus.sh`, 357 verified, 0 errors.
+  - Hazards and witnesses (4 TLC runs of 4 workers at a time): all 22 hazards violate the property stated for them; all 25 witnesses are violated.
+  - Rust -> TLC: 5/5 positive traces accepted (144 inputs), 9/9 tampered traces rejected.
+  - TLC -> Rust: 2,000 behaviours per configuration, 0 mismatches. Behaviours are shorter than in entry 12 (`MC_Text` 12,893 steps, `MC_Hybrid` 10,226, `MC_Window` 9,839, `MC_Content` 9,410, `MC_Handoff` 6,428, `MC_Groups` 12,810, `MC_Mtp` 19,310), because a request now ends by `Discard` in most states.
+  - The complete design searches (`suite.sh design`) were not rerun.

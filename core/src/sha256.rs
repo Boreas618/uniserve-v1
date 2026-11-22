@@ -488,6 +488,7 @@ impl Sha256 {
             while k < 64
                 invariant
                     k <= 64,
+                    data_len == data@.len(),
                     offset + 64 <= data@.len(),
                     block@.subrange(0, k as int) =~= data@.subrange(offset as int, (offset + k) as int),
                 decreases 64 - k,
@@ -599,7 +600,18 @@ impl Sha256 {
                 let pad1 = Seq::new((64 - with_marker.len()) as nat, |_j: int| 0u8);
                 assert(block@ =~= with_marker + pad1);
             }
-            self.buffer = [0; 64];
+            // The buffer is cleared byte by byte: what the proof below needs of it is stated by
+            // the loop, whatever the solver derives of an array literal.
+            let mut z: usize = 0;
+            while z < 64
+                invariant
+                    z <= 64,
+                    forall|j: int| 0 <= j < z ==> self.buffer@[j] == 0u8,
+                decreases 64 - z,
+            {
+                self.buffer[z] = 0;
+                z += 1;
+            }
             self.buffered = 0;
             proof {
                 assert(self.buffer@.subrange(0, 56) =~= Seq::new(56nat, |_i: int| 0u8));

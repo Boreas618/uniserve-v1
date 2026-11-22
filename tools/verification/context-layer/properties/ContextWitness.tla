@@ -20,7 +20,7 @@ NoFaultCommit == "faultCommit" \notin seen    \* a request that kept its positio
 NoOverlapped == "overlapped" \notin seen      \* a step is given while another is in flight
 NoBehind == "behind" \notin seen              \* a step runs from progress behind the bound its reservation assumed
 NoLandedBehind == "landedBehind" \notin seen  \* a step lands while the one behind it already ran
-NoDiscarded == "discarded" \notin seen        \* a request ends with steps in flight
+NoDiscarded == "discarded" \notin seen        \* a waiting or running request ends before its record does
 NoWithdrawn == "withdrawn" \notin seen        \* the newest step is withdrawn before it runs
 NoShort == "short" \notin seen                \* the pool cannot place a reservation
 NoLearned == "learned" \notin seen            \* the pool states a shared block the layer did not know

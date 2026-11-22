@@ -1292,6 +1292,30 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
     })
 }
 
+/// Whether `Pick(r, bound)` is enabled: `r` runs with room in its window, and `bound` is within
+/// the step bound and the request's length.
+pub open(crate) spec fn spec_pick_enabled(pre: Contexts, r: usize, bound: usize) -> bool {
+    &&& (r as int) < pre.reqs@.len()
+    &&& pre.reqs@[r as int].state == RequestState::Running
+    &&& pre.reqs@[r as int].steps@.len() < pre.max_in_flight as nat
+    &&& 1 <= bound <= pre.max_bound
+    &&& spec_upper(pre.reqs@[r as int]) + bound as int <= pre.max_len as int
+}
+
+/// Whether `Withdraw(r)` is enabled: `r` runs and its newest step has not run.
+pub open(crate) spec fn spec_withdraw_enabled(pre: Contexts, r: usize) -> bool {
+    &&& (r as int) < pre.reqs@.len()
+    &&& pre.reqs@[r as int].state == RequestState::Running
+    &&& pre.reqs@[r as int].steps@.len() > 0
+    &&& !pre.reqs@[r as int].steps@.last().forwarded
+}
+
+/// Whether `Forget(r)` is enabled: `r` ended.
+pub open(crate) spec fn spec_forget_enabled(pre: Contexts, r: usize) -> bool {
+    &&& (r as int) < pre.reqs@.len()
+    &&& pre.reqs@[r as int].state == RequestState::Done
+}
+
 /// `Contexts.tla` `Pick(r)`: reserves `bound` positions past `Upper(r)` and each appended
 /// context's `ahead` past them, and queues an unplaced step.
 #[verifier::opaque]
@@ -1724,18 +1748,23 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
     })
 }
 
-/// `Contexts.tla` `Discard(r)`: the request ends with steps in flight; none commits and every
-/// position it holds is released.
+/// Whether `Discard(r)` is enabled: `r` waits or runs.
+pub open(crate) spec fn spec_discard_enabled(pre: Contexts, r: usize) -> bool {
+    &&& (r as int) < pre.reqs@.len()
+    &&& (pre.reqs@[r as int].state == RequestState::Running
+        || pre.reqs@[r as int].state == RequestState::Waiting)
+}
+
+/// `Contexts.tla` `Discard(r)`: a waiting or running request ends, whatever steps it has in
+/// flight; none of them commits and every position it holds is released.
 #[verifier::opaque]
 pub open(crate) spec fn spec_discard(pre: Contexts, post: Contexts, r: usize) -> bool {
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
     &&& spec_shared_same(pre, post)
-    &&& (r as int) < pre.reqs@.len()
     &&& spec_others_same(pre, post, r as int)
-    &&& pre.reqs@[r as int].state == RequestState::Running
-    &&& pre.reqs@[r as int].steps@.len() > 0
+    &&& spec_discard_enabled(pre, r)
     &&& ({
         let p = pre.reqs@[r as int];
         let q = post.reqs@[r as int];

@@ -44,7 +44,7 @@ The model of the context layer: the operations the base performs on the contexts
 | `MoveAppended` | Every context travels with a request that changes groups | `HandoffKeeps` |
 | `FaultReleases` | A lost step releases only what it invalidated | `FaultKeeps` |
 | `ReserveLanded` | A step reserves its bound past every step in flight at its bound | `Reserved` |
-| `DiscardKeeps` | A request that ends with steps in flight releases what they reserved | `Released` |
+| `DiscardKeeps` | A request that ends releases what it and its steps in flight reserved | `Released` |
 | `ForwardUnplaced` | A step runs only once the pool placed its reservation | `Placement` |
 | `WithdrawRan` | Only a step that has not run is withdrawn | `Coherent` |
 | `ShortPlaced` | A shortage drops only the steps the pool has not placed | `Coherent` |

@@ -8,7 +8,7 @@
 // The helpers unwrap as the tests do: a failed one is the test's failure report.
 #![cfg(test)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use evoserve_core::connections::{
@@ -30,6 +30,10 @@ use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
 use evoserve_core::scheduler::{
     Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput, Output as SchedOutput,
     Scheduler,
+};
+use evoserve_core::serving::{
+    Arrival, End, Event, Input as ServInput, Launch as ServLaunch, Output as ServOutput,
+    RowOutcome, Serving,
 };
 use evoserve_core::{Fault, Key, Machine};
 
@@ -523,4 +527,214 @@ fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() 
             reason: Refusal::ExclusiveReadForbidden
         })
     );
+}
+
+// ===========================================================================
+// Serving: what a backend or a schedule reports that the composition did not ask for.
+// ===========================================================================
+
+/// A serving machine of one group whose schedule may pass a ready request over for `stall`
+/// steps; each group holds two batches in flight.
+fn serving(stall: u32) -> Serving {
+    let budget = Budget {
+        tokens: 64,
+        requests: 8,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    Serving::try_new(
+        1,
+        budget,
+        stall,
+        4,
+        64,
+        16,
+        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+/// Takes `input` and returns its outputs, once every machine's invariant and the agreements
+/// between them were checked.
+fn serve(s: &mut Serving, input: ServInput) -> Vec<ServOutput> {
+    s.take(input);
+    s.check().unwrap();
+    evoserve_core::machine::drain(s)
+}
+
+fn arrival(request: RequestId, prompt: &[u32]) -> ServInput {
+    ServInput::Arrived(Arrival {
+        request,
+        prompt: prompt.to_vec(),
+        seed: 0,
+        stop: Stop {
+            max_tokens: 16,
+            min_tokens: 0,
+            eos: Vec::new(),
+            ignore_eos: false,
+        },
+        home: 0,
+        params: Vec::new(),
+    })
+}
+
+/// Answers every question to the model of `outputs` with `positions`, keeping the rest.
+fn answered(s: &mut Serving, outputs: Vec<ServOutput>, positions: u32) -> Vec<ServOutput> {
+    let mut rest = Vec::new();
+    for output in outputs {
+        match output {
+            ServOutput::Next(next) => rest.extend(serve(s, next.answer(Some((0, positions))))),
+            other => rest.push(other),
+        }
+    }
+    rest
+}
+
+/// The step's decision answered with `plan` on group 0.
+fn decided(s: &mut Serving, plan: &[(RequestId, u32)]) -> Vec<ServOutput> {
+    s.decide(|requests, groups| named(requests, groups, &[(0, plan)]));
+    s.check().unwrap();
+    evoserve_core::machine::drain(s)
+}
+
+/// Places every reservation of `outputs` and returns the launches that gives.
+fn placed(s: &mut Serving, outputs: Vec<ServOutput>) -> Vec<ServLaunch> {
+    let mut launches = Vec::new();
+    for output in outputs {
+        if let ServOutput::Grow(grow) = output {
+            for out in serve(s, grow.placed()) {
+                if let ServOutput::Launch(launch) = out {
+                    launches.push(launch);
+                }
+            }
+        }
+    }
+    launches
+}
+
+#[test]
+fn case5_serving_refuses_what_it_did_not_ask_for() {
+    let mut s = serving(1000);
+    let out = serve(&mut s, arrival(1, &[1, 2, 3]));
+    let stale = out.into_iter().find_map(|o| match o {
+        ServOutput::Next(next) => Some(next),
+        _ => None,
+    });
+
+    // The question is answered once; the request is cancelled; an answer to a question about a
+    // request that ended is refused and changes nothing.
+    s.take(arrival(2, &[4, 5, 6]));
+    let out = evoserve_core::machine::drain(&mut s);
+    let _ = answered(&mut s, out, 3);
+    serve(&mut s, ServInput::Cancelled { request: 1 });
+    let before = s.refusals();
+    assert!(serve(&mut s, stale.unwrap().answer(Some((0, 3)))).is_empty());
+    assert_eq!(s.refusals(), before + 1);
+
+    // A reservation answered after its request ended is refused.
+    let grows = decided(&mut s, &[(2, 3)]);
+    serve(&mut s, ServInput::Cancelled { request: 2 });
+    for output in grows {
+        if let ServOutput::Grow(grow) = output {
+            let before = s.refusals();
+            let out = serve(&mut s, grow.placed());
+            assert!(!out.iter().any(|o| matches!(o, ServOutput::Launch(_))));
+            assert_eq!(s.refusals(), before + 1);
+        }
+    }
+
+    // The pool asks to reclaim a block no group knows: refused.
+    let out = serve(&mut s, ServInput::Reclaim { block: 77 });
+    assert!(matches!(&out[..], [ServOutput::Reclaim(r)] if r.block() == 77 && !r.granted()));
+}
+
+#[test]
+fn case5_serving_keeps_a_batch_reported_out_of_order_in_flight() {
+    let mut s = serving(1000);
+    let out = serve(&mut s, arrival(1, &[1, 2, 3]));
+    let _ = answered(&mut s, out, 3);
+    let out = decided(&mut s, &[(1, 3)]);
+    let mut launches = placed(&mut s, out);
+    let first = launches.remove(0);
+
+    let out = serve(&mut s, arrival(2, &[4, 5]));
+    let _ = answered(&mut s, out, 2);
+    let out = decided(&mut s, &[(2, 2)]);
+    let second = placed(&mut s, out).remove(0);
+
+    // The group's second batch reported before its first: the core keeps it in flight and
+    // nothing of either request changes.
+    let before = (s.view(1), s.view(2), s.refusals());
+    let out = serve(
+        &mut s,
+        second.finished(vec![RowOutcome::Done {
+            tokens: vec![9],
+            named: BTreeMap::new(),
+        }]),
+    );
+    assert!(out.is_empty());
+    assert_eq!((s.view(1), s.view(2)), (before.0, before.1));
+    assert_eq!(s.refusals(), before.2 + 1);
+
+    // In order, the first batch's row commits.
+    let out = serve(
+        &mut s,
+        first.finished(vec![RowOutcome::Done {
+            tokens: vec![7],
+            named: BTreeMap::new(),
+        }]),
+    );
+    assert!(out.iter().any(|o| matches!(o, ServOutput::Emit(e) if e.request() == 1 && e.event() == &Event::Tokens(vec![7]))));
+}
+
+#[test]
+fn case5_serving_ends_a_request_whose_row_failed_or_reported_an_impossible_result() {
+    let mut s = serving(1000);
+    for (request, outcome) in [
+        (1, RowOutcome::Failed),
+        // A prompt step of 3 positions commits at most one token past the prompt.
+        (
+            2,
+            RowOutcome::Done {
+                tokens: vec![1, 2, 3, 4, 5],
+                named: BTreeMap::new(),
+            },
+        ),
+    ] {
+        let out = serve(&mut s, arrival(request, &[1, 2, 3]));
+        let _ = answered(&mut s, out, 3);
+        let out = decided(&mut s, &[(request, 3)]);
+        let launch = placed(&mut s, out).remove(0);
+        let out = serve(&mut s, launch.finished(vec![outcome]));
+        assert!(out.iter().any(
+            |o| matches!(o, ServOutput::Emit(e) if e.request() == request && e.event() == &Event::End(End::Failed))
+        ));
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, ServOutput::Emit(e) if matches!(e.event(), Event::Tokens(_))))
+        );
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, ServOutput::Forget(f) if f.request() == request))
+        );
+    }
+}
+
+#[test]
+fn case5_serving_faults_a_schedule_that_stalls_a_ready_request() {
+    let mut s = serving(2);
+    let out = serve(&mut s, arrival(1, &[1, 2, 3]));
+    let _ = answered(&mut s, out, 3);
+    let mut faults = Vec::new();
+    for _ in 0..4 {
+        faults.extend(decided(&mut s, &[]).into_iter().filter_map(|o| match o {
+            ServOutput::Fault(fault) => Some(fault),
+            _ => None,
+        }));
+    }
+    assert!(matches!(
+        faults.first(),
+        Some(Fault::Stalled { request: 1, .. })
+    ));
 }

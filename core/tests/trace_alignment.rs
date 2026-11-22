@@ -1,6 +1,7 @@
 //! Implementation alignment tests and JSONL trace exporters for the four core machines
 //! in the core architecture: `Registry` (with `Binding` and `Handles`), `Connections`,
-//! `Requests`, and `Contexts`.
+//! `Requests`, and `Contexts`, and the alignment of `Requests`, `Contexts` and `Scheduler`
+//! composed as `Serving` under a mixed serving load.
 //!
 //! Each machine's scenarios drive the real `evoserve-core` state machines across every
 //! model action, boundary refusal, fault/recovery/rollback/unregister/exec/engine-loss/
@@ -4133,4 +4134,210 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
         Contexts::check,
     );
     assert!(matches!(ctx_mut.as_deref(), Ok([r]) if r.rule == "unexpected_window_eviction"));
+}
+
+// ===========================================================================
+// 6. Serving: the three machines of the serving path stay aligned under a mixed load.
+// ===========================================================================
+
+/// A deterministic stream of choices (a 64-bit linear congruential generator, Knuth's MMIX
+/// constants).
+struct Choices(u64);
+
+impl Choices {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// Serves a mixed load chosen by `seed` (requests sharing prompt prefixes, steps pipelined two
+/// deep, reservations the pool cannot place, cancellations, shared blocks published and
+/// reclaimed), checking every machine's invariant and the agreements between them after every
+/// input, and returns the outputs, rendered, in order.
+fn serve_mixed_load(seed: u64) -> Vec<String> {
+    use evoserve_core::scheduler::Budget;
+    use evoserve_core::serving::{
+        Arrival, Input as ServInput, Output as ServOutput, RowOutcome, Serving,
+    };
+    use std::collections::VecDeque;
+    use std::num::NonZeroU32;
+
+    let budget = Budget {
+        tokens: 32,
+        requests: 4,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    let decls = vec![ContextDecl::new("kv", CtxKind::Append, 0, false)];
+    let mut s = Serving::try_new(1, budget, 1_000, 4, 48, 8, decls, Vec::new()).unwrap();
+    let mut choices = Choices(seed);
+    let mut log = Vec::new();
+    let mut inputs: VecDeque<ServInput> = VecDeque::new();
+    let mut launched: VecDeque<evoserve_core::serving::Launch> = VecDeque::new();
+    let mut next_id = 1_u64;
+    let mut published = 0_usize;
+
+    for _round in 0..400 {
+        // Arrivals: prompts share a prefix of 4 or 8 tokens.
+        if next_id <= 12 && choices.below(3) == 0 {
+            let shared = if choices.below(2) == 0 { 4 } else { 8 };
+            let mut prompt: Vec<u32> = (1..=shared as u32).collect();
+            for _ in 0..1 + choices.below(6) {
+                prompt.push(100 + choices.below(50) as u32);
+            }
+            inputs.push_back(ServInput::Arrived(Arrival {
+                request: next_id,
+                prompt,
+                seed: next_id,
+                stop: Stop {
+                    max_tokens: 1 + choices.below(8) as u32,
+                    min_tokens: 0,
+                    eos: vec![7],
+                    ignore_eos: false,
+                },
+                home: 0,
+                params: Vec::new(),
+            }));
+            next_id += 1;
+        }
+        if choices.below(25) == 0 {
+            inputs.push_back(ServInput::Cancelled {
+                request: 1 + choices.below(next_id),
+            });
+        }
+        if choices.below(20) == 0 {
+            inputs.push_back(ServInput::Reclaim {
+                block: choices.below(published as u64 + 1) as usize,
+            });
+        }
+
+        // The backend performs every output: the model states the prompt left or one position,
+        // the pool places most reservations, launched batches end in order.
+        while let Some(input) = inputs.pop_front() {
+            s.take(input);
+            if let Err(err) = s.check() {
+                panic!("seed {seed}: the machines disagree: {err}");
+            }
+            while let Some(output) = s.next() {
+                log.push(format!("{output:?}"));
+                match output {
+                    ServOutput::Next(next) => {
+                        let view = next.view();
+                        let left = view.prompt.saturating_sub(view.computed + view.in_flight);
+                        let positions = if left > 0 { left as u32 } else { 1 };
+                        inputs.push_back(next.answer(Some((0, positions))));
+                    }
+                    ServOutput::Grow(grow) => {
+                        inputs.push_back(if choices.below(8) == 0 {
+                            grow.short()
+                        } else {
+                            grow.placed()
+                        });
+                    }
+                    ServOutput::Launch(launch) => launched.push_back(launch),
+                    ServOutput::Publish(publish) => {
+                        let ids = (0..publish.blocks().len()).map(|k| published + k).collect();
+                        published += publish.blocks().len();
+                        inputs.push_back(publish.learned(ids));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // A step: the schedule takes every ready request within the budget.
+        if !s.deciding() {
+            let stated: BTreeMap<u64, u32> = s
+                .candidates()
+                .0
+                .iter()
+                .map(|&id| (id, s.stated(id).unwrap_or(1)))
+                .collect();
+            s.decide(|requests, groups| {
+                let Some((group, _)) = groups.split().into_iter().next() else {
+                    return Vec::new();
+                };
+                let mut budget = 32;
+                let mut work = Vec::new();
+                for (pick, id) in requests.split().into_iter().take(4) {
+                    let tokens = stated[&id].min(budget);
+                    if tokens == 0 {
+                        break;
+                    }
+                    budget -= tokens;
+                    work.push((pick, NonZeroU32::new(tokens).unwrap()));
+                }
+                vec![(group, work)]
+            });
+            if let Err(err) = s.check() {
+                panic!("seed {seed}: the machines disagree after a decision: {err}");
+            }
+            while let Some(output) = s.next() {
+                log.push(format!("{output:?}"));
+                match output {
+                    ServOutput::Grow(grow) => inputs.push_back(if choices.below(8) == 0 {
+                        grow.short()
+                    } else {
+                        grow.placed()
+                    }),
+                    ServOutput::Next(next) => {
+                        let view = next.view();
+                        let left = view.prompt.saturating_sub(view.computed + view.in_flight);
+                        inputs.push_back(
+                            next.answer(Some((0, if left > 0 { left as u32 } else { 1 }))),
+                        );
+                    }
+                    ServOutput::Launch(launch) => launched.push_back(launch),
+                    _ => {}
+                }
+            }
+        }
+
+        // The oldest batch ends: a prompt chunk that ends the prompt and every decode commit one
+        // token.
+        if choices.below(2) == 0 {
+            if let Some(launch) = launched.pop_front() {
+                let outcomes = launch
+                    .rows()
+                    .iter()
+                    .map(|row| {
+                        let tokens = if row.samples {
+                            vec![choices.below(10) as u32]
+                        } else {
+                            Vec::new()
+                        };
+                        RowOutcome::Done {
+                            tokens,
+                            named: BTreeMap::new(),
+                        }
+                    })
+                    .collect();
+                inputs.push_back(launch.finished(outcomes));
+            }
+        }
+    }
+    log
+}
+
+#[test]
+fn serving_keeps_requests_contexts_and_scheduler_aligned_under_a_mixed_load() {
+    let mut seen = BTreeMap::<&str, usize>::new();
+    for seed in [1, 2, 3, 4, 5, 6, 7, 8] {
+        let first = serve_mixed_load(seed);
+        for kind in [
+            "Launch", "Emit", "Publish", "Map", "Release", "Forget", "Reclaim", "Grow",
+        ] {
+            *seen.entry(kind).or_default() += first.iter().filter(|o| o.starts_with(kind)).count();
+        }
+        // A replay of the same inputs gives the same outputs.
+        assert_eq!(serve_mixed_load(seed), first, "seed {seed} replays");
+    }
+    // The load reaches every kind of effect.
+    for (kind, count) in &seen {
+        assert!(*count > 0, "no {kind} under the mixed load: {seen:?}");
+    }
 }

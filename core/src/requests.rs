@@ -2937,6 +2937,16 @@ impl Requests {
         res
     }
 
+    /// The outputs queued and not yet taken.
+    pub(crate) fn queued(&self) -> (res: usize)
+        requires
+            self.wf(),
+        ensures
+            res as nat == self.outputs_spec().len(),
+    {
+        self.outputs.len()
+    }
+
     /// Maximum concurrent in-flight steps per request.
     pub fn max_in_flight(&self) -> (res: usize)
         ensures
@@ -4061,6 +4071,20 @@ impl Machine for Requests {
     }
 
     fn next(&mut self) -> Option<Output> {
+        self.take_output()
+    }
+}
+
+impl Requests {
+    /// The next output, in the order the machine produced them ([`Machine::next`]): taking it
+    /// changes nothing but the output queue.
+    pub(crate) fn take_output(&mut self) -> (res: Option<Output>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            spec_stutter(*old(self), *final(self)),
+    {
         self.outputs.pop_front()
     }
 }

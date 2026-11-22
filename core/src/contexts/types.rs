@@ -238,7 +238,8 @@ pub enum Input {
     /// listed overwritten contexts' `snapshots` at the crossed committed boundary, and releasing
     /// positions past the remaining in-flight reservation.
     Commit { request: usize, snapshots: Vec<usize> },
-    /// End running request `request` while steps are in flight, releasing all private positions.
+    /// End waiting or running request `request`, whatever steps it has in flight (none of them
+    /// commits), releasing all private positions.
     Discard { request: usize },
     /// Drop `request`'s newest step, which has not run, and release its reservation.
     Withdraw { request: usize },
@@ -311,7 +312,7 @@ pub enum Output {
         steps: usize,
         released: Vec<(usize, usize)>,
     },
-    /// Running request `request` ended with steps in flight and released every cell.
+    /// Waiting or running request `request` ended and released every cell.
     Discarded { request: usize, released: Vec<(usize, usize)> },
     /// Request `request` was preempted and released every cell.
     Preempted { request: usize, released: Vec<(usize, usize)> },

@@ -42,6 +42,35 @@ impl Contexts {
     }
 }
 
+impl Contexts {
+    /// The next output, in the order the machine produced them ([`Machine::next`]): taking it
+    /// changes nothing but the output queue.
+    pub(crate) fn take_output(&mut self) -> (res: Option<Output>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_stutter(*old(self), *final(self)),
+    {
+        let out = self.outputs.pop_front();
+        proof {
+            assert(self.config_wf());
+            lemma_shared_inv_frame(*old(self), *self);
+            assert(self.req_inv());
+            assert(self.step_inv()) by {
+                reveal(Contexts::step_inv);
+            };
+            assert(self.content_inv()) by {
+                reveal(Contexts::content_inv);
+            };
+            assert(self.retained_inv()) by {
+                reveal(Contexts::retained_inv);
+            };
+        }
+        out
+    }
+}
+
 impl Machine for Contexts {
     type Input = Input;
     type Output = Output;
@@ -109,22 +138,7 @@ impl Machine for Contexts {
     /// The next output, in the order the machine produced them.
     fn next(&mut self) -> Option<Output>
     {
-        let out = self.outputs.pop_front();
-        proof {
-            assert(self.config_wf());
-            lemma_shared_inv_frame(*old(self), *self);
-            assert(self.req_inv());
-            assert(self.step_inv()) by {
-                reveal(Contexts::step_inv);
-            };
-            assert(self.content_inv()) by {
-                reveal(Contexts::content_inv);
-            };
-            assert(self.retained_inv()) by {
-                reveal(Contexts::retained_inv);
-            };
-        }
-        out
+        self.take_output()
     }
 }
 
