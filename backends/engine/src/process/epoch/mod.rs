@@ -61,16 +61,21 @@ pub(crate) fn drain(
     deadline: Option<Instant>,
     shrink: bool,
 ) -> Result<Vec<Receiver<()>>> {
+    drain_for(MigrationCause::Drain, schedulers, deadline, shrink)
+}
+
+/// [`drain`] for `cause`: the requests that leave by the deadline are migratable for it.
+pub(crate) fn drain_for(
+    cause: MigrationCause,
+    schedulers: &[Sender<Message>],
+    deadline: Option<Instant>,
+    shrink: bool,
+) -> Result<Vec<Receiver<()>>> {
     let mut replies = Vec::with_capacity(schedulers.len());
     for (index, inbox) in schedulers.iter().enumerate() {
         let (reply, replied) = crossbeam_channel::bounded(1);
         inbox
-            .send(Message::Drain(
-                MigrationCause::Drain,
-                deadline,
-                shrink,
-                reply,
-            ))
+            .send(Message::Drain(cause, deadline, shrink, reply))
             .map_err(|_| stopped(index))?;
         replies.push(replied);
     }
