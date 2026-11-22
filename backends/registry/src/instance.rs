@@ -81,7 +81,7 @@ impl Module {
     /// [`Error::Load`] for invalid bytes, any import outside `"evoserve"`, or another SDK's ABI.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         checked(bytes)?;
-        let module = wasmtime::Module::new(crate::engine()?, bytes)
+        let module = crate::compiling(|| wasmtime::Module::new(crate::engine()?, bytes))
             .map_err(|error| Error::Load(format!("the bytes do not compile: {error}")))?;
 
         Ok(Self::from_compiled(module, bytes, None))
@@ -135,7 +135,7 @@ impl Module {
         let module = match read {
             Some(module) => module,
             None => {
-                let module = wasmtime::Module::new(engine, bytes)
+                let module = crate::compiling(|| wasmtime::Module::new(engine, bytes))
                     .map_err(|error| Error::Load(format!("the bytes do not compile: {error}")))?;
                 let kept = module
                     .serialize()

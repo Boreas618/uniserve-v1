@@ -101,6 +101,38 @@ impl std::error::Error for Error {}
 /// The result of a call through the registry.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The threads a module's functions compile on ([`compiling`]): enough to compile a large module
+/// in parallel, few enough to leave most of the host's cores alone.
+const COMPILING_THREADS: usize = 16;
+
+/// Runs `work`, a compilation of a module, on a pool of threads of the lowest CPU priority
+/// (`nice` 19): wasmtime compiles a module's functions in parallel on the rayon pool it runs in,
+/// so a module an update compiles beside serving takes no core a serving thread wants. The
+/// scheduler and the workers of a process that serves run at the default priority and preempt
+/// the compilation. Without a pool (its threads could not start) the work runs here.
+pub fn compiling<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(COMPILING_THREADS)
+            .thread_name(|index| format!("evoserve-compile-{index}"))
+            .start_handler(|_| {
+                // SAFETY: `setpriority` on the calling thread (`who` 0 names the caller on
+                // Linux, whose threads each have their own nice value); lowering one's own
+                // priority needs no privilege, and a failure leaves the default priority.
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                }
+            })
+            .build()
+            .ok()
+    });
+    match pool {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 /// The process's one wasmtime engine, with fuel metering and epoch interruption enabled.
 ///
 /// Spawns one daemon ticker thread (`evoserve-epoch`) incrementing the engine's epoch every

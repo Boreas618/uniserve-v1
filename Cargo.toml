@@ -198,6 +198,7 @@ indexmap = "2.13.0"
 itertools = "0.14.0"
 jsonschema = { version = "0.61.2", default-features = false }
 libc = "0.2.177"
+rayon = "1.12.0"
 libloading = "0.8.9"
 memmap2 = "0.9.12"
 mimalloc = { version = "0.1.52", features = ["no_thp"] }

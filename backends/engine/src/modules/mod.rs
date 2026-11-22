@@ -121,7 +121,6 @@ fn keep(wasm: &Path, module: &Module) {
 fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Result<PathBuf> {
     let mut stack = vec![src_root.to_path_buf()];
     let mut src_files = BTreeSet::new();
-
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -129,29 +128,34 @@ fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Resul
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 stack.push(path);
-                continue;
-            }
-            if !kind.is_file() {
-                continue;
-            }
-            let rel = path.strip_prefix(src_root).unwrap_or(&path);
-            src_files.insert(rel.to_path_buf());
-            let dst = stage_root.join(rel);
-            let bytes = fs::read(&path)?;
-            let unchanged = fs::metadata(&dst)
-                .ok()
-                .is_some_and(|meta| meta.len() == bytes.len() as u64)
-                && fs::read(&dst)
-                    .ok()
-                    .is_some_and(|existing| existing == bytes);
-            if !unchanged {
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&dst, &bytes)?;
+            } else if kind.is_file() {
+                src_files.insert(path.strip_prefix(src_root).unwrap_or(&path).to_path_buf());
             }
         }
     }
+
+    // Each file is compared and, when it differs, written on a thread of its own among a few:
+    // on a network file system every read and write is a round trip, which the threads overlap.
+    let files: Vec<&PathBuf> = src_files.iter().collect();
+    service::fork_join(&files, |rel| -> io::Result<()> {
+        let dst = stage_root.join(rel);
+        let bytes = fs::read(src_root.join(rel))?;
+        let unchanged = fs::metadata(&dst)
+            .ok()
+            .is_some_and(|meta| meta.len() == bytes.len() as u64)
+            && fs::read(&dst)
+                .ok()
+                .is_some_and(|existing| existing == bytes);
+        if !unchanged {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dst, &bytes)?;
+        }
+        Ok(())
+    })
+    .into_iter()
+    .collect::<io::Result<()>>()?;
 
     // Prune every file under `stage_root` that is absent from `src_root` (preserving only a
     // Cargo-generated root `Cargo.lock` when the source snapshot did not pin one), then remove
@@ -294,12 +298,37 @@ pub(crate) fn installed(
     }
 }
 
-/// Deterministic 64-bit FNV-1a hex key for a package's root directory, giving each distinct
-/// package its own build lock, staging root, and Cargo target directory so `builtins` and a
-/// deployment package compile concurrently without contending on one lock.
+/// The key of `package`'s build lock, staging root and Cargo target directory: a 64-bit FNV-1a
+/// hex digest of the root crate's name (`[package].name` of its manifest, read from this node's
+/// copy of the source or else from its directory), and of its directory when the manifest states
+/// none. Every directory of one deployment's package (the deployment is its name) builds in one
+/// target directory, so a package applied from another directory compiles its own crate alone and
+/// reuses every dependency the deployment built before; the built-in packages and a deployment's
+/// package, of other names, compile concurrently without contending on one lock.
 fn package_key(package: &proto::config::Package) -> String {
+    let directory = Path::new(&package.directory);
+    let manifest = service::source_copy(&package.digest)
+        .ok()
+        .map(|copy| {
+            copy.join(directory.strip_prefix("/").unwrap_or(directory))
+                .join("Cargo.toml")
+        })
+        .filter(|manifest| manifest.is_file())
+        .unwrap_or_else(|| directory.join("Cargo.toml"));
+    let name = fs::read_to_string(manifest)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| {
+            table
+                .get("package")?
+                .get("name")?
+                .as_str()
+                .map(|name| format!("package {name}"))
+        })
+        .unwrap_or_else(|| format!("directory {}", package.directory));
+
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in package.directory.as_bytes() {
+    for byte in name.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -380,10 +409,10 @@ fn record_slice(package: &proto::config::Package, digest: &str) {
 ///
 /// Compiled `.wasm` binaries are cached by source digest under `$XDG_CACHE_HOME/evoserve/packages/wasm/`,
 /// and their machine code beside them (`registry::Module::cached`), so a new process neither
-/// builds nor compiles a module an earlier one loaded. The device slice (`registry::Module::slice`)
-/// is read from disk when cached and built on demand in [`slice`] only when an update compares
-/// two differing source digests. Each distinct package builds under its own lock, staging root,
-/// and Cargo target directory so `builtins` and a deployment package build concurrently.
+/// builds nor compiles a module an earlier one loaded. A module built here is built with its
+/// device slice (`registry::Module::slice`), at once, and the slice's digest is kept beside the
+/// cached `.wasm`. Each package builds under the lock, staging root and Cargo target directory of
+/// its name ([`package_key`]), so `builtins` and a deployment package build concurrently.
 ///
 /// # Errors
 ///
@@ -433,12 +462,14 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
         return Ok(module);
     }
 
+    // The module and its device slice build at once from the same sources: every generation's
+    // numerics and every program update's comparison need the slice of a module built here, and
+    // building it beside the module costs no time beyond the module's own build.
     let directory = service::logging::timed("stage", || resolve_source_dir(package, &cache, &key))?;
     let target = cache.join("targets").join(&key);
-    let mut module = service::logging::timed("build", || {
-        Module::build_module(&directory, &target, &cache)
-    })
-    .map_err(refused)?;
+    let mut module =
+        service::logging::timed("build", || Module::build(&directory, &target, &cache))
+            .map_err(refused)?;
     if let Some(path) = &wasm_cache {
         module = recorded(module, path);
         keep(path, &module);
