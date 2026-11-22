@@ -5,9 +5,18 @@
 //! against the `pixel_values` transformers' Qwen2-VL image processor computes of the same frames
 //! (`packages/models/qwen3-vl/tests/fixtures/pixels`, written by its `generate.py`).
 //!
+//! The kernels compute where a served model's `encode` computes them, in an instance of the
+//! model's modules ([`instance`]) apart from the one the forward enters for the base's calls
+//! of operators ([`device::packages`]), as a served model's instance is apart from the kernels it
+//! enters (`PackageModel` in `backends/engine/src/package/mod.rs`). The resize copies its filter
+//! tables to the device, a call of the base's strided copy, which computes in the entered
+//! instance.
+//!
 //! The cases cover a kept size, an enlargement, a reduction, axes resized each way and by under
-//! a pixel, and two normalizations; each states the grid and the FP32 normalization constants
-//! the reference used, which `qwen3-vl`'s own tests hold its sizing and normalization to.
+//! a pixel, two normalizations, and the RGB rows the reference converted containers with
+//! transparency and with 16-bit samples to; each states the grid and the FP32 normalization
+//! constants the reference used, which `qwen3-vl`'s own tests hold its sizing and normalization
+//! to.
 //!
 //! The bound is the BF16 rounding of the reference alone. The resize is the reference's integer
 //! arithmetic (its int16 weights, 32-bit sums, half-unit bias and shift), so its 8-bit result is
@@ -26,7 +35,7 @@
 use super::device;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Forward, Graphs};
@@ -48,6 +57,22 @@ const INPUTS: u64 = 256;
 
 /// BF16's unit roundoff: half its spacing relative to a value, with 8 significant bits.
 const BF16_ROUNDOFF: f32 = 1.0 / 256.0;
+
+/// The module instance (WebAssembly's term) of the tree's built-in modules the cases' kernels
+/// compute in, as a served model's `encode` computes in the model's own instance: apart from the
+/// instance the forward enters ([`device::packages`]), where the base's calls of operators from
+/// inside those kernels compute.
+///
+/// A kernel launched in the entered instance itself calls no operator of the base, since the
+/// call would resolve in the instance the kernel is computing in, which the base refuses
+/// (`backends/engine/src/package/dispatch.rs`).
+fn instance() -> Arc<dyn ops::Packages> {
+    static INSTANCE: OnceLock<Arc<dyn ops::Packages>> = OnceLock::new();
+    Arc::clone(INSTANCE.get_or_init(|| {
+        let builtins = registry::tree_builtins().expect("the tree's built-in packages build");
+        engine::modules::packages(builtins, None).expect("the built-in packages instantiate")
+    }))
+}
 
 /// The directory of the fixtures.
 fn fixtures() -> PathBuf {
@@ -167,7 +192,10 @@ impl Forward for Preparation {
     }
 
     fn forward(&self, _bucket: &Bucket) -> Result<Vec<Tensor>> {
+        // The base's calls of operators resolve in the entered instance; the kernels compute in
+        // the model's.
         let _packages = ops::packages::enter(device::packages());
+        let instance = instance();
         let [frame, mean, std] = &self.operands.tensors[..] else {
             unreachable!("a preparation states three tensors");
         };
@@ -179,7 +207,7 @@ impl Forward for Preparation {
         let resized = ops::empty((CHANNELS, rows * PATCH, columns * PATCH), DType::U8)?;
         let [planes_operand, resized_operand] =
             [&planes, &resized].map(|tensor| ops::operand(tensor).unwrap());
-        device::packages().launch(
+        instance.launch(
             "resize_bicubic",
             &[
                 Argument::Read(&planes_operand),
@@ -191,7 +219,7 @@ impl Forward for Preparation {
         let out = ops::empty((rows * columns, width), DType::BF16)?;
         let operands = [&resized, mean, std, &out].map(|tensor| ops::operand(tensor).unwrap());
         let [resized, mean, std, written] = &operands;
-        device::packages().launch(
+        instance.launch(
             "patchify",
             &[
                 Argument::Read(resized),
