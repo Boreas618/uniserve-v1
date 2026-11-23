@@ -7,6 +7,7 @@
 //! observation recording.
 
 pub mod experts;
+pub(crate) mod jobs;
 pub mod migration;
 pub(crate) mod prepare;
 pub(crate) mod replica;
@@ -60,6 +61,9 @@ pub struct Leader {
     epochs: Arc<Epochs>,
     recorder: Recorder,
     _stats_logger: Option<StatsLogger>,
+    /// The records of the deployment's background requests, which outlive the epochs that
+    /// compute them.
+    jobs: Arc<jobs::Jobs>,
 }
 
 struct Candidate {
@@ -660,6 +664,7 @@ impl Leader {
             epochs,
             recorder,
             _stats_logger: stats_logger,
+            jobs: Arc::default(),
         })
     }
 
@@ -667,6 +672,11 @@ impl Leader {
     #[cfg(test)]
     pub(crate) fn recorder(&self) -> &Recorder {
         &self.recorder
+    }
+
+    /// The records of the deployment's background requests.
+    pub(crate) fn jobs(&self) -> &Arc<jobs::Jobs> {
+        &self.jobs
     }
 
     /// The single model name the deployment serves.

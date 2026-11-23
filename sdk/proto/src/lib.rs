@@ -92,7 +92,7 @@ pub mod handoff {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, SERIES);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, JOBS);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -151,6 +151,15 @@ pub const CONTROLLER_EVENTS: u32 = 22;
 /// `Series`), which the engine keeps and lends its packages (`evoserve::stats`). An engine whose
 /// connection agreed on an earlier version is handed no series, and its packages read none.
 pub const SERIES: u32 = 24;
+
+// NAME-PENDING: `JOBS`.
+/// The version of the engine interface in which the leader daemon holds the records of background
+/// requests (video jobs): a handler's response may ask for an operation on them
+/// (`HandledBytes::job`: create, retrieve, list, cancel, content), which the daemon serves from
+/// its records and has the handler respond to through `FormatJob`. An engine whose connection
+/// agreed on an earlier version answers a background request and every operation on a record
+/// `501`.
+pub const JOBS: u32 = 25;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

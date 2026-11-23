@@ -1477,11 +1477,53 @@ impl Node {
                             }
                             Ok(crate::engine::client::EngineReply::HandledBytes {
                                 need_more: false,
+                                consumed,
+                                job: Some(job),
+                                ..
+                            }) => {
+                                let Some(conns) = conns_opt else {
+                                    return crate::connections::ByteDecision::NeedMore;
+                                };
+                                // Served once the machine committed the request's bytes, as a
+                                // subscription is, so that an exec's pause reaches it.
+                                let task_leader = Arc::clone(&bridge_leader);
+                                let task_recorder = bridge_recorder.clone();
+                                let start: crate::connections::StreamStart =
+                                    Box::new(move |_delivered| {
+                                        let started = bridge_streams.spawn(
+                                            conn_id,
+                                            false,
+                                            |pause_rx, guard| {
+                                                serve_job(
+                                                    conn_id,
+                                                    task_leader,
+                                                    task_recorder,
+                                                    Arc::clone(&conns),
+                                                    pause_rx,
+                                                    guard,
+                                                    job,
+                                                    slot_coords,
+                                                )
+                                            },
+                                        );
+                                        if !started {
+                                            end_unfinished(&conns, conn_id, false);
+                                        }
+                                    });
+                                crate::connections::ByteDecision::Stream {
+                                    consumed,
+                                    initial: Vec::new(),
+                                    start,
+                                }
+                            }
+                            Ok(crate::engine::client::EngineReply::HandledBytes {
+                                need_more: false,
                                 consumed: 0,
                                 response,
                                 close_after: true,
                                 compute: None,
                                 subscription: None,
+                                job: None,
                             }) => {
                                 crate::observation::record::REQUESTS.record_http_reply(&response);
                                 crate::connections::ByteDecision::Close { response }
@@ -1493,6 +1535,7 @@ impl Node {
                                 close_after,
                                 compute: None,
                                 subscription: None,
+                                job: None,
                             }) => {
                                 crate::observation::record::REQUESTS.record_http_reply(&response);
                                 crate::connections::ByteDecision::Commit {
@@ -2431,6 +2474,20 @@ async fn send_format(
     conn_id: evoserve_core::connections::ConnId,
     op: crate::engine::client::EngineOp,
 ) -> Option<FormatResult> {
+    send_format_with(leader, recorder, conns, conn_id, op, None).await
+}
+
+/// [`send_format`], writing `body` after the formatted bytes in the same write when the
+/// response did not fail: the media a handler's response announces (`Output::Media`), whose
+/// bytes the daemon holds and the engine never reads.
+async fn send_format_with(
+    leader: &Arc<Leader>,
+    recorder: &Recorder,
+    conns: &Arc<ConnectionManager>,
+    conn_id: evoserve_core::connections::ConnId,
+    op: crate::engine::client::EngineOp,
+    body: Option<&[u8]>,
+) -> Option<FormatResult> {
     // Retry across transient engine deaths (such as trial rollback or standby promotion/relaunch)
     // by awaiting a live serving client via `leader.wait_client()`. The response is written under
     // the engine generation the connections machine stated when the formatting began: when the
@@ -2449,11 +2506,14 @@ async fn send_format(
         match client.operate(op.clone()).await {
             Ok(crate::engine::client::EngineReply::FormattedEvents {
                 session: next_session,
-                response,
+                mut response,
                 finished,
                 failed,
                 samples,
             }) => {
+                if let Some(body) = body.filter(|_| !failed) {
+                    response.extend_from_slice(body);
+                }
                 let live = if response.is_empty() {
                     conns.is_live(conn_id)
                 } else {
@@ -2979,6 +3039,174 @@ async fn drive_subscription(
             }
         }
     }
+}
+
+/// Serves the operation on the leader's job records `job` asked for on `conn_id`, and has the
+/// handler that accepted it respond (`EngineOp::FormatJob`): with the records it concerns, the
+/// media whose bytes follow the response (`content`), or the refusal of the records.
+///
+/// A creation (`JobCreate`) records the job, submits its request on the route its task names
+/// among `slot_coords`, and leaves a driver that records the request's progress and outcome
+/// (`jobs::drive`) apart from the connection; a request the leader cannot submit removes the
+/// record and refuses the creation. An exec's pause before the response is written closes the
+/// connection; a job created before it lives in this image's records alone.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries the connection, leader, recorder, registration, operation and routes"
+)]
+async fn serve_job(
+    conn_id: evoserve_core::connections::ConnId,
+    leader: Arc<Leader>,
+    recorder: Recorder,
+    conns: Arc<ConnectionManager>,
+    mut pause_rx: PauseRx,
+    _guard: ActiveStreamGuard,
+    job: proto::request::wire::JobRequest,
+    slot_coords: Vec<(u32, u32)>,
+) {
+    use crate::leader::jobs;
+    use proto::request::wire::job_request::Kind;
+
+    let proto::request::wire::JobRequest { session, kind } = job;
+    let records = Arc::clone(leader.jobs());
+    let limits = leader.server_config().video_jobs;
+    let now = jobs::unix_now();
+
+    let answered = match kind {
+        Some(Kind::Create(create)) => {
+            let served = tokio::select! {
+                biased;
+                Ok(reply) = &mut pause_rx => {
+                    let _ = reply.send(None);
+                    conns.close_connection(conn_id);
+                    return;
+                }
+                created = create_job(&leader, create, &slot_coords, &limits, now) => created,
+            };
+            served.map(|record| (vec![record], None))
+        }
+        Some(Kind::Retrieve(id)) => records
+            .retrieve(&id, now)
+            .map(|record| (vec![record], None)),
+        Some(Kind::List(_)) => Ok((records.list(now), None)),
+        Some(Kind::Cancel(id)) => records.cancel(&id, now).map(|record| (vec![record], None)),
+        Some(Kind::Content(id)) => records
+            .content(&id, now)
+            .map(|(record, media)| (vec![record], Some(media))),
+        None => Err(proto::request::wire::JobFailure {
+            status: 500,
+            code: "server_error".to_owned(),
+            message: "the handler asked for no operation on the job records".to_owned(),
+            param: None,
+        }),
+    };
+    let (op, body) = match answered {
+        Ok((jobs, media)) => {
+            let head = media.as_ref().map(|media| proto::request::wire::JobMedia {
+                content_type: media.content_type.clone(),
+                length: media.bytes.bytes().len() as u64,
+            });
+            let op = crate::engine::client::EngineOp::FormatJob {
+                session,
+                jobs,
+                media: head,
+                failure: None,
+            };
+            (op, media)
+        }
+        Err(failure) => {
+            let op = crate::engine::client::EngineOp::FormatJob {
+                session,
+                jobs: Vec::new(),
+                media: None,
+                failure: Some(failure),
+            };
+            (op, None)
+        }
+    };
+
+    if let Ok(reply) = pause_rx.try_recv() {
+        let _ = reply.send(None);
+        conns.close_connection(conn_id);
+        return;
+    }
+    let body = body.as_ref().map(|media| media.bytes.bytes());
+    match send_format_with(&leader, &recorder, &conns, conn_id, op, body).await {
+        Some(formatted) => {
+            crate::observation::record::REQUESTS.record_completed(formatted.failed);
+            if formatted.live {
+                conns.drive_if_pending(conn_id);
+            }
+        }
+        None => {
+            conns.close_connection(conn_id);
+            crate::observation::record::REQUESTS.record_completed(true);
+        }
+    }
+}
+
+/// Records the job `create` states and submits its request on its route among `slot_coords`,
+/// leaving its driver to record what the request computes: the job's record as created.
+///
+/// # Errors
+///
+/// The refusal of the records (`max_jobs`), of a request that does not decode (400), or of a
+/// request the leader cannot submit (503), whose record is removed.
+async fn create_job(
+    leader: &Arc<Leader>,
+    create: proto::request::wire::JobCreate,
+    slot_coords: &[(u32, u32)],
+    limits: &proto::config::VideoJobs,
+    now: u64,
+) -> Result<proto::request::wire::JobRecord, proto::request::wire::JobFailure> {
+    use crate::leader::jobs;
+    use proto::request::Request as EngineRequest;
+    use proto::request::wire::JobFailure;
+
+    let refused = |status: u32, code: &str, message: String| JobFailure {
+        status,
+        code: code.to_owned(),
+        message,
+        param: None,
+    };
+    let proto::request::wire::JobCreate { task, record } = create;
+    let (Some(task), Some(record)) = (task, record) else {
+        return Err(refused(
+            500,
+            "server_error",
+            "a job's creation states no request or no record".to_owned(),
+        ));
+    };
+    let request = prost::Message::decode(&task.request[..])
+        .map_err(|error| error.to_string())
+        .and_then(|wire| EngineRequest::from_wire(wire).map_err(|error| error.to_string()))
+        .map_err(|error| refused(400, "invalid_request_error", error))?;
+
+    let records = Arc::clone(leader.jobs());
+    let (record, cancel) = records.create(record, limits, now)?;
+    let target =
+        |slot: Option<u32>| slot.and_then(|index| slot_coords.get(index as usize).copied());
+    let submitted = leader
+        .submit_routed(request, target(task.prefill_slot), target(task.decode_slot))
+        .await;
+    let events = match submitted {
+        Ok((events, _served)) => events,
+        Err(error) => {
+            let _ = records.cancel(&record.id, now);
+            return Err(refused(503, "server_overloaded", error.to_string()));
+        }
+    };
+
+    // The driver reads the bounds as they stand when the job ends.
+    let bounds = Arc::clone(leader);
+    tokio::spawn(jobs::drive(
+        records,
+        record.id.clone(),
+        events,
+        cancel,
+        move || bounds.server_config().video_jobs,
+    ));
+    Ok(record)
 }
 
 /// Where one choice of a compute response is computed: the prefill and decode schedulers its

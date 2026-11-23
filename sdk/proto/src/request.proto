@@ -426,6 +426,12 @@ message EngineCommand {
     // packages read (`evoserve::stats`); responded with no reports. Sent on a
     // connection whose agreed version is `proto::SERIES` or later.
     Series series = 39;
+    // Respond to an operation on the leader daemon's job records
+    // (`HandledBytes.job`) through the engine-hosted wasm `Handler` that
+    // accepted it, with the records and the media the daemon read; responded
+    // with `FormattedEvents`. Sent on a connection whose agreed version is
+    // `proto::JOBS` or later.
+    FormatJob format_job = 40;
   }
 }
 
@@ -712,6 +718,105 @@ message HandledBytes {
   // (`Notify`). Sent on a connection whose agreed version is
   // `proto::SUBSCRIPTIONS` or later.
   optional Subscription subscription = 6;
+  // Set when the handler asked for an operation on a background request's
+  // record (`evoserve::request::Action::{Video, Retrieve, List, Cancel,
+  // Content}` of a background request): the leader daemon serves it from the
+  // job records it holds and has the handler respond through `FormatJob`.
+  // `response` is empty. Sent on a connection whose agreed version is
+  // `proto::JOBS` or later.
+  optional JobRequest job = 7;
+}
+
+// NAME-PENDING: `JobRequest`, `JobCreate`, `JobRecord`, `JobStatus`, `JobFailure`, `JobMedia`,
+// `FormatJob`.
+// An operation on the job records the leader daemon holds: the records of
+// background requests, which outlive the connection that created them and the
+// epoch that computed them.
+message JobRequest {
+  // Opaque engine-serialized state passed back in the `FormatJob` that
+  // responds: the handler that accepted the request and the request it
+  // accepted.
+  bytes session = 1;
+  oneof kind {
+    // A new job: the daemon records it, submits its request, and responds
+    // with its record at once.
+    JobCreate create = 2;
+    // The record of the job of this identifier.
+    string retrieve = 3;
+    // Every record the daemon holds.
+    JobList list = 4;
+    // The job of this identifier cancelled and its record removed.
+    string cancel = 5;
+    // The media the job of this identifier generated.
+    string content = 6;
+  }
+}
+
+// A background request as the engine lowered it: its compute task (one
+// choice, whose route indexes `HandleBytes.slots`) and what its lowering
+// states of the output it generates, the record's fields `model`, `seconds`,
+// `num_frames`, `fps`, `size` and `total_steps`.
+message JobCreate {
+  ComputeTask task = 1;
+  JobRecord record = 2;
+}
+
+message JobList {}
+
+// The record of a background request, as `evoserve::handler::Job` states it.
+// Timestamps are Unix seconds.
+message JobRecord {
+  string id = 1;
+  string model = 2;
+  uint64 created_at = 3;
+  optional uint64 completed_at = 4;
+  optional uint64 expires_at = 5;
+  string seconds = 6;
+  uint32 num_frames = 7;
+  uint32 fps = 8;
+  string size = 9;
+  JobStatus status = 10;
+  optional string phase = 11;
+  uint32 completed_steps = 12;
+  uint32 total_steps = 13;
+  optional double inference_time_s = 14;
+  map<string, double> stage_durations = 15;
+  optional JobFailure error = 16;
+}
+
+enum JobStatus {
+  JOB_STATUS_QUEUED = 0;
+  JOB_STATUS_IN_PROGRESS = 1;
+  JOB_STATUS_COMPLETED = 2;
+  JOB_STATUS_FAILED = 3;
+}
+
+// Why a job failed, or why an operation on the records was refused, as
+// `evoserve::handler::Failure` states it.
+message JobFailure {
+  uint32 status = 1;
+  string code = 2;
+  string message = 3;
+  optional string param = 4;
+}
+
+// The media a job generated: `length` bytes of `content_type`, which the
+// daemon writes as the response's body after the bytes the handler responds
+// with.
+message JobMedia {
+  string content_type = 1;
+  uint64 length = 2;
+}
+
+// The handler's response to an operation on the job records (`JobRequest`):
+// the records it concerns (the created, retrieved or cancelled one, or every
+// record of a listing), the media it returns, or why it was refused.
+message FormatJob {
+  uint64 id = 1;
+  bytes session = 2;
+  repeated JobRecord jobs = 3;
+  optional JobMedia media = 4;
+  optional JobFailure failure = 5;
 }
 
 // A subscription to the events the leader daemon's observation store appends

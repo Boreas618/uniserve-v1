@@ -384,3 +384,177 @@ async fn a_subscription_streams_each_batch_of_events_and_resumes_after_the_last_
         .unwrap()
         .unwrap();
 }
+
+/// One HTTP/1.1 exchange on a connection of its own: the response's status, head and body (as
+/// long as its `content-length` states).
+async fn exchange(address: &str, method: &str, path: &str) -> (u16, String, Vec<u8>) {
+    let mut client = TcpStream::connect(address).await.unwrap();
+    let request =
+        format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+
+    let mut read = Vec::new();
+    let head = String::from_utf8(read_until(&mut client, &mut read, b"\r\n\r\n").await).unwrap();
+    let status = head[9..12].parse().unwrap();
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |length| length.trim().parse().unwrap());
+    while read.len() < length {
+        let mut chunk = vec![0u8; 1 << 16];
+        let count = tokio::time::timeout(Duration::from_secs(10), client.read(&mut chunk))
+            .await
+            .expect("the body's next bytes arrive")
+            .unwrap();
+        assert!(count > 0, "the connection closed within the body");
+        read.extend_from_slice(&chunk[..count]);
+    }
+    assert_eq!(read.len(), length, "bytes beyond the response's body");
+    (status, head, read)
+}
+
+/// The JSON document of an exchange that succeeded.
+async fn document(address: &str, method: &str, path: &str) -> serde_json::Value {
+    let (status, head, body) = exchange(address, method, path).await;
+    assert_eq!(status, 200, "{head}{}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// The video job API through a node whose engine's handler asks the leader's job records for
+/// each operation (`test_support::video_jobs`): a created job is returned queued at once,
+/// completes apart from its connection, is listed and retrieved by its identifier on other
+/// connections, and its video is downloaded whole, twice alike; the records refuse a creation
+/// beyond `max_jobs`; a cancelled job's record and video are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
+    use crate::test_support::{SERVED_MODEL, leader_serving, scripted_client, video_jobs};
+
+    // Larger than one part of the engine's media and than a socket's buffer.
+    let video: Vec<u8> = (0..(3 << 20) + 17)
+        .map(|at: usize| (at % 253) as u8)
+        .collect();
+    let made = video.clone();
+    let (client, _engine) = scripted_client(1, move |_| {
+        vec![
+            proto::request::Event::MediaProgress {
+                phase: "denoising".to_owned(),
+                completed_steps: video_jobs::TOTAL_STEPS,
+            },
+            video_jobs::artifact(made.clone()),
+            proto::request::Event::Finished {
+                reason: proto::request::FinishReason::Completed,
+                stop_reason: None,
+                prompt_tokens: 4,
+                completion_tokens: 0,
+            },
+        ]
+    });
+    let server_config = proto::config::ServerConfig {
+        video_jobs: proto::config::VideoJobs {
+            max_jobs: 1,
+            ..proto::config::VideoJobs::default()
+        },
+        ..proto::config::ServerConfig::default()
+    };
+    let leader = Arc::new(leader_serving(
+        SERVED_MODEL.to_owned(),
+        server_config,
+        vec![Arc::new(client)],
+    ));
+    let config = leader.serving_config();
+    let listener = Listener::bind(&AdminConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        ..AdminConfig::default()
+    })
+    .await
+    .unwrap();
+    let address = listener.endpoint().unwrap().to_string();
+    let runtime = tempfile::tempdir().unwrap();
+    let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();
+    let instance = service::Instance::create(&runtime, "daemon").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
+    let shutdown = CancellationToken::new();
+    let recorder = leader.recorder().clone();
+    let brought = Deployment {
+        config: config.clone(),
+        stated: crate::config::Stated::default(),
+        leader,
+        daemon: None,
+        streams: Vec::new(),
+        token: shutdown.clone(),
+        next: super::handoff::Next::Serve,
+        refused: None,
+        commanded: None,
+        previous: None,
+    };
+    let start = Start {
+        options: config,
+        deployment: "sim".to_owned(),
+        revisions,
+        recorder,
+        ready: Ready::new(None, instance.path()),
+        instance,
+        connections: ConnectionManager::new(64 * 1024),
+        shutdown: shutdown.clone(),
+    };
+    let command = command::Listener::bind(&crate::test_support::unique_deployment()).unwrap();
+    let server = tokio::spawn(run(
+        start,
+        listener,
+        command,
+        First::Serving(Box::new(brought)),
+    ));
+
+    let created = document(&address, "POST", "/v1/videos").await;
+    assert_eq!(created["status"], "queued");
+    assert_eq!(created["size"], video_jobs::SIZE);
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (status, _, refused) = exchange(&address, "POST", "/v1/videos").await;
+    assert_eq!(status, 429, "{}", String::from_utf8_lossy(&refused));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let job = loop {
+        let job = document(&address, "GET", &format!("/v1/videos/{id}")).await;
+        if job["status"] == "completed" {
+            break job;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{job}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(job["completed_steps"], video_jobs::TOTAL_STEPS);
+    assert!(job["expires_at"].as_u64() > job["completed_at"].as_u64());
+    let listed = document(&address, "GET", "/v1/videos").await;
+    assert_eq!(listed["data"][0]["id"], id.as_str());
+
+    for _ in 0..2 {
+        let (status, head, body) =
+            exchange(&address, "GET", &format!("/v1/videos/{id}/content")).await;
+        assert_eq!(status, 200, "{head}");
+        assert!(head.contains("content-type: video/mp4"), "{head}");
+        assert!(
+            body == video,
+            "the downloaded video differs from the generated one"
+        );
+    }
+
+    let cancelled = document(&address, "DELETE", &format!("/v1/videos/{id}")).await;
+    assert_eq!(cancelled["id"], id.as_str());
+    for path in [
+        format!("/v1/videos/{id}"),
+        format!("/v1/videos/{id}/content"),
+    ] {
+        let (status, head, _) = exchange(&address, "GET", &path).await;
+        assert_eq!(status, 404, "{head}");
+    }
+    // The cancelled record's place is free again.
+    document(&address, "POST", "/v1/videos").await;
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

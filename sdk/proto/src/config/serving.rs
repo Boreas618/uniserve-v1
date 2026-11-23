@@ -37,6 +37,41 @@ pub const REQUEST_ID_BYTES: usize = 128;
 /// ends, so the header's resolution, one second.
 pub const RETRY_AFTER: Duration = Duration::from_secs(1);
 
+// NAME-PENDING: `VideoJobs`, `max_jobs`, `max_retained_bytes`, `retention`.
+/// The records the leader daemon keeps of background requests, video jobs
+/// (`server_config.video_jobs`), when the deployment states none: as many records as a client
+/// lists at once, the retained videos of a few dozen five-second jobs, and an hour to download
+/// each.
+pub const VIDEO_JOBS: VideoJobs = VideoJobs {
+    max_jobs: 1024,
+    max_retained_bytes: 1 << 30,
+    retention: Duration::from_secs(3600),
+};
+
+/// The bounds of the records the leader daemon keeps of background requests (video jobs): each
+/// record lives from its creation until it is cancelled or, once its job finished, until its
+/// retention ends; the daemon holds a finished job's media in memory with its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VideoJobs {
+    /// Records kept at once, of running and finished jobs alike; a creation beyond them is
+    /// refused with 429 (`job_capacity_exceeded`) until a record is cancelled or expires.
+    pub max_jobs: usize,
+    /// Bytes of media the records of completed jobs keep, together; a job whose media does not
+    /// fit beside theirs fails with 507 (`artifact_capacity_exceeded`).
+    #[serde(with = "values::byte_count")]
+    pub max_retained_bytes: usize,
+    /// How long a finished job's record and media are kept after it finished.
+    #[serde(with = "values::duration")]
+    pub retention: Duration,
+}
+
+impl Default for VideoJobs {
+    fn default() -> Self {
+        VIDEO_JOBS
+    }
+}
+
 /// How the HTTP server responds (`server_config`); where it listens is the daemon's
 /// `admin_config`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,6 +115,8 @@ pub struct ServerConfig {
     /// seconds.
     #[serde(with = "values::duration")]
     pub retry_after: Duration,
+    /// The records of background requests the leader daemon keeps.
+    pub video_jobs: VideoJobs,
 }
 
 impl Default for ServerConfig {
@@ -95,6 +132,7 @@ impl Default for ServerConfig {
             stream_keep_alive: STREAM_KEEP_ALIVE,
             max_request_id: REQUEST_ID_BYTES,
             retry_after: RETRY_AFTER,
+            video_jobs: VIDEO_JOBS,
         }
     }
 }

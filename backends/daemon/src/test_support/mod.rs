@@ -171,9 +171,24 @@ pub(crate) fn scripted_client_with(
             let write = |engine: &mut Connection, kind: wire::from_engine::Kind| {
                 engine.deliver(&wire::FromEngine { kind: Some(kind) })
             };
+            // An event's media crosses as an engine on another host sends it: in bounded parts
+            // ahead of the event that states it (`proto::media::PART_BYTES`).
             let events = |engine: &mut Connection, id: RequestId, events: Vec<Event>| {
                 events.into_iter().try_for_each(|event| {
-                    write(engine, wire::from_engine::Kind::Event(event.to_wire(id).0))
+                    let (event, media) = event.to_wire(id);
+                    if let Some(media) = media {
+                        let bytes = media.bytes();
+                        bytes
+                            .chunks(proto::media::PART_BYTES)
+                            .try_for_each(|data| {
+                                let part = wire::MediaPart {
+                                    size: bytes.len() as u64,
+                                    data: data.to_vec(),
+                                };
+                                write(engine, wire::from_engine::Kind::ArtifactPart(part))
+                            })?;
+                    }
+                    write(engine, wire::from_engine::Kind::Event(event))
                 })
             };
             while let Ok((frame, _)) = engine.recv_next_with::<wire::ToEngine>() {
@@ -228,6 +243,35 @@ pub(crate) fn scripted_client_with(
                     // connection closes. A request head that accepts `text/event-stream` is a
                     // subscription to every event after its `last-event-id`, as `sql-query`
                     // accepts one.
+                    // A request to the video job endpoints, which the engine's handler answers
+                    // as `openai::Videos` does: an operation on the leader's job records.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+                    })) if video_jobs::asked(&handle.input).is_some() => {
+                        let handled = video_jobs::handled(&handle.input);
+                        let operated = wire::Operated {
+                            id: handle.id,
+                            reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::FormatJob(format)),
+                    })) => {
+                        let formatted = wire::FormattedEvents {
+                            response: video_jobs::formatted(&format),
+                            finished: true,
+                            failed: format.failure.is_some(),
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: format.id,
+                            reports: Some(wire::operated::Reports::FormattedEvents(formatted)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
                     })) => {
@@ -265,6 +309,7 @@ pub(crate) fn scripted_client_with(
                             close_after: end.is_some() && subscription.is_none(),
                             compute: None,
                             subscription,
+                            job: None,
                         };
                         let operated = wire::Operated {
                             id: handle.id,
@@ -383,6 +428,15 @@ pub(crate) fn scripted_client_with(
 
 /// Builds a [`Leader`] over `clients` serving `model_name`.
 pub(crate) fn leader_over(model_name: String, clients: Vec<Arc<EngineClient>>) -> Leader {
+    leader_serving(model_name, proto::config::ServerConfig::default(), clients)
+}
+
+/// Builds a [`Leader`] over `clients` serving `model_name` under `server_config`.
+pub(crate) fn leader_serving(
+    model_name: String,
+    server_config: proto::config::ServerConfig,
+    clients: Vec<Arc<EngineClient>>,
+) -> Leader {
     let options = Config {
         model: Some(model_name),
         served_model_name: Some(SERVED_MODEL.to_owned()),
@@ -391,6 +445,7 @@ pub(crate) fn leader_over(model_name: String, clients: Vec<Arc<EngineClient>>) -
             log_stats: false,
             ..LoggingConfig::default()
         },
+        server_config,
         ..Config::default()
     };
     let observer = std::sync::Arc::new(crate::updates::observe::Observer::new(
@@ -411,6 +466,181 @@ pub(crate) fn scripted_leader() -> Leader {
         }]
     });
     leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)])
+}
+
+/// The video job endpoints as a scripted engine's handler serves them: the operations on the
+/// leader's job records `openai::Videos` asks for, and the documents it formats of them.
+pub(crate) mod video_jobs {
+    use proto::request::wire;
+
+    /// The fields a created job's lowering states of its output.
+    pub(crate) const SIZE: &str = "1344x768";
+    pub(crate) const NUM_FRAMES: u32 = 124;
+    pub(crate) const TOTAL_STEPS: u32 = 8;
+
+    /// Media bytes held in this process, which cross to the daemon in parts.
+    #[derive(Debug)]
+    struct Bytes(Vec<u8>);
+
+    impl proto::request::ArtifactMedia for Bytes {
+        fn bytes(&self) -> &[u8] {
+            &self.0
+        }
+
+        fn descriptor(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            None
+        }
+    }
+
+    /// The video a request generated, `bytes` of `video/mp4`.
+    pub(crate) fn artifact(bytes: Vec<u8>) -> proto::request::Event {
+        proto::request::Event::Artifact(proto::request::ArtifactEvent {
+            media_kind: proto::request::MediaKind::Video,
+            content_type: "video/mp4".to_owned(),
+            media: std::sync::Arc::new(Bytes(bytes)),
+        })
+    }
+
+    /// The method and path of the request at the front of `input`, when it asks the video job
+    /// endpoints (`/v1/videos` and below) and its head arrived whole.
+    pub(crate) fn asked(input: &[u8]) -> Option<(String, String)> {
+        let end = input.windows(4).position(|window| window == b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&input[..end]).ok()?;
+        let mut line = head.lines().next()?.split(' ');
+        let (method, path) = (line.next()?, line.next()?);
+        path.starts_with("/v1/videos")
+            .then(|| (method.to_owned(), path.to_owned()))
+    }
+
+    /// The video request a created job computes, as the engine lowers it: one request whose
+    /// events the scripted engine's script states.
+    pub(crate) fn request() -> proto::request::Request {
+        proto::request::Request::Generation(Box::new(proto::request::GenerationRequest {
+            trace: 0,
+            request_id: Default::default(),
+            prompt_token_ids: vec![1, 2, 3, 4],
+            multimodal_inputs: Default::default(),
+            sampling: Default::default(),
+            max_und_tokens: 1,
+            priority: 0,
+            cache: Default::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        }))
+    }
+
+    /// The handler's answer to the request at the front of `input`: the operation it asks of
+    /// the job records, its session naming the operation.
+    pub(crate) fn handled(input: &[u8]) -> wire::HandledBytes {
+        use wire::job_request::Kind;
+
+        let (method, path) = asked(input).expect("a request to the video job endpoints");
+        let end = input
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("a whole head");
+        let below = path.strip_prefix("/v1/videos").unwrap_or_default();
+        let id = below.trim_start_matches('/');
+        let kind = match (method.as_str(), id.split_once('/')) {
+            ("POST", None) if id.is_empty() => Kind::Create(wire::JobCreate {
+                task: Some(wire::ComputeTask {
+                    request: request().encode_wire(),
+                    ..Default::default()
+                }),
+                record: Some(wire::JobRecord {
+                    model: super::SERVED_MODEL.to_owned(),
+                    seconds: "5.167".to_owned(),
+                    num_frames: NUM_FRAMES,
+                    fps: 24,
+                    size: SIZE.to_owned(),
+                    total_steps: TOTAL_STEPS,
+                    ..Default::default()
+                }),
+            }),
+            ("GET", None) if id.is_empty() => Kind::List(wire::JobList {}),
+            ("GET", Some((id, "content"))) => Kind::Content(id.to_owned()),
+            ("GET", None) => Kind::Retrieve(id.to_owned()),
+            ("DELETE", None) => Kind::Cancel(id.to_owned()),
+            other => panic!("the video job endpoints serve no {other:?}"),
+        };
+        let session = match &kind {
+            Kind::List(_) => b"list".to_vec(),
+            _ => b"one".to_vec(),
+        };
+        wire::HandledBytes {
+            consumed: end as u64 + 4,
+            job: Some(wire::JobRequest {
+                session,
+                kind: Some(kind),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A job's record as the handler's document states it.
+    fn document(record: &wire::JobRecord) -> serde_json::Value {
+        let status = match wire::JobStatus::try_from(record.status) {
+            Ok(wire::JobStatus::Queued) | Err(_) => "queued",
+            Ok(wire::JobStatus::InProgress) => "in_progress",
+            Ok(wire::JobStatus::Completed) => "completed",
+            Ok(wire::JobStatus::Failed) => "failed",
+        };
+        serde_json::json!({
+            "id": record.id,
+            "status": status,
+            "phase": record.phase,
+            "completed_steps": record.completed_steps,
+            "total_steps": record.total_steps,
+            "size": record.size,
+            "num_frames": record.num_frames,
+            "created_at": record.created_at,
+            "completed_at": record.completed_at,
+            "expires_at": record.expires_at,
+            "error": record.error.as_ref().map(|error| &error.code),
+        })
+    }
+
+    /// The handler's response to `format`: the refusal's status and code, the media's head (the
+    /// daemon writes its bytes after it), or the records' JSON document.
+    pub(crate) fn formatted(format: &wire::FormatJob) -> Vec<u8> {
+        let (status, head, body) = match (&format.failure, &format.media) {
+            (Some(failure), _) => {
+                let body = serde_json::json!({"error": {"code": failure.code}}).to_string();
+                (
+                    failure.status,
+                    "content-type: application/json".to_owned(),
+                    body,
+                )
+            }
+            (None, Some(media)) => {
+                let head = format!(
+                    "content-type: {}\r\ncontent-length: {}",
+                    media.content_type, media.length
+                );
+                return format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n").into_bytes();
+            }
+            (None, None) => {
+                let body = if format.session == b"list" {
+                    let data: Vec<_> = format.jobs.iter().map(document).collect();
+                    serde_json::json!({"object": "list", "data": data})
+                } else {
+                    document(&format.jobs[0])
+                };
+                (
+                    200,
+                    "content-type: application/json".to_owned(),
+                    body.to_string(),
+                )
+            }
+        };
+        format!(
+            "HTTP/1.1 {status} X\r\n{head}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
 }
 
 /// A recorder of a store of its own, at revision 1.

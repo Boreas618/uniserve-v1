@@ -41,7 +41,7 @@ pub use serving::{
     DEFAULT_STATE_INTERVAL, KvCacheConfig, KvEventsConfig, LoadConfig, LoggingConfig,
     MigrationConfig, ProfilingConfig, REQUEST_BODY_BYTES, REQUEST_HEAD_BYTES, REQUEST_ID_BYTES,
     RETRY_AFTER, RejectionSampleMethod, STATS_LOG_INTERVAL, STREAM_KEEP_ALIVE, ServerConfig,
-    SpeculativeConfig, switched_off,
+    SpeculativeConfig, VIDEO_JOBS, VideoJobs, switched_off,
 };
 /// The precision policy a deployment states (`quantization`), which a model package reads too.
 pub use evoserve::options::{PrecisionMode, Quantization, WeightFormat};
