@@ -5,10 +5,10 @@
 start>, "m": {series: value}}`, a series being the exposition's key
 (`name{label="value",...}`), for the counters protocol.md section 6 reads:
 the ledger's and the boundary's cost counters, the device stream's busy and
-idle time, the scheduler's per-phase batch times and the batch count. A scrape
-that fails (the server not up yet, or gone) is skipped. It runs until it
-receives SIGTERM or SIGINT. It observes only; nothing reads its output while
-the load runs.
+idle time, the scheduler's per-phase batch times, and its call and batch
+counts. A scrape that fails (the server not up yet, or gone) is skipped. It
+runs until it receives SIGTERM or SIGINT. It observes only; nothing reads its
+output while the load runs.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ PREFIXES = (
     "evoserve_stream_seconds_total",
     "evoserve_scheduler_domain_seconds_total",
     "evoserve_scheduler_domain_completed_batches_total",
+    "evoserve_scheduler_domain_calls_total",
     "evoserve_batches_total",
 )
 
