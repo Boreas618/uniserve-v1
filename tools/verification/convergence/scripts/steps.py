@@ -171,6 +171,22 @@ def check(label, transitions, work):
     return bad
 
 
+def initial_daemon():
+    """The daemon state with no update, no record and nothing asked (`InitDaemon`), as the
+    daemon's trace projects it."""
+    return {
+        "active": False, "u": None, "asked": [], "ticket": 1,
+        "cont": {"k": "none", "ticket": 0, "next": 0, "hosts": [], "steps": [], "cursor": 0,
+                 "err": False,
+                 "finish": {"k": "none", "retire": [], "engines": [], "growHosts": [], "epoch": 0,
+                            "claimed": False},
+                 "stopped": [], "awaiting": [], "pending": []},
+        "retention": {"on": False, "epochs": [], "hosts": [], "stopping": [], "unproven": False,
+                      "began": False, "keeping": [], "failed": False},
+        "refusals": 0, "ended": [], "unavailable": [], "retire": [], "recs": {}, "trial": False,
+    }
+
+
 def transitions_of_trace(path):
     """The transitions a trace's records make, each from the state the records before it left."""
     daemon = None
@@ -188,8 +204,7 @@ def transitions_of_trace(path):
         if daemon is None:
             # Revisions move before the leader's updater exists: a start's revision is begun
             # before its deployment comes up, with no update and no record yet.
-            daemon = {"active": False, "u": None, "ended": [], "unavailable": [], "retire": [],
-                      "recs": {}, "trial": False}
+            daemon = initial_daemon()
         pre = dict(daemon, **revisions)
         if "daemon" in record:
             daemon = record["daemon"]

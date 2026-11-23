@@ -1107,17 +1107,20 @@ RollbackUpdate(w) ==
 (***************************************************************************)
 (* Revisions: `revs[n]` = [result], `cur` the revision `current` names (0  *)
 (* for none). A revision converges once its update committed, or with no   *)
-(* update when its change took effect in place; a start brings up the      *)
-(* stored package of `current`.                                            *)
+(* update when its change took effect in place; a committed update may     *)
+(* still be in flight, awaiting the ends of the effects that release what  *)
+(* it kept, and cannot roll back. A start brings up the stored package of  *)
+(* `current`.                                                              *)
 (***************************************************************************)
 UpdateEnded(d, n, phase) == \E k \in DOMAIN d.ended : d.ended[k] = <<n, phase>>
 UpdateFailed(d, n) == UpdateEnded(d, n, "rolled_back") \/ UpdateEnded(d, n, "abandoned")
 InFlight(d, n) == d.active /\ d.u.n = n
 
+\* Hazard `ConvergeInFlight`: a revision converges while its update is in flight in any phase.
 ConvergeAllowed(d, n) ==
     /\ n \in DOMAIN d.revs
     /\ d.revs[n].result = "converging"
-    /\ ~InFlight(d, n)
+    /\ ~InFlight(d, n) \/ d.u.phase = "committed" \/ "ConvergeInFlight" \in Hazards
     /\ ~UpdateFailed(d, n) \/ "UncheckedConverge" \in Hazards
 
 Allowed(d, input) ==
