@@ -527,6 +527,30 @@ BOUNDARY_NOTE = (
     "pool's ledger runs on the Storage Server's thread, beside the step."
 )
 
+#: The mismatches between the systems that protocol.md section 9 discloses.
+PARITY = (
+    "Kernels are each system's own defaults on SM100: EvoServe its built-in "
+    "kernel package; vLLM FlashInfer attention (trtllm-gen decode), the "
+    "FlashInfer GDN prefill kernel and FlashInfer TRT-LLM MoE; SGLang "
+    "trtllm_mha attention and Triton linear attention. Differences between "
+    "systems mix kernels, batch formation and host overhead; the check cost "
+    "is measured within EvoServe and does not depend on them.",
+    "Batch formation is each system's default: vLLM mixes prompt chunks and "
+    "decodes in one forward; SGLang runs prefill and decode batches apart; "
+    "EvoServe forms a batch per function in the same step.",
+    "Graphs: vLLM captures breakable graphs at token counts to 8192, "
+    "which hold its decode batches of up to 256 sequences; SGLang decode "
+    "graphs to 256 rows and breakable prefill graphs; EvoServe decode to "
+    "256 rows (stated; its default stops at 128) and prefill to 8192 "
+    "tokens, 128 rows.",
+    "vLLM skips its vision tower (no image input in the workload); EvoServe "
+    "and SGLang load it.",
+    "EvoServe's counts come from a once-a-second scrape of /metrics, so a "
+    "point's counted span differs from its window by up to about a second "
+    "at each edge; per-step ratios are unaffected.",
+    "The checks' times include one clock read each (the `bias` column).",
+)
+
 SLICE_KEYS = ("output_tok_s", "ttft_p50_ms", "tpot_p50_ms")
 
 SLICE_NOTE = (
@@ -659,6 +683,7 @@ def summary_md(results: dict) -> str:
         if not record["valid"]
     ]
     lines += ["", "## Runs excluded", ""] + (excluded or ["None."])
+    lines += ["", "## Comparability", ""] + [f"- {note}" for note in PARITY]
     return "\n".join(lines) + "\n"
 
 
