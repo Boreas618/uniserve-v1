@@ -349,6 +349,9 @@ pub(crate) struct ShapeHost {
     /// keeps when the model declared the context overwritten.
     contexts: Vec<(Koid, String, Vec<StateField>)>,
     record: Option<Record>,
+    /// The rank's place in each block of the model that holds it (`Checkpoint::mesh`), for a
+    /// model placed by its blocks; `None` for a whole model, which reads no block's place.
+    blocks: Option<BTreeMap<String, DeviceMesh>>,
 }
 
 impl ShapeHost {
@@ -373,7 +376,14 @@ impl ShapeHost {
             order: ExpertOrder::new(),
             contexts: Vec::new(),
             record: None,
+            blocks: None,
         }
+    }
+
+    /// Binds the rank's place in each block of the model that holds it.
+    pub(crate) fn placed_in(mut self, blocks: BTreeMap<String, DeviceMesh>) -> Self {
+        self.blocks = Some(blocks);
+        self
     }
 
     /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
@@ -700,11 +710,8 @@ impl ShapeHost {
         Ok(holds(&self.checkpoint, name))
     }
 
-    fn checkpoint_mesh(&self, component: &str) -> Result<DeviceMesh, String> {
-        match Files::of(&self.checkpoint).holds(component) {
-            true => Ok(DeviceMesh::WHOLE),
-            false => Err(format!("the checkpoint has no component `{component}`")),
-        }
+    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
+        super::block_mesh(self.blocks.as_ref(), block)
     }
 
     /// The read of the checkpoint's tensor `name` (its part `split` of axis `axis`) as a meta

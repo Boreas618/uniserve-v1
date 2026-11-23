@@ -559,7 +559,9 @@ pub(crate) struct TensorHost {
     order: ExpertOrder,
     exchange: Option<*const ExpertExchange>,
     axes: Option<Vec<Axis>>,
-    components: Option<BTreeMap<String, DeviceMesh>>,
+    /// The rank's place in each block of the model that holds it (`Checkpoint::mesh`), for a
+    /// model placed by its blocks; `None` for a whole model, which reads no block's place.
+    blocks: Option<BTreeMap<String, DeviceMesh>>,
 }
 
 // SAFETY: raw pointers are lent only for the duration of one synchronous call on the owning thread
@@ -602,7 +604,7 @@ impl TensorHost {
             order: ExpertOrder::new(),
             exchange: None,
             axes: None,
-            components: None,
+            blocks: None,
         }
     }
 
@@ -617,9 +619,9 @@ impl TensorHost {
         self
     }
 
-    /// Binds the rank's place in each pipeline component's group.
-    pub(crate) fn components(mut self, components: BTreeMap<String, DeviceMesh>) -> Self {
-        self.components = Some(components);
+    /// Binds the rank's place in each block of the model that holds it.
+    pub(crate) fn placed_in(mut self, blocks: BTreeMap<String, DeviceMesh>) -> Self {
+        self.blocks = Some(blocks);
         self
     }
 
@@ -1343,6 +1345,26 @@ impl TensorHost {
         }
         Ok(())
     }
+}
+
+
+/// The rank's place in the model's block `block`, which `blocks` binds for a model placed by its
+/// blocks (`Checkpoint::mesh`).
+///
+/// # Errors
+///
+/// A block that does not hold the rank, or a whole model, which is placed by no block.
+pub(super) fn block_mesh(
+    blocks: Option<&BTreeMap<String, DeviceMesh>>,
+    block: &str,
+) -> Result<DeviceMesh, String> {
+    let blocks = blocks.ok_or_else(|| {
+        format!("the model is one whole block, and no block `{block}` places this rank")
+    })?;
+    blocks
+        .get(block)
+        .copied()
+        .ok_or_else(|| format!("the deployment places this rank in no block `{block}`"))
 }
 
 #[cfg(test)]

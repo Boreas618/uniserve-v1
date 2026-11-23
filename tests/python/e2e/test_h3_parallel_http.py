@@ -198,27 +198,12 @@ def _workers(
     grouping: str,
     place: Callable[[int], str],
 ) -> list[dict[str, Any]]:
-    """The worker groups of a layout: its numerical `blocks`, whose ranks
-    reach `devices` by index, and the blocks every FastH3 deployment places
-    beside them, in one group (``whole``) or a group per block (``split``),
-    each group's ranks on the devices `place` names.
+    """The worker groups of a layout: its `blocks`, the blocks MiniMax-H3
+    declares, whose ranks reach `devices` by index, in one group (``whole``)
+    or a group per block (``split``), each group's ranks on the devices
+    `place` names.
     """  # noqa: D205
     blocks = dict(blocks)
-    # A FastH3 student also serves fl2va, so every deployment places the
-    # latent encoder that encodes its keyframes, here on the first video
-    # decoder rank; the requests below are text-to-video and never use it.
-    blocks["latent_encoder"] = {"ranks": blocks["video_decoder"]["ranks"][:1]}
-    # The media blocks encode and assemble on the host inside the main
-    # process, which serves CUDA devices only, so they are placed on CUDA
-    # ranks as the packages of `configs/minimax_h3` place them: each
-    # decoded unit's codec slot on its decoder's rank, and the muxer and the
-    # media reader on rank 0, which every layout places on the leader's host.
-    blocks["video_codec"] = {
-        "ranks": blocks["video_decoder"]["ranks"],
-        "parallel_config": {"distribution": "temporal_units"},
-    }
-    blocks["muxer"] = {"ranks": [0]}
-    blocks["media_reader"] = {"ranks": [0]}
     groups = {
         "whole": [tuple(blocks)],
         "split": [(name,) for name in blocks],
@@ -477,12 +462,12 @@ def test_replicas_on_two_hosts_serve_complete_media(
 ) -> None:
     """`fasth3-ulysses4x2-two-host` serves across two hosts of four GPUs.
 
-    Each Ulysses4 replica, with its text encoder, decoders, codecs, muxer and
-    media reader, lies on one host, so no product passes between the hosts'
-    main processes, and the server places each request's stages on the
-    replicas of one host (docs/minimax_h3/minimax_h3.md, Two hosts). Twice as
-    many concurrent requests as the deployment admits reach both hosts'
-    replicas, and each response is complete media.
+    Each Ulysses4 replica, with its text encoder and decoders, lies on one
+    host, so no block's group spans the hosts' main processes, and the
+    server places each request's work on the replicas of one host
+    (docs/minimax_h3/minimax_h3.md, Two hosts). Twice as many concurrent
+    requests as the deployment admits reach both hosts' replicas, and each
+    response is complete media.
     """
     # Two running requests on each host's replica. One five-second duration
     # and one text capacity keep the startup capture small.

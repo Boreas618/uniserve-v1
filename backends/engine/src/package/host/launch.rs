@@ -386,16 +386,8 @@ impl TensorHost {
         )
     }
 
-    fn checkpoint_mesh(&self, component: &str) -> Result<DeviceMesh, String> {
-        if let Some(components) = &self.components {
-            return components.get(component).copied().ok_or_else(|| {
-                format!("this rank computes with no `{component}` of the checkpoint")
-            });
-        }
-        match self.files.holds(component) {
-            true => Ok(DeviceMesh::WHOLE),
-            false => Err(format!("the checkpoint has no component `{component}`")),
-        }
+    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
+        super::block_mesh(self.blocks.as_ref(), block)
     }
 
     /// The experts routed block `block`'s slots hold, in slot order: the deployment's expert

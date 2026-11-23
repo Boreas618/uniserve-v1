@@ -12,8 +12,8 @@
 //! processes of this host standing for two hosts, each with a Storage Server of its own: a text
 //! group with a rank on each; and released media checkpoints (which the repository does not
 //! hold, so those cases are ignored by default) as the two-host layouts of `testkit::layouts`
-//! place them, a replica on each host, and one replica across both whose products cross between
-//! the two processes.
+//! place them, a replica on each host, and one replica across both whose blocks' groups span the
+//! two processes.
 //!
 //! No GPU is touched, but by the ignored cases: engines of the released Qwen3-30B-A3B on two GPUs
 //! of this host, with the kernels the executable holds, that sleep and are shut down asleep or
@@ -1361,9 +1361,9 @@ fn media_epoch_serves_and_shuts_down(deployment: Deployment, peer_rank: u32) {
 }
 
 /// A media epoch whose two replicas each lie on one of two hosts, as
-/// `testkit::layouts::fasth3_ulysses4x2_two_host` places them, passes no product between
-/// its two processes: the scheduler node and its peer each start their own host's ranks, and
-/// both serve.
+/// `testkit::layouts::fasth3_ulysses4x2_two_host` places them, forms no block's group across its
+/// two processes: the scheduler node and its peer each start their own host's ranks, and both
+/// serve.
 #[test]
 #[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
 fn a_media_epoch_whose_replicas_lie_on_two_hosts_serves_and_shuts_down() {
@@ -1371,10 +1371,9 @@ fn a_media_epoch_whose_replicas_lie_on_two_hosts_serves_and_shuts_down() {
 }
 
 /// A media epoch whose one Ulysses8 replica spans two hosts, as
-/// `testkit::layouts::ulysses8_two_host` places it, carries the products one host's ranks
-/// write and the other's read between its processes: the scheduler node, which holds ranks 0 to
-/// 3 of the `model` group and the `muxer` and `reader` groups, and its peer, which holds ranks 4
-/// to 7, both start and serve.
+/// `testkit::layouts::ulysses8_two_host` places it, forms its denoiser's and its text encoder's
+/// groups across its processes: the scheduler node, which holds ranks 0 to 3 of the `model`
+/// group, and its peer, which holds ranks 4 to 7, both start and serve.
 #[test]
 #[ignore = "reads the headers of the released MiniMax-H3 checkpoint, which the repository does not hold"]
 fn a_media_epoch_whose_replica_spans_two_hosts_serves_and_shuts_down() {
@@ -1382,8 +1381,7 @@ fn a_media_epoch_whose_replica_spans_two_hosts_serves_and_shuts_down() {
 }
 
 /// The two-host reference deployment, `testkit::layouts::ulysses8_reference_two_host`,
-/// whose text encoder lies on `rank-0`'s four devices and whose latent encoder deals condition
-/// units to `rank-1`'s first: both processes start and serve.
+/// whose text encoder lies on `rank-0`'s four devices: both processes start and serve.
 #[test]
 #[ignore = "reads the headers of the released MiniMax-H3 checkpoint, which the repository does not hold"]
 fn the_two_host_reference_epoch_serves_and_shuts_down() {
