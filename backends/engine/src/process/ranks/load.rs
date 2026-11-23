@@ -119,6 +119,7 @@ impl ModelRunner {
             world_size: launch.world_size as usize,
             member,
             union: None,
+            declared: None,
         })
     }
 
@@ -141,11 +142,23 @@ impl ModelRunner {
                  served together"
             );
         }
-        self.check_text_groups(union_ranks)?;
         // This process's members of the deployment's worker groups, each on the device that
         // places it ([`members`]).
         let members = members(&self.launch)?;
         let count = members.len();
+        // A model placed by blocks of its own: each member at its place in the blocks of its
+        // group that hold it.
+        let declared = self.declared_blocks()?;
+        if !super::blocks::whole(&declared) {
+            if union_ranks > 1 {
+                bail!(
+                    "a model placed by its blocks and an expert union of {union_ranks} ranks: \
+                     a block's ranks exchange no experts"
+                );
+            }
+            return self.block_members(declared, members);
+        }
+        self.check_text_groups(union_ranks)?;
         if union_ranks == 1 {
             return members
                 .into_iter()
@@ -321,6 +334,11 @@ pub(crate) struct TextRank {
     /// The communicator of the rank's worker group, over the group's one parallel axis (its
     /// tensor, pipeline or sequence ranks); `None` for a group of one and on the meta device.
     pub(crate) group: Option<Arc<ops::Group>>,
+    /// For a model placed by its blocks, the communicator of each block holding the rank along
+    /// each axis that divides it, by block and axis (`ModelRunner::block_collectives`): what a
+    /// forward of one of the block's functions runs its collectives along. Empty for a whole
+    /// model and on the meta device.
+    pub(crate) block_axes: Vec<(String, evoserve::mesh::Axis, Arc<ops::Group>)>,
     /// The config of the rank's runner: the profiled runner's until the rank is opened, the
     /// serving runner's after.
     pub(crate) config: StepConfig,
@@ -804,7 +822,7 @@ fn load_rank(
     // multicast) concurrently with loading the rank's meta model from checkpoint headers.
     let meet = meets.into_iter().next().flatten();
     let experts = model_runner.experts();
-    let (group, (planned, meta)) = std::thread::scope(|scope| -> Result<_> {
+    let ((group, block_axes), (planned, meta)) = std::thread::scope(|scope| -> Result<_> {
         let model_runner_ref = &model_runner;
         let experts_ref = &experts;
         let meta_thread = std::thread::Builder::new()
@@ -829,10 +847,25 @@ fn load_rank(
             .context("forming the worker group's communicator")?,
             None => None,
         };
+        // Every rank forms every block's groups in one order, so each identifier broadcast has
+        // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
+        let mut block_axes = Vec::new();
+        for kind in model_runner.block_collectives()? {
+            let formed = group_over(&host, device, &kind.collective, client.is_some(), None, None)
+                .with_context(|| {
+                    format!(
+                        "forming the communicator of block `{}` along the {:?} axis",
+                        kind.block, kind.axis
+                    )
+                })?;
+            if let Some(formed) = formed {
+                block_axes.push((kind.block, kind.axis, formed));
+            }
+        }
         let loaded = meta_thread
             .join()
             .map_err(|_| anyhow::anyhow!("the rank's meta load panicked"))??;
-        Ok((group, loaded))
+        Ok(((group, block_axes), loaded))
     })?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout);
@@ -1021,6 +1054,7 @@ fn load_rank(
                     has_content,
                     profiles,
                     group,
+                    block_axes,
                     config: meta_config,
                     cache: meta_cache,
                     runner: None,
@@ -1180,6 +1214,7 @@ fn load_rank(
             has_content,
             profiles,
             group,
+            block_axes,
             config: meta_config,
             cache: meta_cache,
             runner: None,

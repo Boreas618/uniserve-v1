@@ -3,11 +3,16 @@
 //! group's member order, its split along the group's one parallel axis, and its rank in the
 //! group's communicator.
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, Result, bail};
+use evoserve::model::Block;
 use nn::Split;
 use nn::family::{Projection, SequenceSplit};
+use platform::DeviceId;
 use proto::config::{BlockConfig, HeadProjection, SequenceParallel, WorkerGroupConfig};
 
+use super::blocks::{self, BlockCollective};
 use super::model::{Collective, ModelRunner, member_order};
 
 /// The head projection a deployment states for a Ulysses split, as a model takes it.
@@ -210,7 +215,9 @@ impl ModelRunner {
     ///
     /// As [`Self::placed`] fails for this rank.
     pub(crate) fn parallel_groups(&self) -> Result<Option<Collective>> {
-        if self.union.is_some() {
+        // A member of an expert union, and a rank placed by its blocks, whose communicators are
+        // its blocks' ([`Self::block_collectives`]).
+        if self.union.is_some() || self.declared.is_some() {
             return Ok(None);
         }
         let groups = &self.engine_config().parallel.worker_groups;
@@ -234,5 +241,81 @@ impl ModelRunner {
             groups: members,
             member: Some((group, placed.member.position as usize)),
         }))
+    }
+
+    /// The blocks the model of this rank's checkpoint declares (`evoserve::model::Model::blocks`),
+    /// as the deployment's module or the built-in packages register it.
+    ///
+    /// # Errors
+    ///
+    /// A module that does not build, no model registered for the checkpoint's architecture, or a
+    /// declaration that fails.
+    pub(super) fn declared_blocks(&self) -> Result<Vec<Block>> {
+        let config = self.engine_config();
+        let built = crate::package::module(&config.builtins)?;
+        let module = config
+            .package
+            .as_ref()
+            .map(crate::package::module)
+            .transpose()?;
+        let checkpoint = nn::Checkpoint::config_only(self.checkpoint());
+
+        crate::package::blocks((&built, module.as_ref()), &checkpoint)
+            .context("reading the blocks the model declares")
+    }
+
+    /// The model runners of `members`, this process's members of the deployment's worker groups
+    /// (`super::model::members`), for a model that declares the blocks `declared`: each at its
+    /// group's position and its place in every block of the group that holds it
+    /// ([`blocks::place`]), after the deployment's groups are checked against the declaration
+    /// ([`blocks::check`]).
+    ///
+    /// # Errors
+    ///
+    /// A deployment the declaration refuses, or a rank no group places.
+    pub(super) fn block_members(
+        &self,
+        declared: Vec<Block>,
+        members: Vec<(u32, usize, usize, DeviceId)>,
+    ) -> Result<Vec<Self>> {
+        let groups = &self.engine_config().parallel.worker_groups;
+        blocks::check(&declared, groups)?;
+        let declared = Arc::new(declared);
+
+        members
+            .into_iter()
+            .map(|(rank, index, position, device)| {
+                let group = &groups[index];
+                let mut member = self.clone();
+                member.devices = vec![device];
+                member.rank = rank;
+                member.group.clone_from(&group.id.0);
+                member.world_size = group.ranks.len();
+                member.member.position =
+                    u32::try_from(position).context("a group wider than the protocol addresses")?;
+                member.member.blocks = blocks::place(&declared, group, position)?;
+                member.declared = Some(Arc::clone(&declared));
+                Ok(member)
+            })
+            .collect()
+    }
+
+    /// The collective groups of the deployment's blocks, with this rank's place in each
+    /// ([`blocks::collectives`]), in the order every rank forms them; none for a model that is
+    /// one whole block, whose group's communicator is [`Self::parallel_groups`].
+    ///
+    /// # Errors
+    ///
+    /// A rank no group places, or blocks [`blocks::collectives`] refuses.
+    pub(crate) fn block_collectives(&self) -> Result<Vec<BlockCollective>> {
+        let Some(declared) = &self.declared else {
+            return Ok(Vec::new());
+        };
+        let groups = &self.engine_config().parallel.worker_groups;
+        let own = WorkerGroupConfig::member_rank(groups, self.rank as usize).with_context(|| {
+            format!("the deployment's worker groups place no rank {}", self.rank)
+        })?;
+
+        blocks::collectives(declared, groups, own)
     }
 }

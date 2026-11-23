@@ -81,6 +81,7 @@ const STATE: u32 = 1;
 const NEXT: u32 = 2;
 const FORWARD: u32 = 3;
 const COMPUTE_LOGITS: u32 = 4;
+const BLOCKS: u32 = 5;
 
 /// The requests a causal step lends its model's forward: none, its rows being in its tensors.
 const NO_REQUESTS: &[Request] = &[];
@@ -377,6 +378,35 @@ fn serves_architecture(
     registers(builtins)
 }
 
+/// The blocks the model the deployment's `module` or the built-in packages' module `builtins`
+/// registers for the architecture of `checkpoint` declares (`evoserve::model::Model::blocks`):
+/// what the rank path places a deployment's worker groups by. The model reads the checkpoint's
+/// files alone to answer; no weight is read and no rank's place is lent.
+///
+/// # Errors
+///
+/// No model registered for the architecture, or a model whose declaration fails.
+pub(crate) fn blocks(
+    (builtins, module): (&Module, Option<&Module>),
+    checkpoint: &nn::Checkpoint,
+) -> nn::Result<Vec<evoserve::model::Block>> {
+    let architecture = architecture(checkpoint.root())?;
+    if !serves_architecture(builtins, module, &architecture)? {
+        return Err(refused(format!(
+            "no model is registered for {architecture}"
+        )));
+    }
+    let opened = Arc::new(nn::Checkpoint::config_only(checkpoint.root()));
+    let (objects, _host) = ShapeHost::new(opened).into_objects();
+    let mut registry =
+        Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
+    let lent = lend_checkpoint(&mut registry, &architecture)?;
+
+    registry
+        .call(MODEL, &architecture, BLOCKS, &lent)
+        .map_err(refused)
+}
+
 /// Whether the deployment's `module` or a model package of the built-in packages' module
 /// `builtins` registers a model for `architecture`.
 ///
@@ -413,7 +443,12 @@ pub(crate) fn serves(
 pub(crate) fn load_with_format(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, order): (&nn::Checkpoint, DeviceMesh, &ExpertOrder),
+    (checkpoint, mesh, blocks, order): (
+        &nn::Checkpoint,
+        DeviceMesh,
+        &BTreeMap<String, DeviceMesh>,
+        &ExpertOrder,
+    ),
     loader: &WeightLoader<'_>,
     bracketed: &[String],
     load_format: &str,
@@ -430,13 +465,17 @@ pub(crate) fn load_with_format(
     } else {
         Arc::new(open_checkpoint(checkpoint.root())?)
     };
-    let (shape_objects, shape_host) = ShapeHost::new(Arc::clone(&opened))
+    let shape_host = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
         .with_quantization(quantization.clone())
         .with_drafts(drafts)
         .with_acceptance_rates(acceptance_rates.to_vec())
-        .ordered(order.clone())
-        .into_objects();
+        .ordered(order.clone());
+    let shape_host = match blocks.is_empty() {
+        true => shape_host,
+        false => shape_host.placed_in(blocks.clone()),
+    };
+    let (shape_objects, shape_host) = shape_host.into_objects();
     let mut shapes =
         Registry::with_builtins(builtins, module, shape_objects, Budget::MODEL).map_err(refused)?;
     if !shapes.resolves(MODEL, architecture) {
@@ -493,13 +532,17 @@ pub(crate) fn load_with_format(
     // conversions and copies its loading asks the base for are kernels of these modules.
     let kernels = Arc::new(dispatch::Kernels::new(builtins, served.as_ref())?);
     let files = Files::of(checkpoint).with_format(load_format);
-    let (tensor_objects, tensor_host) = TensorHost::new(files.clone())
+    let tensor_host = TensorHost::new(files.clone())
         .with_quantization(quantization.clone())
         .with_drafts(drafts)
         .with_acceptance_rates(acceptance_rates.to_vec())
         .bracketing(bracketed.clone())
-        .placed(mesh, order.clone())
-        .into_objects();
+        .placed(mesh, order.clone());
+    let tensor_host = match blocks.is_empty() {
+        true => tensor_host,
+        false => tensor_host.placed_in(blocks.clone()),
+    };
+    let (tensor_objects, tensor_host) = tensor_host.into_objects();
     let mut registry =
         Registry::with_builtins(builtins, served.as_ref(), tensor_objects, Budget::MODEL)
             .map_err(refused)?;

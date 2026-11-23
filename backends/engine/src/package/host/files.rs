@@ -12,14 +12,11 @@ use evoserve::mesh::Split;
 /// pipeline component's directory wherever its source put it (an export reads the components it
 /// omits from the base release it continues), and the directory of an adapter fused into it,
 /// whose statements of the student it is (its contract) are read before the checkpoint's own.
-/// A component the rank does not compute with, a network of a release it does not denoise with,
-/// holds no file the model reads.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Files {
     root: PathBuf,
     components: BTreeMap<String, PathBuf>,
     adapter: Option<PathBuf>,
-    hidden: BTreeSet<String>,
     /// Deployment weight load format (`"safetensors"` or `"dummy"`).
     load_format: String,
 }
@@ -75,20 +72,6 @@ impl Files {
         }
     }
 
-    /// These files without the checkpoint components `components`: a rank whose blocks compute
-    /// with none of them reads no file of theirs.
-    pub(crate) fn without<'a>(mut self, components: impl IntoIterator<Item = &'a str>) -> Self {
-        self.hidden
-            .extend(components.into_iter().map(str::to_owned));
-        self
-    }
-
-    /// Whether the checkpoint holds the component `name` and the rank computes with it.
-    pub(super) fn holds(&self, name: &str) -> bool {
-        !self.hidden.contains(name)
-            && (self.components.contains_key(name) || self.root.join(name).is_dir())
-    }
-
     /// The file `name`: a file of a component's directory (`transformer/config.json`), or of
     /// the adapter's directory and then the checkpoint's own.
     pub(in crate::package) fn read(&self, name: &str) -> Result<Vec<u8>, String> {
@@ -102,15 +85,10 @@ impl Files {
         let read =
             |path: PathBuf| std::fs::read(path).map_err(|error| format!("reading {name}: {error}"));
 
-        if let Some((component, file)) = name.split_once('/') {
-            if self.hidden.contains(component) {
-                return Err(format!(
-                    "reading {name}: this rank computes with no `{component}` of the checkpoint"
-                ));
-            }
-            if let Some(directory) = self.components.get(component) {
-                return read(directory.join(file));
-            }
+        if let Some((component, file)) = name.split_once('/')
+            && let Some(directory) = self.components.get(component)
+        {
+            return read(directory.join(file));
         }
         if let Some(adapter) = &self.adapter
             && adapter.join(path).is_file()

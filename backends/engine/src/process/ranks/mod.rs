@@ -1,5 +1,6 @@
 //! Starting this process's ranks around the buffer-pool session.
 
+mod blocks;
 mod layout;
 mod load;
 mod member;

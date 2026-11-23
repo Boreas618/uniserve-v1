@@ -3,14 +3,14 @@
 //!
 //! The tests state the layouts they exercise here instead of reading the example deployments a
 //! release ships, so an example may change without changing what a test covers. The two-host
-//! layouts name their hosts `rank-0` and `rank-1`, four devices each. Their blocks are blocks of
-//! one video pipeline ([`pipeline`]), and a media launch serves them with the deployment of the
-//! MiniMax-H3 package ([`package`]).
+//! layouts name their hosts `rank-0` and `rank-1`, four devices each. Their blocks are the blocks
+//! MiniMax-H3 declares (`Model::blocks`), and a media launch serves them with the deployment of
+//! the MiniMax-H3 package ([`package`]).
 
 use proto::config::WorkerGroupConfig;
 
 /// The deployment of one package, `packages/minimax-h3`, whose module registers MiniMax-H3's
-/// model and its pipeline's rules (`tests/deployments/minimax-h3`): what a media launch states
+/// model and its request processor (`tests/deployments/minimax-h3`): what a media launch states
 /// as its `package`.
 pub fn package() -> proto::config::Package {
     let directory =
@@ -23,8 +23,8 @@ pub fn package() -> proto::config::Package {
 }
 
 /// FastH3 on one host of eight devices: the `text` group's eight ranks encode prompts eight-way
-/// tensor parallel, and eight one-rank `flow` copies serve every other phase, copy `i` on
-/// the device of text rank `i`, each reading and muxing its own requests.
+/// tensor parallel, and eight one-rank `flow` copies run every other block, copy `i` on the
+/// device of text rank `i`.
 const FASTH3_DP8_TEXT_TP8: &str = r#"
 [[worker_groups]]
 id = "text"
@@ -49,23 +49,11 @@ distribution = "temporal_units"
 
 [worker_groups.blocks.audio_decoder]
 distribution = "temporal_units"
-
-[worker_groups.blocks.latent_encoder]
-distribution = "temporal_units"
-
-[worker_groups.blocks.video_codec]
-distribution = "temporal_units"
-
-[worker_groups.blocks.muxer]
-ranks = [0]
-
-[worker_groups.blocks.media_reader]
-ranks = [0]
 "#;
 
 /// FastH3 in two replicas, one per host: each host's four ranks encode prompts four-way tensor
 /// parallel in its `text` replica and denoise four-way Ulysses parallel in its `flow` replica, so
-/// no product crosses the hosts.
+/// no request's work crosses the hosts.
 const FASTH3_ULYSSES4X2_TWO_HOST: &str = r#"
 [[worker_groups]]
 id = "text"
@@ -92,25 +80,11 @@ distribution = "temporal_units"
 
 [worker_groups.blocks.audio_decoder]
 distribution = "temporal_units"
-
-[worker_groups.blocks.latent_encoder]
-distribution = "temporal_units"
-
-[worker_groups.blocks.video_codec]
-distribution = "temporal_units"
-
-[worker_groups.blocks.muxer]
-ranks = [0]
-
-[worker_groups.blocks.media_reader]
-ranks = [0]
 "#;
 
 /// One Ulysses8 replica of `denoiser` over both hosts' ranks (the `model` group's ranks 0-3 on
-/// `rank-0`, 4-7 on `rank-1`), beside a `muxer` group and a `reader` group of one rank each on
-/// `rank-0`. `text_encoder`, `latent_encoder` and `reader` are further lines of the text
-/// encoder's block, the latent encoder's block and the reader's group.
-fn ulysses8(denoiser: &str, text_encoder: &str, latent_encoder: &str, reader: &str) -> String {
+/// `rank-0`, 4-7 on `rank-1`). `text_encoder` is further lines of the text encoder's block.
+fn ulysses8(denoiser: &str, text_encoder: &str) -> String {
     format!(
         r#"
 [[worker_groups]]
@@ -129,26 +103,6 @@ distribution = "temporal_units"
 
 [worker_groups.blocks.audio_decoder]
 distribution = "temporal_units"
-
-[worker_groups.blocks.latent_encoder]
-{latent_encoder}distribution = "temporal_units"
-
-[worker_groups.blocks.video_codec]
-distribution = "temporal_units"
-
-[[worker_groups]]
-id = "muxer"
-ranks = ["rank-0/cuda:0"]
-queue_depth = 6
-
-[worker_groups.blocks.muxer]
-
-[[worker_groups]]
-id = "reader"
-ranks = ["rank-0/cuda:0"]
-queue_depth = 6
-{reader}
-[worker_groups.blocks.media_reader]
 "#
     )
 }
@@ -176,23 +130,16 @@ pub fn fasth3_ulysses4x2_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
 /// all eight ranks eight-way tensor parallel; the leader is `engine_host`.
 pub fn ulysses8_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     parsed(
-        &ulysses8("transformer", "tensor_parallel_size = 8", "", ""),
+        &ulysses8("transformer", "tensor_parallel_size = 8"),
         engine_host,
     )
 }
 
 /// [`ulysses8_two_host`] with the reference denoiser, whose text encoder holds `rank-0`'s four
-/// ranks four-way tensor parallel (none of `rank-1`'s loads it), whose latent encoder deals
-/// condition units to `rank-1`'s ranks first and whose reader takes 4% of its device's memory;
-/// the leader is `engine_host`.
+/// ranks four-way tensor parallel (none of `rank-1`'s loads it); the leader is `engine_host`.
 pub fn ulysses8_reference_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     parsed(
-        &ulysses8(
-            "transformer_ref",
-            "ranks = [0, 1, 2, 3]\ntensor_parallel_size = 4",
-            "ranks = [4, 5, 6, 7, 0, 1, 2, 3]\n",
-            "mem_fraction_static = 0.04\n",
-        ),
+        &ulysses8("transformer_ref", "ranks = [0, 1, 2, 3]\ntensor_parallel_size = 4"),
         engine_host,
     )
 }

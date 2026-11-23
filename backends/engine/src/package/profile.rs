@@ -268,6 +268,7 @@ fn loaded(
                 split,
                 split.experts.size() > 1 && !split.tensor_experts,
             ),
+            &std::collections::BTreeMap::new(),
             &nn::family::ExpertOrder::new(),
         ),
         &loader,

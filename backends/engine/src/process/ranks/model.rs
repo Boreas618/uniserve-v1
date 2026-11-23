@@ -48,6 +48,10 @@ pub(crate) struct ModelRunner {
     /// The members of the expert union of this node's ranks, on a deployment whose experts are
     /// split; `None` outside a union.
     pub(super) union: Option<u32>,
+    /// The blocks the model declares (`evoserve::model::Model::blocks`) when it is placed by
+    /// blocks of its own, which [`Member::blocks`] places this rank in; `None` for a model that
+    /// is one whole block, placed along its group's one axis.
+    pub(super) declared: Option<Arc<Vec<evoserve::model::Block>>>,
 }
 
 /// Loads the built-in and optional deployment Wasm modules for runner bucket planning.
@@ -459,6 +463,13 @@ impl ModelRunner {
         // other precision policy.
         let architecture = crate::package::architecture(opened.root())?;
         let split = self.member.text_split(drafts)?;
+        // A model placed by its blocks opens at no place of its own and reads its place in each
+        // block that holds the rank; a whole model opens at the rank's place along its group's
+        // axis.
+        let mesh = match self.declared {
+            Some(_) => evoserve::mesh::DeviceMesh::WHOLE,
+            None => crate::package::mesh(&split, self.union.is_some()),
+        };
         // The deployment's module and the built-in packages' module of the configuration's
         // generation, which the model's registries layer one over the other.
         let (builtins, package) = (
@@ -485,11 +496,7 @@ impl ModelRunner {
         Ok(crate::package::load_with_format(
             (&built, module.as_ref()),
             &architecture,
-            (
-                &opened,
-                crate::package::mesh(&split, self.union.is_some()),
-                experts,
-            ),
+            (&opened, mesh, &self.member.blocks, experts),
             &loader,
             &crate::probes::module_functions(builtins, package),
             load_format,
@@ -661,6 +668,10 @@ pub(crate) struct Member {
     /// experts and runs them over every token of the group's batches
     /// ([`proto::config::EngineConfig::expert_union`]).
     pub(super) group_experts: bool,
+    /// This rank's place in each block of its worker group that holds it, by the block's name,
+    /// for a model placed by its blocks (`super::blocks::place`); empty for a model that is one
+    /// whole block.
+    pub(super) blocks: BTreeMap<String, evoserve::mesh::DeviceMesh>,
 }
 
 impl Member {
@@ -695,6 +706,7 @@ impl Member {
             union_rank: 0,
             attention_ranks: 0,
             group_experts: build.moe.expert_parallel && !union,
+            blocks: BTreeMap::new(),
         })
     }
 

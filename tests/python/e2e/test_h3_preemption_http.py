@@ -120,13 +120,9 @@ def _layout(
     denoising_ranks: int = 2, fraction: float | None = None
 ) -> dict[str, Any]:
     """One group on two GPUs: the denoiser Ulysses-2 on both GPUs, or on the
-    first alone for one denoising rank, beside the encoders, the decoders and
-    the media stages; `fraction` is the group's share of each GPU
+    first alone for one denoising rank, beside the text encoder and the
+    decoders; `fraction` is the group's share of each GPU
     (`mem_fraction_static`), the deployment's default without one.
-
-    The media stages run on the host inside the main process, which serves
-    CUDA devices only, so they are placed on the group's CUDA ranks as the
-    packages of ``configs/minimax_h3`` place them.
     """  # noqa: D205
     transformer = (
         {"sequence_parallel": {"kind": "ulysses", "ulysses_degree": 2}}
@@ -142,10 +138,6 @@ def _layout(
             "text_encoder": {"tensor_parallel_size": 2},
             "video_decoder": {"distribution": "temporal_units"},
             "audio_decoder": {"distribution": "temporal_units"},
-            "latent_encoder": {"distribution": "temporal_units"},
-            "video_codec": {"distribution": "temporal_units"},
-            "muxer": {"ranks": [0]},
-            "media_reader": {"ranks": [0]},
         },
     }
     if fraction is not None:
