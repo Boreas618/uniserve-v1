@@ -372,6 +372,17 @@ pub(crate) fn filter_events_json(
     serde_json::to_vec(&filtered).unwrap_or_else(|_| b"[]".to_vec())
 }
 
+/// States that the deployment's handler at `key` faulted (`fault`) and was unregistered, so the
+/// handler it covered (the built-in one) responds the call and every later one: the fallback is
+/// the operator's evidence of a plugin's fault, as a schedule's is.
+fn fell_back(key: &str, fault: &RegistryError) {
+    tracing::warn!(
+        key,
+        %fault,
+        "the deployment's handler faulted: it is unregistered and the handler it covered responds"
+    );
+}
+
 /// Default maximum HTTP request header block size (64 KiB).
 const DEFAULT_MAX_HEAD_BYTES: usize = 64 * 1024;
 
@@ -965,6 +976,7 @@ impl HandlerHost {
             {
                 if self.registry.unregister(INTERFACE, key) {
                     self.unregistered += 1;
+                    fell_back(key, &err);
                     self.call_accept(key, bytes)?
                 } else {
                     return Err(err);
@@ -1043,6 +1055,7 @@ impl HandlerHost {
             {
                 if self.registry.unregister(INTERFACE, key) {
                     self.unregistered += 1;
+                    fell_back(key, &err);
                     self.call_respond(key, request, outputs)
                 } else {
                     Err(err)
