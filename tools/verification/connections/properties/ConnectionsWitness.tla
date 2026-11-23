@@ -6,6 +6,7 @@ EXTENDS ConnectionsSafety
 
 NoAccepted == lastEvent # "Accepted"
 NoConnected == lastEvent # "Connected"
+NoDialFailed == lastEvent # "DialFailed"
 NoRead == lastEvent # "Read"
 NoNeedMore == lastEvent # "NeedMore"
 NoDelivered == lastEvent # "Delivered"

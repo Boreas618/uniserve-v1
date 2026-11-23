@@ -84,6 +84,7 @@ def format_view(conns, st):
         "execCount": int(st["exec_count"]),
         "intakeOpen": bool(st["intake_open"]),
         "taking": int(st["taking"]),
+        "dialing": int(st["dialing"]),
         "engineAlive": bool(st["engine_alive"]),
         "engineGen": int(st["engine_gen"]),
         "lossCount": int(st["loss_count"]),
@@ -112,9 +113,11 @@ def expand_step(rec, view):
                 "c": args["c"],
             }
         ]
-    elif act == "Connect":
+    elif act in ("Connect", "DialFailed"):
+        acts = [{"act": act + "Refused" if refused else act}]
+    elif act == "Establish":
         acts = [
-            {"act": "ConnectRefused" if refused else "Connect", "c": args["c"]}
+            {"act": "EstablishRefused" if refused else "Establish", "c": args["c"]}
         ]
     elif act == "Read":
         if refused:

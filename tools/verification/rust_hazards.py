@@ -197,7 +197,9 @@ def copy_core_subset(model: ModelSpec, dest_src: Path) -> None:
         if not src_dir.is_dir():
             raise FileNotFoundError(f"missing core dir {src_dir}")
         shutil.copytree(src_dir, dest_src / d)
-        mods.append(d)
+        # A directory of a module copied above holds that module's submodules.
+        if d not in mods:
+            mods.append(d)
     lib_lines = [
         "#![allow(dead_code, unused_imports, unused_variables, unused_mut, unreachable_code)]",
         "#![forbid(unsafe_code)]",

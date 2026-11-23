@@ -12,7 +12,7 @@ parts=${*:-design hazards witnesses liveness verus trace bidirectional rust-haza
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
-safety="C1_InboundOrder C2_OutboundOrder C3_ListenersKept"
+safety="C1_InboundOrder C2_OutboundOrder C3_ListenersKept C4_HandoverHoldsTaken"
 
 hazards="
 MC_Stream SkipReadByte C1_InboundOrder
@@ -26,10 +26,11 @@ MC_Recovery ResetTxOffOnExec C3_Survival|C2_OutboundOrder
 MC_Recovery DropBufOnLoss C3_Survival|C1_InboundOrder
 MC_Recovery ResetRxOffOnLoss C3_Survival|C1_InboundOrder
 MC_Recovery StaleAcceptCommit C1_InboundOrder
+MC_Recovery ExecWhileDialing C4_HandoverHoldsTaken
 "
 
 witnesses="
-MC_Stream NoAccepted NoConnected NoRead NoNeedMore NoDelivered NoResponded NoWritten NoWriteErrorClosed NoClosed
+MC_Stream NoAccepted NoConnected NoDialFailed NoRead NoNeedMore NoDelivered NoResponded NoWritten NoWriteErrorClosed NoClosed
 MC_Recovery NoExecDone NoEngineRestarted NoDeliveredAfterRecovery NoWrittenAfterRecovery
 "
 

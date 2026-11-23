@@ -30,6 +30,7 @@ View ==
      execCount |-> execCount,
      intakeOpen |-> intakeOpen,
      taking |-> taking,
+     dialing |-> dialing,
      engineAlive |-> engineAlive,
      engineGen |-> engineGen,
      lossCount |-> lossCount,
@@ -56,9 +57,13 @@ Act(m) ==
       [] m.act = "AcceptRefused" ->
             (IF m.l \notin Listeners \/ m.c \notin Conns THEN TRUE
              ELSE ~ENABLED Accept(m.l, m.c)) /\ Same
-      [] m.act = "Connect" -> Connect(m.c)
-      [] m.act = "ConnectRefused" ->
-            (IF m.c \notin Conns THEN TRUE ELSE ~ENABLED Connect(m.c)) /\ Same
+      [] m.act = "Connect" -> Connect
+      [] m.act = "ConnectRefused" -> ~ENABLED Connect /\ Same
+      [] m.act = "Establish" -> Establish(m.c)
+      [] m.act = "EstablishRefused" ->
+            (IF m.c \notin Conns THEN TRUE ELSE ~ENABLED Establish(m.c)) /\ Same
+      [] m.act = "DialFailed" -> DialFailed
+      [] m.act = "DialFailedRefused" -> ~ENABLED DialFailed /\ Same
       [] m.act = "SocketRead" -> SocketRead(m.c, m.b)
       [] m.act = "ReadRefused" ->
             (IF m.c \notin Conns THEN TRUE

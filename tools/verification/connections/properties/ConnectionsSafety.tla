@@ -8,7 +8,8 @@
 (*   most once (liveness gives exactly once or connection closed).         *)
 (* - C3: daemon exec and engine loss preserve every listener, every open   *)
 (*   connection, and every already-received or queued byte.                *)
-(* - C4: an exec holds every connection the backend took from a backlog.   *)
+(* - C4: an exec holds every connection the backend took from a backlog    *)
+(*   or dialed: no take or dial is outstanding across it.                  *)
 (***************************************************************************)
 EXTENDS Connections
 
@@ -23,6 +24,7 @@ TypeOK ==
     /\ execCount \in Nat
     /\ intakeOpen \in BOOLEAN
     /\ taking \in Nat
+    /\ dialing \in Nat
     /\ engineAlive \in BOOLEAN
     /\ engineGen \in Nat
     /\ lossCount \in Nat
@@ -47,9 +49,10 @@ C2_OutboundOrder ==
 \* C3 (state): listeners are never dropped.
 C3_ListenersKept == listeners = Listeners
 
-\* C4 (state): while an exec hands the machine over, no take from a listener's backlog is
-\* granted or outstanding: every connection the backend took is a connection of the handover.
-C4_HandoverHoldsTaken == execing => (~intakeOpen /\ taking = 0)
+\* C4 (state): while an exec hands the machine over, no take from a listener's backlog and no
+\* dial is granted or outstanding: every connection the backend took or dialed is a connection
+\* of the handover, and no dial's outcome is left for an image that did not ask for it.
+C4_HandoverHoldsTaken == execing => (~intakeOpen /\ taking = 0 /\ dialing = 0)
 
 Safety == C1_InboundOrder /\ C2_OutboundOrder /\ C3_ListenersKept /\ C4_HandoverHoldsTaken
 

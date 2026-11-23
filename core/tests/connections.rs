@@ -60,9 +60,12 @@ fn c1_inbound_bytes_delivered_in_order_once() {
 fn c2_outbound_order_and_write_error_closes_connection() {
     let mut machine = Connections::new([1]);
     machine.take(Input::Connect {
-        connection: 7,
         address: "127.0.0.1:2379".to_owned(),
     });
+    let Some(Output::Connect(dial)) = machine.next() else {
+        panic!("the machine asked for no dial");
+    };
+    machine.take(dial.established(7));
     let _ = drain(&mut machine);
 
     machine.take(Input::Respond {
