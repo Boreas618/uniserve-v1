@@ -430,9 +430,6 @@ pub(crate) enum Meeting {
 /// groups). The members of an expert union, which lives on one node's devices, form a host group of
 /// their own within the process for the union's own collectives.
 ///
-/// The request slots of a media deployment's groups are agreed over the same host group once
-/// every rank is loaded ([`fit_media_slots`]).
-///
 /// # Errors
 ///
 /// The first rank's failure, or a meeting the process's ranks do not fit.
@@ -1384,9 +1381,7 @@ fn step_barriers(
 ///
 /// A group meets when one of its ranks' threads can need the process while a peer's device
 /// waits in an eager collective launch (`ops::collective`): a pipeline's stages, whose thread
-/// issues a whole stage of layers before the handoff the next stage's device waits in, and the
-/// ranks of a media rank's text encoder and denoiser, which warm up and prepare generations in
-/// eager forwards whose kernels' first uses take a lock of the whole process.
+/// issues a whole stage of layers before the handoff the next stage's device waits in.
 ///
 /// # Errors
 ///
@@ -1426,15 +1421,10 @@ fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<Meet>>>> {
 }
 
 /// The collective groups of `model_runner`'s rank that meet on the host ([`meetings`]), in the
-/// order the rank forms them, each by its index among the deployment's groups of its kind:
-///
-/// - for a text rank, its worker group when it is a pipeline's (`ModelRunner::parallel_groups`),
-///   whose stages are ranks of one process (`ModelRunner::placed`);
-/// - for a media rank, its group of every kind the pipeline's blocks form along an axis of
-///   their partitions, in the order of `ModelRunner::media_collectives`; a carry communicator
-///   meets no one.
-///
-/// `None` for a kind the rank is in no group of, or whose group does not meet.
+/// order the rank forms them, each by its index among the deployment's groups of its kind: its
+/// worker group when it is a pipeline's (`ModelRunner::parallel_groups`), whose stages are ranks
+/// of one process (`ModelRunner::placed`). `None` for a kind the rank is in no group of, or whose
+/// group does not meet.
 ///
 /// # Errors
 ///

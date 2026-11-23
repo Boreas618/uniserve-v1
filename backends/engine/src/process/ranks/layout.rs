@@ -117,9 +117,8 @@ pub(super) fn short(digest: &[u8; 32]) -> String {
 /// ranks loaded to their division: [`text_layout`] for the ranks of a text deployment, from the
 /// first rank's cache layout and units, its group's width, its request slots and their bytes,
 /// and its model when it has a vision tower whose images the engine admits, which every rank of
-/// the deployment's one configuration states alike; [`media_layout`] for the ranks of a media
-/// deployment. It is the one statement of a session's layout, whoever builds the ranks behind
-/// it.
+/// the deployment's one configuration states alike. It is the one statement of a session's
+/// layout, whoever builds the ranks behind it.
 ///
 /// # Errors
 ///
