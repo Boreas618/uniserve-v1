@@ -34,12 +34,13 @@ pub enum Region {
     /// fabric (multi-node NVLink): its 64-byte fabric handle, which the
     /// process that created the allocation exported, its GPU and size, and
     /// the byte offsets count from `offset`. The handle imports only while
-    /// that process holds the allocation: CUDA exports no fabric handle
-    /// from an allocation imported through its POSIX descriptor, which is
-    /// how the Storage Server and its Transfer Server hold storage, and a
-    /// fabric handle stops importing once its creator released the
-    /// allocation. Copies import the handle into this host's Transfer
-    /// Server.
+    /// that process holds the allocation's creating handle: CUDA exports no
+    /// fabric handle from an allocation imported through its POSIX
+    /// descriptor, and a fabric handle stops importing once its creator
+    /// released the creating handle or ended. Storage a Storage Server
+    /// retains was created by its Transfer Server, which holds the creating
+    /// handle until the server frees the storage. Copies import the handle
+    /// into this host's Transfer Server.
     Fabric {
         handle: FabricHandle,
         gpu: [u8; 16],
@@ -313,7 +314,7 @@ pub struct Registration {
     /// The range's length in bytes.
     pub bytes: u64,
     /// The fabric handle of the device allocation the range lies in, when
-    /// its creator recorded one ([`StorageRecord::fabric`]): a reader whose
+    /// the server's record names one ([`StorageRecord::fabric`]): a reader whose
     /// GPU imports it copies the range over the NVLink fabric rather than
     /// READ it.
     pub fabric: Option<FabricExport>,

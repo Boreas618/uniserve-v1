@@ -491,12 +491,16 @@ impl Server {
         }
     }
 
-    /// Frees the storages the ledger released: their descriptors close, and the Transfer Server
-    /// unmaps each it was given once no task copies it.
+    /// Frees the storages the ledger released: their descriptors close, the Transfer Server
+    /// unmaps each it was given once no task copies it, and releases the creating handle of
+    /// each it recorded a fabric handle of.
     fn release_storages(&mut self, release: &Release) {
         for storage in release.storages() {
-            if self.storages.remove(storage).is_some() {
+            if let Some(backing) = self.storages.remove(storage) {
                 self.allocation_released(Allocation::Storage { storage: *storage });
+                if backing.record.fabric.is_some() {
+                    self.storage_released(*storage);
+                }
             }
         }
     }

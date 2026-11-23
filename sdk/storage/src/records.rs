@@ -29,12 +29,12 @@ pub struct StorageRecord {
     /// reserves as that segment ([`Item::CacheSegment`]); `None` for any other
     /// storage.
     pub segment: Option<Segment>,
-    /// The fabric handle the device allocation's creator exported, when it
-    /// holds the allocation and its GPU belongs to an NVLink fabric
-    /// (multi-node NVLink): another host of the fabric imports the handle
-    /// to copy the storage over NVLink while the creator holds it. `None`
-    /// for host storage, for an allocation without one, and for every
-    /// storage of a client that states none.
+    /// The fabric handle the server's Transfer Server exported when it created
+    /// the device storage on a GPU of an NVLink fabric (multi-node NVLink):
+    /// another host of the fabric imports the handle to copy the storage over
+    /// NVLink while that Transfer Server's process holds the storage's creating
+    /// handle. `None` for host storage, for device storage without one, and
+    /// once the Transfer Server that created it ended.
     pub fabric: Option<FabricHandle>,
 }
 

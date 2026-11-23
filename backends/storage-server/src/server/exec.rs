@@ -290,6 +290,9 @@ impl Server {
             self.settle_lost_tasks();
             self.settle_lost();
         }
+        // The stopped Transfer Server's fabric handles end with it: the image's records name
+        // none of them.
+        self.fabric_handles_ended();
         self.clients.retain(|_, client| client.child.is_none());
         self.report(Input::TransferServerReset);
         let (protocol, runtime) = self.versions_in_use();
