@@ -1244,7 +1244,7 @@ impl Node {
                          -> BridgeOpInputs {
                             let mut models = vec![bridge_leader.served_model_name().to_string()];
                             models.extend(bridge_leader.adapter_names());
-                            let capabilities = Vec::new();
+                            let capabilities = bridge_leader.capabilities();
                             // Only `/admin*` requests accepted on the admin Unix socket read the
                             // store, and only the tables their statement reads. Their handler
                             // fetches the tables' rows a message at a time; an engine of an

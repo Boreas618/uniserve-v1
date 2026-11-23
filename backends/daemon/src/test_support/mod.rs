@@ -243,6 +243,41 @@ pub(crate) fn scripted_client_with(
                     // connection closes. A request head that accepts `text/event-stream` is a
                     // subscription to every event after its `last-event-id`, as `sql-query`
                     // accepts one.
+                    // `GET /v1/capabilities`, which the engine's handler answers as
+                    // `openai::Capabilities` does: the capabilities the daemon handed it, or
+                    // 404 for a deployment that has none.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+                    })) if handle.input.starts_with(b"GET /v1/capabilities ") => {
+                        let end = handle
+                            .input
+                            .windows(4)
+                            .position(|window| window == b"\r\n\r\n")
+                            .expect("a whole head");
+                        let (status, body) = if handle.capabilities.is_empty() {
+                            ("404 Not Found", Vec::new())
+                        } else {
+                            ("200 OK", handle.capabilities)
+                        };
+                        let mut response = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(&body);
+                        let handled = wire::HandledBytes {
+                            consumed: end as u64 + 4,
+                            response,
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: handle.id,
+                            reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
                     // A request to the video job endpoints, which the engine's handler answers
                     // as `openai::Videos` does: an operation on the leader's job records.
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
@@ -428,25 +463,26 @@ pub(crate) fn scripted_client_with(
 
 /// Builds a [`Leader`] over `clients` serving `model_name`.
 pub(crate) fn leader_over(model_name: String, clients: Vec<Arc<EngineClient>>) -> Leader {
-    leader_serving(model_name, proto::config::ServerConfig::default(), clients)
+    leader_serving(
+        Config {
+            model: Some(model_name),
+            ..Config::default()
+        },
+        clients,
+    )
 }
 
-/// Builds a [`Leader`] over `clients` serving `model_name` under `server_config`.
-pub(crate) fn leader_serving(
-    model_name: String,
-    server_config: proto::config::ServerConfig,
-    clients: Vec<Arc<EngineClient>>,
-) -> Leader {
+/// Builds a [`Leader`] over `clients` serving the deployment `options` states, under
+/// [`SERVED_MODEL`] and logging nothing.
+pub(crate) fn leader_serving(options: Config, clients: Vec<Arc<EngineClient>>) -> Leader {
     let options = Config {
-        model: Some(model_name),
         served_model_name: Some(SERVED_MODEL.to_owned()),
         logging_config: LoggingConfig {
             log_requests: false,
             log_stats: false,
             ..LoggingConfig::default()
         },
-        server_config,
-        ..Config::default()
+        ..options
     };
     let observer = std::sync::Arc::new(crate::updates::observe::Observer::new(
         crate::updates::observe::span(&options.update_config),
