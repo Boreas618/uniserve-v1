@@ -12,6 +12,7 @@ members = [
     "handler-trap",
     "hierarchical",
     "minimax-h3",
+    "pd-schedule",
     "prefill-share",
     "priority",
     "qwen3",

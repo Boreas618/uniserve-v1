@@ -26,6 +26,12 @@ what the HTTP responds and the observation store (``/admin/query``) state:
   to the replica whose prefix cache holds it, reading it from there.
 - **disaggregation.** Two data-parallel replicas: replica 0 computes every
   prompt and replica 1 imports and decodes every request.
+- **pd-schedule and chunk.** Two data-parallel replicas routed by
+  ``pd-schedule``, with the controller ``chunk``, both reading the
+  latencies the requests make against targets out of reach: the routing
+  schedule publishes its count of prefill groups as a gauge, the controller
+  reads a p99 time to first token over its target and doubles the prefill
+  chunk, a revision it submits, and every request is responded to.
 - **speculation.** Qwen3.6-35B-A3B with its multi-token-prediction drafter:
   a request whose drafts the target keeps accepting is granted more drafts
   per verification than the one draft every request starts with.
@@ -584,6 +590,87 @@ def test_disaggregation_prefills_on_one_replica_and_decodes_on_the_other(
     )
     assert imported == {"0": 0, "1": len(prompts)}, imported
     assert all(responses), responses
+
+
+#: The gauge ``pd-schedule`` publishes its count of prefill groups as.
+PREFILL_GROUPS = "prefill_groups"
+
+#: How long the controller ``chunk`` may take to read the latencies of the
+#: requests and its revision to end, in seconds: a few of its ten-second
+#: periods and an update's convergence.
+REVISED_S = 120
+
+
+@pytest.mark.gpus(2)
+def test_pd_schedule_and_chunk_read_the_deployments_latencies(
+    deployments: Deployments, repository: Path, record_property: Record
+) -> None:
+    """The routing schedule ``pd-schedule`` publishes its count of prefill
+    groups, which is one of two, and the controller ``chunk`` reads the p99
+    time to first token of the requests, over its target of a millisecond,
+    and doubles the prefill chunk of 512 tokens to the step's budget of
+    1024, a revision it submits that converges; every request is responded
+    to.
+    """  # noqa: D205
+    name = "pd-schedule"
+    main = repository / "tests" / "deployments" / name / "src" / "main.rs"
+    config = merged(
+        deployment(
+            max_num_batched_tokens=1024,
+            scheduler_config={"chunked_prefill_size": 512},
+        ),
+        two_replicas(),
+    )
+    with deployments.serve(
+        config,
+        name=name,
+        dependencies={
+            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+            name: {"path": str(packages.package_dir(repository, name))},
+            "chunk": {"path": str(packages.package_dir(repository, "chunk"))},
+        },
+        main=main.read_text(),
+        calibration=deployments.calibration(),
+    ) as server:
+        start = admin.now(server)
+        responses: list[str] = []
+        revisions: list[admin.Event] = []
+        deadline = time.monotonic() + server.scaled(REVISED_S)
+        # Requests go on until the controller's revision ended: each of its
+        # readings is of the last ten seconds' latencies.
+        while not revisions:
+            assert time.monotonic() < deadline, (
+                f"no revision of chunk ended within {REVISED_S} s "
+                f"after {len(responses)} responses"
+            )
+            responses.append(
+                chat.content(ask(server.base_url, chat.long_prompt(20), 32))
+            )
+            revisions = admin.events(
+                server, "revision", after=start, submitter="chunk"
+            )
+        groups = admin.gauge(server, PREFILL_GROUPS, after=start)
+
+    [revision] = revisions[:1]
+    record_property(
+        "observed",
+        json.dumps(
+            {
+                "responses": len(responses),
+                "prefill_groups": [sample.value for sample in groups],
+                "revision": {
+                    key: revision.fields.get(key)
+                    for key in ("changes", "effect", "result", "reason")
+                },
+            }
+        ),
+    )
+    assert all(responses), responses
+    assert [sample.value for sample in groups] == [1.0], groups
+    assert revision.fields["result"] == "converged", revision.fields
+    assert "chunked_prefill_size" in json.dumps(revision.fields["changes"]), (
+        revision.fields
+    )
 
 
 @pytest.mark.model("qwen3.6")
