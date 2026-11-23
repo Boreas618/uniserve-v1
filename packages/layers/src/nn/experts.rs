@@ -219,7 +219,7 @@ impl Held {
                             (1, NVFP4_BLOCK),
                             (DType::Fp8, Nvfp4FusedMoe::DOWN_SCALES),
                         )?,
-                        scale: stack.scales(&self.experts, &["down_proj"], fields.tensor_scale)?,
+                        scale: stack.down_scale(&self.experts, fields.tensor_scale)?,
                     },
                     hidden_scale: largest(&stack.scales(&all, &UP_GATE, fields.input_scale)?)?,
                     gated_scale: largest(&stack.scales(
@@ -256,7 +256,7 @@ impl Held {
                             (1, NVFP4_BLOCK),
                             (DType::Fp8, Layout::ROW_MAJOR),
                         )?,
-                        scale: stack.scales(&self.experts, &["down_proj"], fields.tensor_scale)?,
+                        scale: stack.down_scale(&self.experts, fields.tensor_scale)?,
                     },
                     block: (1, NVFP4_BLOCK),
                 })
@@ -370,6 +370,15 @@ impl Stack<'_, '_> {
             columns.len(),
         ];
         Weights::concat(&shape, &parts)
+    }
+
+    /// The tensor scale `leaf` of each of `experts`' down projection, one FP32 number each:
+    /// `[experts]`, the `down_scale` both routed products of encoded stacks read
+    /// ([`Nvfp4FusedMoe`], [`DequantFusedMoe`]). The down projection is one table, so the
+    /// stack drops [`Self::scales`]' projection axis rather than passing a `[1, experts]` view.
+    fn down_scale(&self, experts: &[usize], leaf: &str) -> Result<Tensor> {
+        self.scales(experts, &["down_proj"], leaf)?
+            .reshape(&[experts.len()])
     }
 
     /// The tensor scale `leaf` of each of `projections` of each of `experts`, one FP32 number
