@@ -18,11 +18,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use proto::request::wire;
-use registry::{Access, Budget, Error as RegistryError, Module, Objects, Registry};
 use evoserve::handler::{Output, Response};
 use evoserve::objects::{HandlerHostObject, MediaObject, ObservationObject};
 use evoserve::request::{Action, Request};
+use proto::request::wire;
+use registry::{Access, Budget, Error as RegistryError, Module, Registry};
 
 use crate::package::media::HostMedia;
 
@@ -213,7 +213,7 @@ fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
     if !crate::probes::attached("Handler::respond") {
         return;
     }
-    let now = crate::probes::now();
+    let now = registry::clock::now();
     let request_id = request.id().0.max(1);
     let mut prompt = 0u32;
     let mut token_ids = Vec::new();
@@ -675,7 +675,7 @@ impl HandlerHost {
         let host_obj = SharedContext {
             context: Arc::clone(&shared),
         };
-        let mut objects = Objects::new();
+        let mut objects = crate::stats::objects();
         objects.register_service::<dyn HandlerHostObject>(Box::new(host_obj.clone()), Access::Read);
         objects.register_service::<dyn ObservationObject>(Box::new(host_obj), Access::Read);
         objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);

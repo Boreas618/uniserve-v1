@@ -16,10 +16,7 @@
 //! before it.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fmt;
 use std::time::Duration;
-
-use proto::histogram::Histogram;
 
 /// The labels of a row, by key: its place in the deployment (replica,
 /// scheduler, group, rank, device, stream, module, operator, kernel), its
@@ -80,66 +77,8 @@ pub enum Error {
     Retention(&'static str),
 }
 
-/// How a metric's writes combine within a time bucket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Instrument {
-    /// Increments: a bucket holds their sum.
-    Counter,
-    /// Readings of a level: a bucket holds the latest.
-    Gauge,
-    /// Observations: a bucket holds their distribution.
-    Histogram,
-}
-
-impl fmt::Display for Instrument {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Counter => "counter",
-            Self::Gauge => "gauge",
-            Self::Histogram => "histogram",
-        })
-    }
-}
-
-/// The value of a series in one bucket.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Value {
-    Number(f64),
-    Histogram(Histogram),
-}
-
-impl Value {
-    /// Folds a later value of the same series into this one by the
-    /// instrument's rule: counters add, gauges keep the later reading,
-    /// histograms merge.
-    pub(crate) fn fold(&mut self, later: &Value, instrument: Instrument) {
-        match (self, later) {
-            (Self::Number(value), Self::Number(later)) => match instrument {
-                Instrument::Gauge => *value = *later,
-                Instrument::Counter | Instrument::Histogram => *value += *later,
-            },
-            (Self::Histogram(histogram), Self::Histogram(later)) => histogram.merge(later),
-            // A series holds one instrument's values (`Table::record`).
-            (this, later) => *this = later.clone(),
-        }
-    }
-
-    /// The row's `value` column: the number, or a histogram's mean
-    /// observation.
-    pub(crate) fn number(&self) -> f64 {
-        match self {
-            Self::Number(value) => *value,
-            Self::Histogram(histogram) => histogram.mean().unwrap_or(0.0),
-        }
-    }
-
-    pub(crate) fn histogram(&self) -> Option<&Histogram> {
-        match self {
-            Self::Number(_) => None,
-            Self::Histogram(histogram) => Some(histogram),
-        }
-    }
-}
+pub use proto::series::Instrument;
+pub(crate) use proto::series::Value;
 
 /// The retention in nanoseconds, checked to make the timeline exact.
 #[derive(Clone, Copy, Debug)]

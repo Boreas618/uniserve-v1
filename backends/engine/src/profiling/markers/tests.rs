@@ -338,7 +338,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
         for kernel in kernels {
             assert!(function.start <= kernel.start && kernel.end <= function.end);
         }
-        assert!(function.start.abs_diff(crate::probes::now()) < 60_000_000_000);
+        assert!(function.start.abs_diff(registry::clock::now()) < 60_000_000_000);
     }
     let calibration = markers
         .device(device)

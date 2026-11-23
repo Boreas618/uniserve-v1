@@ -58,7 +58,7 @@ use evoserve::schedule::{Block, BlockId, Bucket, Budget, Group, Schedule as _, S
 use crate::package::{Next, Waiting};
 
 use super::cost::{Boundary, Decision};
-use super::{Request, RequestStatus, Scheduler, monotonic_nanos};
+use super::{Request, RequestStatus, Scheduler};
 
 /// The interface a schedule is registered under, and the key the scheduler calls.
 const INTERFACE: &str = "Schedule";
@@ -110,8 +110,10 @@ struct Fields {
 /// the queue states, the options that serve, and per group the positions of a request it holds.
 #[derive(Debug, Default)]
 pub(super) struct Inputs {
-    /// The instant of the step, on the clock of every instant the fields state.
-    now: u64,
+    /// The instant of the step on the base's clock (`registry::clock`), as every instant the
+    /// fields state: nanoseconds since the UNIX epoch. `None` before the scheduler's first step
+    /// (a module's `main`), where a schedule reads the base's clock as it runs.
+    now: Option<u64>,
     fields: HashMap<u64, Fields>,
     extras: HashMap<u64, Vec<(String, String)>>,
     options: Vec<u8>,
@@ -157,10 +159,11 @@ impl RequestStoreObject for Records {
     }
 }
 
-/// A schedule reads the time on the clock its requests' instants are stated in: the step's.
+/// A schedule reads the base's clock at the step's instant: one instant through the whole call,
+/// on the clock its requests' instants are stated in.
 impl ClockObject for Records {
     fn now(&self) -> u64 {
-        lock(&self.0).now
+        lock(&self.0).now.unwrap_or_else(registry::clock::now)
     }
 }
 
@@ -786,6 +789,17 @@ fn opened(
         .map_err(|error| Fault::Model(error.to_string()))
 }
 
+/// The object table of a schedule's instance: what every host lends (`crate::stats::objects`),
+/// with the scheduler's queue and the requests it states (`Queue`, `RequestStore`), and the
+/// clock at the step's instant.
+pub(crate) fn objects(records: &Records) -> Objects {
+    let mut objects = crate::stats::objects();
+    objects.register_service::<dyn QueueObject>(Box::new(records.clone()), Access::Read);
+    objects.register_service::<dyn RequestStoreObject>(Box::new(records.clone()), Access::Read);
+    objects.register_service::<dyn ClockObject>(Box::new(records.clone()), Access::Read);
+    objects
+}
+
 /// The registry of the built-in packages' module `builtins` (its package `arrival`) and
 /// `module`, a generation's modules, each side responded from `records`, and the model of
 /// `module` for the checkpoint at `checkpoint` when one is named.
@@ -801,10 +815,7 @@ fn served(
         memory: MEMORY,
         deadline_ms: registry::Budget::SCHEDULE.deadline_ms,
     };
-    let mut objects = Objects::new();
-    objects.register_service::<dyn QueueObject>(Box::new(records.clone()), Access::Read);
-    objects.register_service::<dyn RequestStoreObject>(Box::new(records.clone()), Access::Read);
-    objects.register_service::<dyn ClockObject>(Box::new(records.clone()), Access::Read);
+    let objects = objects(records);
     let registry = Registry::with_builtins(&builtins, module.as_ref(), objects, budget)
         .map_err(Fault::Package)?;
     let model = match checkpoint {
@@ -1005,8 +1016,8 @@ impl Scheduler {
         let (computed, in_flight) = self.progress_of(request);
         Fields {
             priority: request.input.priority(),
-            arrived_at: monotonic_nanos(request.arrival),
-            emitted_at: monotonic_nanos(request.last_progress),
+            arrived_at: registry::clock::at(request.arrival),
+            emitted_at: registry::clock::at(request.last_progress),
             generated: request.generated(),
             pending,
             computed,
@@ -1136,7 +1147,7 @@ impl Scheduler {
                 Group::new(number, self.free_positions(&self.groups[index]), running)
             })
             .collect();
-        inputs.now = monotonic_nanos(std::time::Instant::now());
+        inputs.now = Some(registry::clock::now());
         views.extend(queued);
         (views, groups, stated, inputs)
     }

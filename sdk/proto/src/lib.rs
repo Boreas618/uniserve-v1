@@ -37,6 +37,7 @@ pub mod media;
 pub mod reload;
 pub mod report;
 pub mod request;
+pub mod series;
 pub mod shared_memory;
 mod storage_settings;
 pub mod tensor;

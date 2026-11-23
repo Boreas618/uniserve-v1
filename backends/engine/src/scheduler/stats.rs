@@ -278,8 +278,8 @@ impl Scheduler {
         // The interval ran under the step values the scheduler last read.
         report.revision = self.budget.revision;
         report.schedule_calls = self.schedule.calls;
-        // What the engine's probes wrote leaves with the first scheduler's report after it.
-        report.samples = crate::probes::take()
+        // What the engine's packages wrote leaves with the first scheduler's report after it.
+        report.samples = crate::stats::take()
             .into_iter()
             .map(|sample| proto::report::Sample {
                 kind: sample.kind as u32,

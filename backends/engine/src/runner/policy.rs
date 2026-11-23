@@ -32,17 +32,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use registry::{
-    Access, Budget, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Objects, Registry,
-    reply,
-};
-use service::lock;
 use evoserve::interface::Interface;
 use evoserve::model::Forward;
 use evoserve::objects::{GraphObject, RunnerHostObject};
 use evoserve::request::{Request, RequestId};
 use evoserve::runner::RunnerOptions;
 use evoserve::schedule::{Bucket as Shape, Budget as ScheduleBudget};
+use registry::{
+    Access, Budget, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Registry, reply,
+};
+use service::lock;
 
 use crate::error::{Error, Result};
 use crate::runner::buckets::{Bucket, Buckets};
@@ -365,7 +364,7 @@ impl Policy {
             options: encoded_options,
             ..State::default()
         }));
-        let mut objects = Objects::new();
+        let mut objects = crate::stats::objects();
         objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
         objects.register_backend(GraphBackend(Arc::clone(&state)));
         let mut registry =
@@ -462,7 +461,7 @@ impl Policy {
             prepared: prepared.clone(),
             ..State::default()
         }));
-        let mut objects = Objects::new();
+        let mut objects = crate::stats::objects();
         objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
         objects.register_backend(GraphBackend(Arc::clone(&state)));
         let mut registry =

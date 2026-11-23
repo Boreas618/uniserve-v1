@@ -99,7 +99,10 @@ impl QueueObject for Records {
 type Answer = Vec<(usize, Vec<(u64, u32)>)>;
 
 fn registry() -> Registry {
-    let mut objects = Objects::new();
+    let mut objects = Objects::new(
+        std::sync::Arc::new(registry::Unread),
+        std::sync::Arc::new(registry::Discard),
+    );
     objects.register_service::<dyn QueueObject>(Box::new(Records), Access::Read);
     objects.register_service::<dyn RequestStoreObject>(Box::new(Records), Access::Read);
     Registry::new(None, Some(&module()), objects, BUDGET).expect("the registry loads")

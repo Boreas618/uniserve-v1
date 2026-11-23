@@ -31,7 +31,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use proto::config::{EngineConfig, Package};
@@ -72,11 +72,19 @@ impl From<&wire::ReplicaSlot> for Slot {
     }
 }
 
+/// The fields of the one request a routing decision is lent (`evoserve::request::Request`): a
+/// request that waits for its routing, which no replica has admitted, computed or emitted for.
 #[derive(Clone, Copy, Debug, Default)]
 struct Fields {
     priority: i32,
+    /// When the request arrived at the router, on the base's clock.
     arrived_at: u64,
+    /// The prompt's positions.
+    prompt: u32,
     generated: u32,
+    /// The positions a replica computed of the request: those of a request that continues on
+    /// another replica (its prompt and the tokens it generated), none of a new one.
+    computed: u32,
     pending: u32,
     /// The isolation key of the request's cache, which names its tenant.
     isolation_key: Option<u64>,
@@ -107,11 +115,16 @@ impl evoserve::objects::RequestStoreObject for Host {
         let Some(fields) = inputs.fields.get(&request) else {
             return 0;
         };
+        // A request being routed waits: it emitted nothing and was admitted nowhere, so its
+        // last output and its admission are its arrival (`Request::emitted_at`,
+        // `Request::admitted_at`); no step of it is in flight and its admission has not started.
         match field {
             0 => i64::from(fields.priority) as u64,
-            1 | 2 => fields.arrived_at,
+            1 | 2 | 6 => fields.arrived_at,
             3 => u64::from(fields.generated),
             4 => u64::from(fields.pending),
+            5 => u64::from(fields.prompt),
+            7 => u64::from(fields.computed),
             _ => 0,
         }
     }
@@ -130,13 +143,6 @@ impl evoserve::objects::RequestStoreObject for Host {
     }
 }
 
-/// A schedule reads the time on the clock its request's instants are stated in: the router's.
-impl evoserve::objects::ClockObject for Host {
-    fn now(&self) -> u64 {
-        now()
-    }
-}
-
 impl evoserve::objects::QueueObject for Host {
     fn options(&self) -> Vec<u8> {
         lock(&self.inputs).options.clone()
@@ -151,96 +157,20 @@ impl evoserve::objects::QueueObject for Host {
     }
 }
 
-struct RouteStats;
-
-impl registry::InterfaceBackend for RouteStats {
-    fn interface(&self) -> &'static str {
-        <dyn evoserve::objects::StatsObject as evoserve::interface::Interface>::NAME
-    }
-
-    fn access(&self, method: u32) -> registry::Access {
-        <dyn evoserve::objects::StatsObject as evoserve::interface::Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(registry::Access::Write)
-    }
-
-    fn call(
-        &mut self,
-        handles: &mut registry::Handles<registry::ObjectEntry>,
-        _handle: registry::Handle,
-        method: u32,
-        input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        match method {
-            0 => {
-                let (name,): (String,) = evoserve::abi::decode(input)?;
-                // The series is the instance's until it ends.
-                let handle = handles
-                    .lend(
-                        <dyn evoserve::objects::SeriesObject as evoserve::interface::Interface>::NAME,
-                        registry::ObjectEntry::Payload(Box::new(name)),
-                        registry::Extent::whole(),
-                        registry::Access::Read,
-                        registry::Term::Mount,
-                    )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
-                registry::ok_reply(&handle)
-            }
-            1 => {
-                let (_kind, _message, _value): (u32, Vec<u8>, f64) = evoserve::abi::decode(input)?;
-                registry::ok_reply(&())
-            }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
-        }
-    }
-}
-
-struct RouteSeries;
-
-impl registry::InterfaceBackend for RouteSeries {
-    fn interface(&self) -> &'static str {
-        <dyn evoserve::objects::SeriesObject as evoserve::interface::Interface>::NAME
-    }
-
-    fn access(&self, method: u32) -> registry::Access {
-        <dyn evoserve::objects::SeriesObject as evoserve::interface::Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(registry::Access::Read)
-    }
-
-    fn call(
-        &mut self,
-        _handles: &mut registry::Handles<registry::ObjectEntry>,
-        _handle: registry::Handle,
-        method: u32,
-        input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        match method {
-            0 => {
-                let (_window_ns, _quantile): (u64, f64) = evoserve::abi::decode(input)?;
-                registry::ok_reply(&f64::NAN)
-            }
-            1 => {
-                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                registry::ok_reply(&f64::NAN)
-            }
-            2 => {
-                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                registry::ok_reply(&0.0_f64)
-            }
-            3 => {
-                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                registry::ok_reply(&f64::NAN)
-            }
-            4 => {
-                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                registry::ok_reply(&0_u64)
-            }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
-        }
-    }
+/// The object table of a routing schedule's instance: what every host lends
+/// (`crate::stats::objects`), with the one request being routed and the slots' options and
+/// prefix hits (`RequestStore`, `Queue`).
+pub(super) fn objects(host: &Host) -> registry::Objects {
+    let mut objects = crate::stats::objects();
+    objects.register_service::<dyn evoserve::objects::QueueObject>(
+        Box::new(host.clone()),
+        registry::Access::Read,
+    );
+    objects.register_service::<dyn evoserve::objects::RequestStoreObject>(
+        Box::new(host.clone()),
+        registry::Access::Read,
+    );
+    objects
 }
 
 /// The registry a router routes with, of one generation's modules.
@@ -264,22 +194,7 @@ impl Served {
         packages: (Package, Option<Package>),
         (built, module): (&Module, Option<&Module>),
     ) -> Result<Self, String> {
-        let mut objects = registry::Objects::new();
-        objects.register_service::<dyn evoserve::objects::QueueObject>(
-            Box::new(host.clone()),
-            registry::Access::Read,
-        );
-        objects.register_service::<dyn evoserve::objects::RequestStoreObject>(
-            Box::new(host.clone()),
-            registry::Access::Read,
-        );
-        objects.register_service::<dyn evoserve::objects::ClockObject>(
-            Box::new(host),
-            registry::Access::Read,
-        );
-        objects.register_backend_service(RouteStats, registry::Access::Write);
-        objects.register_backend(RouteSeries);
-        let registry = Registry::with_builtins(built, module, objects, Fuel::DAEMON)
+        let registry = Registry::with_builtins(built, module, objects(&host), Fuel::DAEMON)
             .map_err(|err| err.to_string())?;
         Ok(Self { packages, registry })
     }
@@ -407,8 +322,14 @@ impl Router {
         let prompt = u32::try_from(request.prompt_token_ids.len()).unwrap_or(u32::MAX);
         let fields = Fields {
             priority: request.priority,
-            arrived_at: now(),
+            arrived_at: registry::clock::now(),
+            prompt,
             generated,
+            computed: if continues {
+                prompt.saturating_add(generated)
+            } else {
+                0
+            },
             pending: if continues { 1 } else { prompt.max(1) },
             isolation_key: request.cache.isolation_key,
         };
@@ -431,8 +352,10 @@ impl Router {
         let decode = if continues {
             first
         } else {
+            // The request as it runs once its prompt is computed and its first token generated.
             let running = Fields {
                 generated: 1,
+                computed: fields.prompt,
                 pending: 1,
                 ..fields
             };
@@ -473,7 +396,8 @@ impl Router {
     /// longer than `bound` is forgotten: its request no longer waits for a route (it was answered
     /// or ended), as the leader asks about a request it holds every few milliseconds.
     fn starved(&mut self, id: u64, bound: std::time::Duration, room: bool) -> bool {
-        let now = now();
+        // The base's clock, monotone within the process, on which every wait is stated.
+        let now = registry::clock::now();
         let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
         self.waits
             .retain(|&waiting, wait| waiting == id || now.saturating_sub(wait.asked) <= bound);
@@ -717,12 +641,6 @@ fn room(slots: &[Slot], page: u32, prompt: u32) -> bool {
     slots
         .iter()
         .any(|slot| slot.free.is_none_or(|free| free >= needed))
-}
-
-fn now() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn chain(tokens: &[u32], page: u32) -> Vec<u64> {

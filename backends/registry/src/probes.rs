@@ -1,20 +1,22 @@
 //! The core's fifth thing to every call: probes.
 //!
 //! Probes live in `evoserve-builtins` (`step-probes`, `request-probes`) and optionally in the
-//! deployment's module, current through the single wasm path in [`Registry`]. Their base objects
-//! (`SpanStore`, `RequestStore`, `Stats`, `Series`) are registered natively in [`Objects`].
+//! deployment's module, current through the single wasm path in [`Registry`]. A probe's instance
+//! is lent the services every host lends ([`Objects::new`]), the metrics it writes collected per
+//! span, and the span closing and its requests (`SpanStore`, `RequestStore`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use evoserve::interface::Interface;
-use evoserve::objects::{RequestStoreObject, SeriesObject, SpanStoreObject, StatsObject};
+use evoserve::objects::{RequestStoreObject, SpanStoreObject};
 use evoserve::probe::{Function, Span};
-use evoserve_core::{Access, Extent, Handle, Handles, Term};
+use evoserve_core::Access;
 
 use crate::Result;
-use crate::objects::{InterfaceBackend, ObjectEntry, Objects, decode_borrowed, ok_reply};
+use crate::objects::Objects;
 use crate::registry::Registry;
+use crate::stats::{Sample, Series, Sink, Unread};
 
 /// The interface probes are registered under.
 const PROBE: &str = "Probe";
@@ -256,9 +258,8 @@ pub fn close_probe(probe: &mut dyn evoserve::probe::Probe, closed: Closed) -> Ve
         }
     }
 
-    let observer = Observer::new(Box::new(Unread));
-    let mut objects = Objects::new();
-    observer.register_on(&mut objects);
+    let observer = Observer::new();
+    let mut objects = observer.objects(Arc::new(Unread));
     // The probe runs as an instance of its own, lent the observer's services.
     if let Ok(instance) = objects.instantiate() {
         objects.enter(instance);
@@ -274,55 +275,9 @@ pub fn close_probe(probe: &mut dyn evoserve::probe::Probe, closed: Closed) -> Ve
     samples
 }
 
-/// The kinds of metric a probe writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Kind {
-    Counter,
-    Gauge,
-    Histogram,
-}
-
-/// One value a probe wrote.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Sample {
-    pub kind: Kind,
-    pub name: String,
-    pub labels: Vec<(String, String)>,
-    pub value: f64,
-}
-
-/// The base's time series as a probe's instance reads them.
-pub trait Series: Send + 'static {
-    fn quantile(&self, name: &str, window: std::time::Duration, quantile: f64) -> f64;
-    fn rate(&self, name: &str, window: std::time::Duration) -> f64;
-    fn sum(&self, _name: &str, _window: std::time::Duration) -> f64 {
-        0.0
-    }
-    fn max(&self, _name: &str, _window: std::time::Duration) -> f64 {
-        f64::NAN
-    }
-    fn count(&self, _name: &str, _window: std::time::Duration) -> u64 {
-        0
-    }
-}
-
-/// A process whose probes read no series: every reading is NaN.
-pub struct Unread;
-
-impl Series for Unread {
-    fn quantile(&self, _name: &str, _window: std::time::Duration, _quantile: f64) -> f64 {
-        f64::NAN
-    }
-
-    fn rate(&self, _name: &str, _window: std::time::Duration) -> f64 {
-        f64::NAN
-    }
-}
-
 struct ObserverState {
     closing: Option<Arc<Closed>>,
     samples: Vec<Sample>,
-    series: Box<dyn Series>,
 }
 
 impl ObserverState {
@@ -336,17 +291,22 @@ impl ObserverState {
     }
 }
 
-/// Shared observer state backing the `SpanStore`, `RequestStore`, `Stats`, and `Series` native
-/// base objects of a [`Runtime`].
+/// Shared observer state backing the `SpanStore` and `RequestStore` services of a [`Runtime`],
+/// and the sink of the metrics its probes write, which [`Runtime::take`] drains.
 #[derive(Clone)]
 pub struct Observer(Arc<Mutex<ObserverState>>);
 
+impl Sink for Observer {
+    fn write(&self, sample: Sample) {
+        self.lock().samples.push(sample);
+    }
+}
+
 impl Observer {
-    fn new(series: Box<dyn Series>) -> Self {
+    fn new() -> Self {
         Self(Arc::new(Mutex::new(ObserverState {
             closing: None,
             samples: Vec::new(),
-            series,
         })))
     }
 
@@ -368,13 +328,14 @@ impl Observer {
         out.append(&mut self.lock().samples);
     }
 
-    /// Registers this observer's native base objects (`SpanStore`, `RequestStore`, `Stats`,
-    /// `Series`) on `objects`.
-    pub fn register_on(&self, objects: &mut Objects) {
+    /// The object table of a probe's instance: the services every host lends, reading the
+    /// deployment's `series` and writing its metrics to this observer, with the span closing
+    /// and its requests (`SpanStore`, `RequestStore`).
+    fn objects(&self, series: Arc<dyn Series>) -> Objects {
+        let mut objects = Objects::new(series, Arc::new(self.clone()));
         objects.register_service::<dyn SpanStoreObject>(Box::new(self.clone()), Access::Read);
         objects.register_service::<dyn RequestStoreObject>(Box::new(self.clone()), Access::Read);
-        objects.register_backend_service(ObserverStats(self.clone()), Access::Write);
-        objects.register_backend(ObserverSeries(self.clone()));
+        objects
     }
 }
 
@@ -437,133 +398,6 @@ impl RequestStoreObject for Observer {
     }
 }
 
-struct ObserverStats(Observer);
-
-impl InterfaceBackend for ObserverStats {
-    fn interface(&self) -> &'static str {
-        <dyn StatsObject as Interface>::NAME
-    }
-
-    fn access(&self, method: u32) -> Access {
-        <dyn StatsObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Write)
-    }
-
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        match method {
-            // series(&mut self, name: &str) -> u32
-            0 => {
-                let (name,): (&str,) = decode_borrowed(input)?;
-                // The series is the instance's until it ends.
-                let handle = handles
-                    .lend(
-                        <dyn SeriesObject as Interface>::NAME,
-                        ObjectEntry::Payload(Box::new(name.to_owned())),
-                        Extent::whole(),
-                        Access::Read,
-                        Term::Mount,
-                    )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
-                ok_reply(&handle)
-            }
-            // metric(&mut self, kind: u32, message: &[u8], value: f64)
-            1 => {
-                let (kind, message, value): (u32, &[u8], f64) = decode_borrowed(input)?;
-                let kind = match kind {
-                    0 => Kind::Counter,
-                    1 => Kind::Gauge,
-                    _ => Kind::Histogram,
-                };
-                if let Ok((name, labels)) =
-                    evoserve::abi::decode::<(String, Vec<(String, String)>)>(message)
-                {
-                    self.0.lock().samples.push(Sample {
-                        kind,
-                        name,
-                        labels,
-                        value,
-                    });
-                }
-                ok_reply(&())
-            }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
-        }
-    }
-}
-
-struct ObserverSeries(Observer);
-
-impl InterfaceBackend for ObserverSeries {
-    fn interface(&self) -> &'static str {
-        <dyn SeriesObject as Interface>::NAME
-    }
-
-    fn access(&self, method: u32) -> Access {
-        <dyn SeriesObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Read)
-    }
-
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        let name = handles
-            .check(handle, self.interface(), Access::Read)
-            .ok()
-            .and_then(ObjectEntry::downcast_ref::<String>)
-            .cloned();
-        let guard = self.0.lock();
-        match method {
-            0 => {
-                let (window_ns, quantile): (u64, f64) = evoserve::abi::decode(input)?;
-                let window = std::time::Duration::from_nanos(window_ns);
-                let value = name.map_or(f64::NAN, |name| {
-                    guard.series.quantile(&name, window, quantile)
-                });
-                ok_reply(&value)
-            }
-            1 => {
-                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                let window = std::time::Duration::from_nanos(window_ns);
-                let value = name.map_or(f64::NAN, |name| guard.series.rate(&name, window));
-                ok_reply(&value)
-            }
-            2 => {
-                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                let window = std::time::Duration::from_nanos(window_ns);
-                let value = name.map_or(0.0, |name| guard.series.sum(&name, window));
-                ok_reply(&value)
-            }
-            3 => {
-                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                let window = std::time::Duration::from_nanos(window_ns);
-                let value = name.map_or(f64::NAN, |name| guard.series.max(&name, window));
-                ok_reply(&value)
-            }
-            4 => {
-                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                let window = std::time::Duration::from_nanos(window_ns);
-                let value = name.map_or(0, |name| guard.series.count(&name, window));
-                ok_reply(&value)
-            }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
-        }
-    }
-}
-
 mod erased {
     pub(super) trait Message {
         fn encode(&self) -> Vec<u8>;
@@ -596,12 +430,11 @@ impl Runtime {
         builtins: &crate::Module,
         module: Option<&crate::Module>,
         functions: &[Function],
-        series: Box<dyn Series>,
+        series: Arc<dyn Series>,
         budget: crate::Budget,
     ) -> Result<Self> {
-        let observer = Observer::new(series);
-        let mut objects = Objects::new();
-        observer.register_on(&mut objects);
+        let observer = Observer::new();
+        let objects = observer.objects(series);
         let mut registry = Registry::with_builtins(builtins, module, objects, budget)?;
         let probes = Probes::attach(&mut registry, functions);
 

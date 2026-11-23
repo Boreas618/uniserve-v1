@@ -1034,7 +1034,7 @@ impl Thread {
                         .chosen(outputs)
                         .map(|tokens| (tokens, runner.candidates(outputs)))
                 };
-                let start = crate::probes::now();
+                let start = registry::clock::now();
                 let paired = graphs.agreement((reference, candidate), kernels, &bucket, &read)?;
                 if let Some((candidate, reference)) = paired {
                     self.paired.fetch_add(1, Ordering::Relaxed);
@@ -1809,7 +1809,7 @@ fn close_pair(
     candidate: crate::runner::graphs::Chosen,
     reference: crate::runner::graphs::Chosen,
 ) {
-    let end = crate::probes::now();
+    let end = registry::clock::now();
     let function = || evoserve::probe::Function::new(MODEL_FORWARD, false);
     let mut served = registry::Closed::new(function(), start, end, batch.id.0);
     served.tokens = reference.tokens;

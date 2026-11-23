@@ -7,11 +7,11 @@
 //! registered for that handle or interface.
 
 use std::any::Any;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 use evoserve::abi::Argument;
 use evoserve::interface::Interface;
-use evoserve::objects::{ClockObject, ModuleObject, TensorObject};
+use evoserve::objects::{ClockObject, LogObject, ModuleObject, TensorObject};
 use evoserve::{Error as PackageError, Result as PackageResult};
 use evoserve_core::{Access, Extent, Fault, Handle, Handles, Term};
 
@@ -282,14 +282,27 @@ pub trait OperatorBackend: Send + 'static {
     }
 }
 
-/// Default wall-clock implementation of `ClockObject`.
-struct SystemClock;
+/// The base's clock ([`crate::clock`]), which every host lends.
+struct BaseClock;
 
-impl ClockObject for SystemClock {
+impl ClockObject for BaseClock {
     fn now(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+        crate::clock::now()
+    }
+}
+
+/// The log every host lends: a package's records go to the process's log under the target
+/// `evoserve::package`, at the level the package stated (`evoserve::abi::Level`).
+struct PackageLog;
+
+impl LogObject for PackageLog {
+    fn log(&mut self, level: u32, message: &str) {
+        match level {
+            0 => tracing::error!(target: "evoserve::package", "{message}"),
+            1 => tracing::warn!(target: "evoserve::package", "{message}"),
+            2 => tracing::info!(target: "evoserve::package", "{message}"),
+            _ => tracing::debug!(target: "evoserve::package", "{message}"),
+        }
     }
 }
 
@@ -479,17 +492,18 @@ pub struct Objects {
     charged: u64,
 }
 
-impl Default for Objects {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Objects {
-    /// An object table holding only the default wall clock (`"Clock"`).
-    pub fn new() -> Self {
+    /// The object table every host builds on: the services every module instance is lent
+    /// whatever interface it implements — the base's clock (`Clock`, [`crate::clock`]), the log
+    /// (`Log`), the metrics it writes, which go to `sink`, and the time series it reads, read
+    /// from `series` (`Stats`, and the `Series` handles `Stats` lends). A host adds the services
+    /// of its interface to it ([`Self::register_service`]).
+    pub fn new(series: Arc<dyn crate::Series>, sink: Arc<dyn crate::Sink>) -> Self {
         let mut objects = Self::empty();
-        objects.register_service::<dyn ClockObject>(Box::new(SystemClock), Access::Read);
+        objects.register_service::<dyn ClockObject>(Box::new(BaseClock), Access::Read);
+        objects.register_service::<dyn LogObject>(Box::new(PackageLog), Access::Write);
+        objects.register_backend_service(crate::stats::StatsBackend(sink), Access::Write);
+        objects.register_backend(crate::stats::SeriesBackend(series));
         objects
     }
 
@@ -567,8 +581,15 @@ impl Objects {
             .map(|(_, handle)| *handle)
     }
 
-    /// Inserts or replaces the service for `interface`.
+    /// Inserts or replaces the service for `interface`. A service that is no backend's replaces
+    /// the backend of `interface` too, which would otherwise answer every call of the interface
+    /// first ([`Self::dispatch_object`]): a host replaces a service of the table every host
+    /// builds on ([`Self::new`]) with its own.
     fn set_service(&mut self, interface: &'static str, access: Access, service: Service) {
+        if !matches!(service, Service::Backend) {
+            self.backends
+                .retain(|(name, _)| !interface_eq(name, interface));
+        }
         if let Some((_, held, existing)) = self
             .services
             .iter_mut()
@@ -1217,7 +1238,7 @@ mod tests {
     #[test]
     fn no_handle_is_0_and_services_are_lent_when_an_instance_starts() {
         const CLOCK: &str = <dyn ClockObject as Interface>::NAME;
-        let mut objects = Objects::new();
+        let mut objects = Objects::new(Arc::new(crate::Unread), Arc::new(crate::Discard));
         objects.register_backend(CounterBackend { calls: 0 });
         let first = objects.instantiate().unwrap();
         let second = objects.instantiate().unwrap();

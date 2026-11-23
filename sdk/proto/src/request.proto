@@ -421,6 +421,11 @@ message EngineCommand {
     // with the handler's next `Fetch`. Sent on a connection whose agreed
     // version is `proto::FETCH` or later.
     FetchResponse fetch_response = 38;
+    // The buckets of the deployment's time series the leader daemon's
+    // observation store holds, which the engine keeps for the series its
+    // packages read (`evoserve::stats`); responded with no reports. Sent on a
+    // connection whose agreed version is `proto::SERIES` or later.
+    Series series = 39;
   }
 }
 
@@ -825,6 +830,42 @@ message ControllerEvent {
   string kind = 3;
   // What names it and what the daemon states of it.
   map<string, string> labels = 4;
+}
+
+// The buckets of the deployment's time series that began within the last
+// seconds, as the leader daemon's observation store combines each metric's
+// label sets and revisions (`proto::series::Window`). A bucket replaces the
+// one the engine holds of its metric and start; each metric's buckets the
+// engine keeps for the time the readings of its packages span.
+message Series {
+  uint64 id = 1;
+  repeated SeriesMetric metrics = 2;
+}
+
+// One metric's buckets.
+message SeriesMetric {
+  string name = 1;
+  Instrument instrument = 2;
+  repeated SeriesBucket buckets = 3;
+}
+
+// How a metric's writes combine within a bucket (`proto::series::Instrument`).
+enum Instrument {
+  COUNTER = 0;
+  GAUGE = 1;
+  HISTOGRAM = 2;
+}
+
+// The value of a metric in the bucket that starts at `start_ns`
+// (nanoseconds since the UNIX epoch).
+message SeriesBucket {
+  int64 start_ns = 1;
+  oneof value {
+    // A counter's increase or a gauge's reading.
+    double number = 2;
+    // A histogram's observations.
+    Histogram histogram = 3;
+  }
 }
 
 // Aggregated readings of one named time series supplied to controllers.

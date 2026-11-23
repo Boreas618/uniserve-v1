@@ -268,7 +268,7 @@ impl TensorHost {
     /// other module that a load in that call resolves to.
     pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
         let host = Arc::new(Mutex::new(self));
-        let mut objects = Objects::new();
+        let mut objects = crate::stats::objects();
         objects.register_backend(CheckpointBackend(Arc::clone(&host)));
         objects.register_backend(TensorBackend(Arc::clone(&host)));
         objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);

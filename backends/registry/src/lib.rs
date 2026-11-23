@@ -7,12 +7,14 @@
 //! implementation in [`Objects`]; `trait Host` and native package execution do not exist.
 
 mod build;
+pub mod clock;
 mod instance;
 pub mod mount_table;
 pub mod objects;
 mod probes;
 mod registry;
 mod rewrite;
+mod stats;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,11 +32,9 @@ pub use objects::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use probes::close_probe;
-pub use probes::{
-    Closed, Kind, Observer, Probes, Record, Runtime, Sample, Series, Unread, interface_functions,
-    kernel_function,
-};
+pub use probes::{Closed, Observer, Probes, Record, Runtime, interface_functions, kernel_function};
 pub use registry::Registry;
+pub use stats::{Discard, Kind, Sample, Series, Sink, Unread};
 
 /// Wall-clock period of one wasmtime epoch tick, in milliseconds.
 pub const EPOCH_TICK_MS: u64 = 10;
