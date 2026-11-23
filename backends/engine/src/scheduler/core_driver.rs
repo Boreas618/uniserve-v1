@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
+use std::time::Instant;
 
 use evoserve_core::Machine as _;
 use evoserve_core::decision::{Candidates, Pick};
@@ -23,6 +24,7 @@ use proto::request::RequestId;
 use crate::batch::{Batch, BatchId};
 
 use super::WorkerGroup;
+use super::cost::{Ledger, Operation};
 use super::package;
 
 /// Verified `evoserve-core` state-machine driver held by the production [`super::Scheduler`].
@@ -52,6 +54,12 @@ pub(super) struct CoreDriver {
     /// Per active request, FIFO queue of in-flight bounds launched in `CoreRequests`, paired with
     /// whether the step is a prefill chunk (`false`) or decode/verify progress (`true`).
     in_flight_steps: HashMap<RequestId, std::collections::VecDeque<usize>>,
+    /// The inputs both machines have taken since the driver was made: the account charges each
+    /// operation the inputs it fed them.
+    inputs: u64,
+    /// The calls, machine inputs and host time of each ledger operation since the scheduler's
+    /// last report ([`Self::account`]).
+    account: Ledger,
 }
 
 impl CoreDriver {
@@ -90,7 +98,98 @@ impl CoreDriver {
             active_sched: HashMap::new(),
             active_reqs: HashMap::new(),
             in_flight_steps: HashMap::new(),
+            inputs: 0,
+            account: Ledger::default(),
         }
+    }
+
+    /// The account of the ledger operations since the scheduler's last report, which the report
+    /// takes ([`Ledger::samples`]).
+    pub(super) fn account(&self) -> &Ledger {
+        &self.account
+    }
+
+    /// Runs `body`, the operation `operation` of the ledger, and adds its call, the machine inputs
+    /// it took and its host time to the account. Observation only: the result is `body`'s.
+    fn timed<R>(&mut self, operation: Operation, body: impl FnOnce(&mut Self) -> R) -> R {
+        let (started, inputs) = (Instant::now(), self.inputs);
+        let result = body(self);
+        self.account.add(operation, self.inputs - inputs, started);
+        result
+    }
+
+    /// Feeds `input` to the core's scheduler, counting it.
+    fn feed_scheduler(&mut self, input: SchedInput) {
+        self.inputs += 1;
+        self.scheduler.take(input);
+    }
+
+    /// Feeds `input` to the core's request records, counting it.
+    fn feed_requests(&mut self, input: ReqInput) {
+        self.inputs += 1;
+        self.requests.take(input);
+    }
+
+    /// Registers a newly arrived generation request in `CoreRequests` ([`Self::arrive`]).
+    pub(super) fn on_arrive(&mut self, id: RequestId, prompt: &[u32], seed: u64) {
+        self.timed(Operation::Arrive, |driver| driver.arrive(id, prompt, seed));
+    }
+
+    /// Commits in `CoreRequests` the prompt prefix reused from cache upon admission
+    /// ([`Self::admitted`]).
+    pub(super) fn on_admitted(&mut self, id: RequestId, cached_tokens: u32) {
+        self.timed(Operation::Admitted, |driver| {
+            driver.admitted(id, cached_tokens);
+        });
+    }
+
+    /// The work of a step the core has accepted so far ([`Self::step`]).
+    pub(super) fn begin_step(&mut self) -> StepPick {
+        self.timed(Operation::Step, Self::step)
+    }
+
+    /// Whether the core admits request `id` computing `tokens` tokens on core group `group` in
+    /// the step `pick` holds ([`Self::check`]).
+    pub(super) fn admits(
+        &mut self,
+        pick: &StepPick,
+        group: u32,
+        id: RequestId,
+        pending: u32,
+        tokens: u32,
+    ) -> Result<(), package::Fault> {
+        self.timed(Operation::Check, |driver| {
+            driver.check(pick, group, id, pending, tokens)
+        })
+    }
+
+    /// Launches the step `pick` holds as the native batches `sealed` ([`Self::launch_step`]).
+    pub(super) fn launch(
+        &mut self,
+        pick: StepPick,
+        sealed: &[Batch],
+        groups: &[WorkerGroup],
+    ) -> Result<(), String> {
+        self.timed(Operation::Launch, |driver| {
+            driver.launch_step(pick, sealed, groups)
+        })
+    }
+
+    /// Ends native batch `batch_id` in `CoreScheduler` ([`Self::finish`]).
+    pub(super) fn on_batch_finished(&mut self, batch_id: BatchId) {
+        self.timed(Operation::Finish, |driver| driver.finish(batch_id));
+    }
+
+    /// Commits a finished token step in `CoreRequests` ([`Self::commit`]).
+    pub(super) fn on_token_commit(&mut self, id: RequestId, committed: u32, new_tokens: &[u32]) {
+        self.timed(Operation::Commit, |driver| {
+            driver.commit(id, committed, new_tokens);
+        });
+    }
+
+    /// Retires a request from `CoreScheduler` and `CoreRequests` ([`Self::discard`]).
+    pub(super) fn on_discard(&mut self, id: RequestId) {
+        self.timed(Operation::Discard, |driver| driver.discard(id));
     }
 
     /// Current `CoreScheduler` queue-depth ceiling.
@@ -141,7 +240,7 @@ impl CoreDriver {
     /// from the statement of its first call on ([`Self::admits`]): its liveness bound is over
     /// requests that run, and a request that waits for its admission computes nothing a step
     /// could name, so its wait is the base's to judge (`Scheduler::update_stats_wait`).
-    pub(super) fn on_arrive(&mut self, id: RequestId, prompt: &[u32], seed: u64) {
+    fn arrive(&mut self, id: RequestId, prompt: &[u32], seed: u64) {
         if prompt.is_empty() {
             return;
         }
@@ -150,14 +249,14 @@ impl CoreDriver {
         match self.requests.get(id.0).map(|record| record.state) {
             Some(RecordState::Running) => return,
             Some(RecordState::Done) => {
-                self.requests.take(ReqInput::Forget { request: id.0 });
+                self.feed_requests(ReqInput::Forget { request: id.0 });
                 self.drain_requests();
             }
             None => {}
         }
         // The native request table still applies this request's stop rules until the scheduler
         // runs on `Serving`; the shadow record states no stop fact of its own.
-        self.requests.take(ReqInput::Admit {
+        self.feed_requests(ReqInput::Admit {
             request: id.0,
             prompt: prompt.to_vec(),
             seed,
@@ -169,7 +268,7 @@ impl CoreDriver {
             },
         });
         self.drain_requests();
-        self.requests.take(ReqInput::Mount { request: id.0 });
+        self.feed_requests(ReqInput::Mount { request: id.0 });
         self.drain_requests();
         self.active_reqs.insert(id, prompt.len());
         self.in_flight_steps.entry(id).or_default().clear();
@@ -177,7 +276,7 @@ impl CoreDriver {
 
     /// Commits in `CoreRequests` the prompt prefix blocks reused from cache upon admission: the
     /// record reaches them with no step (`Mapped`).
-    pub(super) fn on_admitted(&mut self, id: RequestId, cached_tokens: u32) {
+    fn admitted(&mut self, id: RequestId, cached_tokens: u32) {
         let cached = cached_tokens as usize;
         if cached == 0 {
             return;
@@ -188,7 +287,7 @@ impl CoreDriver {
         if rec.computed() >= cached || cached >= rec.total_len() || rec.in_flight() > 0 {
             return;
         }
-        self.requests.take(ReqInput::Mapped {
+        self.feed_requests(ReqInput::Mapped {
             request: id.0,
             prefix: cached,
         });
@@ -197,7 +296,7 @@ impl CoreDriver {
 
     /// The work of a step the core has accepted so far, one core batch per worker group. The step
     /// clock gives the core the step's time.
-    pub(super) fn begin_step(&mut self) -> StepPick {
+    fn step(&mut self) -> StepPick {
         self.tick();
         StepPick::default()
     }
@@ -205,7 +304,7 @@ impl CoreDriver {
     /// Gives the core the driver's step clock.
     fn tick(&mut self) {
         self.steps += 1;
-        self.scheduler.take(SchedInput::Tick { now: self.steps });
+        self.feed_scheduler(SchedInput::Tick { now: self.steps });
         self.drain_scheduler();
     }
 
@@ -220,7 +319,7 @@ impl CoreDriver {
     /// row), and an accepted one is added to `pick` with [`StepPick::add`] once the caller placed
     /// its row. The step's decision is the same judgement of the same state, so it accepts what
     /// each call was accepted under.
-    pub(super) fn admits(
+    fn check(
         &mut self,
         pick: &StepPick,
         group: u32,
@@ -231,7 +330,7 @@ impl CoreDriver {
         // The request's waiting tokens are a fact of its state, given to the core before it
         // judges the answer that names it; the first statement registers the request.
         if self.scheduler.pending(id.0) != Some(pending) {
-            self.scheduler.take(SchedInput::Demand {
+            self.feed_scheduler(SchedInput::Demand {
                 request: id.0,
                 pending,
             });
@@ -269,7 +368,7 @@ impl CoreDriver {
     /// Every call of `pick` was accepted by [`Self::admits`] against the state the decision sees, so a
     /// refusal here is a defect of the scheduler's own bookkeeping, returned as an error the
     /// caller fails the scheduler with: native progress already advanced for these calls.
-    pub(super) fn launch(
+    fn launch_step(
         &mut self,
         pick: StepPick,
         sealed: &[Batch],
@@ -285,6 +384,8 @@ impl CoreDriver {
             ));
         }
         self.faults.clear();
+        // The step's decision is one input of the core's scheduler.
+        self.inputs += 1;
         self.scheduler.decide(|requests, groups| {
             let mut unlent = None;
             answer(requests, groups, &pick.batches, &mut unlent)
@@ -315,7 +416,7 @@ impl CoreDriver {
 
         for (id, bound) in pick.launches {
             if self.active_reqs.contains_key(&id) {
-                self.requests.take(ReqInput::Launch {
+                self.feed_requests(ReqInput::Launch {
                     request: id.0,
                     bound,
                 });
@@ -329,7 +430,7 @@ impl CoreDriver {
     /// Notifies `CoreScheduler` that native batch `batch_id` ended on its worker group: the
     /// core's batch of that group and step ends once each of its native batches ended, in the
     /// order the core launched them.
-    pub(super) fn on_batch_finished(&mut self, batch_id: BatchId) {
+    fn finish(&mut self, batch_id: BatchId) {
         if let Some(group) = self.launched_batches.remove(&batch_id) {
             let queue = self.launches.entry(group).or_default();
             if let Some((parts, _)) = queue
@@ -345,7 +446,7 @@ impl CoreDriver {
                 }
             }
             for launch in ended {
-                self.scheduler.take(launch.finished());
+                self.feed_scheduler(launch.finished());
                 self.drain_scheduler();
             }
         }
@@ -358,12 +459,7 @@ impl CoreDriver {
 
     /// Commits a finished token step in `CoreRequests`, advancing `computed()` by `committed`
     /// (`1..=bound`) and appending `new_tokens` to the durable generated token record.
-    pub(super) fn on_token_commit(
-        &mut self,
-        id: RequestId,
-        committed: u32,
-        new_tokens: &[u32],
-    ) {
+    fn commit(&mut self, id: RequestId, committed: u32, new_tokens: &[u32]) {
         let Some(bound) = self
             .in_flight_steps
             .get_mut(&id)
@@ -378,19 +474,19 @@ impl CoreDriver {
         let new_pos = rec.computed() + committed;
         let total_len = rec.total_len();
 
-        self.requests.take(ReqInput::RankFinish {
+        self.feed_requests(ReqInput::RankFinish {
             request: id.0,
             rank: 0,
         });
         self.drain_requests();
-        self.requests.take(ReqInput::ContextCommit {
+        self.feed_requests(ReqInput::ContextCommit {
             request: id.0,
             committed,
         });
         self.drain_requests();
 
         if new_pos < total_len {
-            self.requests.take(ReqInput::RecordCommitTokens {
+            self.feed_requests(ReqInput::RecordCommitTokens {
                 request: id.0,
                 tokens: Vec::new(),
                 named_outputs: BTreeMap::new(),
@@ -398,14 +494,14 @@ impl CoreDriver {
         } else {
             let expected = new_pos - total_len + 1;
             if new_tokens.len() == expected {
-                self.requests.take(ReqInput::RecordCommitTokens {
+                self.feed_requests(ReqInput::RecordCommitTokens {
                     request: id.0,
                     tokens: new_tokens.to_vec(),
                     named_outputs: BTreeMap::new(),
                 });
             } else {
                 // Terminal/transfer step emitting no additional continuation token: finish record.
-                self.requests.take(ReqInput::RecordFinish {
+                self.feed_requests(ReqInput::RecordFinish {
                     request: id.0,
                     named_outputs: BTreeMap::new(),
                 });
@@ -419,24 +515,26 @@ impl CoreDriver {
     /// Retires a request from `CoreScheduler` and `CoreRequests` upon completion, cancellation,
     /// preemption, or requeue; its ended record is forgotten, so memory stays O(active) over
     /// unbounded uptime.
-    pub(super) fn on_discard(&mut self, id: RequestId) {
+    fn discard(&mut self, id: RequestId) {
         if self.active_sched.remove(&id).is_some() {
-            self.scheduler.take(SchedInput::Dropped { request: id.0 });
+            self.feed_scheduler(SchedInput::Dropped { request: id.0 });
             self.drain_scheduler();
         }
         if self.active_reqs.remove(&id).is_some() {
-            self.requests.take(ReqInput::Discard { request: id.0 });
+            self.feed_requests(ReqInput::Discard { request: id.0 });
             self.drain_requests();
         }
         self.in_flight_steps.remove(&id);
         if self.requests.get(id.0).is_some() {
-            self.requests.take(ReqInput::Forget { request: id.0 });
+            self.feed_requests(ReqInput::Forget { request: id.0 });
             self.drain_requests();
         }
     }
 
     /// Returns verified `(computed, in_flight)` token progress for `id` from `CoreRequests`.
     pub(super) fn progress(&self, id: RequestId) -> Option<(u32, u32)> {
+        // The read is timed with the views it serves (`cost::Decision::Views`): counted here.
+        self.account.count(Operation::Progress);
         if !self.active_reqs.contains_key(&id) {
             return None;
         }

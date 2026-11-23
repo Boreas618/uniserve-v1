@@ -51,6 +51,9 @@ pub struct Registry {
     /// The `(interface, key)` of every registration taken down after its fault, in order
     /// ([`Self::taken_down`]).
     taken_down: Vec<(String, String)>,
+    /// The fuel, WebAssembly instructions, the calls through the registry consumed since
+    /// [`Self::take_fuel`] last read it.
+    fuel_used: u64,
 }
 
 impl Registry {
@@ -117,6 +120,7 @@ impl Registry {
             deployment_ended: None,
             deployment_registered,
             taken_down: Vec::new(),
+            fuel_used: 0,
         })
     }
 
@@ -162,6 +166,13 @@ impl Registry {
     /// rebuilding or re-instantiating the loaded modules.
     pub fn set_fuel(&mut self, fuel: u64) {
         self.budget.fuel = fuel;
+    }
+
+    /// The fuel the calls through the registry ([`Self::invoke`], [`Self::lease`]) consumed since
+    /// this was last asked: the WebAssembly instructions the modules ran for them, the calls they
+    /// lent on to other registrations included and host functions excluded. Observation only.
+    pub fn take_fuel(&mut self) -> u64 {
+        std::mem::take(&mut self.fuel_used)
     }
 
     /// Whether an implementation of `interface` covers `key`.
@@ -455,6 +466,12 @@ impl Registry {
         self.store.data_mut().calls.push(entry);
         let result = exchange(&mut self.store, &exports, entry, method, input);
         self.store.data_mut().calls.pop();
+        // The call consumed what its budget armed less what is left; a call that ran out of fuel
+        // consumed all of it.
+        let left = self.store.get_fuel().unwrap_or(0);
+        self.fuel_used = self
+            .fuel_used
+            .saturating_add(self.budget.fuel.saturating_sub(left));
         if let Some(start) = start {
             let span = Span {
                 interface: interface.to_owned(),

@@ -265,6 +265,11 @@ impl Next {
         let output = raw.map_err(refused)?;
         evoserve::abi::decode(&output).map_err(refused)
     }
+
+    /// The fuel the model's registry consumed since this was last asked (`Registry::take_fuel`).
+    pub(crate) fn take_fuel(&mut self) -> u64 {
+        self.registry.take_fuel()
+    }
 }
 
 /// The error of a call into the module, as the model library states a refusal.

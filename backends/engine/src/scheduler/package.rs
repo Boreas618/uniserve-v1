@@ -42,6 +42,7 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use proto::request::RequestId;
 use registry::{Access, Binding, Module, MountTable, Objects, Registry};
@@ -56,6 +57,7 @@ use evoserve::schedule::{Block, BlockId, Bucket, Budget, Group, Schedule as _, S
 
 use crate::package::{Next, Waiting};
 
+use super::cost::{Boundary, Decision};
 use super::{Request, RequestStatus, Scheduler, monotonic_nanos};
 
 /// The interface a schedule is registered under, and the key the scheduler calls.
@@ -211,6 +213,9 @@ pub(crate) struct Schedule {
     restored: bool,
     /// The calls that reached the schedule.
     pub calls: u64,
+    /// The host time and fuel of each decision asked across the module boundary since the
+    /// scheduler's last report ([`Schedule::boundary`]).
+    boundary: Boundary,
 }
 
 impl Schedule {
@@ -240,7 +245,14 @@ impl Schedule {
             recovering: false,
             restored: false,
             calls: 0,
+            boundary: Boundary::default(),
         })
+    }
+
+    /// The account of the decisions asked since the scheduler's last report, which the report
+    /// takes ([`Boundary::samples`]).
+    pub(super) fn boundary(&self) -> &Boundary {
+        &self.boundary
     }
 
     /// What a schedule of this scheduler is instantiated over ([`Preparation`]), which another
@@ -541,11 +553,15 @@ impl Schedule {
     /// when the scheduler asks no model.
     fn next(&mut self, waiting: Waiting) -> Option<Result<Option<Forward>, Fault>> {
         let model = self.binding.serving_mut().model.as_mut()?;
-        Some(
-            model
-                .next(waiting)
-                .map_err(|error| Fault::Model(error.to_string())),
-        )
+        let started = Instant::now();
+        // What the model's registry ran before (its `open`) is not this decision's fuel.
+        model.take_fuel();
+        let next = model
+            .next(waiting)
+            .map_err(|error| Fault::Model(error.to_string()));
+        self.boundary
+            .add(Decision::Next, model.take_fuel(), started);
+        Some(next)
     }
 
     /// Responds the schedule's calls from `inputs`, the fields of the queue they are asked on,
@@ -583,10 +599,27 @@ impl Schedule {
         answer
     }
 
+    /// [`Self::decide`] as the decision `decision`, its host time and the fuel the serving
+    /// registry's calls consumed for it added to the boundary's account. Observation only: the
+    /// answer is the decision's.
+    fn accounted<R>(
+        &mut self,
+        decision: Decision,
+        decide: impl FnOnce(&mut Stub<'_, dyn evoserve::schedule::Schedule, Fault>) -> R,
+    ) -> Result<R, Fault> {
+        let started = Instant::now();
+        // What the registry ran outside a decision (a switch's `restore`) is not this one's fuel.
+        self.binding.serving_mut().registry.take_fuel();
+        let answer = self.decide(decide);
+        let fuel = self.binding.serving_mut().registry.take_fuel();
+        self.boundary.add(decision, fuel, started);
+        answer
+    }
+
     /// `reject` of the serving schedule, lent `requests`, its fields responded from the inputs
     /// last served: the positions of the requests it ends among those lent.
     fn reject(&mut self, requests: Vec<View>) -> Result<Vec<usize>, Fault> {
-        self.decide(|schedule| {
+        self.accounted(Decision::Reject, |schedule| {
             Brand::new(|brand| {
                 let rejected = schedule.reject(brand.lend(requests));
                 rejected
@@ -606,7 +639,7 @@ impl Schedule {
         groups: Vec<Group>,
         budget: Budget,
     ) -> Result<Answered, Fault> {
-        self.decide(|schedule| {
+        self.accounted(Decision::Pick, |schedule| {
             Brand::new(|brand| {
                 let batches = schedule.pick(brand.lend(requests), brand.lend(groups), budget);
                 batches
@@ -639,7 +672,7 @@ impl Schedule {
         blocks: Vec<Block>,
         shortage: Shortage,
     ) -> Result<Vec<Result<usize, usize>>, Fault> {
-        self.decide(|schedule| {
+        self.accounted(Decision::Preempt, |schedule| {
             Brand::new(|brand| {
                 let victims = schedule.preempt(brand.lend(requests), brand.lend(blocks), shortage);
                 victims
@@ -1319,7 +1352,7 @@ impl Scheduler {
     /// The schedule's fault. A failed `reject` ends no request and asks no `pick`.
     pub(super) fn pick(&mut self) -> Result<Vec<Work>, Fault> {
         self.ask_next()?;
-        let (mut requests, mut groups, mut stated, inputs) = self.queue();
+        let (mut requests, mut groups, mut stated, inputs) = self.views();
         self.schedule.serve(inputs);
 
         // Only a waiting request whose admission has not started may be rejected.
@@ -1338,15 +1371,26 @@ impl Scheduler {
         if !rejected.is_empty() {
             self.reject_named(&rejected);
             let inputs;
-            (requests, groups, stated, inputs) = self.queue();
+            (requests, groups, stated, inputs) = self.views();
             self.schedule.serve(inputs);
         }
 
         let budget = self.step_budget();
         let answer = self.schedule.pick(requests, groups, budget.clone())?;
-        let work = checked(answer, &stated, &budget)?;
+        let started = Instant::now();
+        let work = checked(answer, &stated, &budget);
+        self.schedule.boundary.add(Decision::Answers, 0, started);
+        let work = work?;
         self.schedule.decided();
         Ok(work)
+    }
+
+    /// [`Self::queue`], its time charged to the boundary's views (`cost::Decision::Views`).
+    fn views(&self) -> (Vec<View>, Vec<Group>, Stated, Inputs) {
+        let started = Instant::now();
+        let views = self.queue();
+        self.schedule.boundary.add(Decision::Views, 0, started);
+        views
     }
 
     /// The victims of a shortage of `positions` positions of the group at `group` (its index in
@@ -1362,7 +1406,7 @@ impl Scheduler {
         positions: u32,
         blocks: Vec<Block>,
     ) -> Result<Vec<Victim>, Fault> {
-        let (requests, _, stated, inputs) = self.queue();
+        let (requests, _, stated, inputs) = self.views();
         let number = stated
             .groups
             .iter()

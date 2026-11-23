@@ -9,7 +9,9 @@
 //! and starts the next interval from an empty one that keeps the lifetime values (the batches
 //! submitted, the longest queue wait, each domain's credits in flight and their peak); the gauges
 //! (requests running and waiting, the cache's usage) and the lifetime counts other parts of the
-//! scheduler keep (its steps, its schedule's calls) are read as the report leaves.
+//! scheduler keep (its steps, its schedule's calls) are read as the report leaves, and so are the
+//! interval's costs of the ledger's operations and of the boundary's decisions (`cost`), as
+//! counter samples.
 //!
 //! A call is counted in the domain of its batch's phase: `prefill` for context ingestion
 //! (prefills, refills, encodes), `decode` for decodes and verifications, `flow` for media work and
@@ -286,6 +288,12 @@ impl Scheduler {
                 value: sample.value,
             })
             .collect();
+        // What the ledger's operations and the boundary's decisions cost in the interval, as
+        // counter samples of this scheduler's; the process's routing decisions leave with the
+        // first scheduler's report after them (`cost`).
+        report.samples.extend(self.core.account().samples());
+        report.samples.extend(self.schedule.boundary().samples());
+        report.samples.extend(super::cost::ROUTES.samples());
 
         // The worker counters are absent when none changed in the interval.
         if report

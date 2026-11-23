@@ -49,6 +49,7 @@
 
 mod control;
 mod core_driver;
+pub(crate) mod cost;
 mod group;
 mod kv;
 mod package;
