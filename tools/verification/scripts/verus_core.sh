@@ -37,9 +37,12 @@ mkdir -p "$LOGS"
 LOG="$LOGS/verus-core.log"
 
 # Audit 1: zero duplicate Verus copies under tools/verification/*/verus/.
-if find "$ROOT/tools/verification" -type d -name verus | grep -q .; then
+# A duplicate copy holds source files, so listing files whose path has a `verus` directory
+# finds every copy that matters (an empty directory carries no proof).
+duplicates=$(rg --files --no-ignore --hidden "$ROOT/tools/verification" | rg '/verus/' || true)
+if [ -n "$duplicates" ]; then
     echo "FAIL: duplicate verus/ directories still exist under tools/verification/" >&2
-    find "$ROOT/tools/verification" -type d -name verus >&2
+    printf '%s\n' "$duplicates" | sed 's#/verus/.*#/verus#' | sort -u >&2
     exit 1
 fi
 
