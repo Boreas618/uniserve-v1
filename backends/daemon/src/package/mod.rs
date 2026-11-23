@@ -272,8 +272,9 @@ impl Package {
     }
 }
 
-/// `package` with `config`'s options in place of its own: the same source, its manifest
-/// stating `config`'s non-default options. What a controller's returned options submit.
+/// `package` with `config`'s options in place of its own: the same source and the same built-in
+/// packages, its manifest stating `config`'s non-default options. What a controller's returned
+/// options submit, so a controller's change is of its options alone.
 ///
 /// # Errors
 ///
@@ -309,6 +310,9 @@ pub fn with_config(package: &Package, config: Config) -> anyhow::Result<Package>
     );
     let mut updated = Package::from_files(files, package.source.clone())?;
     updated.config.package.clone_from(&package.config.package);
+    // The built-in packages are no option of the manifest: the revision's own are kept, or the
+    // change would replace them with none.
+    updated.config.builtins.clone_from(&package.config.builtins);
     Ok(updated)
 }
 
@@ -967,8 +971,8 @@ mod tests {
         assert!(Package::peek_local_name("https://example.com/repo.git#main").is_none());
     }
 
-    /// A controller's options replace the manifest's metadata and keep the source; the result
-    /// reads back as itself.
+    /// A controller's options replace the manifest's metadata and keep the source and the
+    /// built-in packages; the manifest reads back as the result.
     #[test]
     fn options_replace_the_metadata_alone() {
         let directory = tempfile::tempdir().unwrap();
@@ -980,14 +984,16 @@ mod tests {
         let changed = with_config(&package, config).unwrap();
         assert_eq!(changed.config.max_running_requests.get(), 7);
         assert_eq!(changed.source, package.source);
+        assert!(package.config.builtins.is_some());
+        assert_eq!(changed.config.builtins, package.config.builtins);
         assert_eq!(
             changed.files.get(Path::new("src/main.rs")),
             package.files.get(Path::new("src/main.rs"))
         );
-        assert_eq!(
-            Package::from_files(changed.files.clone(), changed.source.clone()).unwrap(),
-            changed
-        );
+        let mut read_back =
+            Package::from_files(changed.files.clone(), changed.source.clone()).unwrap();
+        read_back.config.builtins.clone_from(&changed.config.builtins);
+        assert_eq!(read_back, changed);
     }
 
     /// A manifest that states the module option, names no package, or states an unknown option
