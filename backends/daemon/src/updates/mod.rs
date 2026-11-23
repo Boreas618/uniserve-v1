@@ -1033,7 +1033,8 @@ impl Updater {
     }
 
     /// The phase of update `number`: where it is while it is in flight, and how it ended
-    /// afterwards; `None` for an update the updater never ran or no longer remembers.
+    /// afterwards, however many updates ended since (the updater keeps every end); `None` only
+    /// for a number the updater never ran an update of.
     pub(crate) fn phase_of(&self, number: u64) -> Option<Phase> {
         self.lock().core.stage_of(number).map(stage_to_phase)
     }

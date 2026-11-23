@@ -475,6 +475,34 @@ fn a_generation_update_serves_on_trial_and_a_commit_keeps_it() {
     assert_eq!(deployment.status()["phase"], "committed");
 }
 
+/// An update's end stays known however many updates end after it: a rolled-back update is
+/// still read as rolled back once seventeen later updates ended, so neither a revision's converge
+/// nor a follower decides from an end that is gone.
+#[test]
+fn an_updates_end_stays_known_after_many_later_ends() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.generation(1, 1, LONG);
+    deployment.apply(update);
+    deployment
+        .updater
+        .rollback(decision("the target responds worse"))
+        .expect("an update is on trial");
+    deployment.run();
+    assert_eq!(deployment.updater.phase_of(1), Some(Phase::RolledBack));
+
+    for number in 2..=18 {
+        let update = deployment.generation(number, 1, LONG);
+        deployment.apply(update);
+        deployment
+            .updater
+            .rollback(decision("the operator"))
+            .expect("an update is in flight");
+        deployment.run();
+        assert_eq!(deployment.updater.in_flight(), None, "update {number} ended");
+    }
+    assert_eq!(deployment.updater.phase_of(1), Some(Phase::RolledBack));
+}
+
 /// A preparation that fails abandons the update: nothing that serves
 /// changed, the record is the serving one's, and the target stays available.
 #[test]
