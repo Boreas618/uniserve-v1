@@ -1278,6 +1278,31 @@ fn a_stop_without_proof_leaves_the_previous_epochs_storage_held() {
     );
 }
 
+/// A change waits for a committed update still in flight, awaiting the ends of the effects that
+/// release what it kept, to end, and is refused while an update that has not committed is in
+/// flight.
+#[test]
+fn a_change_waits_for_a_committed_update_in_flight_to_end() {
+    use futures::FutureExt as _;
+
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment.apply(update);
+    assert!(matches!(
+        deployment.updater.committed_ended().now_or_never(),
+        Some(Err(crate::updates::UpdateError::InProgress))
+    ));
+
+    deployment.updater.commit().expect("an update is on trial");
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Committed)));
+    let mut waiting = Box::pin(deployment.updater.committed_ended());
+    assert!((&mut waiting).now_or_never().is_none());
+
+    deployment.engines.run(&deployment.updater, BUILD);
+    assert_eq!(deployment.updater.in_flight(), None);
+    assert!(matches!(waiting.now_or_never(), Some(Ok(()))));
+}
+
 /// The same commit with the node's proof of the stop retires the previous epoch's storage.
 #[test]
 fn a_proven_stop_lets_the_commit_retire_the_previous_epoch() {
