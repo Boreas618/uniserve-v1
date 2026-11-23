@@ -178,7 +178,10 @@ impl Staging {
         } = &self.origin;
         let (mapping, hold) = match device {
             Some((device, readers, hold)) => {
-                let (descriptor, bytes) = super::device_storage(*device, bytes, readers)?;
+                // A staging is copied and registered by this process alone and never exposed by
+                // a fabric handle: its creating handle goes, and this process's import of the
+                // descriptor keeps the storage.
+                let (descriptor, bytes, _) = super::device_storage(*device, bytes)?;
                 let mapping = Mapping::created(
                     end.clone(),
                     bytes,

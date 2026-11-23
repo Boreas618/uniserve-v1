@@ -334,15 +334,6 @@ impl VirtualRange {
         Ok(())
     }
 
-    /// Removes and returns one owned physical allocation handle and its tracked
-    /// [`CREATED`] byte count from this range so the caller can release it
-    /// synchronously or fold it into another teardown batch.
-    pub(crate) fn take_created(&mut self) -> (Option<u64>, usize) {
-        let handle = self.handles.pop();
-        let bytes = std::mem::take(&mut self.created_bytes);
-        (handle, bytes)
-    }
-
     /// Records a mapped segment whose handle is released elsewhere (e.g. shared across multiple
     /// mapped sub-ranges of one physical allocation) for deferred unmap when this range drops.
     pub(crate) fn defer_unmap(&mut self, address: u64, bytes: usize) {
@@ -517,22 +508,168 @@ pub struct SegmentedMapping {
     range: VirtualRange,
 }
 
-/// A creating handle independent of a virtual mapping. Keeping it alive
-/// preserves the allocation's fabric exports while addresses are remapped.
+/// The creating handle of a physical allocation (`cuMemCreate`), held apart
+/// from every virtual mapping and from every CUDA context.
 ///
-/// Its `_handle` ([`VirtualRange`]) owns the deferred `cuMemRelease` and
-/// decrements [`CREATED`] inside the reclaimer closure once release completes.
+/// Only the creator exports a fabric handle of an allocation, and that handle
+/// imports on another host of the NVLink fabric only while the creating handle
+/// lives: releasing it, or the creator's exit, makes every later import fail
+/// although the storage lives on through its POSIX descriptor. Holding the
+/// creating handle keeps the fabric export importable while addresses are
+/// remapped, or while another process (a Storage Server) retains the storage.
+///
+/// The value holds no primary context: the driver keeps the allocation, and
+/// its fabric export importable, while the creator's contexts are released,
+/// and NVML then lists the creator on no GPU. While the creator holds a
+/// context on the allocation's GPU, NVML counts the allocation among the
+/// creator's device storage ([`created_bytes`]).
+///
+/// Dropping queues `cuMemRelease`, which needs no current context, to the
+/// [`crate::reclaim`]er.
 pub struct PhysicalAllocation {
+    device: DeviceId,
+    /// The creating handle; `None` once taken into a batched teardown
+    /// ([`Self::take_created`]).
+    handle: Option<u64>,
+    /// The allocation's length, counted in [`CREATED`] while the handle is
+    /// held.
+    bytes: usize,
     fabric: Option<[u8; 64]>,
-    _handle: VirtualRange,
 }
 
 impl PhysicalAllocation {
+    /// The size unit of storage [`Self::create`] makes on `device`: a length
+    /// that is a multiple of it exports a POSIX descriptor and, where the
+    /// device makes fabric-exportable storage ([`HandleType::probe`]), a
+    /// fabric handle.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the driver reports no granularity.
+    pub fn granularity(device: DeviceId) -> Result<usize> {
+        let descriptor = HandleType::Descriptor.granularity(device)?;
+        let probed = HandleType::probe(device)?.granularity(device)?;
+        // Both are powers of two, so the larger is a multiple of the other.
+        Ok(descriptor.max(probed))
+    }
+
+    /// Creates `bytes` of device storage on `device`, unmapped, and returns
+    /// its creating handle with its POSIX descriptor, which another process
+    /// maps and a Storage Server retains. The storage is fabric-exportable
+    /// where the device makes such storage and `bytes` is a multiple of its
+    /// fabric granularity ([`Self::fabric_handle`]). The device's primary
+    /// context is current for the creation alone and retained by nothing
+    /// after it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `bytes` is not a positive multiple of the descriptor
+    /// granularity, or the driver refuses.
+    pub fn create(device: DeviceId, bytes: usize) -> Result<(Self, OwnedFd)> {
+        let granularity = HandleType::Descriptor.granularity(device)?;
+        if bytes == 0 || !bytes.is_multiple_of(granularity) {
+            return Err(Error::invalid(format!(
+                "created storage of {bytes} bytes is not a positive multiple of the \
+                 {granularity}-byte granularity"
+            )));
+        }
+        let fabric = HandleType::probe(device)? == HandleType::Fabric
+            && bytes.is_multiple_of(HandleType::Fabric.granularity(device)?);
+        let mut handle_types = sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        if fabric {
+            handle_types |= sys::CU_MEM_HANDLE_TYPE_FABRIC;
+        }
+        let properties = sys::CUmemAllocationProp::device(device.handle()?, handle_types);
+
+        let context = PrimaryContext::retain(device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+        let mut handle = 0;
+        driver.check(
+            // SAFETY: the driver reads the borrowed properties and writes one
+            // handle to the local `handle`.
+            unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
+            "cuMemCreate",
+        )?;
+        count_created(device, bytes, true);
+        // From here on dropping `created` releases the handle, on every error
+        // path as well.
+        let mut created = Self {
+            device,
+            handle: Some(handle),
+            bytes,
+            fabric: None,
+        };
+
+        let ShareableHandle::Descriptor(descriptor) =
+            ShareableHandle::export(handle, HandleType::Descriptor)?
+        else {
+            return Err(Error::invalid(
+                "a descriptor export returned a fabric handle",
+            ));
+        };
+        if fabric
+            && let ShareableHandle::Fabric(exported) =
+                ShareableHandle::export(handle, HandleType::Fabric)?
+        {
+            created.fabric = Some(exported);
+        }
+        Ok((created, descriptor))
+    }
+
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    /// The allocation's length in bytes.
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether the allocation holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The fabric handle the allocation exported, when it is
+    /// fabric-exportable: another host of the NVLink fabric imports it while
+    /// this value lives.
+    pub fn fabric_handle(&self) -> Option<[u8; 64]> {
+        self.fabric
+    }
+
     /// Takes the creating handle and its [`CREATED`] byte count out of this
     /// allocation so the caller can release it synchronously or fold it into a
     /// batched range teardown without queueing a separate reclaimer job.
     fn take_created(&mut self) -> (Option<u64>, usize) {
-        self._handle.take_created()
+        let handle = self.handle.take();
+        let bytes = if handle.is_some() { self.bytes } else { 0 };
+        (handle, bytes)
+    }
+}
+
+impl Drop for PhysicalAllocation {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        if reclaim::discarding() {
+            return;
+        }
+        let (device, bytes) = (self.device, self.bytes);
+        reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
+            let driver = driver()?;
+            // SAFETY: the creating handle is this value's own reference,
+            // released once; `cuMemRelease` needs no current context.
+            let released = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
+            // As in `VirtualRange`'s teardown, the count follows the release
+            // attempt so that it stays aligned with NVML.
+            count_created(device, bytes, false);
+            released
+        });
     }
 }
 
@@ -656,66 +793,10 @@ impl SegmentedMapping {
     /// Fails when the segment is mapped already or the driver refuses.
     pub fn create(&mut self, index: usize) -> Result<OwnedFd> {
         let (_, bytes) = self.unmapped(index)?;
-        let context = PrimaryContext::retain(self.device)?;
-        let _guard = context.enter()?;
-        // Fabric-exportable too where the device makes such storage and the
-        // segment is a multiple of its granularity.
-        let fabric = HandleType::probe(self.device)? == HandleType::Fabric
-            && bytes.is_multiple_of(HandleType::Fabric.granularity(self.device)?);
-        let mut handle_types = sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
-        if fabric {
-            handle_types |= sys::CU_MEM_HANDLE_TYPE_FABRIC;
-        }
-        let properties = sys::CUmemAllocationProp::device(self.device.handle()?, handle_types);
-        let driver = driver()?;
-        let mut handle = 0;
-        driver.check(
-            // SAFETY: the driver reads the borrowed properties and writes one
-            // handle to the local `handle`.
-            unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
-            "cuMemCreate",
-        )?;
-        let exported = ShareableHandle::export(handle, HandleType::Descriptor);
-        let ShareableHandle::Descriptor(descriptor) = (match exported {
-            Ok(exported) => exported,
-            Err(error) => {
-                // SAFETY: the handle is this function's own reference.
-                unsafe { (driver.mem_release)(handle) };
-                return Err(error);
-            }
-        }) else {
-            // SAFETY: the handle is this function's own reference.
-            unsafe { (driver.mem_release)(handle) };
-            return Err(Error::invalid(
-                "a descriptor export returned a fabric handle",
-            ));
-        };
-        let fabric_handle = if fabric {
-            match ShareableHandle::export(handle, HandleType::Fabric) {
-                Ok(ShareableHandle::Fabric(exported)) => Some(exported),
-                Ok(ShareableHandle::Descriptor(_)) => None,
-                Err(error) => {
-                    // SAFETY: the handle is this function's own reference.
-                    unsafe { (driver.mem_release)(handle) };
-                    return Err(error);
-                }
-            }
-        } else {
-            None
-        };
-        if let Err(error) = self.import(index, &descriptor) {
-            // SAFETY: the handle is this function's own reference.
-            unsafe { (driver.mem_release)(handle) };
-            return Err(error);
-        }
-        let mut owner = VirtualRange::new(context.clone());
-        owner.adopt(handle);
-        owner.track_created(bytes);
-        self.created[index] = Some(Arc::new(PhysicalAllocation {
-            fabric: fabric_handle,
-            _handle: owner,
-        }));
-        count_created(self.device, bytes, true);
+        // A failed import drops `created`, which releases the storage.
+        let (created, descriptor) = PhysicalAllocation::create(self.device, bytes)?;
+        self.import(index, &descriptor)?;
+        self.created[index] = Some(Arc::new(created));
         Ok(descriptor)
     }
 

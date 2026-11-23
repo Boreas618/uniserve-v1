@@ -8,8 +8,8 @@ use std::io;
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Claim, Claimant, ErrorKind, HostStorage, Item, Key, Location, Mode, Response, Scope, Segment,
-    StorageRecord, TensorRecord, Tensors, Usage,
+    Claim, Claimant, ErrorKind, FabricHandle, HostStorage, Item, Key, Location, Mode, Response,
+    Scope, Segment, StorageRecord, TensorRecord, Tensors, Usage,
 };
 use evoserve_core::device_storage::{Allocate, Done, Move, Put, Refusal};
 
@@ -447,7 +447,7 @@ impl Server {
                     Ok((descriptor, observed)) => Ok(self.grant(
                         id,
                         allocate.done(observed),
-                        (location, segment),
+                        (location, segment, None),
                         descriptor,
                     )),
                     Err(refusal) => {
@@ -486,12 +486,13 @@ impl Server {
     }
 
     /// The ledger takes `done`, an allocation's end for worker `id`, created over `descriptor`
-    /// at `location` for `segment`: the response grants the storage, or refuses it, freeing it.
+    /// at `location` for `segment`, with the fabric handle its creator exported: the response
+    /// grants the storage, or refuses it, freeing it.
     fn grant(
         &mut self,
         id: ClientId,
         done: Input,
-        (location, segment): (Location, Option<Segment>),
+        (location, segment, fabric): (Location, Option<Segment>, Option<FabricHandle>),
         descriptor: OwnedFd,
     ) -> Handling {
         let what = "allocating storage";
@@ -502,7 +503,7 @@ impl Server {
                     location,
                     bytes: granting.bytes(),
                     segment,
-                    fabric: None,
+                    fabric,
                 };
                 self.storages
                     .insert(storage, Backing { record, descriptor });
@@ -531,21 +532,27 @@ impl Server {
         }
     }
 
-    /// The Transfer Server created the device storage of the ledger's storage `request`
-    /// (`descriptor`, `bytes` long as it made it), or `failure` says why it did not.
+    /// The Transfer Server created the device storage of the ledger's storage `storage`
+    /// (`descriptor`, `bytes` long as it made it, exporting `fabric`), or `failure` says why it
+    /// did not. Storage with a fabric handle that the server does not retain after all is
+    /// released at once, so the Transfer Server holds no creating handle of it.
     pub(super) fn allocated(
         &mut self,
-        request: u64,
-        bytes: u64,
+        storage: u64,
+        (bytes, fabric): (u64, Option<FabricHandle>),
         failure: Option<&str>,
         descriptor: Option<OwnedFd>,
     ) {
-        let Some(pending) = self.allocating.remove(&request) else {
+        let Some(pending) = self.allocating.remove(&storage) else {
+            // No allocation waits for it any more: the storage is not the server's.
+            if fabric.is_some() {
+                self.storage_released(storage);
+            }
             return;
         };
         match pending {
             Pending::Copy { tag, index, copy } => {
-                self.target_allocated((tag, index, copy), bytes, failure, descriptor);
+                self.target_allocated((tag, index, copy), (bytes, fabric), failure, descriptor);
             }
             Pending::Worker {
                 allocate,
@@ -558,7 +565,7 @@ impl Server {
                     (None, Some(descriptor)) => self.grant(
                         client,
                         allocate.done(bytes),
-                        (Location::Device { gpu }, segment),
+                        (Location::Device { gpu }, segment, fabric),
                         descriptor,
                     ),
                     (failure, _) => {
@@ -574,6 +581,11 @@ impl Server {
                         )
                     }
                 };
+                // A refused grant freed the storage; the worker's next requests, served below,
+                // release a granted one through the ledger.
+                if fabric.is_some() && !self.storages.contains_key(&storage) {
+                    self.storage_released(storage);
+                }
                 if let Handling::Response(reply, attachments) = handling {
                     self.respond(client, request, reply, &attachments);
                 }
@@ -590,7 +602,7 @@ impl Server {
     pub(super) fn transfer_allocations_lost(&mut self) {
         let requests: Vec<u64> = self.allocating.keys().copied().collect();
         for request in requests {
-            self.allocated(request, 0, Some("the Transfer Server ended"), None);
+            self.allocated(request, (0, None), Some("the Transfer Server ended"), None);
         }
     }
 

@@ -558,7 +558,8 @@ impl PeerMapping {
     /// lives while any process maps it or the server holds its descriptor.
     /// An imported allocation exports no handle of its own: other processes
     /// on the host map the same descriptor, and a fabric handle of the
-    /// allocation stopped importing when its creator released it.
+    /// allocation is its creator's, which imports only while the creator
+    /// holds its creating handle ([`crate::PhysicalAllocation`]).
     pub fn import_retained(
         device: DeviceId,
         descriptor: &OwnedFd,

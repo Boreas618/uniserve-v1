@@ -58,9 +58,20 @@
 //! It also creates device storage the server holds from then on: an epoch's
 //! weights returning from host storage need storage on their GPUs, and the
 //! server creates no CUDA context ([`Event::Allocate`]). It creates the
-//! allocation on a helper, retainable through a POSIX descriptor, sends the
-//! descriptor ([`Request::Allocated`]) and drops its own handle: the
-//! descriptor keeps the storage, and the server gives it back for the copy.
+//! allocation on a helper, unmapped and retainable through a POSIX
+//! descriptor, and sends the descriptor ([`Request::Allocated`]): the
+//! descriptor keeps the storage, and the server gives it back for a copy.
+//! Where the GPU makes fabric-exportable storage (multi-node NVLink with
+//! IMEX), the allocation exports a fabric handle too, which only its creator
+//! exports and which imports on another host of the fabric only while the
+//! creator holds the creating handle: it reports the handle with the
+//! descriptor and keeps the creating handle until the server frees the
+//! storage ([`Event::StorageReleased`]), so another host's Transfer Server
+//! copies the storage over the fabric rather than READ it. The creating
+//! handle holds no GPU context: the driver keeps the allocation and its
+//! fabric export while this process holds no context on the GPU, and NVML
+//! lists it on no GPU meanwhile. Its fabric handles end with the process,
+//! and the server records none of them after it ended.
 //!
 //! It reports each task's progress and end ([`Request::Copied`]) only
 //! after the host saw the copies complete (an event its copy thread waited for, or a
@@ -88,11 +99,11 @@ use std::time::Duration;
 
 use ::storage::client::Client;
 use ::storage::protocol::{
-    Allocation, Event, Item, Link, LinkEnd, Move, Priority, Registration, Request, Response, Role,
-    TaskFailure, TaskStatus,
+    Allocation, Event, FabricHandle, Item, Link, LinkEnd, Move, Priority, Registration, Request,
+    Response, Role, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
-use platform::DeviceId;
+use platform::{DeviceId, PhysicalAllocation};
 use rustix::event::{PollFd, PollFlags, poll};
 
 pub use calibration::Calibration;
@@ -215,6 +226,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         calibration: Arc::clone(&calibration),
         contexts: Arc::clone(&contexts),
         allocations: HashMap::new(),
+        created: HashMap::new(),
         helpers: Helpers {
             sender,
             wake,
@@ -374,11 +386,12 @@ enum Done {
         status: TaskStatus,
     },
     /// The device storage of the server's allocation `request`: its POSIX
-    /// descriptor and its size, rounded up to the GPU's granularity; or
-    /// why it could not be created.
+    /// descriptor, its size, rounded up to the GPU's granularity, and its
+    /// creating handle when it exported a fabric handle; or why it could not
+    /// be created.
     Allocated {
         request: u64,
-        allocated: Result<(OwnedFd, u64), String>,
+        allocated: Result<(OwnedFd, u64, Option<PhysicalAllocation>), String>,
     },
 }
 
@@ -457,6 +470,10 @@ struct TransferServer {
     contexts: Arc<Contexts>,
     /// The allocations the server gave, until it takes them back.
     allocations: HashMap<Allocation, Arc<Mapping>>,
+    /// The creating handles of the device storage this process created with
+    /// a fabric handle, by the ledger's storage number, until the server
+    /// frees the storage: each keeps its fabric handle importable.
+    created: HashMap<u64, PhysicalAllocation>,
     threads: CopyThreads,
     /// The NIXL agent of the path between hosts, which the copy threads and the
     /// helpers share.
@@ -595,6 +612,12 @@ impl TransferServer {
                 // then its mappings and registrations go, so another host's
                 // READ of it fails from then on.
                 self.allocations.remove(&allocation);
+            }
+            Event::StorageReleased { storage } => {
+                // Its fabric handle imports no more once the creating handle is released; an
+                // import another host made holds its own reference, which the server's
+                // exposure of the storage answers for.
+                self.created.remove(&storage);
             }
             Event::Task {
                 task,
@@ -951,21 +974,21 @@ impl TransferServer {
         let held = self
             .gpus
             .by_uuid(gpu)
-            .map(|found| (found.device, found.readers.clone()))
+            .map(|found| found.device)
             .ok_or_else(|| {
                 format!(
                     "GPU {} is not visible to the Transfer Server",
                     platform::DeviceUuid(gpu)
                 )
             })
-            .and_then(|(device, readers)| Ok((self.contexts.hold(device)?, device, readers)));
+            .and_then(|device| Ok((self.contexts.hold(device)?, device)));
         self.helpers.spawn(move || {
             // The allocation is made in the GPU's session, whose context the
             // quotas reserve while it is held; the session closes once the
-            // last hold ends, after the allocation's handle was released.
-            let allocated = held.and_then(|(hold, device, readers)| {
+            // last hold ends, whatever creating handle this process keeps.
+            let allocated = held.and_then(|(hold, device)| {
                 hold.session()?;
-                device_storage(device, bytes, &readers)
+                device_storage(device, bytes)
             });
             Some(Done::Allocated { request, allocated })
         });
@@ -1004,20 +1027,31 @@ impl TransferServer {
                 None
             }
             Done::Allocated { request, allocated } => Some(match allocated {
-                Ok((descriptor, bytes)) => (
-                    Request::Allocated {
-                        request,
-                        bytes,
-                        failure: None,
-                    },
-                    Some(descriptor),
-                ),
+                Ok((descriptor, bytes, created)) => {
+                    let fabric = created
+                        .as_ref()
+                        .and_then(PhysicalAllocation::fabric_handle)
+                        .map(FabricHandle);
+                    if let Some(created) = created {
+                        self.created.insert(request, created);
+                    }
+                    (
+                        Request::Allocated {
+                            request,
+                            bytes,
+                            fabric,
+                            failure: None,
+                        },
+                        Some(descriptor),
+                    )
+                }
                 Err(message) => {
                     tracing::warn!(message, "creating device storage for the server failed");
                     (
                         Request::Allocated {
                             request,
                             bytes: 0,
+                            fabric: None,
                             failure: Some(message),
                         },
                         None,
@@ -1310,23 +1344,27 @@ pub(crate) fn storage_name(end: &LinkEnd) -> String {
     }
 }
 
-/// `bytes` of device storage on `device`, which every GPU of `readers` can
-/// address, retainable through a POSIX descriptor: the descriptor and the
-/// size, rounded up to the device's granularity. The allocation's handle
-/// and mapping here are dropped; the descriptor alone keeps the storage.
+/// `bytes` of device storage on `device`, unmapped, retainable through a
+/// POSIX descriptor: the descriptor, the size, rounded up to the device's
+/// granularity, and the creating handle when the storage exported a fabric
+/// handle, which keeps that handle importable. Every process that maps the
+/// storage grants its own GPUs access to its mapping. Of storage without a
+/// fabric handle no handle is kept: the descriptor alone keeps it.
 fn device_storage(
     device: platform::DeviceId,
     bytes: u64,
-    readers: &[platform::DeviceId],
-) -> Result<(OwnedFd, u64), String> {
-    let length = usize::try_from(bytes).map_err(|_| format!("{bytes} bytes overflow"))?;
-    let allocation = platform::DeviceAllocation::retainable(device, length, readers)
+) -> Result<(OwnedFd, u64, Option<PhysicalAllocation>), String> {
+    let granularity = PhysicalAllocation::granularity(device)
+        .map_err(|error| format!("the device storage granularity: {error}"))?;
+    let length = usize::try_from(bytes)
+        .ok()
+        .and_then(|bytes| bytes.checked_next_multiple_of(granularity))
+        .ok_or_else(|| format!("{bytes} bytes overflow"))?;
+    let (created, descriptor) = PhysicalAllocation::create(device, length)
         .map_err(|error| format!("creating {bytes} bytes of device storage: {error}"))?;
-    let descriptor = allocation
-        .export_descriptor()
-        .map_err(|error| format!("exporting device storage: {error}"))?
-        .ok_or_else(|| "a retainable allocation exported no descriptor".to_owned())?;
-    Ok((descriptor, allocation.len() as u64))
+    let size = created.len() as u64;
+    let created = created.fabric_handle().is_some().then_some(created);
+    Ok((descriptor, size, created))
 }
 
 /// Empty the wake pipe.

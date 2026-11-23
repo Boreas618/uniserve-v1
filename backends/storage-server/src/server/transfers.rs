@@ -1629,6 +1629,7 @@ impl Server {
         for entry in self.transfers.tasks.values_mut() {
             entry.lost = Some(pid);
         }
+        self.fabric_handles_ended();
         // Its agent ends with it: the exposures it held end once it exited, the regions it
         // was registering are refused, and the next one registers them when a peer asks
         // again. A revocation that waits for one of them waits for that exit.
@@ -1766,6 +1767,30 @@ impl Server {
                 Event::AllocationReleased { allocation },
                 Vec::new(),
             ));
+        }
+    }
+
+    /// The server freed, or never retained, the ledger's storage `storage`, which the connected
+    /// Transfer Server created with a fabric handle: it releases the creating handle, after
+    /// which the fabric handle imports no more. An exposure that handed the handle out ended
+    /// with the storage's release, and a reader's import holds a reference of its own.
+    pub(super) fn storage_released(&mut self, storage: u64) {
+        if let Some(transfer_server) = self.transfers.client {
+            self.events.push((
+                transfer_server,
+                Event::StorageReleased { storage },
+                Vec::new(),
+            ));
+        }
+    }
+
+    /// The Transfer Server's process ended, or ends: the fabric handles it exported import only
+    /// while it holds their creating handles, so no exposure names one of them from now on and
+    /// a reader READs the storage instead. Its successor creates the storage of later
+    /// allocations, and exports their handles, afresh.
+    pub(super) fn fabric_handles_ended(&mut self) {
+        for backing in self.storages.values_mut() {
+            backing.record.fabric = None;
         }
     }
 

@@ -210,6 +210,7 @@ fn stand_in_transfer(channel: OwnedFd) -> anyhow::Result<()> {
                 let report = ServerRequest::Allocated {
                     request,
                     bytes: made,
+                    fabric: None,
                     failure: None,
                 };
                 client.submit(&report, &[storage.as_fd()])?;

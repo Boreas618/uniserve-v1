@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Allocation, ErrorKind, Event, Location, Response, StorageRecord, TaskStatus,
+    Allocation, ErrorKind, Event, FabricHandle, Location, Response, StorageRecord, TaskStatus,
 };
 use evoserve_core::device_storage::{Done, Move};
 
@@ -211,11 +211,13 @@ impl Server {
     }
 
     /// The Transfer Server created the device storage of copy `index` of move `tag`
-    /// (`descriptor`, `bytes` long as it made it), or `failure` says why it did not.
+    /// (`descriptor`, `bytes` long as it made it, exporting `fabric`), or `failure` says why it
+    /// did not. The target is retained before anything of the copy may free it, so its release
+    /// releases the creating handle of its fabric handle too.
     pub(super) fn target_allocated(
         &mut self,
         (tag, index, copy): (u64, usize, Move),
-        bytes: u64,
+        (bytes, fabric): (u64, Option<FabricHandle>),
         failure: Option<&str>,
         descriptor: Option<OwnedFd>,
     ) {
@@ -226,11 +228,15 @@ impl Server {
                     location: Location::Device { gpu },
                     bytes,
                     segment: None,
-                    fabric: None,
+                    fabric,
                 };
                 self.start_copy(tag, index, copy, record, descriptor);
             }
             (failure, _, _) => {
+                // Storage the Transfer Server created that the server does not retain.
+                if fabric.is_some() {
+                    self.storage_released(copy.target());
+                }
                 let reason = failure.unwrap_or("the device storage came without its descriptor");
                 self.end_copy(tag, copy, None, Some(format!("device storage: {reason}")));
             }

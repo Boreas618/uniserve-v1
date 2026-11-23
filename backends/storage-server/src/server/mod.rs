@@ -1148,12 +1148,13 @@ impl Server {
                 Request::Allocated {
                     request,
                     bytes,
+                    fabric,
                     failure,
                 },
                 Role::Transfer,
             ) => {
                 let descriptor = descriptors.into_iter().next();
-                self.allocated(*request, *bytes, failure.as_deref(), descriptor);
+                self.allocated(*request, (*bytes, *fabric), failure.as_deref(), descriptor);
                 Ok(Handling::Response(Response::Noted, Vec::new()))
             }
             (Request::Usage { gpus }, role) => {

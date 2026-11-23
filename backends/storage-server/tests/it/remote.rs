@@ -167,17 +167,61 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
 mod device {
     use std::time::Instant;
 
-    use ::storage::protocol::{Link, LinkEnd, Priority, Span, TaskStatus};
-    use ::storage::{Claimant, Sharing};
-    use platform::{DeviceAllocation, DeviceId};
+    use ::storage::protocol::{
+        Extent, FabricExport, Link, LinkEnd, Priority, Region, Span, TaskStatus,
+    };
+    use ::storage::{Claimant, Client, Sharing};
+    use platform::{DeviceAllocation, DeviceId, HandleType, PeerMapping, ShareableHandle};
 
     use super::{endpoint, first_difference, rdma_host};
-    use crate::server::{host, key, peer_head, scope, tensor, worker};
+    use crate::server::{PEER_SECRET, host, key, peer_head, scope, tensor, worker};
     use crate::transfer::device::{device_bytes, gpus, publish_device_whole, record};
     use crate::transfer::{end_of, pattern, remote_region, span, tensor_region, transfer_pid};
 
     /// The bytes each span of the READ test moves: many chunks of a READ.
     const BYTES: usize = 256 << 20;
+
+    /// The fabric export the server at `endpoint` names for its exposure of the first `bytes`
+    /// of `region` to another host of the deployment, which the exposure ends after.
+    fn exposed_fabric(endpoint: &str, region: Region, bytes: u64) -> Option<FabricExport> {
+        let mut peer = Client::connect_peer(endpoint, "model", &PEER_SECRET).unwrap();
+        let (exposure, _, registered) = peer
+            .expose(
+                "model".into(),
+                vec![Extent {
+                    region,
+                    offset: 0,
+                    bytes,
+                }],
+                evoserve::kv::Transport::Nixl,
+                false,
+            )
+            .unwrap();
+        peer.unexpose(exposure, false).unwrap();
+        registered[0].fabric
+    }
+
+    /// The links from another host the server of `head` lists, which only a READ reports: a copy
+    /// over the fabric reports the source's GPU as a GPU of the fabric.
+    fn remote_links(head: &mut Client) -> usize {
+        head.list()
+            .unwrap()
+            .transfer
+            .unwrap()
+            .links
+            .iter()
+            .filter(|measured| matches!(measured.link.source, LinkEnd::Remote { .. }))
+            .count()
+    }
+
+    /// The bytes of the device storage `handle` names, `bytes` long, imported on `device` by
+    /// this process as a process of another host of the fabric imports it; or why the import
+    /// failed.
+    fn fabric_bytes(device: DeviceId, handle: [u8; 64], bytes: usize) -> Result<Vec<u8>, String> {
+        PeerMapping::import(device, &ShareableHandle::Fabric(handle), bytes)
+            .map(|mapping| device_bytes(&mapping))
+            .map_err(|error| error.to_string())
+    }
 
     #[test]
     #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
@@ -485,6 +529,207 @@ mod device {
         );
         assert_eq!(
             first_difference(&copied[granularity..], &source_bytes),
+            None
+        );
+    }
+
+    /// The source host's exposure of device storage its server created names the fabric handle
+    /// its Transfer Server exported, with the storage's length and the exposed range's offset in
+    /// it, and that handle imports on a GPU of the fabric and maps the source's bytes. The
+    /// destination copies the source over the NVLink fabric, so no link from the source host is
+    /// reported, and it arrives whole. The source's Transfer Server holds the storage's creating
+    /// handle and no GPU context: NVML lists it on no GPU once its session's idle grace passed,
+    /// and the handle imports still.
+    #[test]
+    #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
+    fn a_source_is_copied_over_the_fabric_by_the_handle_its_transfer_server_exported() {
+        let source_host = rdma_host(true);
+        let destination_host = rdma_host(true);
+        // One GPU holds both hosts' storage: the source's on `first`, the destination's on
+        // `last`.
+        let [first] = gpus::<1>();
+        let last = first;
+        assert_eq!(HandleType::probe(first).unwrap(), HandleType::Fabric);
+        let granularity = DeviceAllocation::granularity(first).unwrap();
+        // As long as the two 64 MiB chunks a network copy thread times before it reports a link
+        // from another host, so a READ of the source would be listed.
+        let bytes = (128 << 20) / granularity * granularity;
+        // The source's tensor starts this far into its storage, so its copy reads from the
+        // exposed range's offset.
+        let at = granularity;
+        let read_bytes = bytes - at;
+
+        let mut source_head = peer_head(&source_host.socket);
+        let claim = source_head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
+        let source_bytes = pattern(bytes, 11);
+        let _source = publish_device_whole(
+            &mut source_worker,
+            vec![tensor(key(1), "weights", 0, at as u64, Sharing::Shared)],
+            &[(record(first, bytes), &source_bytes)],
+        );
+
+        let endpoint = endpoint(&source_host.socket);
+        let Some(exported) = exposed_fabric(&endpoint, tensor_region(1), read_bytes as u64) else {
+            panic!("the exposure names no fabric handle");
+        };
+        assert_eq!((exported.bytes, exported.offset), (bytes as u64, at as u64));
+        let handle = exported.handle.0;
+        let imported = fabric_bytes(last, handle, bytes).unwrap();
+        assert_eq!(first_difference(&imported, &source_bytes), None);
+
+        let mut destination_head = peer_head(&destination_host.socket);
+        let claim = destination_head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
+        let created = publish_device_whole(
+            &mut destination_worker,
+            vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
+            &[(record(last, read_bytes), &[])],
+        );
+        let destination = created[0].device();
+
+        let task = destination_worker
+            .copy(
+                vec![span(
+                    remote_region(&endpoint, tensor_region(1)),
+                    0,
+                    tensor_region(2),
+                    0,
+                    read_bytes as u64,
+                )],
+                Priority::Background,
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            end_of(&mut destination_worker, task),
+            (read_bytes as u64, TaskStatus::Complete)
+        );
+        assert_eq!(remote_links(&mut destination_head), 0);
+        let copied = device_bytes(destination);
+        assert_eq!(
+            first_difference(&copied[..read_bytes], &source_bytes[at..]),
+            None
+        );
+
+        // The source's Transfer Server keeps the destination's staging, and the GPU it lies on,
+        // while the destination's connection to it stays open: the destination host ends. The
+        // source's Transfer Server then leaves the GPU once its session's idle grace passed,
+        // keeping the storage's creating handle.
+        drop(created);
+        drop(destination_worker);
+        drop(destination_head);
+        drop(destination_host);
+        let nvml = platform::Nvml::init().unwrap();
+        let ended = Instant::now();
+        let deadline =
+            ended + storage_server::transfer::IDLE_GRACE + std::time::Duration::from_secs(10);
+        let pid = transfer_pid(&source_host.socket, None) as u32;
+        let uuid = first.uuid().unwrap();
+        while nvml.lists_process(uuid, pid).unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "Transfer Server {pid} still holds a context on {first} {:?} after the task ended",
+                ended.elapsed()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let imported = fabric_bytes(last, handle, bytes).unwrap();
+        assert_eq!(first_difference(&imported, &source_bytes), None);
+        eprintln!(
+            "Transfer Server {pid} left the GPU {:?} after the task ended; its fabric handle \
+             imports still",
+            ended.elapsed()
+        );
+    }
+
+    /// The fabric handles a Transfer Server exported end with its process: once the source
+    /// host's Transfer Server was killed and another started, the handle its exposure named
+    /// imports no more although its server retains the storage, the server's exposure names no
+    /// handle, and the destination READs the source through NIXL, which reports the link from
+    /// the source host.
+    #[test]
+    #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
+    fn a_source_whose_transfer_server_restarted_is_read_as_its_fabric_handle_ended() {
+        let source_host = rdma_host(true);
+        let destination_host = rdma_host(true);
+        // One GPU holds both hosts' storage: the source's on `first`, the destination's on
+        // `last`.
+        let [first] = gpus::<1>();
+        let last = first;
+        assert_eq!(HandleType::probe(first).unwrap(), HandleType::Fabric);
+        let granularity = DeviceAllocation::granularity(first).unwrap();
+        // As long as the two 64 MiB chunks a network copy thread times before it reports a link
+        // from another host, so the READ is listed.
+        let bytes = (128 << 20) / granularity * granularity;
+
+        let mut source_head = peer_head(&source_host.socket);
+        let claim = source_head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
+        let source_bytes = pattern(bytes, 13);
+        let _source = publish_device_whole(
+            &mut source_worker,
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+            &[(record(first, bytes), &source_bytes)],
+        );
+        let endpoint = endpoint(&source_host.socket);
+        let Some(exported) = exposed_fabric(&endpoint, tensor_region(1), bytes as u64) else {
+            panic!("the exposure names no fabric handle");
+        };
+
+        // The source host's Transfer Server ends; its server starts another.
+        {
+            let ended = transfer_pid(&source_host.socket, None);
+            // SAFETY: SIGKILL to the Transfer Server this test's server started.
+            assert_eq!(unsafe { libc::kill(ended, libc::SIGKILL) }, 0);
+            transfer_pid(&source_host.socket, Some(ended));
+        }
+        assert!(
+            fabric_bytes(last, exported.handle.0, bytes).is_err(),
+            "the handle of a Transfer Server that ended imports still"
+        );
+        assert_eq!(
+            exposed_fabric(&endpoint, tensor_region(1), bytes as u64),
+            None
+        );
+
+        let mut destination_head = peer_head(&destination_host.socket);
+        let claim = destination_head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
+        let created = publish_device_whole(
+            &mut destination_worker,
+            vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
+            &[(record(last, bytes), &[])],
+        );
+        let destination = created[0].device();
+        let task = destination_worker
+            .copy(
+                vec![span(
+                    remote_region(&endpoint, tensor_region(1)),
+                    0,
+                    tensor_region(2),
+                    0,
+                    bytes as u64,
+                )],
+                Priority::Background,
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            end_of(&mut destination_worker, task),
+            (bytes as u64, TaskStatus::Complete)
+        );
+        assert!(remote_links(&mut destination_head) > 0);
+        assert_eq!(
+            first_difference(&device_bytes(destination)[..bytes], &source_bytes),
             None
         );
     }

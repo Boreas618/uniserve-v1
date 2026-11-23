@@ -205,7 +205,10 @@ use crate::runtime::{Open, Opened};
 /// the server creates every storage it retains ([`Request::Allocate`]) and a
 /// quota counts each at the size its creator observed: a put names the storages
 /// the server created and states no size, and a tensor states its length
-/// ([`TensorRecord::bytes`]). No earlier version is spoken.
+/// ([`TensorRecord::bytes`]); the Transfer Server reports the fabric handle of
+/// fabric-exportable device storage it creates ([`Request::Allocated`]) and
+/// holds the storage's creating handle until the server frees it
+/// ([`Event::StorageReleased`]). No earlier version is spoken.
 pub const VERSIONS: service::Versions = service::Versions::new(39, 39);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
@@ -513,10 +516,15 @@ pub enum Request {
     Peers { secret: PeerSecret },
     /// From the Transfer Server: the device storage of the server's
     /// [`Event::Allocate`] `request`, `bytes` long as the Transfer Server made it, whose POSIX
-    /// descriptor travels with the request; or `failure` says why there is none.
+    /// descriptor travels with the request; or `failure` says why there is none. `fabric` is
+    /// the fabric handle the Transfer Server exported when the GPU makes fabric-exportable
+    /// storage (multi-node NVLink with IMEX): the Transfer Server holds the storage's creating
+    /// handle, so the fabric handle imports on another host of the fabric, until the server
+    /// frees the storage ([`Event::StorageReleased`]) or the Transfer Server's process ends.
     Allocated {
         request: u64,
         bytes: u64,
+        fabric: Option<FabricHandle>,
         failure: Option<String>,
     },
     /// From an engine's main process, a [`Role::Head`] of the epoch the
@@ -964,6 +972,12 @@ pub enum Event {
     /// To the Transfer Server: the server released the allocation; it
     /// unmaps it once no task copies it.
     AllocationReleased { allocation: Allocation },
+    /// To the Transfer Server: the server freed the ledger's storage `storage`, which this
+    /// Transfer Server created with a fabric handle ([`Event::Allocate`]): it releases the
+    /// creating handle, after which the fabric handle imports no more. Unlike
+    /// [`Event::AllocationReleased`], which a storage the server still retains is given back by
+    /// too, it names only storage the server freed.
+    StorageReleased { storage: u64 },
     /// To the Transfer Server: copy `moves` as task `task` at `priority`,
     /// and report with [`Request::Copied`].
     Task {
@@ -1000,11 +1014,13 @@ pub enum Event {
         write: bool,
     },
     /// To the Transfer Server: create device storage of at least `bytes` on
-    /// GPU `gpu`, retainable through a POSIX descriptor and addressed by
-    /// every GPU that can, send its descriptor with
-    /// [`Request::Allocated`] with the size it made it, and keep no handle of it: the server
-    /// holds the storage from then on, for a worker's [`Request::Allocate`] or a weight move's
-    /// copy. The quota counts the size reported.
+    /// GPU `gpu`, retainable through a POSIX descriptor, and send its descriptor with
+    /// [`Request::Allocated`] with the size it made it: the server holds the storage from then
+    /// on, for a worker's [`Request::Allocate`] or a weight move's copy, as the ledger's storage
+    /// `request`. The quota counts the size reported. Storage the GPU makes fabric-exportable is
+    /// reported with its fabric handle, and the Transfer Server keeps its creating handle, and
+    /// no GPU context for it, until [`Event::StorageReleased`] names `request`; of other storage
+    /// it keeps no handle.
     Allocate {
         request: u64,
         gpu: [u8; 16],
