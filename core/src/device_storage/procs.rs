@@ -234,6 +234,9 @@ impl DeviceStorage {
 
     /// Closes `proc_id`'s connection (`spec_close_proc`): what it reserved ends, kept for its
     /// relaunch where its epoch serves.
+    // Proved in a solver process of its own: within the module's shared solver context its
+    // query exceeds the default resource limit, while on its own it is proved well within it.
+    #[verifier::spinoff_prover]
     pub(crate) fn close_proc(&mut self, proc_id: ProcId)
         requires
             old(self).wf_struct(),
