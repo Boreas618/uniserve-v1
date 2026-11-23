@@ -101,6 +101,9 @@ pub(crate) fn request(
             .unwrap_or_default(),
         files: std::collections::HashMap::new(),
         kernels,
+        directory: package
+            .map(|package| package.directory.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -131,7 +134,7 @@ pub(crate) fn fill(copy: &mut proto::process::CopySource) -> anyhow::Result<()> 
 pub(crate) fn keep_copy(copy: &proto::process::CopySource) -> anyhow::Result<()> {
     if !copy.files.is_empty() {
         let files = copy.files.clone().into_iter().collect();
-        write(&copy.digest, &files)?;
+        write(&copy.digest, std::path::Path::new(&copy.directory), &files)?;
     }
     for (digest, bytes) in &copy.kernels {
         // The leader's own node, which the request reaches with no bytes, holds every kernel

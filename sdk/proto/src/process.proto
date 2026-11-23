@@ -466,6 +466,10 @@ message CopySource {
   // leader kept of it, which the node keeps by the same digest
   // (`service::kernel_source`); a request names each with no bytes.
   map<string, bytes> kernels = 4;
+  // The root package's directory on the leader, which the source's digest names its files
+  // relative to: the node verifies the files are of `digest` before it keeps them
+  // (`compile::package::digest_of`).
+  string directory = 5;
 }
 
 message SourceCopied {}

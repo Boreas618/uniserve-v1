@@ -157,21 +157,36 @@ impl Store {
                 .all(|present| present))
     }
 
-    /// Writes the tree of digest `digest` of `files`, named by their absolute paths on the host
-    /// that read them, keeping the object of each ([`Self::put`]).
-    fn write(&self, digest: &str, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()> {
+    /// Writes the tree of digest `digest` of `files`, another host's copy of the source of the
+    /// root package `directory`, named by their absolute paths on that host, keeping the object
+    /// of each ([`Self::put`]), once the files are of that digest ([`super::digest_of`]): a copy
+    /// with a byte changed on its way, or one of another source, is refused with nothing
+    /// written. The one pass over the bytes that checks them names their objects too, and the
+    /// tree's seal is what every later reader trusts.
+    fn write(
+        &self,
+        digest: &str,
+        directory: &Path,
+        files: &BTreeMap<String, Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        for path in files.keys() {
+            relative(path)?;
+        }
+        let (read, objects) = super::digest_of(directory, files)?;
+        ensure!(
+            read == digest,
+            "the copy of the source of digest {digest} holds the files of a source of digest \
+             {read}: it is refused"
+        );
         // Every object first, on several threads, each a round trip of a network file system:
         // a tree names only objects the store holds.
-        let entries: Vec<(&String, &Vec<u8>)> = files.iter().collect();
-        let objects = service::fork_join(&entries, |(path, bytes)| {
-            relative(path)?;
-            let object = sha256(bytes);
-            self.keep_object(&object, bytes)?;
-            Ok(((*path).clone(), object))
+        let entries: Vec<(String, [u8; 32])> = objects.into_iter().collect();
+        service::fork_join(&entries, |(path, object)| {
+            self.keep_object(object, &files[path])
         })
         .into_iter()
-        .collect::<anyhow::Result<Vec<(String, [u8; 32])>>>()?;
-        self.put(digest, objects)
+        .collect::<anyhow::Result<()>>()?;
+        self.put(digest, entries)
     }
 
     /// Writes the tree of digest `digest` of `files`, a source read on this host
@@ -285,16 +300,21 @@ pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
     Ok(holds)
 }
 
-/// Writes this host's copy of the source of digest `digest`, whose `files` are named by their
-/// absolute paths on the host that read them, adding any missing paths when the host holds a
-/// copy of the digest already.
+/// Writes this host's copy of the source of digest `digest` of the root package `directory`,
+/// whose `files` another host read, named by their absolute paths there, once they are of that
+/// digest; adds any missing paths when the host holds a copy of the digest already
+/// ([`Store::write`]).
 ///
 /// # Errors
 ///
-/// A digest that is not hexadecimal, a path that is not absolute or that leads outside the
-/// copy, or a file that cannot be written.
-pub fn write(digest: &str, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()> {
-    Store::host()?.write(digest, files)
+/// Files of another digest, a digest that is not hexadecimal, a path that is not absolute or
+/// that leads outside the copy, or a file that cannot be written.
+pub fn write(
+    digest: &str,
+    directory: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> anyhow::Result<()> {
+    Store::host()?.write(digest, directory, files)
 }
 
 /// Keeps this host's copy of `files`, the source of digest `digest` this host read
@@ -393,57 +413,98 @@ pub fn relative(path: &str) -> anyhow::Result<PathBuf> {
 mod tests {
     use super::*;
 
-    /// A copy holds the leader's files by their paths and gives them back by the same paths; a
-    /// second directory with the same digest adds its missing files to the copy and keeps the
-    /// ones it has, and a path that leads outside the copy is refused with nothing written.
+    /// `files` of the root package `directory`, by their paths there.
+    fn placed(directory: &str, files: &[(&str, &[u8])]) -> BTreeMap<String, Vec<u8>> {
+        files
+            .iter()
+            .map(|(path, bytes)| (format!("{directory}/{path}"), bytes.to_vec()))
+            .collect()
+    }
+
+    /// The digest of `files`, a copy of the root package `directory` ([`super::super::digest_of`]).
+    fn digest(directory: &str, files: &BTreeMap<String, Vec<u8>>) -> String {
+        super::super::digest_of(Path::new(directory), files)
+            .unwrap()
+            .0
+    }
+
+    const SOURCE: &[(&str, &[u8])] = &[
+        ("Cargo.toml", b"[package]\nname = \"d\"\n"),
+        ("src/lib.rs", b"pub fn f() {}"),
+    ];
+
+    /// A copy holds the leader's files by their paths and gives them back by the same paths; the
+    /// same source at a second directory, of the same digest, adds its files to the copy and
+    /// keeps the ones it has, and a path that leads outside the copy is refused with nothing
+    /// written.
     #[test]
     fn a_copy_holds_the_leaders_files_at_their_paths() {
         let cache = tempfile::tempdir().unwrap();
         let store = Store {
             sources: cache.path().join("sources"),
         };
-        let files = BTreeMap::from([
-            (
-                "/repo/deployment/Cargo.toml".to_owned(),
-                b"[package]".to_vec(),
-            ),
-            // A leader's path may pass through a directory named `target`.
-            (
-                "/repo/target/packages/p/src/lib.rs".to_owned(),
-                b"pub fn f() {}".to_vec(),
-            ),
-        ]);
+        // A leader's path may pass through a directory named `target`.
+        let files = placed("/repo/target/deployment", SOURCE);
+        let named = digest("/repo/target/deployment", &files);
 
-        store.write("0123abcd", &files).unwrap();
-        assert_eq!(store.read("0123abcd").unwrap(), files);
+        store
+            .write(&named, Path::new("/repo/target/deployment"), &files)
+            .unwrap();
+        assert_eq!(store.read(&named).unwrap(), files);
         assert!(
             store
-                .held("0123abcd", Path::new("/repo/deployment"))
+                .held(&named, Path::new("/repo/target/deployment"))
                 .unwrap()
         );
-        assert!(!store.held("0123abcd", Path::new("/repo/other")).unwrap());
+        assert!(!store.held(&named, Path::new("/repo/other")).unwrap());
 
-        let second = BTreeMap::from([
-            (
-                "/repo/deployment/Cargo.toml".to_owned(),
-                b"overwritten".to_vec(),
-            ),
-            (
-                "/other/deployment/Cargo.toml".to_owned(),
-                b"[package]".to_vec(),
-            ),
-        ]);
-        store.write("0123abcd", &second).unwrap();
+        let second = placed("/other/deployment", SOURCE);
+        assert_eq!(digest("/other/deployment", &second), named);
+        store
+            .write(&named, Path::new("/other/deployment"), &second)
+            .unwrap();
         let mut expected = files;
-        expected.insert(
-            "/other/deployment/Cargo.toml".to_owned(),
-            b"[package]".to_vec(),
-        );
-        assert_eq!(store.read("0123abcd").unwrap(), expected);
+        expected.extend(second);
+        assert_eq!(store.read(&named).unwrap(), expected);
 
         let refused = BTreeMap::from([("/repo/../x".to_owned(), Vec::new())]);
-        assert!(store.write("4567", &refused).is_err());
-        assert!(store.tree("4567").unwrap().is_none());
+        let outside = digest("/repo", &refused);
+        assert!(store.write(&outside, Path::new("/repo"), &refused).is_err());
+        assert!(store.tree(&outside).unwrap().is_none());
+    }
+
+    /// A node keeps another's copy only when its files are of the digest the copy is named by: a
+    /// byte changed on the way, or a file added, is refused with nothing written; a manifest's
+    /// options are no part of the digest.
+    #[test]
+    fn a_copy_of_other_bytes_than_its_digest_is_refused() {
+        let cache = tempfile::tempdir().unwrap();
+        let store = Store {
+            sources: cache.path().join("sources"),
+        };
+        let files = placed("/repo/d", SOURCE);
+        let named = digest("/repo/d", &files);
+
+        let mut tampered = files.clone();
+        tampered.insert("/repo/d/src/lib.rs".to_owned(), b"pub fn g() {}".to_vec());
+        assert!(
+            store
+                .write(&named, Path::new("/repo/d"), &tampered)
+                .is_err()
+        );
+        let mut added = files.clone();
+        added.insert("/repo/d/build.rs".to_owned(), b"fn main() {}".to_vec());
+        assert!(store.write(&named, Path::new("/repo/d"), &added).is_err());
+        assert!(store.tree(&named).unwrap().is_none());
+
+        let mut optioned = files.clone();
+        optioned.insert(
+            "/repo/d/Cargo.toml".to_owned(),
+            b"[package]\nname = \"d\"\n[package.metadata.evoserve]\nmodel = \"m\"\n".to_vec(),
+        );
+        assert_eq!(digest("/repo/d", &optioned), named);
+        store.write(&named, Path::new("/repo/d"), &files).unwrap();
+        assert_eq!(store.read(&named).unwrap(), files);
     }
 
     /// Keeping a read source reads only the files whose objects the store lacks: a file whose
@@ -455,8 +516,10 @@ mod tests {
         let store = Store {
             sources: cache.path().join("sources"),
         };
-        let held = BTreeMap::from([("/repo/d/src/lib.rs".to_owned(), b"pub fn f() {}".to_vec())]);
-        store.write("aa", &held).unwrap();
+        let held = placed("/repo/d", &[("src/lib.rs", b"pub fn f() {}")]);
+        store
+            .write(&digest("/repo/d", &held), Path::new("/repo/d"), &held)
+            .unwrap();
 
         let edited = cache.path().join("main.rs");
         std::fs::write(&edited, b"fn main() {}").unwrap();
@@ -479,10 +542,13 @@ mod tests {
         store.keep("bb", files).unwrap();
         assert_eq!(
             store.read("bb").unwrap(),
-            BTreeMap::from([
-                ("/repo/d/src/lib.rs".to_owned(), b"pub fn f() {}".to_vec()),
-                ("/repo/d/src/main.rs".to_owned(), b"fn main() {}".to_vec()),
-            ])
+            placed(
+                "/repo/d",
+                &[
+                    ("src/lib.rs", b"pub fn f() {}"),
+                    ("src/main.rs", b"fn main() {}")
+                ]
+            )
         );
 
         let changed = BTreeMap::from([(
@@ -511,30 +577,37 @@ mod tests {
                 .unwrap()
                 .count()
         };
-        let mut files = BTreeMap::from([
-            ("/repo/d/Cargo.toml".to_owned(), b"[package]".to_vec()),
-            ("/repo/d/src/main.rs".to_owned(), b"fn main() {}".to_vec()),
-        ]);
-        store.write("89ef", &files).unwrap();
+        let first = placed("/repo/d", SOURCE);
+        let first_digest = digest("/repo/d", &first);
+        store
+            .write(&first_digest, Path::new("/repo/d"), &first)
+            .unwrap();
         assert_eq!(objects(), 2);
-        files.insert(
-            "/repo/d/src/main.rs".to_owned(),
-            b"fn main() { () }".to_vec(),
+        let second = placed(
+            "/repo/d",
+            &[
+                ("Cargo.toml", SOURCE[0].1),
+                ("src/lib.rs", b"pub fn f() { () }"),
+            ],
         );
-        store.write("89f0", &files).unwrap();
+        let second_digest = digest("/repo/d", &second);
+        store
+            .write(&second_digest, Path::new("/repo/d"), &second)
+            .unwrap();
         assert_eq!(objects(), 3);
         assert!(
-            seal::read_file(&store.tree_path("89ef"), &seal::source_copy("89f0")).is_err(),
+            seal::read_file(
+                &store.tree_path(&first_digest),
+                &seal::source_copy(&second_digest)
+            )
+            .is_err(),
             "a tree verifies as the source it is of alone"
         );
 
-        let object = store.object_path(&sha256(b"fn main() {}"));
+        let object = store.object_path(&sha256(b"pub fn f() {}"));
         std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::write(&object, b"fn main() { planted() }").unwrap();
-        assert!(store.read("89ef").is_err());
-        assert_eq!(
-            store.read("89f0").unwrap()["/repo/d/src/main.rs"],
-            b"fn main() { () }"
-        );
+        std::fs::write(&object, b"pub fn f() { planted() }").unwrap();
+        assert!(store.read(&first_digest).is_err());
+        assert_eq!(store.read(&second_digest).unwrap(), second);
     }
 }

@@ -642,12 +642,19 @@ pub fn source(directory: &Path) -> anyhow::Result<Read> {
     .collect::<anyhow::Result<Vec<Digested>>>()?;
     service::logging::phase("digest", digesting);
 
-    let mut hasher = sha2::Sha256::new();
+    // What each file of the copy is covered by, by its name ([`digest_of`]).
+    let mut covered: BTreeMap<String, (u64, [u8; 32])> = BTreeMap::new();
+    let named = |file: &Path| {
+        file.strip_prefix(&base)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .into_owned()
+    };
     let mut source = BTreeMap::new();
     let mut kernels = proto::config::Kernels::new();
     let lockfile = workspace_root.join(LOCKFILE);
-    if let Some((_, digest)) = index::digest_if_present(&lockfile)? {
-        hasher.update(digest);
+    if let Some((length, digest)) = index::digest_if_present(&lockfile)? {
+        covered.insert(named(&lockfile), (length, digest));
         source.insert(
             placed(&lockfile),
             Content::File {
@@ -656,15 +663,9 @@ pub fn source(directory: &Path) -> anyhow::Result<Read> {
             },
         );
     }
-    let mut add = |name: &Path, length: u64, digest: &[u8; 32]| {
-        hasher.update(name.to_string_lossy().as_bytes());
-        hasher.update(length.to_le_bytes());
-        hasher.update(digest);
-    };
     let mut held: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); directories.len()];
     for (&(package, path), digested) in files.iter().zip(digested) {
         let root = &directories[package];
-        let named = root.strip_prefix(&base).unwrap_or(root);
         let file = root.join(path);
         let digest = match digested {
             Digested::Kernel(digest) => {
@@ -673,11 +674,11 @@ pub fn source(directory: &Path) -> anyhow::Result<Read> {
                 continue;
             }
             Digested::Manifest(digest, length, bare) => {
-                add(&named.join(path), length, &bare);
+                covered.insert(named(&file), (length, bare));
                 digest
             }
             Digested::File(length, digest) => {
-                add(&named.join(path), length, &digest);
+                covered.insert(named(&file), (length, digest));
                 digest
             }
         };
@@ -719,19 +720,23 @@ pub fn source(directory: &Path) -> anyhow::Result<Read> {
         }
     }
     for file in beside {
-        let named = file.strip_prefix(&base).unwrap_or(&file);
         let content = if file.file_name() == Some(MANIFEST.as_ref()) {
-            let (digest, manifest) = manifest_at(&file)?
-                .with_context(|| format!("reading {}: no such file", file.display()))?;
-            add(named, manifest.bare, &manifest.bare_digest);
+            // The copy holds the workspace of its own packages, which its digest covers.
+            let bytes =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let copied = workspace_of(&bytes, &file, &directories)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let bare =
+                bare_manifest(&copied).with_context(|| format!("reading {}", file.display()))?;
+            covered.insert(named(&file), (bare.len() as u64, sha256(&bare)));
             Content::Workspace {
                 path: file.clone(),
-                digest,
+                digest: sha256(&bytes),
                 directories: directories.clone(),
             }
         } else {
             let (length, digest) = index::digest(&file)?;
-            add(named, length, &digest);
+            covered.insert(named(&file), (length, digest));
             Content::File {
                 path: file.clone(),
                 digest,
@@ -741,10 +746,73 @@ pub fn source(directory: &Path) -> anyhow::Result<Read> {
     }
     service::logging::timed("index", index::save);
     Ok(Read {
-        digest: hex(&hasher.finalize()),
+        digest: covering(&covered),
         files: source,
         kernels,
     })
+}
+
+/// The digest of a module's source of the root package `directory` whose copy holds `files`,
+/// by their absolute paths, and the SHA-256 of each file's bytes, the name of its object
+/// (`copy`): what a node that receives another's copy verifies the copy by, in the one pass over
+/// its bytes it writes them with ([`copy::write`]).
+///
+/// The digest is the lowercase hexadecimal SHA-256, in the files' names' order, of each file's
+/// name (its path in `directory`, or its own path outside it), length and SHA-256 of the bytes it
+/// is covered by: its bytes, or for a manifest (`Cargo.toml`) its bytes without the deployment's
+/// options ([`bare_manifest`]). It is the digest [`source`] names the source it read by.
+///
+/// # Errors
+///
+/// A manifest that is not UTF-8 or not TOML.
+pub fn digest_of(
+    directory: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> anyhow::Result<(String, BTreeMap<String, [u8; 32]>)> {
+    let entries: Vec<(&String, &Vec<u8>)> = files.iter().collect();
+    let read = service::fork_join(&entries, |(path, bytes)| -> anyhow::Result<_> {
+        let object = sha256(bytes);
+        let file = Path::new(path.as_str());
+        let named = file
+            .strip_prefix(directory)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .into_owned();
+        let covered = if file.file_name() == Some(MANIFEST.as_ref()) {
+            let bare = bare_manifest(bytes).with_context(|| format!("reading {path}"))?;
+            (bare.len() as u64, sha256(&bare))
+        } else {
+            (bytes.len() as u64, object)
+        };
+        Ok((named, covered, ((*path).clone(), object)))
+    })
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut covered = BTreeMap::new();
+    let mut objects = BTreeMap::new();
+    for (named, entry, (path, object)) in read {
+        covered.insert(named, entry);
+        objects.insert(path, object);
+    }
+    Ok((covering(&covered), objects))
+}
+
+/// The digest of a source whose files, by their names, are covered by `covered`: each one's name,
+/// length and SHA-256 in the names' order ([`digest_of`]).
+fn covering(covered: &BTreeMap<String, (u64, [u8; 32])>) -> String {
+    let mut hasher = sha2::Sha256::new();
+    for (name, (length, digest)) in covered {
+        hasher.update(name.as_bytes());
+        hasher.update(length.to_le_bytes());
+        hasher.update(digest);
+    }
+    hex(&hasher.finalize())
+}
+
+/// The manifest `manifest` as a module's digest covers it ([`without_options`]).
+fn bare_manifest(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let text = std::str::from_utf8(manifest).context("the manifest is not UTF-8")?;
+    bare_bytes(toml::from_str(text).context("the manifest is not TOML")?)
 }
 
 /// The workspace manifest `manifest`, of the file `file`, as the copy of a module's source holds
@@ -852,8 +920,7 @@ fn workspace_manifest(directory: &Path) -> anyhow::Result<Option<PathBuf>> {
 /// The rest is the manifest's table as TOML, in its keys' order.
 #[cfg(test)]
 fn without_options(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let text = std::str::from_utf8(manifest).context("the manifest is not UTF-8")?;
-    bare_bytes(toml::from_str(text).context("the manifest is not TOML")?)
+    bare_manifest(manifest)
 }
 
 /// The manifest `table` as its module is built from it ([`without_options`]), as TOML.
@@ -878,6 +945,18 @@ fn bare_bytes(mut table: toml::Table) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source's digest is the digest of its copy's files (`digest_of`), which a node verifies
+    /// a copy it receives by: the built-in packages' copy, with its lockfile, path packages and
+    /// the workspace manifest the copy states, is of the digest their read names.
+    #[test]
+    fn the_digest_of_a_source_is_the_digest_of_its_copy() {
+        let builtins = builtins().unwrap();
+        let files = copy::read(&builtins.digest).unwrap();
+        let (digest, objects) = digest_of(Path::new(&builtins.directory), &files).unwrap();
+        assert_eq!(digest, builtins.digest);
+        assert_eq!(objects.len(), files.len());
+    }
 
     /// The copy of the built-in packages' source, which every engine builds their module from,
     /// is a workspace cargo loads on its own: its workspace manifest names the packages the copy
