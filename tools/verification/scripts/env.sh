@@ -62,3 +62,23 @@ resolve_tla_tools() {
     fi
     printf '%s\n' "$candidate"
 }
+
+# Checks a Verus log for evidence that the proof ran and held: its last results line,
+# `verification results:: <n> verified, 0 errors`, with at least one function verified. A log
+# without that line (Verus did not finish, or a filter selected nothing) or with any error fails.
+# Prints the line on success.
+#   verus_verified LOG
+verus_verified() {
+    local log=$1 results
+    # A log without the line (grep finding nothing, or no log) is the failure reported below.
+    results=$(grep -E '^verification results:: [0-9]+ verified, [0-9]+ errors' "$log" | tail -n 1) || true
+    if [[ ! $results =~ ^verification\ results::\ ([0-9]+)\ verified,\ ([0-9]+)\ errors ]]; then
+        echo "FAIL: $log holds no Verus results line" >&2
+        return 1
+    fi
+    if ((BASH_REMATCH[2] != 0 || BASH_REMATCH[1] == 0)); then
+        echo "FAIL: Verus reports $results" >&2
+        return 1
+    fi
+    printf '%s\n' "$results"
+}

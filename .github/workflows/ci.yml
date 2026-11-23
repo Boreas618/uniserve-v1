@@ -24,6 +24,9 @@ jobs:
       - run: just rules
       - run: just fmt
       - run: just clippy --features media/vendored
+      # The crate layering reads each crate's dependency graph offline, from the crates the
+      # builds above fetched.
+      - run: just verify-arch
       # Every test package runs past a failure, so one does not hide the others.
       - run: just test-rust --no-fail-fast --features media/vendored
       - run: just bench-build --features media/vendored
