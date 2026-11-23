@@ -16,7 +16,7 @@ use crate::connections::listener::Listener;
 use crate::connections::ready::Ready;
 use crate::observation::Kind;
 use crate::package::Package;
-use crate::package::revision::{KEPT, Revisions};
+use crate::package::revision::Revisions;
 use crate::test_support::scripted_leader;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -31,7 +31,7 @@ async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
     let first = revisions
         .begin(&package, START, None, &changes, false)
         .unwrap();
-    revisions.converged(first, 0.0, KEPT).unwrap();
+    revisions.converged(first, 0.0, false).unwrap();
 
     let runtime = tempfile::tempdir().unwrap();
     let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();

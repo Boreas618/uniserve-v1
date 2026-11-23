@@ -426,20 +426,27 @@ impl Revisions {
             std::fs::remove_dir_all(&temporary)
                 .with_context(|| format!("removing {}", temporary.display()))?;
         }
-        super::write(package, &temporary.join(SOURCE))?;
+        // Every file of the revision is written and synced at once, the syncs overlapped
+        // ([`write_tree`]): the directory is renamed into place only once all of them are
+        // durable, so a revision is whole or absent, and its syncs cost a network file system
+        // one round trip rather than one per file.
+        let record = toml::to_string_pretty(&record).context("printing the revision's record")?;
         // The revision's engines start out holding the current revision's modules.
-        if let Some(current) = self.current()? {
-            let keys = self.module_keys(current)?;
-            if !keys.is_empty() {
-                write_synced(&temporary.join(MODULE_KEYS), lines(&keys).as_bytes())?;
-            }
+        let keys = match self.current()? {
+            Some(current) => lines(&self.module_keys(current)?),
+            None => String::new(),
+        };
+        let source = temporary.join(SOURCE);
+        let mut files: Vec<(PathBuf, &[u8])> = package
+            .files
+            .iter()
+            .map(|(path, contents)| (source.join(path), contents.as_slice()))
+            .collect();
+        if !keys.is_empty() {
+            files.push((temporary.join(MODULE_KEYS), keys.as_bytes()));
         }
-        write_synced(
-            &temporary.join(RECORD),
-            toml::to_string_pretty(&record)
-                .context("printing the revision's record")?
-                .as_bytes(),
-        )?;
+        files.push((temporary.join(RECORD), record.as_bytes()));
+        write_tree(&files)?;
         let path = self.path(number);
         std::fs::rename(&temporary, &path)
             .with_context(|| format!("renaming {} into place", temporary.display()))?;
@@ -506,49 +513,22 @@ impl Revisions {
         )
     }
 
-    /// Reclassifies the changes of the modules of revision `number`, the deployment's package
-    /// (`"package"`) and the built-in packages (`"builtins"`), from [`Effect::Generation`] to
-    /// [`Effect::Program`] and recomputes the revision's heaviest effect once the serving engines
-    /// swapped them as a program at the step boundary, their modules differing in host code
-    /// alone.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the record cannot be read or written.
-    pub fn mark_program_effect(&self, number: u64) -> anyhow::Result<()> {
-        let mut record = self.record(number)?;
-        let mut updated = false;
-        for diff in &mut record.changes {
-            if matches!(diff.path.as_str(), "package" | "builtins")
-                && diff.effect == Effect::Generation
-            {
-                diff.effect = Effect::Program;
-                updated = true;
-            }
-        }
-        if updated {
-            let changes: Vec<Change> = record
-                .changes
-                .iter()
-                .map(|diff| Change::new(diff.path.clone(), diff.effect))
-                .collect();
-            if record.effect != Some(Effect::Daemon) {
-                record.effect = Effects::of(&changes).heaviest();
-            }
-            self.write_record(&record)?;
-        }
-        Ok(())
-    }
-
     /// Records that the deployment converged to revision `number` after `seconds`, and makes it
     /// current: a new link is renamed over `current`, so `current` names one revision or the
-    /// other at every moment. Prunes the revisions beyond the newest `kept`.
+    /// other at every moment. A `program` change, which the serving engines swapped as a program
+    /// at a step boundary, their modules differing in host code alone, has the changes of its
+    /// modules (`"package"`, `"builtins"`) recorded as [`Effect::Program`] rather than
+    /// [`Effect::Generation`], in the same write. The revisions beyond the newest few stay until
+    /// [`Self::prune`].
     ///
     /// # Errors
     ///
     /// Fails when the record or the link cannot be written.
-    pub fn converged(&self, number: u64, seconds: f64, kept: usize) -> anyhow::Result<()> {
+    pub fn converged(&self, number: u64, seconds: f64, program: bool) -> anyhow::Result<()> {
         let mut record = self.record(number)?;
+        if program {
+            as_program(&mut record);
+        }
         // The image that converged it, which an exec the change took replaced since its begin.
         record.evoserve = super::evoserve_version();
         record.result = Status::Converged;
@@ -565,7 +545,6 @@ impl Revisions {
         std::fs::rename(&temporary, self.root.join(CURRENT))
             .with_context(|| format!("replacing {}", self.root.join(CURRENT).display()))?;
         sync_directory(&self.root)?;
-        self.prune(kept)?;
         self.traced(serde_json::json!({"k": "converged", "rev": number}));
         Ok(())
     }
@@ -614,8 +593,13 @@ impl Revisions {
     }
 
     /// Removes the revisions older than the newest `kept`, beside `current` and every revision
-    /// that converges.
-    fn prune(&self, kept: usize) -> anyhow::Result<()> {
+    /// that converges: housekeeping no change waits for, which removes no revision a reader
+    /// may still name.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a revision's record cannot be read or its directory removed.
+    pub fn prune(&self, kept: usize) -> anyhow::Result<()> {
         let current = self.current()?;
         let numbers = self.numbers()?;
         let old = numbers.len().saturating_sub(kept);
@@ -639,6 +623,29 @@ impl Revisions {
         );
         let text = toml::to_string_pretty(record).context("printing the revision's record")?;
         write_synced(&self.path(record.revision).join(RECORD), text.as_bytes())
+    }
+}
+
+/// Records the changes of `record`'s modules, the deployment's package (`"package"`) and the
+/// built-in packages (`"builtins"`), as [`Effect::Program`] where they were
+/// [`Effect::Generation`], and recomputes its heaviest effect: what a revision records of a
+/// change the serving engines swapped as a program.
+fn as_program(record: &mut Record) {
+    let mut updated = false;
+    for diff in &mut record.changes {
+        if matches!(diff.path.as_str(), "package" | "builtins") && diff.effect == Effect::Generation
+        {
+            diff.effect = Effect::Program;
+            updated = true;
+        }
+    }
+    if updated && record.effect != Some(Effect::Daemon) {
+        let changes: Vec<Change> = record
+            .changes
+            .iter()
+            .map(|diff| Change::new(diff.path.clone(), diff.effect))
+            .collect();
+        record.effect = Effects::of(&changes).heaviest();
     }
 }
 
@@ -711,6 +718,39 @@ pub(crate) fn write_synced(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     sync_directory(parent)
 }
 
+/// Writes every file of `files`, each named by its path in a directory no reader opens until the
+/// caller renames it into place: the directories on the way created, every file written and
+/// synced, then every directory that holds one synced, so the whole tree is durable before this
+/// returns. The files are written on several threads ([`service::fork_join`]), which overlaps
+/// the round trip each sync costs on a network file system. No file is renamed: the tree's own
+/// rename is what makes it visible, whole.
+///
+/// # Errors
+///
+/// Fails when a directory or a file cannot be created, written or synced.
+pub(crate) fn write_tree(files: &[(PathBuf, &[u8])]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let directories: BTreeSet<&Path> = files.iter().filter_map(|(path, _)| path.parent()).collect();
+    for directory in &directories {
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+    }
+    service::fork_join(files, |(path, contents)| {
+        let mut file =
+            std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        file.write_all(contents)
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("writing {}", path.display()))
+    })
+    .into_iter()
+    .collect::<anyhow::Result<()>>()?;
+    let directories: Vec<&Path> = directories.into_iter().collect();
+    service::fork_join(&directories, |directory| sync_directory(directory))
+        .into_iter()
+        .collect()
+}
+
 /// Syncs the directory `path`, so the names a rename put there survive a crash.
 fn sync_directory(path: &Path) -> anyhow::Result<()> {
     std::fs::File::open(path)
@@ -781,7 +821,7 @@ mod tests {
             .unwrap();
         assert_eq!(one, 1);
         assert_eq!(revisions.current().unwrap(), None);
-        revisions.converged(one, 0.5, KEPT).unwrap();
+        revisions.converged(one, 0.5, false).unwrap();
         assert_eq!(revisions.current().unwrap(), Some(1));
 
         let second = package("model = \"m\"\n[scheduler_config]\nchunked_prefill_size = 4096\n");
@@ -824,7 +864,7 @@ mod tests {
         };
         first.config.builtins = Some(recorded.clone());
         let one = revisions.begin(&first, "start", None, &[], false).unwrap();
-        revisions.converged(one, 0.1, KEPT).unwrap();
+        revisions.converged(one, 0.1, false).unwrap();
 
         let (loaded, record) = revisions.load(one).unwrap();
         assert_eq!(loaded.config.builtins.as_ref(), Some(&recorded));
@@ -839,12 +879,12 @@ mod tests {
         let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
         let first = package("model = \"m\"\n");
         let one = revisions.begin(&first, "start", None, &[], false).unwrap();
-        revisions.converged(one, 0.5, KEPT).unwrap();
+        revisions.converged(one, 0.5, false).unwrap();
 
         let two = revisions
             .begin(&first, "operator", Some(&first), &[], true)
             .unwrap();
-        revisions.converged(two, 0.5, KEPT).unwrap();
+        revisions.converged(two, 0.5, false).unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Daemon));
         assert!(record.changes.is_empty());
@@ -865,7 +905,7 @@ mod tests {
             kernels: proto::config::Kernels::new(),
         });
         let one = revisions.begin(&first, "start", None, &[], false).unwrap();
-        revisions.converged(one, 0.1, KEPT).unwrap();
+        revisions.converged(one, 0.1, false).unwrap();
 
         let mut second = first.clone();
         second.config.package = Some(proto::config::Package {
@@ -887,8 +927,7 @@ mod tests {
             Some(Effect::Generation)
         );
 
-        revisions.mark_program_effect(two).unwrap();
-        revisions.converged(two, 0.05, KEPT).unwrap();
+        revisions.converged(two, 0.05, true).unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Program));
         let changed: Vec<(&str, Effect)> = record
@@ -912,7 +951,7 @@ mod tests {
         {
             let revisions = Revisions::open(root.clone()).unwrap();
             let one = revisions.begin(&first, "start", None, &[], false).unwrap();
-            revisions.converged(one, 0.1, KEPT).unwrap();
+            revisions.converged(one, 0.1, false).unwrap();
             revisions
                 .begin(
                     &package("model = \"n\"\n"),
@@ -942,7 +981,7 @@ mod tests {
 
         let one = revisions.begin(&first, "start", None, &[], false).unwrap();
         revisions.add_module_keys(&[key('b'), key('a')]).unwrap();
-        revisions.converged(one, 0.1, KEPT).unwrap();
+        revisions.converged(one, 0.1, false).unwrap();
         revisions.add_module_keys(&[key('a')]).unwrap();
         assert_eq!(
             revisions.module_keys(one).unwrap(),
@@ -984,7 +1023,7 @@ mod tests {
         let revisions = Revisions::open(state.path().to_owned()).unwrap();
         let first = package("model = \"m\"\n");
         let one = revisions.begin(&first, "start", None, &[], false).unwrap();
-        revisions.converged(one, 0.1, KEPT).unwrap();
+        revisions.converged(one, 0.1, false).unwrap();
         for _ in 0..4 {
             let number = revisions
                 .begin(&first, "operator", None, &[], false)
@@ -996,7 +1035,8 @@ mod tests {
         let last = revisions
             .begin(&first, "operator", None, &[], false)
             .unwrap();
-        revisions.converged(last, 0.1, 2).unwrap();
+        revisions.converged(last, 0.1, false).unwrap();
+        revisions.prune(2).unwrap();
         assert_eq!(revisions.numbers().unwrap(), [5, 6]);
         assert_eq!(revisions.current().unwrap(), Some(6));
     }

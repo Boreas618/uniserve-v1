@@ -365,6 +365,22 @@ impl ChangeError {
     }
 }
 
+/// `work`, a read or a synced write of the deployment's revisions, run on a thread of the runtime's
+/// blocking pool: a sync costs a network file system's round trip, which no runtime worker, each
+/// the relay of streams in flight, waits for.
+///
+/// # Errors
+///
+/// What `work` returns, or a thread that panicked.
+async fn revised<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, ChangeError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| ChangeError::new(format!("the revisions' work did not complete: {error}")))?
+        .map_err(ChangeError::state)
+}
+
 /// A change a command submitted: what interrupts it, the command's connection, which an exec
 /// hands to the next image, and whether this image was executed for it.
 struct Submission {
@@ -949,7 +965,8 @@ impl Node {
         match Box::pin(self.bring(&package, number, join)).await {
             Ok(Some(brought)) => {
                 self.revisions
-                    .converged(number, began.elapsed().as_secs_f64(), KEPT)?;
+                    .converged(number, began.elapsed().as_secs_f64(), false)?;
+                self.revisions.prune(KEPT)?;
                 self.recorder.serve(number, brought.leader.replicas().len());
                 self.observe_revision(number);
                 self.serve(brought, None).await
@@ -1886,17 +1903,21 @@ impl Node {
         let live = self.live().ok_or_else(|| {
             ChangeError::new("the deployment does not serve: no change applies until it does")
         })?;
-        let current = self.revisions.current().map_err(ChangeError::state)?;
+        // The revisions are files the daemon reads and syncs: every access of them runs beside
+        // the runtime's workers ([`revised`]), which relay the streams in flight.
+        let revisions = Arc::clone(&self.revisions);
+        let (current, stored) = revised(move || {
+            let current = revisions.current()?;
+            let stored = current.map(|number| revisions.load(number)).transpose()?;
+            Ok((current, stored))
+        })
+        .await?;
         if expected.is_some_and(|expected| Some(expected) != current) {
             return Err(ChangeError::new(format!(
                 "the deployment changed since revision {}: read it again",
                 expected.unwrap_or_default()
             )));
         }
-        let stored = current
-            .map(|number| self.revisions.load(number))
-            .transpose()
-            .map_err(ChangeError::state)?;
         if let Some((serving, record)) = &stored
             && crate::package::same(serving, &package)
             && !live.leader.runs_other_build()
@@ -1908,24 +1929,35 @@ impl Node {
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
         // A submission this image was executed for changed the daemon's image with it.
         let executed = submission.is_some_and(|submission| submission.executed);
-        let number = service::logging::timed("begin", || {
-            self.revisions
-                .begin(&package, submitter, previous, &changes, executed)
-        })
-        .map_err(ChangeError::state)?;
-        Box::pin(self.converge(&live, number, package, force, submission)).await
+        // A change's time counts from its begin, which its record's time states.
+        let began = Instant::now();
+        let number = {
+            let revisions = Arc::clone(&self.revisions);
+            let (begun, submitter, previous) =
+                (package.clone(), submitter.to_owned(), previous.cloned());
+            revised(move || {
+                service::logging::timed("begin", || {
+                    revisions.begin(&begun, &submitter, previous.as_ref(), &changes, executed)
+                })
+            })
+            .await?
+        };
+        Box::pin(self.converge(&live, (number, began), package, force, submission)).await
     }
 
+    /// Converges the deployment to revision `number`, begun at `began`, of `package`, and records
+    /// how it ended.
     async fn converge(
         &self,
         live: &LiveDeployment,
-        number: u64,
+        (number, began): (u64, Instant),
         package: Package,
         force: bool,
         submission: Option<&Submission>,
     ) -> Result<Record, ChangeError> {
-        let began = Instant::now();
         let id = number;
+        // Whether the change committed as a program, which its record states.
+        let mut program = false;
         let leader = &live.leader;
         let mut phases = leader.update_watch();
         let serving_storage = leader.storage_settings();
@@ -1971,15 +2003,10 @@ impl Node {
                     Some(Phase::Committed) => {
                         // A program update that committed in its program form swapped the
                         // modules' host code alone: its revision's change is a program's.
-                        let program = leader.update_status().is_some_and(|update| {
+                        program = leader.update_status().is_some_and(|update| {
                             update.update == id
                                 && update.change == proto::admin::ChangeForm::Program
                         });
-                        if program {
-                            self.revisions
-                                .mark_program_effect(number)
-                                .map_err(ChangeError::state)?;
-                        }
                         break Ok(());
                     }
                     Some(Phase::RolledBack | Phase::Abandoned) | None => {
@@ -2075,23 +2102,32 @@ impl Node {
             );
         }
         let seconds = began.elapsed().as_secs_f64();
-        let recorded = match &ended {
-            Ok(()) => self.revisions.converged(number, seconds, KEPT),
-            Err(refused) => {
-                self.revisions
-                    .ended(number, Status::RolledBack, refused.message.clone(), seconds)
-            }
-        };
-        recorded.map_err(ChangeError::state)?;
+        let revisions = Arc::clone(&self.revisions);
+        let refused = ended.as_ref().err().map(|refused| refused.message.clone());
+        revised(move || match refused {
+            None => service::logging::timed("converged", || {
+                revisions.converged(number, seconds, program)
+            }),
+            Some(reason) => revisions.ended(number, Status::RolledBack, reason, seconds),
+        })
+        .await?;
         match &ended {
             Ok(()) => {
                 self.recorder.serve(number, leader.replicas().len());
                 self.observe_revision(number);
+                // Old revisions are removed beside the reply, which waits for none of it.
+                let revisions = Arc::clone(&self.revisions);
+                tokio::task::spawn_blocking(move || {
+                    if let Err(error) = revisions.prune(KEPT) {
+                        warn!("removing the revisions beyond the newest kept failed: {error:#}");
+                    }
+                });
             }
             Err(_) => self.observe_revision(number),
         }
         ended?;
-        self.revisions.record(number).map_err(ChangeError::state)
+        let revisions = Arc::clone(&self.revisions);
+        revised(move || revisions.record(number)).await
     }
 
     fn listeners(&self) -> anyhow::Result<[(ListenerHandoff, Vec<OwnedFd>); 3]> {
@@ -2294,7 +2330,14 @@ impl Node {
             connection: None,
             executed: true,
         };
-        Box::pin(self.converge(&live, number, stored, force, Some(&submission))).await
+        Box::pin(self.converge(
+            &live,
+            (number, Instant::now()),
+            stored,
+            force,
+            Some(&submission),
+        ))
+        .await
     }
 
     fn observe_revision(&self, number: u64) {
