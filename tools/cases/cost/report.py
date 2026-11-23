@@ -545,8 +545,8 @@ PARITY = (
     "Graphs: vLLM captures breakable graphs at token counts to 8192, "
     "which hold its decode batches of up to 256 sequences; SGLang decode "
     "graphs to 256 rows and breakable prefill graphs; EvoServe decode to "
-    "256 rows (stated; its default stops at 128) and prefill to 8192 "
-    "tokens, 128 rows.",
+    "256 rows (stated; its default stops at 128) and its default prefill "
+    "buckets, to 8192 tokens and 256 rows.",
     "vLLM skips its vision tower (no image input in the workload); EvoServe "
     "and SGLang load it.",
     "EvoServe's counts come from a once-a-second scrape of /metrics, so a "
