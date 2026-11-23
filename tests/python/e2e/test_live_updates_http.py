@@ -250,7 +250,10 @@ def _start_count(server: Server, name: str) -> Stream:
 
 def _assert_whole(stream: Stream) -> int:
     """Wait for the count's end; it lost and repeated nothing, and finished
-    once. Returns how many numbers it wrote.
+    once, at its token limit: :data:`PROMPT` asks for more numbers than
+    :data:`COUNT_TOKENS` hold, so a count that ends otherwise (``abort``,
+    ``error``) lost the rest of its response, however its last number reads.
+    Returns how many numbers it wrote.
     """  # noqa: D205
     stream.join()
     assert stream.error is None, f"the count failed: {stream.error!r}"
@@ -267,7 +270,7 @@ def _assert_whole(stream: Stream) -> int:
             f"{text[max(at - 60, 0) : at + 80]!r}, deltas "
             f"{stream.deltas[max(3 * wrong - 12, 0) : 3 * wrong + 12]}"
         )
-    assert len(stream.reasons) == 1, f"the count ended {stream.reasons}"
+    assert stream.reasons == ["length"], f"the count ended {stream.reasons}"
     return len(counted)
 
 
@@ -1113,14 +1116,18 @@ def _lose_the_serving_engine(
         lambda streamed: len(numbers(streamed.text)) >= 8,
         "the count did not stream",
     )
-    before = len(numbers(stream.text))
     serving = admin.replica(server)
     standby_generations = serving.standby
     killed = admin.serving_engine(server)["pid"]
     started = time.monotonic()
     updates.terminate(killed)
+    # The response goes on past the kill; the silence it lived through is
+    # measured from the tokens that arrived from then on, so at least one
+    # must have.
     stream.wait_for(
-        lambda streamed: len(numbers(streamed.text)) > before,
+        lambda streamed: (
+            bool(streamed.arrivals) and streamed.arrivals[-1] >= started
+        ),
         f"the response in flight did not continue after the engine {killed} "
         "ended",
     )
