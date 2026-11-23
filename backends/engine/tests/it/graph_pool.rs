@@ -81,7 +81,7 @@ fn reported(pool: &GraphPool, name: &str) -> u64 {
 #[ignore = "requires a GPU"]
 fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     let device = DeviceId(0);
-    let server = StorageServer::start();
+    let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
 
     let sizes = [(RunnerId(0), 5 * MIB), (RunnerId(1), 3 * MIB)];
@@ -139,7 +139,7 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
 #[ignore = "requires a GPU"]
 fn regions_past_the_quota_are_refused_and_reserve_nothing() {
     let device = DeviceId(0);
-    let server = StorageServer::start();
+    let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
 
     // A hundredth of the device is the limit; the second region alone is a fiftieth.
@@ -161,7 +161,7 @@ fn regions_past_the_quota_are_refused_and_reserve_nothing() {
 #[ignore = "requires a GPU"]
 fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
     let device = DeviceId(0);
-    let server = StorageServer::start();
+    let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
 
     let sizes = [(RunnerId(0), 4 * MIB)];

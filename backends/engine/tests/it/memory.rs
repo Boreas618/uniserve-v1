@@ -252,7 +252,7 @@ fn a_loader_publishes_a_checkpoint_and_a_second_load_maps_what_was_published() {
         kind: "cuda",
         ordinal: 0,
     };
-    let server = StorageServer::start();
+    let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
     let directory = tempfile::tempdir().unwrap();
     let checkpoint = checkpoint(directory.path(), DEVICE_ROWS, 1.0);
@@ -360,7 +360,7 @@ fn host_storage(client: &StorageClient) -> (Vec<storage::Key>, u64) {
 #[ignore = "requires a GPU"]
 fn an_offloaded_stack_lies_in_host_storage_once_for_every_store_of_it() {
     let device = DeviceId(0);
-    let server = StorageServer::start();
+    let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
     let directory = tempfile::tempdir().unwrap();
     let checkpoint = stacked_checkpoint(directory.path());
@@ -410,7 +410,7 @@ fn a_writable_table_is_zeros_on_the_device_and_published_nowhere() {
         kind: "cuda",
         ordinal: 0,
     };
-    let server = StorageServer::start();
+    let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
     let directory = tempfile::tempdir().unwrap();
     let checkpoint = checkpoint(directory.path(), DEVICE_ROWS, 1.0);
@@ -452,7 +452,7 @@ fn a_writable_table_is_zeros_on_the_device_and_published_nowhere() {
 #[ignore = "requires a GPU"]
 fn a_rebind_puts_the_changed_weights_at_the_serving_addresses() {
     let device = DeviceId(0);
-    let server = StorageServer::start();
+    let server = StorageServer::with_transfer_server(crate::helper());
     let (_head, client) = rank(&server);
     let (served, updated) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let serving_checkpoint = checkpoint(served.path(), DEVICE_ROWS, 1.0);
@@ -511,7 +511,7 @@ fn write_device(address: u64, bytes: &[u8], stream: &platform::Stream) {
 fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
     let device = DeviceId(0);
     let stream = platform::Stream::new(device).unwrap();
-    let server = StorageServer::start();
+    let server = StorageServer::with_transfer_server(crate::helper());
     let mut head = head(&server);
     let claim = head
         .claim(Claimant::Head, EPOCH, vec![scope()], Vec::new())

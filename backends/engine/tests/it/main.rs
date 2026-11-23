@@ -14,3 +14,10 @@ mod meta_forward;
 mod obligations;
 mod pixels_device;
 mod routed_device;
+
+/// The tests' helper executable as the program a device test's Storage Server runs its Transfer
+/// Server from: its `storage-server` command is the executable's own (`tests/helper`).
+fn helper() -> storage_server::Program {
+    let path = std::path::Path::new(env!("CARGO_BIN_EXE_engine-helper"));
+    storage_server::Program::open(path, Vec::new()).unwrap()
+}

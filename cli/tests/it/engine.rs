@@ -887,7 +887,7 @@ const DEVICE_BOUND: Duration = Duration::from_secs(1800);
 #[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
     let directory = tempfile::tempdir().unwrap();
-    let storage = StorageServer::start();
+    let storage = StorageServer::with_transfer_server(transfer_program());
     let mut launch = launch(directory.path());
     launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
     launch.engine_config.model.model = testkit::assets::QWEN3_30B_A3B
@@ -964,6 +964,16 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
     );
 }
 
+/// This build's `evoserve` as the program a Storage Server runs its Transfer Server from, the
+/// allocator of the device storage an engine on a GPU loads into, as a daemon's server runs it.
+fn transfer_program() -> storage_server::Program {
+    storage_server::Program::open(
+        Path::new(env!("CARGO_BIN_EXE_evoserve")),
+        vec!["--log-level".into(), "warn".into(), "storage-server".into()],
+    )
+    .unwrap()
+}
+
 /// An engine serving the released Qwen3-30B-A3B with its attention on GPU 0 and its routed
 /// experts on a dedicated expert group on GPU 1, the two ranks members of one expert union, ends
 /// in order when it is shut down: the workers release the union's exchange transport, whose
@@ -974,7 +984,7 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
 #[ignore = "needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_down() {
     let directory = tempfile::tempdir().unwrap();
-    let storage = StorageServer::start();
+    let storage = StorageServer::with_transfer_server(transfer_program());
     let mut launch = launch(directory.path());
     launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
     launch.engine_config.model.model = testkit::assets::QWEN3_30B_A3B

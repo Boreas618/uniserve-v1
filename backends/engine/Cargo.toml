@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+# The integration tests are the one target `[[test]]` names; `tests/helper` is their helper
+# executable, not a test.
+autotests = false
 
 # A node's main process for one epoch: its control thread, one scheduler per
 # data-parallel rank, the executor each scheduler hands its batches to, one
@@ -60,6 +63,9 @@ serde = { workspace = true, features = ["rc"] }
 serde_bytes.workspace = true
 serde_json.workspace = true
 storage.workspace = true
+# The `storage-server` command the integration tests' helper executable serves
+# (`tests/helper`), which a device test's Storage Server runs its Transfer Server from.
+storage-server.workspace = true
 # The count and order of the enums whose variants index a runner's memory layouts (input columns,
 # kept outputs, slot tables), derived from their declarations.
 strum.workspace = true
@@ -93,6 +99,20 @@ safetensors.workspace = true
 # The policy host's tests assemble their fault modules from the `.wat` files beside
 # `scheduler::policy`; the engine's own wasmtime compiles binary modules only.
 wat.workspace = true
+
+# The integration tests' helper executable: the `storage-server` command, which the Storage Server
+# of a test that allocates device storage runs its Transfer Server from
+# (`CARGO_BIN_EXE_engine-helper`), as a daemon's server runs it from the `evoserve` executable.
+[[bin]]
+name = "engine-helper"
+path = "tests/helper/main.rs"
+test = false
+doc = false
+bench = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
 
 # A backend crate (`unsafe` allowed): the workspace lints without the workspace's `unsafe_code`
 # ban, which every other crate inherits.

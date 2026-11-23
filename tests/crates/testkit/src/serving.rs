@@ -1,5 +1,6 @@
-//! What the engine's own tests serve from: a Storage Server on a thread of the test's process, the
-//! launch of one main process serving the Qwen3-MoE fixture of the `models` crate, the kernel a
+//! What the engine's own tests serve from: a Storage Server on a thread of the test's process,
+//! with its Transfer Server as a child process when the test allocates device storage, the launch
+//! of one main process serving the Qwen3-MoE fixture of the `models` crate, the kernel a
 //! generation holds that no test launches, and the bound of a test's waits.
 //!
 //! The engine's unit tests and its integration tests share these, so they live in this
@@ -47,6 +48,10 @@ pub const SLOTS: u32 = 4;
 
 /// A storage server on a thread of the test's process, serving on a socket of its own directory
 /// and publishing its readiness record beside it as a daemon's does; stopped when dropped.
+///
+/// Only a server's Transfer Server creates device storage, so a test that publishes to or maps
+/// from a GPU starts the server with it ([`StorageServer::with_transfer_server`]); a test of host
+/// storage alone starts one without it ([`StorageServer::start`]), which touches no GPU.
 pub struct StorageServer {
     /// The socket the server serves on.
     pub socket: PathBuf,
@@ -60,18 +65,69 @@ pub struct StorageServer {
 }
 
 impl StorageServer {
-    /// Starts the server, which leaves none of the host's available storage to other processes
-    /// and runs neither the Mooncake connector nor the Transfer Server. Its socket is bound and
+    /// Starts a server that runs neither the Mooncake connector nor the Transfer Server, so it
+    /// creates host storage alone and refuses every device allocation. Its socket is bound and
     /// its record published before this returns, so a client connects at once.
     ///
     /// # Panics
     ///
     /// When the directory, the socket, the record or the wake pipe cannot be made.
+    pub fn start() -> Self {
+        Self::serve(None)
+    }
+
+    /// Starts a server that runs its Transfer Server from `program` as a daemon's server does
+    /// (`storage_server::Children::of` of its settings, which name no transfer calibration): the
+    /// allocator of the server's device storage, which serves every GPU the driver shows the
+    /// test's process (`CUDA_VISIBLE_DEVICES`) and copies over no path. `program` is an
+    /// executable whose `storage-server` command its prefix selects, such as `evoserve` with the
+    /// prefix `storage-server`.
+    ///
+    /// Returns once the Transfer Server has connected and listed the context it measured on each
+    /// of those GPUs, so the test's first device allocation is not refused for want of it.
+    ///
+    /// # Panics
+    ///
+    /// When the server cannot be started, or no Transfer Server lists a GPU's context within
+    /// [`LONG`]: its process failed, or the driver shows the process no GPU.
     #[expect(
         clippy::unwrap_used,
         reason = "test support fails the test that starts it"
     )]
-    pub fn start() -> Self {
+    pub fn with_transfer_server(program: storage_server::Program) -> Self {
+        let children = storage_server::Children::of(program, &settings()).unwrap();
+        let server = Self::serve(Some(children));
+
+        // The Transfer Server connects once it has measured each GPU's bare context, and states
+        // those contexts in its first report, which the listing shows.
+        let mut operator =
+            storage::Client::connect(&server.socket, storage::Role::Operator).unwrap();
+        let deadline = std::time::Instant::now() + LONG;
+        loop {
+            let listing = operator.list().unwrap();
+            if listing
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| !transfer.contexts.is_empty())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no Transfer Server listed a GPU's context within {LONG:?}: {:?}",
+                listing.children
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server
+    }
+
+    /// Starts the server with `children`, on a thread of its own.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "test support fails the test that starts it"
+    )]
+    fn serve(children: Option<storage_server::Children>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("storage.sock");
         let (listener, starting) = service::host::bind::<storage::Settings>(&socket)
@@ -91,15 +147,7 @@ impl StorageServer {
         let thread = std::thread::spawn(move || {
             // The socket's lock is held for as long as the server serves.
             let _lock = lock;
-            // A server of no children that leaves the host's storage to no other process.
-            let settings = ::storage::Settings {
-                server: ::storage::ServerSettings {
-                    host_reserve_gib: 0,
-                    ..::storage::ServerSettings::default()
-                },
-                connector: None,
-            };
-            let mut server = storage_server::Server::new(listener, settings, None).unwrap();
+            let mut server = storage_server::Server::new(listener, settings(), children).unwrap();
             server.run(&serving).unwrap();
         });
 
@@ -149,6 +197,18 @@ impl Drop for StorageServer {
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
         }
+    }
+}
+
+/// The settings a test's server serves with: the defaults, with none of the host's available
+/// storage left to other processes, and no connector.
+fn settings() -> ::storage::Settings {
+    ::storage::Settings {
+        server: ::storage::ServerSettings {
+            host_reserve_gib: 0,
+            ..::storage::ServerSettings::default()
+        },
+        connector: None,
     }
 }
 
