@@ -118,7 +118,9 @@ pub fn program(levels: &service::logging::Levels) -> anyhow::Result<Program> {
     Program::running(prefix).context("opening this executable's image")
 }
 
-/// Runs the command. The caller has started no thread: a child sets its environment first.
+/// Runs the command. A child is started with its environment stated by the server
+/// ([`Program`]); `calibrate` executes itself again with the Transfer Engine's settings when its
+/// environment lacks them, so its arguments must be this process's own.
 ///
 /// # Errors
 ///
@@ -132,7 +134,16 @@ pub fn run(args: Args, levels: &service::logging::Levels) -> anyhow::Result<()> 
             let channel = unsafe { OwnedFd::from_raw_fd(channel) };
             crate::child::run(channel, levels)
         }
-        Command::Calibrate(arguments) => crate::transfer::calibration::measure::run(&arguments),
+        Command::Calibrate(arguments) => {
+            // The calibration step starts Transfer Engines in this process, which read their
+            // settings from its environment: a process started without them executes itself
+            // again with them stated ([`crate::child::reexec`]).
+            if !crate::child::environment_stated() {
+                let error = crate::child::reexec();
+                return Err(error).context("executing the calibration step with its environment");
+            }
+            crate::transfer::calibration::measure::run(&arguments)
+        }
         Command::Status { server } => {
             let socket = server.socket()?;
             let readiness = ::storage::Client::connect(&socket, ::storage::Role::Operator)

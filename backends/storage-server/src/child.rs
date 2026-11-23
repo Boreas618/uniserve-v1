@@ -151,21 +151,7 @@ impl Program {
             .chain(entry.iter().map(OsString::as_os_str))
             .map(c_string)
             .collect::<io::Result<Vec<_>>>()?;
-        let mut env_pairs: std::collections::BTreeMap<OsString, OsString> =
-            std::env::vars_os().collect();
-        for (name, value) in crate::transfer::mooncake::ENVIRONMENT {
-            env_pairs.insert(OsString::from(name), OsString::from(value));
-        }
-        let environment = env_pairs
-            .into_iter()
-            .map(|(name, value)| {
-                let mut pair = name;
-                pair.push("=");
-                pair.push(value);
-                c_string(&pair)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let exec = Exec::new(arguments, environment);
+        let exec = Exec::new(arguments, environment()?);
         let image = self.image.as_raw_fd();
         let inherited: Vec<RawFd> = inherited.iter().map(AsRawFd::as_raw_fd).collect();
 
@@ -199,6 +185,62 @@ impl Program {
         };
         Ok((child, Arc::new(pidfd)))
     }
+}
+
+/// Whether this process's environment states every setting of
+/// [`crate::transfer::mooncake::ENVIRONMENT`] with its value.
+pub(crate) fn environment_stated() -> bool {
+    crate::transfer::mooncake::ENVIRONMENT
+        .iter()
+        .all(|(name, value)| std::env::var_os(name).is_some_and(|stated| stated == *value))
+}
+
+/// Re-executes this process (`fexecve(3)` of `/proc/self/exe`, proc(5)) with its own arguments
+/// and [`environment`]: the same process, of the same image, whose environment states the
+/// Transfer Engine's settings from its start. The descriptors it holds stay open across the exec
+/// unless they are close-on-exec.
+///
+/// Returns only when the exec fails, with the reason.
+pub(crate) fn reexec() -> io::Error {
+    let image = match open_image(Path::new("/proc/self/exe")) {
+        Ok(image) => image,
+        Err(error) => return error,
+    };
+    let arguments = std::env::args_os()
+        .map(|argument| c_string(&argument))
+        .collect::<io::Result<Vec<_>>>();
+    let exec = match (arguments, environment()) {
+        (Ok(arguments), Ok(environment)) => Exec::new(arguments, environment),
+        (Err(error), _) | (_, Err(error)) => return error,
+    };
+
+    // SAFETY: the vectors are NUL-terminated arrays of pointers into C strings `exec` owns and
+    // keeps alive across the call; `fexecve` returns only when it fails, leaving the process as
+    // it was.
+    unsafe { libc::fexecve(image.as_raw_fd(), exec.arguments(), exec.environment()) };
+    io::Error::last_os_error()
+}
+
+/// The environment a process of this image is executed with: this process's own, with
+/// [`crate::transfer::mooncake::ENVIRONMENT`] stated over it. The Transfer Engine reads its
+/// settings from the environment of its process once, when its first engine starts; a process
+/// of this image never changes its own environment (another thread may read it), so the settings
+/// are stated to each process at its exec.
+fn environment() -> io::Result<Vec<CString>> {
+    let mut pairs: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (name, value) in crate::transfer::mooncake::ENVIRONMENT {
+        pairs.insert(OsString::from(name), OsString::from(value));
+    }
+
+    pairs
+        .into_iter()
+        .map(|(name, value)| {
+            let mut pair = name;
+            pair.push("=");
+            pair.push(value);
+            c_string(&pair)
+        })
+        .collect()
 }
 
 /// Kills `process` (preferring `pidfd_send_signal` when `pidfd` is present) and polls for exit
