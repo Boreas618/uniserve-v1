@@ -4317,6 +4317,51 @@ proof fn lemma_reqs_set_map(
     };
 }
 
+/// Inserting `(id, req)` at its sorted index `ins` keeps the request table sorted.
+proof fn lemma_reqs_insert_sorted(
+    old_e: Seq<(RequestId, Request)>,
+    new_e: Seq<(RequestId, Request)>,
+    ins: int,
+    id: RequestId,
+    req: Request,
+)
+    requires
+        reqs_sorted(old_e),
+        0 <= ins <= old_e.len(),
+        forall|i: int| 0 <= i < ins ==> old_e[i].0 < id,
+        forall|i: int| ins <= i < old_e.len() ==> id < old_e[i].0,
+        new_e =~= old_e.insert(ins, (id, req)),
+    ensures
+        reqs_sorted(new_e),
+{
+    assert forall|a: int, b: int| 0 <= a < b < new_e.len() implies new_e[a].0 < new_e[b].0 by {
+        if b < ins {
+            assert(new_e[a] == old_e[a]);
+            assert(new_e[b] == old_e[b]);
+        } else if a > ins {
+            assert(new_e[a] == old_e[a - 1]);
+            assert(new_e[b] == old_e[b - 1]);
+        } else if b == ins {
+            assert(new_e[a] == old_e[a]);
+        } else if a == ins {
+            assert(new_e[b] == old_e[b - 1]);
+        } else {
+            assert(new_e[a] == old_e[a]);
+            assert(new_e[b] == old_e[b - 1]);
+            assert(old_e[a].0 < id);
+            assert(id < old_e[b - 1].0);
+        }
+    };
+}
+
+/// Inserting `(id, req)` at its sorted index `ins` keeps the request table sorted and inserts
+/// `id -> req` into its map view.
+///
+/// The order comes from [`lemma_reqs_insert_sorted`]; the map view is proved with the order and
+/// the map view hidden, every fact about them coming from [`lemma_reqs_map_at`] and
+/// [`lemma_reqs_dom_index`] at the indices named below. Unfolded, the quadratic order
+/// quantifier of both tables and the `choose` of each map view instantiate against every index
+/// term of the query.
 proof fn lemma_reqs_insert_map(
     old_e: Seq<(RequestId, Request)>,
     new_e: Seq<(RequestId, Request)>,
@@ -4334,70 +4379,45 @@ proof fn lemma_reqs_insert_map(
         reqs_sorted(new_e),
         reqs_to_map(new_e) =~= reqs_to_map(old_e).insert(id, req),
 {
+    hide(reqs_sorted);
+    hide(reqs_to_map);
+    lemma_reqs_insert_sorted(old_e, new_e, ins, id, req);
     let n = old_e.len();
-    assert(reqs_sorted(new_e)) by {
-        assert forall|a: int, b: int| 0 <= a < b < new_e.len() implies new_e[a].0 < new_e[b].0 by {
-            if b < ins {
-                assert(new_e[a] == old_e[a]);
-                assert(new_e[b] == old_e[b]);
-            } else if a > ins {
-                assert(new_e[a] == old_e[a - 1]);
-                assert(new_e[b] == old_e[b - 1]);
-            } else if b == ins {
-                assert(new_e[a] == old_e[a]);
-            } else if a == ins {
-                assert(new_e[b] == old_e[b - 1]);
-            } else {
-                assert(new_e[a] == old_e[a]);
-                assert(new_e[b] == old_e[b - 1]);
-                assert(old_e[a].0 < id);
-                assert(id < old_e[b - 1].0);
-            }
-        };
-    };
-    let target = reqs_to_map(old_e).insert(id, req);
-    assert forall|k: RequestId| reqs_to_map(new_e).dom().contains(k) <==> target.dom().contains(k) by {
-        if k == id {
-            lemma_reqs_map_at(new_e, ins);
-        } else {
-            if reqs_to_map(old_e).dom().contains(k) {
+    let old_m = reqs_to_map(old_e);
+    let new_m = reqs_to_map(new_e);
+    let target = old_m.insert(id, req);
+    lemma_reqs_map_at(new_e, ins);
+    assert forall|k: RequestId| new_m.dom().contains(k) <==> target.dom().contains(k) by {
+        if k != id {
+            if old_m.dom().contains(k) {
                 lemma_reqs_dom_index(old_e, k);
                 let j = choose|j: int| 0 <= j < n && old_e[j].0 == k;
-                if j < ins {
-                    lemma_reqs_map_at(new_e, j);
-                } else {
-                    lemma_reqs_map_at(new_e, j + 1);
-                }
+                // Entry `j` of `old_e` is entry `j` of `new_e` below `ins` and `j + 1` from it on.
+                let nj = if j < ins { j } else { j + 1 };
+                assert(new_e[nj] == old_e[j]);
+                lemma_reqs_map_at(new_e, nj);
             }
-            if reqs_to_map(new_e).dom().contains(k) {
+            if new_m.dom().contains(k) {
                 lemma_reqs_dom_index(new_e, k);
                 let j = choose|j: int| 0 <= j < n + 1 && new_e[j].0 == k;
-                if j < ins {
-                    lemma_reqs_map_at(old_e, j);
-                } else {
-                    lemma_reqs_map_at(old_e, j - 1);
-                }
+                // `new_e[ins]` holds `id`, so `j` maps back to `j` or `j - 1` of `old_e`.
+                let oj = if j < ins { j } else { j - 1 };
+                assert(new_e[j] == old_e[oj]);
+                lemma_reqs_map_at(old_e, oj);
             }
         }
     };
-    assert forall|k: RequestId| reqs_to_map(new_e).dom().contains(k) implies
-        reqs_to_map(new_e)[k] == target[k]
-    by {
-        if k == id {
-            lemma_reqs_map_at(new_e, ins);
-        } else {
-            assert(target.dom().contains(k));
-            assert(reqs_to_map(old_e).dom().contains(k));
-            lemma_reqs_dom_index(old_e, k);
-            let j = choose|j: int| 0 <= j < n && old_e[j].0 == k;
-            lemma_reqs_map_at(old_e, j);
-            if j < ins {
-                lemma_reqs_map_at(new_e, j);
-            } else {
-                lemma_reqs_map_at(new_e, j + 1);
-            }
+    assert forall|k: RequestId| new_m.dom().contains(k) implies new_m[k] == target[k] by {
+        if k != id {
+            lemma_reqs_dom_index(new_e, k);
+            let j = choose|j: int| 0 <= j < n + 1 && new_e[j].0 == k;
+            let oj = if j < ins { j } else { j - 1 };
+            assert(new_e[j] == old_e[oj]);
+            lemma_reqs_map_at(new_e, j);
+            lemma_reqs_map_at(old_e, oj);
         }
     };
+    assert(new_m =~= target);
 }
 
 impl Scheduler {
@@ -4720,6 +4740,12 @@ impl Scheduler {
             final(self).inv(),
             Self::spec_decided(*old(self), *final(self), batches@),
     {
+        // The request table's order and map view are read only through `lemma_reqs_map_at` and
+        // `lemma_reqs_dom_index` at the indices named below, so both pass through as facts.
+        // Unfolded, the quadratic order quantifier and the `choose` of the map view instantiate
+        // against every table term of the query.
+        hide(reqs_sorted);
+        hide(reqs_to_map);
         // 2^64 decisions are never made; the guard keeps the step counter from wrapping.
         if self.step == u64::MAX {
             self.refuse();
