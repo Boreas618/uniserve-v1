@@ -809,7 +809,7 @@ impl EpochEnv {
                         }
                     }
                 }
-                Seen::Other(Output::Serve { epoch }) => {
+                Seen::Other(Output::Route { epoch, .. }) => {
                     self.served = epoch;
                 }
                 Seen::Other(Output::UpdateEnded {
@@ -899,6 +899,7 @@ impl EpochEnv {
                 recompute: false,
                 drain_ms: 1000,
                 complete: false,
+                share: evoserve_core::updater::WHOLE,
                 target_layouts: vec!["B".to_owned()],
                 bystanders,
             })),
@@ -1632,7 +1633,7 @@ impl Ends {
                     Some(restart.started(launch, 0))
                 }
             }
-            Output::Serve { epoch } => {
+            Output::Route { epoch, .. } => {
                 self.served.push(epoch);
                 None
             }
@@ -1706,6 +1707,7 @@ fn check_unproven_scenarios() {
                 recompute: false,
                 drain_ms: 1000,
                 complete: false,
+                share: evoserve_core::updater::WHOLE,
                 target_layouts: vec!["B".to_owned()],
                 bystanders: Vec::new(),
             })),

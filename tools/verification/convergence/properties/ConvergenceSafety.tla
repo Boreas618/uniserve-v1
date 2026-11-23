@@ -22,6 +22,14 @@
 (* C4, routing: requests are routed only to an epoch an engine of which   *)
 (* started (`RoutedStarted`).                                              *)
 (*                                                                         *)
+(* C5, an update's step options and losses: an epoch update commits with  *)
+(* every new request on its targets and the previous epoch drained         *)
+(* (`CommitWhole`); a target lost on trial is being started again while    *)
+(* the trial goes on, so one that did not start ends it                    *)
+(* (`LostRelaunched`); and every engine of the target epoch that runs is   *)
+(* one of the update's targets, or one whose start the daemon has not yet  *)
+(* taken (`TargetsTracked`).                                               *)
+(*                                                                         *)
 (* C1, revisions, is stated over `Revisions` (`RevisionsSafety.tla`).      *)
 (***************************************************************************)
 EXTENDS Convergence
@@ -75,6 +83,28 @@ SwitchMovesNoBlock == [][route' # route => UNCHANGED pages]_vars
 KeptEpoch == [][\A q \in Requests : req[q].st = "running" /\ req'[q].st = "running" => req'[q].epoch = req[q].epoch]_vars
 \* E4: replicas switch one at a time.
 OneAtATime == [][Cardinality({r \in Replicas : route'[r] # route[r]}) <= 1]_vars
+
+\* C5: an epoch update commits with the share whole and the previous epoch drained. A commit
+\* records its phase while its claims run, so every commit is a state this constrains.
+CommitWhole ==
+    d.active /\ d.u.form = "epoch" /\ d.u.phase = "committed" =>
+        d.u.share = Whole /\ d.u.draining /\ d.u.drained = DOMAIN d.u.nodes
+
+\* C5: on trial, every target that was lost is being started again: one whose start failed has
+\* rolled the trial back.
+LostRelaunched ==
+    d.active /\ d.u.form = "epoch" /\ d.u.phase = "trial" => d.u.tlost \subseteq d.u.trelaunchDue
+
+\* C5: while an epoch update has not ended, every engine of its target epoch that runs is one of
+\* its targets, or one whose spawn or relaunch ended and waits for the daemon to take the end.
+TargetsTracked ==
+    d.active /\ d.u.form = "epoch" /\ ~Ended(d.u.phase) =>
+        \A l \in Launches :
+            Info[l].epoch = d.u.te /\ Alive(l) =>
+                \/ \E j \in DOMAIN d.u.targets : d.u.targets[j].launch = l
+                \/ \E i \in DOMAIN replies :
+                      \/ replies[i].outcome.launch = l
+                      \/ replies[i].effect.k = "spawn" /\ replies[i].effect.launch = l
 
 \* C4: requests are routed only to an epoch an engine of which started: a target that reported
 \* serving, a previous engine serving again, or a replica's engine a recovery started.

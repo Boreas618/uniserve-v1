@@ -22,7 +22,7 @@ mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, cheapest first.
-design="MC_Program MC_Revisions MC_Unproven MC_UnprovenTarget MC_GenerationWake MC_Recovery MC_Shared MC_Generation MC_GenerationUndeliver MC_Epoch MC_Replicas MC_EpochFaults"
+design="MC_Program MC_Revisions MC_Unproven MC_UnprovenTarget MC_Steer MC_GenerationWake MC_Recovery MC_Shared MC_Generation MC_GenerationUndeliver MC_Epoch MC_Replicas MC_EpochFaults"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
@@ -40,6 +40,9 @@ MC_Replicas RoleFlush Holding|Faithful|RoleOnly
 MC_Unproven ReclaimUnproven Holding|Faithful
 MC_Recovery RetainUnproven Holding|Faithful
 MC_Recovery ServeUnstarted RoutedStarted
+MC_Steer CommitPart CommitWhole
+MC_Steer RelaunchFailedServes LostRelaunched
+MC_Steer RelaunchStale TargetsTracked
 MC_Revisions EarlyCurrent CurrentConverged
 MC_Revisions PruneCurrent CurrentConverged
 MC_Revisions UncheckedConverge CurrentCommitted
@@ -67,6 +70,7 @@ MC_Replicas NoCommit NoRoleSwitch NoBystanderAfterCommit
 MC_Program NoCommit NoRollback NoAbandon NoDeclinedCommit
 MC_Recovery NoCommit NoAbandon NoPartialRecovery NoRecoveredRequest NoRetained NoHeldStorage
 MC_Unproven NoCommit NoHeldStorage
+MC_Steer NoCommit NoRollback NoPartTrial NoRelaunchedTarget NoCommitAfterLoss
 MC_UnprovenTarget NoRollback NoRevokedRollback
 MC_Revisions NoCurrent NoAbandoned NoCurrentAfterEnded NoCurrentInFlight
 "

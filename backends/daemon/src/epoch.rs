@@ -57,7 +57,7 @@ impl EpochId {
 /// The epochs a deployment's daemon keeps and the processes it manages on
 /// its node: the state its sampled gauges (`evoserve_epoch_state`) and `process` events
 /// report and a change is routed by.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Epochs {
     records: Mutex<BTreeMap<u64, EpochRecord>>,
     /// The node's process table, which the daemon that supervises the node's processes keeps
@@ -66,6 +66,21 @@ pub struct Epochs {
     /// The epoch requests were last moved to: the request path of this daemon follows it by
     /// moving its hold onto that epoch's engine.
     served: tokio::sync::watch::Sender<u64>,
+    /// The thousandths of the new requests of the replicas an update moves that the served
+    /// epoch takes, the rest staying on the epoch each replica serves
+    /// (`evoserve_core::updater::WHOLE`: every one).
+    share: tokio::sync::watch::Sender<u32>,
+}
+
+impl Default for Epochs {
+    fn default() -> Self {
+        Self {
+            records: Mutex::default(),
+            processes: ProcessTable::default(),
+            served: tokio::sync::watch::Sender::new(0),
+            share: tokio::sync::watch::Sender::new(evoserve_core::updater::WHOLE),
+        }
+    }
 }
 
 /// A node's process table: the daemon's supervision writes it, and the epoch records report it.
@@ -80,9 +95,16 @@ impl Epochs {
         }
     }
 
-    /// States that `epoch` serves requests from now on.
-    pub fn announce_serve(&self, epoch: u64) {
+    /// States that `epoch` takes `share` thousandths of the new requests of the replicas an
+    /// update moves from now on, the rest staying on the epoch each serves.
+    pub fn announce_route(&self, epoch: u64, share: u32) {
+        self.share.send_replace(share);
         self.served.send_replace(epoch);
+    }
+
+    /// The thousandths of the new requests the served epoch takes, as they change.
+    pub fn share(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.share.subscribe()
     }
 
     /// The epoch that was last stated to serve, as it changes.

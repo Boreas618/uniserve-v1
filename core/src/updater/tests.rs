@@ -693,7 +693,7 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
         generation: None,
         build: None,
     }));
-    assert!(others.contains(&Output::Serve { epoch: 2 }));
+    assert!(others.contains(&Output::Route { epoch: 2, share: WHOLE }));
     assert_eq!(publications.len(), 2);
     assert_eq!(u.stage_of(3), Some(Stage::Committed));
     assert_eq!(u.epochs()[&2].status, EpochStatus::Serving);
@@ -764,7 +764,7 @@ fn a_failed_start_is_the_recoverys_failure() {
         generation: None,
         build: None,
     }));
-    assert!(!others.contains(&Output::Serve { epoch: 2 }));
+    assert!(!others.contains(&Output::Route { epoch: 2, share: WHOLE }));
     assert_eq!(
         ended_of(&others).map(|(stage, _, unavailable)| (stage, unavailable)),
         Some((Stage::Abandoned, false))

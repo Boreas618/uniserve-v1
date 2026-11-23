@@ -417,8 +417,8 @@ impl Updater {
                 now,
                 now_ns,
             ),
-            core::Output::Serve { epoch } => {
-                state.processes.serve(epoch);
+            core::Output::Route { epoch, share } => {
+                state.processes.route(epoch, share);
                 return None;
             }
             core::Output::Claim(claim) => effects::send(
@@ -861,6 +861,36 @@ impl Updater {
     /// Stops the engine of launch `launch` of `group`, which the deployment serves with no more
     /// (a replica whose engine stopped answering): the stop is the machine's output, and its end
     /// is the machine's input.
+    /// Changes the step options of the epoch update in flight while it has not ended or turned
+    /// back: what the previous epoch keeps, how migrated requests continue, the drain's deadline,
+    /// and the thousandths of new requests the targets take, which change until the previous
+    /// epoch drains. Any other update is left as it is. The leader's step changes during an update
+    /// are not wired to it yet: the enumeration and the tests drive it.
+    #[cfg(test)]
+    pub(crate) fn steer(
+        &self,
+        keeps: proto::admin::PreviousEpoch,
+        recompute: bool,
+        drain: Duration,
+        share: u32,
+    ) {
+        let mut state = self.lock();
+        let now_ns = self.now_ns();
+        let keeps = update::previous_to_keep(keeps);
+        let driven = self.drive(
+            &mut state,
+            core::Input::Steer {
+                keeps,
+                recompute,
+                drain_ms: u64::try_from(drain.as_millis()).unwrap_or(u64::MAX),
+                share,
+                now_ns,
+            },
+            json!({"k": "steer", "keeps": keeps.name(), "recompute": recompute, "share": share}),
+        );
+        self.publish(&state, driven, now_ns);
+    }
+
     pub(crate) fn stop_engine(&self, group: &str, launch: u64) {
         let mut state = self.lock();
         let now_ns = self.now_ns();

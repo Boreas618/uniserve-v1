@@ -2461,6 +2461,8 @@ impl Phases {
                     relaunch_due: Vec::new(),
                     claimed: false,
                     targets_exited: Vec::new(),
+                    relaunching: Vec::new(),
+                    lost: Vec::new(),
                 }))
             }
         };
@@ -3245,6 +3247,13 @@ impl Phases {
                 let ticket = self.issue();
                 self.emit(Output::Stop(Stop { ticket, group, launch }));
             }
+            Input::Steer {
+                keeps,
+                recompute,
+                drain_ms,
+                share,
+                now_ns,
+            } => self.steer(keeps, recompute, drain_ms, share, now_ns),
             Input::Retain {
                 engines,
                 ended,
@@ -3607,7 +3616,7 @@ impl Phases {
         if let Some(mut u) = self.active.take() {
             let ghost nlen = u.nodes@.len();
             match (u.stage, u.back) {
-                (Stage::Switching, false) => {
+                (Stage::Switching, false) | (Stage::Trial, false) => {
                     if let ActiveForm::Epoch(mut t) = u.form {
                         stop = idx_set_insert(&mut t.drained, index, Ghost(nlen));
                         u.form = ActiveForm::Epoch(t);
@@ -4225,21 +4234,22 @@ impl Phases {
                         now_ns,
                     );
                 } else {
-                    let mut serve_epoch: Option<u64> = None;
+                    // The first target serving takes the plan's share of the new requests.
+                    let mut route: Option<(u64, u32)> = None;
                     if let Some(mut u) = self.active.take() {
                         if let ActiveForm::Epoch(mut t) = u.form {
                             let first = t.serving.is_empty();
                             let ghost tlen = t.targets@.len();
                             let _ = idx_set_insert(&mut t.serving, target, Ghost(tlen));
                             if first {
-                                serve_epoch = Some(t.plan.epoch);
+                                route = Some((t.plan.epoch, t.plan.share));
                             }
                             u.form = ActiveForm::Epoch(t);
                         }
                         self.active = Some(u);
                     }
-                    if let Some(epoch) = serve_epoch {
-                        self.emit(Output::Serve { epoch });
+                    if let Some((epoch, share)) = route {
+                        self.emit(Output::Route { epoch, share });
                     }
                 }
             }
@@ -4316,8 +4326,17 @@ impl Phases {
                 return;
             }
         };
+        let draining = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => t.draining,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+            },
+            None => false,
+        };
+        // On trial the previous epoch drains once a part share became whole.
+        let drains = stage_eq(stage, Stage::Switching) || (stage_eq(stage, Stage::Trial) && draining);
         match (stage, back, report) {
-            (Stage::Switching, back, EngineReport::Drained { epoch }) => {
+            (_, back, EngineReport::Drained { epoch }) if drains => {
                 let mut should_promote = false;
                 if let Some(mut u) = self.active.take() {
                     if u.nodes[node].epoch == epoch {
@@ -4416,7 +4435,8 @@ impl Phases {
             self.active = Some(u);
         }
         if let Some(epoch) = serve_epoch {
-            self.emit(Output::Serve { epoch });
+            // The previous epoch serving again takes every new request of its replicas.
+            self.emit(Output::Route { epoch, share: WHOLE });
         }
     }
 
@@ -4549,7 +4569,10 @@ impl Phases {
             }
             match (stage, back) {
                 (Stage::Preparing, _) => self.abandon(failure, now_ns),
-                (Stage::Switching, false) | (Stage::Trial, _) => {
+                // Lost on trial: it is started again in its place and the trial goes on; the
+                // deployment's controllers read the loss and decide.
+                (Stage::Trial, _) => self.relaunch_target(index, launch),
+                (Stage::Switching, false) => {
                     self.roll_back(failure, Some(index), now_ns);
                 }
                 _ => {}
@@ -4565,7 +4588,8 @@ impl Phases {
                 let ghost nlen = u.nodes@.len();
                 let _ = idx_set_insert(&mut t.previous_exited, index, Ghost(nlen));
                 match (u.stage, u.back) {
-                    (Stage::Switching, false) => {
+                    // An engine that exited serves no request: it counts as drained.
+                    (Stage::Switching, false) | (Stage::Trial, false) => {
                         let _ = idx_set_insert(&mut t.drained, index, Ghost(nlen));
                     }
                     (Stage::Switching, true) => {
@@ -4750,6 +4774,133 @@ impl Phases {
     /// The previous epoch's engine of launch `previous`, which a rollback asked to start again,
     /// serves again at launch `launch`, or did not start again for the reason stated: its replica
     /// is then reported as unserved, and the rollback goes on without it.
+    /// A target engine of an epoch update lost on trial (`Updater.tla` `RelaunchTarget`): it is
+    /// started again at the target epoch in its place, a [`Relaunch`] whose end is an input,
+    /// and the loss is a notice the deployment's controllers read ([`Output::TargetLost`]):
+    /// whether the trial goes on is theirs to decide. A target already being started again is
+    /// left as it is.
+    fn relaunch_target(&mut self, index: usize, launch: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let mut asked: Option<(u64, u64, String, u64)> = None;
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                if index < t.targets.len() && !u64_vec_contains(&t.relaunching, launch) {
+                    t.relaunching.push(launch);
+                    if !u64_vec_contains(&t.lost, launch) {
+                        t.lost.push(launch);
+                    }
+                    asked = Some((u.number, t.plan.epoch, clone_string(&t.targets[index].host), t.targets[index].head));
+                }
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        if let Some((update, epoch, host, head)) = asked {
+            let ticket = self.issue();
+            self.emit(Output::Relaunch(Relaunch {
+                ticket,
+                host,
+                launch,
+                head,
+            }));
+            self.emit(Output::TargetLost { update, launch, epoch });
+        }
+    }
+
+    /// The end of the start of target `index` lost on trial, whose engine was of launch
+    /// `previous` (`Updater.tla` `TargetRelaunched`). One that started serves at its launch in
+    /// its place: on the way back it is stopped with the other targets. One that did not start
+    /// takes the trial back.
+    fn target_relaunched(&mut self, index: usize, previous: u64, started: Result<u64, String>, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Trial
+                || (old(self).active.unwrap().stage == Stage::Switching && old(self).active.unwrap().back),
+        ensures
+            final(self).wf(),
+            spec_updater_relaunched(old(self).spec_view(), final(self).spec_view()),
+    {
+        let mut adopt: Option<(String, String, u32, u64)> = None;
+        let mut unstarted: Option<String> = None;
+        let back = match &self.active {
+            Some(u) => u.back,
+            None => false,
+        };
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                t.relaunching = u64_vec_without(t.relaunching.as_slice(), previous);
+                if index < t.targets.len() {
+                    match started {
+                        Ok(launch) => {
+                            // The target takes the launch it started at, and every engine of its
+                            // world names it as the world's first rank.
+                            let mut replaced: Vec<Node> = Vec::new();
+                            let mut j: usize = 0;
+                            while j < t.targets.len()
+                                invariant
+                                    0 <= j <= t.targets@.len(),
+                                    replaced@.len() == j,
+                                decreases t.targets@.len() - j,
+                            {
+                                let mut node = clone_node(&t.targets[j]);
+                                if j == index {
+                                    node.launch = launch;
+                                }
+                                if node.head == previous {
+                                    node.head = launch;
+                                }
+                                replaced.push(node);
+                                j = j + 1;
+                            }
+                            t.targets = replaced;
+                            t.lost = u64_vec_without(t.lost.as_slice(), previous);
+                            if !u.back {
+                                let ghost tlen = t.targets@.len();
+                                let _ = idx_set_remove(&mut t.target_left, index, Ghost(tlen));
+                            }
+                            adopt = Some((
+                                clone_string(&t.targets[index].host),
+                                clone_string(&u.group),
+                                t.targets[index].rank,
+                                launch,
+                            ));
+                        }
+                        Err(reason) => {
+                            unstarted = Some(fmt_target_unstarted(previous, reason.as_str()));
+                        }
+                    }
+                }
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+        if let Some((host, group, rank, launch)) = adopt {
+            self.emit(Output::Adopt {
+                host,
+                group,
+                rank,
+                launch,
+                epoch: None,
+            });
+        }
+        match unstarted {
+            Some(reason) if !back => {
+                self.roll_back(Failure::new(FailureKind::ProcessExit, reason), None, now_ns);
+            }
+            _ => self.progress(now_ns),
+        }
+        self.finish_if_ended(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
     fn handle_relaunched(&mut self, previous: u64, started: Result<u64, String>, now_ns: u64)
         requires
             old(self).wf(),
@@ -4757,6 +4908,34 @@ impl Phases {
             final(self).wf(),
             spec_updater_relaunched(old(self).spec_view(), final(self).spec_view()),
     {
+        // The start of a target lost on trial, in flight.
+        let target = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) if u64_vec_contains(&t.relaunching, previous)
+                    && (stage_eq(u.stage, Stage::Trial) || (stage_eq(u.stage, Stage::Switching) && u.back)) => {
+                    let mut found: Option<usize> = None;
+                    let mut j: usize = 0;
+                    while j < t.targets.len()
+                        invariant
+                            0 <= j <= t.targets@.len(),
+                        decreases t.targets@.len() - j,
+                    {
+                        if t.targets[j].launch == previous {
+                            found = Some(j);
+                            break;
+                        }
+                        j = j + 1;
+                    }
+                    found
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(index) = target {
+            self.target_relaunched(index, previous, started, now_ns);
+            return;
+        }
         let mut adopt: Option<(usize, String, String, u32, u64)> = None;
         let mut failed = false;
         if let Some(mut u) = self.active.take() {
@@ -4844,6 +5023,54 @@ impl Phases {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
+    /// The step options of the epoch update in flight change (`Updater.tla` `SteerUpdate`) while
+    /// it has not ended or turned back: what the previous epoch keeps, how migrated requests
+    /// continue, the drain's deadline, and the share of new requests its targets take, which
+    /// changes until the previous epoch drains. A share that changes while a target serves is
+    /// routed at once; a whole share drains the previous epoch. Any other update is left as it
+    /// is.
+    fn steer(&mut self, keeps: KeepPrevious, recompute: bool, drain_ms: u64, share: u32, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+            old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
+    {
+        let mut route: Option<(u64, u32)> = None;
+        let mut steered = false;
+        if let Some(mut u) = self.active.take() {
+            if !u.back && !u.stage.ended() {
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    // Once the previous epoch drains, every new request is the targets'.
+                    let share = if t.draining { t.plan.share } else { share };
+                    if share != t.plan.share && t.serving.len() > 0 {
+                        route = Some((t.plan.epoch, share));
+                    }
+                    t.plan.keeps = keeps;
+                    t.plan.recompute = recompute;
+                    t.plan.drain_ms = drain_ms;
+                    t.plan.share = share;
+                    steered = true;
+                    u.form = ActiveForm::Epoch(t);
+                }
+            }
+            self.active = Some(u);
+        }
+        proof {
+            self.lemma_wf_implies_spec_inv();
+            lemma_same_or_settled_refl(self.spec_view());
+        }
+        if let Some((epoch, share)) = route {
+            self.emit(Output::Route { epoch, share });
+        }
+        if steered {
+            self.progress(now_ns);
+            self.finish_if_ended(now_ns);
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
     fn handle_commit(&mut self, now_ns: u64)
         requires
             old(self).wf(),
@@ -4870,7 +5097,7 @@ impl Phases {
             self.active = Some(u);
         }
         if do_commit {
-            self.committed(now_ns);
+            self.commit_trial(now_ns);
             self.finish_if_ended(now_ns);
         }
         proof { self.lemma_wf_implies_spec_inv(); }
@@ -6712,7 +6939,7 @@ impl Phases {
             self.finish_if_ended(now_ns);
             return;
         }
-        self.emit(Output::Serve { epoch });
+        self.emit(Output::Route { epoch, share: WHOLE });
         proof { self.lemma_wf_implies_spec_inv(); }
         let ghost committed_view = self.spec_view();
         // Every host publishes the epoch at once: the publications are independent. The
@@ -6916,6 +7143,18 @@ impl Phases {
             (Stage::Preparing, _) if is_prepared => self.switch(now_ns),
             (Stage::Switching, false) => self.progress_switch(now_ns),
             (Stage::Switching, true) => self.progress_rollback(now_ns),
+            (Stage::Trial, false) => {
+                let is_epoch = match &self.active {
+                    Some(u) => match &u.form {
+                        ActiveForm::Epoch(_) => true,
+                        ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+                    },
+                    None => false,
+                };
+                if is_epoch {
+                    self.progress_trial(now_ns);
+                }
+            }
             _ => {}
         }
         proof { self.lemma_wf_implies_spec_inv(); }
@@ -7048,7 +7287,10 @@ impl Phases {
         if let Some(mut u) = self.active.take() {
             match u.form {
                 ActiveForm::Epoch(mut t) => {
-                    if !t.draining && t.serving.len() == t.targets.len() {
+                    // With a part share the previous epoch serves on beside the targets: it
+                    // drains once the share is whole (`progress_trial`).
+                    let part = t.plan.share != WHOLE;
+                    if !t.draining && t.serving.len() == t.targets.len() && !part {
                         t.draining = true;
                         let mut index: usize = 0;
                         while index < u.nodes.len()
@@ -7071,7 +7313,11 @@ impl Phases {
                             index = index + 1;
                         }
                     }
-                    done = t.draining && t.drained.len() == u.nodes.len();
+                    done = if part {
+                        t.serving.len() == t.targets.len()
+                    } else {
+                        t.draining && t.drained.len() == u.nodes.len()
+                    };
                     u.form = ActiveForm::Epoch(t);
                 }
                 ActiveForm::Generation | ActiveForm::Recovery(_) => {
@@ -7147,7 +7393,11 @@ impl Phases {
                 }
                 ActiveForm::Epoch(mut t) => {
                     target_trial_record = Some((t.plan.epoch, t.generation, clone_opt_string(&t.build)));
-                    if u.rollback_asked.is_none() && !keep_previous_eq(t.plan.keeps, KeepPrevious::Parked) {
+                    // The previous epoch is stopped for the trial unless it stays parked or
+                    // serves a part of the new requests.
+                    if u.rollback_asked.is_none() && !keep_previous_eq(t.plan.keeps, KeepPrevious::Parked)
+                        && t.plan.share == WHOLE
+                    {
                         t.previous_stopped = true;
                         let mut ni: usize = 0;
                         while ni < u.nodes.len()
@@ -7255,9 +7505,208 @@ impl Phases {
             spi = spi + 1;
         }
         if commit_asked {
-            self.committed(now_ns);
+            self.commit_trial(now_ns);
         }
         proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The commit of an update on trial (`Updater.tla` `CommitTrial`). An epoch update commits
+    /// with every new request on its targets: a part share becomes whole and the previous epoch
+    /// drains first, and a lost target being started again ends first; until then the commit
+    /// stays asked and [`Self::progress_trial`] makes it.
+    fn commit_trial(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Trial,
+            !old(self).active.unwrap().back,
+        ensures
+            final(self).wf(),
+            Self::trial_moved(old(self), final(self)),
+    {
+        let is_epoch = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(_) => true,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+            },
+            None => false,
+        };
+        if !is_epoch {
+            self.committed(now_ns);
+            return;
+        }
+        let mut route: Option<u64> = None;
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                if t.plan.share != WHOLE {
+                    t.plan.share = WHOLE;
+                    route = Some(t.plan.epoch);
+                }
+                u.commit_asked = true;
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        if let Some(epoch) = route {
+            self.emit(Output::Route { epoch, share: WHOLE });
+        }
+        self.progress_trial(now_ns);
+    }
+
+    /// What a step of an update on trial (`pre`) may leave (`post`): the same update on trial,
+    /// or committed, active while its claims run or ended.
+    closed spec fn trial_moved(pre: &Self, post: &Self) -> bool {
+        match &pre.active {
+            Some(u) => {
+                ||| (post.active.is_some()
+                    && post.active.unwrap().number == u.number
+                    && match (&u.form, &post.active.unwrap().form) {
+                        (ActiveForm::Generation, ActiveForm::Generation) => true,
+                        (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    }
+                    && (post.active.unwrap().stage == Stage::Committed
+                        || (post.active.unwrap().stage == Stage::Trial
+                            && match &u.form { ActiveForm::Epoch(_) => true, _ => false }))
+                    && !post.active.unwrap().back
+                    && post.ended@ == pre.ended@)
+                ||| (post.active.is_none()
+                    && !post.trial_observing
+                    && post.continuation.is_none()
+                    && post.ended@ == spec_ended_append(pre.ended@, (u.number, Stage::Committed)))
+            }
+            None => true,
+        }
+    }
+
+    /// The trial of an epoch update moves on (`Updater.tla` `ProgressTrial`): the previous epoch
+    /// drains once the share is whole, is stopped once drained unless it stays parked, and a
+    /// commit asked meanwhile is made once it drained and no lost target is being started again.
+    fn progress_trial(&mut self, now_ns: u64)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Trial,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Epoch(_) => true, _ => false },
+        ensures
+            final(self).wf(),
+            Self::trial_moved(old(self), final(self)),
+    {
+        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut stop_previous: Vec<(String, u64)> = Vec::new();
+        let mut commit = false;
+        if let Some(mut u) = self.active.take() {
+            if let ActiveForm::Epoch(mut t) = u.form {
+                if !t.draining && t.plan.share == WHOLE {
+                    t.draining = true;
+                    let mut index: usize = 0;
+                    while index < u.nodes.len()
+                        invariant
+                            0 <= index <= u.nodes@.len(),
+                        decreases u.nodes@.len() - index,
+                    {
+                        if !idx_set_contains(&t.drained, index) {
+                            let node = &u.nodes[index];
+                            let shrink = drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice());
+                            drain_cmds.push((
+                                clone_string(&node.host),
+                                node.launch,
+                                node.epoch,
+                                t.plan.drain_ms,
+                                shrink,
+                                t.plan.complete,
+                            ));
+                        }
+                        index = index + 1;
+                    }
+                }
+                let drained = t.draining && t.drained.len() == u.nodes.len();
+                if drained && !t.previous_stopped && !keep_previous_eq(t.plan.keeps, KeepPrevious::Parked) {
+                    t.previous_stopped = true;
+                    let mut ni: usize = 0;
+                    while ni < u.nodes.len()
+                        invariant
+                            0 <= ni <= u.nodes@.len(),
+                        decreases u.nodes@.len() - ni,
+                    {
+                        stop_previous.push((clone_string(&u.group), u.nodes[ni].launch));
+                        ni = ni + 1;
+                    }
+                }
+                commit = drained && u.commit_asked && t.relaunching.len() == 0;
+                if commit {
+                    u.commit_asked = false;
+                }
+                u.form = ActiveForm::Epoch(t);
+            }
+            self.active = Some(u);
+        }
+        let mut di: usize = 0;
+        while di < drain_cmds.len()
+            invariant
+                0 <= di <= drain_cmds@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Trial,
+                !self.active.unwrap().back,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases drain_cmds@.len() - di,
+        {
+            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_cmds[di];
+            self.emit(Output::Command(Command {
+                host: clone_string(host),
+                launch,
+                command: EngineCommand::Drain {
+                    epoch,
+                    deadline_ms,
+                    shrink,
+                    complete,
+                },
+            }));
+            di = di + 1;
+        }
+        let mut spi: usize = 0;
+        while spi < stop_previous.len()
+            invariant
+                0 <= spi <= stop_previous@.len(),
+                self.wf(),
+                self.continuation.is_none(),
+                self.active.is_some(),
+                self.active.unwrap().number == old(self).active.unwrap().number,
+                self.active.unwrap().stage == Stage::Trial,
+                !self.active.unwrap().back,
+                match (&old(self).active.unwrap().form, &self.active.unwrap().form) {
+                    (ActiveForm::Generation, ActiveForm::Generation) => true,
+                    (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r2.epoch == r1.epoch,
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                },
+                self.ended@ == old(self).ended@,
+            decreases stop_previous@.len() - spi,
+        {
+            let ticket = self.issue();
+            self.emit(Output::Stop(Stop {
+                ticket,
+                group: clone_string(&stop_previous[spi].0),
+                launch: stop_previous[spi].1,
+            }));
+            spi = spi + 1;
+        }
+        if commit {
+            self.committed(now_ns);
+        }
     }
 
     fn committed(&mut self, now_ns: u64)
@@ -7640,7 +8089,8 @@ impl Phases {
                         index = index + 1;
                     }
                 }
-                all_left = t.target_left.len() == t.targets.len();
+                // A target being started again ends first: its engine is stopped with the rest.
+                all_left = t.target_left.len() == t.targets.len() && t.relaunching.len() == 0;
                 u.form = ActiveForm::Epoch(t);
             }
             self.active = Some(u);
@@ -7792,6 +8242,7 @@ pub open spec fn spec_updater_step_unless_recovering(pre: SpecUpdater, post: Spe
         Input::BeginTrial => spec_updater_begin_trial(pre, post),
         Input::ThresholdFailed { update, .. } => spec_updater_threshold(pre, post, update),
         Input::Tick { .. } => spec_updater_tick(pre, post),
+        Input::Steer { .. } => spec_updater_steer(pre, post),
         Input::PromoteStandby { .. } | Input::StopEngine { .. } | Input::Retain { .. } => post == pre,
     }
 }
@@ -8054,6 +8505,9 @@ pub proof fn lemma_take_refines_spec_next(
         }
         Input::Tick { .. } => {
             assert(spec_tick(s, post_s));
+        }
+        Input::Steer { .. } => {
+            assert(spec_steer(s, post_s));
         }
         Input::PromoteStandby { .. } | Input::StopEngine { .. } | Input::Retain { .. } => {
             assert(post_s == s);
