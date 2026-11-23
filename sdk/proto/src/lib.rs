@@ -275,6 +275,17 @@ pub const SPAN_PAGE_BYTES: usize = MESSAGE_BYTES / 2;
 /// alone, so a cursor always moves on.
 pub const FETCH_MAX_BYTES: usize = MESSAGE_BYTES / 2;
 
+// NAME-PENDING: `FETCH_MAX_ROWS`.
+/// The rows one response to a fetch of a cursor carries at most (`FetchResponse::rows`), as SQL's
+/// `FETCH FORWARD n` and JDBC's fetch size bound a cursor's batch by rows. The handler that reads
+/// a cursor gets its whole budget back with each batch (`registry::rearm_budget`), so what it may
+/// do with one batch is bounded per row: at the 20 billion instructions of a model module's call
+/// (`registry::Budget::MODEL`), a batch of this many rows leaves each row about 600,000, eight
+/// times what a `GROUP BY name, labels` over the per-expert counter's rows takes (about 70,000 a
+/// row).
+/// [`FETCH_MAX_BYTES`] alone would let a batch of narrow rows hold several times as many.
+pub const FETCH_MAX_ROWS: usize = 32_768;
+
 impl std::fmt::Display for process::Refusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use process::refusal::Reason;

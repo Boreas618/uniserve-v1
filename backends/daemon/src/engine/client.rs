@@ -1688,7 +1688,7 @@ async fn fetch_session(
         let (rows, error) = match declared {
             Ok(mut cursor) => {
                 let (cursor, rows) = tokio::task::spawn_blocking(move || {
-                    let rows = cursor.fetch(proto::FETCH_MAX_BYTES);
+                    let rows = cursor.fetch(proto::FETCH_MAX_BYTES, proto::FETCH_MAX_ROWS);
                     (cursor, rows)
                 })
                 .await
