@@ -165,6 +165,9 @@ from = "tools/verification/device-storage/proof/StorageStep5.tla"
 to = "tools/verification/device-storage/proof/StorageStepAlloc.tla"
 
 # Everywhere: every authoritative record of resources is a permission map.
+# Excluded are the cost accounts (the engine's account of the verified core's
+# operations, a pool's polling account, and the cost case reading their
+# counters), where `ledger` is a book of costs, not the permission map.
 # source: 它就是 Atmosphere（SOSP '23）那张扁平 permission map：从资源到权限的权威映射，Verus 规格也按它的布局写；论文里称这个组件为
 # reference monitor（Anderson 1972），代码里的类型叫它持有的那张表。
 [[vocab]]
@@ -172,6 +175,13 @@ id = "v-ledger"
 area = "vocabulary"
 prose = true
 paths = ["**"]
+exclude = [
+    "backends/engine/src/scheduler/cost.rs",
+    "backends/engine/src/scheduler/core_driver.rs",
+    "backends/engine/src/scheduler/stats.rs",
+    "backends/storage-server/src/server/sessions/polling.rs",
+    "tools/cases/cost/**",
+]
 words = { ledger = "permission map", ledgers = "permission maps" }
 
 # In the PermissionMap, the handle tables that refine it and their consumers. `lender` becomes
@@ -1579,7 +1589,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # source: 把决定交给 BPF 策略、由核心校验并执行，正是 sched_ext ops.dispatch 的分工，schedule 与 pick_next 不含“外部策略”含义。
 [[rename]]
@@ -1591,7 +1601,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # source: 只校验、不改变状态并返回首个错误，正是 Kubernetes server-side dry run，ENABLED 是谓词而非检查调用。
 [[rename]]
@@ -1603,7 +1613,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # One entry for `ClaimClient::admit_peers` and `Client::admit_peers`, both decided `set_cookie`.
 # source: Erlang 分布式中 set_cookie 设置其他节点必须证明持有的共享秘密，与本调用一致；TLS PSK 与 CHAP secret 多指点对点预置而非部署级。
@@ -2940,6 +2950,32 @@ owners = ["Input", "Output", "CtxInput", "CtxOutput"]
 def = ["core/src/contexts/types.rs"]
 paths = ["core/src/contexts/**", "backends/engine/**", "tools/verification/context-layer/**", "core/tests/**"]
 
+# The serving machine (core/src/serving/) composes the context machine and
+# names its inputs `CtxInput::Short` and `CtxInput::Learned`; its own
+# `Input::Learned` and `serving::Learned` are the serving machine's items, which
+# these decisions do not name, so only the `CtxInput`/`CtxOutput` paths rename.
+# source: as a-contexts-input-short (seL4_NotEnoughMemory).
+[[rename]]
+id = "a-contexts-input-short@serving"
+area = "contexts"
+from = "Short"
+to = "NotEnoughMemory"
+when = "qualified"
+owners = ["CtxInput"]
+def = ["core/src/contexts/types.rs"]
+paths = ["core/src/serving/**"]
+
+# source: as a-contexts-input-learned (vLLM KV event BlockStored).
+[[rename]]
+id = "a-contexts-input-learned@serving"
+area = "contexts"
+from = "Learned"
+to = "BlockStored"
+when = "qualified"
+owners = ["CtxInput", "CtxOutput"]
+def = ["core/src/contexts/types.rs"]
+paths = ["core/src/serving/**"]
+
 # Output::Learned → BlockStored: the entry of a-contexts-input-learned renames it.
 [[alias]]
 id = "a-contexts-output-learned"
@@ -3866,7 +3902,10 @@ by = "claude"
 when = "call"
 paths = ["sdk/evoserve/**"]
 
-# On the admin paging branch; absent from main.
+# The engine interface's message (sdk/proto/src/request.proto) and every Rust
+# use of it; prost names the `FromEngine.kind` variant after the field, so the
+# field becomes `chunk` with it. The field number stays, so the wire encoding
+# is unchanged.
 # source: 响应按片发送正是 HTTP/1.1 分块传输的 chunk（RFC 9112 §7.1）；part 不是领域术语。
 [[rename]]
 id = "b2-admin-response-part"
@@ -3874,7 +3913,16 @@ area = "sdk"
 from = "ResponsePart"
 to = "Chunk"
 by = "claude"
-paths = ["**/*.rs"]
+paths = ["**/*.rs", "sdk/proto/src/request.proto"]
+
+# source: as b2-admin-response-part.
+[[rename]]
+id = "b2-admin-response-part-field"
+area = "sdk"
+from = "response_part"
+to = "chunk"
+by = "claude"
+paths = ["sdk/proto/src/request.proto"]
 
 # source: 请求块表的一项映射到私有页、共享块或空，正是 Linux 页表项 pte_t（MAP_PRIVATE/MAP_SHARED 之分）；PagedAttention 的
 # block table entry 是三词复合。
@@ -4441,3 +4489,37 @@ replace = "A `mechanism` is exempt from the rules; `tools`\nand `testonly` crate
 # Paths into Verus's standard library name its modules, not ours.
 [[keep]]
 pattern = "\\bvstd::[A-Za-z_:]+"
+
+# The engine's cost account (backends/engine/src/scheduler/cost.rs): its
+# routing account `Routes` and the process-wide static `ROUTES`. Other items
+# named `Routes` (an expert routing in packages/layers) and `ROUTES` (a kernel
+# source in packages/kernels) lie outside these paths.
+# source: 引擎进程的路由开销记账，即 BSD/Linux 进程记账（acct(2)、acct(5) 的 accounting record）；Routes 是普通英语复数，读作路由表。
+[[rename]]
+id = "b2-engine-route-account"
+area = "engine"
+from = "Routes"
+to = "RouteAccount"
+by = "claude"
+paths = ["backends/engine/src/scheduler/cost.rs"]
+
+# source: as b2-engine-route-account.
+[[rename]]
+id = "b2-engine-route-account-static"
+area = "engine"
+from = "ROUTES"
+to = "ROUTE_ACCOUNT"
+by = "claude"
+paths = ["backends/engine/src/scheduler/cost.rs", "backends/engine/src/scheduler/stats.rs", "backends/engine/src/process/router.rs"]
+
+# source: 取走并清零模块消耗的燃料，正是 wasmtime 的 fuel（Store::get_fuel/set_fuel）计量，保留。
+[[kept]]
+id = "b2-registry-take-fuel"
+name = "take_fuel"
+by = "claude"
+
+# source: 从 Prometheus 文本暴露格式（exposition format）读计数器总量，保留。
+[[kept]]
+id = "b2-eval-exposition-totals"
+name = "exposition_totals"
+by = "claude"

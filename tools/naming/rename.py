@@ -4,6 +4,19 @@ Usage:
     rename.py [--root DIR] [--mapping FILE] [--area AREA ...] [--check]
               [--format] [--no-git] [--report FILE]
 
+Renaming a tree, from its root with a clean working tree:
+
+    PATH=$HOME/.cargo/bin:$PATH python3 tools/naming/rename.py --format
+    cargo check --workspace --all-targets
+    python3 tools/naming/rename.py --check --format   # 0 files: idempotent
+
+The run is deterministic: the same tree and mapping give the same result,
+and a second run changes nothing. A build error after the run names a use of
+a renamed item outside its entry's `paths` (code that moved or appeared since
+the entry was written): widen that entry's `paths` and run it again on the
+tree before the rename. `specs/ownership.md`, which Git ignores, is renamed
+when it is present.
+
 The mapping (`tools/naming/names.toml` by default) holds the decisions as
 entries, all applied in one deterministic pass over every tracked text file of
 the tree and the untracked files named in `settings.extra`:
