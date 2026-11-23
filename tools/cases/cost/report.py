@@ -527,6 +527,13 @@ BOUNDARY_NOTE = (
     "pool's ledger runs on the Storage Server's thread, beside the step."
 )
 
+SLICE_KEYS = ("output_tok_s", "ttft_p50_ms", "tpot_p50_ms")
+
+SLICE_NOTE = (
+    "Each system's slice ran once, before the formal runs, to probe the "
+    "setup; it enters no other table."
+)
+
 DERIVED_NOTE = (
     "Derived, not run: the step time without the checks, `T − checks`, and "
     "the output throughput it would give if every check lay on the step's "
@@ -562,6 +569,21 @@ def summary_md(results: dict) -> str:
     header += ["TTFT p50 ms", "TTFT p99 ms", "TPOT p50 ms", "TPOT p99 ms"]
     header += ["ITL p50 ms", "ITL p99 ms"]
     lines += ["", "## Throughput and latency", ""] + table(header, rows)
+
+    rows = []
+    for system, record in results["slices"].items():
+        m = record.get("metrics") or {}
+        costs = record.get("costs") or {}
+        share = costs.get("checks_share_of_step")
+        rows.append(
+            [system, "valid" if record["valid"] else record.get("why", "")]
+            + [f"{m[key]:.1f}" if m.get(key) else "—" for key in SLICE_KEYS]
+            + [f"{share * 100:.2f} %" if share is not None else "—"]
+        )
+    header = ["System", "validity", "output tok/s", "TTFT p50 ms"]
+    header += ["TPOT p50 ms", "checks share"]
+    lines += ["", "## Slices (64 requests at c = 64; setup probes)", ""]
+    lines += [SLICE_NOTE, ""] + table(header, rows)
 
     evo = results["systems"].get("evoserve", {})
     rows = []
