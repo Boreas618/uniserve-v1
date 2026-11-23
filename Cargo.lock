@@ -1451,6 +1451,7 @@ dependencies = [
  "service",
  "sha2",
  "storage",
+ "storage-server",
  "strum 0.27.2",
  "tempfile",
  "tensor",
