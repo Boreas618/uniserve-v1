@@ -179,9 +179,12 @@ pub mod u07 {}
 /// ```
 ///
 /// The defect's own act compiles: the [`Relaunch`] the updater handed the daemon is reported as
-/// started at a launch number the daemon states, and the daemon can state the previous one. That
-/// the number is the launch the node actually started rests on the daemon's supervision, a
-/// backend reporting the result of an output (`defects.toml`).
+/// started at a launch number the daemon states. Stated at the previous one, the launch it
+/// replaces, it is no start and ends the relaunch as failed, so the replica serves nothing (the
+/// daemon's test `a_relaunch_stated_at_the_launch_it_replaces_is_no_start`). That any other
+/// number is the launch the node actually started rests on the daemon's supervision, which
+/// allocates launch numbers to every start, the updater's and its own replacements' alike
+/// (`defects.toml`).
 ///
 /// ```
 /// use evoserve_core::updater::{Input, Relaunch};
@@ -254,9 +257,24 @@ pub mod u14 {}
 /// }
 /// ```
 ///
-/// The defect's own act compiles: Rust's types are affine, so a [`Stop`] dropped without its
-/// result compiles, and so does one answered as exited although the node never reaped the
-/// process. Reporting each result as it was rests on the backend (`defects.toml`).
+/// Every effect is `#[must_use]`: an effect the backend is handed and leaves unused is a
+/// diagnostic, an error under the workspace's lints:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use evoserve_core::updater::Stop;
+///
+/// fn dropped(handed: impl FnOnce() -> Stop) {
+///     handed();
+/// }
+/// ```
+///
+/// The defect's own act still compiles: Rust's types are affine, so a [`Stop`] moved into a
+/// binding and dropped without its result compiles, and so does one answered as exited although
+/// the node never reaped the process. A drop guard would make every daemon's end with an effect in
+/// flight (its exit, or its exec handing the deployment over) a fault, and the proof of a reaping
+/// is the node's reply, a value of another process that no type of the core can certify; reporting
+/// each result as it was rests on the backend (`defects.toml`).
 ///
 /// ```
 /// use evoserve_core::updater::{Input, Stop};

@@ -1289,6 +1289,37 @@ fn a_previous_epoch_that_does_not_start_again_is_reported_unserved() {
     assert_ne!(*deployment.epochs.served().borrow(), SERVING);
 }
 
+/// A relaunch stated started at the launch it replaces is no start: the replica serves nothing,
+/// and the previous epoch is not stated to serve again.
+#[test]
+fn a_relaunch_stated_at_the_launch_it_replaces_is_no_start() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
+    deployment.apply(update);
+    deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
+    deployment.run();
+    deployment
+        .updater
+        .rollback(decision("worse"))
+        .expect("an update is on trial");
+    deployment.run();
+
+    for relaunch in deployment.updater.relaunches() {
+        deployment
+            .updater
+            .done(|now_ns| relaunch.started(PREVIOUS, now_ns));
+    }
+    deployment.run();
+
+    let status = deployment.status();
+    assert_eq!(status["phase"], "rolled_back");
+    let unserved = status["unserved"]
+        .as_array()
+        .expect("the status names the replicas left unserved");
+    assert_eq!(unserved.len(), 1, "{unserved:?}");
+    assert_ne!(*deployment.epochs.served().borrow(), SERVING);
+}
+
 /// A commit whose stop of the previous epoch's engine is not proven, here because its node does
 /// not end it in time, reclaims none of that epoch's storage: the commit's claim retires nothing,
 /// and the status says the storage stays held.

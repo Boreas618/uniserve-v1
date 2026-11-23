@@ -213,8 +213,8 @@ act = "The daemon reports a relaunch under the previous instance's number when t
 baseline = "silent"
 baseline_evidence = "`launched.get(index).unwrap_or(*previous)` reported the old instance as restarted when nothing launched (backends/daemon/src/leader/updates.rs:1508-1509)."
 now = "trusted-base"
-trusted = "The daemon's supervision reports a relaunch's start with the launch number the node's reply named: `Relaunch::started(launch, now_ns)` takes the number as the backend states it, and the updater adopts it (core/src/updater/types.rs:2809; core/src/updater/transitions.rs:4753)"
-now_evidence = "4101aac98: every end of an effect is made by consuming the effect, so a report the updater did not ask for does not compile (E0451) and a start that failed is reported by `Relaunch::failed`. The defect's own act, reporting the previous launch number as the started one, compiles (doctest u13)."
+trusted = "The daemon's supervision reports a relaunch's start with the launch number the node's reply named: `Relaunch::started(launch, now_ns)` takes the number as the backend states it, and the updater adopts it unless it is the launch the relaunch replaces, which ends it as failed (core/src/updater/types.rs `Relaunch::started`). Launch numbers are allocated by the daemon's engine control to every start, the updater's and the leader's own replacements' alike, so no number the core could mint binds the start"
+now_evidence = "4101aac98: every end of an effect is made by consuming the effect, so a report the updater did not ask for does not compile (E0451) and a start that failed is reported by `Relaunch::failed`. The defect's own act, reporting the previous launch number as the started one, compiles (doctest u13) and ends the relaunch as failed: the replica is reported unserved and the previous epoch is not stated to serve (daemon test `a_relaunch_stated_at_the_launch_it_replaces_is_no_start`)."
 tests = ["doc:audit::u13"]
 
 [[defect]]
@@ -242,7 +242,7 @@ baseline = "silent"
 baseline_evidence = "Commands to an unknown instance were dropped and send failures only logged (backends/daemon/src/supervision/processes.rs:509-520); a failed `Stop` was logged and the node always answered stopped (:486-507, supervision/service.rs:158-161)."
 now = "trusted-base"
 trusted = "The daemon's effect backend reports each effect's end by consuming it, every reply under a bound after which the end is unknown (backends/daemon/src/updates/mod.rs), the named assumption that a backend reports each result as it was"
-now_evidence = "4101aac98: a result is made only by consuming its effect, so a forged result (E0451) or one reported twice (E0382) does not compile (doctest u15), and a stop proves its end only by the node's reply naming the reaped launch, an unproven stop keeping the storage held. Dropping an effect, or answering a stop as exited, still compiles (Rust is affine): doctest u15."
+now_evidence = "4101aac98: a result is made only by consuming its effect, so a forged result (E0451) or one reported twice (E0382) does not compile (doctest u15), and a stop proves its end only by the node's reply naming the reaped launch, an unproven stop keeping the storage held. Every effect is `#[must_use]`, so an effect handed and left unused is a lint error (doctest u15). Dropping an effect moved into a binding, or answering a stop as exited, still compiles (Rust is affine; a drop guard would fault every daemon end or exec with an effect in flight, and a reaping's proof is another process's reply no core type certifies): doctest u15."
 tests = ["doc:audit::u15"]
 
 [[defect]]
