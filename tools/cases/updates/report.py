@@ -142,8 +142,12 @@ def first_outputs(
 
 def client_gap(arrivals: list[int], low: int, high: int) -> int | None:
     """The longest interval between consecutive token arrivals that
-    intersects `[low, high]`; `None` when no arrival lies on each side.
+    intersects `[low, high]`; `None` when no arrival lies on each side, or
+    when the window ends before it begins (a window whose end a record
+    states coarser than its start), which measures nothing.
     """  # noqa: D205
+    if high < low:
+        return None
     first = bisect.bisect_right(arrivals, low) - 1
     last = bisect.bisect_left(arrivals, high)
     if first < 0 or last >= len(arrivals):
