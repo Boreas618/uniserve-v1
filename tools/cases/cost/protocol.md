@@ -122,3 +122,24 @@ A run is valid only if all hold:
 | Ledger scope | The ledger is the verified core's machines on the serving path: the scheduler's `Scheduler` and `Requests` (synchronous on the scheduler's thread) and the Storage Server's `BufferPool` (on its own thread, asynchronous to the step). The engine's native KV bookkeeping (`scheduler/kv/`) and the WebAssembly runtime's per-call handle table are not counted as ledger operations: the first is the native ledger the design removes, the second is inside the boundary's call times. |
 | Warm-up | 8 concurrent requests of the first row before each point's window. |
 | Time base of the cost counters | The scheduler reports once a second and the scrape runs once a second, so a counter's increase between the two scrapes nearest the window's edges covers the window to within about a second at each edge. The step count `S` comes from the same scrapes, so per-step ratios are unaffected; the step period and the shares use the time between the two scrapes, over which the counted steps ran. The scrape reads the daemon's exposition and adds no work to the scheduler or the device. |
+
+## 11. Amendments
+
+Each amendment below is fixed before the runs it governs; none changes the workload, the fixed parameters of section 3, the order and repetitions of section 4, the metrics of section 5 or the validity checks of section 8. The vLLM and SGLang runs `r1` were measured before them and stay valid: neither amendment touches what those runs measure.
+
+### 11.1 The measured EvoServe commit and its decision boundary
+
+Every EvoServe run of this protocol from `r1` on (the first EvoServe `r1` was interrupted, section 4 item 5) measures one commit of the tree whose scheduler lends its schedule decisions as branded candidates and picks (`evoserve::decision`, each `reject`, `pick` and `preempt` called through the interface's stub under a share of the schedule's mount point) and asks the core's scheduler for each call of a step (`Scheduler::judge`) before the step's decision (`Scheduler::decide`). The counters of section 6 keep their names and are read the same way, with these meanings at that commit:
+
+| Counter label | Meaning at the measured commit |
+| --- | --- |
+| `operation="check"` | The core's judgement of one call of a step against the candidates it lends (a pure evaluation: it feeds no input); `operation="launch"` holds the step's decision, counted as one input of the core's scheduler |
+| `call="reject"`, `call="pick"`, `call="preempt"` | The decision with its lend, the call, and the read-back of its picks; a position of no candidate or named twice is refused inside the call, so its check is inside these times |
+| `call="answers"` | The check of `pick`'s answer against what no type states (a running request on the group that holds it, no request beyond its `pending()`, the step within its budget); `reject` and `preempt` have no check of their own |
+| `call="route"` (new) | The engine process's routing decision of one request (`Schedule::pick` lent the request and the serving slots, once for the replica that computes its prompt and once for the one that generates), counted by the process and reported with the first scheduler's statistics after it; a decision of the plugin mechanism, not a check |
+
+Section 7's checks stay the ledger's operations (`L`) and `call="answers"` (`A`); `route`, like `next`, `reject` and `pick`, is the plugin mechanism and stays in the derived step. "EvoServe with checks disabled" stays derived: the measured commit has no configuration that serves without the core's checks, and a switch that removed them would be a build that serves differently from the system measured, not a configuration of it.
+
+### 11.2 The harness reads the deployment's counter totals from its exposition
+
+Section 6 says the harness's reads of every counter's total before and after a window come back empty. At the measured commit the harness reads them from the deployment's Prometheus exposition at `/metrics` (`tools/eval/src/runtime/telemetry.rs`): summed with SQL over the store's `stats` table (`/admin/query`), the same totals made the deployment's query package read every retained bucket of every series, which on this model (10,240 routed-token series, one per layer and expert) exceeded the package's budget within about a minute of load. The first EvoServe `r1` stalled after its `c1` point on that reading, which the build of that run left unanswered, and a reuse sweep of two small points on the measured commit failed its second point's reading (`artifacts/ownership/e2/diagnosis/`). `server_metrics.json` of each point therefore holds the window's counter deltas from the exposition, which leaves out the routed-token series; the cost figures of sections 6 and 7 still come from `metrics.jsonl`, the 1 Hz scrape of the same exposition.
