@@ -21,10 +21,21 @@ if [[ ! -x "$python" ]]; then
   python="python3"
 fi
 
-# Every target of the crate, doctests included; a failure is recorded, not fatal, so the report
-# still states which tests failed.
+# Every target of the crate; a failure is recorded, not fatal, so the report still states which
+# tests failed.
+#
+# The doctests run apart, with `RUSTC_BOOTSTRAP=1`: rustdoc checks a `compile_fail,E....`
+# doctest's error code only when the toolchain admits unstable features, and on a stable
+# toolchain passes any doctest that fails to compile for whatever reason. The code under test
+# uses no unstable feature, so the variable changes what rustdoc checks, not what compiles.
 status=0
-cargo test -p ownership-defects --no-fail-fast >"$log" 2>&1 || status=$?
+cargo test -p ownership-defects --no-fail-fast --lib --tests >"$log" 2>&1 || status=$?
+doc_status=0
+RUSTC_BOOTSTRAP=1 cargo test -p ownership-defects --no-fail-fast --doc >>"$log" 2>&1 \
+  || doc_status=$?
+if [[ $status -eq 0 ]]; then
+  status=$doc_status
+fi
 
 commit="$(git rev-parse --short=12 HEAD)"
 if [[ -n "$(git status --porcelain -- tests/ownership core)" ]]; then
