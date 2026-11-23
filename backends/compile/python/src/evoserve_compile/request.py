@@ -20,7 +20,8 @@ workspace holds, which is what the cache's key digests.
   so a source states requirements rather than hardware facts;
 - the output directory, the number of compiler processes the compilation may
   run (the compile jobs' limit), the cache of pinned third-party sources
-  (:mod:`evoserve_compile.fetch`), and the toolchain description the cache read
+  (:mod:`evoserve_compile.fetch`) with the file its misses are recorded in,
+  and the toolchain description the cache read
   (:class:`evoserve_compile.toolchain.Toolchain`).
 """
 
@@ -121,8 +122,12 @@ class Request:
     target: Target
     #: How many compiler processes the compilation may run at once.
     jobs: int
-    #: The cache of pinned third-party sources.
+    #: The cache of pinned third-party sources, which the compilation only
+    #: reads (:func:`evoserve_compile.fetch.read_only`).
     cache: pathlib.Path
+    #: The file the compilation records each pinned file the cache lacks in,
+    #: which the compile cache provisions before it runs the compilation again.
+    misses: pathlib.Path
     toolchain: Toolchain
 
     @classmethod
@@ -135,6 +140,7 @@ class Request:
                 "package": pathlib.Path(data["package"]),
                 "output": pathlib.Path(data["output"]),
                 "cache": pathlib.Path(data["cache"]),
+                "misses": pathlib.Path(data["misses"]),
                 "target": Target.from_json(data["target"]),
                 "toolchain": Toolchain.from_json(data["toolchain"]),
             }

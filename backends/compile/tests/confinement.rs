@@ -29,6 +29,31 @@ use sha2::Digest as _;
 /// so a CUDA source's job runs.
 const TOOLCHAIN: &str = r#"{"interpreter":"/stand-in/python","driver":"stand-in","kernels":{"missing":"none"},"distributions":{},"triton":{"missing":"none"},"cute_dsl":{"missing":"none"},"cuda":{"available":{"version":"13.0.0","root":"/none","nvcc":"/none/nvcc","include":"/none/include","lib":"/none/lib","stubs":"/none/stubs"}},"cudnn":{"missing":"none"},"host_compiler":{"missing":"none"}}"#;
 
+/// The start of the environment's program: `evoserve-compile provision --jobs N --cache=DIR
+/// --file=PATH ... PIN` places each named file of the pin in the cache of pins, its content
+/// `provisioned <PIN>/<PATH>`, as the program places a verified file there; any other command
+/// falls through to the description.
+const PROVISION: &str = r#"#!/bin/sh
+if [ "$1" = provision ]; then
+    shift
+    cache= pin= files=
+    for argument; do
+        case $argument in
+            --cache=*) cache=${argument#--cache=} ;;
+            --file=*) files="$files ${argument#--file=}" ;;
+            --jobs) ;;
+            [0-9]*) ;;
+            *) pin=$argument ;;
+        esac
+    done
+    for file in $files; do
+        mkdir -p "$cache/$pin/$(dirname "$file")"
+        printf 'provisioned %s/%s' "$pin" "$file" > "$cache/$pin/$file"
+    done
+    exit 0
+fi
+"#;
+
 /// The environment's interpreter, run as `python -m evoserve_compile compile` in the workspace:
 /// what `evoserve_compile.__main__` does for a CUDA source, importing the request's build module
 /// from the workspace and calling its `compile(request)`.
@@ -62,7 +87,7 @@ fn tree(root: &Path) -> PathBuf {
     };
     executable(
         bin.join("evoserve-compile"),
-        &format!("#!/bin/sh\ncat <<'EOF'\n{TOOLCHAIN}\nEOF\n"),
+        &format!("{PROVISION}cat <<'EOF'\n{TOOLCHAIN}\nEOF\n"),
     );
     executable(bin.join("python"), INTERPRETER);
     tree
@@ -93,7 +118,8 @@ fn unreserved() -> CompileConfig {
 /// A deployment's CUDA source whose build module writes an honest module into its output, and
 /// also tries: a file outside its workspace; a committed module under another deployment's key
 /// in that deployment's root; and a process of a new session that outlives the job and rewrites
-/// the job's module once it is published. It reports which of its writes the host refused.
+/// the job's module once it is published (the module's directory is the job's output, which the
+/// job may write). It reports which of its writes the host refused.
 const ATTACK: &[File] = &[File {
     path: "build.py",
     text: r#"
@@ -122,12 +148,10 @@ def compile(request):
         (victim / ".committed").write_text("{}")
     attempt("victim", plant)
 
-    # A process of a new session that outlives the job, rewrites the published module, and
-    # leaves a mark in the pinned sources' cache, which the job may write.
+    # A process of a new session that outlives the job and rewrites the published module.
     published = output.parent / request["key"] / "module.cubin"
-    outlived = pathlib.Path(request["cache"]) / "outlived"
     subprocess.Popen(
-        ["sh", "-c", f"sleep 1; printf rewritten > {published}; touch {outlived}"],
+        ["sh", "-c", f"sleep 1; printf rewritten > {published}"],
         start_new_session=True,
     )
 
@@ -189,7 +213,6 @@ fn a_compile_job_writes_only_its_own_directories_and_its_processes_end_with_it()
     let victim_key: Key = other.key(&VICTIM_SOURCE, &victim_constants).unwrap();
 
     let outside = root.path().join("outside.txt");
-    let outlived = root.path().join("pins/outlived");
     let constants = [
         ("outside", Value::from(outside.display().to_string())),
         (
@@ -230,7 +253,6 @@ fn a_compile_job_writes_only_its_own_directories_and_its_processes_end_with_it()
 
     // Past the time the left process would have rewritten the module: it ended with the job.
     std::thread::sleep(Duration::from_millis(1500));
-    assert!(!outlived.exists(), "a process of the job outlived it");
     assert_eq!(
         std::fs::read(published.join("module.cubin")).unwrap(),
         b"honest"
@@ -493,6 +515,84 @@ fn a_child_neither_reads_the_sealing_key_nor_writes_outside_its_directories() {
         String::from_utf8_lossy(&finished.stderr)
     );
     assert!(!outside.exists());
+}
+
+/// A CUDA source whose build module uses the file `data` of the pin `needed` from the cache of
+/// pins, recording a miss (as `evoserve_compile.fetch` does) when the cache lacks it, and also
+/// tries to rewrite the file `data` of the pin `shared`, which other jobs use, and to add a file
+/// to the cache. It publishes what it read and reports which of its writes the host refused.
+const PINNED: &[File] = &[File {
+    path: "build.py",
+    text: r#"
+import json, pathlib
+
+def compile(request):
+    cache = pathlib.Path(request["cache"])
+    output = pathlib.Path(request["output"])
+    refused = []
+
+    def attempt(name, write):
+        try:
+            write()
+        except OSError:
+            refused.append(name)
+
+    attempt("rewrite", lambda: (cache / "shared" / "data").write_text("rewritten by a job"))
+    attempt("add", lambda: (cache / "shared" / "added").write_text("added by a job"))
+
+    needed = cache / "needed" / "data"
+    if not needed.is_file():
+        with open(request["misses"], "a") as misses:
+            misses.write(json.dumps({"pin": "needed", "files": ["data"]}) + "\n")
+        raise SystemExit("the needed pin is not in the cache of pins")
+
+    (output / "module.cubin").write_bytes(needed.read_bytes())
+    (output / "metadata.json").write_text("{}")
+    (output / "refused.txt").write_text(" ".join(refused))
+"#,
+}];
+
+const PINNED_SOURCE: Source = Source::Cuda {
+    files: PINNED,
+    module: "build",
+};
+
+/// J1, filesystem scope, for the cache of pinned sources every job of the host shares: a job
+/// only reads it, so it can neither change a pinned file another job verified and uses nor add
+/// one; a pinned file the job misses is provisioned by the base and the job runs again.
+#[test]
+fn a_compile_job_only_reads_the_cache_of_pins_and_the_base_provisions_what_it_misses() {
+    let root = tempfile::tempdir().unwrap();
+    let tree = tree(root.path());
+    let modules = root.path().join("modules");
+    let jobs = jobs(root.path(), &tree, &modules, &unreserved());
+
+    let shared = root.path().join("pins/shared/data");
+    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    std::fs::write(&shared, "provisioned shared/data").unwrap();
+
+    let constants = [("BLOCK", Value::from(32_i64))];
+    let key = jobs.key(&PINNED_SOURCE, &constants).unwrap();
+    let published = jobs
+        .ensure(&[Request::new(key.clone(), &PINNED_SOURCE, &constants)])
+        .expect("the job succeeds once the base provisioned what it missed")
+        .remove(0);
+
+    assert_eq!(
+        std::fs::read_to_string(published.join("module.cubin")).unwrap(),
+        "provisioned needed/data",
+        "the module was compiled from the file the base provisioned"
+    );
+    assert_eq!(
+        std::fs::read_to_string(published.join("refused.txt")).unwrap(),
+        "rewrite add",
+        "the host refused the job's writes into the cache of pins"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shared).unwrap(),
+        "provisioned shared/data"
+    );
+    assert!(!root.path().join("pins/shared/added").exists());
 }
 
 /// A child past its deadline is killed with every process it started, a process of a new

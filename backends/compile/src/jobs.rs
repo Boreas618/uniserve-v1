@@ -15,10 +15,16 @@
 //! - **in time**: every process of the job is killed once the job runs past its deadline
 //!   ([`DEFAULT_JOB_TIMEOUT`]), and when the job's program exits, whatever it left running;
 //! - **in filesystem scope**: the job writes only its workspace, its output directory and the
-//!   cache of pinned sources, and reads every file but the base's sealing key: the job is a
+//!   record of its misses, and reads every file but the base's sealing key: the job is a
 //!   toolchain child ([`crate::child`]), which the kernel confines. The base writes the
 //!   source's files into the workspace itself, every path validated to stay strictly inside it
 //!   (rejecting absolute paths, `..` traversal, NUL bytes, and symlink escapes).
+//!
+//! The cache of pinned third-party sources is shared by every job of the host, so a job only
+//! reads it: a job that misses a pinned file records the miss and fails, and the base provisions
+//! what it missed with the environment's own program (`evoserve-compile provision`, which runs
+//! nothing of a package and verifies every file against its pin as it writes it) and runs the
+//! job again ([`MISS_ROUNDS`]). No job can change a pinned file another job verified and uses.
 //!
 //! The parallelism and memory bounds are the deployment's options of the cache
 //! (`compile_config`, [`proto::config::CompileConfig`]); the deadline is the same for every job.
@@ -27,6 +33,7 @@
 //! is sealed and published atomically into the writable root ([`crate::Cache::publish`]).
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -34,7 +41,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use proto::config::{CompileConfig, PeakMemory};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cache::{Cache, Record};
 use crate::child::{Outcome, Sink};
@@ -49,6 +56,12 @@ const WAIT: Duration = Duration::from_millis(200);
 
 /// The wall-clock limit of every compile job (J1).
 pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The most times one request's job runs: once, and once more after each provisioning of the
+/// pinned files the job missed. A job misses a pin's published manifest, then its files, one pin
+/// after another, and each run provisions only what is new, so a job that misses nothing new
+/// fails with its log.
+const MISS_ROUNDS: usize = 8;
 
 /// Intra-process wakeup gate for compile job slots: releasing a slot increments `generation` and
 /// wakes every waiting worker thread immediately, while bounded timeouts still re-probe cross-
@@ -292,7 +305,46 @@ struct Job<'a> {
     target: serde_json::Value,
     jobs: usize,
     cache: &'a Path,
+    misses: &'a Path,
     toolchain: &'a Toolchain,
+}
+
+/// A pinned source's files a job found the cache of pins lacking (`evoserve_compile.fetch`'s
+/// record of misses): the pin's name, and the files by their paths in its manifest, none for its
+/// published manifest alone.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+struct Miss {
+    pin: String,
+    files: Vec<String>,
+}
+
+/// The most bytes of a job's record of misses the base reads: the job writes it, and a record
+/// longer than every file of every pin is no record of misses.
+const MISSES_BYTES: u64 = 16 << 20;
+
+/// The misses a job recorded in `misses`, each once; a line that names no pin is no miss (the
+/// environment's program refuses a name it does not pin).
+fn read_misses(misses: &Path) -> Vec<Miss> {
+    let Ok(file) = File::open(misses) else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(file, MISSES_BYTES), &mut text);
+    let found: BTreeSet<Miss> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Miss>(line).ok())
+        .filter(|miss| {
+            miss.pin
+                .bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphanumeric())
+                && miss
+                    .pin
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        })
+        .collect();
+    found.into_iter().collect()
 }
 
 /// A host's compile jobs for one GPU: the cache they publish into, the environment they compile
@@ -314,7 +366,8 @@ pub struct Jobs {
     slots: PathBuf,
     /// Wakeup gate signaled whenever a compile job in this process releases a host slot.
     gate: SlotGate,
-    /// The cache of pinned third-party sources a build module fetches into.
+    /// The cache of pinned third-party sources: read by every job, written by the base alone
+    /// ([`Self::provision`]).
     pins: PathBuf,
     target: Target,
     build: Build,
@@ -324,7 +377,7 @@ impl Jobs {
     /// The jobs that compile for `target` on a device of model `device`, with the compile
     /// environment of the source tree `source` (none without one), publishing into `cache`,
     /// bounded by `config`'s `max_jobs`, `host_reserve` and `peak_memory` over the host's job
-    /// slots in `slots`, and fetching pinned sources into `pins`.
+    /// slots in `slots`, and provisioning pinned sources into `pins`, which every job reads.
     ///
     /// Keys are computed against the environment's toolchain identity, or, on a host without an
     /// environment, against the identity a read-only root of `cache` records, so a host without
@@ -495,14 +548,43 @@ impl Jobs {
         }
 
         let _slot = self.slot(request.source.kind())?;
-        let staged = self.cache.stage(&request.key)?;
-        let workspace = staged.with_extension("work");
-        let compiled = self.run(environment, toolchain, request, &workspace, &staged);
-        remove_tree(&workspace);
-        if let Err(error) = compiled {
+        let mut provisioned = BTreeSet::new();
+        let mut round = 0;
+        let staged = loop {
+            round += 1;
+            let staged = self.cache.stage(&request.key)?;
+            let workspace = staged.with_extension("work");
+            let misses = staged.with_extension("misses");
+            let compiled = self.run(
+                environment,
+                toolchain,
+                request,
+                &workspace,
+                &staged,
+                &misses,
+            );
+            remove_tree(&workspace);
+            let missed = read_misses(&misses);
+            let _ = std::fs::remove_file(&misses);
+            let Err(error) = compiled else {
+                break staged;
+            };
             remove_tree(&staged);
-            return Err(error);
-        }
+
+            // A job that failed for pinned files the cache lacked runs again once they are
+            // provisioned; one that missed nothing new failed for its own reasons.
+            let new: Vec<Miss> = missed
+                .into_iter()
+                .filter(|miss| !provisioned.contains(miss))
+                .collect();
+            if new.is_empty() || round == MISS_ROUNDS {
+                return Err(error);
+            }
+            for miss in &new {
+                self.provision(environment, request, miss)?;
+            }
+            provisioned.extend(new);
+        };
 
         // Every process of the job ended with it, so the output is the job's last word: the
         // cache seals exactly what is there now.
@@ -522,7 +604,7 @@ impl Jobs {
 
     /// Runs one compile job: the source's files written strictly inside `workspace`, the driver
     /// run there as a toolchain child (J1) with the request on its standard input and its output
-    /// in the log.
+    /// in the log, recording each pinned file the cache lacks in `misses`.
     fn run(
         &self,
         environment: &Environment,
@@ -530,6 +612,7 @@ impl Jobs {
         request: &Request,
         workspace: &Path,
         output: &Path,
+        misses: &Path,
     ) -> Result<()> {
         crate::seal::remove_tree(workspace).map_err(|error| Error::io(workspace, error))?;
         write_workspace_files(workspace, request.source.files())?;
@@ -558,6 +641,7 @@ impl Jobs {
             target: serde_json::Value::Object(target),
             jobs: self.max_jobs,
             cache: &self.pins,
+            misses,
             toolchain,
         };
         #[expect(
@@ -572,9 +656,10 @@ impl Jobs {
             .try_clone()
             .map_err(|error| Error::io(&log_path, error))?;
         std::fs::create_dir_all(&self.pins).map_err(|error| Error::io(&self.pins, error))?;
+        File::create(misses).map_err(|error| Error::io(misses, error))?;
 
-        // The job is package code: it writes its workspace, its output and the pinned sources it
-        // fetches (which every fetch verifies against their pinned digests), and nothing else.
+        // The job is package code: it writes its workspace, its output and the record of its
+        // misses, and nothing else; it reads the cache of pins, which the base alone writes.
         // Every tool's cache directories lie in the workspace and its scratch files in the
         // child's own directory, both removed with the job, so no job reads what another left.
         let finished = environment
@@ -589,7 +674,7 @@ impl Jobs {
             .stderr(Sink::File(errors))
             .writable(workspace)
             .writable(output)
-            .writable(&self.pins)
+            .writable_file(misses)
             .run()?;
 
         let failed = |reason: String| Error::Job {
@@ -610,6 +695,44 @@ impl Jobs {
                  killed"
             ))),
         }
+    }
+
+    /// Provisions the files of a pinned source a job of `request` missed into the cache of pins:
+    /// the environment's program fetches and verifies them (`evoserve-compile provision`), a
+    /// toolchain child that writes the cache alone and runs no code of a package, within the
+    /// job's limits.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Job`] naming the pin and what the program said when it cannot provision them.
+    fn provision(&self, environment: &Environment, request: &Request, miss: &Miss) -> Result<()> {
+        let finished = environment
+            .provision(
+                &miss.pin,
+                &miss.files,
+                &self.pins,
+                self.max_jobs,
+                self.job_timeout,
+                peak(&self.peak_memory, request.source.kind()),
+            )
+            .stdout(Sink::Null)
+            .stderr(Sink::Capture)
+            .writable(&self.pins)
+            .run()?;
+        if finished.success() {
+            return Ok(());
+        }
+        Err(Error::Job {
+            key: request.key.to_string(),
+            name: request.source.name(),
+            log: format!(
+                "provisioning {} files of the {} pin it needs ended with {:?}: {}",
+                miss.files.len(),
+                miss.pin,
+                finished.outcome,
+                String::from_utf8_lossy(&finished.stderr).trim()
+            ),
+        })
     }
 
     /// One of the host's job slots, held until the returned guard drops, taken once the host's

@@ -202,18 +202,44 @@ class NativeModule:
             "target": dataclasses.asdict(TARGET),
             "jobs": JOBS,
             "cache": str(root / "pins"),
+            "misses": str(root / key / "misses"),
             "toolchain": dataclasses.asdict(toolchain_module.describe()),
         }
         environment = {**os.environ, "MAX_JOBS": str(JOBS)}
-        done = subprocess.run(
-            [sys.executable, "-m", "evoserve_compile", "compile"],
-            input=json.dumps(request),
-            cwd=package,
-            env=environment,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # As the compile cache runs a job: a job only reads the cache of
+        # pins, so each pinned file it misses is provisioned and the job run
+        # again.
+        provisioned: set[str] = set()
+        while True:
+            pathlib.Path(request["misses"]).write_text("")
+            done = subprocess.run(
+                [sys.executable, "-m", "evoserve_compile", "compile"],
+                input=json.dumps(request),
+                cwd=package,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            misses = {
+                line
+                for line in pathlib.Path(request["misses"])
+                .read_text()
+                .splitlines()
+                if line
+            } - provisioned
+            if done.returncode == 0 or not misses:
+                break
+            for line in sorted(misses):
+                miss = json.loads(line)
+                subprocess.run(
+                    [sys.executable, "-m", "evoserve_compile", "provision"]
+                    + [miss["pin"], "--cache", request["cache"]]
+                    + [f"--file={name}" for name in miss["files"]],
+                    env=environment,
+                    check=True,
+                )
+            provisioned |= misses
         assert done.returncode == 0, done.stderr[-8000:]
 
         metadata = json.loads((output / "metadata.json").read_text())

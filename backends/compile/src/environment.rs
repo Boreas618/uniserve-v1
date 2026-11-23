@@ -196,6 +196,31 @@ impl Environment {
         })
     }
 
+    /// The provisioning of `files` of the pinned source `pin` (its published manifest alone when
+    /// none) into the cache of pins `cache`, at most `jobs` files fetched at once: the
+    /// environment's program, which fetches each file and verifies it against its pin before it
+    /// places it, as a toolchain child ended once it runs `timeout` or holds `memory` bytes,
+    /// which may write nothing until its caller states where. Each file is passed as one
+    /// `--file=<path>` argument, so a path is never read as an option; `pin` is one the caller
+    /// checked is a name, which the program refuses unless it pins it.
+    pub fn provision(
+        &self,
+        pin: &str,
+        files: &[String],
+        cache: &Path,
+        jobs: usize,
+        timeout: Duration,
+        memory: u64,
+    ) -> Child {
+        let mut cache_option = std::ffi::OsString::from("--cache=");
+        cache_option.push(cache);
+        Child::new(&self.program, timeout, memory)
+            .args(["provision", "--jobs", &jobs.max(1).to_string()])
+            .arg(cache_option)
+            .args(files.iter().map(|file| format!("--file={file}")))
+            .arg(pin)
+    }
+
     /// A compile job: the environment's interpreter running the compile driver in `workspace`,
     /// a toolchain child ended once it runs `timeout` or holds `memory` bytes, which may write
     /// nothing until its caller states where.
