@@ -790,7 +790,9 @@ StopEnded(w, launch, proven) ==
     IF proven THEN ResolveStops(ProveExit(w, launch), 0) ELSE ResolveStops(w, launch)
 
 \* `undelivered`: an engine the update needs to go forward fails it, as a fault does; one it needs
-\* to go back by is stopped instead, and its replica serves nothing.
+\* to go back by is stopped instead, and its replica serves nothing. A generation update's engine
+\* whose rollback did not reach it runs the generation rolled back until its process ends: the
+\* rollback counts it back only once its exit is observed (`Exit`), not when the stop is asked.
 Undelivered(w, host, launch) ==
     LET u == U(w)
         at == NodeOf(u, host, launch)
@@ -805,7 +807,7 @@ Undelivered(w, host, launch) ==
        ELSE IF u.form # "epoch"
             THEN IF u.phase = "preparing" THEN Abandon(w)
                  ELSE IF u.phase = "switching" /\ u.back
-                 THEN IF i \notin u.acked THEN Stop(SetU(w, "acked", u.acked \cup {i}), launch) ELSE w
+                 THEN IF i \notin u.acked THEN Stop(w, launch) ELSE w
                  ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(w, i)
                  ELSE w
        ELSE IF u.phase = "switching" /\ ~u.back /\ i \notin u.drained
