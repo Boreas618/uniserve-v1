@@ -1,246 +1,377 @@
 //! This host's copy of the source a module is built from, kept under the source's digest
-//! (`service::source_copy`).
+//! (`service::source_copies`).
 //!
 //! The process that reads a package ([`super::source`]) keeps a copy of what its module is built
 //! from (the root package, the path packages it depends on, their workspaces' manifests, the
-//! lockfile, and the toolchain and cargo configuration of its directory), every file at its
+//! lockfile, and the toolchain and cargo configuration of its directory), every file named by its
 //! absolute path on the host that read it, so the root package and the path packages it names by
 //! relative paths keep their places to one another. Every process of the host that builds the
-//! module of that digest builds it from the copy (`service::module_source`), so it builds what was
-//! read whatever the package's directory holds since; the daemon of a deployment of several nodes
-//! sends its copy to every other node.
+//! module of that digest builds it from the copy, so it builds what was read whatever the
+//! package's directory holds since; the daemon of a deployment of several nodes sends its copy to
+//! every other node.
 //!
-//! A copy is written whole or not at all: its files go to a directory of the writing process's
-//! own beside it, renamed to the digest's name once complete. Two packages with the same module
-//! source at different directories share one digest ([`super::source`]), so writing a second copy
-//! of the same digest adds any missing paths without overwriting existing files.
+//! The copy is kept as Git keeps a commit's files: an object store and a tree. Every file's bytes
+//! are an object named by their SHA-256 (`sources/objects/<digest>`), written once, read-only,
+//! and never changed; a copy is its tree, the map from each file's path to its object's digest
+//! (`sources/<digest of the source>`). Two sources that share a file share its object, so an edit
+//! of one file of a package writes that file's object and a tree, and nothing else; and a reader
+//! that holds the files of an earlier tree (an engine's staging of its build,
+//! `engine::modules`) reads the objects of the paths whose digests changed alone.
 //!
-//! A copy is sealed by the process that writes it ([`crate::seal`]): every file's digest, bound to
-//! the copy's digest and tagged under the user's sealing key, and the copy made read-only. A
-//! reader (an engine that builds from the copy, the daemon sending it to another node) takes it
-//! only once the seal verifies, holding it shared while a writer holds it exclusively, so a copy
-//! no base process wrote, or one changed since, is never built from. A copy that does not verify
-//! when it is written again is replaced whole.
+//! A tree is sealed by the process that writes it ([`crate::seal::write_file`]): its bytes, bound
+//! to the source's digest and tagged under the user's sealing key, so a tree no base process
+//! wrote, or one changed since, is never read. An object is checked against its name whenever it
+//! is read ([`object`]), so an object changed since it was written is refused: a tree's seal
+//! covers each file's digest, and the digest covers its bytes. A reader holds a tree shared while
+//! a writer holds it exclusively ([`seal::hold_tree`]). Two packages with the same module source
+//! at different directories share one digest ([`super::source`]), so writing a tree of a digest
+//! the host holds adds the paths it lacks without changing the ones it has.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::ErrorKind;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
+use sha2::Digest as _;
 
-use crate::seal::{self, Trust};
+use crate::key::hex;
+use crate::seal;
 
-/// Prefix of staging files written beside their destination when adding missing paths to an
-/// existing copy; skipped by [`read_at`].
-const STAGING_PREFIX: &str = ".evoserve-tmp-";
+/// The directory of the sources' directory that holds every object.
+const OBJECTS: &str = "objects";
 
-/// The copies this process verified, each by its digest and the directory placed in it: a copy
-/// is never removed, and once sealed never changes but by a writer that seals it again, so a
-/// copy verified once is not read again to decide whether to write it. Every engine verifies a
-/// copy again before it builds from it.
+/// The trees this process verified, each by its digest and the directory placed in it: a tree is
+/// never removed, and once sealed changes only by a writer that adds paths to it, so a tree
+/// verified once is not read again to decide whether to write it. Every engine reads a tree
+/// again, verified, before it builds from it.
 static VERIFIED: std::sync::OnceLock<std::sync::Mutex<HashSet<(String, PathBuf)>>> =
     std::sync::OnceLock::new();
 
-/// Whether this host holds the copy of the source of digest `digest` placed at `directory`.
+/// A copy of a source: each file's absolute path on the host that read it, to the SHA-256 of its
+/// bytes, the name of its object.
+pub type Tree = BTreeMap<String, [u8; 32]>;
+
+/// Where this host keeps its copies: the sealed tree of each digest, and the objects.
+struct Store {
+    /// The sources' directory, which holds each tree under its digest and the objects' directory.
+    sources: PathBuf,
+}
+
+impl Store {
+    /// This host's store, in the user's cache directory.
+    fn host() -> anyhow::Result<Self> {
+        let sources = service::source_copies().context("finding the user's cache directory")?;
+        Ok(Self { sources })
+    }
+
+    fn tree_path(&self, digest: &str) -> PathBuf {
+        self.sources.join(digest)
+    }
+
+    fn object_path(&self, digest: &[u8; 32]) -> PathBuf {
+        self.sources.join(OBJECTS).join(hex(digest))
+    }
+
+    /// The tree of the source of digest `digest`, verified; `None` when the host holds none, or
+    /// one that does not verify. The caller holds the tree ([`seal::hold_tree`]).
+    fn tree(&self, digest: &str) -> anyhow::Result<Option<Tree>> {
+        let path = self.tree_path(digest);
+        // A copy of an earlier form of the store, a sealed directory, is no tree: a writer
+        // replaces it.
+        if path.is_dir() {
+            return Ok(None);
+        }
+        let bytes = match seal::read_file(&path, &seal::source_copy(digest)) {
+            Ok(bytes) => bytes,
+            Err(seal::Refused::Io { source, .. }) if source.kind() != ErrorKind::NotFound => {
+                return Err(source).with_context(|| format!("reading {}", path.display()));
+            }
+            Err(_) => return Ok(None),
+        };
+        let named: BTreeMap<String, String> = serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} is no tree", path.display()))?;
+        named
+            .into_iter()
+            .map(|(file, digest)| Ok((file, parse(&digest)?)))
+            .collect::<anyhow::Result<Tree>>()
+            .map(Some)
+    }
+
+    /// The bytes of the object of digest `digest`, checked against its name.
+    fn object(&self, digest: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+        let path = self.object_path(digest);
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        ensure!(
+            sha256(&bytes) == *digest,
+            "{} does not hold the bytes it is named by",
+            path.display()
+        );
+        Ok(bytes)
+    }
+
+    /// Keeps `bytes` as the object of digest `digest` unless the store holds it: written whole
+    /// and read-only into a file of this write's own beside its place, then renamed into place,
+    /// so a reader never finds part of an object.
+    fn keep_object(&self, digest: &[u8; 32], bytes: &[u8]) -> anyhow::Result<()> {
+        let path = self.object_path(digest);
+        if path.is_file() {
+            return Ok(());
+        }
+        let directory = self.sources.join(OBJECTS);
+        std::fs::create_dir_all(&directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        let staged = directory.join(format!(".{}.{}", hex(digest), writer()));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o444)
+            .open(&staged)
+            .and_then(|mut file| file.write_all(bytes))
+            .and_then(|()| std::fs::rename(&staged, &path));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error).with_context(|| format!("writing {}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Whether the store holds the tree of digest `digest` with the root package `directory`
+    /// placed in it, and every object it names.
+    fn held(&self, digest: &str, directory: &Path) -> anyhow::Result<bool> {
+        let manifest = format!(
+            "{}/{}",
+            directory.to_string_lossy().trim_end_matches('/'),
+            super::MANIFEST
+        );
+        relative(&manifest)?;
+        let _held = seal::hold_tree(&self.tree_path(digest), false)
+            .with_context(|| format!("holding the tree of {digest}"))?;
+        let Some(tree) = self.tree(digest)? else {
+            return Ok(false);
+        };
+        let objects: Vec<&[u8; 32]> = tree.values().collect();
+        Ok(tree.contains_key(&manifest)
+            && service::fork_join(&objects, |digest| self.object_path(digest).is_file())
+                .into_iter()
+                .all(|present| present))
+    }
+
+    /// Writes the tree of digest `digest` of `files`, named by their absolute paths on the host
+    /// that read them, keeping the object of each ([`Self::put`]).
+    fn write(&self, digest: &str, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()> {
+        // Every object first, on several threads, each a round trip of a network file system:
+        // a tree names only objects the store holds.
+        let entries: Vec<(&String, &Vec<u8>)> = files.iter().collect();
+        let objects = service::fork_join(&entries, |(path, bytes)| {
+            relative(path)?;
+            let object = sha256(bytes);
+            self.keep_object(&object, bytes)?;
+            Ok(((*path).clone(), object))
+        })
+        .into_iter()
+        .collect::<anyhow::Result<Vec<(String, [u8; 32])>>>()?;
+        self.put(digest, objects)
+    }
+
+    /// Writes the tree of digest `digest` of `files`, a source read on this host
+    /// ([`super::source`]), named by their absolute paths: each file's object is the one its
+    /// read named by its digest, and a file is read (and checked against that digest) only when
+    /// the store lacks its object, so a source of which one file changed reads and writes that
+    /// file alone. A workspace's manifest, whose copy states its workspace otherwise
+    /// ([`super::Content::Workspace`]), is read and kept as the copy states it.
+    fn keep(&self, digest: &str, files: BTreeMap<PathBuf, super::Content>) -> anyhow::Result<()> {
+        let entries: Vec<(String, std::sync::Mutex<Option<super::Content>>)> = files
+            .into_iter()
+            .map(|(path, content)| {
+                (
+                    path.to_string_lossy().into_owned(),
+                    std::sync::Mutex::new(Some(content)),
+                )
+            })
+            .collect();
+        let objects = service::fork_join(&entries, |(path, content)| {
+            relative(path)?;
+            let content = service::lock(content)
+                .take()
+                .context("a file of the source is kept once")?;
+            let object = match &content {
+                super::Content::File { digest, .. } => *digest,
+                super::Content::Workspace { .. } => {
+                    let bytes = content.bytes()?;
+                    let object = sha256(&bytes);
+                    self.keep_object(&object, &bytes)?;
+                    return Ok((path.clone(), object));
+                }
+            };
+            if !self.object_path(&object).is_file() {
+                self.keep_object(&object, &content.bytes()?)?;
+            }
+            Ok((path.clone(), object))
+        })
+        .into_iter()
+        .collect::<anyhow::Result<Vec<(String, [u8; 32])>>>()?;
+        self.put(digest, objects)
+    }
+
+    /// Writes the tree of digest `digest` naming `objects`, each file's object by the file's
+    /// absolute path: a tree of the digest the store holds keeps its paths and gains the ones
+    /// `objects` adds; one that does not verify is replaced. Every object is in the store.
+    fn put(&self, digest: &str, objects: Vec<(String, [u8; 32])>) -> anyhow::Result<()> {
+        ensure!(
+            !digest.is_empty() && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{digest:?} names no source: a source is named by its hexadecimal digest"
+        );
+        let path = self.tree_path(digest);
+        let _held = seal::hold_tree(&path, true)
+            .with_context(|| format!("holding the tree of {digest}"))?;
+        // A copy of an earlier form of the store, a sealed directory, gives way to the tree.
+        if path.is_dir() {
+            seal::remove_tree(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+        let held = self.tree(digest)?;
+        let mut tree = held.clone().unwrap_or_default();
+        for (file, object) in objects {
+            tree.entry(file).or_insert(object);
+        }
+        if held.as_ref() == Some(&tree) {
+            return Ok(());
+        }
+        let named: BTreeMap<&String, String> = tree
+            .iter()
+            .map(|(file, digest)| (file, hex(digest)))
+            .collect();
+        let bytes = serde_json::to_vec(&named).context("writing the tree")?;
+        seal::write_file(&path, &bytes, &seal::source_copy(digest))
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// The files of the tree of digest `digest`, by their absolute paths on the host that read
+    /// them, each object checked against its name.
+    fn read(&self, digest: &str) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+        let tree = {
+            let _held = seal::hold_tree(&self.tree_path(digest), false)
+                .with_context(|| format!("holding the tree of {digest}"))?;
+            self.tree(digest)?.with_context(|| {
+                format!("this node holds no copy of the source of digest {digest}")
+            })?
+        };
+        let files: Vec<(&String, &[u8; 32])> = tree.iter().collect();
+        service::fork_join(&files, |(file, digest)| {
+            Ok(((*file).clone(), self.object(digest)?))
+        })
+        .into_iter()
+        .collect()
+    }
+}
+
+/// Whether this host holds the copy of the source of digest `digest` placed at `directory`, with
+/// every object it names.
 ///
 /// # Errors
 ///
-/// The cache directory is not stated, or `directory` is not an absolute path.
+/// The cache directory is not stated, `directory` is not an absolute path, or the tree cannot be
+/// read.
 pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
     let key = (digest.to_owned(), directory.to_owned());
     let verified = VERIFIED.get_or_init(Default::default);
     if service::lock(verified).contains(&key) {
         return Ok(true);
     }
-    let copy = service::source_copy(digest).context("finding the user's cache directory")?;
-    let placed = copy.join(relative(&directory.to_string_lossy())?);
-    let _held =
-        seal::hold_tree(&copy, false).with_context(|| format!("holding {}", copy.display()))?;
-    let holds = placed.join(super::MANIFEST).is_file()
-        && seal::verify_tree(&copy, &seal::source_copy(digest), Trust::Host).is_ok();
+    let holds = Store::host()?.held(digest, directory)?;
     if holds {
         service::lock(verified).insert(key);
     }
     Ok(holds)
 }
 
-/// Writes this node's copy of the source of digest `digest`, whose `files` are named by their
-/// absolute paths on the leader, adding any missing paths when the digest's copy already exists.
+/// Writes this host's copy of the source of digest `digest`, whose `files` are named by their
+/// absolute paths on the host that read them, adding any missing paths when the host holds a
+/// copy of the digest already.
 ///
 /// # Errors
 ///
 /// A digest that is not hexadecimal, a path that is not absolute or that leads outside the
 /// copy, or a file that cannot be written.
 pub fn write(digest: &str, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()> {
-    ensure!(
-        !digest.is_empty() && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "{digest:?} names no source: a source is named by its hexadecimal digest"
-    );
-    let copy = service::source_copy(digest).context("finding the user's cache directory")?;
-    write_at(&copy, &seal::source_copy(digest), files)
+    Store::host()?.write(digest, files)
+}
+
+/// Keeps this host's copy of `files`, the source of digest `digest` this host read
+/// ([`super::source`]), reading only the files whose objects the host lacks
+/// ([`Store::keep`]).
+///
+/// # Errors
+///
+/// A digest that is not hexadecimal, a file that cannot be read or no longer holds the bytes its
+/// digest names, or an object or the tree that cannot be written.
+pub fn keep(digest: &str, files: BTreeMap<PathBuf, super::Content>) -> anyhow::Result<()> {
+    Store::host()?.keep(digest, files)
+}
+
+/// The files of this host's copy of the source of digest `digest`, by their absolute paths on
+/// the host that read them: what the leader sends another node.
+///
+/// # Errors
+///
+/// The host holds no such copy, or a file of it cannot be read or is not the one written.
+pub fn read(digest: &str) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+    Store::host()?.read(digest)
+}
+
+/// The tree of this host's copy of the source of digest `digest`, verified, held shared while it
+/// is read; `None` when the host holds none.
+///
+/// # Errors
+///
+/// The cache directory is not stated, or the tree cannot be read.
+pub fn tree(digest: &str) -> anyhow::Result<Option<Tree>> {
+    let store = Store::host()?;
+    let _held = seal::hold_tree(&store.tree_path(digest), false)
+        .with_context(|| format!("holding the tree of {digest}"))?;
+    store.tree(digest)
+}
+
+/// The bytes of this host's object of digest `digest`: a file of a copy, checked against its
+/// name.
+///
+/// # Errors
+///
+/// The object cannot be read, or holds other bytes than its name states.
+pub fn object(digest: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    Store::host()?.object(digest)
+}
+
+/// The SHA-256 of `bytes`.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// The digest 64 lowercase hexadecimal digits state.
+fn parse(text: &str) -> anyhow::Result<[u8; 32]> {
+    ensure!(text.len() == 64, "{text:?} is no digest");
+    let mut digest = [0_u8; 32];
+    for (byte, pair) in digest.iter_mut().zip(text.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).context("a digest is hexadecimal")?;
+        *byte = u8::from_str_radix(pair, 16).context("a digest is hexadecimal")?;
+    }
+    Ok(digest)
 }
 
 /// A name of this write among every write of the host's processes: the process's identifier and
-/// the write's number in the process, so two threads writing one copy at once stage apart.
+/// the write's number in the process, so two threads writing one object at once stage apart.
 fn writer() -> String {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("{}.{write}", std::process::id())
 }
 
-/// Writes the copy `copy` of `files`, sealed as `context`: created atomically if absent, and
-/// with any missing files added without overwriting existing ones if `copy` already exists and
-/// verifies; a copy that does not verify is replaced by one of `files` alone.
-fn write_at(copy: &Path, context: &str, files: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<()> {
-    let entries: Vec<(PathBuf, &[u8])> = files
-        .iter()
-        .map(|(path, contents)| Ok((relative(path)?, contents.as_slice())))
-        .collect::<anyhow::Result<_>>()?;
-    ensure!(
-        entries
-            .iter()
-            .all(|(rel, _)| rel.as_os_str() != seal::MANIFEST),
-        "a source names the file {}, which is its copy's seal",
-        seal::MANIFEST
-    );
-
-    let _held =
-        seal::hold_tree(copy, true).with_context(|| format!("holding {}", copy.display()))?;
-    if copy.is_dir() && seal::verify_tree(copy, context, Trust::Host).is_err() {
-        seal::remove_tree(copy).with_context(|| format!("removing {}", copy.display()))?;
-    }
-
-    if !copy.is_dir() {
-        let parent = copy.parent().context("the copy has no directory")?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-        // The files go to a directory of this process's own, which becomes the copy once complete.
-        let name = copy.file_name().context("the copy has no name")?;
-        let writing = parent.join(format!(".{}.{}", name.to_string_lossy(), writer()));
-        let _ = std::fs::remove_dir_all(&writing);
-        // Every directory first, then the files on a few threads: each write is a round trip on
-        // a network file system, which the threads overlap.
-        let directories: BTreeSet<PathBuf> = entries
-            .iter()
-            .filter_map(|(rel, _)| writing.join(rel).parent().map(Path::to_path_buf))
-            .collect();
-        let written = directories
-            .iter()
-            .try_for_each(|directory| {
-                std::fs::create_dir_all(directory)
-                    .with_context(|| format!("creating {}", directory.display()))
-            })
-            .and_then(|()| {
-                service::fork_join(&entries, |(rel, contents)| {
-                    let file = writing.join(rel);
-                    std::fs::write(&file, contents)
-                        .with_context(|| format!("writing {}", file.display()))
-                })
-                .into_iter()
-                .collect::<anyhow::Result<()>>()
-            });
-        let sealed = written.and_then(|()| {
-            seal::seal_tree(&writing, context)
-                .with_context(|| format!("sealing {}", writing.display()))
-        });
-        if let Err(error) = sealed {
-            let _ = seal::remove_tree(&writing);
-            return Err(error);
-        }
-        return std::fs::rename(&writing, copy).map_err(|error| {
-            let _ = seal::remove_tree(&writing);
-            anyhow::anyhow!("writing {}: {error}", copy.display())
-        });
-    }
-
-    // Add missing files without overwriting existing content under this digest, then seal the
-    // copy again.
-    let missing: Vec<&(PathBuf, &[u8])> = entries
-        .iter()
-        .filter(|(rel, _)| !copy.join(rel).is_file())
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    seal::unseal(copy).with_context(|| format!("unsealing {}", copy.display()))?;
-    let writer = writer();
-    for (index, (rel, contents)) in missing.into_iter().enumerate() {
-        let file = copy.join(rel);
-        let parent = file.parent().context("the copied file has no directory")?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-        let staged = parent.join(format!("{STAGING_PREFIX}{writer}-{index}"));
-        std::fs::write(&staged, contents)
-            .with_context(|| format!("writing {}", staged.display()))?;
-        let linked = std::fs::hard_link(&staged, &file);
-        let _ = std::fs::remove_file(&staged);
-        match linked {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).with_context(|| format!("writing {}", file.display())),
-        }
-    }
-    seal::seal_tree(copy, context).with_context(|| format!("sealing {}", copy.display()))
-}
-
-/// The files of this node's copy of the source of digest `digest`, by their absolute paths on
-/// the leader: what the leader sends another node.
+/// `path`, an absolute path, as a path relative to the root: where a copy places the file.
 ///
 /// # Errors
 ///
-/// The node holds no such copy, or a file of it cannot be read.
-pub fn read(digest: &str) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let copy = service::source_copy(digest).context("finding the user's cache directory")?;
-    ensure!(
-        copy.is_dir(),
-        "this node holds no copy of the source of digest {digest}"
-    );
-    let _held =
-        seal::hold_tree(&copy, false).with_context(|| format!("holding {}", copy.display()))?;
-    seal::verify_tree(&copy, &seal::source_copy(digest), Trust::Host)
-        .with_context(|| format!("this node's copy of the source of digest {digest}"))?;
-    read_at(&copy)
-}
-
-/// The files of the copy `copy`, by their absolute paths on the leader: every file it holds,
-/// whatever its directories are named (a leader's path may pass through a directory named
-/// `target`, as a package's build products are, which the source leaves out of a package).
-fn read_at(copy: &Path) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let mut files = BTreeMap::new();
-    let mut directories = vec![copy.to_path_buf()];
-    while let Some(directory) = directories.pop() {
-        let entries = std::fs::read_dir(&directory)
-            .with_context(|| format!("reading {}", directory.display()))?;
-        for entry in entries {
-            let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
-            let path = entry.path();
-            let kind = entry
-                .file_type()
-                .with_context(|| format!("reading {}", path.display()))?;
-            if kind.is_dir() {
-                directories.push(path);
-            } else if kind.is_file() {
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(STAGING_PREFIX))
-                    || path == copy.join(seal::MANIFEST)
-                {
-                    continue;
-                }
-                let contents =
-                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-                let relative = path.strip_prefix(copy).unwrap_or(&path);
-                let leader = Path::new("/").join(relative);
-                files.insert(leader.to_string_lossy().into_owned(), contents);
-            }
-        }
-    }
-    Ok(files)
-}
-
-/// `path`, an absolute path, as a path inside a copy.
-fn relative(path: &str) -> anyhow::Result<PathBuf> {
+/// The path is not absolute, or leads outside the copy.
+pub fn relative(path: &str) -> anyhow::Result<PathBuf> {
     let path = Path::new(path);
     ensure!(
         path.is_absolute(),
@@ -262,14 +393,15 @@ fn relative(path: &str) -> anyhow::Result<PathBuf> {
 mod tests {
     use super::*;
 
-    /// A copy holds the leader's files at their places under it and gives them back by the same
-    /// paths; existing files are not overwritten, a second directory with the same digest adds its
-    /// missing files to the copy, and a path that leads outside the copy is refused with nothing
-    /// written.
+    /// A copy holds the leader's files by their paths and gives them back by the same paths; a
+    /// second directory with the same digest adds its missing files to the copy and keeps the
+    /// ones it has, and a path that leads outside the copy is refused with nothing written.
     #[test]
     fn a_copy_holds_the_leaders_files_at_their_paths() {
         let cache = tempfile::tempdir().unwrap();
-        let copy = cache.path().join("sources/0123abcd");
+        let store = Store {
+            sources: cache.path().join("sources"),
+        };
         let files = BTreeMap::from([
             (
                 "/repo/deployment/Cargo.toml".to_owned(),
@@ -282,15 +414,15 @@ mod tests {
             ),
         ]);
 
-        write_at(&copy, "a source", &files).unwrap();
-        assert_eq!(
-            std::fs::read(copy.join("repo/target/packages/p/src/lib.rs")).unwrap(),
-            b"pub fn f() {}"
+        store.write("0123abcd", &files).unwrap();
+        assert_eq!(store.read("0123abcd").unwrap(), files);
+        assert!(
+            store
+                .held("0123abcd", Path::new("/repo/deployment"))
+                .unwrap()
         );
-        assert_eq!(read_at(&copy).unwrap(), files);
+        assert!(!store.held("0123abcd", Path::new("/repo/other")).unwrap());
 
-        // Existing paths are kept intact while a second deployment directory sharing the digest
-        // has its missing files added.
         let second = BTreeMap::from([
             (
                 "/repo/deployment/Cargo.toml".to_owned(),
@@ -301,47 +433,108 @@ mod tests {
                 b"[package]".to_vec(),
             ),
         ]);
-        write_at(&copy, "a source", &second).unwrap();
+        store.write("0123abcd", &second).unwrap();
         let mut expected = files;
         expected.insert(
             "/other/deployment/Cargo.toml".to_owned(),
             b"[package]".to_vec(),
         );
-        assert_eq!(read_at(&copy).unwrap(), expected);
+        assert_eq!(store.read("0123abcd").unwrap(), expected);
 
-        let outside = cache.path().join("sources/4567");
         let refused = BTreeMap::from([("/repo/../x".to_owned(), Vec::new())]);
-        assert!(write_at(&outside, "a source", &refused).is_err());
-        assert!(!outside.exists());
+        assert!(store.write("4567", &refused).is_err());
+        assert!(store.tree("4567").unwrap().is_none());
     }
 
-    /// A copy is sealed as the source it is of: it verifies as that source only, and a copy
-    /// changed after it was written is replaced whole when the daemon writes it again.
+    /// Keeping a read source reads only the files whose objects the store lacks: a file whose
+    /// object is held is named by its digest without being read (here it no longer exists), and
+    /// a file whose bytes differ from its digest is refused.
     #[test]
-    fn a_copy_is_sealed_and_a_changed_one_replaced() {
+    fn keeping_a_source_reads_only_the_files_the_store_lacks() {
         let cache = tempfile::tempdir().unwrap();
-        let copy = cache.path().join("sources/89ef");
-        let files = BTreeMap::from([(
-            "/repo/deployment/Cargo.toml".to_owned(),
-            b"[package]".to_vec(),
+        let store = Store {
+            sources: cache.path().join("sources"),
+        };
+        let held = BTreeMap::from([("/repo/d/src/lib.rs".to_owned(), b"pub fn f() {}".to_vec())]);
+        store.write("aa", &held).unwrap();
+
+        let edited = cache.path().join("main.rs");
+        std::fs::write(&edited, b"fn main() {}").unwrap();
+        let files = BTreeMap::from([
+            (
+                PathBuf::from("/repo/d/src/lib.rs"),
+                super::super::Content::File {
+                    path: cache.path().join("gone.rs"),
+                    digest: sha256(b"pub fn f() {}"),
+                },
+            ),
+            (
+                PathBuf::from("/repo/d/src/main.rs"),
+                super::super::Content::File {
+                    path: edited.clone(),
+                    digest: sha256(b"fn main() {}"),
+                },
+            ),
+        ]);
+        store.keep("bb", files).unwrap();
+        assert_eq!(
+            store.read("bb").unwrap(),
+            BTreeMap::from([
+                ("/repo/d/src/lib.rs".to_owned(), b"pub fn f() {}".to_vec()),
+                ("/repo/d/src/main.rs".to_owned(), b"fn main() {}".to_vec()),
+            ])
+        );
+
+        let changed = BTreeMap::from([(
+            PathBuf::from("/repo/d/src/new.rs"),
+            super::super::Content::File {
+                path: edited,
+                digest: sha256(b"fn other() {}"),
+            },
         )]);
-        write_at(&copy, "a source", &files).unwrap();
-        seal::verify_tree(&copy, "a source", Trust::Host).unwrap();
-        assert!(seal::verify_tree(&copy, "another source", Trust::Host).is_err());
+        assert!(store.keep("cc", changed).is_err());
+    }
 
-        // A file placed in the copy by anything but the daemon's write.
-        let planted = copy.join("repo/deployment/build.rs");
-        std::fs::set_permissions(
-            copy.join("repo/deployment"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
-        std::fs::write(&planted, b"fn main() {}").unwrap();
-        assert!(seal::verify_tree(&copy, "a source", Trust::Host).is_err());
+    /// Copies share the objects of the files they share: a second source that changes one file
+    /// adds one object. A tree is sealed as the source it is of, and an object changed after it
+    /// was written is refused when it is read.
+    #[test]
+    fn copies_share_objects_and_a_changed_object_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
 
-        write_at(&copy, "a source", &files).unwrap();
-        assert!(!planted.exists());
-        assert_eq!(read_at(&copy).unwrap(), files);
-        seal::verify_tree(&copy, "a source", Trust::Host).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let store = Store {
+            sources: cache.path().join("sources"),
+        };
+        let objects = || {
+            std::fs::read_dir(cache.path().join("sources/objects"))
+                .unwrap()
+                .count()
+        };
+        let mut files = BTreeMap::from([
+            ("/repo/d/Cargo.toml".to_owned(), b"[package]".to_vec()),
+            ("/repo/d/src/main.rs".to_owned(), b"fn main() {}".to_vec()),
+        ]);
+        store.write("89ef", &files).unwrap();
+        assert_eq!(objects(), 2);
+        files.insert(
+            "/repo/d/src/main.rs".to_owned(),
+            b"fn main() { () }".to_vec(),
+        );
+        store.write("89f0", &files).unwrap();
+        assert_eq!(objects(), 3);
+        assert!(
+            seal::read_file(&store.tree_path("89ef"), &seal::source_copy("89f0")).is_err(),
+            "a tree verifies as the source it is of alone"
+        );
+
+        let object = store.object_path(&sha256(b"fn main() {}"));
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&object, b"fn main() { planted() }").unwrap();
+        assert!(store.read("89ef").is_err());
+        assert_eq!(
+            store.read("89f0").unwrap()["/repo/d/src/main.rs"],
+            b"fn main() { () }"
+        );
     }
 }

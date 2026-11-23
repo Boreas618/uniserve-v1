@@ -108,86 +108,176 @@ fn keep(wasm: &Path, module: &Module) {
     let _ = compile::seal::write_file(wasm, module.bytes(), &wasm_context(wasm));
 }
 
-/// Synchronizes a multi-node source copy (`src_root` = `$XDG_CACHE_HOME/evoserve/sources/<digest>`)
-/// into a single stable staging root (`stage_root` = `$XDG_CACHE_HOME/evoserve/packages/staging`),
-/// writing only files whose contents actually changed.
+/// The file of a staging root that records what it holds ([`Staged`]).
+const STAGED: &str = ".staged";
+
+/// What a staging root holds, by each file's path relative to it: the digest of the object its
+/// bytes are (`compile::package::copy::object`), and what `stat` stated of it once it was written.
+/// A file whose `stat` still states that holds those bytes: only the engine's builds write a
+/// staging root, under its package's build lock ([`lock_package_build`]).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Staged {
+    files: std::collections::BTreeMap<PathBuf, StagedFile>,
+}
+
+/// A file of a staging root as [`Staged`] records it.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct StagedFile {
+    /// The SHA-256 of its bytes.
+    digest: [u8; 32],
+    /// Its device, inode, size and modification time (seconds, nanoseconds) once written.
+    stat: (u64, u64, u64, i64, i64),
+}
+
+/// What `stat` states of the file at `path` that [`StagedFile::stat`] records; `None` when there
+/// is none.
+fn staged_stat(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)?;
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    ))
+}
+
+/// Stages the copy of a source, its `tree` (`compile::package::copy::tree`: every file's
+/// absolute path on the leader to its object's digest), into the stable staging root
+/// `stage_root` of its package's builds, and returns the root package's place there (`rel_pkg`
+/// beneath it).
 ///
-/// Keeping unchanged path dependencies (such as `sdk/evoserve` and schedule crates) at fixed paths
-/// with untouched mtimes preserves Cargo's incremental `rlib` cache across hot-update edits,
-/// turning a 1-line `src/main.rs` change from a ~18s full rebuild into an ~85ms incremental build.
-/// Stale files removed from `src_root` — across both the root package and any path dependency —
-/// are pruned so `stage_root` remains an exact mirror of `src_root` (preventing deleted files in
-/// dependencies like `sdk/evoserve/src` from skewing `build.rs` ABI hashes).
-fn sync_staging(src_root: &Path, stage_root: &Path, rel_pkg: &Path) -> io::Result<PathBuf> {
-    let mut stack = vec![src_root.to_path_buf()];
-    let mut src_files = BTreeSet::new();
-    while let Some(dir) = stack.pop() {
+/// Only the paths whose objects differ from what the root holds ([`Staged`]) are written, each
+/// object read once and checked against its name, so an edit of one file of a package writes one
+/// file; every other file keeps its modification time, which keeps Cargo's incremental build of
+/// every unchanged path dependency (such as `sdk/evoserve` and the schedule crates). A file the
+/// root held that the tree no longer names is removed, across the root package and every path
+/// dependency alike, so the root mirrors the tree (a deleted file of a dependency would skew a
+/// `build.rs`'s hash of its sources): by the record, or, when the root has none, by a walk that
+/// keeps only the root package's `Cargo.lock` Cargo writes when the source pins none.
+fn sync_staging(
+    tree: &compile::package::copy::Tree,
+    stage_root: &Path,
+    rel_pkg: &Path,
+) -> io::Result<PathBuf> {
+    let record = stage_root.join(STAGED);
+    let held: Option<Staged> = fs::read(&record)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let files = tree
+        .iter()
+        .map(|(path, digest)| {
+            let relative = compile::package::copy::relative(path).map_err(io::Error::other)?;
+            Ok((relative, *digest))
+        })
+        .collect::<io::Result<Vec<(PathBuf, [u8; 32])>>>()?;
+
+    // Each changed file on a thread of its own among a few: on a network file system every read
+    // and write is a round trip, which the threads overlap.
+    let staged = service::fork_join(&files, |(relative, digest)| -> io::Result<StagedFile> {
+        let destination = stage_root.join(relative);
+        let recorded = held
+            .as_ref()
+            .and_then(|held| held.files.get(relative))
+            .filter(|file| file.digest == *digest);
+        if let Some(file) = recorded
+            && staged_stat(&destination) == Some(file.stat)
+        {
+            return Ok(file.clone());
+        }
+        let bytes = compile::package::copy::object(digest).map_err(io::Error::other)?;
+        // A file of the same bytes, as the first staging after the record was lost finds it,
+        // keeps its modification time.
+        let unchanged = fs::read(&destination)
+            .ok()
+            .is_some_and(|held| held == bytes);
+        if !unchanged {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&destination, &bytes)?;
+        }
+        let stat = staged_stat(&destination).ok_or_else(|| {
+            io::Error::other(format!("{} was not written", destination.display()))
+        })?;
+        Ok(StagedFile {
+            digest: *digest,
+            stat,
+        })
+    })
+    .into_iter()
+    .collect::<io::Result<Vec<StagedFile>>>()?;
+    let staged = Staged {
+        files: files
+            .into_iter()
+            .map(|(relative, _)| relative)
+            .zip(staged)
+            .collect(),
+    };
+
+    let stage_pkg = stage_root.join(rel_pkg);
+    match held {
+        Some(held) => {
+            for relative in held.files.keys() {
+                if !staged.files.contains_key(relative) {
+                    let _ = fs::remove_file(stage_root.join(relative));
+                }
+            }
+        }
+        None => prune_staging(stage_root, &stage_pkg, &staged)?,
+    }
+
+    // The record is written last and renamed into place: a build that ends before it leaves the
+    // record of the files the root held before, which a later staging compares and rewrites.
+    let written = stage_root.join(format!("{STAGED}.{}", std::process::id()));
+    fs::write(
+        &written,
+        serde_json::to_vec(&staged).map_err(io::Error::other)?,
+    )?;
+    fs::rename(&written, &record)?;
+    Ok(stage_pkg)
+}
+
+/// Removes every file of `stage_root` that `staged` does not hold, but the Cargo-generated
+/// `Cargo.lock` of the root package `stage_pkg` and the record itself, then every directory left
+/// empty: what the first staging of a root, with no record of what it holds, prunes by a walk.
+fn prune_staging(stage_root: &Path, stage_pkg: &Path, staged: &Staged) -> io::Result<()> {
+    if !stage_root.is_dir() {
+        return Ok(());
+    }
+    let mut prune = vec![stage_root.to_path_buf()];
+    let mut dirs = Vec::new();
+    while let Some(dir) = prune.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                stack.push(path);
+                dirs.push(path.clone());
+                prune.push(path);
             } else if kind.is_file() {
-                src_files.insert(path.strip_prefix(src_root).unwrap_or(&path).to_path_buf());
-            }
-        }
-    }
-
-    // Each file is compared and, when it differs, written on a thread of its own among a few:
-    // on a network file system every read and write is a round trip, which the threads overlap.
-    let files: Vec<&PathBuf> = src_files.iter().collect();
-    service::fork_join(&files, |rel| -> io::Result<()> {
-        let dst = stage_root.join(rel);
-        let bytes = fs::read(src_root.join(rel))?;
-        let unchanged = fs::metadata(&dst)
-            .ok()
-            .is_some_and(|meta| meta.len() == bytes.len() as u64)
-            && fs::read(&dst)
-                .ok()
-                .is_some_and(|existing| existing == bytes);
-        if !unchanged {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dst, &bytes)?;
-        }
-        Ok(())
-    })
-    .into_iter()
-    .collect::<io::Result<()>>()?;
-
-    // Prune every file under `stage_root` that is absent from `src_root` (preserving only a
-    // Cargo-generated root `Cargo.lock` when the source snapshot did not pin one), then remove
-    // any empty directories left behind.
-    let stage_pkg = stage_root.join(rel_pkg);
-    if stage_root.is_dir() {
-        let mut prune = vec![stage_root.to_path_buf()];
-        let mut dirs = Vec::new();
-        while let Some(dir) = prune.pop() {
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    dirs.push(path.clone());
-                    prune.push(path);
-                } else if kind.is_file() {
-                    let rel = path.strip_prefix(stage_root).unwrap_or(&path);
-                    let is_lockfile = path.parent() == Some(stage_pkg.as_path())
-                        && entry.file_name() == "Cargo.lock";
-                    if !is_lockfile && !src_files.contains(rel) {
-                        let _ = fs::remove_file(&path);
-                    }
+                let rel = path.strip_prefix(stage_root).unwrap_or(&path);
+                let is_lockfile =
+                    path.parent() == Some(stage_pkg) && entry.file_name() == "Cargo.lock";
+                let is_record = path.parent() == Some(stage_root)
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(STAGED));
+                if !is_lockfile && !is_record && !staged.files.contains_key(rel) {
+                    let _ = fs::remove_file(&path);
                 }
             }
         }
-        for dir in dirs.into_iter().rev() {
-            let _ = fs::remove_dir(&dir);
-        }
     }
-
-    Ok(stage_pkg)
+    for dir in dirs.into_iter().rev() {
+        let _ = fs::remove_dir(&dir);
+    }
+    Ok(())
 }
 
 /// The modules this process built or installed, each by the module it is of: the directory and
@@ -307,16 +397,15 @@ pub(crate) fn installed(
 /// package, of other names, compile concurrently without contending on one lock.
 fn package_key(package: &proto::config::Package) -> String {
     let directory = Path::new(&package.directory);
-    let manifest = service::source_copy(&package.digest)
+    let copied = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
+    let manifest = compile::package::copy::tree(&package.digest)
         .ok()
-        .map(|copy| {
-            copy.join(directory.strip_prefix("/").unwrap_or(directory))
-                .join("Cargo.toml")
-        })
-        .filter(|manifest| manifest.is_file())
-        .unwrap_or_else(|| directory.join("Cargo.toml"));
-    let name = fs::read_to_string(manifest)
-        .ok()
+        .flatten()
+        .and_then(|tree| tree.get(&copied).copied())
+        .and_then(|digest| compile::package::copy::object(&digest).ok())
+        .or_else(|| fs::read(directory.join("Cargo.toml")).ok());
+    let name = manifest
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| text.parse::<toml::Table>().ok())
         .and_then(|table| {
             table
@@ -353,42 +442,37 @@ fn lock_package_build(cache: &Path, key: &str) -> nn::Result<fs::File> {
     Ok(lock_file)
 }
 
-/// Resolves the buildable source directory for `package` under the package's build lock, syncing
-/// multi-node source snapshots into a per-package staging root to preserve Cargo rlib mtimes.
+/// The directory `package`'s module builds in, under the package's build lock: this node's copy
+/// of its source staged into the package's staging root ([`sync_staging`]), which keeps Cargo's
+/// incremental build of what did not change, or the package's directory when the node holds no
+/// copy of it.
 ///
-/// A node's copy of the source is built from only as the daemon that wrote it sealed it
-/// ([`compile::seal::source_copy`]), held shared against the daemon's writes while it is
-/// verified and staged: a copy no daemon wrote, or one changed since, fails the build.
+/// A node's copy is built from only as the daemon that wrote it sealed it: its tree verified
+/// under the daemon's key (`compile::package::copy::tree`) and every object staged checked
+/// against its name, so a copy no daemon wrote, or one changed since, fails the build.
 fn resolve_source_dir(
     package: &proto::config::Package,
     cache: &Path,
     key: &str,
 ) -> nn::Result<PathBuf> {
     let pkg_dir = Path::new(&package.directory);
-    let source_copy = service::source_copy(&package.digest)
-        .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?;
-    let rel_pkg = pkg_dir.strip_prefix("/").unwrap_or(pkg_dir);
-    if source_copy.join(rel_pkg).is_dir() {
-        let _held = compile::seal::hold_tree(&source_copy, false)
-            .map_err(|source| cache_io(&source_copy, source))?;
-        compile::seal::verify_tree(
-            &source_copy,
-            &compile::seal::source_copy(&package.digest),
-            compile::seal::Trust::Host,
-        )
-        .map_err(|unverified| {
-            refused(format!(
-                "this node's copy of the source of digest {} is not the one its daemon kept: \
-                 {unverified}",
-                package.digest
-            ))
-        })?;
-        let stage_root = cache.join("staging").join(key);
-        sync_staging(&source_copy, &stage_root, rel_pkg)
-            .map_err(|source| cache_io(&stage_root, source))
-    } else {
-        service::module_source(&package.digest, pkg_dir)
-            .map_err(|source| cache_io("$XDG_CACHE_HOME", source))
+    let tree = compile::package::copy::tree(&package.digest).map_err(|unread| {
+        refused(format!(
+            "this node's copy of the source of digest {} does not read: {unread:#}",
+            package.digest
+        ))
+    })?;
+    let copied = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
+    match tree {
+        Some(tree) if tree.contains_key(&copied) => {
+            let rel_pkg = pkg_dir.strip_prefix("/").unwrap_or(pkg_dir);
+            let stage_root = cache.join("staging").join(key);
+            sync_staging(&tree, &stage_root, rel_pkg)
+                .map_err(|source| cache_io(&stage_root, source))
+        }
+        // A host that holds no copy builds from the directory itself, as the leader of a
+        // deployment of one node may.
+        _ => Ok(pkg_dir.to_path_buf()),
     }
 }
 
@@ -738,37 +822,56 @@ mod tests {
         }
     }
 
+    /// Staging a copy writes only the files whose bytes changed: an unchanged dependency keeps
+    /// its modification time for Cargo's incremental build, an edited file is rewritten, and a
+    /// file the next copy no longer holds is removed from the root package and from a dependency
+    /// alike.
     #[test]
     fn sync_staging_preserves_unchanged_dependencies_and_prunes_removed_root_files() {
+        use sha2::Digest as _;
+
+        // Copies of digests no other source of the user's cache is of.
+        let copied = |files: &[(&str, &str)]| {
+            let digest: String = sha2::Sha256::digest(format!(
+                "{files:?}-{}-{:?}",
+                std::process::id(),
+                std::time::SystemTime::now()
+            ))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+            let files = files
+                .iter()
+                .map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec()))
+                .collect();
+            compile::package::copy::write(&digest, &files).unwrap();
+            compile::package::copy::tree(&digest).unwrap().unwrap()
+        };
         let dir = tempfile::tempdir().unwrap();
-        let snap1 = dir.path().join("snap1");
-        let snap2 = dir.path().join("snap2");
         let stage = dir.path().join("staging");
         let rel_pkg = Path::new("work/pkg");
 
-        fs::create_dir_all(snap1.join("work/pkg/src")).unwrap();
-        fs::create_dir_all(snap1.join("sdk/evoserve/src")).unwrap();
-        fs::write(snap1.join("work/pkg/Cargo.toml"), b"[package]\nname='p'\n").unwrap();
-        fs::write(snap1.join("work/pkg/src/main.rs"), b"fn main() { a(); }\n").unwrap();
-        fs::write(snap1.join("work/pkg/src/old.rs"), b"pub fn old() {}\n").unwrap();
-        fs::write(snap1.join("sdk/evoserve/src/lib.rs"), b"pub fn a() {}\n").unwrap();
-        fs::write(snap1.join("sdk/evoserve/src/removed.rs"), b"pub fn gone() {}\n").unwrap();
-
-        let pkg_dir = sync_staging(&snap1, &stage, rel_pkg).unwrap();
+        let first = copied(&[
+            ("/work/pkg/Cargo.toml", "[package]\nname='p'\n"),
+            ("/work/pkg/src/main.rs", "fn main() { a(); }\n"),
+            ("/work/pkg/src/old.rs", "pub fn old() {}\n"),
+            ("/sdk/evoserve/src/lib.rs", "pub fn a() {}\n"),
+            ("/sdk/evoserve/src/removed.rs", "pub fn gone() {}\n"),
+        ]);
+        let pkg_dir = sync_staging(&first, &stage, rel_pkg).unwrap();
         assert_eq!(pkg_dir, stage.join(rel_pkg));
         let dep_path = stage.join("sdk/evoserve/src/lib.rs");
         let mtime_before = fs::metadata(&dep_path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        // Second snapshot edits only `src/main.rs`, removes `src/old.rs` and `sdk/evoserve/src/removed.rs`,
-        // and keeps `sdk/evoserve/src/lib.rs` identical.
-        fs::create_dir_all(snap2.join("work/pkg/src")).unwrap();
-        fs::create_dir_all(snap2.join("sdk/evoserve/src")).unwrap();
-        fs::write(snap2.join("work/pkg/Cargo.toml"), b"[package]\nname='p'\n").unwrap();
-        fs::write(snap2.join("work/pkg/src/main.rs"), b"fn main() { b(); }\n").unwrap();
-        fs::write(snap2.join("sdk/evoserve/src/lib.rs"), b"pub fn a() {}\n").unwrap();
-
-        sync_staging(&snap2, &stage, rel_pkg).unwrap();
+        // The second copy edits only `src/main.rs`, removes `src/old.rs` and
+        // `sdk/evoserve/src/removed.rs`, and keeps `sdk/evoserve/src/lib.rs` identical.
+        let second = copied(&[
+            ("/work/pkg/Cargo.toml", "[package]\nname='p'\n"),
+            ("/work/pkg/src/main.rs", "fn main() { b(); }\n"),
+            ("/sdk/evoserve/src/lib.rs", "pub fn a() {}\n"),
+        ]);
+        sync_staging(&second, &stage, rel_pkg).unwrap();
         let mtime_after = fs::metadata(&dep_path).unwrap().modified().unwrap();
         assert_eq!(
             mtime_before, mtime_after,
@@ -785,6 +888,14 @@ mod tests {
         assert!(
             !stage.join("sdk/evoserve/src/removed.rs").exists(),
             "removed dependency files must be pruned from staging"
+        );
+
+        // A staged file changed behind the record is written again from the copy.
+        fs::write(pkg_dir.join("src/main.rs"), "fn main() { planted(); }\n").unwrap();
+        sync_staging(&second, &stage, rel_pkg).unwrap();
+        assert_eq!(
+            fs::read_to_string(pkg_dir.join("src/main.rs")).unwrap(),
+            "fn main() { b(); }\n"
         );
     }
 }

@@ -43,7 +43,7 @@ pub(super) fn keep_source(
     if held(&module.digest, &package.source.directory)? {
         return Ok(());
     }
-    write(&module.digest, &compile::package::contents(files)?)
+    compile::package::copy::keep(&module.digest, files)
 }
 
 /// Keeps the leader's copy of the source `package`'s module is built from, when the package
