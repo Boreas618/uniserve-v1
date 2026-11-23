@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -67,9 +68,9 @@ def main() -> None:
             "BatchMode=yes",
             args.host,
             "--",
-            "python3",
-            "-c",
-            REMOTE,
+            # ssh joins its arguments into one command line for the remote
+            # shell: the program is quoted for that shell as one word.
+            f"python3 -c {shlex.quote(REMOTE)}",
         ],
         input=json.dumps([args.marker, args.pattern]) + "\n",
         capture_output=True,
