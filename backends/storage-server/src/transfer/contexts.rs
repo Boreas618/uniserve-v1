@@ -59,7 +59,7 @@ use super::transport::{LocalRegion, MemoryKind, PerTransport, RemoteRegistration
 
 /// How long an idle GPU transfer session without cross-host RDMA registrations stays warm after
 /// its last hold drops before its CUDA context and mappings are torn down.
-const IDLE_GRACE: Duration = Duration::from_secs(2);
+pub const IDLE_GRACE: Duration = Duration::from_secs(2);
 
 /// How long an idle GPU transfer session that holds cross-host NIXL or Mooncake DMABUF
 /// registrations stays warm after its last hold drops. Tearing down and re-registering hundreds of
@@ -67,7 +67,7 @@ const IDLE_GRACE: Duration = Duration::from_secs(2);
 /// across serving phase lulls and still release when the deployment goes idle or shuts down. The
 /// registrations a session keeps are the local ends of this host's own copies with other hosts,
 /// which no exposure hands another host.
-const RDMA_IDLE_GRACE: Duration = Duration::from_secs(120);
+pub const RDMA_IDLE_GRACE: Duration = Duration::from_secs(120);
 
 /// A value made once, or why it could not be made.
 type Once<T> = OnceLock<Result<T, String>>;
