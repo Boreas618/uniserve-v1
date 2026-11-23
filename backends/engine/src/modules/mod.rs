@@ -828,23 +828,15 @@ mod tests {
     /// alike.
     #[test]
     fn sync_staging_preserves_unchanged_dependencies_and_prunes_removed_root_files() {
-        use sha2::Digest as _;
-
-        // Copies of digests no other source of the user's cache is of.
+        // A copy of the root package `/work/pkg` holding `files`, named by their digest.
         let copied = |files: &[(&str, &str)]| {
-            let digest: String = sha2::Sha256::digest(format!(
-                "{files:?}-{}-{:?}",
-                std::process::id(),
-                std::time::SystemTime::now()
-            ))
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-            let files = files
+            let files: std::collections::BTreeMap<String, Vec<u8>> = files
                 .iter()
                 .map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec()))
                 .collect();
-            compile::package::copy::write(&digest, &files).unwrap();
+            let directory = Path::new("/work/pkg");
+            let (digest, _) = compile::package::digest_of(directory, &files).unwrap();
+            compile::package::copy::write(&digest, directory, &files).unwrap();
             compile::package::copy::tree(&digest).unwrap().unwrap()
         };
         let dir = tempfile::tempdir().unwrap();
