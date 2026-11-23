@@ -204,6 +204,9 @@ struct Handoff {
     connection_fds: Vec<[usize; 3]>,
     #[serde(default)]
     streams: Vec<StreamHandoff>,
+    /// The leader's job records, in creation order; an image that writes none hands over none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    jobs: Vec<JobHandoff>,
     then: Option<Change>,
     /// The submission the next image reads and applies ([`Next::Apply`]); an image that writes
     /// none hands over a revision it began, in `then`, or nothing to converge.
@@ -212,6 +215,114 @@ struct Handoff {
     admissions_paused: bool,
     previous: Option<usize>,
     descriptors: Vec<RawFd>,
+}
+
+// NAME-PENDING: `JobHandoff`, `MediaHandoff`.
+/// One job record as an exec hands it over ([`crate::leader::jobs::Kept`]): the record, the
+/// media it holds by the index of its shared memory's descriptor, and where a running job's
+/// stream stopped.
+#[derive(Debug, Serialize, Deserialize)]
+struct JobHandoff {
+    /// The record, as the request interface's `JobRecord` message.
+    record: Vec<u8>,
+    #[serde(default)]
+    media: Option<MediaHandoff>,
+    #[serde(default)]
+    started_ns: Option<u64>,
+    #[serde(default)]
+    stream: Option<crate::leader::jobs::JobStream>,
+}
+
+/// A medium handed over by descriptor: its media type, its descriptor's index and its length.
+#[derive(Debug, Serialize, Deserialize)]
+struct MediaHandoff {
+    content_type: String,
+    at: usize,
+    length: u64,
+}
+
+/// The job records `kept` as the next image reads them, each medium's shared memory passed by a
+/// descriptor of its own in `descriptors`: the descriptor the medium maps, or, for bytes no
+/// descriptor holds, a sealed copy of them.
+fn hand_jobs(
+    kept: Vec<crate::leader::jobs::Kept>,
+    descriptors: &mut Descriptors,
+) -> anyhow::Result<Vec<JobHandoff>> {
+    use proto::request::ArtifactMedia as _;
+
+    kept.into_iter()
+        .map(|job| {
+            let media = match job.media {
+                Some(media) => {
+                    let bytes = media.bytes.bytes();
+                    let descriptor = match media.bytes.descriptor() {
+                        Some(descriptor) => descriptor.try_clone_to_owned(),
+                        None => proto::media::MappedMedia::copy(bytes).and_then(|copy| {
+                            copy.descriptor()
+                                .context("a copied medium has no descriptor")
+                                .map_err(std::io::Error::other)?
+                                .try_clone_to_owned()
+                        }),
+                    }
+                    .context("passing a job's media to the next image")?;
+                    Some(MediaHandoff {
+                        content_type: media.content_type,
+                        at: descriptors.push(descriptor),
+                        length: bytes.len() as u64,
+                    })
+                }
+                None => None,
+            };
+            Ok(JobHandoff {
+                record: prost::Message::encode_to_vec(&job.record),
+                media,
+                started_ns: job.started_ns,
+                stream: job.stream,
+            })
+        })
+        .collect()
+}
+
+/// The job records `handed` as the previous image kept them, each medium mapped from its
+/// descriptor in `taken`.
+fn taken_jobs(
+    handed: Vec<JobHandoff>,
+    taken: &mut [Option<OwnedFd>],
+) -> anyhow::Result<Vec<crate::leader::jobs::Kept>> {
+    handed
+        .into_iter()
+        .map(|job| {
+            let record: proto::request::wire::JobRecord =
+                prost::Message::decode(&job.record[..]).context("reading a handed job record")?;
+            let media = match job.media {
+                Some(media) => {
+                    let descriptor = take(taken, media.at)?;
+                    let mapped = proto::media::MappedMedia::map(descriptor, media.length)
+                        .with_context(|| format!("mapping the media of job `{}`", record.id))?;
+                    Some(crate::leader::jobs::Media {
+                        content_type: media.content_type,
+                        bytes: Arc::new(mapped),
+                    })
+                }
+                None => None,
+            };
+            Ok(crate::leader::jobs::Kept {
+                record,
+                media,
+                started_ns: job.started_ns,
+                stream: job.stream,
+            })
+        })
+        .collect()
+}
+
+/// Resumes the jobs an exec's pause stopped when the exec does not replace this image.
+struct JobsPaused(Arc<Leader>);
+
+impl Drop for JobsPaused {
+    fn drop(&mut self) {
+        crate::leader::jobs::resume(&self.0);
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -336,6 +447,9 @@ pub(crate) async fn exec(
     // still live, then flush any outbound socket writes before freezing `Connections`.
     let (streams, _streams_paused) = active_streams.pause_all(&connections).await;
     connections.flush_outbound().await;
+    // Then the drivers of the running jobs, whose records go over with their streams.
+    let jobs = leader.jobs().pause().await;
+    let _jobs_paused = JobsPaused(Arc::clone(&leader));
 
     // What can fail without having handed anything over.
     let engines = leader.engine_handoff()?;
@@ -392,6 +506,7 @@ pub(crate) async fn exec(
             ]
         })
         .collect();
+    let jobs = hand_jobs(jobs, &mut descriptors)?;
 
     // The engines' control connections: each is given back to its client unless the exec
     // replaces the image.
@@ -496,6 +611,7 @@ pub(crate) async fn exec(
         connections: connections_handoff,
         connection_fds,
         streams,
+        jobs,
         then,
         submitted,
         admissions_paused: leader.paused(),
@@ -807,6 +923,7 @@ async fn restore(
         connections,
         connection_fds,
         streams,
+        jobs,
         then,
         submitted,
         admissions_paused,
@@ -814,6 +931,7 @@ async fn restore(
         versions,
         ..
     } = handoff;
+    let jobs = taken_jobs(jobs, &mut taken)?;
     let next = match (then, submitted) {
         (_, Some(submitted)) => Next::Apply(submitted),
         (Some(change), None) => Next::Converge(change),
@@ -990,6 +1108,12 @@ async fn restore(
         )
         .context("finishing the deployment the handoff names")?,
     );
+    // The job records go on in this image; their running streams are taken over once it serves.
+    leader.jobs().restore(
+        jobs,
+        &config.server_config.video_jobs,
+        crate::leader::jobs::unix_now(),
+    );
     if let Some((interface, build)) = first_meta {
         let (record, process) = adopted_epoch(
             served_epoch,
@@ -1144,6 +1268,146 @@ fn adopted_epoch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon's hot restart hands its job records to the next image: a completed job keeps
+    /// its record and its video, which crosses by its shared memory's descriptor, and a running
+    /// job, stopped at an event boundary, is taken over where it stopped on the engine that
+    /// computes it, without being cancelled there, and completes in the next image.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_survives_the_daemons_exec() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use proto::request::wire::{self as wire, JobStatus};
+        use proto::request::{Event, FinishReason};
+
+        use crate::leader::jobs::{resume, unix_now};
+        use crate::test_support::{
+            Arrival, SERVED_MODEL, leader_over, scripted_client, video_jobs,
+        };
+
+        let finished = || Event::Finished {
+            reason: FinishReason::Completed,
+            stop_reason: None,
+            prompt_tokens: 4,
+            completion_tokens: 0,
+        };
+        let progress = |completed_steps| Event::MediaProgress {
+            phase: "denoising".to_owned(),
+            completed_steps,
+        };
+        let kept_video = vec![3_u8; 5000];
+        let made_video = vec![9_u8; 7000];
+
+        // The engine as this image reaches it: the first job completes, the second runs on.
+        let submitted = AtomicUsize::new(0);
+        let first_video = kept_video.clone();
+        let (client, before) = scripted_client(1, move |arrival| match arrival {
+            Arrival::Submitted(_) if submitted.fetch_add(1, Ordering::Relaxed) == 0 => {
+                vec![video_jobs::artifact(first_video.clone()), finished()]
+            }
+            Arrival::Submitted(_) => vec![progress(3)],
+            Arrival::TakenOver(_) => Vec::new(),
+        });
+        let leader = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
+        let limits = leader.server_config().video_jobs;
+        let create = || wire::JobCreate {
+            task: Some(wire::ComputeTask {
+                request: video_jobs::request().encode_wire(),
+                ..Default::default()
+            }),
+            record: Some(wire::JobRecord {
+                total_steps: video_jobs::TOTAL_STEPS,
+                ..Default::default()
+            }),
+        };
+        let until = |id: String, holds: fn(&wire::JobRecord) -> bool, jobs| async move {
+            let jobs: Arc<crate::leader::jobs::Jobs> = jobs;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let record = jobs.retrieve(&id, unix_now()).unwrap();
+                if holds(&record) {
+                    return record;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{record:?}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let now = unix_now();
+        let kept = crate::node::serve::create_job(&leader, create(), &[], &limits, now)
+            .await
+            .unwrap();
+        let completed = until(
+            kept.id.clone(),
+            |record| record.status == JobStatus::Completed as i32,
+            Arc::clone(leader.jobs()),
+        )
+        .await;
+        let running = crate::node::serve::create_job(&leader, create(), &[], &limits, now)
+            .await
+            .unwrap();
+        until(
+            running.id.clone(),
+            |record| record.completed_steps == 3,
+            Arc::clone(leader.jobs()),
+        )
+        .await;
+
+        // The exec's pause, and the records as the handoff carries them.
+        let mut descriptors = Descriptors::default();
+        let handed = hand_jobs(leader.jobs().pause().await, &mut descriptors).unwrap();
+        let encoded = service::msgpack::encode(&handed).unwrap();
+        drop(leader);
+        let handed: Vec<JobHandoff> = service::msgpack::decode(&encoded).unwrap();
+        let mut taken = descriptors.0;
+
+        // The next image reaches the same engine, which continues the running request.
+        let rest = made_video.clone();
+        let (client, after) = scripted_client(1, move |arrival| match arrival {
+            Arrival::TakenOver(_) => vec![
+                progress(video_jobs::TOTAL_STEPS),
+                video_jobs::artifact(rest.clone()),
+                finished(),
+            ],
+            Arrival::Submitted(_) => Vec::new(),
+        });
+        let next = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
+        let jobs = taken_jobs(handed, &mut taken).unwrap();
+        next.jobs().restore(jobs, &limits, unix_now());
+        resume(&next);
+
+        let (record, media) = next.jobs().content(&kept.id, unix_now()).unwrap();
+        assert_eq!(record, completed);
+        assert_eq!(media.bytes.bytes(), &kept_video[..]);
+
+        let done = until(
+            running.id.clone(),
+            |record| record.status == JobStatus::Completed as i32,
+            Arc::clone(next.jobs()),
+        )
+        .await;
+        assert_eq!(done.created_at, running.created_at);
+        assert_eq!(done.completed_steps, video_jobs::TOTAL_STEPS);
+        let (_, media) = next.jobs().content(&running.id, unix_now()).unwrap();
+        assert_eq!(media.bytes.bytes(), &made_video[..]);
+
+        let took_over = after
+            .commands
+            .try_iter()
+            .any(|command| matches!(command.kind, Some(wire::command::Kind::Takeover(_))));
+        assert!(
+            took_over,
+            "the next image takes the running request's stream over"
+        );
+        let cancelled = before
+            .commands
+            .try_iter()
+            .any(|command| matches!(command.kind, Some(wire::command::Kind::Cancel(_))));
+        assert!(
+            !cancelled,
+            "the handed request is not cancelled on its engine"
+        );
+    }
 
     #[test]
     fn an_update_report_crosses_the_handoff() {

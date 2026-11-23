@@ -1702,6 +1702,8 @@ impl Node {
             resume(&self.active_streams, stream);
         }
         self.active_streams.set_resume(Some(resume));
+        // The running jobs an exec handed over take their streams over too.
+        crate::leader::jobs::resume(&leader);
         // Wake buffered connections whenever a replica recovers from an engine crash or switches
         // to a newly serving engine client, and start the next engine generation whenever the
         // engine processes the bridge hands bytes to change.
@@ -3152,7 +3154,7 @@ async fn serve_job(
 ///
 /// The refusal of the records (`max_jobs`), of a request that does not decode (400), or of a
 /// request the leader cannot submit (503), whose record is removed.
-async fn create_job(
+pub(crate) async fn create_job(
     leader: &Arc<Leader>,
     create: proto::request::wire::JobCreate,
     slot_coords: &[(u32, u32)],
@@ -3190,7 +3192,7 @@ async fn create_job(
         .submit_routed(request, target(task.prefill_slot), target(task.decode_slot))
         .await;
     let events = match submitted {
-        Ok((events, _served)) => events,
+        Ok((events, (replica, _))) => (events, replica as usize),
         Err(error) => {
             let _ = records.cancel(&record.id, now);
             return Err(refused(503, "server_overloaded", error.to_string()));
