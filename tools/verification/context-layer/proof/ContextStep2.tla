@@ -40,7 +40,7 @@ CmFull(r, c, k) ==
     /\ k * B <= CmKept(r)
     /\ ~CmPassed(r, c, k)
     /\ "KeepFilled" \notin Hazards
-CmPubKey(r, c, k) == BlockKey(ver, c, CmR2(r), k)
+CmPubKey(r, c, k) == BlockKey(ver, c, Salt[r], CmR2(r), k)
 CmDup(r, c, k) == CmFull(r, c, k) /\ Found(CmG(r), CmPubKey(r, c, k))
 CmFresh(r) == {x \in Appended \X Indices : CmFull(r, x[1], x[2]) /\ ~CmDup(r, x[1], x[2])}
 CmClear(r, c, k, j) ==
@@ -54,7 +54,7 @@ CmNewTab(r, c, k) ==
     ELSE IF CmFull(r, c, k) THEN Ref(CmPubKey(r, c, k))
     ELSE tab[r][c][k]
 CmDone(r) == Len(CmR2(r)) >= MaxLen
-CmSnapKey(r, c) == SnapKey(ver, c, CmS(r).inputs, CmBoundary(r))
+CmSnapKey(r, c) == SnapKey(ver, c, Salt[r], CmS(r).inputs, CmBoundary(r))
 CmNewSnaps(r, snaps) == {c \in snaps : ~Found(CmG(r), CmSnapKey(r, c))}
 CmT(r, snaps) ==
     [c \in Contexts |-> [k \in Indices |->
@@ -548,15 +548,15 @@ LEMMA PubEntry ==
 
 (* KeyContent of a block key is a function on Slots.                        *)
 LEMMA BlockKeyFcn ==
-  ASSUME NEW v, NEW c \in Contexts, NEW s, NEW k
-  PROVE  KeyContent(BlockKey(v, c, s, k)) = [j \in Slots |-> KeyContent(BlockKey(v, c, s, k))[j]]
+  ASSUME NEW v, NEW c \in Contexts, NEW z, NEW s, NEW k
+  PROVE  KeyContent(BlockKey(v, c, z, s, k)) = [j \in Slots |-> KeyContent(BlockKey(v, c, z, s, k))[j]]
   <1>1. CASE ByContent[c]
-    <2>1. BlockKey(v, c, s, k) = <<KeyVersion(v), c, "content", SubSeq(s, (k - 1) * B + 1, k * B)>>
+    <2>1. BlockKey(v, c, z, s, k) = <<KeyVersion(v), c, "content", SubSeq(s, (k - 1) * B + 1, k * B), KeySalt(z)>>
       BY <1>1 DEF BlockKey
     <2> QED
       BY <2>1 DEF KeyContent
   <1>2. CASE ~ByContent[c]
-    <2>1. BlockKey(v, c, s, k) = <<KeyVersion(v), c, "prefix", Prefix(s, k * B + KeyAfter(c))>>
+    <2>1. BlockKey(v, c, z, s, k) = <<KeyVersion(v), c, "prefix", Prefix(s, k * B + KeyAfter(c)), KeySalt(z)>>
       BY <1>2 DEF BlockKey
     <2> QED
       BY <2>1 DEF KeyContent
@@ -578,7 +578,7 @@ LEMMA PubKeyed ==
   <1>4. k * B + After[c] <= Len(CmR2(r))
     BY <1>1, <1>2, <1>3 DEF CmHeadFacts
   <1>5. \A j \in Slots :
-          KeyContent(BlockKey(ver, c, CmR2(r), k))[j] = PosContent(ver, c, CmR2(r), (k - 1) * B + j)
+          KeyContent(BlockKey(ver, c, Salt[r], CmR2(r), k))[j] = PosContent(ver, c, CmR2(r), (k - 1) * B + j)
     BY <1>1, <1>3, <1>4, BlockKeyContent DEF CmHeadFacts
   <1>6. \A j \in Slots : pval[r][c][k][j] = PosContent(ver, c, CmR2(r), (k - 1) * B + j)
     <2> SUFFICES ASSUME NEW j \in Slots
@@ -610,8 +610,8 @@ LEMMA PubKeyed ==
       BY ReqTypes DEF IndInv
     <2> QED
       BY <1>3, <2>1
-  <1>8. KeyContent(BlockKey(ver, c, CmR2(r), k))
-          = [j \in Slots |-> KeyContent(BlockKey(ver, c, CmR2(r), k))[j]]
+  <1>8. KeyContent(BlockKey(ver, c, Salt[r], CmR2(r), k))
+          = [j \in Slots |-> KeyContent(BlockKey(ver, c, Salt[r], CmR2(r), k))[j]]
     BY <1>3, BlockKeyFcn
   <1> QED
     BY <1>5, <1>6, <1>7, <1>8 DEF CmPubKey
@@ -659,8 +659,8 @@ LEMMA SnapKeyEver ==
         /\ Prefix(CmS(r).inputs, CmBoundary(r)) = Prefix(CmR2(r), CmBoundary(r))
     BY CommitBoundary
   <1>3. CmSnapKey(r, c)[4] = Prefix(CmS(r).inputs, CmBoundary(r))
-    <2>1. SnapKey(ver, c, CmS(r).inputs, CmBoundary(r))
-            = <<ver, c, "snapshot", Prefix(CmS(r).inputs, CmBoundary(r))>>
+    <2>1. SnapKey(ver, c, Salt[r], CmS(r).inputs, CmBoundary(r))
+            = <<ver, c, "snapshot", Prefix(CmS(r).inputs, CmBoundary(r)), Salt[r]>>
       BY SnapKeyContent
     <2> QED
       BY <2>1 DEF CmSnapKey
@@ -921,7 +921,7 @@ THEOREM StepCommit ==
       <3>1. \A c \in Contexts, k \in Indices : tab'[r][c][k] = None /\ pval'[r][c][k] = Blank
         BY <2>0, EmptyProps
       <3> QED
-        BY <3>1, CellProps DEF IsoI
+        BY <3>1, CellProps DEF IsoI, SaltI
     <2> QED
       BY <2>0, <2>1, <2>2 DEF RInv
   (* The landed request when it continues. *)
@@ -1015,8 +1015,33 @@ THEOREM StepCommit ==
             BY <4>4, <5>1, <5>2, <5>3, NewTabCases
         <4> QED
           BY <4>2, <4>3, <4>4, AppendedDisjointOverwritten
+      (* What a commit maps or publishes is keyed by the request's own salt. *)
+      <3>3. \A c \in Contexts, k \in Indices :
+              IsRef(CmT(r, snaps)[c][k]) => SaltOf(KeyOf(CmT(r, snaps)[c][k])) = Salt[r]
+        <4> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices, IsRef(CmT(r, snaps)[c][k])
+                     PROVE  SaltOf(KeyOf(CmT(r, snaps)[c][k])) = Salt[r]
+          OBVIOUS
+        <4>1. \A x \in Contexts, i \in Indices :
+                IsRef(tab[r][x][i]) => SaltOf(KeyOf(tab[r][x][i])) = Salt[r]
+          BY <1>R DEF RInv, IsoI, SaltI
+        <4>2. SaltOf(CmSnapKey(r, c)) = Salt[r] /\ SaltOf(CmPubKey(r, c, k)) = Salt[r]
+          BY SaltOfKey DEF CmSnapKey, CmPubKey
+        <4>3. CASE c \in Overwritten
+          <5>1. CmT(r, snaps)[c][k] = Ref(CmSnapKey(r, c)) \/ CmT(r, snaps)[c][k] = tab[r][c][k]
+            BY <4>3, CommitCellOw
+          <5> QED
+            BY <4>1, <4>2, <5>1, CellProps
+        <4>4. CASE c \in Appended
+          <5>1. CmT(r, snaps)[c][k] = CmNewTab(r, c, k)
+            BY <4>4, CommitCell
+          <5>2. CmNewTab(r, c, k) = Ref(CmPubKey(r, c, k)) \/ CmNewTab(r, c, k) = tab[r][c][k]
+            BY <4>4, <5>1, NewTabCases
+          <5> QED
+            BY <4>1, <4>2, <5>1, <5>2, CellProps
+        <4> QED
+          BY <4>3, <4>4, AppendedDisjointOverwritten
       <3> QED
-        BY <2>0, <3>1, <3>2 DEF IsoI, Found, Lookup, Known
+        BY <2>0, <3>1, <3>2, <3>3 DEF IsoI, SaltI, Found, Lookup, Known
     <2>4. StepI(r)'
       <3>0. \A j \in 1 .. Len(CmRest(r)) :
               /\ j + 1 \in 1 .. Len(steps[r]) /\ CmRest(r)[j] = steps[r][j + 1]
@@ -1160,7 +1185,7 @@ THEOREM StepCommit ==
     <2>7. RefI(r)'
       <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, IsRef(tab'[r][c][k])
                    PROVE  /\ k * B <= n'[r]
-                          /\ KeyOf(tab'[r][c][k]) = BlockKey(ver', c, rec'[r], k)
+                          /\ KeyOf(tab'[r][c][k]) = BlockKey(ver', c, Salt[r], rec'[r], k)
         BY DEF RefI
       <3>1. tab'[r][c][k] = CmNewTab(r, c, k)
         BY <2>0, CommitCell
@@ -1172,7 +1197,7 @@ THEOREM StepCommit ==
         <4> QED
           BY <2>0, <3>1, <3>2, <4>1, <4>2 DEF CmPubKey
       <3>3. CASE IsRef(tab[r][c][k]) /\ CmNewTab(r, c, k) = tab[r][c][k]
-        <4>1. k * B <= n[r] /\ KeyOf(tab[r][c][k]) = BlockKey(ver, c, rec[r], k)
+        <4>1. k * B <= n[r] /\ KeyOf(tab[r][c][k]) = BlockKey(ver, c, Salt[r], rec[r], k)
           BY <1>5, <3>3 DEF RunI, RefI
         <4>2. /\ c \in Contexts /\ k \in Nat /\ k >= 1 /\ B \in Nat
               /\ After[c] \in Nat /\ After[c] <= 1
@@ -1182,7 +1207,7 @@ THEOREM StepCommit ==
               /\ Len(rec[r]) <= Len(CmR2(r)) /\ Prefix(CmR2(r), Len(rec[r])) = rec[r]
               /\ n[r] < CmM(r)
           BY <1>3, <4>1, <4>2 DEF CmHeadFacts
-        <4>4. BlockKey(ver, c, rec[r], k) = BlockKey(ver, c, CmR2(r), k)
+        <4>4. BlockKey(ver, c, Salt[r], rec[r], k) = BlockKey(ver, c, Salt[r], CmR2(r), k)
           BY <4>2, <4>3, BlockKeyExtend
         <4>5. k * B \in Int /\ n[r] \in Int /\ CmM(r) \in Int
           BY <1>3, <4>2 DEF CmHeadFacts

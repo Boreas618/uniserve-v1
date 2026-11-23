@@ -36,6 +36,9 @@
 (*                  committed positions: a commit publishes what it fills  *)
 (*   C14 Windowed   a running request holds no block its window passed: a  *)
 (*                  commit drops what leaves the window                    *)
+(*   C15 SaltIsolated a shared block a request holds is named under its    *)
+(*                  own isolation key: requests of different isolation     *)
+(*                  keys share no block                                    *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -145,6 +148,13 @@ Filled ==
 Windowed ==
     \A r \in Running : \A c \in Appended, k \in Indices :
         tab[r][c][k] # None => (Window[c] = 0 \/ k * B > n[r] - Window[c])
+
+\* Every shared block a request holds is named under the request's own
+\* isolation key (its adapter, its client's cache salt): a request maps no
+\* block a request of another isolation key published, whatever their tokens.
+SaltIsolated ==
+    \A r \in Requests, c \in Contexts, k \in Indices :
+        IsRef(tab[r][c][k]) => SaltOf(KeyOf(tab[r][c][k])) = Salt[r]
 
 HandoffKeeps ==
     [][\A r \in Requests :

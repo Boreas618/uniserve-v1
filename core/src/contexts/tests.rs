@@ -41,10 +41,16 @@ fn mtp() -> ContextDecl {
 }
 
 fn add(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
+    add_salted(m, home, prompt, Vec::new())
+}
+
+/// Adds a request of isolation key `salt`.
+fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) -> usize {
     let input = Input::AddRequest {
         home,
         prompt,
         inputs: Vec::new(),
+        salt,
     };
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
@@ -167,6 +173,48 @@ fn prefix_hit_maps_shared_blocks_by_key() {
     let d = add(&mut m, 0, vec![7, 2, 3, 4, 5]);
     assert_eq!(admit_request(&mut m, d), (0, Vec::new()));
     assert_eq!(catalogue(&m, 0).len(), 2);
+}
+
+#[test]
+fn requests_of_different_salts_share_no_block_or_snapshot() {
+    // An appended, an overwritten and a `content` context.
+    let vision = ContextDecl::new("vision", Kind::Append, 0, true);
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent(), vision], 1);
+    let prompt = vec![1, 2, 3, 4, 5];
+    let a = add_salted(&mut m, 0, prompt.clone(), b"tenant-a".to_vec());
+    assert_eq!(admit_request(&mut m, a), (0, Vec::new()));
+
+    // The commit publishes both blocks of `kv` and of `vision`, and the snapshot at 4.
+    let top = pick(&mut m, a, 4);
+    place(&mut m, a, top);
+    forward(&mut m, a, Vec::new());
+    let landed = commit(&mut m, a, vec![1]);
+    assert_eq!(landed.committed_pos, 4);
+    assert_eq!(landed.published.len(), 5);
+    let published: Vec<Key> = landed
+        .published
+        .iter()
+        .map(|(_, _, key)| key.digest)
+        .collect();
+
+    // The same prompt under another salt maps nothing: every key it looks up differs.
+    let b = add_salted(&mut m, 0, prompt.clone(), b"tenant-b".to_vec());
+    assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
+    let landed_b = step(&mut m, b, 4, Vec::new());
+    for (_, _, key) in &landed_b.published {
+        assert!(!published.contains(&key.digest));
+    }
+    assert!(landed_b.mapped.is_empty());
+
+    // The same prompt under the first salt starts after the four positions it published,
+    // mapping its four blocks and its snapshot.
+    let c = add_salted(&mut m, 0, prompt, b"tenant-a".to_vec());
+    let (prefix, mapped) = admit_request(&mut m, c);
+    assert_eq!(prefix, 4);
+    assert_eq!(mapped.len(), 5);
+    for (_, _, digest) in &mapped {
+        assert!(published.contains(digest));
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! R5: the SHA-256 chain keys of the context layer's shared blocks.
 //!
-//! A request's record is chained block by block: `chain[0]` is a fixed root and `chain[k]` is
+//! A request's record is chained block by block: `chain[0]` is the root of the request's
+//! isolation key (its salt: an adapter's identity, a client's cache salt) and `chain[k]` is
 //! the [`page_key`] of `chain[k - 1]` over the record's `k`-th block of tokens and the rows of
 //! the prompt's inputs that lie in it ([`Placeholder`]), so the chain value of a prefix is
 //! computed once per block and a key never holds its tokens. A block's tokens at an input's rows
@@ -8,8 +9,10 @@
 //! the block holds key it, as vLLM keys a block by the `mm_hash` of each input it overlaps
 //! (`extra_keys`), so two prompts whose text is the same and whose inputs differ share no block. The key of a
 //! block (or snapshot) is the digest of the declaration's version, the context, the key's form,
-//! the chain value of the prefix it covers, and the tokens past the block a context declared
-//! `after` depends on.
+//! the chain value of the prefix it covers (a `content` block's own tokens and rows chained from
+//! the same root), and the tokens past the block a context declared `after` depends on. Every
+//! key thus covers the salt: requests of different salts never name the same block (C15
+//! `SaltIsolated`).
 //!
 //! Named backend assumption H1: these digests do not collide. Every comparison of keys in the
 //! layer compares digests; the layer's proofs keep each shared position a request maps in a
@@ -28,9 +31,9 @@ use super::types::*;
 
 verus! {
 
-/// The chain value of the empty prefix.
-pub open spec fn spec_chain_root() -> Seq<u8> {
-    spec_sha256(spec_len_prefixed(b"evoserve-context-chain"@))
+/// The chain value of the empty prefix of a request of isolation key `salt`.
+pub open spec fn spec_chain_root(salt: Seq<u8>) -> Seq<u8> {
+    spec_sha256(spec_len_prefixed(b"evoserve-context-chain"@) + spec_len_prefixed(salt))
 }
 
 /// The two words of `x`: its low and high 32 bits.
@@ -77,15 +80,15 @@ pub open spec fn spec_block_words(s: Seq<Token>, x: Seq<Placeholder>, k: nat, b:
         + spec_rows(x, ((k - 1) * b) as int, (k * b) as int)
 }
 
-/// The chain value of the first `k` blocks of `s` (`b` tokens each), whose inputs stand at the
-/// placeholders `x`.
-pub open spec fn spec_chain(s: Seq<Token>, x: Seq<Placeholder>, k: nat, b: nat) -> Seq<u8>
+/// The chain value under `salt` of the first `k` blocks of `s` (`b` tokens each), whose inputs
+/// stand at the placeholders `x`.
+pub open spec fn spec_chain(salt: Seq<u8>, s: Seq<Token>, x: Seq<Placeholder>, k: nat, b: nat) -> Seq<u8>
     decreases k,
 {
     if k == 0 {
-        spec_chain_root()
+        spec_chain_root(salt)
     } else {
-        spec_sha256(spec_page_key_input(spec_chain(s, x, (k - 1) as nat, b), 0, 0, spec_block_words(s, x, k, b)))
+        spec_sha256(spec_page_key_input(spec_chain(salt, s, x, (k - 1) as nat, b), 0, 0, spec_block_words(s, x, k, b)))
     }
 }
 
@@ -111,13 +114,15 @@ pub open spec fn spec_final(ver: nat, ctx: nat, form: KeyForm, chain: Seq<u8>, t
 }
 
 /// The digest of block `k` (0-based) of an appended context over the record `s` with
-/// placeholders `x`: with `content` its own tokens and rows, else the chain of the prefix
-/// through it and the `after` tokens past it (`spec::block_key_spec`).
+/// placeholders `x` of a request of isolation key `salt`: with `content` its own tokens and
+/// rows, else the chain of the prefix through it and the `after` tokens past it
+/// (`spec::block_key_spec`), each chained from `salt`'s root.
 pub open spec fn spec_block_digest(
     ver: nat,
     c: nat,
     by_content: bool,
     after: nat,
+    salt: Seq<u8>,
     s: Seq<Token>,
     x: Seq<Placeholder>,
     k: int,
@@ -128,7 +133,7 @@ pub open spec fn spec_block_digest(
             ver,
             c,
             KeyForm::Content,
-            spec_sha256(spec_page_key_input(spec_chain_root(), 0, 0, spec_block_words(s, x, (k + 1) as nat, b))),
+            spec_sha256(spec_page_key_input(spec_chain_root(salt), 0, 0, spec_block_words(s, x, (k + 1) as nat, b))),
             Seq::empty(),
         )
     } else {
@@ -136,26 +141,34 @@ pub open spec fn spec_block_digest(
             ver,
             c,
             KeyForm::Prefix,
-            spec_chain(s, x, (k + 1) as nat, b),
+            spec_chain(salt, s, x, (k + 1) as nat, b),
             s.subrange((k + 1) * b, (k + 1) * b + after),
         )
     }
 }
 
-/// The digest of the snapshot of an overwritten context at block-aligned depth `d`
-/// (`spec::snap_key_spec`).
-pub open spec fn spec_snap_digest(ver: nat, c: nat, s: Seq<Token>, x: Seq<Placeholder>, d: int, b: nat) -> Seq<u8> {
-    spec_final(ver, c, KeyForm::Snapshot, spec_chain(s, x, (d / (b as int)) as nat, b), Seq::empty())
+/// The digest of the snapshot of an overwritten context at block-aligned depth `d` of a request
+/// of isolation key `salt` (`spec::snap_key_spec`).
+pub open spec fn spec_snap_digest(
+    ver: nat,
+    c: nat,
+    salt: Seq<u8>,
+    s: Seq<Token>,
+    x: Seq<Placeholder>,
+    d: int,
+    b: nat,
+) -> Seq<u8> {
+    spec_final(ver, c, KeyForm::Snapshot, spec_chain(salt, s, x, (d / (b as int)) as nat, b), Seq::empty())
 }
 
-/// The chain value of a prefix depends on the prefix (and the placeholders) alone.
-pub proof fn lemma_chain_prefix(s1: Seq<Token>, s2: Seq<Token>, x: Seq<Placeholder>, k: nat, b: nat)
+/// The chain value of a prefix depends on the salt and the prefix (and the placeholders) alone.
+pub proof fn lemma_chain_prefix(salt: Seq<u8>, s1: Seq<Token>, s2: Seq<Token>, x: Seq<Placeholder>, k: nat, b: nat)
     requires
         (k * b) as int <= s1.len(),
         (k * b) as int <= s2.len(),
         s1.subrange(0, (k * b) as int) =~= s2.subrange(0, (k * b) as int),
     ensures
-        spec_chain(s1, x, k, b) == spec_chain(s2, x, k, b),
+        spec_chain(salt, s1, x, k, b) == spec_chain(salt, s2, x, k, b),
     decreases k,
 {
     if k > 0 {
@@ -166,7 +179,7 @@ pub proof fn lemma_chain_prefix(s1: Seq<Token>, s2: Seq<Token>, x: Seq<Placehold
             assert(s1.subrange(0, (k * b) as int)[i] == s2.subrange(0, (k * b) as int)[i]);
         };
         assert(s1.subrange(0, (p * b) as int) =~= s2.subrange(0, (p * b) as int));
-        lemma_chain_prefix(s1, s2, x, p, b);
+        lemma_chain_prefix(salt, s1, s2, x, p, b);
         assert forall|i: int| 0 <= i < (k * b) as int - (p * b) as int implies
             #[trigger] s1.subrange((p * b) as int, (k * b) as int)[i] == s2.subrange((p * b) as int, (k * b) as int)[i]
         by {
@@ -177,12 +190,13 @@ pub proof fn lemma_chain_prefix(s1: Seq<Token>, s2: Seq<Token>, x: Seq<Placehold
     }
 }
 
-/// The chain value of the empty prefix.
-pub(crate) fn chain_root() -> (res: Key)
+/// The chain value of the empty prefix of a request of isolation key `salt`.
+pub(crate) fn chain_root(salt: &[u8]) -> (res: Key)
     ensures
-        res.0@ == spec_chain_root(),
+        res.0@ == spec_chain_root(salt@),
 {
-    let digest = Digest::new(b"evoserve-context-chain");
+    let mut digest = Digest::new(b"evoserve-context-chain");
+    digest.bytes(salt);
     digest.key()
 }
 
@@ -354,33 +368,34 @@ pub(crate) fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, t
     res
 }
 
-/// The chain values of every block prefix of `s` with placeholders `x`: `res[k]` is
-/// `spec_chain(s, x, k)` for `k` in `0 ..= s.len() / b`.
-pub(crate) fn chain_of(s: &[Token], x: &[Placeholder], b: usize) -> (res: Vec<Key>)
+/// The chain values under `salt` of every block prefix of `s` with placeholders `x`: `res[k]`
+/// is `spec_chain(salt, s, x, k)` for `k` in `0 ..= s.len() / b`.
+pub(crate) fn chain_of(salt: &[u8], s: &[Token], x: &[Placeholder], b: usize) -> (res: Vec<Key>)
     requires
         b >= 1,
     ensures
         res@.len() == (s@.len() as int) / (b as int) + 1,
-        forall|k: int| 0 <= k < res@.len() ==> (#[trigger] res@[k]).0@ == spec_chain(s@, x@, k as nat, b as nat),
+        forall|k: int| 0 <= k < res@.len() ==> (#[trigger] res@[k]).0@ == spec_chain(salt@, s@, x@, k as nat, b as nat),
 {
     let mut res: Vec<Key> = Vec::new();
-    res.push(chain_root());
-    extend_chain(&mut res, s, x, b);
+    res.push(chain_root(salt));
+    extend_chain(&mut res, Ghost(salt@), s, x, b);
     res
 }
 
-/// Extends `chain` (the chain values of a prefix of `s`'s blocks) through every block of `s`.
-pub(crate) fn extend_chain(chain: &mut Vec<Key>, s: &[Token], x: &[Placeholder], b: usize)
+/// Extends `chain` (the chain values under `salt` of a prefix of `s`'s blocks) through every
+/// block of `s`.
+pub(crate) fn extend_chain(chain: &mut Vec<Key>, Ghost(salt): Ghost<Seq<u8>>, s: &[Token], x: &[Placeholder], b: usize)
     requires
         b >= 1,
         1 <= old(chain)@.len() <= (s@.len() as int) / (b as int) + 1,
         forall|k: int| 0 <= k < old(chain)@.len() ==>
-            (#[trigger] old(chain)@[k]).0@ == spec_chain(s@, x@, k as nat, b as nat),
+            (#[trigger] old(chain)@[k]).0@ == spec_chain(salt, s@, x@, k as nat, b as nat),
     ensures
         final(chain)@.len() == (s@.len() as int) / (b as int) + 1,
         forall|k: int| 0 <= k < old(chain)@.len() ==> final(chain)@[k] == old(chain)@[k],
         forall|k: int| 0 <= k < final(chain)@.len() ==>
-            (#[trigger] final(chain)@[k]).0@ == spec_chain(s@, x@, k as nat, b as nat),
+            (#[trigger] final(chain)@[k]).0@ == spec_chain(salt, s@, x@, k as nat, b as nat),
 {
     let full = s.len() / b;
     while chain.len() <= full
@@ -390,7 +405,7 @@ pub(crate) fn extend_chain(chain: &mut Vec<Key>, s: &[Token], x: &[Placeholder],
             1 <= chain@.len() <= full + 1,
             forall|k: int| 0 <= k < old(chain)@.len() ==> chain@[k] == old(chain)@[k],
             forall|k: int| 0 <= k < chain@.len() ==>
-                (#[trigger] chain@[k]).0@ == spec_chain(s@, x@, k as nat, b as nat),
+                (#[trigger] chain@[k]).0@ == spec_chain(salt, s@, x@, k as nat, b as nat),
             old(chain)@.len() <= chain@.len(),
         decreases full + 1 - chain@.len(),
     {
@@ -401,19 +416,21 @@ pub(crate) fn extend_chain(chain: &mut Vec<Key>, s: &[Token], x: &[Placeholder],
         }
         let next = chain_next(&chain[k - 1], s, x, k, b);
         proof {
-            assert(next.0@ == spec_chain(s@, x@, k as nat, b as nat));
+            assert(next.0@ == spec_chain(salt, s@, x@, k as nat, b as nat));
         }
         chain.push(next);
     }
 }
 
 /// The digest of block `k` of an appended context over the record `s` with placeholders `x`,
-/// whose chain values are `chain` (`spec_block_digest`).
+/// whose chain values under `salt` are `chain` (`spec_block_digest`). A `content` block is
+/// chained from `chain[0]`, the salt's root.
 pub(crate) fn block_digest(
     ver: usize,
     c: usize,
     by_content: bool,
     after: usize,
+    Ghost(salt): Ghost<Seq<u8>>,
     s: &[Token],
     x: &[Placeholder],
     chain: &Vec<Key>,
@@ -424,9 +441,9 @@ pub(crate) fn block_digest(
         b >= 1,
         (k + 1) * b + after <= s@.len(),
         chain@.len() == (s@.len() as int) / (b as int) + 1,
-        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(s@, x@, j as nat, b as nat),
+        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, s@, x@, j as nat, b as nat),
     ensures
-        res.0@ == spec_block_digest(ver as nat, c as nat, by_content, after as nat, s@, x@, k as int, b as nat),
+        res.0@ == spec_block_digest(ver as nat, c as nat, by_content, after as nat, salt, s@, x@, k as int, b as nat),
 {
     let len = s.len();
     proof {
@@ -438,8 +455,10 @@ pub(crate) fn block_digest(
         assert(s@.len() == len);
     }
     if by_content {
-        let root = chain_root();
-        let one = chain_next(&root, s, x, k + 1, b);
+        let one = chain_next(&chain[0], s, x, k + 1, b);
+        proof {
+            assert(chain@[0].0@ == spec_chain(salt, s@, x@, 0, b as nat));
+        }
         let none: Vec<Token> = Vec::new();
         final_digest(ver, c, KeyForm::Content, &one, none.as_slice())
     } else {
@@ -452,10 +471,12 @@ pub(crate) fn block_digest(
 }
 
 /// The digest of the snapshot at block-aligned depth `d` of an overwritten context over the
-/// record with placeholders `x` whose chain values are `chain` (`spec_snap_digest`).
+/// record with placeholders `x` whose chain values under `salt` are `chain`
+/// (`spec_snap_digest`).
 pub(crate) fn snap_digest(
     ver: usize,
     c: usize,
+    Ghost(salt): Ghost<Seq<u8>>,
     s: &[Token],
     x: &[Placeholder],
     chain: &Vec<Key>,
@@ -466,9 +487,9 @@ pub(crate) fn snap_digest(
         b >= 1,
         d <= s@.len(),
         chain@.len() == (s@.len() as int) / (b as int) + 1,
-        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(s@, x@, j as nat, b as nat),
+        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, s@, x@, j as nat, b as nat),
     ensures
-        res.0@ == spec_snap_digest(ver as nat, c as nat, s@, x@, d as int, b as nat),
+        res.0@ == spec_snap_digest(ver as nat, c as nat, salt, s@, x@, d as int, b as nat),
 {
     proof {
         assert((d as int) / (b as int) <= (s@.len() as int) / (b as int)) by (nonlinear_arith)

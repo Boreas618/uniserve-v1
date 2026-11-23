@@ -16,4 +16,6 @@ MCContent == [c \in {"swa", "enc"} |-> c = "enc"]
 MCAhead == [c \in {"swa", "enc"} |-> 0]
 MCAfter == [c \in {"swa", "enc"} |-> 0]
 MCHome == [r \in {"r1", "r2"} |-> "g1"]
+\* One isolation key for every request: the blocks they publish are shared.
+MCSalt == [r \in {"r1", "r2"} |-> "s1"]
 ============================================================

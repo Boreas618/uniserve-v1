@@ -16,11 +16,11 @@ Mask(s) == [i \in 1 .. Len(s) |-> IF s[i] \in Rows THEN "p" ELSE s[i]]
 
 \* `BlockKey` of `Contexts`, with hazard `RowsUnkeyed`: a key over the
 \* prompt's placeholder tokens instead of the rows' identities.
-InputBlockKey(v, c, s, k) ==
+InputBlockKey(v, c, x, s, k) ==
     LET t == IF "RowsUnkeyed" \in Hazards THEN Mask(s) ELSE s IN
     IF ByContent[c]
-    THEN <<KeyVersion(v), c, "content", SubSeq(t, (k - 1) * B + 1, k * B)>>
-    ELSE <<KeyVersion(v), c, "prefix", Prefix(t, k * B + KeyAfter(c))>>
+    THEN <<KeyVersion(v), c, "content", SubSeq(t, (k - 1) * B + 1, k * B), KeySalt(x)>>
+    ELSE <<KeyVersion(v), c, "prefix", Prefix(t, k * B + KeyAfter(c)), KeySalt(x)>>
 
 MCPrompt == [r \in {"r1", "r2"} |-> IF r = "r1" THEN <<"x1", "x2", "a">> ELSE <<"y1", "y2", "a">>]
 MCNext(s) == "a"
@@ -31,4 +31,6 @@ MCContent == [c \in MCContexts |-> c = "rows"]
 MCAhead == [c \in MCContexts |-> 0]
 MCAfter == [c \in MCContexts |-> 0]
 MCHome == [r \in {"r1", "r2"} |-> "g1"]
+\* One isolation key for every request: the blocks they publish are shared.
+MCSalt == [r \in {"r1", "r2"} |-> "s1"]
 ============================================================

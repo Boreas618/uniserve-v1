@@ -15,4 +15,6 @@ MCContent == [c \in {"mtp"} |-> FALSE]
 MCAhead == [c \in {"mtp"} |-> 1]
 MCAfter == [c \in {"mtp"} |-> 1]
 MCHome == [r \in {"r1", "r2"} |-> "g1"]
+\* One isolation key for every request: the blocks they publish are shared.
+MCSalt == [r \in {"r1", "r2"} |-> "s1"]
 ============================================================
