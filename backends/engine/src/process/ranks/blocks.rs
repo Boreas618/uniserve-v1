@@ -23,7 +23,8 @@ use proto::config::{
     BlockConfig, BlockWeights, DEFAULT_BLOCK, HeadProjection, SequenceParallel, WorkerGroupConfig,
 };
 
-use super::model::Collective;
+use super::model::{Collective, ModelRunner};
+use crate::memory::offload::Scope;
 
 /// The axes of a model-parallel block in the order its places run over them, fastest first.
 const AXES: [Axis; 4] = [Axis::Sequence, Axis::Tensor, Axis::Gather, Axis::Pipeline];
@@ -37,7 +38,8 @@ pub(crate) fn whole(declared: &[Block]) -> bool {
 
 /// The blocks `group` runs, by name, for a model that declares `declared`: the ones the group
 /// states, or every declared block on the one rank of a group that states the whole model alone
-/// (the `model` block the command line's shorthand states), each at degree one.
+/// (the `model` block the command line's shorthand states), each at degree one and keeping its
+/// weights where the `model` block states.
 ///
 /// # Errors
 ///
@@ -61,9 +63,20 @@ pub(crate) fn stated(
                 names(declared)
             );
         }
+        // Every block keeps its weights where the whole model's statement keeps them.
+        let weights = group
+            .blocks
+            .get(DEFAULT_BLOCK)
+            .map_or(BlockWeights::Device, |block| block.weights);
         return Ok(declared
             .iter()
-            .map(|block| (block.name.clone(), BlockConfig::parallel(vec![0])))
+            .map(|block| {
+                let config = BlockConfig {
+                    weights,
+                    ..BlockConfig::parallel(vec![0])
+                };
+                (block.name.clone(), config)
+            })
             .collect());
     }
     if let Some(name) = group
@@ -173,6 +186,64 @@ pub(crate) fn place(
         places.insert(name, mesh);
     }
     Ok(places)
+}
+
+/// The checkpoint tensors the blocks that hold the rank placed at `placed` of `group` keep in host
+/// storage (`weights = "host"`), for a model that declares `declared` (`None` for a model that is
+/// one whole block, which its group's `model` block states): the components of each such block,
+/// or every tensor when one of them reads a flat checkpoint's own shards. `None` when every block
+/// that holds the rank keeps its weights in device storage.
+///
+/// # Errors
+///
+/// A group [`stated`] refuses.
+pub(crate) fn offloaded(
+    declared: Option<&[Block]>,
+    group: &WorkerGroupConfig,
+    placed: &BTreeMap<String, DeviceMesh>,
+) -> Result<Option<Scope>> {
+    let Some(declared) = declared else {
+        let host = group
+            .blocks
+            .get(DEFAULT_BLOCK)
+            .is_some_and(|block| block.weights == BlockWeights::Host);
+        return Ok(host.then_some(Scope::Whole));
+    };
+
+    let mut components = std::collections::BTreeSet::new();
+    for (name, config) in stated(declared, group)? {
+        if config.weights != BlockWeights::Host || !placed.contains_key(&name) {
+            continue;
+        }
+        let block = declared
+            .iter()
+            .find(|block| block.name == name)
+            .context("a stated block is declared")?;
+        if block.components.is_empty() {
+            return Ok(Some(Scope::Whole));
+        }
+        components.extend(block.components.iter().cloned());
+    }
+    Ok((!components.is_empty()).then_some(Scope::Components(components)))
+}
+
+impl ModelRunner {
+    /// The checkpoint tensors this rank's blocks keep in host storage ([`offloaded`]); `None` for
+    /// a rank that keeps every weight in device storage.
+    ///
+    /// # Errors
+    ///
+    /// A rank no group places, or a group [`stated`] refuses.
+    pub(crate) fn offloaded(&self) -> Result<Option<Scope>> {
+        let group = self
+            .worker_group()
+            .with_context(|| format!("the deployment states no worker group {}", self.group))?;
+        offloaded(
+            self.declared.as_deref().map(Vec::as_slice),
+            group,
+            &self.member.blocks,
+        )
+    }
 }
 
 /// One kind of the collective groups a deployment's blocks form: the groups along `axis` of the
@@ -325,9 +396,6 @@ fn mesh_at(config: &BlockConfig, place: usize) -> Result<DeviceMesh> {
 
 /// Checks that `block` admits the statement `config` of degrees `degrees`.
 fn admits(block: &Block, degrees: [usize; 4], config: &BlockConfig) -> Result<()> {
-    if config.weights == BlockWeights::Host {
-        bail!("it states `weights = \"host\"`, and its ranks keep every weight in device storage");
-    }
     match &block.partition {
         Partition::Mesh(axes) => {
             if config.distribution.is_some() {
@@ -710,6 +778,66 @@ mod tests {
 
         check(&declared, &groups).unwrap();
         assert_eq!(unread(&declared, &groups).unwrap(), ["transformer_ref"]);
+    }
+
+    /// A rank keeps in host storage the components of the blocks that hold it and state
+    /// `weights = "host"`: a denoiser's network and VAEs on every rank of the group, nothing of a
+    /// text encoder that keeps its weights on the device, and the whole model of a text model
+    /// whose `model` block states it, or of a one-rank group that states the whole model so.
+    #[test]
+    fn a_rank_keeps_the_components_of_its_host_blocks_in_host_storage() {
+        let mut declared = declared();
+        declared[0].components = vec!["text_encoder".to_owned()];
+        declared[1].components = vec!["transformer".to_owned(), "vae".to_owned()];
+        declared[2].components = vec!["vae".to_owned()];
+        declared[3].components = vec!["audio_vae".to_owned()];
+        let mut groups = group(
+            4,
+            2,
+            r#"sequence_parallel = { kind = "ulysses", ulysses_degree = 4 }
+            weights = "host""#,
+        );
+        check(&declared, &groups).unwrap();
+
+        let components = |names: &[&str]| {
+            Some(Scope::Components(
+                names.iter().map(|name| (*name).to_owned()).collect(),
+            ))
+        };
+        for rank in 0..4 {
+            let placed = place(&declared, &groups[0], rank).unwrap();
+            assert_eq!(
+                offloaded(Some(&declared), &groups[0], &placed).unwrap(),
+                components(&["transformer", "vae"])
+            );
+        }
+
+        // Every block on the device keeps nothing in host storage.
+        groups[0].blocks.get_mut("transformer").unwrap().weights = BlockWeights::Device;
+        let placed = place(&declared, &groups[0], 0).unwrap();
+        assert_eq!(offloaded(Some(&declared), &groups[0], &placed).unwrap(), None);
+
+        // The model block of a text model, and the whole model on one rank.
+        let whole = parse(
+            r#"
+            [[worker_groups]]
+            id = "model"
+            ranks = ["cuda:0"]
+            queue_depth = 2
+
+            [worker_groups.blocks.model]
+            weights = "host"
+            "#,
+        );
+        assert_eq!(
+            offloaded(None, &whole[0], &BTreeMap::new()).unwrap(),
+            Some(Scope::Whole)
+        );
+        let placed = place(&declared, &whole[0], 0).unwrap();
+        assert_eq!(
+            offloaded(Some(&declared), &whole[0], &placed).unwrap(),
+            components(&["audio_vae", "text_encoder", "transformer", "vae"])
+        );
     }
 
     #[test]

@@ -1081,8 +1081,16 @@ fn load_rank(
         let room = binding::Room::of(&quota, device.memory_info()?.free, client.epoch());
         room.quota.min(room.free)
     };
+    // A rank whose blocks keep their weights in host storage holds its layer stack's matrices
+    // there, as the meta load places them, before the load reads any (`memory::offload`).
+    let loads = planned.into_loads();
+    if let Some(scope) = model_runner.offloaded()? {
+        store
+            .offload(&loads, &scope)
+            .context("placing the layer stack's weights in host storage")?;
+    }
     let asked = store
-        .ask_room(&planned.into_loads(), available)
+        .ask_room(&loads, available)
         .context("making room for the epoch's weights")?;
     if asked > 0 {
         tracing::info!(
