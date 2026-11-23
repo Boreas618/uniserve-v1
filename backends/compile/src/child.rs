@@ -25,6 +25,12 @@
 //! reaper and stays in the tree the limits account. The reaper kills the whole tree once the
 //! program exits or the base asks it to, and it watches a pipe whose only writer is the base (its
 //! lifeline): the base's exit, however it happens, closes the pipe and the reaper kills the tree.
+//! The reaper leads a session of its own, so a signal sent to the base's process group or session
+//! (the daemon ending an engine's session, the Storage Server shooting down an engine's group)
+//! never ends the reaper together with the base, which would leave the tree with no process to
+//! end it: the reaper sees the lifeline close and ends the tree itself. The tree holds none of the
+//! base's descriptors (the reaper closes them before it starts the program), so it holds nothing
+//! of the base's once the base is gone.
 //! A cgroup would hold the tree as well; the subreaper needs no delegated cgroup hierarchy, which
 //! a container's read-only cgroup file system does not give.
 //!
@@ -509,6 +515,10 @@ unsafe fn reap(prepared: &Prepared) -> ! {
             prepared.status,
         ];
         close_others(&keep);
+        // Out of the base's session and process group: the signals that end the base's session
+        // or group end the base, whose lifeline then ends this tree, and never this reaper
+        // before it ended the tree (a freshly forked process leads no group, so this succeeds).
+        libc::setsid();
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 
         // The base's signal mask and its ignored SIGPIPE are the base's own; the program starts
