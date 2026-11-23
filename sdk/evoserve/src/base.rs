@@ -872,6 +872,11 @@ pub fn controller_trial() -> Option<crate::controller::Trial> {
     service::<dyn ControllerHostObject>().trial()
 }
 
+/// The lifecycle events the base lends to the controller's call (`controller::events()`).
+pub fn controller_events() -> Vec<crate::controller::Event> {
+    service::<dyn ControllerHostObject>().events()
+}
+
 /// The three kinds of metric a package writes.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use evoserve::controller::Trial;
+use evoserve::controller::{Event, Trial};
 use evoserve::interface::Interface;
 use evoserve::objects::{ClockObject, ControllerHostObject, LogObject, SeriesObject, StatsObject};
 use evoserve::options::Options;
@@ -83,6 +83,8 @@ pub(crate) struct ControllerContext {
     pub(crate) trial: Option<Trial>,
     pub(crate) now_ns: u64,
     pub(crate) series: BTreeMap<String, SeriesReadings>,
+    /// The lifecycle events the call lends (`controller::events()`), oldest first.
+    pub(crate) events: Vec<Event>,
 }
 
 #[derive(Clone)]
@@ -93,6 +95,10 @@ struct SharedState {
 impl ControllerHostObject for SharedState {
     fn trial(&self) -> Option<Trial> {
         self.ctx.load().trial.clone()
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.ctx.load().events.clone()
     }
 }
 
@@ -227,11 +233,26 @@ const FAILED_PERIOD_NS: u64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Asked {
     /// Every registered controller: an update's judgment, during its preparation or its trial,
-    /// in which the answer `Some(trial.kept)` keeps the kept side.
+    /// in which the answer `Some(trial.kept)` keeps the kept side; and a call that lends
+    /// lifecycle events, which every controller observes once.
     Every,
     /// The controllers whose period has elapsed at this instant (nanoseconds of the base's
     /// clock), each then due again one period later: the daemon's periodic call.
     Due(u64),
+}
+
+impl Asked {
+    /// Which controllers a call lending `context` asks: every one for an update's judgment and
+    /// for a call that lends lifecycle events, so each controller observes each event once;
+    /// otherwise, when the daemon `answers` per controller (from `CONTROLLER_ANSWERS` on), the
+    /// ones due at the call's instant. A daemon of an earlier version asks every controller.
+    pub(crate) fn of(context: &ControllerContext, answers: bool) -> Self {
+        if answers && context.trial.is_none() && context.events.is_empty() {
+            Self::Due(context.now_ns)
+        } else {
+            Self::Every
+        }
+    }
 }
 
 /// One controller's answer to `Controller::tune`.
@@ -452,6 +473,7 @@ mod tests {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), SeriesReadings::from_samples(&[*value])))
                 .collect(),
+            events: Vec::new(),
         }
     }
 
@@ -461,6 +483,17 @@ mod tests {
             trial: None,
             now_ns,
             series: BTreeMap::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// The lifecycle event of an engine of replica `replica` entering `state` at `at_ns`.
+    fn engine_event(at_ns: u64, replica: u32, state: &str) -> Event {
+        Event {
+            at: Instant::from_nanos(at_ns),
+            source: "engine".to_owned(),
+            kind: state.to_owned(),
+            labels: [("replica".to_owned(), replica.to_string())].into(),
         }
     }
 
@@ -601,5 +634,37 @@ mod tests {
         let due = start + 1_000_000_000;
         let next = host.tune(&options, periodic(due), Asked::Due(due));
         assert_eq!(asked(&next), ["stepping", "trial"]);
+    }
+
+    /// A call that lends lifecycle events asks every controller, due or not, and each reads the
+    /// events it lends: `stepping` asks for one more running request per event.
+    #[test]
+    fn a_call_lending_events_asks_every_controller_with_them() {
+        let builtins = registry::tree_builtins().expect("build builtins wasm");
+        let mut host =
+            ControllerHost::open(builtins, Some(deployment())).expect("open controller host");
+        let options = sample_options(&[]);
+        let start = 10_000_000_000;
+        let first = periodic(start);
+        let first = host.tune(&options, first.clone(), Asked::of(&first, true));
+        assert_eq!(asked(&first), ["dynamo.planner", "stepping", "trial"]);
+
+        // No controller is due a millisecond later, yet two events reach every one.
+        let mut lending = periodic(start + 1_000_000);
+        lending.events = vec![
+            engine_event(start, 0, "failed"),
+            engine_event(start + 1, 0, "starting"),
+        ];
+        let tuned = host.tune(&options, lending.clone(), Asked::of(&lending, true));
+        assert_eq!(asked(&tuned), ["dynamo.planner", "stepping", "trial"]);
+        let mut stepped = options.clone();
+        stepped.max_running_requests += 3;
+        assert!(
+            tuned.answers.contains(&Answer {
+                controller: "stepping".to_owned(),
+                proposed: Some(stepped),
+            }),
+            "{tuned:?}"
+        );
     }
 }

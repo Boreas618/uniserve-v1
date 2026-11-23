@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use evoserve::allocator::{Arena, Page};
 use evoserve::base::test_objects::{Dispatcher, scope};
-use evoserve::controller::Trial;
+use evoserve::controller::{Event, Trial};
 use evoserve::interface::Interface;
 use evoserve::objects::{
     AllocatorHostObject, ClockObject, ControllerHostObject, QueueObject, RequestStoreObject,
@@ -68,6 +68,8 @@ pub struct Base {
     series: Vec<(String, f64)>,
     now: u64,
     trial: Option<Trial>,
+    /// The lifecycle events `controller::events()` lends, oldest first.
+    events: Vec<Event>,
 }
 
 impl Default for Base {
@@ -98,12 +100,18 @@ impl Base {
             series: Vec::new(),
             now: 0,
             trial: None,
+            events: Vec::new(),
         }
     }
 
     /// Sets the active update trial observed by `controller::trial()`.
     pub fn set_trial(&mut self, trial: Option<Trial>) {
         self.trial = trial;
+    }
+
+    /// Sets the lifecycle events `controller::events()` lends, oldest first.
+    pub fn set_events(&mut self, events: Vec<Event>) {
+        self.events = events;
     }
 
     /// The options the base serves with.
@@ -382,6 +390,10 @@ impl SeriesObject for SeriesReader {
 impl ControllerHostObject for Base {
     fn trial(&self) -> Option<Trial> {
         self.trial.clone()
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.events.clone()
     }
 }
 

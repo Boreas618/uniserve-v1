@@ -804,6 +804,23 @@ message TuneControllers {
   uint64 now_ns = 4;
   // Time-series readings visible via `stats(name).window(...)`.
   repeated SeriesSnapshot series = 5;
+  // From version `CONTROLLER_EVENTS` on: the deployment's lifecycle events
+  // recorded since the previous call that lent events, oldest first, which
+  // `controller::events()` returns. A call that lends events asks every
+  // controller.
+  repeated ControllerEvent events = 6;
+}
+
+// One lifecycle event lent to controllers (`evoserve::controller::Event`).
+message ControllerEvent {
+  // When the daemon recorded it, in nanoseconds since the UNIX epoch.
+  uint64 at_ns = 1;
+  // What it happened to: `update`, `engine`, `node`, `process` or `revision`.
+  string source = 2;
+  // What happened to it: the phase or state entered, or how it ended.
+  string kind = 3;
+  // What names it and what the daemon states of it.
+  map<string, string> labels = 4;
 }
 
 // Aggregated readings of one named time series supplied to controllers.

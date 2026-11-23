@@ -2426,6 +2426,7 @@ impl MainProcess {
                         }),
                         now_ns: 1_000_000_000,
                         series,
+                        events: Vec::new(),
                     };
                     // Any controller that answers the kept side's options abandons it.
                     let tuned = host.tune(&target_opts, ctx, controllers::Asked::Every);
@@ -2669,10 +2670,21 @@ impl MainProcess {
                         },
                     );
                 }
+                let events = req
+                    .events
+                    .into_iter()
+                    .map(|event| evoserve::controller::Event {
+                        at: evoserve::time::Instant::from_nanos(event.at_ns),
+                        source: event.source,
+                        kind: event.kind,
+                        labels: event.labels.into_iter().collect(),
+                    })
+                    .collect();
                 let ctx = controllers::ControllerContext {
                     trial,
                     now_ns: req.now_ns,
                     series,
+                    events,
                 };
                 let mut guard = service::lock(&slot);
                 if guard.is_none() {
@@ -2690,14 +2702,10 @@ impl MainProcess {
                 let host = guard
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))?;
-                // An update's judgment asks every controller; a periodic call those due. A
-                // daemon of a version before `CONTROLLER_ANSWERS` asks every controller every
+                // A daemon of a version before `CONTROLLER_ANSWERS` asks every controller every
                 // call and reads the first options one returned.
                 let answering = agreed.0 >= proto::CONTROLLER_ANSWERS;
-                let asked = match ctx.trial {
-                    None if answering => controllers::Asked::Due(req.now_ns),
-                    _ => controllers::Asked::Every,
-                };
+                let asked = controllers::Asked::of(&ctx, answering);
                 let tuned = host.tune(&options, ctx, asked);
                 let mut answers = Vec::with_capacity(tuned.answers.len());
                 for answer in tuned.answers {

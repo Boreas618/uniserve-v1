@@ -242,6 +242,8 @@ struct Reading {
 
 /// Snapshot handed by the daemon to the engine's wasm `ControllerHost` (`TuneControllers`).
 pub(crate) struct TrialSample {
+    /// The options the controllers read: the target's, which `options` encodes.
+    pub(crate) read: evoserve::options::Options,
     pub(crate) options: Vec<u8>,
     pub(crate) trial: Vec<u8>,
     pub(crate) kept: Vec<u8>,
@@ -385,6 +387,8 @@ pub(crate) struct Trial {
     baselines: Vec<Baseline>,
     stats: Option<Stats>,
     began: Instant,
+    /// When the trial began, in nanoseconds since the UNIX epoch: the controllers' clock.
+    began_ns: u64,
     counts: (u64, u64),
     target_options: evoserve::options::Options,
     kept_options: evoserve::options::Options,
@@ -405,11 +409,21 @@ impl Trial {
             baselines,
             stats: None,
             began: Instant::now(),
+            began_ns: super::controllers::unix_nanos(),
             counts,
             target_options,
             kept_options,
             reading: None,
         }
+    }
+
+    /// A receiver of the readings of each replica the trial judges: each changes with every
+    /// report of that replica's schedulers.
+    pub(crate) fn readings(&self) -> Vec<watch::Receiver<u64>> {
+        self.baselines
+            .iter()
+            .map(|replica| replica.observer.records())
+            .collect()
     }
 
     /// Attaches the deployment's observation time-series store for metric sampling.
@@ -496,15 +510,16 @@ impl Trial {
         let kept = evoserve::abi::encode(&self.kept_options).ok()?;
         let trial_state = evoserve::controller::Trial {
             kept: self.kept_options.clone(),
-            since: evoserve::time::Instant::from_nanos(0),
+            since: evoserve::time::Instant::from_nanos(self.began_ns),
             phase: evoserve::controller::TrialPhase::Trial,
         };
         let trial = evoserve::abi::encode(&trial_state).ok()?;
         Some(TrialSample {
+            read: self.target_options.clone(),
             options,
             trial,
             kept,
-            now_ns: elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+            now_ns: self.began_ns.saturating_add(nanoseconds(elapsed)),
             series,
         })
     }

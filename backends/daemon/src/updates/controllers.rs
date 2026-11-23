@@ -1,0 +1,507 @@
+//! The loop that calls the deployment's controllers (`evoserve::controller::Controller`) while it
+//! serves, and acts on what they answer.
+//!
+//! The controllers execute in an engine (`TuneControllers`); this loop decides when they are
+//! called and with what, and carries out their answers. It calls them:
+//!
+//! - when the next is due, as the engine states (`ControllerDecision::next_ns`): each
+//!   controller every `period`;
+//! - at each lifecycle event the observation store records (an update entering a phase, a
+//!   replica's engine changing its serving state, an engine process starting or ending, a
+//!   revision ending), lending each event to every controller once (`controller::events()`);
+//! - while an update is on trial, at each report of the trial's schedulers, with the trial's
+//!   readings as series and the kept side's options (`controller::trial()`).
+//!
+//! An answer equal to the kept side's options rolls the update on trial back; any other answer
+//! that differs from the options the controller read is a [`Proposal`], which the node submits as
+//! the next package with the controller as its submitter. While an update is in flight and not
+//! yet on trial (preparing, switching) no controller is called: the events recorded meanwhile are
+//! lent at the next call.
+
+use std::time::Duration;
+
+use proto::admin::Phase;
+use proto::request::wire;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+use crate::engine::client::{EngineOp, EngineReply};
+use crate::leader::Leader;
+use crate::leader::prepare::request_counts;
+use crate::observation::{Event, Kind, Store};
+use crate::updates::observe::{controller_options, next_record};
+
+/// How long the loop waits to look again when it cannot call the controllers (no engine serves,
+/// an update is in flight and not on trial, a call failed).
+const RETRY: Duration = Duration::from_secs(1);
+
+/// The most lifecycle events one call lends; the rest are lent at the next call, made at once.
+const LENT_PER_CALL: usize = 256;
+
+/// The kinds of the store's events that are lifecycle events; of the `log` events, only those of
+/// the sources [`SOURCES`] are.
+const KINDS: [&str; 3] = ["log", "process", "revision"];
+
+/// The writers of `log` events whose events are lifecycle events (`node/status.rs`).
+const SOURCES: [&str; 3] = ["update", "engine", "node"];
+
+/// Nanoseconds since the UNIX epoch now: the clock of `evoserve::time::Instant`, of the events
+/// lent and of the controllers' periods.
+pub(crate) fn unix_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+        })
+}
+
+/// The options a controller returned that differ from those it read, which the node submits as
+/// the next package with `controller` as the revision's submitter.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Proposal {
+    /// The key the controller is registered under.
+    pub(crate) controller: String,
+    /// The options it was called with.
+    pub(crate) read: evoserve::options::Options,
+    /// The options it returned.
+    pub(crate) proposed: evoserve::options::Options,
+}
+
+/// Why the loop woke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    /// The next controller is due, or the loop looks again after [`RETRY`].
+    Due,
+    /// The store appended an event, of whichever kind.
+    Appended,
+    /// A scheduler of the trial in flight reported.
+    Reading,
+}
+
+/// Calls the controllers of `leader`'s deployment until `stop`, lending the lifecycle events
+/// `store` records from now on, and sends each answer that proposes other options to
+/// `proposals`. Ends when `stop` is cancelled or the store is gone.
+pub(crate) async fn run(
+    leader: std::sync::Arc<Leader>,
+    store: Store,
+    proposals: mpsc::UnboundedSender<Proposal>,
+    stop: CancellationToken,
+) {
+    let mut appended = store.subscribe();
+    // The last event the controllers were lent, or that the loop passed over: the controllers
+    // observe what happens from when the deployment serves.
+    let mut lent = *appended.borrow_and_update();
+    let mut due = Instant::now();
+    let mut readings: Option<(u64, Vec<tokio::sync::watch::Receiver<u64>>)> = None;
+
+    loop {
+        let records = readings
+            .as_mut()
+            .map_or(&mut [][..], |(_, records)| records.as_mut_slice());
+        let wake = tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep_until(due) => Wake::Due,
+            changed = appended.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                Wake::Appended
+            }
+            () = next_record(records) => Wake::Reading,
+        };
+
+        // The trial whose readings the loop waits on follows the update in flight.
+        let updater = leader.updater();
+        let in_flight = updater.in_flight();
+        if readings.as_ref().map(|(number, _)| *number) != in_flight.map(|(number, _)| number)
+            || readings.is_none()
+        {
+            readings = updater.trial_readings();
+        }
+
+        // The events after the last lent, up to the last appended: an appended event that is
+        // no lifecycle event calls no controller.
+        let last = *appended.borrow_and_update();
+        let (events, read_to) = lifecycle(&store, lent, last);
+        if wake == Wake::Appended && events.is_empty() {
+            lent = read_to;
+            continue;
+        }
+
+        let judged = match in_flight {
+            None => None,
+            Some((number, Phase::Trial)) => {
+                match updater.sample_trial(number, request_counts()) {
+                    Some(sample) => Some((number, sample)),
+                    // The trial has not begun yet: its follower begins it once it saw the phase.
+                    None => {
+                        due = due.min(Instant::now() + RETRY);
+                        continue;
+                    }
+                }
+            }
+            Some(_) => {
+                due = Instant::now() + RETRY;
+                continue;
+            }
+        };
+        if wake == Wake::Reading && judged.is_none() {
+            continue;
+        }
+
+        let Some(client) = leader.any_client() else {
+            due = Instant::now() + RETRY;
+            continue;
+        };
+        // An engine of a version before `CONTROLLER_ANSWERS` keeps no periods and answers only
+        // the first controller's options: the calls wait for an engine of this image.
+        if client
+            .interface()
+            .is_some_and(|version| version < proto::CONTROLLER_ANSWERS)
+        {
+            due = Instant::now() + RETRY;
+            continue;
+        }
+
+        let (read, op, kept) = match judged {
+            Some((number, sample)) => (
+                sample.read,
+                EngineOp::TuneControllers {
+                    options: sample.options,
+                    trial: Some(sample.trial),
+                    now_ns: sample.now_ns,
+                    series: sample.series,
+                    events,
+                },
+                Some((number, sample.kept)),
+            ),
+            None => {
+                let config = leader.serving_config();
+                let read = controller_options(&config, &config.update_config.rollback, None);
+                let options = match evoserve::abi::encode(&read) {
+                    Ok(options) => options,
+                    Err(error) => {
+                        warn!("the controllers' options do not encode: {error}");
+                        due = Instant::now() + RETRY;
+                        continue;
+                    }
+                };
+                let op = EngineOp::TuneControllers {
+                    options,
+                    trial: None,
+                    now_ns: unix_nanos(),
+                    series: Vec::new(),
+                    events,
+                };
+                (read, op, None)
+            }
+        };
+
+        let (answers, next_ns) = match client.operate(op).await {
+            Ok(EngineReply::ControllerDecision { answers, next_ns }) => (answers, next_ns),
+            Ok(other) => {
+                warn!(
+                    ?other,
+                    "the engine answered the controllers' call otherwise"
+                );
+                due = Instant::now() + RETRY;
+                continue;
+            }
+            Err(error) => {
+                debug!(%error, "the controllers were not called");
+                due = Instant::now() + RETRY;
+                continue;
+            }
+        };
+        // The events this call lent are not lent again.
+        lent = read_to;
+        due = match next_ns {
+            Some(next_ns) => {
+                Instant::now() + Duration::from_nanos(next_ns.saturating_sub(unix_nanos()))
+            }
+            None => Instant::now() + RETRY,
+        };
+        if read_to < last {
+            // More lifecycle events wait than one call lends.
+            due = Instant::now();
+        }
+
+        for (controller, proposed) in answers {
+            let Some(proposed) = proposed else {
+                continue;
+            };
+            if let Some((number, kept)) = &kept
+                && proposed == *kept
+            {
+                if let Some(failure) = updater.controller_rollback(
+                    *number,
+                    &controller,
+                    "it returned the kept side's options".to_owned(),
+                ) {
+                    warn!(
+                        number,
+                        controller,
+                        reason = %failure.reason,
+                        "a controller rolls the update on trial back"
+                    );
+                }
+                continue;
+            }
+            match evoserve::abi::decode::<evoserve::options::Options>(&proposed) {
+                Ok(proposed) if proposed != read => {
+                    let proposal = Proposal {
+                        controller,
+                        read: read.clone(),
+                        proposed,
+                    };
+                    if proposals.send(proposal).is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => warn!(controller, "a controller's options do not decode: {error}"),
+            }
+        }
+    }
+}
+
+/// The lifecycle events `store` appended after the event `after` and up to `last`, at most
+/// [`LENT_PER_CALL`] of them, as the controllers are lent them, and the last event they cover:
+/// `last` when every one was read, else the last one lent.
+fn lifecycle(store: &Store, after: u64, last: u64) -> (Vec<wire::ControllerEvent>, u64) {
+    let kinds: Vec<String> = KINDS.iter().map(|kind| (*kind).to_owned()).collect();
+    let mut events = Vec::new();
+    let mut read_to = after;
+    loop {
+        let batch = store.events_of(&kinds, read_to, LENT_PER_CALL);
+        let Some(end) = batch.last().map(|event| event.id) else {
+            return (events, last.max(after));
+        };
+        for event in batch.into_iter().filter(|event| event.id <= last) {
+            read_to = event.id;
+            if let Some(lent) = lent(&event) {
+                events.push(lent);
+                if events.len() == LENT_PER_CALL {
+                    return (events, read_to);
+                }
+            }
+        }
+        if end >= last {
+            return (events, last.max(after));
+        }
+    }
+}
+
+/// The lifecycle event `event` lends controllers, if it is one: its writer as the source, the
+/// phase or state it entered as its kind, and its labels with its plain fields beside them.
+fn lent(event: &Event) -> Option<wire::ControllerEvent> {
+    let field = |name: &str| event.fields.get(name).and_then(|value| value.as_str());
+    let (source, kind) = match event.kind {
+        Kind::Log => {
+            let source = event.labels.get("source")?.as_str();
+            let kind = match source {
+                "update" => field("phase"),
+                "engine" => field("to"),
+                "node" => field("state"),
+                _ => None,
+            }?;
+            (source, kind)
+        }
+        Kind::Process => ("process", field("state")?),
+        Kind::Revision => ("revision", field("result").unwrap_or("ended")),
+        Kind::Request | Kind::Span => return None,
+    };
+    if event.kind == Kind::Log && !SOURCES.contains(&source) {
+        return None;
+    }
+
+    let mut labels: std::collections::HashMap<String, String> = event
+        .labels
+        .iter()
+        .filter(|(name, _)| name.as_str() != "source")
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    for (name, value) in &event.fields {
+        if name == "message" || labels.contains_key(name) {
+            continue;
+        }
+        let value = match value {
+            serde_json::Value::String(value) => value.clone(),
+            serde_json::Value::Number(value) => value.to_string(),
+            serde_json::Value::Bool(value) => value.to_string(),
+            _ => continue,
+        };
+        labels.insert(name.clone(), value);
+    }
+    let at_ns = event
+        .time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+        });
+    Some(wire::ControllerEvent {
+        at_ns,
+        source: source.to_owned(),
+        kind: kind.to_owned(),
+        labels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use proto::request::{Event as RequestEvent, FinishReason};
+
+    use super::*;
+    use crate::observation::{Fields, Labels};
+    use crate::test_support::{SCRIPTED_PERIOD, leader_over, recorder, scripted_client};
+
+    /// A deployment of one scripted engine whose controller loop runs over `store`, with the
+    /// receiver of the loop's proposals.
+    struct Deployment {
+        engine: crate::test_support::ScriptedEngine,
+        proposed: mpsc::UnboundedReceiver<Proposal>,
+        store: Store,
+        stop: CancellationToken,
+    }
+
+    impl Deployment {
+        fn start() -> Self {
+            let (client, engine) = scripted_client(1, |_| {
+                vec![RequestEvent::Finished {
+                    reason: FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 1,
+                }]
+            });
+            let leader = Arc::new(leader_over(
+                crate::test_support::SERVED_MODEL.to_owned(),
+                vec![Arc::new(client)],
+            ));
+            let store = recorder().store().clone();
+            let (proposals, proposed) = mpsc::unbounded_channel();
+            let stop = CancellationToken::new();
+            tokio::spawn(run(leader, store.clone(), proposals, stop.clone()));
+            Self {
+                engine,
+                proposed,
+                store,
+                stop,
+            }
+        }
+
+        /// The next call of the controllers the engine received, within `within`.
+        async fn next_call(&self, within: Duration) -> Option<wire::TuneControllers> {
+            let deadline = std::time::Instant::now() + within;
+            loop {
+                if let Ok(call) = self.engine.tuned.try_recv() {
+                    return Some(call);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    impl Drop for Deployment {
+        fn drop(&mut self) {
+            self.stop.cancel();
+        }
+    }
+
+    /// The `log` event of source `engine` that replica `replica`'s engine went to `state`.
+    fn engine_went(store: &Store, replica: usize, state: &str) {
+        let labels: Labels = [
+            ("source".to_owned(), "engine".to_owned()),
+            ("replica".to_owned(), replica.to_string()),
+        ]
+        .into();
+        let mut fields = Fields::new();
+        fields.insert("from".to_owned(), "serving".into());
+        fields.insert("to".to_owned(), state.into());
+        fields.insert("message".to_owned(), "the engine changed".into());
+        store.append(Kind::Log, labels, fields, 1);
+    }
+
+    /// The controllers are called once each period the engine states, lending no event while
+    /// none was recorded.
+    #[tokio::test]
+    async fn the_controllers_are_called_each_period() {
+        let deployment = Deployment::start();
+
+        let first = deployment
+            .next_call(Duration::from_secs(5))
+            .await
+            .expect("the controllers are called as the deployment serves");
+        let second = deployment
+            .next_call(Duration::from_secs(5))
+            .await
+            .expect("the controllers are called again once due");
+        let period = u64::try_from(SCRIPTED_PERIOD.as_nanos()).unwrap();
+        assert!(
+            second.now_ns >= first.now_ns + period,
+            "{first:?} {second:?}"
+        );
+        assert!(
+            first.trial.is_none() && first.events.is_empty(),
+            "{first:?}"
+        );
+        assert!(second.events.is_empty(), "{second:?}");
+    }
+
+    /// A lifecycle event recorded calls the controllers at once, lending it, and it is lent
+    /// once; what the controller then proposes reaches the node with the options it read. A
+    /// request's event is no lifecycle event and calls no controller.
+    #[tokio::test]
+    async fn a_lifecycle_event_calls_the_controllers_with_it() {
+        let mut deployment = Deployment::start();
+        deployment
+            .next_call(Duration::from_secs(5))
+            .await
+            .expect("the first call");
+
+        deployment
+            .store
+            .append(Kind::Request, Labels::new(), Fields::new(), 1);
+        engine_went(&deployment.store, 0, "failed");
+        let call = deployment
+            .next_call(SCRIPTED_PERIOD / 2)
+            .await
+            .expect("the event calls the controllers before the period ends");
+        assert_eq!(call.events.len(), 1, "{call:?}");
+        let event = &call.events[0];
+        assert_eq!(
+            (event.source.as_str(), event.kind.as_str()),
+            ("engine", "failed")
+        );
+        assert_eq!(event.labels.get("replica").map(String::as_str), Some("0"));
+        assert_eq!(
+            event.labels.get("from").map(String::as_str),
+            Some("serving")
+        );
+        assert!(!event.labels.contains_key("message"), "{event:?}");
+
+        let proposal = tokio::time::timeout(Duration::from_secs(5), deployment.proposed.recv())
+            .await
+            .expect("the controller's answer is proposed")
+            .expect("the loop runs");
+        assert_eq!(proposal.controller, "stepping");
+        assert_eq!(
+            proposal.proposed.max_running_requests,
+            proposal.read.max_running_requests + 1
+        );
+
+        let next = deployment
+            .next_call(Duration::from_secs(5))
+            .await
+            .expect("the next periodic call");
+        assert!(next.events.is_empty(), "an event is lent once: {next:?}");
+    }
+}

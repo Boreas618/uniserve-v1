@@ -29,7 +29,12 @@ pub(crate) enum Arrival<'a> {
 pub(crate) struct ScriptedEngine {
     pub(crate) submitted: Receiver<proto::request::Request>,
     pub(crate) commands: Receiver<wire::Command>,
+    /// Each call of the deployment's controllers, as the engine received it.
+    pub(crate) tuned: Receiver<wire::TuneControllers>,
 }
+
+/// How often the controllers a scripted engine stands for are due ([`scripted_client`]).
+pub(crate) const SCRIPTED_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Default test engine info.
 pub(crate) fn engine_info() -> EngineInfo {
@@ -159,6 +164,7 @@ pub(crate) fn scripted_client_with(
 
     let (submissions, submitted) = std::sync::mpsc::channel();
     let (commanded, commands) = std::sync::mpsc::channel();
+    let (tunes, tuned) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("scripted-engine".into())
         .spawn(move || {
@@ -312,6 +318,37 @@ pub(crate) fn scripted_client_with(
                         };
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
+                    // The deployment's controllers this engine stands for are one, `stepping`, due
+                    // every `SCRIPTED_PERIOD`, which asks for one more running request for each
+                    // lifecycle event a call lends and answers nothing to a call that lends none.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::TuneControllers(tune)),
+                    })) => {
+                        let proposed = (!tune.events.is_empty()).then(|| {
+                            let mut options: evoserve::options::Options =
+                                evoserve::abi::decode(&tune.options)
+                                    .expect("the daemon lends options that decode");
+                            options.max_running_requests +=
+                                u32::try_from(tune.events.len()).unwrap_or(u32::MAX);
+                            evoserve::abi::encode(&options).expect("the options encode")
+                        });
+                        let period = u64::try_from(SCRIPTED_PERIOD.as_nanos()).unwrap_or(u64::MAX);
+                        let decision = wire::ControllerDecision {
+                            answers: vec![wire::ControllerAnswer {
+                                controller: "stepping".to_owned(),
+                                proposed,
+                            }],
+                            next_ns: Some(tune.now_ns.saturating_add(period)),
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: tune.id,
+                            reports: Some(wire::operated::Reports::ControllerDecision(decision)),
+                            ..Default::default()
+                        };
+                        let _ = tunes.send(tune);
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
                     Some(
                         wire::to_engine::Kind::Engine(_) | wire::to_engine::Kind::ConditionPart(_),
                     )
@@ -339,6 +376,7 @@ pub(crate) fn scripted_client_with(
         ScriptedEngine {
             submitted,
             commands,
+            tuned,
         },
     )
 }
