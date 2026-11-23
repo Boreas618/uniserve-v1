@@ -232,8 +232,11 @@ enum Handling {
     /// The request waits for these processes to be shot down.
     Wait(Vec<Holder>),
     /// A peer's exposure, checked and resolved, responded once the Transfer
-    /// Server registered its ranges.
+    /// Server placed its ranges.
     Exposing(transfers::Exposing),
+    /// The end of a peer's written exposure by this number, responded once the Transfer Server
+    /// copied its places into its ranges.
+    Landing(u64),
     /// A response whose descriptors travel with it and are not the
     /// server's to keep: the queue pairs of a session.
     Descriptors(Response, Vec<OwnedFd>),
@@ -901,6 +904,10 @@ impl Server {
                     self.begin_exposure(id, request_id, exposing);
                     self.send_events();
                 }
+                Ok(Handling::Landing(exposure)) => {
+                    self.begin_landing(id, request_id, exposure);
+                    self.send_events();
+                }
                 Ok(Handling::Moving {
                     deployment,
                     to_host,
@@ -1013,9 +1020,11 @@ impl Server {
                 role @ Role::Peer { .. },
             ) => {
                 Self::peer_of(&role, deployment)?;
-                self.expose(deployment, ranges, *transport, *write)
+                self.expose(id, deployment, ranges, *transport, *write)
             }
-            (Request::Unexpose { exposure }, Role::Peer { .. }) => Ok(self.unexpose(id, *exposure)),
+            (Request::Unexpose { exposure, land }, Role::Peer { .. }) => {
+                Ok(self.unexpose(id, *exposure, *land))
+            }
             (Request::Peers { secret }, role) => self.admit_peers(id, &role, *secret),
             (Request::Finished { task, results }, Role::Connector) => {
                 self.finished(*task, results);

@@ -322,12 +322,12 @@ mod device {
             );
         }
 
-        // Once the tasks ended and their exposures with them, neither
-        // Transfer Server holds a GPU's context: NVML lists neither on a GPU
-        // either used.
+        // Once the tasks ended and their exposures with them, the destination's Transfer Server
+        // holds no GPU's context: NVML lists it on no GPU it used. The source's keeps the
+        // destination's staging, and the GPU it lies on, while the destination's connection
+        // to it stays open.
         let nvml = platform::Nvml::init().unwrap();
-        let pids =
-            [&source_host, &destination_host].map(|host| transfer_pid(&host.socket, None) as u32);
+        let pids = [transfer_pid(&destination_host.socket, None) as u32];
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         for device in [first, last] {
             let uuid = device.uuid().unwrap();
@@ -340,6 +340,78 @@ mod device {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
+        }
+    }
+
+    /// A WRITE into another host's device storage, as a handoff's push writes: the task ends
+    /// once the other host landed the bytes from the staging it keeps for this host into the
+    /// written range, so the range holds them as the task's end is reported, and no byte
+    /// beside it changed. A second task finds the staging registered and lands its bytes too.
+    #[test]
+    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    fn a_write_into_another_host_lands_its_bytes_before_the_task_ends() {
+        let source_host = rdma_host(false);
+        let destination_host = rdma_host(false);
+        let [first] = gpus::<1>();
+        let granularity = DeviceAllocation::granularity(first).unwrap();
+        let len = (64 << 20) / granularity * granularity;
+
+        // The host written into: an exclusive tensor of a known pattern.
+        let mut written_head = peer_head(&destination_host.socket);
+        let claim = written_head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut written_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
+        let before = pattern(len, 21);
+        let (written, written_fd) = device_storage(first, &before);
+        written_worker
+            .put_whole(
+                vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
+                &[(record(first, len), written_fd.as_fd())],
+            )
+            .unwrap();
+
+        // The writing host: an exclusive tensor of another pattern.
+        let mut writing_head = peer_head(&source_host.socket);
+        let claim = writing_head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut writing_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
+        let source_bytes = pattern(len, 23);
+        let (_source, source_fd) = device_storage(first, &source_bytes);
+        writing_worker
+            .put_whole(
+                vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
+                &[(record(first, len), source_fd.as_fd())],
+            )
+            .unwrap();
+
+        let destination = endpoint(&destination_host.socket);
+        let mut expected = before.clone();
+        for (from, to, bytes) in [(5, 4099, len / 4), (len / 2, 13, len / 3)] {
+            let task = writing_worker
+                .copy(
+                    vec![span(
+                        tensor_region(1),
+                        from as u64,
+                        remote_region(&destination, tensor_region(3)),
+                        to as u64,
+                        bytes as u64,
+                    )],
+                    Priority::Promotion,
+                    1,
+                )
+                .unwrap();
+            assert_eq!(
+                end_of(&mut writing_worker, task),
+                (bytes as u64, TaskStatus::Complete)
+            );
+            expected[to..to + bytes].copy_from_slice(&source_bytes[from..from + bytes]);
+            assert_eq!(
+                first_difference(&device_bytes(&written), &expected),
+                None,
+                "the written tensor differs from the expected bytes as the task ended"
+            );
         }
     }
 
@@ -520,7 +592,7 @@ mod device {
                 Some(exported(unknown, 0))
             ]
         );
-        peer.unexpose(exposure).unwrap();
+        peer.unexpose(exposure, false).unwrap();
 
         let mut destination_head = peer_head(&destination_host.socket);
         let claim = destination_head

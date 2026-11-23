@@ -691,9 +691,10 @@ impl Client {
         }
     }
 
-    /// See [`Request::Unexpose`].
-    pub fn unexpose(&mut self, exposure: u64) -> Result<()> {
-        match self.request(&Request::Unexpose { exposure }, &[])?.0 {
+    /// See [`Request::Unexpose`]: a written exposure's places are copied into its ranges first
+    /// when `land`.
+    pub fn unexpose(&mut self, exposure: u64, land: bool) -> Result<()> {
+        match self.request(&Request::Unexpose { exposure, land }, &[])?.0 {
             Response::Unexposed => Ok(()),
             other => Err(unexpected("unexpose", &other)),
         }

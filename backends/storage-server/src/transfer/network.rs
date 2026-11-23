@@ -11,19 +11,21 @@
 //! this host's name and a port of its own, created at its first use too
 //! ([`Network::engine`]). Either serves both ends of a READ:
 //!
-//! - **Source.** The server has the Transfer Server register the byte ranges
-//!   a peer asked it to expose ([`Event::Register`]), each range on its own and
-//!   for that exposure alone ([`register`]): host storage at its mapping in the
-//!   process, device storage at its mapping in its GPU's session. A range is
-//!   registered for remote reads alone unless the exposure is written, so no
-//!   peer WRITEs storage it was given to read, and a peer's operation that
-//!   reaches past a range fails at the adapter of this host. The exposure
-//!   ([`Exposure`]) holds its registrations, the allocations they lie in and
-//!   the holds on their GPUs until the server ends it ([`Event::Deregister`]):
-//!   its registrations are then undone first, after which no RDMA operation of
-//!   another host reaches the ranges, and the Transfer Server reports so
-//!   ([`Request::Deregistered`]). The report of a registration carries each
-//!   range and the agent's metadata taken after the registrations.
+//! - **Source.** The server has the Transfer Server place the byte ranges a
+//!   peer asked it to expose ([`Event::Register`]) in the staging it keeps for
+//!   the peer's connection on each range's end ([`register`],
+//!   [`super::staging`]): storage this process created for that peer alone and
+//!   registered with the agent once, which a READ's ranges are copied into
+//!   first. A peer's operations reach its own places alone, never the ranges,
+//!   and an operation past a place fails at the adapter of this host when it
+//!   leaves the peer's staging. The exposure ([`Exposure`]) holds its places,
+//!   the allocations its ranges lie in and the holds on their GPUs until the
+//!   server ends it ([`Event::Deregister`]): a written exposure whose peer ended
+//!   it after its task completed is landed first, its places copied into its
+//!   ranges, and the Transfer Server then reports its end
+//!   ([`Request::Deregistered`]). The report of a placement carries each
+//!   range's place and the agent's metadata, which changes only when a staging
+//!   is registered, so a peer loads it again only then.
 //! - **Destination.** A task's move from another host names that host's
 //!   Storage Server by its endpoint; so does a move into another host, which
 //!   a WRITE copies, read from this host's storage. Before the task's pieces are queued,
@@ -36,7 +38,11 @@
 //!   destination with this agent; network copy threads then post the READs
 //!   ([`super::threads`]). Once the task ended, its exposures end
 //!   ([`Network::unexpose`]), so that the other host releases what it holds
-//!   for them, GPU contexts among them.
+//!   for them, GPU contexts among them: a written one landed when the task
+//!   completed, which the task's end waits for. The exposures a task makes of
+//!   one host wait while this process's live exposures there and theirs
+//!   would take more than [`STAGING_BYTES`] of its staging, unless none is
+//!   live: the bound of a peer's staging on a host.
 //!
 //! A source whose creator recorded its device allocation's fabric handle
 //! ([`Registration::fabric`]) is copied over the NVLink fabric instead,
@@ -48,12 +54,11 @@
 //!
 //! An agent's name is unique to its process, so a peer whose Transfer
 //! Server restarted responds with another agent: its metadata is loaded and
-//! the previous agent's forgotten, and the new one registers the regions
-//! afresh, since its server gives it every allocation again. A Transfer
-//! Engine's segment is opened afresh at each exposure, so its description
-//! states what the engine registered for it. Regions are exposed for each
-//! task, not remembered between tasks: a region's allocation, and its
-//! registration, may change between two tasks.
+//! the previous agent's forgotten, and the new one makes and registers the
+//! staging afresh. A Transfer Engine's segment is opened afresh at each
+//! exposure, so its description states what the engine registered for it.
+//! Ranges are exposed for each task, not remembered between tasks: a range's
+//! allocation may change between two tasks, and only the staging stays.
 //!
 //! A source whose span takes the Transfer Engine is the engine's to carry: no
 //! fabric handle replaces its READ.
@@ -76,7 +81,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ::storage::Client;
 use ::storage::protocol::{
-    Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, TaskFailure,
+    Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, STAGING_BYTES, TaskFailure,
 };
 use ::storage::settings::Transports;
 use evoserve::kv::Transport;
@@ -84,6 +89,7 @@ use evoserve::kv::Transport;
 use super::contexts::Hold;
 use super::mooncake;
 use super::nixl;
+use super::staging::{self, Place, Staging, Way};
 use super::storage::{Mapping, nixl_key};
 use super::transport::{
     Flight, LocalRegion, MemoryKind, RemoteEndpoint, RemoteRegistration, RowTransfer, nixl_segment,
@@ -163,7 +169,8 @@ impl HostsTable {
                 })
                 .filter_map(|(key, entry)| {
                     let state = ::service::lock(&entry.slot.state);
-                    if state.busy {
+                    // A slot whose exposures are live keeps the staging they reserved.
+                    if state.busy || state.exposed > 0 {
                         return None;
                     }
                     let connected = state.host.as_ref().is_some_and(|h| h.connection.is_some());
@@ -225,6 +232,9 @@ struct HostSlot {
 struct HostState {
     busy: bool,
     host: Option<Host>,
+    /// The bytes of this process's live exposures at the host, and of those it asked for:
+    /// what its staging there holds for them ([`STAGING_BYTES`]).
+    exposed: u64,
 }
 
 struct HostGuard<'a> {
@@ -265,6 +275,33 @@ impl Drop for HostGuard<'_> {
 }
 
 impl HostSlot {
+    /// Reserves `bytes` of this process's staging at the host for an exposure, waiting while
+    /// the live exposures there and these would take more than [`STAGING_BYTES`] and some are
+    /// live; returns at once with an error if `cancelled` becomes set while waiting.
+    fn reserve(&self, bytes: u64, cancelled: &AtomicBool) -> Result<(), (TaskFailure, String)> {
+        let mut state = ::service::lock(&self.state);
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(copy(
+                    "the task was cancelled while waiting for room in a staging".into(),
+                ));
+            }
+            if state.exposed == 0 || state.exposed.saturating_add(bytes) <= STAGING_BYTES {
+                state.exposed = state.exposed.saturating_add(bytes);
+                return Ok(());
+            }
+            state = ::service::wait(&self.available, state);
+        }
+    }
+
+    /// Returns `bytes` an exposure reserved ([`Self::reserve`]) and wakes those waiting.
+    fn unreserve(&self, bytes: u64) {
+        let mut state = ::service::lock(&self.state);
+        state.exposed = state.exposed.saturating_sub(bytes);
+        drop(state);
+        self.available.notify_all();
+    }
+
     /// Acquires exclusive ownership of this peer's connection, returning immediately with an
     /// error if `cancelled` becomes set while waiting.
     fn acquire(
@@ -365,10 +402,19 @@ pub(super) struct Inbound {
     pub(super) local_pitch: u64,
 }
 
-/// An exposure of another host a task READs, which it ends when it ends.
+/// An exposure of another host a task READs or WRITEs, which it ends when it ends: its bytes,
+/// which it reserved of this process's staging there, and whether it is written, which lands it
+/// when its task completed.
 pub(super) struct Lease {
     endpoint: String,
     exposure: u64,
+    bytes: u64,
+    write: bool,
+}
+
+/// Whether any of `leases` is written: their task's end waits for them to land.
+pub(super) fn lands(leases: &[Lease]) -> bool {
+    leases.iter().any(|lease| lease.write)
 }
 
 /// The ranges of other hosts' regions a task's exposures registered, by `(endpoint, deployment,
@@ -419,24 +465,44 @@ fn coalesced(moves: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
-/// What an exposure to another host holds until the server ends it: its registrations of the
-/// exposed ranges, the allocations they lie in and the holds on the GPUs of the device ones.
-/// The fields drop in their order: the registrations first, so that no operation of another
-/// host reaches a range once its mapping may go, then the allocations, whose last reference
-/// unmaps them, then the holds, whose last one closes a GPU's session.
+/// What an exposure to another host holds until the server ends it: each range's place in the
+/// peer's staging, the allocations the ranges lie in with each range's offset there, and the
+/// holds on the GPUs of the device ones. The fields drop in their order: the places first,
+/// which return to their staging, then the allocations, whose last reference unmaps them, then
+/// the holds, whose last one closes a GPU's session.
 pub(super) struct Exposure {
-    registrations: Vec<RemoteRegistration>,
-    mappings: Vec<Arc<Mapping>>,
-    holds: Vec<Hold>,
+    places: Vec<Place>,
+    ranges: Vec<(Arc<Mapping>, u64)>,
+    holds: Vec<Option<Hold>>,
 }
 
-/// One byte range of an allocation of this host to register for an exposure: the allocation,
-/// the hold on its GPU for device storage, and the range's offset and bytes in it.
+impl Exposure {
+    /// Copies each place into its range: the landing of a written exposure whose peer's
+    /// operations completed. Returns once every copy completed.
+    pub(super) fn land(&self) -> Result<(), String> {
+        let ranges: Vec<staging::Range<'_>> = self
+            .ranges
+            .iter()
+            .zip(&self.holds)
+            .map(|((mapped, offset), hold)| staging::Range {
+                mapped,
+                hold: hold.as_ref(),
+                offset: *offset,
+            })
+            .collect();
+        staging::copy(&ranges, &self.places, Way::Land)
+    }
+}
+
+/// One byte range of an allocation of this host to place for an exposure: the allocation, the
+/// hold on its GPU for device storage, the range's offset and bytes in it, and the staging of
+/// the exposure's peer at the range's end.
 pub(super) struct Exposing {
     pub(super) mapped: Arc<Mapping>,
     pub(super) hold: Option<Hold>,
     pub(super) offset: u64,
     pub(super) bytes: u64,
+    pub(super) staging: Arc<Staging>,
 }
 
 /// A failure of this host's part of a READ: a registration, a GPU context, the
@@ -526,8 +592,8 @@ impl Network {
                     len,
                     key: nixl_key(),
                 };
-                // A read-only host allocation registers for reads alone so remote peers cannot
-                // write through it; device allocations register ReadWrite.
+                // A read-only host allocation registers for reads alone, so no operation writes
+                // through it; device allocations register ReadWrite.
                 let access = if writable {
                     nixl::Access::ReadWrite
                 } else {
@@ -711,7 +777,8 @@ impl Network {
         match self.expose_wanted(moves, cancelled, &mut leases) {
             Ok(sources) => Ok((sources, leases)),
             Err(failed) => {
-                self.unexpose(leases);
+                // Nothing of a task whose exposures failed was written: none lands.
+                let _ = self.unexpose(leases, false);
                 Err(failed)
             }
         }
@@ -765,16 +832,20 @@ impl Network {
                         })
                 })
                 .collect();
+            let write = direction == Direction::Write;
+            let bytes = extents.iter().map(|extent| extent.bytes).sum();
             let (peer, exposure, ranges) = self.expose(
                 &endpoint,
                 &deployment,
-                (extents.clone(), direction == Direction::Write),
+                (extents.clone(), write, bytes),
                 transport,
                 cancelled,
             )?;
             leases.push(Lease {
                 endpoint: endpoint.clone(),
                 exposure,
+                bytes,
+                write,
             });
             if ranges.len() != extents.len() {
                 return Err(copy(format!(
@@ -829,31 +900,50 @@ impl Network {
         Ok(sources)
     }
 
-    /// End `leases`, the exposures of other hosts a task READ from. A host
-    /// that cannot be reached ended them already: its server ends a peer's
-    /// exposures when the peer's connection closes.
-    pub(super) fn unexpose(&self, leases: Vec<Lease>) {
+    /// End `leases`, the exposures of other hosts a task READ from and WROTE into, landing the
+    /// written ones when `land` (their task completed). A host that cannot be reached ended them
+    /// already: its server ends a peer's exposures when the peer's connection closes. Returns
+    /// why a landing failed, or why a host did not answer one: the written bytes then did not
+    /// reach their ranges.
+    pub(super) fn unexpose(&self, leases: Vec<Lease>, land: bool) -> Result<(), String> {
+        let mut failure = None;
         for lease in leases {
+            let landed = land && lease.write;
             let Some(slot) = self.existing_host(&lease.endpoint) else {
+                if landed {
+                    failure.get_or_insert(format!("{} was not reached to land", lease.endpoint));
+                }
                 continue;
             };
             let disconnected = {
                 let Ok(mut host) = slot.acquire(None) else {
                     continue;
                 };
-                if let Some((_, client)) = &mut host.connection
-                    && let Err(error) = client.unexpose(lease.exposure)
-                {
+                let ended = match &mut host.connection {
+                    Some((_, client)) => client.unexpose(lease.exposure, landed),
+                    None => Err(::storage::Error::Protocol("not connected".into())),
+                };
+                if let Err(error) = ended {
                     tracing::warn!(%error, endpoint = lease.endpoint, "ending an exposure failed");
-                    host.connection = None;
+                    if landed {
+                        failure.get_or_insert(format!(
+                            "{} did not land the written ranges: {error}",
+                            lease.endpoint
+                        ));
+                    }
+                    if !matches!(error, ::storage::Error::Server { .. }) {
+                        host.connection = None;
+                    }
                 }
                 host.connection.is_none()
             };
+            slot.unreserve(lease.bytes);
             drop(slot);
             if disconnected {
                 self.prune_disconnected(&lease.endpoint);
             }
         }
+        failure.map_or(Ok(()), Err)
     }
 
     /// Wakes every helper queued for a peer exposure so tasks marked cancelled exit immediately.
@@ -916,7 +1006,7 @@ impl Network {
         &self,
         endpoint: &str,
         deployment: &str,
-        (ranges, write): (Vec<Extent>, bool),
+        (ranges, write, bytes): (Vec<Extent>, bool, u64),
         transport: Transport,
         cancelled: &AtomicBool,
     ) -> Result<(Peer, u64, Vec<Registration>), (TaskFailure, String)> {
@@ -927,6 +1017,11 @@ impl Network {
         }
         let secret = self.secret(deployment)?;
         let slot = self.host(endpoint);
+        if let Err(cancelled) = slot.reserve(bytes, cancelled) {
+            drop(slot);
+            self.prune_disconnected(endpoint);
+            return Err(cancelled);
+        }
         let result = (|| {
             let mut host = slot.acquire(Some(cancelled))?;
             tracing::debug!(
@@ -1008,6 +1103,10 @@ impl Network {
             Ok((Peer::Nixl(peer), exposure, ranges))
         })();
 
+        // An exposure that was not made holds none of the staging.
+        if result.is_err() {
+            slot.unreserve(bytes);
+        }
         // Release `slot` before pruning so `Arc::strong_count` drops to 1 when idle and
         // disconnected slots (e.g. unreachable or cancelled before connecting) are reclaimed.
         drop(slot);
@@ -1059,15 +1158,13 @@ impl Host {
     }
 }
 
-/// Register `ranges` for one exposure to other hosts with `network`'s agent of `transport`,
-/// each range on its own and exactly: for remote reads alone, and for writes too when `write`.
-/// Returns the agent's metadata taken after the registrations, which carries them (a Transfer
-/// Engine's segment name, whose description the other side fetches when it opens it), each
-/// range's registration, in order, and the [`Exposure`] that holds them until the server ends
-/// it. On a failure nothing of it stays registered.
-///
-/// Mooncake Transfer Engine registers storage for remote writes as well, whatever its access: a
-/// range read over it is registered so, and one of read-only storage is refused.
+/// Place `ranges` for one exposure to another host, each in its peer's staging at the range's
+/// end ([`Exposing::staging`]), registered with `network`'s agent of `transport`, copying each
+/// range into its place unless the exposure is written (`write`). Returns the agent's metadata,
+/// which carries the stagings' registrations (a Transfer Engine's segment name, whose
+/// description the other side fetches when it opens it), each range's place, in order, and the
+/// [`Exposure`] that holds them until the server ends it. On a failure nothing of it stays
+/// placed.
 pub(super) fn register(
     network: &Network,
     ranges: Vec<Exposing>,
@@ -1075,9 +1172,9 @@ pub(super) fn register(
     write: bool,
 ) -> Result<(Vec<u8>, Vec<Registration>, Exposure), String> {
     let mut exposure = Exposure {
-        registrations: Vec::with_capacity(ranges.len()),
-        mappings: Vec::with_capacity(ranges.len()),
-        holds: Vec::new(),
+        places: Vec::with_capacity(ranges.len()),
+        ranges: Vec::with_capacity(ranges.len()),
+        holds: Vec::with_capacity(ranges.len()),
     };
     let mut registered = Vec::with_capacity(ranges.len());
     for range in ranges {
@@ -1086,6 +1183,7 @@ pub(super) fn register(
             hold,
             offset,
             bytes,
+            staging,
         } = range;
         if offset
             .checked_add(bytes)
@@ -1101,35 +1199,31 @@ pub(super) fn register(
         if write && !mapped.writable() {
             return Err("a written exposure names read-only storage".into());
         }
-        let (kind, first) = match &hold {
-            Some(hold) => (MemoryKind::Device, hold.session()?.device_address(&mapped)?),
-            None if mapped.link_end() == LinkEnd::Host => {
-                (MemoryKind::Host, mapped.host_address()?)
-            }
-            None => return Err("an exposed device allocation is held on no GPU".into()),
-        };
-        let len = usize::try_from(bytes)
-            .map_err(|_| "an exposed range exceeds the address space".to_owned())?;
-        let writable = write || (transport == Transport::Mooncake && mapped.writable());
-        // SAFETY: `[first + offset, first + offset + bytes)` lies within the allocation's mapping
-        // in this process (checked above against its bytes): its host mapping lives with
-        // `mapped`, and its device mapping in the GPU's session, which `hold` keeps open and
-        // which drops it only once `mapped` is gone. The exposure drops the registration before
-        // either (`Exposure`'s field order), and the mapping is writable when `writable` is,
-        // since a written range is of writable storage, as is every range the Transfer Engine
-        // registers. No Rust reference to the bytes is held.
-        let registration =
-            unsafe { network.register_memory(transport, kind, first + offset, len, writable) }?;
+        if hold.is_none() && mapped.link_end() != LinkEnd::Host {
+            return Err("an exposed device allocation is held on no GPU".into());
+        }
+        let place = staging.place(network, bytes)?;
         registered.push(
-            registration
+            place
                 .region()
                 .protocol_registration(mapped.link_end(), bytes),
         );
-        exposure.registrations.push(registration);
-        exposure.mappings.push(mapped);
-        if let Some(hold) = hold {
-            exposure.holds.push(hold);
-        }
+        exposure.places.push(place);
+        exposure.ranges.push((mapped, offset));
+        exposure.holds.push(hold);
+    }
+    if !write {
+        let ranges: Vec<staging::Range<'_>> = exposure
+            .ranges
+            .iter()
+            .zip(&exposure.holds)
+            .map(|((mapped, offset), hold)| staging::Range {
+                mapped,
+                hold: hold.as_ref(),
+                offset: *offset,
+            })
+            .collect();
+        staging::copy(&ranges, &exposure.places, Way::Place)?;
     }
     let metadata = network.export_metadata(transport)?;
     Ok((metadata, registered, exposure))
@@ -1193,7 +1287,7 @@ mod tests {
         let result = network.expose(
             "127.0.0.1:1",
             "test",
-            (Vec::new(), false),
+            (Vec::new(), false, 0),
             Transport::Nixl,
             &cancelled,
         );
@@ -1217,7 +1311,7 @@ mod tests {
             waiter_network.expose(
                 "127.0.0.1:1",
                 "test",
-                (Vec::new(), false),
+                (Vec::new(), false, 0),
                 Transport::Nixl,
                 &waiter_cancelled,
             )
@@ -1238,6 +1332,43 @@ mod tests {
         );
     }
 
+    /// A peer's exposures of one host wait while they would take more than [`STAGING_BYTES`] of
+    /// its staging there, unless none is live, and go on once a live one ends; a cancelled one
+    /// stops waiting.
+    #[test]
+    fn exposures_wait_for_room_in_the_peer_staging() {
+        let network = Arc::new(Network::new(Transports::Rdma));
+        let slot = network.host("127.0.0.1:1");
+        let running = AtomicBool::new(false);
+        // One exposure larger than the bound goes on alone.
+        slot.reserve(2 * STAGING_BYTES, &running).unwrap();
+
+        let (waited, waiting) = std::sync::mpsc::channel();
+        let waiter = Arc::clone(&slot);
+        let handle = std::thread::spawn(move || {
+            let result = waiter.reserve(1, &AtomicBool::new(false));
+            waited.send(()).unwrap();
+            result
+        });
+        assert!(
+            waiting
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "an exposure past the bound waits while another is live"
+        );
+        slot.unreserve(2 * STAGING_BYTES);
+        waiting
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the exposure goes on once the live one ended");
+        handle.join().unwrap().unwrap();
+        slot.unreserve(1);
+
+        let cancelled = AtomicBool::new(true);
+        slot.reserve(STAGING_BYTES, &AtomicBool::new(false))
+            .unwrap();
+        assert!(slot.reserve(STAGING_BYTES, &cancelled).is_err());
+    }
+
     /// Dialing an unreachable peer fails and prunes its disconnected slot so ephemeral dead hosts
     /// never accumulate in `Network::hosts`.
     #[test]
@@ -1252,7 +1383,7 @@ mod tests {
         let result = network.expose(
             &endpoint,
             "test",
-            (Vec::new(), false),
+            (Vec::new(), false, 0),
             Transport::Nixl,
             &cancelled,
         );
