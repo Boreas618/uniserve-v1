@@ -373,6 +373,8 @@ impl Server {
             }
             self.turn(control.wake())?;
         }
+        // The state the server stops with, after the last input its ledger took.
+        self.traced(|_| serde_json::json!({ "kind": "stop" }));
         Ok(None)
     }
 
