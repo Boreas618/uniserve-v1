@@ -825,8 +825,8 @@ impl SegmentedMapping {
 
         let mut mapped: Vec<(usize, usize)> = Vec::with_capacity(placed.len());
         let mut result = Ok(());
-        let mut iter = placed.iter().zip(imported.into_iter());
-        while let Some((&(index, offset, bytes, _), handle)) = iter.next() {
+        let mut iter = placed.iter().zip(imported);
+        for (&(index, offset, bytes, _), handle) in iter.by_ref() {
             let handle = match handle {
                 Ok(raw) => raw,
                 Err(error) => {
