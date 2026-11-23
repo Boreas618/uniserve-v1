@@ -1951,6 +1951,14 @@ fn apply_announced_state(shared: &Shared, state: wire::State) -> Result<(), Stri
 
 /// Completes the waiter for a command-response operation.
 fn deliver_operated(shared: &Shared, operated: wire::Operated) {
+    // When the reader takes a program's reply, which the updater's `program` phase then ends
+    // with: the engine logs when it left (`replied`).
+    if matches!(
+        operated.reports,
+        Some(wire::operated::Reports::ProgramApplied(_))
+    ) {
+        service::logging::phase("delivered", std::time::Instant::now());
+    }
     if let Some(responder) = lock(&shared.responses).remove(&operated.id) {
         let _ = responder.send(if operated.error.is_empty() {
             Ok(operated.reports)
