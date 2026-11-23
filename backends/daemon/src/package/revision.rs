@@ -605,7 +605,10 @@ impl Revisions {
             Status::RolledBack => "rolled_back",
             Status::Abandoned => "abandoned",
         };
-        self.traced(serde_json::json!({"k": "ended", "rev": number, "result": result}));
+        // The trace states the model's `ended` input (`Updater.tla`'s `RevisionStep`), which
+        // names how the revision's change ended by `outcome`; its `revs` record keeps it as
+        // `result`.
+        self.traced(serde_json::json!({"k": "ended", "rev": number, "outcome": result}));
         Ok(())
     }
 
