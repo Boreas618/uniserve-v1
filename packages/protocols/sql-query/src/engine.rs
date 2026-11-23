@@ -1,5 +1,6 @@
 //! Execution engine for parsed read-only SQL queries over `stats` and `events`.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -132,6 +133,206 @@ impl EventRow {
         m.insert("fields".to_owned(), json!(self.fields));
         m.insert("revision".to_owned(), json!(self.revision));
         m
+    }
+}
+
+// NAME-PENDING: `decode_rows`.
+/// Decodes the JSON array `bytes` of rows of `table` (`stats` or `events`, in the schema of
+/// [`StatRow`] or [`EventRow`]) and visits each row's columns, as [`StatRow::columns`] or
+/// [`EventRow::columns`] give them, as soon as the row is decoded. A row is decoded straight
+/// into its columns and is not kept once visited, so a batch costs its rows' decoding and what
+/// the statement does with each, with no intermediate copy of the batch. Returns how many rows
+/// it visited.
+///
+/// # Errors
+///
+/// Why the bytes are not rows of `table`, or the first error `visit` returned, which stops the
+/// decoding at that row.
+pub fn decode_rows(
+    table: &str,
+    bytes: &[u8],
+    visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
+) -> Result<usize, String> {
+    let schema = match table {
+        "stats" => RowSchema::Stats,
+        "events" => RowSchema::Events,
+        other => {
+            return Err(format!(
+                "unknown table `{other}` (expected `stats` or `events`)"
+            ));
+        }
+    };
+
+    // The error `visit` returned, kept apart from the decoder's error, which would wrap it.
+    let mut stopped = None;
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let decoded = serde::Deserializer::deserialize_seq(
+        &mut deserializer,
+        RowsVisitor {
+            schema,
+            visit,
+            stopped: &mut stopped,
+        },
+    )
+    .and_then(|count| deserializer.end().map(|()| count));
+
+    match (decoded, stopped) {
+        (_, Some(error)) => Err(error),
+        (Ok(count), None) => Ok(count),
+        (Err(error), None) => Err(error.to_string()),
+    }
+}
+
+/// The table whose rows a batch holds ([`decode_rows`]).
+#[derive(Clone, Copy)]
+enum RowSchema {
+    Stats,
+    Events,
+}
+
+/// Visits each element of a batch's array as soon as it is decoded ([`decode_rows`]).
+struct RowsVisitor<'a> {
+    schema: RowSchema,
+    visit: &'a mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
+    stopped: &'a mut Option<String>,
+}
+
+impl<'de> serde::de::Visitor<'de> for RowsVisitor<'_> {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array of rows")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+        let mut count = 0;
+        while let Some(row) = seq.next_element_seed(self.schema)? {
+            if let Err(error) = (self.visit)(row) {
+                *self.stopped = Some(error);
+                return Err(serde::de::Error::custom("the statement stopped at a row"));
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+/// A field of a `stats` or `events` row, by its name in a batch's JSON.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum RowField {
+    Id,
+    #[serde(alias = "start_ns", alias = "time_ns")]
+    Time,
+    Name,
+    Kind,
+    Labels,
+    Fields,
+    Value,
+    Histogram,
+    Revision,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for RowSchema {
+    type Value = Map<String, Value>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for RowSchema {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a row of an observation table")
+    }
+
+    /// The row's columns, in the order and representation [`StatRow::columns`] and
+    /// [`EventRow::columns`] give them; a field of the other table's rows, or of neither, is
+    /// skipped.
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut fields: A,
+    ) -> Result<Self::Value, A::Error> {
+        use serde::de::Error as _;
+
+        let mut id = None;
+        let mut time = None;
+        // A `stats` row's `name`, an `events` row's `kind`.
+        let mut text = None;
+        let mut labels = None;
+        let mut event_fields = None;
+        let mut value = None;
+        let mut histogram = None;
+        let mut revision = None;
+        while let Some(field) = fields.next_key::<RowField>()? {
+            match (self, field) {
+                (RowSchema::Events, RowField::Id) => id = Some(fields.next_value::<u64>()?),
+                (_, RowField::Time) => time = Some(fields.next_value::<i64>()?),
+                (RowSchema::Stats, RowField::Name) | (RowSchema::Events, RowField::Kind) => {
+                    text = Some(fields.next_value::<String>()?);
+                }
+                (_, RowField::Labels) => {
+                    labels = Some(fields.next_value::<Map<String, Value>>()?);
+                }
+                (RowSchema::Events, RowField::Fields) => {
+                    event_fields = Some(fields.next_value::<Map<String, Value>>()?);
+                }
+                (RowSchema::Stats, RowField::Value) => value = Some(fields.next_value::<f64>()?),
+                (RowSchema::Stats, RowField::Histogram) => {
+                    histogram = fields.next_value::<Option<HistogramValue>>()?;
+                }
+                (_, RowField::Revision) => revision = Some(fields.next_value::<u64>()?),
+                _ => {
+                    fields.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+
+        // A row's labels, and an event's fields, are maps of strings in key order, as the rows'
+        // `BTreeMap`s hold them.
+        let strings = |map: Option<Map<String, Value>>, field: &'static str| {
+            let mut map = map.ok_or_else(|| A::Error::missing_field(field))?;
+            if let Some((key, _)) = map.iter().find(|(_, value)| !value.is_string()) {
+                return Err(A::Error::custom(format!(
+                    "the {field} entry {key:?} is not a string"
+                )));
+            }
+            map.sort_keys();
+            Ok(Value::Object(map))
+        };
+        let time = time.ok_or_else(|| A::Error::missing_field("time"))?;
+        let revision = revision.ok_or_else(|| A::Error::missing_field("revision"))?;
+
+        let mut row = Map::new();
+        match self {
+            RowSchema::Stats => {
+                let name = text.ok_or_else(|| A::Error::missing_field("name"))?;
+                let value = value.ok_or_else(|| A::Error::missing_field("value"))?;
+                row.insert("time".to_owned(), json!(time));
+                row.insert("name".to_owned(), Value::String(name));
+                row.insert("labels".to_owned(), strings(labels, "labels")?);
+                row.insert("value".to_owned(), json!(value));
+                row.insert("histogram".to_owned(), json!(histogram));
+                row.insert("revision".to_owned(), json!(revision));
+            }
+            RowSchema::Events => {
+                let kind = text.ok_or_else(|| A::Error::missing_field("kind"))?;
+                row.insert("id".to_owned(), json!(id.unwrap_or_default()));
+                row.insert("time".to_owned(), json!(time));
+                row.insert("kind".to_owned(), Value::String(kind));
+                row.insert("labels".to_owned(), strings(labels, "labels")?);
+                row.insert("fields".to_owned(), strings(event_fields, "fields")?);
+                row.insert("revision".to_owned(), json!(revision));
+            }
+        }
+        Ok(row)
     }
 }
 
@@ -435,7 +636,9 @@ fn exec_select(
 
     // One scan of the table: each row the filter keeps folds into its group's aggregates, or is
     // projected, as it is read; no row is kept beyond what the result needs.
-    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    // Groups by their key's bytes, which order as the key's text does.
+    let mut groups: BTreeMap<Vec<u8>, Group> = BTreeMap::new();
+    let mut key = Vec::new();
     let mut projected: Vec<ProjectedRow> = Vec::new();
     // What the result's order reads of each row it keeps.
     let ordinals = order_by.iter().any(|(ordinal, _, _)| ordinal.is_some());
@@ -468,19 +671,29 @@ fn exec_select(
                 )?);
                 return Ok(());
             }
-            let mut key_parts = Vec::with_capacity(group_by.len());
-            for expr in &group_by {
-                key_parts.push(eval_scalar(expr, &row, tables, now_ns)?.to_string());
-            }
-            let group = match groups.entry(key_parts.join("\x1f")) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(Group::new(&aggregates, Some(row.clone()))?)
+            // The group's key: the JSON text of each `GROUP BY` value, read in place from the
+            // row, separated by U+001F, written into one buffer that every row reuses.
+            key.clear();
+            for (index, expr) in group_by.iter().enumerate() {
+                if index > 0 {
+                    key.push(0x1f);
                 }
-            };
+                let value = eval_borrowed(expr, &row, tables, now_ns)?;
+                serde_json::to_writer(&mut key, &*value).map_err(|error| error.to_string())?;
+            }
+            if let Some(group) = groups.get_mut(key.as_slice()) {
+                for (accumulator, call) in group.accumulators.iter_mut().zip(&aggregates) {
+                    accumulator.update(call, &row, tables, now_ns)?;
+                }
+                return Ok(());
+            }
+            // A new group keeps its first row, which its unaggregated columns read.
+            let mut group = Group::new(&aggregates, None)?;
             for (accumulator, call) in group.accumulators.iter_mut().zip(&aggregates) {
                 accumulator.update(call, &row, tables, now_ns)?;
             }
+            group.first = Some(row);
+            groups.insert(key.clone(), group);
             Ok(())
         };
         match &select.from {
@@ -502,7 +715,7 @@ fn exec_select(
     if is_grouped {
         // Aggregates without `GROUP BY` answer one row, over no rows as well.
         if group_by.is_empty() && groups.is_empty() {
-            groups.insert(String::new(), Group::new(&aggregates, None)?);
+            groups.insert(Vec::new(), Group::new(&aggregates, None)?);
         }
         for (_, group) in groups {
             let mut obj = Map::new();
@@ -799,41 +1012,42 @@ impl Accumulator {
         let Expr::Call { args, wildcard, .. } = call else {
             return Ok(());
         };
-        let argument = |row| match args.first() {
-            Some(arg) => eval_scalar(arg, row, tables, now_ns),
-            None => Ok(Value::Null),
+        // The argument as the row holds it: a value is copied only into a minimum or maximum.
+        let argument = || match args.first() {
+            Some(arg) => eval_borrowed(arg, row, tables, now_ns),
+            None => Ok(Cow::Owned(Value::Null)),
         };
         match self {
             Self::Count(count) => {
-                if *wildcard || !argument(row)?.is_null() {
+                if *wildcard || !argument()?.is_null() {
                     *count += 1;
                 }
             }
             Self::Sum { total, count } | Self::Avg { total, count } => {
-                if let Some(n) = as_f64(&argument(row)?) {
+                if let Some(n) = as_f64(&*argument()?) {
                     *total += n;
                     *count += 1;
                 }
             }
             // A minimum keeps a value that orders before it, a maximum one that orders after.
             Self::Min(best) => {
-                let val = argument(row)?;
+                let val = argument()?;
                 if !val.is_null()
                     && best
                         .as_ref()
                         .is_none_or(|current| compare_values(&val, current) == Ordering::Less)
                 {
-                    *best = Some(val);
+                    *best = Some(val.into_owned());
                 }
             }
             Self::Max(best) => {
-                let val = argument(row)?;
+                let val = argument()?;
                 if !val.is_null()
                     && best
                         .as_ref()
                         .is_none_or(|current| compare_values(&val, current) == Ordering::Greater)
                 {
-                    *best = Some(val);
+                    *best = Some(val.into_owned());
                 }
             }
         }
@@ -909,6 +1123,37 @@ fn eval_group(
     }
 }
 
+/// The value of `expr` over `row`, borrowed from the row where `expr` names one of its columns
+/// or an entry of one (`labels['layer']`), computed otherwise ([`eval_scalar`]). A row's columns
+/// are read in place, so a comparison, a null test, a group's key or an aggregate's argument
+/// copies no map of the row.
+fn eval_borrowed<'r>(
+    expr: &Expr,
+    row: &'r Map<String, Value>,
+    tables: &dyn TableProvider,
+    now_ns: i64,
+) -> Result<Cow<'r, Value>, String> {
+    match expr {
+        Expr::Ident(name) => Ok(row.get(name).map_or(Cow::Owned(Value::Null), Cow::Borrowed)),
+        Expr::MapIndex { map, key } => {
+            let key = eval_scalar(key, row, tables, now_ns)?;
+            let Some(key) = key.as_str() else {
+                return Ok(Cow::Owned(Value::Null));
+            };
+            Ok(match eval_borrowed(map, row, tables, now_ns)? {
+                Cow::Borrowed(Value::Object(map)) => {
+                    map.get(key).map_or(Cow::Owned(Value::Null), Cow::Borrowed)
+                }
+                Cow::Owned(Value::Object(map)) => {
+                    Cow::Owned(map.get(key).cloned().unwrap_or(Value::Null))
+                }
+                _ => Cow::Owned(Value::Null),
+            })
+        }
+        other => eval_scalar(other, row, tables, now_ns).map(Cow::Owned),
+    }
+}
+
 fn eval_scalar(
     expr: &Expr,
     row: &Map<String, Value>,
@@ -921,29 +1166,20 @@ fn eval_scalar(
         Expr::Int(n) => Ok(json!(n)),
         Expr::Float(n) => Ok(json!(n)),
         Expr::String(s) => Ok(Value::String(s.clone())),
-        Expr::Ident(name) => Ok(row.get(name).cloned().unwrap_or(Value::Null)),
-        Expr::MapIndex { map, key } => {
-            let m = eval_scalar(map, row, tables, now_ns)?;
-            let k = eval_scalar(key, row, tables, now_ns)?;
-            let Some(k_str) = k.as_str() else {
-                return Ok(Value::Null);
-            };
-            match m {
-                Value::Object(obj) => Ok(obj.get(k_str).cloned().unwrap_or(Value::Null)),
-                _ => Ok(Value::Null),
-            }
+        Expr::Ident(_) | Expr::MapIndex { .. } => {
+            eval_borrowed(expr, row, tables, now_ns).map(Cow::into_owned)
         }
         Expr::Unary { op, expr } => {
-            let v = eval_scalar(expr, row, tables, now_ns)?;
+            let v = eval_borrowed(expr, row, tables, now_ns)?;
             apply_unary(*op, &v)
         }
         Expr::Binary { left, op, right } => {
-            let l = eval_scalar(left, row, tables, now_ns)?;
-            let r = eval_scalar(right, row, tables, now_ns)?;
+            let l = eval_borrowed(left, row, tables, now_ns)?;
+            let r = eval_borrowed(right, row, tables, now_ns)?;
             apply_binary(*op, &l, &r)
         }
         Expr::IsNull { expr, negated } => {
-            let is_null = eval_scalar(expr, row, tables, now_ns)?.is_null();
+            let is_null = eval_borrowed(expr, row, tables, now_ns)?.is_null();
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::InList {
@@ -951,7 +1187,7 @@ fn eval_scalar(
             list,
             negated,
         } => {
-            let target = eval_scalar(expr, row, tables, now_ns)?;
+            let target = eval_borrowed(expr, row, tables, now_ns)?;
             let mut found = false;
             for item in list {
                 let candidate = eval_scalar(item, row, tables, now_ns)?;

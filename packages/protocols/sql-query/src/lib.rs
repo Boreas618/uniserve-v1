@@ -279,20 +279,24 @@ impl TableProvider for Observation {
                 evoserve::base::fetch_events(cursor, filter)
             }
             .map_err(|err| self.failed(format!("failed to read {table}: {err}")))?;
+
+            // Each row is visited as it is decoded. An error of the statement's over a row is
+            // the statement's; any other is the batch's, which the server failed to read.
+            let mut statement_error = None;
+            let read = engine::decode_rows(&table, &batch, &mut |row| {
+                visit(row).inspect_err(|error| statement_error = Some(error.clone()))
+            });
+            let read = match (read, statement_error) {
+                (_, Some(error)) => return Err(error),
+                (Ok(read), None) => read,
+                (Err(error), None) => {
+                    return Err(self.failed(format!("failed to decode {table}: {error}")));
+                }
+            };
+
             // A cursor that read every row answers none.
-            let read = if table == "stats" {
-                serde_json::from_slice::<Vec<StatRow>>(&batch)
-                    .map(|rows| rows.into_iter().map(StatRow::columns).collect::<Vec<_>>())
-            } else {
-                serde_json::from_slice::<Vec<EventRow>>(&batch)
-                    .map(|rows| rows.into_iter().map(EventRow::columns).collect::<Vec<_>>())
-            }
-            .map_err(|err| self.failed(format!("failed to decode {table}: {err}")))?;
-            if read.is_empty() {
+            if read == 0 {
                 return Ok(());
-            }
-            for row in read {
-                visit(row)?;
             }
         }
     }
