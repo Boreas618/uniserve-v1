@@ -534,6 +534,16 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     let key = package_key(package);
     let lock_file = lock_package_build(&cache, &key)?;
 
+    // A thread of this process that called while another built waited on the lock above: the
+    // module the other kept in `MODULES` before it released the lock is this call's, so the
+    // process builds a package once, however many of its threads ask for it at once.
+    {
+        let modules = lock(MODULES.get_or_init(Mutex::default));
+        if let Some(module) = modules.get(&kept(package)) {
+            return Ok(module.clone());
+        }
+    }
+
     if let Some(path) = &wasm_cache
         && let Some(bytes) = sealed_wasm(path)
     {
@@ -558,10 +568,11 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
         module = recorded(module, path);
         keep(path, &module);
     }
-    drop(lock_file);
 
-    let mut modules = lock(MODULES.get_or_init(Mutex::default));
-    modules.insert(kept(package), module.clone());
+    // Kept before the lock is released, so a thread of this process waiting on it finds the
+    // module rather than building it again.
+    lock(MODULES.get_or_init(Mutex::default)).insert(kept(package), module.clone());
+    drop(lock_file);
     Ok(module)
 }
 
