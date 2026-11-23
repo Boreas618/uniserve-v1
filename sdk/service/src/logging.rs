@@ -15,12 +15,19 @@
 //! line ([`arguments`]).
 //!
 //! The daemon and the engine log to stdout. A deployment's server, whose standard error is the
-//! log beside its socket, logs to stderr ([`Output`]). ANSI colors follow the `fmt` layer's default: they are on unless
+//! log beside its socket, logs to stderr ([`Output`]). A line is written by a thread of its own
+//! ([`NonBlocking`]): the output may be a file of a network file system, which several processes
+//! append to and whose write can stall for seconds, and the threads that log include the ones a
+//! step waits for (a scheduler's, the engine's control thread), which therefore never wait for
+//! the output. ANSI colors follow the `fmt` layer's default: they are on unless
 //! `NO_COLOR` is set to a non-empty value, with no terminal detection, so redirected output also
 //! carries escape sequences.
 
 use std::sync::OnceLock;
-use std::{fmt, process};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::time::{Duration, Instant};
+use std::{fmt, io, process};
 
 use time::UtcOffset;
 use time::macros::format_description;
@@ -117,9 +124,13 @@ static INSTALLED: OnceLock<Levels> = OnceLock::new();
 /// stderr and is not fatal; panics then keep the default report on stderr.
 pub fn init(process: &str, levels: &Levels, output: Output) {
     let formatter = EvoserveEventFormatter::new(process);
-    let writer = match output {
-        Output::Stdout => BoxMakeWriter::new(std::io::stdout),
-        Output::Stderr => BoxMakeWriter::new(std::io::stderr),
+    let writer = match NonBlocking::start(output) {
+        Some(lines) => BoxMakeWriter::new(move || Line::of(lines)),
+        // A process that cannot start the writer's thread writes each line itself.
+        None => match output {
+            Output::Stdout => BoxMakeWriter::new(std::io::stdout),
+            Output::Stderr => BoxMakeWriter::new(std::io::stderr),
+        },
     };
 
     if let Err(err) = tracing_subscriber::registry()
@@ -161,7 +172,145 @@ fn report_panics() {
             thread = thread.name().unwrap_or("<unnamed>"),
             "the process {panic}{backtrace}"
         );
+        // The report is written before the process aborts or unwinds out of its thread.
+        flush();
     }));
+}
+
+/// The lines a process's log holds at most before they are written: a burst of this many lines
+/// waits for the output, a longer one loses its latest lines, which the log states.
+const LINES: usize = 1 << 16;
+
+/// How long [`flush`] waits for the lines before them to be written.
+const FLUSH: Duration = Duration::from_secs(2);
+
+/// The process's log writer: the lines its threads logged, written in order by a thread of its
+/// own (the non-blocking writer of `tracing-appender`'s design), so a thread that logs never
+/// waits for the output. A line that finds the writer [`LINES`] lines behind is dropped and
+/// counted, and the count is written once the writer catches up.
+struct NonBlocking {
+    lines: SyncSender<Vec<u8>>,
+    /// Lines sent and not yet written.
+    pending: AtomicU64,
+    /// Lines dropped since the last count was written.
+    dropped: AtomicU64,
+}
+
+/// The process's writer, once [`init`] started it.
+static WRITER: OnceLock<NonBlocking> = OnceLock::new();
+
+impl NonBlocking {
+    /// Starts the process's writer to `output`; `None` when its thread does not start.
+    fn start(output: Output) -> Option<&'static Self> {
+        let (writer, received) = Self::new(LINES);
+        let writer = WRITER.get_or_init(|| writer);
+        std::thread::Builder::new()
+            .name("log-writer".to_owned())
+            .spawn(move || match output {
+                Output::Stdout => writer.write(&received, io::stdout()),
+                Output::Stderr => writer.write(&received, io::stderr()),
+            })
+            .ok()?;
+        // SAFETY: `atexit` registers a function of no arguments that the C library calls once as
+        // the process exits; `flush_at_exit` only waits for the writer's thread, which keeps
+        // running until the process ends.
+        unsafe {
+            libc::atexit(flush_at_exit);
+        }
+        Some(writer)
+    }
+
+    /// A writer that holds `capacity` lines before it drops them, and what it reads them from.
+    fn new(capacity: usize) -> (Self, Receiver<Vec<u8>>) {
+        let (lines, received) = std::sync::mpsc::sync_channel(capacity);
+        let writer = Self {
+            lines,
+            pending: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        };
+        (writer, received)
+    }
+
+    /// Writes every line `received` carries to `out`, each whole, until no sender is left.
+    fn write(&self, received: &Receiver<Vec<u8>>, mut out: impl io::Write) {
+        for line in received {
+            // A line the output refuses is lost with the output; nothing else can carry it.
+            let _ = out.write_all(&line);
+            let dropped = self.dropped.swap(0, Ordering::Relaxed);
+            if dropped > 0 {
+                let _ = writeln!(
+                    out,
+                    "(log pid={}) {dropped} lines were dropped while the log's output stalled",
+                    process::id()
+                );
+            }
+            self.pending.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Hands `line` to the writer, or drops and counts it when the writer is [`LINES`] behind.
+    fn send(&self, line: Vec<u8>) {
+        self.pending.fetch_add(1, Ordering::Acquire);
+        match self.lines.try_send(line) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.pending.fetch_sub(1, Ordering::Release);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// One line of the log as `tracing` formats it, handed to the writer when it ends
+/// ([`NonBlocking::send`]).
+struct Line {
+    writer: &'static NonBlocking,
+    bytes: Vec<u8>,
+}
+
+impl Line {
+    fn of(writer: &'static NonBlocking) -> Self {
+        Self {
+            writer,
+            bytes: Vec::with_capacity(256),
+        }
+    }
+}
+
+impl io::Write for Line {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        if !self.bytes.is_empty() {
+            self.writer.send(std::mem::take(&mut self.bytes));
+        }
+    }
+}
+
+/// [`flush`], as the C library calls it when the process exits (`exit`, `std::process::exit`).
+extern "C" fn flush_at_exit() {
+    flush();
+}
+
+/// Waits, at most [`FLUSH`], until every line logged before is written: what a process that is
+/// about to end calls, so its last lines (a panic's report, why it exits) reach the output.
+pub fn flush() {
+    let Some(writer) = WRITER.get() else {
+        return;
+    };
+    let began = Instant::now();
+    while writer.pending.load(Ordering::Acquire) > 0 && began.elapsed() < FLUSH {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The command-line arguments that give a child process of this one, such as an engine process
@@ -462,5 +611,40 @@ mod tests {
         assert_eq!(shorten_file_path("src/cmd/src/main.rs"), "cmd/src/main.rs");
         assert_eq!(shorten_file_path("mod.rs"), "mod.rs");
         assert_eq!(shorten_file_path("src/chat/src/tool/mod.rs"), "tool/mod.rs");
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    /// The writer writes the lines its threads hand it in order, each whole; a line that finds
+    /// it full is dropped rather than waited for, and the log states how many were.
+    #[test]
+    fn lines_are_written_in_order_and_a_full_writer_drops_and_counts() {
+        let (writer, received) = NonBlocking::new(2);
+        for text in ["one\n", "two\n", "three\n"] {
+            writer.send(text.as_bytes().to_vec());
+        }
+        // The writer reads until no sender is left: the queued lines, then the end.
+        let NonBlocking {
+            lines,
+            pending,
+            dropped,
+        } = writer;
+        drop(lines);
+        let writer = NonBlocking {
+            lines: std::sync::mpsc::sync_channel(0).0,
+            pending,
+            dropped,
+        };
+        let mut written = Vec::new();
+        writer.write(&received, &mut written);
+        let text = String::from_utf8(written).unwrap();
+        let (one, two) = (text.find("one\n").unwrap(), text.find("two\n").unwrap());
+        assert!(one < two, "{text}");
+        assert!(text.contains("1 lines were dropped"), "{text}");
+        assert!(!text.contains("three"), "{text}");
+        assert_eq!(writer.pending.load(Ordering::Acquire), 0);
     }
 }
