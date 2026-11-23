@@ -1,5 +1,11 @@
 //! The transitions of [`Serving`]: each input in terms of the three machines' inputs, and their
 //! outputs in terms of the effects the backend performs.
+//!
+//! Every transition keeps [`Serving::spec_inv`]: each machine's invariant and the agreements
+//! between them (`links.rs`). A machine's input is given only once `Serving` checked, on the
+//! state it reads, that the machine takes it (its guard), or, for a `Contexts` input whose
+//! refusal is possible, once it read the machine's state after it; what a refused input would
+//! have left unaligned is undone by an input the machine always takes (`Withdraw`, `Discard`).
 
 // `verus!` expands a destructuring `let` into explicit field patterns.
 #![allow(non_shorthand_field_patterns)]
@@ -9,9 +15,26 @@ use core::num::NonZeroU32;
 use vstd::prelude::*;
 
 use super::Map;
+#[cfg(verus_keep_ghost)]
+use super::frames::*;
+#[cfg(verus_keep_ghost)]
+use super::links::*;
 use super::*;
 use crate::decision::{Candidates, Pick};
 use crate::scheduler::Work;
+#[cfg(verus_keep_ghost)]
+use crate::contexts::{
+    spec_add_request, spec_admit, spec_commit, spec_discard, spec_discard_enabled, spec_forget,
+    spec_forget_enabled, spec_forward, spec_learned, spec_pick, spec_pick_enabled, spec_placed,
+    spec_reclaim, spec_short, spec_stutter, spec_upper, spec_withdraw, spec_withdraw_enabled,
+    spec_dev_n, spec_dev_rec, spec_ran_count, spec_placed_count, spec_trim, commit_rest,
+};
+#[cfg(verus_keep_ghost)]
+use crate::requests::{
+    spec_take, spec_in_flight_sum, ActiveStep, other_records_unchanged,
+};
+use crate::contexts::Request as CtxRequest;
+use crate::requests::RequestRecord;
 
 verus! {
 
@@ -19,12 +42,98 @@ verus! {
 pub(crate) struct Drained {
     /// The reservations picked: `(base, top, reserve)`.
     pub(crate) picked: Vec<(usize, usize, Vec<(usize, usize)>)>,
-    /// Whether `Contexts` refused an input.
-    pub(crate) refused: bool,
-    /// The committed position a commit reached, and whether it ended the record.
-    pub(crate) committed: Option<(usize, bool)>,
     /// Whether a shared block was reclaimed.
     pub(crate) reclaimed: bool,
+}
+
+/// `post` agrees with `pre` on everything the agreements read.
+pub(crate) open spec fn spec_same_links(pre: Serving, post: Serving) -> bool {
+    &&& post.requests.records_spec() == pre.requests.records_spec()
+    &&& post.requests.ranks_spec() == pre.requests.ranks_spec()
+    &&& post.requests.engine_alive_spec() == pre.requests.engine_alive_spec()
+    &&& post.contexts.reqs@ == pre.contexts.reqs@
+    &&& post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map()
+    &&& post.entries@ == pre.entries@
+    &&& post.ids.map_view() == pre.ids.map_view()
+}
+
+/// What `spec_link` reads of each slot's entry is the same in `pre` and `post`.
+pub(crate) open spec fn spec_same_marks(pre: Serving, post: Serving) -> bool {
+    &&& post.entries@.len() == pre.entries@.len()
+    &&& forall|s: int| 0 <= s < pre.entries@.len() ==> {
+        &&& (#[trigger] post.entries@[s]).is_some() == pre.entries@[s].is_some()
+        &&& pre.entries@[s].is_some() ==> {
+            let a = pre.entries@[s].unwrap();
+            let b = post.entries@[s].unwrap();
+            &&& b.id == a.id
+            &&& b.ended == a.ended
+            &&& b.reserved == a.reserved
+            &&& b.rows == a.rows
+            &&& b.group == a.group
+            &&& b.prompt == a.prompt
+        }
+    }
+}
+
+proof fn lemma_same_links(pre: Serving, post: Serving, l: Set<int>)
+    requires
+        spec_same_links(pre, post),
+        pre.spec_linked(l),
+    ensures
+        post.spec_linked(l),
+{
+    assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
+        assert(pre.spec_link(s, spec_lag(l, s)));
+        match pre.entries@[s] {
+            None => {},
+            Some(e) => {
+                assert(post.spec_scheduled(e.id) == pre.spec_scheduled(e.id));
+            },
+        }
+    };
+}
+
+proof fn lemma_same_marks(pre: Serving, post: Serving, l: Set<int>)
+    requires
+        spec_same_marks(pre, post),
+        post.requests.records_spec() == pre.requests.records_spec(),
+        post.requests.ranks_spec() == pre.requests.ranks_spec(),
+        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
+        post.contexts.reqs@ == pre.contexts.reqs@,
+        post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
+        post.ids.map_view() == pre.ids.map_view(),
+        pre.spec_linked(l),
+    ensures
+        post.spec_linked(l),
+{
+    assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
+        assert(pre.spec_link(s, spec_lag(l, s)));
+        assert(post.entries@[s].is_some() == pre.entries@[s].is_some());
+        match pre.entries@[s] {
+            None => {},
+            Some(e) => {
+                let e2 = post.entries@[s].unwrap();
+                let sched = pre.spec_scheduled(e.id);
+                let r = pre.requests.records_spec()[e.id];
+                let c = pre.contexts.reqs@[s];
+                assert(post.spec_scheduled(e.id) == sched);
+                assert(e2.id == e.id && e2.ended == e.ended && e2.reserved == e.reserved && e2.rows == e.rows);
+                if e.ended is None {
+                    assert(spec_runs(r, c, e, sched, spec_lag(l, s)));
+                    assert(spec_runs(r, c, e2, sched, spec_lag(l, s)));
+                }
+            },
+        }
+    };
+    assert forall|id: RequestId| #[trigger] post.ids.map_view().dom().contains(id) implies {
+        let s = post.ids.map_view()[id];
+        &&& 0 <= s < post.entries@.len()
+        &&& post.entries@[s as int].is_some()
+        &&& post.entries@[s as int].unwrap().id == id
+    } by {
+        let s = pre.ids.map_view()[id];
+        assert(pre.entries@[s as int].is_some());
+    };
 }
 
 impl Serving {
@@ -34,23 +143,29 @@ impl Serving {
 
     /// Takes `Requests`' queued outputs: the tokens it committed and the end of a record are what
     /// the request's client is told; `cause` names why a record `Serving` discarded ended.
-    /// Returns whether `Requests` refused an input.
-    fn drain_requests(&mut self, cause: End) -> (refused: bool)
+    fn drain_requests(&mut self, cause: End)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self).entries@.len() == old(self).entries@.len(),
+            spec_same_links(*old(self), *final(self)),
             final(self).contexts == old(self).contexts,
+            final(self).scheduler == old(self).scheduler,
+            final(self).pending == old(self).pending,
+            final(self).ids == old(self).ids,
+            final(self).requests.max_in_flight_spec() == old(self).requests.max_in_flight_spec(),
     {
-        let mut refused = false;
         let n = self.requests.queued();
         let mut i: usize = 0;
         while i < n
             invariant
                 self.wf(),
-                self.entries@.len() == old(self).entries@.len(),
+                spec_same_links(*old(self), *self),
                 self.contexts == old(self).contexts,
+                self.scheduler == old(self).scheduler,
+                self.pending == old(self).pending,
+                self.ids == old(self).ids,
+                self.requests.max_in_flight_spec() == old(self).requests.max_in_flight_spec(),
             decreases n - i,
         {
             match self.requests.take_output() {
@@ -63,15 +178,11 @@ impl Serving {
                 Some(ReqOutput::Discarded { request, .. }) => {
                     self.emit(Output::Emit(Emit { request, event: Event::End(cause) }));
                 },
-                Some(ReqOutput::Rejected { .. }) => {
-                    refused = true;
-                },
                 Some(_) => {},
                 None => {},
             }
             i += 1;
         }
-        refused
     }
 
     /// Takes the scheduler's queued outputs: its faults leave as they are, and its launches are
@@ -81,8 +192,12 @@ impl Serving {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self).entries@.len() == old(self).entries@.len(),
+            spec_same_links(*old(self), *final(self)),
             final(self).contexts == old(self).contexts,
+            final(self).requests == old(self).requests,
+            final(self).pending == old(self).pending,
+            final(self).ids == old(self).ids,
+            final(self).scheduler.spec_question() == old(self).scheduler.spec_question(),
     {
         let mut launches: Vec<SchedLaunch> = Vec::new();
         let n = self.scheduler.queued();
@@ -90,8 +205,12 @@ impl Serving {
         while i < n
             invariant
                 self.wf(),
-                self.entries@.len() == old(self).entries@.len(),
+                spec_same_links(*old(self), *self),
                 self.contexts == old(self).contexts,
+                self.requests == old(self).requests,
+                self.pending == old(self).pending,
+                self.ids == old(self).ids,
+                self.scheduler.spec_question() == old(self).scheduler.spec_question(),
             decreases n - i,
         {
             match self.scheduler.take_output() {
@@ -120,19 +239,31 @@ impl Serving {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self).entries@.len() == old(self).entries@.len(),
+            spec_same_links(*old(self), *final(self)),
             final(self).contexts.reqs@ == old(self).contexts.reqs@,
             final(self).contexts.max_len == old(self).contexts.max_len,
+            final(self).contexts.max_bound == old(self).contexts.max_bound,
+            final(self).contexts.max_in_flight == old(self).contexts.max_in_flight,
+            final(self).requests == old(self).requests,
+            final(self).scheduler == old(self).scheduler,
+            final(self).pending == old(self).pending,
+            final(self).ids == old(self).ids,
     {
-        let mut drained = Drained { picked: Vec::new(), refused: false, committed: None, reclaimed: false };
+        let mut drained = Drained { picked: Vec::new(), reclaimed: false };
         let n = self.contexts.outputs.len();
         let mut i: usize = 0;
         while i < n
             invariant
                 self.wf(),
-                self.entries@.len() == old(self).entries@.len(),
+                spec_same_links(*old(self), *self),
                 self.contexts.reqs@ == old(self).contexts.reqs@,
                 self.contexts.max_len == old(self).contexts.max_len,
+                self.contexts.max_bound == old(self).contexts.max_bound,
+                self.contexts.max_in_flight == old(self).contexts.max_in_flight,
+                self.requests == old(self).requests,
+                self.scheduler == old(self).scheduler,
+                self.pending == old(self).pending,
+                self.ids == old(self).ids,
             decreases n - i,
         {
             match self.contexts.take_output() {
@@ -142,20 +273,23 @@ impl Serving {
                 Some(CtxOutput::Picked { base, top, reserve, .. }) => {
                     drained.picked.push((base, top, reserve));
                 },
-                Some(CtxOutput::Committed { committed_pos, done, published, mapped, released, .. }) => {
-                    drained.committed = Some((committed_pos, done));
+                Some(CtxOutput::Committed { committed_pos, published, mapped, released, .. }) => {
                     if published.len() > 0 {
                         self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published }));
                     }
                     if mapped.len() > 0 {
-                        self.emit(Output::Map(Map {
-                            request: id,
-                            slot,
-                            group,
-                            prefix: committed_pos,
-                            blocks: mapped,
-                            live: Vec::new(),
-                        }));
+                        self.emit(
+                            Output::Map(
+                                Map {
+                                    request: id,
+                                    slot,
+                                    group,
+                                    prefix: committed_pos,
+                                    blocks: mapped,
+                                    live: Vec::new(),
+                                },
+                            ),
+                        );
                     }
                     if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
@@ -180,17 +314,9 @@ impl Serving {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
                     }
                 },
-                Some(CtxOutput::Preempted { released, .. }) => {
-                    if released.len() > 0 {
-                        self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
-                    }
-                },
                 Some(CtxOutput::Reclaimed { block, .. }) => {
                     drained.reclaimed = true;
                     self.emit(Output::Reclaim(Reclaim { block, granted: true }));
-                },
-                Some(CtxOutput::Rejected { .. }) => {
-                    drained.refused = true;
                 },
                 Some(_) => {},
                 None => {},
@@ -200,6 +326,88 @@ impl Serving {
         drained
     }
 
+    // -----------------------------------------------------------------------
+    // What `Serving` keeps of a request
+    // -----------------------------------------------------------------------
+
+    /// Sets the open question of the request in `slot`.
+    fn set_question(&mut self, slot: usize, question: Option<u64>, asked_at: (usize, usize))
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+    {
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                e.question = question;
+                e.asked_at = asked_at;
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+    }
+
+    /// Sets the function the model stated for the next step of the request in `slot`.
+    fn set_function(&mut self, slot: usize, function: u32)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+    {
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                e.function = function;
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+    }
+
+    /// Sets whether the request in `slot` has a reservation in the pending answer, and its rows on
+    /// the device.
+    fn set_marks(&mut self, slot: usize, reserved: bool, rows: usize)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+            old(self).entries@[slot as int] is Some,
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
+                #[trigger] final(self).entries@[s] == old(self).entries@[s],
+            final(self).entries@[slot as int] is Some,
+            ({
+                let a = old(self).entries@[slot as int].unwrap();
+                let b = final(self).entries@[slot as int].unwrap();
+                &&& b.id == a.id
+                &&& b.ended == a.ended
+                &&& b.group == a.group
+                &&& b.prompt == a.prompt
+                &&& b.reserved == reserved
+                &&& b.rows == rows
+            }),
+    {
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                e.reserved = reserved;
+                e.rows = rows;
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+    }
+}
+
+
+
+impl Serving {
     // -----------------------------------------------------------------------
     // Questions
     // -----------------------------------------------------------------------
@@ -212,127 +420,53 @@ impl Serving {
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self).entries@.len() == old(self).entries@.len(),
-            final(self).contexts == old(self).contexts,
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
     {
+        let ghost pre = *self;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             return;
         }
-        let taken = self.take_entry(slot);
-        let mut e = match taken {
-            Some(e) => e,
+        let (id, prompt, eligible, asked_at) = match &self.entries[slot] {
+            Some(e) => {
+                let open = match e.question {
+                    Some(_) => true,
+                    None => false,
+                };
+                let ended = match e.ended {
+                    Some(_) => true,
+                    None => false,
+                };
+                (e.id, e.prompt, !ended && !e.reserved && !open, e.asked_at)
+            },
             None => return,
         };
         let runs = match self.contexts.reqs[slot].state {
             RequestState::Running => true,
             _ => false,
         };
-        if runs && e.ended.is_none() && !e.reserved && e.question.is_none() {
-            let computed = self.contexts.reqs[slot].n;
-            let upper = self.contexts.upper_of(slot);
-            let in_flight = if upper >= computed { upper - computed } else { 0 };
-            if e.asked_at.0 != computed || e.asked_at.1 != in_flight {
-                let generated = match self.requests.get(e.id) {
-                    Some(record) => record.generated.len(),
-                    None => 0,
-                };
-                let asked = self.question();
-                self.emit(Output::Next(Next {
-                    asked,
-                    request: e.id,
-                    view: RequestView { prompt: e.prompt, computed, in_flight, generated },
-                }));
-                e.question = Some(asked);
-                e.asked_at = (computed, in_flight);
-            }
-        }
-        self.put_entry(slot, Some(e));
-    }
-
-    // -----------------------------------------------------------------------
-    // Arrival
-    // -----------------------------------------------------------------------
-
-    fn arrive(&mut self, arrival: Arrival)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-    {
-        let Arrival { request, prompt, seed, stop, home, params } = arrival;
-        if self.ids.contains_key(&request) || self.requests.get(request).is_some() || prompt.len() == 0
-            || prompt.len() >= self.contexts.max_len || home as usize >= self.contexts.shared.len()
-        {
-            self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
+        if !runs || !eligible {
             return;
         }
-
-        // `Contexts` registers the request in its lowest free slot and admits it, mapping the
-        // deepest cached prefix every context reaches.
-        let slot = self.contexts.first_free();
-        let mut none: Vec<(usize, usize)> = Vec::new();
-        let tokens = copy_tokens(&prompt);
-        self.contexts.take(CtxInput::AddRequest { home: home as usize, prompt: tokens });
-        let _ = self.drain_contexts(request, slot, home, 0, &mut none);
-        let waits = slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {
-            RequestState::Waiting => true,
-            _ => false,
+        let computed = self.contexts.reqs[slot].n;
+        let upper = self.contexts.upper_of(slot);
+        let in_flight = if upper >= computed { upper - computed } else { 0 };
+        if asked_at.0 == computed && asked_at.1 == in_flight {
+            return;
+        }
+        let generated = match self.requests.get(id) {
+            Some(record) => record.generated.len(),
+            None => 0,
         };
-        if !waits {
-            self.refuse();
-            self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
-            return;
+        let asked = self.question();
+        self.emit(Output::Next(Next { asked, request: id, view: RequestView { prompt, computed, in_flight, generated } }));
+        self.set_question(slot, Some(asked), (computed, in_flight));
+        proof {
+            assert forall|l: Set<int>| pre.spec_linked(l) implies #[trigger] self.spec_linked(l) by {
+                lemma_same_marks(pre, *self, l);
+            };
         }
-        self.contexts.take(CtxInput::Admit { request: slot });
-        let _ = self.drain_contexts(request, slot, home, 0, &mut none);
-        let runs = slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {
-            RequestState::Running => true,
-            _ => false,
-        };
-        if !runs {
-            self.refuse();
-            self.contexts.discard(slot);
-            let _ = self.drain_contexts(request, slot, home, 0, &mut none);
-            self.contexts.forget(slot);
-            let _ = self.drain_contexts(request, slot, home, 0, &mut none);
-            self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
-            return;
-        }
-        let prefix = self.contexts.reqs[slot].n;
-
-        // `Requests` admits and mounts the record, which reaches the cached prefix with no step.
-        let prompt_len = prompt.len();
-        self.requests.take(ReqInput::Admit { request, prompt, seed, stop });
-        let _ = self.drain_requests(End::Refused);
-        self.requests.take(ReqInput::Mount { request });
-        let _ = self.drain_requests(End::Refused);
-        if prefix > 0 {
-            self.requests.take(ReqInput::Mapped { request, prefix });
-            let _ = self.drain_requests(End::Refused);
-        }
-
-        while self.entries.len() <= slot
-            invariant
-                self.wf(),
-            decreases slot + 1 - self.entries@.len(),
-        {
-            self.entries.push(None);
-        }
-        self.put_entry(slot, Some(Entry {
-            id: request,
-            group: home,
-            prompt: prompt_len,
-            ended: None,
-            reserved: false,
-            rows: 0,
-            question: None,
-            asked_at: (usize::MAX, usize::MAX),
-            function: 0,
-            deferred: Vec::new(),
-        }));
-        let _ = self.ids.insert(request, slot);
-        self.emit(Output::Admit(Admit { request, params }));
-        self.ask_next(slot);
     }
 
     // -----------------------------------------------------------------------
@@ -341,34 +475,48 @@ impl Serving {
 
     fn nexted(&mut self, nexted: Nexted)
         requires
-            old(self).wf(),
+            old(self).spec_inv(),
         ensures
-            final(self).wf(),
+            final(self).spec_inv(),
     {
+        let ghost pre = *self;
         let Nexted { asked, request, forward } = nexted;
         let slot = match self.slot_of(request) {
             Some(slot) => slot,
             None => {
                 self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
                 return;
             },
         };
-        let mut e = match self.take_entry(slot) {
-            Some(e) => e,
-            None => return,
+        let (answers, ended, asked_at) = match &self.entries[slot] {
+            Some(e) => {
+                let answers = match e.question {
+                    Some(q) => q == asked,
+                    None => false,
+                };
+                let ended = match e.ended {
+                    Some(_) => true,
+                    None => false,
+                };
+                (answers && e.id == request, ended, e.asked_at)
+            },
+            None => (false, true, (0, 0)),
         };
-        let answers = match e.question {
-            Some(q) => q == asked,
-            None => false,
-        };
-        if !answers || e.id != request {
-            self.put_entry(slot, Some(e));
+        if !answers {
             self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
             return;
         }
-        e.question = None;
-        if e.ended.is_some() {
-            self.put_entry(slot, Some(e));
+        self.set_question(slot, None, asked_at);
+        proof {
+            lemma_same_marks(pre, *self, Set::empty());
+        }
+        if ended {
             return;
         }
 
@@ -378,7 +526,15 @@ impl Serving {
         let pending: u32 = match forward {
             None => 0,
             Some((function, positions)) => {
-                e.function = function;
+                let ghost before = *self;
+                self.set_function(slot, function);
+                proof {
+                    lemma_same_marks(before, *self, Set::empty());
+                }
+                let prompt = match &self.entries[slot] {
+                    Some(e) => e.prompt,
+                    None => 0,
+                };
                 let upper = self.contexts.upper_of(slot);
                 let room = if upper < self.contexts.max_len { self.contexts.max_len - upper } else { 0 };
                 let mut bound = positions as usize;
@@ -388,8 +544,8 @@ impl Serving {
                 if bound > room {
                     bound = room;
                 }
-                if upper < e.prompt && bound > e.prompt - upper {
-                    bound = e.prompt - upper;
+                if upper < prompt && bound > prompt - upper {
+                    bound = prompt - upper;
                 }
                 if bound > u32::MAX as usize {
                     bound = u32::MAX as usize;
@@ -397,206 +553,284 @@ impl Serving {
                 bound as u32
             },
         };
-        self.put_entry(slot, Some(e));
+
+        let ghost before = *self;
         self.scheduler.take(SchedInput::Demand { request, pending });
+        let ghost taken = self.scheduler;
         let _ = self.drain_scheduler();
+        proof {
+            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::Demand { request, pending });
+            assert forall|x: RequestId| x != request implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
+            lemma_sched_frame(before, *self, slot as int, request);
+            lemma_except(before, Set::empty(), slot as int);
+            assert(before.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            let e = self.entries@[slot as int].unwrap();
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(spec_runs(r, c, e, before.spec_scheduled(request), 0));
+            assert(self.spec_scheduled(request) is Some);
+            assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(before, *self, slot as int, request, Set::empty());
+        }
     }
 
     // -----------------------------------------------------------------------
-    // The step's decision: reserve, place, launch
+    // Shared blocks and the time
     // -----------------------------------------------------------------------
 
-    /// Reserves the positions of an answer of the step's decision, which has the form the
-    /// decision's brand gives it. An answer the scheduler refuses, or one that names a request
-    /// whose positions cannot be reserved, changes nothing and leaves as a fault.
-    pub(crate) fn reserve(&mut self, batches: Vec<Batch>)
+    fn learned(&mut self, learned: Learned)
         requires
-            old(self).wf(),
-            old(self).scheduler.spec_batches_formed(batches@),
+            old(self).spec_inv(),
         ensures
-            final(self).wf(),
+            final(self).spec_inv(),
     {
-        if self.pending.is_some() {
-            return;
-        }
-        match self.scheduler.check(&batches) {
-            Err(fault) => {
-                self.emit(Output::Fault(fault));
-                return;
-            },
-            Ok(()) => {},
-        }
-
-        // Every work can be reserved, or none is.
-        let mut planned: Vec<Planned> = Vec::new();
-        let mut bi: usize = 0;
-        while bi < batches.len()
+        let Learned { group, blocks } = learned;
+        let mut blocks = blocks;
+        while blocks.len() > 0
             invariant
-                self.wf(),
-                self.scheduler == old(self).scheduler,
-            decreases batches@.len() - bi,
+                self.spec_inv(),
+            decreases blocks@.len(),
         {
-            let group = batches[bi].group;
-            let mut wi: usize = 0;
-            while wi < batches[bi].work.len()
-                invariant
-                    self.wf(),
-                    self.scheduler == old(self).scheduler,
-                    bi < batches@.len(),
-                decreases batches@[bi as int].work@.len() - wi,
-            {
-                let request = batches[bi].work[wi].request;
-                let tokens = batches[bi].work[wi].tokens;
-                let refusal = Fault::BeyondPending { request, tokens, pending: 0 };
-                let slot = match self.slot_of(request) {
-                    Some(slot) => slot,
-                    None => {
-                        self.emit(Output::Fault(refusal));
-                        return;
-                    },
-                };
-                let (function, prompt, free) = match &self.entries[slot] {
-                    Some(e) => (e.function, e.prompt, e.ended.is_none() && !e.reserved && e.id == request),
-                    None => (0, 0, false),
-                };
-                let req = &self.contexts.reqs[slot];
-                let runs = match req.state {
-                    RequestState::Running => true,
-                    _ => false,
-                };
-                let bound = tokens as usize;
-                if !free || !runs || req.steps.len() >= self.contexts.max_in_flight || bound == 0
-                    || bound > self.contexts.max_bound
-                {
-                    self.emit(Output::Fault(refusal));
-                    return;
-                }
-                let base = self.contexts.upper_of(slot);
-                if base > self.contexts.max_len || bound > self.contexts.max_len - base {
-                    self.emit(Output::Fault(refusal));
-                    return;
-                }
-                let top = base + bound;
-                let staged = if base < prompt {
-                    Some((base, if top < prompt { top } else { prompt }))
-                } else {
-                    None
-                };
-                planned.push(Planned {
-                    group,
-                    row: LaunchRow { request, slot, function, bound, base, staged, samples: top >= prompt },
-                });
-                wi += 1;
-            }
-            bi += 1;
-        }
-
-        // An answer that computes nothing is the step's whole decision: the scheduler judges it
-        // now (its watchdog counts the steps a ready request is passed over).
-        if planned.len() == 0 {
-            self.scheduler.apply(batches);
-            let _ = self.drain_scheduler();
-            return;
-        }
-
-        // Reserve each work's positions and ask the pool to place them.
-        let mut k: usize = 0;
-        while k < planned.len()
-            invariant
-                self.wf(),
-            decreases planned@.len() - k,
-        {
-            let slot = planned[k].row.slot;
-            let request = planned[k].row.request;
-            let group = planned[k].group;
-            let bound = planned[k].row.bound;
-            self.contexts.pick(slot, bound);
+            let (block, key) = match blocks.pop() {
+                Some(b) => b,
+                None => break,
+            };
+            let ghost before = *self;
+            self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
             let mut none: Vec<(usize, usize)> = Vec::new();
-            let mut drained = self.drain_contexts(request, slot, group, 0, &mut none);
-            match drained.picked.pop() {
-                Some((base, top, reserve)) => {
-                    self.emit(Output::Grow(Grow { request, slot, group, base, top, reserve }));
-                },
-                None => {
-                    self.refuse();
-                },
+            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+            proof {
+                reveal(spec_learned);
+                lemma_same_links(before, *self, Set::empty());
             }
-            if slot < self.entries.len() {
-                match self.take_entry(slot) {
-                    Some(mut entry) => {
-                        entry.reserved = true;
-                        self.put_entry(slot, Some(entry));
-                    },
-                    None => {},
-                }
-            }
-            k += 1;
         }
-        self.pending = Some((batches, planned));
     }
 
-    /// The pool's answer to a reservation.
-    fn grown(&mut self, grown: Grown)
+    fn reclaim(&mut self, block: usize)
         requires
-            old(self).wf(),
+            old(self).spec_inv(),
         ensures
-            final(self).wf(),
+            final(self).spec_inv(),
     {
-        let Grown { request, slot, through, placed } = grown;
-        let reserved = slot < self.entries.len() && slot < self.contexts.reqs.len() && match &self.entries[slot] {
-            Some(e) => e.id == request && e.reserved,
-            None => false,
-        };
-        if !reserved {
-            self.refuse();
-            return;
-        }
-        let group = match &self.entries[slot] {
-            Some(e) => e.group,
-            None => 0,
-        };
+        let ghost pre = *self;
+        self.contexts.take(CtxInput::Reclaim { block });
         let mut none: Vec<(usize, usize)> = Vec::new();
-        if placed {
-            self.contexts.take(CtxInput::Placed { request: slot, through });
-            let drained = self.drain_contexts(request, slot, group, 0, &mut none);
-            if drained.refused {
-                self.refuse();
-            }
-        } else {
-            // The reservation's step is dropped and its positions released; the request stays
-            // ready with the positions the model stated.
-            let before = self.contexts.reqs[slot].steps.len();
-            self.contexts.take(CtxInput::Short { request: slot });
-            let _ = self.drain_contexts(request, slot, group, 0, &mut none);
-            if slot < self.contexts.reqs.len() && self.contexts.reqs[slot].steps.len() < before {
-                self.unreserve(slot);
-            } else {
-                self.refuse();
-            }
+        let drained = self.drain_contexts(0, 0, 0, 0, &mut none);
+        if !drained.reclaimed {
+            self.emit(Output::Reclaim(Reclaim { block, granted: false }));
         }
-        self.try_launch();
+        proof {
+            reveal(spec_reclaim);
+            lemma_same_links(pre, *self, Set::empty());
+        }
     }
 
-    /// The request in `slot` no longer has a reservation in the pending answer.
-    fn unreserve(&mut self, slot: usize)
+    fn tick(&mut self, now: u64)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        self.scheduler.take(SchedInput::Tick { now });
+        let ghost taken = self.scheduler;
+        let _ = self.drain_scheduler();
+        proof {
+            crate::scheduler::lemma_sched_step(pre.scheduler, taken, SchedInput::Tick { now });
+            lemma_same_links(pre, *self, Set::empty());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The end of a request
+    // -----------------------------------------------------------------------
+
+    /// Ends the request in `slot` in every machine for `cause`: `Contexts` discards it,
+    /// `Requests` discards its record unless a stop fact ended it, the scheduler drops it and the
+    /// pending answer forgets its reservation. It is forgotten at once when no launched row of it
+    /// is on the device, else once the last ends.
+    fn end(&mut self, slot: usize, cause: End, Ghost(l): Ghost<Set<int>>)
         requires
             old(self).wf(),
+            spec_linked_except(*old(self), l, slot as int),
             slot < old(self).entries@.len(),
+            slot < old(self).contexts.reqs@.len(),
+            old(self).entries@[slot as int] is Some,
+            old(self).contexts.reqs@[slot as int].state != RequestState::Free,
+            old(self).requests.records_spec().dom().contains(old(self).entries@[slot as int].unwrap().id),
+            old(self).ids.map_view().dom().contains(old(self).entries@[slot as int].unwrap().id),
+            old(self).ids.map_view()[old(self).entries@[slot as int].unwrap().id] == slot,
         ensures
             final(self).wf(),
+            final(self).spec_linked(l.remove(slot as int)),
             final(self).entries@.len() == old(self).entries@.len(),
-            final(self).contexts == old(self).contexts,
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot
+                ==> #[trigger] final(self).entries@[s] == old(self).entries@[s],
     {
-        let request = match self.take_entry(slot) {
-            Some(mut entry) => {
-                entry.reserved = false;
-                let id = entry.id;
-                self.put_entry(slot, Some(entry));
-                id
-            },
+        let ghost pre = *self;
+        let mut e = match self.take_entry(slot) {
+            Some(e) => e,
             None => return,
         };
+        let id = e.id;
+        let ghost taken = *self;
+        proof {
+            lemma_same_frame(pre, taken, slot as int, id);
+        }
 
+        // `Contexts`: the request ends, whatever steps it has in flight.
+        let ends = match self.contexts.reqs[slot].state {
+            RequestState::Running | RequestState::Waiting => true,
+            _ => false,
+        };
+        if ends {
+            let ghost before = *self;
+            self.contexts.discard(slot);
+            let group = e.group;
+            let rows = e.rows;
+            let _ = self.drain_contexts(id, slot, group, rows, &mut e.deferred);
+            proof {
+                reveal(spec_discard);
+                lemma_ctx_frame(before, *self, slot as int, id);
+                lemma_frame_trans(pre, before, *self, slot as int, id);
+            }
+        }
+        proof {
+            assert(self.contexts.reqs@[slot as int].state == RequestState::Done);
+        }
+
+        // `Requests`: the record ends unless it already did.
+        let runs = match self.requests.get(id) {
+            Some(record) => match record.state {
+                RecordState::Running => true,
+                RecordState::Done => false,
+            },
+            None => false,
+        };
+        if runs {
+            let ghost before = *self;
+            self.requests.take(ReqInput::Discard { request: id });
+            self.drain_requests(cause);
+            proof {
+                lemma_req_frame(before, *self, slot as int, id);
+                lemma_frame_trans(pre, before, *self, slot as int, id);
+            }
+        }
+        proof {
+            assert(self.requests.records_spec()[id].state == RecordState::Done);
+        }
+
+        // The scheduler: the request leaves it.
+        if self.scheduler.pending(id).is_some() {
+            let ghost before = *self;
+            self.scheduler.take(SchedInput::Dropped { request: id });
+            let ghost taken = self.scheduler;
+            let _ = self.drain_scheduler();
+            proof {
+                crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::Dropped { request: id });
+                assert forall|x: RequestId| x != id implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
+                lemma_sched_frame(before, *self, slot as int, id);
+                lemma_frame_trans(pre, before, *self, slot as int, id);
+            }
+        }
+        proof {
+            assert(!self.scheduler.spec_requests_map().dom().contains(id));
+        }
+
+        let reserved = e.reserved;
+        e.ended = Some(cause);
+        e.question = None;
+        let idle = e.rows == 0;
+        let ghost before = *self;
+        self.put_entry(slot, Some(e));
+        proof {
+            lemma_same_frame(before, *self, slot as int, id);
+            lemma_frame_trans(pre, before, *self, slot as int, id);
+            assert(self.spec_link(slot as int, 0));
+            let l2 = l.remove(slot as int);
+            assert(spec_linked_except(pre, l2, slot as int)) by {
+                assert forall|s: int| 0 <= s < pre.entries@.len() && s != slot implies
+                    #[trigger] pre.spec_link(s, spec_lag(l2, s)) by {
+                    assert(pre.spec_link(s, spec_lag(l, s)));
+                };
+            };
+            assert(self.spec_link(slot as int, spec_lag(l2, slot as int)));
+            lemma_conclude(pre, *self, slot as int, id, l2);
+        }
+        if reserved {
+            let ghost before = *self;
+            self.drop_planned(id);
+            proof {
+                lemma_same_links(before, *self, l.remove(slot as int));
+            }
+        }
+        if idle {
+            self.forget(slot, Ghost(l.remove(slot as int)));
+        }
+    }
+
+    /// The request in `slot` ended and nothing of it runs on the device: what it released is
+    /// released, and its slot, record and execution-cache entry are forgotten.
+    fn forget(&mut self, slot: usize, Ghost(l): Ghost<Set<int>>)
+        requires
+            old(self).wf(),
+            old(self).spec_linked(l),
+            !l.contains(slot as int),
+        ensures
+            final(self).wf(),
+            final(self).spec_linked(l),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot
+                ==> #[trigger] final(self).entries@[s] == old(self).entries@[s],
+    {
+        let ghost pre = *self;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            return;
+        }
+        let forgettable = match &self.entries[slot] {
+            Some(e) => match e.ended {
+                Some(_) => e.rows == 0,
+                None => false,
+            },
+            None => false,
+        };
+        if !forgettable {
+            return;
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(l, slot as int)));
+        }
+        let e = match self.take_entry(slot) {
+            Some(e) => e,
+            None => return,
+        };
+        let Entry { id, group, deferred, .. } = e;
+        if deferred.len() > 0 {
+            self.emit(Output::Release(Release { request: id, slot, group, cells: deferred }));
+        }
+        self.contexts.forget(slot);
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let _ = self.drain_contexts(id, slot, group, 0, &mut none);
+        self.requests.take(ReqInput::Forget { request: id });
+        self.drain_requests(End::Failed);
+        let _ = self.ids.remove(&id);
+        self.emit(Output::Forget(Forget { request: id }));
+        proof {
+            reveal(spec_forget);
+            assert(self.requests.records_spec() == pre.requests.records_spec().remove(id));
+            lemma_forgotten(pre, *self, slot as int, id, l);
+        }
+    }
+
+    /// The pending answer forgets the reservation of `request`.
+    fn drop_planned(&mut self, request: RequestId)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_same_links(*old(self), *final(self)),
+    {
         let (batches, planned) = match self.pending.take() {
             Some(p) => p,
             None => return,
@@ -604,8 +838,6 @@ impl Serving {
         let mut kept_batches: Vec<Batch> = Vec::new();
         let mut batches = reversed(batches);
         while batches.len() > 0
-            invariant
-                self.wf(),
             decreases batches@.len(),
         {
             let batch = match batches.pop() {
@@ -616,8 +848,6 @@ impl Serving {
             let mut rest = reversed(batch.work);
             let mut work: Vec<Work> = Vec::new();
             while rest.len() > 0
-                invariant
-                    self.wf(),
                 decreases rest@.len(),
             {
                 match rest.pop() {
@@ -636,8 +866,6 @@ impl Serving {
         let mut kept: Vec<Planned> = Vec::new();
         let mut planned = reversed(planned);
         while planned.len() > 0
-            invariant
-                self.wf(),
             decreases planned@.len(),
         {
             match planned.pop() {
@@ -654,15 +882,861 @@ impl Serving {
         }
     }
 
-    /// Launches the pending answer once the pool placed every reservation it holds: the
-    /// scheduler launches it, `Requests` records each work's step in flight, and each group's
-    /// batch leaves as a [`Launch`].
+    fn cancelled(&mut self, request: RequestId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let slot = match self.slot_of(request) {
+            Some(slot) => slot,
+            None => {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            },
+        };
+        let running = match &self.entries[slot] {
+            Some(e) => match e.ended {
+                Some(_) => false,
+                None => true,
+            },
+            None => false,
+        };
+        if !running {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+            assert(Set::<int>::empty().remove(slot as int) =~= Set::<int>::empty());
+        }
+        self.end(slot, End::Cancelled, Ghost(Set::empty()));
+    }
+}
+
+/// After `forget`, the slot is free, no request is held there, and the tables hold.
+proof fn lemma_forgotten(pre: Serving, post: Serving, slot: int, id: RequestId, l: Set<int>)
+    requires
+        pre.spec_linked(l),
+        !l.contains(slot),
+        0 <= slot < pre.entries@.len(),
+        pre.entries@[slot] is Some,
+        pre.entries@[slot].unwrap().id == id,
+        pre.entries@[slot].unwrap().ended is Some,
+        post.entries@ == pre.entries@.update(slot, None),
+        post.contexts.reqs@.len() == pre.contexts.reqs@.len(),
+        post.contexts.reqs@[slot].state == RequestState::Free,
+        forall|s2: int| 0 <= s2 < pre.contexts.reqs@.len() && s2 != slot ==> #[trigger] post.contexts.reqs@[s2] == pre.contexts.reqs@[s2],
+        post.ids.map_view() == pre.ids.map_view().remove(id),
+        post.requests.records_spec() == pre.requests.records_spec().remove(id),
+        post.requests.ranks_spec() == pre.requests.ranks_spec(),
+        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
+        post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
+    ensures
+        post.spec_linked(l),
+{
+    assert(pre.spec_link(slot, spec_lag(l, slot)));
+    assert(!pre.scheduler.spec_requests_map().dom().contains(id));
+    assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
+        if s != slot {
+            assert(pre.spec_link(s, spec_lag(l, s)));
+            if pre.entries@[s] is Some {
+                let x = pre.entries@[s].unwrap().id;
+                assert(pre.ids.map_view()[x] == s);
+                assert(x != id);
+                assert(post.spec_scheduled(x) == pre.spec_scheduled(x));
+            }
+        }
+    };
+    assert forall|x: RequestId| #[trigger] post.ids.map_view().dom().contains(x) implies {
+        let s = post.ids.map_view()[x];
+        &&& 0 <= s < post.entries@.len()
+        &&& post.entries@[s as int].is_some()
+        &&& post.entries@[s as int].unwrap().id == x
+    } by {
+        let s = pre.ids.map_view()[x];
+        assert(pre.entries@[s as int].is_some());
+        assert(s != slot);
+    };
+    assert forall|x: RequestId| #[trigger] post.scheduler.spec_requests_map().dom().contains(x)
+        implies post.ids.map_view().dom().contains(x) by {
+        assert(x != id);
+    };
+    assert forall|s: int| post.entries@.len() <= s < post.contexts.reqs@.len()
+        implies (#[trigger] post.contexts.reqs@[s]).state == RequestState::Free by {
+        assert(pre.contexts.reqs@[s].state == RequestState::Free);
+    };
+    assert(post.requests.records_spec().dom() =~= post.ids.map_view().dom());
+}
+
+/// Whether a work of `batches` names `request`.
+fn mentions(batches: &Vec<Batch>, request: RequestId) -> (res: bool)
+    ensures
+        res == crate::scheduler::spec_batches_mention(batches@, request),
+{
+    let mut bi: usize = 0;
+    while bi < batches.len()
+        invariant
+            bi <= batches@.len(),
+            forall|b: int, w: int| 0 <= b < bi && 0 <= w < batches@[b].work@.len()
+                ==> #[trigger] batches@[b].work@[w].request != request,
+        decreases batches@.len() - bi,
+    {
+        let mut wi: usize = 0;
+        while wi < batches[bi].work.len()
+            invariant
+                bi < batches@.len(),
+                wi <= batches@[bi as int].work@.len(),
+                forall|b: int, w: int| 0 <= b < bi && 0 <= w < batches@[b].work@.len()
+                    ==> #[trigger] batches@[b].work@[w].request != request,
+                forall|w: int| 0 <= w < wi ==> #[trigger] batches@[bi as int].work@[w].request != request,
+            decreases batches@[bi as int].work@.len() - wi,
+        {
+            if batches[bi].work[wi].request == request {
+                return true;
+            }
+            wi += 1;
+        }
+        proof {
+            assert forall|b: int, w: int| 0 <= b < bi + 1 && 0 <= w < batches@[b].work@.len()
+                implies #[trigger] batches@[b].work@[w].request != request by {
+                if b == bi {
+                    assert(batches@[bi as int].work@[w].request != request);
+                }
+            };
+        }
+        bi += 1;
+    }
+    false
+}
+
+/// Whether a row of `planned` is of `request`.
+pub(crate) open spec fn spec_planned_has(planned: Seq<Planned>, request: RequestId) -> bool {
+    exists|k: int| 0 <= k < planned.len() && (#[trigger] planned[k]).row.request == request
+}
+
+/// Whether every request a work of `batches` names is the request of a row of `planned`.
+fn covers(batches: &Vec<Batch>, planned: &Vec<Planned>) -> (res: bool)
+    ensures
+        res ==> forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches@, r)
+            ==> spec_planned_has(planned@, r),
+{
+    let mut bi: usize = 0;
+    while bi < batches.len()
+        invariant
+            bi <= batches@.len(),
+            forall|b: int, w: int| 0 <= b < bi && 0 <= w < batches@[b].work@.len()
+                ==> spec_planned_has(planned@, #[trigger] batches@[b].work@[w].request),
+        decreases batches@.len() - bi,
+    {
+        let mut wi: usize = 0;
+        while wi < batches[bi].work.len()
+            invariant
+                bi < batches@.len(),
+                wi <= batches@[bi as int].work@.len(),
+                forall|b: int, w: int| 0 <= b < bi && 0 <= w < batches@[b].work@.len()
+                    ==> spec_planned_has(planned@, #[trigger] batches@[b].work@[w].request),
+                forall|w: int| 0 <= w < wi ==> spec_planned_has(planned@, #[trigger] batches@[bi as int].work@[w].request),
+            decreases batches@[bi as int].work@.len() - wi,
+        {
+            let request = batches[bi].work[wi].request;
+            let mut k: usize = 0;
+            let mut found = false;
+            while k < planned.len()
+                invariant
+                    k <= planned@.len(),
+                    found ==> spec_planned_has(planned@, request),
+                decreases planned@.len() - k,
+            {
+                if planned[k].row.request == request {
+                    found = true;
+                    proof {
+                        assert(planned@[k as int].row.request == request);
+                    }
+                }
+                k += 1;
+            }
+            if !found {
+                return false;
+            }
+            wi += 1;
+        }
+        proof {
+            assert forall|b: int, w: int| 0 <= b < bi + 1 && 0 <= w < batches@[b].work@.len()
+                implies spec_planned_has(planned@, #[trigger] batches@[b].work@[w].request) by {
+                if b == bi {
+                    assert(spec_planned_has(planned@, batches@[bi as int].work@[w].request));
+                }
+            };
+        }
+        bi += 1;
+    }
+    proof {
+        assert forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches@, r)
+            implies spec_planned_has(planned@, r) by {
+            let (b, w) = choose|b: int, w: int| 0 <= b < batches@.len() && 0 <= w < batches@[b].work@.len()
+                && batches@[b].work@[w].request == r;
+            assert(spec_planned_has(planned@, batches@[b].work@[w].request));
+        };
+    }
+    true
+}
+
+/// A row of the pending answer that can launch in `s`: its request holds the slot, has the
+/// reservation, placed and of the row's bound, and `Requests` takes its step.
+pub(crate) open spec fn spec_launchable(s: Serving, p: Planned) -> bool {
+    let slot = p.row.slot as int;
+    let id = p.row.request;
+    &&& 0 <= slot < s.entries@.len()
+    &&& slot < s.contexts.reqs@.len()
+    &&& s.entries@[slot] is Some
+    &&& s.entries@[slot].unwrap().id == id
+    &&& s.entries@[slot].unwrap().reserved
+    &&& s.entries@[slot].unwrap().ended is None
+    &&& s.ids.map_view().dom().contains(id)
+    &&& s.ids.map_view()[id] == slot
+    &&& s.contexts.reqs@[slot].steps@.len() > 0
+    &&& s.contexts.reqs@[slot].steps@.last().placed
+    &&& s.contexts.reqs@[slot].steps@.last().bound == p.row.bound
+    &&& p.row.bound >= 1
+    &&& crate::requests::spec_launch_guard(s.requests, id, p.row.bound)
+    &&& s.spec_scheduled(id) is Some
+}
+
+impl Serving {
+    /// Whether `p` can launch now ([`spec_launchable`]).
+    fn launchable(&self, p: &Planned) -> (res: bool)
+        requires
+            self.spec_inv(),
+        ensures
+            res ==> spec_launchable(*self, *p),
+    {
+        let slot = p.row.slot;
+        let request = p.row.request;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() || p.row.bound == 0 {
+            return false;
+        }
+        let ours = match &self.entries[slot] {
+            Some(e) => e.id == request && e.reserved && match e.ended {
+                Some(_) => false,
+                None => true,
+            },
+            None => false,
+        };
+        if !ours {
+            return false;
+        }
+        match self.slot_of(request) {
+            Some(s) => {
+                if s != slot {
+                    return false;
+                }
+            },
+            None => return false,
+        }
+        let steps = &self.contexts.reqs[slot].steps;
+        if steps.len() == 0 || !steps[steps.len() - 1].placed || steps[steps.len() - 1].bound != p.row.bound {
+            return false;
+        }
+        if self.scheduler.pending(request).is_none() {
+            return false;
+        }
+        match self.requests.get(request) {
+            Some(record) => {
+                let runs = match record.state {
+                    RecordState::Running => true,
+                    RecordState::Done => false,
+                };
+                let in_flight = record.in_flight();
+                runs && record.mounted && record.steps.len() < self.requests.max_in_flight()
+                    && in_flight < usize::MAX && record.rec_pos <= usize::MAX - in_flight
+                    && p.row.bound <= usize::MAX - record.rec_pos - in_flight
+            },
+            None => false,
+        }
+    }
+
+    /// Withdraws the reservation the request of `p` holds in the pending answer, if it holds one.
+    #[verifier::spinoff_prover]
+    fn withdraw_planned(&mut self, p: &Planned)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let slot = p.row.slot;
+        let request = p.row.request;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            return;
+        }
+        let (ours, group, rows) = match &self.entries[slot] {
+            Some(e) => (e.id == request && e.reserved && match e.ended {
+                Some(_) => false,
+                None => true,
+            }, e.group, e.rows),
+            None => (false, 0, 0),
+        };
+        if !ours {
+            return;
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+        }
+        self.contexts.withdraw(slot);
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+        let ghost withdrawn = *self;
+        self.set_marks(slot, false, rows);
+        proof {
+            reveal(spec_withdraw);
+            lemma_ctx_frame(pre, withdrawn, slot as int, request);
+            lemma_same_frame(withdrawn, *self, slot as int, request);
+            lemma_frame_trans(pre, withdrawn, *self, slot as int, request);
+            let r = self.requests.records_spec()[request];
+            let c0 = pre.contexts.reqs@[slot as int];
+            let c = self.contexts.reqs@[slot as int];
+            assert(c.steps@ == c0.steps@.subrange(0, c0.steps@.len() - 1));
+            assert forall|i: int| 0 <= i < r.steps@.len() implies {
+                &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
+                &&& c.steps@[i].placed
+                &&& !c.steps@[i].forwarded
+                &&& r.steps@[i].ranks_done.set_view() =~= Set::<u32>::empty()
+                &&& !r.steps@[i].context_committed
+                &&& r.steps@[i].committed == 0
+            } by {
+                assert(c.steps@[i] == c0.steps@[i]);
+            };
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(pre, *self, slot as int, request, Set::empty());
+        }
+        let ghost before = *self;
+        self.drop_planned(request);
+        proof {
+            lemma_same_links(before, *self, Set::empty());
+        }
+    }
+}
+
+/// The steps in flight a scheduler entry counts (none when it holds no entry).
+pub(crate) open spec fn spec_count(scheduled: Option<(u32, Option<GroupId>, u32, u32)>) -> int {
+    match scheduled {
+        Some(x) => x.2 as int,
+        None => 0,
+    }
+}
+
+/// The agreements of a running request read of the scheduler only the steps it counts, less
+/// the ones it counted out.
+proof fn lemma_runs_recounted(
+    r: RequestRecord,
+    c: CtxRequest,
+    e: Entry,
+    a: Option<(u32, Option<GroupId>, u32, u32)>,
+    la: int,
+    b: Option<(u32, Option<GroupId>, u32, u32)>,
+    lb: int,
+)
+    requires
+        spec_runs(r, c, e, a, la),
+        spec_count(b) + lb == spec_count(a) + la,
+    ensures
+        spec_runs(r, c, e, b, lb),
+{
+    assert(spec_count(a) == r.steps@.len() - la);
+    match b {
+        Some(x) => assert(x.2 as int == r.steps@.len() - lb),
+        None => assert(r.steps@.len() - lb == 0),
+    }
+}
+
+/// Steps of equal bounds reserve as many positions.
+proof fn lemma_in_flight_eq(a: Seq<crate::requests::ActiveStep>, b: Seq<crate::requests::ActiveStep>)
+    requires
+        a.len() == b.len(),
+        forall|i: int| 0 <= i < a.len() ==> (#[trigger] a[i]).bound == b[i].bound,
+    ensures
+        crate::requests::spec_in_flight_sum(a) == crate::requests::spec_in_flight_sum(b),
+    decreases a.len(),
+{
+    if a.len() > 0 {
+        lemma_in_flight_eq(a.drop_last(), b.drop_last());
+    }
+}
+
+/// The scheduler launched the answer `batches` whose rows `planned` `Requests` already holds in
+/// flight (their slots `lagged`): the agreements hold of every slot again.
+#[verifier::spinoff_prover]
+proof fn lemma_launched(
+    pre: Serving,
+    post: Serving,
+    taken: Scheduler,
+    lagged: Set<int>,
+    planned: Seq<Planned>,
+    batches: Seq<Batch>,
+)
+    requires
+        pre.spec_linked(lagged),
+        pre.scheduler.inv(),
+        Scheduler::spec_picked_accepted(pre.scheduler, taken, pre.scheduler.spec_question(), batches),
+        post.scheduler.spec_requests_map() == taken.spec_requests_map(),
+        post.requests == pre.requests,
+        post.contexts.reqs@ == pre.contexts.reqs@,
+        post.entries@ == pre.entries@,
+        post.ids == pre.ids,
+        forall|s: int| #[trigger] lagged.contains(s) ==> exists|j: int| 0 <= j < planned.len() && (#[trigger] planned[j]).row.slot == s,
+        forall|j: int| 0 <= j < planned.len() ==> {
+            let p = #[trigger] planned[j];
+            &&& lagged.contains(p.row.slot as int)
+            &&& crate::scheduler::spec_batches_mention(batches, p.row.request)
+            &&& pre.ids.map_view().dom().contains(p.row.request)
+            &&& pre.ids.map_view()[p.row.request] == p.row.slot
+        },
+        forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches, r)
+            ==> spec_planned_has(planned, r),
+    ensures
+        post.spec_linked(Set::empty()),
+{
+    let m0 = pre.scheduler.spec_requests_map();
+    let m1 = post.scheduler.spec_requests_map();
+    assert(m1.dom() == m0.dom());
+    assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(Set::empty(), s)) by {
+        assert(pre.spec_link(s, spec_lag(lagged, s)));
+        match pre.entries@[s] {
+            None => {},
+            Some(e) => {
+                let id = e.id;
+                if lagged.contains(s) {
+                    let j = choose|j: int| 0 <= j < planned.len() && (#[trigger] planned[j]).row.slot == s;
+                    assert(planned[j].row.request == id);
+                    assert(crate::scheduler::spec_batches_mention(batches, id));
+                    // A request the answer names is one the scheduler holds: one more of its steps
+                    // is in flight.
+                    let (bi, wi) = choose|bi: int, wi: int|
+                        0 <= bi < batches.len()
+                        && 0 <= wi < batches[bi].work@.len()
+                        && batches[bi].work@[wi].request == id;
+                    assert(pre.scheduler.spec_batches_valid(batches));
+                    assert(m0.dom().contains(batches[bi].work@[wi].request));
+                    assert(m1[id].2 == m0[id].2 + 1);
+                    assert(post.spec_scheduled(id) == Some(m1[id]));
+                    assert(pre.spec_scheduled(id) == Some(m0[id]));
+                    if e.ended is None {
+                        lemma_runs_recounted(
+                            pre.requests.records_spec()[id],
+                            pre.contexts.reqs@[s],
+                            e,
+                            pre.spec_scheduled(id),
+                            1,
+                            post.spec_scheduled(id),
+                            0,
+                        );
+                    }
+                } else {
+                    if crate::scheduler::spec_batches_mention(batches, id) {
+                        assert(spec_planned_has(planned, id));
+                        let k = choose|k: int| 0 <= k < planned.len() && (#[trigger] planned[k]).row.request == id;
+                        assert(lagged.contains(planned[k].row.slot as int));
+                        assert(planned[k].row.slot == s);
+                    }
+                    assert(!crate::scheduler::spec_batches_mention(batches, id));
+                    if m0.dom().contains(id) {
+                        assert(m1[id].2 == m0[id].2);
+                        assert(post.spec_scheduled(id) == Some(m1[id]));
+                        assert(pre.spec_scheduled(id) == Some(m0[id]));
+                    } else {
+                        assert(post.spec_scheduled(id) is None);
+                    }
+                    if e.ended is None {
+                        lemma_runs_recounted(
+                            pre.requests.records_spec()[id],
+                            pre.contexts.reqs@[s],
+                            e,
+                            pre.spec_scheduled(id),
+                            0,
+                            post.spec_scheduled(id),
+                            0,
+                        );
+                    }
+                }
+            },
+        }
+    };
+    assert forall|id: RequestId| #[trigger] post.scheduler.spec_requests_map().dom().contains(id)
+        implies post.ids.map_view().dom().contains(id) by {
+        assert(m0.dom().contains(id));
+    };
+}
+
+impl Serving {
+    // -----------------------------------------------------------------------
+    // The step's decision: reserve, place, launch
+    // -----------------------------------------------------------------------
+
+    /// Reserves the positions of an answer of the step's decision, which has the form the
+    /// decision's brand gives it. An answer the scheduler refuses, or one that names a request
+    /// whose positions cannot be reserved, changes nothing and leaves as a fault.
+    pub(crate) fn reserve(&mut self, batches: Vec<Batch>)
+        requires
+            old(self).spec_inv(),
+            old(self).scheduler.spec_batches_formed(batches@),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if self.pending.is_some() {
+            return;
+        }
+        match self.scheduler.check(&batches) {
+            Err(fault) => {
+                self.emit(Output::Fault(fault));
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            },
+            Ok(()) => {},
+        }
+
+        // An answer that computes nothing is the step's whole decision: the scheduler judges it
+        // now (its watchdog counts the steps a ready request is passed over).
+        let mut works: usize = 0;
+        let mut bi: usize = 0;
+        while bi < batches.len()
+            invariant
+                bi <= batches@.len(),
+                works == 0 ==> forall|b: int| 0 <= b < bi ==> (#[trigger] batches@[b]).work@.len() == 0,
+            decreases batches@.len() - bi,
+        {
+            if batches[bi].work.len() > 0 {
+                works = 1;
+            }
+            bi += 1;
+        }
+        if works == 0 {
+            let ghost before = *self;
+            self.scheduler.apply(batches);
+            let ghost taken = self.scheduler;
+            let _ = self.drain_scheduler();
+            proof {
+                assert forall|r: RequestId| !crate::scheduler::spec_batches_mention(batches@, r) by {};
+                assert forall|x: RequestId| spec_counted(#[trigger] self.spec_scheduled(x), before.spec_scheduled(x)) by {};
+                lemma_sched_frame(before, *self, 0, 0);
+                assert forall|s: int| 0 <= s < self.entries@.len()
+                    implies #[trigger] self.spec_link(s, spec_lag(Set::empty(), s)) by {
+                    assert(before.spec_link(s, spec_lag(Set::empty(), s)));
+                    lemma_link_frame(before, *self, s, 0);
+                };
+                assert forall|id: RequestId| #[trigger] self.scheduler.spec_requests_map().dom().contains(id)
+                    implies self.ids.map_view().dom().contains(id) by {
+                    assert(before.scheduler.spec_requests_map().dom().contains(id));
+                };
+            }
+            return;
+        }
+
+        // Every work's positions are reserved and asked of the pool, or none are.
+        let mut planned: Vec<Planned> = Vec::new();
+        let mut failed: Option<Fault> = None;
+        let mut bi: usize = 0;
+        while bi < batches.len() && failed.is_none()
+            invariant
+                self.spec_inv(),
+            decreases batches@.len() - bi,
+        {
+            let group = batches[bi].group;
+            let mut wi: usize = 0;
+            while wi < batches[bi].work.len() && failed.is_none()
+                invariant
+                    self.spec_inv(),
+                    bi < batches@.len(),
+                decreases batches@[bi as int].work@.len() - wi,
+            {
+                let request = batches[bi].work[wi].request;
+                let tokens = batches[bi].work[wi].tokens;
+                let bound = tokens as usize;
+                let slot = match self.slot_of(request) {
+                    Some(slot) => slot,
+                    None => {
+                        failed = Some(Fault::BeyondPending { request, tokens, pending: 0 });
+                        break;
+                    },
+                };
+                let (function, prompt, rows, free) = match &self.entries[slot] {
+                    Some(e) => (e.function, e.prompt, e.rows, e.id == request && !e.reserved && e.group == group
+                        && match e.ended {
+                        Some(_) => false,
+                        None => true,
+                    }),
+                    None => (0, 0, 0, false),
+                };
+                let runs = match self.contexts.reqs[slot].state {
+                    RequestState::Running => true,
+                    _ => false,
+                };
+                if !free || !runs || self.contexts.reqs[slot].steps.len() >= self.contexts.max_in_flight
+                    || bound == 0 || bound > self.contexts.max_bound
+                {
+                    failed = Some(Fault::BeyondPending { request, tokens, pending: 0 });
+                    break;
+                }
+                let base = self.contexts.upper_of(slot);
+                if base > self.contexts.max_len || bound > self.contexts.max_len - base {
+                    failed = Some(Fault::BeyondPending { request, tokens, pending: 0 });
+                    break;
+                }
+                let ghost before = *self;
+                proof {
+                    assert(spec_pick_enabled(self.contexts, slot, bound));
+                    assert(before.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+                    lemma_except(before, Set::empty(), slot as int);
+                }
+                self.contexts.pick(slot, bound);
+                let mut none: Vec<(usize, usize)> = Vec::new();
+                let mut drained = self.drain_contexts(request, slot, group, 0, &mut none);
+                let ghost picked = *self;
+                self.set_marks(slot, true, rows);
+                proof {
+                    reveal(spec_pick);
+                    lemma_ctx_frame(before, picked, slot as int, request);
+                    lemma_same_frame(picked, *self, slot as int, request);
+                    lemma_frame_trans(before, picked, *self, slot as int, request);
+                    let r = self.requests.records_spec()[request];
+                    let c0 = before.contexts.reqs@[slot as int];
+                    let c = self.contexts.reqs@[slot as int];
+                    assert forall|i: int| 0 <= i < r.steps@.len() implies {
+                        &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
+                        &&& c.steps@[i].placed
+                        &&& !c.steps@[i].forwarded
+                        &&& r.steps@[i].ranks_done.set_view() =~= Set::<u32>::empty()
+                        &&& !r.steps@[i].context_committed
+                        &&& r.steps@[i].committed == 0
+                    } by {
+                        assert(c.steps@[i] == c0.steps@[i]);
+                    };
+                    assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+                    lemma_conclude(before, *self, slot as int, request, Set::empty());
+                }
+                let top = base + bound;
+                let ghost reserved = *self;
+                match drained.picked.pop() {
+                    Some((b, t, reserve)) => {
+                        self.emit(Output::Grow(Grow { request, slot, group, base: b, top: t, reserve }));
+                    },
+                    None => {
+                        self.emit(Output::Grow(Grow { request, slot, group, base, top, reserve: Vec::new() }));
+                    },
+                }
+                proof {
+                    lemma_same_links(reserved, *self, Set::empty());
+                }
+                let staged = if base < prompt {
+                    Some((base, if top < prompt { top } else { prompt }))
+                } else {
+                    None
+                };
+                planned.push(Planned {
+                    group,
+                    row: LaunchRow { request, slot, function, bound, base, staged, samples: top >= prompt },
+                });
+                wi += 1;
+            }
+            bi += 1;
+        }
+
+        match failed {
+            Some(fault) => {
+                // Withdraw what was reserved: the answer changes nothing.
+                let mut k: usize = 0;
+                while k < planned.len()
+                    invariant
+                        self.spec_inv(),
+                    decreases planned@.len() - k,
+                {
+                    self.withdraw_planned(&planned[k]);
+                    k += 1;
+                }
+                let ghost withdrawn = *self;
+                self.emit(Output::Fault(fault));
+                proof {
+                    lemma_same_links(withdrawn, *self, Set::empty());
+                }
+            },
+            None => {
+                let ghost reserved = *self;
+                self.pending = Some((batches, planned));
+                proof {
+                    lemma_same_links(reserved, *self, Set::empty());
+                }
+            },
+        }
+    }
+
+    /// The pool's answer to a reservation.
+    fn grown(&mut self, grown: Grown)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let Grown { request, slot, through, placed } = grown;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let (reserved, group, rows) = match &self.entries[slot] {
+            Some(e) => (e.id == request && e.reserved && match e.ended {
+                Some(_) => false,
+                None => true,
+            }, e.group, e.rows),
+            None => (false, 0, 0),
+        };
+        if !reserved {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+        }
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        if placed {
+            self.contexts.take(CtxInput::Placed { request: slot, through });
+            let ghost taken = self.contexts;
+            let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+            proof {
+                reveal(spec_placed);
+                lemma_ctx_frame(pre, *self, slot as int, request);
+                let r = self.requests.records_spec()[request];
+                let c0 = pre.contexts.reqs@[slot as int];
+                let c = self.contexts.reqs@[slot as int];
+                let e = pre.entries@[slot as int].unwrap();
+                assert(r == pre.requests.records_spec()[request]);
+                assert(spec_runs(r, c0, e, pre.spec_scheduled(request), 0));
+                if !spec_stutter(pre.contexts, taken) {
+                    assert(spec_placed(pre.contexts, taken, slot, through));
+                }
+                assert(c.steps@.len() == c0.steps@.len());
+                assert forall|i: int| 0 <= i < c.steps@.len() implies {
+                    &&& (#[trigger] c.steps@[i]).bound == c0.steps@[i].bound
+                    &&& c.steps@[i].forwarded == c0.steps@[i].forwarded
+                    &&& c0.steps@[i].placed ==> c.steps@[i].placed
+                } by {};
+                assert forall|i: int| 0 <= i < r.steps@.len() implies {
+                    &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
+                    &&& c.steps@[i].placed
+                    &&& !c.steps@[i].forwarded
+                    &&& r.steps@[i].ranks_done.set_view() =~= Set::<u32>::empty()
+                    &&& !r.steps@[i].context_committed
+                    &&& r.steps@[i].committed == 0
+                } by {
+                    assert(r.steps@[i].bound == c0.steps@[i].bound);
+                    assert(c0.steps@[i].placed);
+                };
+                assert(c.steps@.last() == c.steps@[c.steps@.len() - 1]);
+                assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+                lemma_conclude(pre, *self, slot as int, request, Set::empty());
+            }
+        } else {
+            // The reservation's step is dropped and its positions released; the request stays
+            // ready with the positions the model stated.
+            let before_len = self.contexts.reqs[slot].steps.len();
+            self.contexts.take(CtxInput::Short { request: slot });
+            let ghost taken = self.contexts;
+            let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+            let shorted = slot < self.contexts.reqs.len() && self.contexts.reqs[slot].steps.len() < before_len;
+            let ghost shrunk = *self;
+            if shorted {
+                self.set_marks(slot, false, rows);
+            }
+            proof {
+                reveal(spec_short);
+                let r = self.requests.records_spec()[request];
+                let c0 = pre.contexts.reqs@[slot as int];
+                let c = self.contexts.reqs@[slot as int];
+                let e = pre.entries@[slot as int].unwrap();
+                assert(r == pre.requests.records_spec()[request]);
+                assert(spec_runs(r, c0, e, pre.spec_scheduled(request), 0));
+                lemma_ctx_frame(pre, shrunk, slot as int, request);
+                lemma_same_frame(shrunk, *self, slot as int, request);
+                lemma_frame_trans(pre, shrunk, *self, slot as int, request);
+                if shorted {
+                    // The short reservation was the last step, the only one not placed.
+                    assert(!spec_stutter(pre.contexts, taken));
+                    assert(spec_short(pre.contexts, taken, slot));
+                    if c0.steps@.last().placed {
+                        lemma_all_placed(c0.steps@);
+                    } else {
+                        assert forall|i: int| 0 <= i < c0.steps@.len() - 1 implies (#[trigger] c0.steps@[i]).placed by {
+                            assert(r.steps@[i].bound == c0.steps@[i].bound);
+                        };
+                        lemma_placed_but_last(c0.steps@);
+                    }
+                    assert(c.steps@ == c0.steps@.subrange(0, c0.steps@.len() - 1));
+                    assert forall|i: int| 0 <= i < r.steps@.len() implies {
+                        &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
+                        &&& c.steps@[i].placed
+                        &&& !c.steps@[i].forwarded
+                        &&& r.steps@[i].ranks_done.set_view() =~= Set::<u32>::empty()
+                        &&& !r.steps@[i].context_committed
+                        &&& r.steps@[i].committed == 0
+                    } by {
+                        assert(c.steps@[i] == c0.steps@[i]);
+                    };
+                } else {
+                    assert(c.steps@.len() >= c0.steps@.len());
+                    if !spec_stutter(pre.contexts, taken) {
+                        assert(spec_short(pre.contexts, taken, slot));
+                        assert(false);
+                    }
+                }
+                assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+                lemma_conclude(pre, *self, slot as int, request, Set::empty());
+            }
+            if shorted {
+                let ghost before = *self;
+                self.drop_planned(request);
+                proof {
+                    lemma_same_links(before, *self, Set::empty());
+                }
+            } else {
+                let ghost before = *self;
+                self.refuse();
+                proof {
+                    lemma_same_links(before, *self, Set::empty());
+                }
+            }
+        }
+        self.try_launch();
+    }
+
+    /// Launches the pending answer once the pool placed every reservation it holds: `Requests`
+    /// records each work's step in flight, the scheduler launches the answer, and each group's
+    /// batch leaves as a [`Launch`]. An answer the scheduler no longer takes, or one of whose rows
+    /// can no longer launch, withdraws every reservation it holds and launches nothing.
     fn try_launch(&mut self)
         requires
-            old(self).wf(),
+            old(self).spec_inv(),
         ensures
-            final(self).wf(),
+            final(self).spec_inv(),
     {
+        let ghost pre = *self;
         let ready = match &self.pending {
             None => false,
             Some((_, planned)) => {
@@ -670,7 +1744,7 @@ impl Serving {
                 let mut k: usize = 0;
                 while k < planned.len()
                     invariant
-                        self.wf(),
+                        self.spec_inv(),
                     decreases planned@.len() - k,
                 {
                     let slot = planned[k].row.slot;
@@ -691,73 +1765,188 @@ impl Serving {
             Some(p) => p,
             None => return,
         };
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
 
-        // The answer was valid when it was reserved, and nothing since makes it invalid (ends
-        // only free groups and steps, and a request reserved is asked no new step); a scheduler
-        // that refuses it now withdraws every reservation and launches nothing.
-        let valid = self.scheduler.question() < u64::MAX && self.scheduler.formed(&batches)
-            && match self.scheduler.check(&batches) {
+        // The answer as the scheduler now judges it, and every row of it.
+        let formed = self.scheduler.question() < u64::MAX && self.scheduler.formed(&batches);
+        let mut valid = formed && match self.scheduler.check(&batches) {
             Ok(()) => true,
             Err(_) => false,
-        };
+        } && covers(&batches, &planned);
+        let mut k: usize = 0;
+        while k < planned.len() && valid
+            invariant
+                self.spec_inv(),
+                k <= planned@.len(),
+                valid ==> self.scheduler.spec_question() < u64::MAX,
+                valid ==> self.scheduler.spec_batches_formed(batches@),
+                valid ==> self.scheduler.spec_batches_valid(batches@),
+                valid ==> forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches@, r)
+                    ==> spec_planned_has(planned@, r),
+                valid ==> forall|j: int| 0 <= j < k ==> {
+                    &&& spec_launchable(*self, #[trigger] planned@[j])
+                    &&& crate::scheduler::spec_batches_mention(batches@, planned@[j].row.request)
+                },
+                valid ==> forall|i: int, j: int| 0 <= i < j < k ==> (#[trigger] planned@[i]).row.slot != (#[trigger] planned@[j]).row.slot,
+            decreases planned@.len() - k,
+        {
+            let fits = self.launchable(&planned[k]) && mentions(&batches, planned[k].row.request);
+            let mut distinct = true;
+            let mut i: usize = 0;
+            while i < k && distinct
+                invariant
+                    i <= k,
+                    k < planned@.len(),
+                    distinct ==> forall|j: int| 0 <= j < i ==> planned@[j].row.slot != planned@[k as int].row.slot,
+                decreases k - i,
+            {
+                if planned[i].row.slot == planned[k].row.slot {
+                    distinct = false;
+                }
+                i += 1;
+            }
+            if !fits || !distinct {
+                valid = false;
+            }
+            k += 1;
+        }
         if !valid {
+            let ghost taken = *self;
             self.refuse();
+            proof {
+                lemma_same_links(taken, *self, Set::empty());
+            }
             let mut k: usize = 0;
             while k < planned.len()
                 invariant
-                    self.wf(),
+                    self.spec_inv(),
                 decreases planned@.len() - k,
             {
-                let slot = planned[k].row.slot;
-                let request = planned[k].row.request;
-                let group = planned[k].group;
-                if slot < self.contexts.reqs.len() {
-                    self.contexts.withdraw(slot);
-                    let mut none: Vec<(usize, usize)> = Vec::new();
-                    let _ = self.drain_contexts(request, slot, group, 0, &mut none);
-                }
-                if slot < self.entries.len() {
-                    match self.take_entry(slot) {
-                        Some(mut entry) => {
-                            entry.reserved = false;
-                            self.put_entry(slot, Some(entry));
-                        },
-                        None => {},
-                    }
-                    self.ask_next(slot);
+                self.withdraw_planned(&planned[k]);
+                self.ask_next(planned[k].row.slot);
+                proof {
+                    assert(self.spec_linked(Set::empty()));
                 }
                 k += 1;
             }
             return;
         }
+        let ghost scheduled = self.scheduler;
 
-        self.scheduler.apply(batches);
-        let launches = self.drain_scheduler();
-
-        // Each work's step is in flight.
+        // `Requests`: each work's step is in flight; the scheduler counts them once it launches.
+        let ghost mut lagged: Set<int> = Set::empty();
         let mut k: usize = 0;
         while k < planned.len()
             invariant
+                k <= planned@.len(),
                 self.wf(),
+                self.spec_linked(lagged),
+                self.scheduler == scheduled,
+                scheduled.spec_question() < u64::MAX,
+                scheduled.spec_batches_formed(batches@),
+                scheduled.spec_batches_valid(batches@),
+                forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches@, r)
+                    ==> spec_planned_has(planned@, r),
+                forall|j: int| 0 <= j < planned@.len()
+                    ==> crate::scheduler::spec_batches_mention(batches@, (#[trigger] planned@[j]).row.request),
+                forall|j: int| k <= j < planned@.len() ==> spec_launchable(*self, #[trigger] planned@[j]),
+                forall|i: int, j: int| 0 <= i < j < planned@.len() ==> (#[trigger] planned@[i]).row.slot != (#[trigger] planned@[j]).row.slot,
+                forall|j: int| 0 <= j < k ==> lagged.contains((#[trigger] planned@[j]).row.slot as int),
+                forall|j: int| 0 <= j < planned@.len() ==> {
+                    &&& self.ids.map_view().dom().contains((#[trigger] planned@[j]).row.request)
+                    &&& self.ids.map_view()[planned@[j].row.request] == planned@[j].row.slot
+                },
+                forall|s: int| #[trigger] lagged.contains(s) ==> exists|j: int| 0 <= j < k && (#[trigger] planned@[j]).row.slot == s,
             decreases planned@.len() - k,
         {
             let slot = planned[k].row.slot;
             let request = planned[k].row.request;
-            self.requests.take(ReqInput::Launch { request, bound: planned[k].row.bound });
-            let _ = self.drain_requests(End::Failed);
-            if slot < self.entries.len() {
-                match self.take_entry(slot) {
-                    Some(mut entry) => {
-                        entry.reserved = false;
-                        if entry.rows < usize::MAX {
-                            entry.rows = entry.rows + 1;
-                        }
-                        self.put_entry(slot, Some(entry));
-                    },
-                    None => {},
-                }
+            let bound = planned[k].row.bound;
+            let rows = match &self.entries[slot] {
+                Some(e) => e.rows,
+                None => 0,
+            };
+            let ghost before = *self;
+            proof {
+                assert(spec_launchable(before, planned@[k as int]));
+                assert(!lagged.contains(slot as int)) by {
+                    if lagged.contains(slot as int) {
+                        let j = choose|j: int| 0 <= j < k && (#[trigger] planned@[j]).row.slot == slot;
+                        assert(planned@[j].row.slot != planned@[k as int].row.slot);
+                    }
+                };
+                assert(before.spec_link(slot as int, spec_lag(lagged, slot as int)));
+                lemma_except(before, lagged, slot as int);
+            }
+            self.requests.take(ReqInput::Launch { request, bound });
+            self.drain_requests(End::Failed);
+            let ghost launched = *self;
+            if rows < usize::MAX {
+                self.set_marks(slot, false, rows + 1);
+            }
+            proof {
+                lemma_req_frame(before, launched, slot as int, request);
+                lemma_same_frame(launched, *self, slot as int, request);
+                lemma_frame_trans(before, launched, *self, slot as int, request);
+                let l2 = lagged.insert(slot as int);
+                let r0 = before.requests.records_spec()[request];
+                let r = self.requests.records_spec()[request];
+                let c = self.contexts.reqs@[slot as int];
+                assert(r.steps@.len() == r0.steps@.len() + 1);
+                assert(r0.steps@.len() < usize::MAX);
+                assert forall|i: int| 0 <= i < r.steps@.len() implies {
+                    &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
+                    &&& c.steps@[i].placed
+                    &&& !c.steps@[i].forwarded
+                    &&& r.steps@[i].ranks_done.set_view() =~= Set::<u32>::empty()
+                    &&& !r.steps@[i].context_committed
+                    &&& r.steps@[i].committed == 0
+                } by {
+                    if i < r0.steps@.len() {
+                        assert(r.steps@[i] == r0.steps@[i]);
+                    } else {
+                        assert(c.steps@[i] == c.steps@.last());
+                    }
+                };
+                assert(spec_linked_except(before, l2, slot as int)) by {
+                    assert forall|s: int| 0 <= s < before.entries@.len() && s != slot implies
+                        #[trigger] before.spec_link(s, spec_lag(l2, s)) by {
+                        assert(before.spec_link(s, spec_lag(lagged, s)));
+                    };
+                };
+                assert(self.spec_link(slot as int, spec_lag(l2, slot as int)));
+                lemma_conclude(before, *self, slot as int, request, l2);
+                assert forall|j: int| k < j < planned@.len() implies spec_launchable(*self, #[trigger] planned@[j]) by {
+                    let pj = planned@[j];
+                    let x = pj.row.request;
+                    assert(spec_launchable(before, pj));
+                    assert(pj.row.slot != slot);
+                    assert(x != request);
+                    assert(before.ids.map_view().dom().contains(x));
+                    let a = before.requests.records_spec()[x];
+                    let b = self.requests.records_spec()[x];
+                    assert(crate::requests::rec_tla_eq(b, a));
+                    assert forall|i: int| 0 <= i < a.steps@.len() implies (#[trigger] a.steps@[i]).bound == b.steps@[i].bound by {
+                        assert(crate::requests::step_tla_eq(b.steps@[i], a.steps@[i]));
+                    };
+                    lemma_in_flight_eq(a.steps@, b.steps@);
+                    assert(spec_counted(self.spec_scheduled(x), before.spec_scheduled(x)));
+                };
+                lagged = l2;
             }
             k += 1;
+        }
+
+        // The scheduler launches the answer and counts every row of it.
+        let ghost before = *self;
+        self.scheduler.apply(batches);
+        let ghost taken = self.scheduler;
+        let launches = self.drain_scheduler();
+        proof {
+            assert(Scheduler::spec_picked_accepted(before.scheduler, taken, before.scheduler.spec_question(), batches@));
+            lemma_launched(before, *self, taken, lagged, planned@, batches@);
         }
 
         // Each group's batch leaves with its rows.
@@ -766,7 +1955,7 @@ impl Serving {
         let mut launches = reversed(launches);
         while launches.len() > 0
             invariant
-                self.wf(),
+                self.spec_inv(),
             decreases launches@.len(),
         {
             let launch = match launches.pop() {
@@ -778,8 +1967,6 @@ impl Serving {
             let mut rest: Vec<Planned> = Vec::new();
             let mut others = reversed(planned);
             while others.len() > 0
-                invariant
-                    self.wf(),
                 decreases others@.len(),
             {
                 match others.pop() {
@@ -795,53 +1982,574 @@ impl Serving {
                 }
             }
             planned = rest;
+            let ghost before = *self;
             self.emit(Output::Launch(Launch { launch, rows }));
+            proof {
+                lemma_same_links(before, *self, Set::empty());
+            }
         }
 
         // The steps in flight changed: the model is asked for the step after them.
         let mut k: usize = 0;
         while k < slots.len()
             invariant
-                self.wf(),
+                self.spec_inv(),
             decreases slots@.len() - k,
         {
             self.ask_next(slots[k]);
             k += 1;
         }
     }
+}
 
-    // -----------------------------------------------------------------------
-    // The end of a batch
-    // -----------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// The end of a batch: what each machine's transition leaves of the request
+// ---------------------------------------------------------------------------
 
-    fn finished(&mut self, finished: Finished)
+/// `Forward` of a request none of whose steps ran: its oldest step ran, its record the request's
+/// followed by the tokens it committed.
+proof fn lemma_forwarded(pre: Contexts, post: Contexts, slot: usize, tokens: Seq<Token>)
+    requires
+        spec_forward(pre, post, slot, tokens),
+        spec_ran_count(pre.reqs@[slot as int].steps@) == 0,
+    ensures
+        post.reqs@.len() == pre.reqs@.len(),
+        forall|s: int| 0 <= s < pre.reqs@.len() && s != slot ==> #[trigger] post.reqs@[s] == pre.reqs@[s],
+        pre.reqs@[slot as int].steps@.len() > 0,
+        ({
+            let p = pre.reqs@[slot as int];
+            let q = post.reqs@[slot as int];
+            &&& q.state == RequestState::Running
+            &&& q.n == p.n
+            &&& q.rec@ == p.rec@
+            &&& q.steps@.len() == p.steps@.len()
+            &&& forall|j: int| 0 < j < p.steps@.len() ==> #[trigger] q.steps@[j] == p.steps@[j]
+            &&& q.steps@[0].forwarded
+            &&& q.steps@[0].bound == p.steps@[0].bound
+            &&& q.steps@[0].record@ == p.rec@ + tokens
+        }),
+{
+    reveal(spec_forward);
+    let p = pre.reqs@[slot as int];
+    let s = p.steps@[0];
+    let top = spec_dev_n(p) + s.bound as int;
+    if top < spec_dev_rec(p).len() as int {
+        assert(p.rec@ + tokens =~= p.rec@);
+    }
+}
+
+/// `Commit` of a request whose oldest step ran: below the length limit the step lands, its
+/// committed positions and record becoming the request's; at the limit the request ends.
+proof fn lemma_committed(pre: Contexts, post: Contexts, slot: usize, snapshots: Seq<usize>)
+    requires
+        spec_commit(pre, post, slot, snapshots),
+    ensures
+        post.reqs@.len() == pre.reqs@.len(),
+        forall|s: int| 0 <= s < pre.reqs@.len() && s != slot ==> #[trigger] post.reqs@[s] == pre.reqs@[s],
+        post.reqs@[slot as int].state == RequestState::Running
+            || post.reqs@[slot as int].state == RequestState::Done,
+        post.reqs@[slot as int].state == RequestState::Running ==> {
+            let p = pre.reqs@[slot as int];
+            let q = post.reqs@[slot as int];
+            &&& p.steps@.len() > 0
+            &&& q.n == p.steps@[0].committed_pos
+            &&& q.rec@ == p.steps@[0].record@
+            &&& q.steps@ == p.steps@.subrange(1, p.steps@.len() as int)
+        },
+{
+    reveal(spec_commit);
+}
+
+/// What a step of `Requests` keeps of record `q` and of every other record (`a` before, `b`
+/// after): all but its steps, and the steps but the oldest.
+pub(crate) open spec fn spec_head_only(pre: Requests, post: Requests, q: RequestId) -> bool {
+    let a = pre.records_spec()[q];
+    let b = post.records_spec()[q];
+    &&& post.records_spec().dom() =~= pre.records_spec().dom()
+    &&& crate::requests::other_records_unchanged(pre, post, q)
+    &&& post.ranks_spec() =~= pre.ranks_spec()
+    &&& post.engine_alive_spec() == pre.engine_alive_spec()
+    &&& post.max_in_flight_spec() == pre.max_in_flight_spec()
+    &&& b.state == a.state
+    &&& b.prompt@ == a.prompt@
+    &&& b.generated@ == a.generated@
+    &&& b.rec_pos == a.rec_pos
+    &&& b.mounted == a.mounted
+    &&& b.steps@.len() == a.steps@.len()
+    &&& forall|j: int| 0 < j < a.steps@.len() ==> #[trigger] b.steps@[j] == a.steps@[j]
+    &&& b.steps@[0].bound == a.steps@[0].bound
+}
+
+/// `RankFinish` on the only rank, of a request whose oldest step no rank ended and nothing of
+/// it committed: rank 0 ended it.
+proof fn lemma_rank_finished(pre: Requests, post: Requests, q: RequestId)
+    requires
+        spec_take(pre, post, ReqInput::RankFinish { request: q, rank: 0 }),
+        pre.engine_alive_spec(),
+        pre.ranks_spec() =~= Set::<u32>::empty().insert(0),
+        pre.records_spec().dom().contains(q),
+        pre.records_spec()[q].mounted,
+        pre.records_spec()[q].steps@.len() >= 1,
+        !pre.records_spec()[q].steps@[0].context_committed,
+        pre.records_spec()[q].steps@[0].ranks_done.set_view() =~= Set::<u32>::empty(),
+    ensures
+        spec_head_only(pre, post, q),
+        post.records_spec()[q].steps@[0].ranks_done.set_view() =~= pre.ranks_spec(),
+        !post.records_spec()[q].steps@[0].context_committed,
+{
+    let a = pre.records_spec()[q];
+    assert(!a.steps@[0].ranks_done.set_view().contains(0));
+    assert(crate::requests::spec_rank_finish_guard(pre, q, 0));
+    // The step rank 0 ends is the oldest: no older one was ended or committed.
+    assert forall|idx: int|
+        #![trigger a.steps@[idx]]
+        0 <= idx < a.steps@.len()
+        && (forall|j: int| 0 <= j < idx ==>
+            (a.steps@[j].context_committed || a.steps@[j].ranks_done.set_view().contains(0)))
+        implies idx == 0 by {
+        if idx > 0 {
+            assert(a.steps@[0].context_committed || a.steps@[0].ranks_done.set_view().contains(0));
+        }
+    };
+}
+
+/// `ContextCommit` that took the oldest step of a request, which nothing committed before: its
+/// `committed` positions committed.
+proof fn lemma_context_committed(pre: Requests, post: Requests, q: RequestId, committed: usize)
+    requires
+        spec_take(pre, post, ReqInput::ContextCommit { request: q, committed }),
+        pre.records_spec().dom().contains(q),
+        pre.records_spec()[q].steps@.len() >= 1,
+        !pre.records_spec()[q].steps@[0].context_committed,
+        post.records_spec().dom().contains(q),
+        post.records_spec()[q].steps@.len() >= 1,
+        post.records_spec()[q].steps@[0].context_committed,
+    ensures
+        spec_head_only(pre, post, q),
+        post.records_spec()[q].steps@[0].context_committed,
+        post.records_spec()[q].steps@[0].committed == committed,
+{
+    let a = pre.records_spec()[q];
+    if !crate::requests::spec_context_commit_guard(pre, q, committed) {
+        assert(post.records_spec()[q] == pre.records_spec()[q]);
+    }
+    assert forall|idx: int|
+        #![trigger a.steps@[idx]]
+        0 <= idx < a.steps@.len() && (forall|j: int| 0 <= j < idx ==> a.steps@[j].context_committed)
+        implies idx == 0 by {
+        if idx > 0 {
+            assert(a.steps@[0].context_committed);
+        }
+    };
+}
+
+/// `RecordCommitTokens` that took the oldest step of a request and left it running: the step's
+/// committed positions and tokens are the record's.
+proof fn lemma_recorded(
+    pre: Requests,
+    post: Requests,
+    q: RequestId,
+    tokens: Vec<Token>,
+    named: BTreeMap<String, Vec<u8>>,
+)
+    requires
+        spec_take(pre, post, ReqInput::RecordCommitTokens { request: q, tokens, named_outputs: named }),
+        pre.records_spec().dom().contains(q),
+        pre.records_spec()[q].state == RecordState::Running,
+        post.records_spec().dom().contains(q),
+        post.records_spec()[q].state == RecordState::Running,
+        post.records_spec()[q].steps@.len() < pre.records_spec()[q].steps@.len(),
+    ensures
+        crate::requests::spec_record_commit_tokens(pre, post, q, tokens@),
+{
+    if !crate::requests::spec_record_guard(pre, q, tokens@) {
+        assert(post.records_spec()[q] == pre.records_spec()[q]);
+    }
+}
+
+/// The agreements of a request whose oldest step landed in `Contexts` and in `Requests`, below
+/// the length limit and meeting no stop fact: L1 to L3 hold again, the scheduler's count no
+/// longer lagging.
+proof fn lemma_landed(
+    r0: RequestRecord,
+    r3: RequestRecord,
+    c0: CtxRequest,
+    c3: CtxRequest,
+    e0: Entry,
+    e3: Entry,
+    scheduled: Option<(u32, Option<GroupId>, u32, u32)>,
+    tokens: Seq<Token>,
+)
+    requires
+        spec_runs(r0, c0, e0, scheduled, 1),
+        r3.state == RecordState::Running,
+        r3.mounted,
+        c3.state == RequestState::Running,
+        r3.rec_pos == c3.n,
+        c3.rec@ == c0.rec@ + tokens,
+        r3.prompt@ == r0.prompt@,
+        r3.generated@ == r0.generated@ + tokens,
+        c3.steps@.len() == c0.steps@.len() - 1,
+        forall|i: int| 0 <= i < c3.steps@.len() ==> #[trigger] c3.steps@[i] == c0.steps@[i + 1],
+        r3.steps@.len() == r0.steps@.len() - 1,
+        forall|i: int| 0 <= i < r3.steps@.len() ==> #[trigger] r3.steps@[i] == r0.steps@[i + 1],
+        e3.reserved == e0.reserved,
+        e3.rows as int == e0.rows as int - 1,
+    ensures
+        spec_runs(r3, c3, e3, scheduled, 0),
+{
+    assert(c3.rec@ =~= r3.prompt@ + r3.generated@) by {
+        assert(r0.prompt@ + r0.generated@ + tokens =~= r0.prompt@ + (r0.generated@ + tokens));
+    };
+    assert forall|i: int| 0 <= i < r3.steps@.len() implies {
+        &&& (#[trigger] r3.steps@[i]).bound == c3.steps@[i].bound
+        &&& c3.steps@[i].placed
+        &&& !c3.steps@[i].forwarded
+        &&& r3.steps@[i].ranks_done.set_view() =~= Set::<u32>::empty()
+        &&& !r3.steps@[i].context_committed
+        &&& r3.steps@[i].committed == 0
+    } by {
+        assert(r3.steps@[i] == r0.steps@[i + 1]);
+        assert(c3.steps@[i] == c0.steps@[i + 1]);
+        assert(r0.steps@[i + 1].bound == c0.steps@[i + 1].bound);
+    };
+    if e3.reserved {
+        assert(c3.steps@.last() == c3.steps@[c3.steps@.len() - 1]);
+        assert(c3.steps@[c3.steps@.len() - 1] == c0.steps@[c0.steps@.len() - 1]);
+    }
+}
+
+/// A row of the batch that ended, its request held in slot `slot` and counted out of the batch
+/// by the scheduler (`(request, slot)`): the request runs there.
+pub(crate) open spec fn spec_member(s: Serving, group: GroupId, m: (RequestId, usize)) -> bool {
+    let (request, slot) = m;
+    &&& s.ids.map_view().dom().contains(request)
+    &&& s.ids.map_view()[request] == slot
+    &&& (slot as int) < s.entries@.len()
+    &&& s.entries@[slot as int] is Some
+    &&& s.entries@[slot as int].unwrap().id == request
+    &&& s.entries@[slot as int].unwrap().ended is None
+    &&& s.scheduler.spec_requests_map().dom().contains(request)
+    &&& s.scheduler.spec_requests_map()[request].1 == Some(group)
+    &&& s.scheduler.spec_requests_map()[request].2 >= 1
+}
+
+/// `l` holds the slots of `members` from the `k`th on.
+pub(crate) open spec fn spec_member_slots(l: Set<int>, members: Seq<(RequestId, usize)>, k: int) -> bool {
+    forall|s: int| #[trigger] l.contains(s) <==> exists|j: int| k <= j < members.len() && (#[trigger] members[j]).1 as int == s
+}
+
+/// The scheduler counted the batch `done` out of group `group`: its members (the requests of it
+/// whose steps run on the group, `members`) lag by one step, and every other request is as it was.
+proof fn lemma_counted_out(
+    pre: Serving,
+    post: Serving,
+    taken: Scheduler,
+    step: u64,
+    group: GroupId,
+    done: Seq<RequestId>,
+    members: Seq<(RequestId, usize)>,
+    lagged: Set<int>,
+)
+    requires
+        pre.spec_inv(),
+        spec_member_slots(lagged, members, 0),
+        pre.scheduler.spec_finishes_oldest(step, group),
+        Scheduler::spec_finished(pre.scheduler, taken, step, group),
+        (group as int) < pre.scheduler.spec_group_batches().len(),
+        pre.scheduler.spec_group_batches()[group as int]@.len() > 0,
+        done == pre.scheduler.spec_group_batches()[group as int]@[0]@,
+        post.scheduler.spec_requests_map() == taken.spec_requests_map(),
+        post.requests.records_spec() == pre.requests.records_spec(),
+        post.requests.ranks_spec() == pre.requests.ranks_spec(),
+        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
+        post.contexts.reqs@ == pre.contexts.reqs@,
+        post.entries@ == pre.entries@,
+        post.ids.map_view() == pre.ids.map_view(),
+        forall|j: int| 0 <= j < members.len() ==> spec_member(pre, group, #[trigger] members[j]),
+        forall|j: int| 0 <= j < members.len()
+            ==> crate::scheduler::spec_vec_contains(done, (#[trigger] members[j]).0),
+        forall|r: RequestId|
+            pre.scheduler.spec_requests_map().dom().contains(r)
+            && pre.scheduler.spec_requests_map()[r].1 == Some(group)
+            && #[trigger] crate::scheduler::spec_vec_contains(done, r)
+            ==> exists|j: int| 0 <= j < members.len() && (#[trigger] members[j]).0 == r,
+    ensures
+        post.spec_linked(lagged),
+{
+    let m0 = pre.scheduler.spec_requests_map();
+    let m1 = post.scheduler.spec_requests_map();
+    assert(m1.dom() == m0.dom());
+    assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(lagged, s)) by {
+        assert(pre.spec_link(s, spec_lag(Set::empty(), s)));
+        match pre.entries@[s] {
+            None => {},
+            Some(e) => {
+                let id = e.id;
+                if lagged.contains(s) {
+                    let j = choose|j: int| 0 <= j < members.len() && (#[trigger] members[j]).1 as int == s;
+                    assert(spec_member(pre, group, members[j]));
+                    assert(members[j].0 == id);
+                    assert(crate::scheduler::spec_vec_contains(done, id));
+                    assert(e.ended is None);
+                } else {
+                    if m0.dom().contains(id) && m0[id].1 == Some(group) && crate::scheduler::spec_vec_contains(done, id) {
+                        let j = choose|j: int| 0 <= j < members.len() && (#[trigger] members[j]).0 == id;
+                        assert(spec_member(pre, group, members[j]));
+                        assert(members[j].1 as int == s);
+                        assert(lagged.contains(s));
+                    }
+                    if m0.dom().contains(id) {
+                        assert(m1[id] == m0[id]);
+                    }
+                }
+            },
+        }
+    };
+    assert forall|id: RequestId| #[trigger] post.scheduler.spec_requests_map().dom().contains(id)
+        implies post.ids.map_view().dom().contains(id) by {
+        assert(m0.dom().contains(id));
+    };
+}
+
+/// Whether a row of `members` is in slot `slot`.
+fn holds_slot(members: &Vec<(RequestId, usize)>, slot: usize) -> (res: bool)
+    ensures
+        res == exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 == slot,
+{
+    let mut j: usize = 0;
+    while j < members.len()
+        invariant
+            j <= members@.len(),
+            forall|k: int| 0 <= k < j ==> (#[trigger] members@[k]).1 != slot,
+        decreases members@.len() - j,
+    {
+        if members[j].1 == slot {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Takes the outcome of `request`'s row out of `results`; a row with no outcome failed.
+fn take_outcome(results: &mut Vec<(RequestId, usize, RowOutcome)>, request: RequestId) -> RowOutcome {
+    let mut found: Option<RowOutcome> = None;
+    let mut rest: Vec<(RequestId, usize, RowOutcome)> = Vec::new();
+    core::mem::swap(results, &mut rest);
+    let mut rest = reversed(rest);
+    while rest.len() > 0
+        decreases rest@.len(),
+    {
+        match rest.pop() {
+            Some((r, slot, outcome)) => {
+                let first = r == request && match found {
+                    Some(_) => false,
+                    None => true,
+                };
+                if first {
+                    found = Some(outcome);
+                } else {
+                    results.push((r, slot, outcome));
+                }
+            },
+            None => {},
+        }
+    }
+    match found {
+        Some(outcome) => outcome,
+        None => RowOutcome::Failed,
+    }
+}
+
+impl Serving {
+    /// Ends the request in `slot`, which stays held there in every machine since `pre` while
+    /// nothing but what is kept of it changed.
+    fn end_framed(
+        &mut self,
+        slot: usize,
+        cause: End,
+        Ghost(pre): Ghost<Serving>,
+        Ghost(l): Ghost<Set<int>>,
+        Ghost(id): Ghost<RequestId>,
+    )
         requires
             old(self).wf(),
+            spec_linked_except(pre, l, slot as int),
+            spec_frame(pre, *old(self), slot as int, id),
+            slot < pre.entries@.len(),
+            pre.entries@[slot as int] is Some,
+            pre.entries@[slot as int].unwrap().id == id,
+            pre.ids.map_view().dom().contains(id),
+            pre.ids.map_view()[id] == slot,
+            pre.requests.records_spec().dom().contains(id),
+            old(self).entries@.len() == pre.entries@.len(),
+            old(self).contexts.reqs@.len() == pre.contexts.reqs@.len(),
+            old(self).entries@[slot as int] is Some,
+            old(self).entries@[slot as int].unwrap().id == id,
+            old(self).ids.map_view() == pre.ids.map_view(),
+            old(self).requests.records_spec().dom().contains(id),
+            old(self).contexts.reqs@[slot as int].state != RequestState::Free,
         ensures
             final(self).wf(),
+            final(self).spec_linked(l.remove(slot as int)),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot
+                ==> #[trigger] final(self).entries@[s] == old(self).entries@[s],
     {
+        proof {
+            lemma_except_frame(pre, *self, l, slot as int, id);
+            assert(self.entries@.len() <= self.contexts.reqs@.len());
+        }
+        self.end(slot, cause, Ghost(l));
+    }
+
+    /// The end of a launched batch: the scheduler counts the batch out of its group, then each
+    /// request it counted out commits its row (or ends, for a row that failed), and each row of
+    /// a request that already ended leaves the device. A batch reported out of the order its
+    /// group ran them changes nothing.
+    fn finished(&mut self, finished: Finished)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
         let Finished { launch, rows, outcomes } = finished;
-        if !self.scheduler.finishes_oldest(launch.step(), launch.group()) {
-            // A batch reported out of the order its group ran them in (E2 broken): the core keeps
-            // it in flight.
+        let group = launch.group();
+        let step = launch.step();
+        if !self.scheduler.finishes_oldest(step, group) {
             self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
             return;
         }
-        self.scheduler.take(launch.finished());
-        let _ = self.drain_scheduler();
 
+        // The requests the scheduler counts out of the batch: those of it whose steps run on the
+        // group, each slot once.
+        let batch = self.scheduler.oldest_batch(group);
+        let mut members: Vec<(RequestId, usize)> = Vec::new();
+        let ghost mut l: Set<int> = Set::empty();
+        let mut i: usize = 0;
+        while i < batch.len()
+            invariant
+                *self == pre,
+                pre.spec_inv(),
+                i <= batch@.len(),
+                spec_member_slots(l, members@, 0),
+                forall|j: int| 0 <= j < members@.len() ==> spec_member(pre, group, #[trigger] members@[j]),
+                forall|j: int| 0 <= j < members@.len()
+                    ==> crate::scheduler::spec_vec_contains(batch@, (#[trigger] members@[j]).0),
+                forall|j: int, k: int| 0 <= j < k < members@.len()
+                    ==> (#[trigger] members@[j]).1 != (#[trigger] members@[k]).1,
+                forall|k: int| 0 <= k < i
+                    && pre.scheduler.spec_requests_map().dom().contains(#[trigger] batch@[k])
+                    && pre.scheduler.spec_requests_map()[batch@[k]].1 == Some(group)
+                    ==> exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).0 == batch@[k],
+            decreases batch@.len() - i,
+        {
+            let ghost members0 = members@;
+            let request = batch[i];
+            let counted = match self.scheduler.scheduled_group(request) {
+                Some(Some(g)) => g == group,
+                _ => false,
+            };
+            if counted {
+                proof {
+                    // The scheduler holds only requests `Serving` holds, and none that ended.
+                    assert(pre.ids.map_view().dom().contains(request));
+                    let s = pre.ids.map_view()[request];
+                    assert(pre.spec_link(s as int, spec_lag(Set::empty(), s as int)));
+                }
+                match self.slot_of(request) {
+                    Some(slot) => {
+                        if !holds_slot(&members, slot) {
+                            let ghost listed = members@;
+                            members.push((request, slot));
+                            proof {
+                                let l2 = l.insert(slot as int);
+                                assert forall|s: int| #[trigger] l2.contains(s) <==> exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 as int == s by {
+                                    if s == slot as int {
+                                        assert(members@[members@.len() - 1].1 as int == s);
+                                    } else if l2.contains(s) {
+                                        let j = choose|j: int| 0 <= j < listed.len() && (#[trigger] listed[j]).1 as int == s;
+                                        assert(members@[j] == listed[j]);
+                                    } else if exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 as int == s {
+                                        let j = choose|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 as int == s;
+                                        assert(j < listed.len());
+                                        assert(listed[j] == members@[j]);
+                                    }
+                                };
+                                l = l2;
+                                assert(spec_member(pre, group, members@[members@.len() - 1]));
+                                assert(crate::scheduler::spec_vec_contains(batch@, request));
+                            }
+                        } else {
+                            proof {
+                                let j = choose|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 == slot;
+                                assert(spec_member(pre, group, members@[j]));
+                                assert(members@[j].0 == request);
+                            }
+                        }
+                    },
+                    None => {},
+                }
+                proof {
+                    assert(exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).0 == request);
+                }
+            }
+            proof {
+                assert forall|k: int| 0 <= k < i + 1
+                    && pre.scheduler.spec_requests_map().dom().contains(#[trigger] batch@[k])
+                    && pre.scheduler.spec_requests_map()[batch@[k]].1 == Some(group)
+                    implies exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).0 == batch@[k] by {
+                    if k == i {
+                        assert(counted);
+                    } else {
+                        let j = choose|j: int| 0 <= j < members0.len() && (#[trigger] members0[j]).0 == batch@[k];
+                        assert(members@[j] == members0[j]);
+                    }
+                };
+            }
+            i += 1;
+        }
+
+        // The scheduler counts the batch out of its group.
+        let ghost before = *self;
+        let ghost counted_out = SchedInput::Finished(crate::scheduler::Finished { step, group });
+        self.scheduler.take(SchedInput::Finished(crate::scheduler::Finished { step, group }));
+        let ghost taken = self.scheduler;
+        let _ = self.drain_scheduler();
+        proof {
+            crate::scheduler::lemma_sched_step(before.scheduler, taken, counted_out);
+            assert forall|r: RequestId|
+                pre.scheduler.spec_requests_map().dom().contains(r)
+                && pre.scheduler.spec_requests_map()[r].1 == Some(group)
+                && #[trigger] crate::scheduler::spec_vec_contains(batch@, r)
+                implies exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).0 == r by {
+                let k = choose|k: int| 0 <= k < batch@.len() && batch@[k] == r;
+                assert(pre.scheduler.spec_requests_map().dom().contains(batch@[k]));
+            };
+            lemma_counted_out(pre, *self, taken, step, group, batch@, members@, l);
+        }
+
+        // Each row with its outcome, in the order of the batch's rows.
         let mut outcomes = outcomes;
         while outcomes.len() > rows.len()
             invariant
                 self.wf(),
+                self.spec_linked(l),
             decreases outcomes@.len(),
         {
             let _ = outcomes.pop();
         }
+        let mut results: Vec<(RequestId, usize, RowOutcome)> = Vec::new();
         let mut i: usize = rows.len();
         while i > 0
             invariant
                 self.wf(),
+                self.spec_linked(l),
                 i <= rows@.len(),
                 outcomes@.len() <= i,
             decreases i,
@@ -855,257 +2563,846 @@ impl Serving {
             } else {
                 RowOutcome::Failed
             };
-            self.finish_row(rows[i].request, rows[i].slot, outcome);
+            results.push((rows[i].request, rows[i].slot, outcome));
+        }
+
+        // Each request the scheduler counted out commits its row.
+        let mut k: usize = 0;
+        while k < members.len()
+            invariant
+                self.wf(),
+                self.spec_linked(l),
+                k <= members@.len(),
+                spec_member_slots(l, members@, k as int),
+                forall|j: int, j2: int| 0 <= j < j2 < members@.len()
+                    ==> (#[trigger] members@[j]).1 != (#[trigger] members@[j2]).1,
+                self.entries@.len() == pre.entries@.len(),
+                forall|j: int| k <= j < members@.len() ==> {
+                    let slot = (#[trigger] members@[j]).1 as int;
+                    &&& slot < self.entries@.len()
+                    &&& self.entries@[slot] is Some
+                    &&& self.entries@[slot].unwrap().ended is None
+                },
+            decreases members@.len() - k,
+        {
+            let (request, slot) = members[k];
+            let outcome = take_outcome(&mut results, request);
+            let ghost before = *self;
+            proof {
+                assert(l.contains(slot as int)) by {
+                    assert(members@[k as int].1 as int == slot as int);
+                };
+            }
+            self.finish_row(slot, outcome, Ghost(l));
+            proof {
+                let l2 = l.remove(slot as int);
+                assert forall|s: int| #[trigger] l2.contains(s) <==> exists|j: int| k + 1 <= j < members@.len() && (#[trigger] members@[j]).1 as int == s by {
+                    if exists|j: int| k + 1 <= j < members@.len() && (#[trigger] members@[j]).1 as int == s {
+                        let j = choose|j: int| k + 1 <= j < members@.len() && (#[trigger] members@[j]).1 as int == s;
+                        assert(members@[k as int].1 != members@[j].1);
+                        assert(l.contains(s));
+                    }
+                    if l2.contains(s) {
+                        assert(l.contains(s));
+                        let j = choose|j: int| k <= j < members@.len() && (#[trigger] members@[j]).1 as int == s;
+                        assert(j != k);
+                    }
+                };
+                assert forall|j: int| k + 1 <= j < members@.len() implies {
+                    let slot2 = (#[trigger] members@[j]).1 as int;
+                    &&& slot2 < self.entries@.len()
+                    &&& self.entries@[slot2] is Some
+                    &&& self.entries@[slot2].unwrap().ended is None
+                } by {
+                    assert(members@[k as int].1 != members@[j].1);
+                    assert(before.entries@[members@[j].1 as int] is Some);
+                };
+                l = l2;
+            }
+            k += 1;
+        }
+        proof {
+            assert(l =~= Set::<int>::empty()) by {
+                assert forall|s: int| !l.contains(s) by {
+                    if l.contains(s) {
+                        let j = choose|j: int| k <= j < members@.len() && (#[trigger] members@[j]).1 as int == s;
+                    }
+                };
+            };
+        }
+
+        // The rows of requests that already ended leave the device.
+        while results.len() > 0
+            invariant
+                self.spec_inv(),
+            decreases results@.len(),
+        {
+            match results.pop() {
+                Some((request, slot, _)) => self.retire_row(request, slot),
+                None => {},
+            }
         }
     }
 
-    /// One row of a batch that ended: `Contexts` records what the device computed and commits
-    /// the step, then `Requests` commits the same positions and records the tokens.
-    fn finish_row(&mut self, request: RequestId, slot: usize, outcome: RowOutcome)
+    /// One row of the batch that ended, of the running request in `slot` the scheduler counted
+    /// out of the batch (`l` holds the slot): `Contexts` records what the device computed and
+    /// commits the step, then `Requests` commits the same positions and records the tokens. A
+    /// row that failed, or a result a machine does not take, ends the request; so does a token
+    /// meeting a stop fact, or the record reaching the length limit.
+    fn finish_row(&mut self, slot: usize, outcome: RowOutcome, Ghost(l): Ghost<Set<int>>)
         requires
             old(self).wf(),
+            old(self).spec_linked(l),
+            l.contains(slot as int),
+            slot < old(self).entries@.len(),
+            old(self).entries@[slot as int] is Some,
+            old(self).entries@[slot as int].unwrap().ended is None,
         ensures
             final(self).wf(),
+            final(self).spec_linked(l.remove(slot as int)),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==> {
+                &&& (#[trigger] final(self).entries@[s]).is_some() == old(self).entries@[s].is_some()
+                &&& old(self).entries@[s].is_some() ==> {
+                    &&& final(self).entries@[s].unwrap().id == old(self).entries@[s].unwrap().id
+                    &&& final(self).entries@[s].unwrap().ended == old(self).entries@[s].unwrap().ended
+                }
+            },
     {
-        let ours = slot < self.entries.len() && slot < self.contexts.reqs.len() && match &self.entries[slot] {
-            Some(e) => e.id == request,
-            None => false,
-        };
-        if !ours {
-            self.refuse();
-            return;
-        }
-        let mut e = match self.take_entry(slot) {
-            Some(e) => e,
+        let ghost pre = *self;
+        let (request, group, reserved, rows) = match &self.entries[slot] {
+            Some(e) => (e.id, e.group, e.reserved, e.rows),
             None => return,
         };
-        if e.rows > 0 {
-            e.rows = e.rows - 1;
+        let ghost r0 = pre.requests.records_spec()[request];
+        let ghost c0 = pre.contexts.reqs@[slot as int];
+        let ghost e0 = pre.entries@[slot as int].unwrap();
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(l, slot as int)));
+            lemma_except(pre, l, slot as int);
+            assert(spec_runs(r0, c0, e0, pre.spec_scheduled(request), 1));
+            assert(r0.steps@.len() >= 1);
+            assert(slot < pre.contexts.reqs@.len());
+            // No step of the request ran: each runs only once its batch ended.
+            assert forall|i: int| 0 <= i < c0.steps@.len() implies !(#[trigger] c0.steps@[i]).forwarded by {
+                if i < r0.steps@.len() {
+                    assert(r0.steps@[i].bound == c0.steps@[i].bound);
+                } else {
+                    assert(c0.steps@[i] == c0.steps@.last());
+                }
+            };
+            lemma_none_ran(c0.steps@);
         }
-        if e.ended.is_some() {
-            let done = e.rows == 0;
-            self.put_entry(slot, Some(e));
-            if done {
-                self.forget(slot);
-            }
-            return;
-        }
-        let group = e.group;
-        let rows = e.rows;
-        self.put_entry(slot, Some(e));
 
+        // The row is off the device.
+        self.set_marks(slot, reserved, rows - 1);
+        proof {
+            lemma_same_frame(pre, *self, slot as int, request);
+        }
         let (tokens, named) = match outcome {
             RowOutcome::Failed => {
-                self.end(slot, End::Failed);
+                self.end_framed(slot, End::Failed, Ghost(pre), Ghost(l), Ghost(request));
                 return;
             },
             RowOutcome::Done { tokens, named } => (tokens, named),
         };
 
-        // `Contexts`: the oldest step ran with the tokens it committed, and lands.
-        let n = self.contexts.reqs[slot].n;
-        let mut none: Vec<(usize, usize)> = Vec::new();
-        self.contexts.take(CtxInput::Forward { request: slot, tokens: copy_tokens(&tokens) });
-        let drained = self.drain_contexts(request, slot, group, rows, &mut none);
-        if drained.refused {
-            self.end(slot, End::Failed);
-            return;
-        }
-        let snapshots = copy_indices(&self.snapshots);
-        self.contexts.take(CtxInput::Commit { request: slot, snapshots });
-        let drained = self.drain_contexts(request, slot, group, rows, &mut none);
-        let (committed_pos, length) = match drained.committed {
-            Some(c) => c,
+        // `Contexts`: the oldest step ran on the device and lands.
+        let landed = self.land_row(slot, request, group, rows - 1, &tokens, Ghost(pre), Ghost(c0));
+        let (n, m, length) = match landed {
+            Some(landed) => landed,
             None => {
-                self.end(slot, End::Failed);
+                self.end_framed(slot, End::Failed, Ghost(pre), Ghost(l), Ghost(request));
                 return;
             },
         };
-        if committed_pos <= n {
-            self.end(slot, End::Failed);
-            return;
-        }
 
         // `Requests`: the same positions commit, and the tokens are recorded.
-        self.requests.take(ReqInput::RankFinish { request, rank: 0 });
-        let mut refused = self.drain_requests(End::Failed);
-        self.requests.take(ReqInput::ContextCommit { request, committed: committed_pos - n });
-        refused = self.drain_requests(End::Failed) || refused;
-        self.requests.take(ReqInput::RecordCommitTokens { request, tokens, named_outputs: named });
-        refused = self.drain_requests(End::Failed) || refused;
-        let stopped = match self.requests.get(request) {
-            Some(record) => match record.state {
-                RecordState::Done => true,
-                RecordState::Running => false,
+        let ghost toks = tokens@;
+        let recorded = self.record_row(Ghost(slot as int), request, n, m, tokens, named, Ghost(pre), Ghost(r0));
+        match recorded {
+            None => {
+                self.end_framed(slot, End::Failed, Ghost(pre), Ghost(l), Ghost(request));
+                return;
             },
-            None => true,
-        };
-        if refused {
-            self.end(slot, End::Failed);
-        } else if stopped {
-            self.end(slot, End::Stopped);
-        } else if length {
-            self.end(slot, End::Length);
-        } else {
-            self.ask_next(slot);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // The end of a request
-    // -----------------------------------------------------------------------
-
-    /// Ends the request in `slot` in every machine for `cause`; it is forgotten once no launched
-    /// row of it is still on the device.
-    fn end(&mut self, slot: usize, cause: End)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-    {
-        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
-            return;
-        }
-        let mut e = match self.take_entry(slot) {
-            Some(e) => e,
-            None => return,
-        };
-        if e.ended.is_some() {
-            self.put_entry(slot, Some(e));
-            return;
-        }
-        let id = e.id;
-        let ends = match self.contexts.reqs[slot].state {
-            RequestState::Running | RequestState::Waiting => true,
-            _ => false,
-        };
-        if ends {
-            self.contexts.discard(slot);
-            let group = e.group;
-            let rows = e.rows;
-            let _ = self.drain_contexts(id, slot, group, rows, &mut e.deferred);
-        }
-        let runs = match self.requests.get(id) {
-            Some(record) => match record.state {
-                RecordState::Running => true,
-                RecordState::Done => false,
+            Some(true) => {
+                self.end_framed(slot, End::Stopped, Ghost(pre), Ghost(l), Ghost(request));
+                return;
             },
-            None => false,
-        };
-        if runs {
-            self.requests.take(ReqInput::Discard { request: id });
-            let _ = self.drain_requests(cause);
+            Some(false) => {},
         }
-        if self.scheduler.pending(id).is_some() {
-            self.scheduler.take(SchedInput::Dropped { request: id });
-            let _ = self.drain_scheduler();
-        }
-        let reserved = e.reserved;
-        e.ended = Some(cause);
-        e.question = None;
-        let idle = e.rows == 0;
-        self.put_entry(slot, Some(e));
-        if reserved {
-            self.unreserve(slot);
-            self.try_launch();
-        }
-        if idle {
-            self.forget(slot);
-        }
-    }
-
-    /// The request in `slot` ended and nothing of it runs on the device: what it released is
-    /// released, and its slot, record and execution-cache entry are forgotten.
-    fn forget(&mut self, slot: usize)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-    {
-        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+        if length {
+            self.end_framed(slot, End::Length, Ghost(pre), Ghost(l), Ghost(request));
             return;
         }
-        let e = match self.take_entry(slot) {
-            Some(e) => e,
-            None => return,
-        };
-        if e.ended.is_none() || e.rows > 0 {
-            self.put_entry(slot, Some(e));
-            return;
-        }
-        let Entry { id, group, deferred, .. } = e;
-        if deferred.len() > 0 {
-            self.emit(Output::Release(Release { request: id, slot, group, cells: deferred }));
-        }
-        let done = match self.contexts.reqs[slot].state {
-            RequestState::Done => true,
-            _ => false,
-        };
-        if done {
-            self.contexts.forget(slot);
-            let mut none: Vec<(usize, usize)> = Vec::new();
-            let _ = self.drain_contexts(id, slot, group, 0, &mut none);
-        }
-        self.requests.take(ReqInput::Forget { request: id });
-        let _ = self.drain_requests(End::Failed);
-        let _ = self.ids.remove(&id);
-        self.emit(Output::Forget(Forget { request: id }));
-    }
-
-    fn cancelled(&mut self, request: RequestId)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-    {
-        match self.slot_of(request) {
-            Some(slot) => self.end(slot, End::Cancelled),
-            None => self.refuse(),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Shared blocks
-    // -----------------------------------------------------------------------
-
-    fn learned(&mut self, learned: Learned)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-    {
-        let Learned { group, blocks } = learned;
-        let mut blocks = blocks;
-        while blocks.len() > 0
-            invariant
-                self.wf(),
-            decreases blocks@.len(),
-        {
-            let (block, key) = match blocks.pop() {
-                Some(b) => b,
-                None => break,
+        proof {
+            let r3 = self.requests.records_spec()[request];
+            let c3 = self.contexts.reqs@[slot as int];
+            lemma_landed(r0, r3, c0, c3, e0, self.entries@[slot as int].unwrap(), pre.spec_scheduled(request), toks);
+            let l2 = l.remove(slot as int);
+            assert(spec_linked_except(pre, l2, slot as int)) by {
+                assert forall|s: int| 0 <= s < pre.entries@.len() && s != slot implies
+                    #[trigger] pre.spec_link(s, spec_lag(l2, s)) by {
+                    assert(pre.spec_link(s, spec_lag(l, s)));
+                };
             };
-            self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
-            let mut none: Vec<(usize, usize)> = Vec::new();
-            let drained = self.drain_contexts(0, 0, group, 0, &mut none);
-            if drained.refused {
-                self.refuse();
+            assert(self.spec_scheduled(request) == pre.spec_scheduled(request));
+            assert(self.spec_link(slot as int, spec_lag(l2, slot as int)));
+            lemma_conclude(pre, *self, slot as int, request, l2);
+        }
+        self.ask_next(slot);
+    }
+
+    /// `Contexts`' part of a row that computed: the oldest step of the request in `slot` (`c0`
+    /// there, none of whose steps ran) ran on the device committing `tokens` past the record,
+    /// and lands. `Some((n, m, length))` when both inputs were taken and the step committed
+    /// positions `n .. m` within its bound: `length` when the record reached the length limit
+    /// and the request ended, else the request's committed positions and record are the step's.
+    /// `None` when either was refused.
+    fn land_row(
+        &mut self,
+        slot: usize,
+        request: RequestId,
+        group: GroupId,
+        rows: usize,
+        tokens: &Vec<Token>,
+        Ghost(pre): Ghost<Serving>,
+        Ghost(c0): Ghost<CtxRequest>,
+    ) -> (res: Option<(usize, usize, bool)>)
+        requires
+            old(self).wf(),
+            spec_frame(pre, *old(self), slot as int, request),
+            (slot as int) < old(self).contexts.reqs@.len(),
+            old(self).contexts.reqs@[slot as int] == c0,
+            c0.state == RequestState::Running,
+            spec_ran_count(c0.steps@) == 0,
+            c0.steps@.len() > 0,
+            !c0.steps@[0].forwarded,
+        ensures
+            final(self).wf(),
+            spec_frame(pre, *final(self), slot as int, request),
+            final(self).requests == old(self).requests,
+            final(self).scheduler == old(self).scheduler,
+            final(self).entries@ == old(self).entries@,
+            final(self).ids == old(self).ids,
+            final(self).contexts.reqs@.len() == old(self).contexts.reqs@.len(),
+            final(self).contexts.reqs@[slot as int].state != RequestState::Free,
+            match res {
+                Some((n, m, length)) => {
+                    let c = final(self).contexts.reqs@[slot as int];
+                    &&& n == c0.n
+                    &&& n < m
+                    &&& m - n <= c0.steps@[0].bound
+                    &&& length == (c.state == RequestState::Done)
+                    &&& !length ==> {
+                        &&& c.state == RequestState::Running
+                        &&& c.n == m
+                        &&& c.rec@ == c0.rec@ + tokens@
+                        &&& c.steps@.len() == c0.steps@.len() - 1
+                        &&& forall|i: int| 0 <= i < c.steps@.len() ==> #[trigger] c.steps@[i] == c0.steps@[i + 1]
+                    }
+                },
+                None => true,
+            },
+    {
+        let ghost start = *self;
+        let n = self.contexts.reqs[slot].n;
+        let ran_tokens = copy_tokens(tokens);
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        self.contexts.take(CtxInput::Forward { request: slot, tokens: ran_tokens });
+        let ghost forwarded = self.contexts;
+        let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+        let ghost fwd = *self;
+        proof {
+            if !spec_stutter(start.contexts, forwarded) {
+                lemma_forwarded(start.contexts, forwarded, slot, tokens@);
+            }
+            lemma_ctx_frame(start, fwd, slot as int, request);
+            lemma_frame_trans(pre, start, fwd, slot as int, request);
+        }
+        let ran = self.contexts.reqs[slot].steps.len() > 0 && self.contexts.reqs[slot].steps[0].forwarded;
+        if !ran {
+            return None;
+        }
+        proof {
+            assert(!spec_stutter(start.contexts, forwarded));
+        }
+
+        let m = self.contexts.reqs[slot].steps[0].committed_pos;
+        let bound = self.contexts.reqs[slot].steps[0].bound;
+        let held = self.contexts.reqs[slot].steps.len();
+        let snapshots = copy_indices(&self.snapshots);
+        let ghost snapped = snapshots@;
+        self.contexts.take(CtxInput::Commit { request: slot, snapshots });
+        let ghost landed_c = self.contexts;
+        let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+        let ghost com = *self;
+        proof {
+            if !spec_stutter(fwd.contexts, landed_c) {
+                lemma_committed(fwd.contexts, landed_c, slot, snapped);
+            }
+            lemma_ctx_frame(fwd, com, slot as int, request);
+            lemma_frame_trans(pre, fwd, com, slot as int, request);
+        }
+        let (landed, length) = match self.contexts.reqs[slot].state {
+            RequestState::Running => (self.contexts.reqs[slot].steps.len() < held, false),
+            RequestState::Done => (true, true),
+            _ => (false, false),
+        };
+        if !landed || m <= n || m - n > bound {
+            return None;
+        }
+        proof {
+            assert(!spec_stutter(fwd.contexts, landed_c));
+            let cf = forwarded.reqs@[slot as int];
+            let c = self.contexts.reqs@[slot as int];
+            if !length {
+                assert forall|i: int| 0 <= i < c.steps@.len() implies #[trigger] c.steps@[i] == c0.steps@[i + 1] by {
+                    assert(c.steps@[i] == cf.steps@[i + 1]);
+                };
             }
         }
+        Some((n, m, length))
     }
 
-    fn reclaim(&mut self, block: usize)
+    /// `Requests`' part of a row that computed: rank 0 ended the oldest step of `request`
+    /// (record `r0`), positions `n .. m` commit and `tokens` are recorded. `Some(false)` when
+    /// all three were taken and the record runs on, its committed positions `m` and its tokens
+    /// followed by `tokens`; `Some(true)` when a token met a stop fact and the record ended;
+    /// `None` when an input was refused.
+    fn record_row(
+        &mut self,
+        Ghost(slot): Ghost<int>,
+        request: RequestId,
+        n: usize,
+        m: usize,
+        tokens: Vec<Token>,
+        named: BTreeMap<String, Vec<u8>>,
+        Ghost(pre): Ghost<Serving>,
+        Ghost(r0): Ghost<RequestRecord>,
+    ) -> (res: Option<bool>)
         requires
             old(self).wf(),
+            spec_frame(pre, *old(self), slot, request),
+            old(self).requests.records_spec().dom().contains(request),
+            old(self).requests.records_spec()[request] == r0,
+            old(self).requests.engine_alive_spec(),
+            old(self).requests.ranks_spec() =~= Set::<u32>::empty().insert(0),
+            r0.state == RecordState::Running,
+            r0.mounted,
+            r0.steps@.len() >= 1,
+            !r0.steps@[0].context_committed,
+            r0.steps@[0].ranks_done.set_view() =~= Set::<u32>::empty(),
+            r0.rec_pos == n,
+            n < m,
         ensures
             final(self).wf(),
+            spec_frame(pre, *final(self), slot, request),
+            final(self).contexts == old(self).contexts,
+            final(self).scheduler == old(self).scheduler,
+            final(self).entries@ == old(self).entries@,
+            final(self).ids == old(self).ids,
+            final(self).requests.records_spec().dom().contains(request),
+            res == Some(false) ==> {
+                let r = final(self).requests.records_spec()[request];
+                &&& r.state == RecordState::Running
+                &&& r.mounted
+                &&& r.rec_pos == m
+                &&& r.prompt@ == r0.prompt@
+                &&& r.generated@ == r0.generated@ + tokens@
+                &&& r.steps@.len() == r0.steps@.len() - 1
+                &&& forall|i: int| 0 <= i < r.steps@.len() ==> #[trigger] r.steps@[i] == r0.steps@[i + 1]
+            },
     {
-        self.contexts.take(CtxInput::Reclaim { block });
-        let mut none: Vec<(usize, usize)> = Vec::new();
-        let drained = self.drain_contexts(0, 0, 0, 0, &mut none);
-        if !drained.reclaimed {
-            self.emit(Output::Reclaim(Reclaim { block, granted: false }));
+        let ghost start = *self;
+        self.requests.take(ReqInput::RankFinish { request, rank: 0 });
+        let ghost ranked_r = self.requests;
+        self.drain_requests(End::Failed);
+        let ghost ranked = *self;
+        proof {
+            lemma_rank_finished(start.requests, ranked_r, request);
+            lemma_req_frame(start, ranked, slot, request);
+            lemma_frame_trans(pre, start, ranked, slot, request);
         }
+
+        self.requests.take(ReqInput::ContextCommit { request, committed: m - n });
+        let ghost cc_r = self.requests;
+        self.drain_requests(End::Failed);
+        let ghost cc = *self;
+        proof {
+            if crate::requests::spec_stutter(ranked.requests, cc_r) {
+                lemma_same_frame(ranked, cc, slot, request);
+            } else {
+                lemma_req_frame(ranked, cc, slot, request);
+            }
+            lemma_frame_trans(pre, ranked, cc, slot, request);
+        }
+        let committed = match self.requests.get(request) {
+            Some(record) => record.steps.len() > 0 && record.steps[0].context_committed,
+            None => false,
+        };
+        if !committed {
+            return None;
+        }
+        proof {
+            lemma_context_committed(ranked.requests, cc_r, request, (m - n) as usize);
+        }
+
+        let held = match self.requests.get(request) {
+            Some(record) => record.steps.len(),
+            None => 0,
+        };
+        let ghost toks = tokens;
+        let ghost outputs = named;
+        self.requests.take(ReqInput::RecordCommitTokens { request, tokens, named_outputs: named });
+        let ghost rc_r = self.requests;
+        self.drain_requests(End::Failed);
+        let ghost rc = *self;
+        proof {
+            if crate::requests::spec_stutter(cc.requests, rc_r) {
+                lemma_same_frame(cc, rc, slot, request);
+            } else {
+                lemma_req_frame(cc, rc, slot, request);
+            }
+            lemma_frame_trans(pre, cc, rc, slot, request);
+        }
+        let (recorded, stopped) = match self.requests.get(request) {
+            Some(record) => match record.state {
+                RecordState::Running => (record.steps.len() < held, false),
+                RecordState::Done => (true, true),
+            },
+            None => (false, false),
+        };
+        if !recorded {
+            return None;
+        }
+        if stopped {
+            return Some(true);
+        }
+        proof {
+            lemma_recorded(cc.requests, rc_r, request, toks, outputs);
+            let r1 = ranked.requests.records_spec()[request];
+            let r2 = cc.requests.records_spec()[request];
+            let r3 = self.requests.records_spec()[request];
+            assert forall|i: int| 0 <= i < r3.steps@.len() implies #[trigger] r3.steps@[i] == r0.steps@[i + 1] by {
+                assert(r3.steps@[i] == r2.steps@[i + 1]);
+                assert(r2.steps@[i + 1] == r1.steps@[i + 1]);
+            };
+        }
+        Some(false)
+    }
+
+    /// A row of a request that ended before its batch did: the row is off the device, and the
+    /// request is forgotten once no row of it is.
+    fn retire_row(&mut self, request: RequestId, slot: usize)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let (ours, reserved, rows) = match &self.entries[slot] {
+            Some(e) => (e.id == request && e.rows > 0 && match e.ended {
+                Some(_) => true,
+                None => false,
+            }, e.reserved, e.rows),
+            None => (false, false, 0),
+        };
+        if !ours {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+        }
+        self.set_marks(slot, reserved, rows - 1);
+        proof {
+            lemma_same_frame(pre, *self, slot as int, request);
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(pre, *self, slot as int, request, Set::empty());
+        }
+        if rows == 1 {
+            self.forget(slot, Ghost(Set::empty()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arrival: what each machine's transition leaves of the request
+// ---------------------------------------------------------------------------
+
+/// `AddRequest`: the request waits in the lowest free slot (a new one past the others when none
+/// is free), its record the prompt.
+proof fn lemma_added(pre: Contexts, post: Contexts, home: usize, prompt: Seq<Token>)
+    requires
+        spec_add_request(pre, post, home, prompt),
+        0 <= crate::contexts::spec_first_free(pre.reqs@, 0) <= pre.reqs@.len(),
+    ensures
+        ({
+            let r = crate::contexts::spec_first_free(pre.reqs@, 0);
+            &&& post.reqs@.len() == if r < pre.reqs@.len() { pre.reqs@.len() } else { pre.reqs@.len() + 1 }
+            &&& forall|s: int| 0 <= s < pre.reqs@.len() && s != r ==> #[trigger] post.reqs@[s] == pre.reqs@[s]
+            &&& post.reqs@[r].state == RequestState::Waiting
+            &&& post.reqs@[r].rec@ == prompt
+            &&& post.reqs@[r].steps@.len() == 0
+        }),
+{
+    reveal(spec_add_request);
+}
+
+/// `Admit` of a waiting request: it runs, having committed a block-aligned prefix of its record,
+/// shorter than the record.
+proof fn lemma_admitted(pre: Contexts, post: Contexts, slot: usize)
+    requires
+        spec_admit(pre, post, slot),
+    ensures
+        post.reqs@.len() == pre.reqs@.len(),
+        forall|s: int| 0 <= s < pre.reqs@.len() && s != slot ==> #[trigger] post.reqs@[s] == pre.reqs@[s],
+        post.reqs@[slot as int].state == RequestState::Running,
+        post.reqs@[slot as int].rec@ == pre.reqs@[slot as int].rec@,
+        post.reqs@[slot as int].n < pre.reqs@[slot as int].rec@.len(),
+        post.reqs@[slot as int].steps@.len() == 0,
+{
+    reveal(spec_admit);
+}
+
+/// `Discard` then `Forget` of a waiting request: its slot is free again.
+proof fn lemma_unregistered(a: Contexts, b: Contexts, b2: Contexts, c: Contexts, slot: usize)
+    requires
+        (slot as int) < a.reqs@.len(),
+        a.reqs@[slot as int].state == RequestState::Waiting,
+        spec_discard(a, b, slot),
+        b2.reqs@ == b.reqs@,
+        spec_forget_enabled(b2, slot) ==> spec_forget(b2, c, slot),
+    ensures
+        c.reqs@.len() == a.reqs@.len(),
+        forall|s: int| 0 <= s < a.reqs@.len() && s != slot ==> #[trigger] c.reqs@[s] == a.reqs@[s],
+        c.reqs@[slot as int].state == RequestState::Free,
+{
+    reveal(spec_discard);
+    reveal(spec_forget);
+}
+
+/// The request `id` was registered in the free slot `slot` and refused: everything the
+/// agreements read is as it was but the slot's `Contexts` request, free again.
+proof fn lemma_refused_arrival(pre: Serving, post: Serving, slot: int)
+    requires
+        pre.spec_inv(),
+        0 <= slot <= pre.contexts.reqs@.len(),
+        post.contexts.reqs@.len() == if slot < pre.contexts.reqs@.len() { pre.contexts.reqs@.len() } else { pre.contexts.reqs@.len() + 1 },
+        forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != slot ==> #[trigger] post.contexts.reqs@[s] == pre.contexts.reqs@[s],
+        post.contexts.reqs@[slot].state == RequestState::Free,
+        slot < pre.contexts.reqs@.len() ==> pre.contexts.reqs@[slot].state == RequestState::Free,
+        post.requests.records_spec() == pre.requests.records_spec(),
+        post.requests.ranks_spec() == pre.requests.ranks_spec(),
+        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
+        post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
+        post.entries@ == pre.entries@,
+        post.ids.map_view() == pre.ids.map_view(),
+    ensures
+        post.spec_linked(Set::empty()),
+{
+    assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(Set::empty(), s)) by {
+        assert(pre.spec_link(s, spec_lag(Set::empty(), s)));
+        if s == slot {
+            assert(pre.entries@[s] is None);
+        } else {
+            match pre.entries@[s] {
+                None => {},
+                Some(e) => {
+                    assert(post.spec_scheduled(e.id) == pre.spec_scheduled(e.id));
+                },
+            }
+        }
+    };
+    assert forall|s: int| post.entries@.len() <= s < post.contexts.reqs@.len()
+        implies (#[trigger] post.contexts.reqs@[s]).state == RequestState::Free by {
+        if s != slot {
+            assert(pre.contexts.reqs@[s].state == RequestState::Free);
+        }
+    };
+    assert forall|id: RequestId| #[trigger] post.ids.map_view().dom().contains(id) implies {
+        let s = post.ids.map_view()[id];
+        &&& 0 <= s < post.entries@.len()
+        &&& post.entries@[s as int].is_some()
+        &&& post.entries@[s as int].unwrap().id == id
+    } by {
+        assert(pre.ids.map_view().dom().contains(id));
+    };
+}
+
+/// The request `id` was admitted in the free slot `slot`, held there with the entry the slot now
+/// holds, and its agreements hold: every agreement holds.
+proof fn lemma_arrived(pre: Serving, post: Serving, slot: int, id: RequestId)
+    requires
+        pre.spec_inv(),
+        !pre.ids.map_view().dom().contains(id),
+        0 <= slot <= pre.contexts.reqs@.len(),
+        post.contexts.reqs@.len() == if slot < pre.contexts.reqs@.len() { pre.contexts.reqs@.len() } else { pre.contexts.reqs@.len() + 1 },
+        forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != slot ==> #[trigger] post.contexts.reqs@[s] == pre.contexts.reqs@[s],
+        slot < pre.contexts.reqs@.len() ==> pre.contexts.reqs@[slot].state == RequestState::Free,
+        post.requests.records_spec().dom() =~= pre.requests.records_spec().dom().insert(id),
+        crate::requests::other_records_unchanged(pre.requests, post.requests, id),
+        post.requests.ranks_spec() == pre.requests.ranks_spec(),
+        post.requests.engine_alive_spec() == pre.requests.engine_alive_spec(),
+        post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
+        post.entries@.len() == if slot < pre.entries@.len() { pre.entries@.len() as int } else { slot + 1 },
+        forall|s: int| 0 <= s < pre.entries@.len() && s != slot ==> #[trigger] post.entries@[s] == pre.entries@[s],
+        forall|s: int| pre.entries@.len() <= s < post.entries@.len() && s != slot ==> (#[trigger] post.entries@[s]) is None,
+        post.entries@[slot] is Some,
+        post.entries@[slot].unwrap().id == id,
+        post.ids.map_view() == pre.ids.map_view().insert(id, slot as usize),
+        post.spec_link(slot, 0),
+    ensures
+        post.spec_linked(Set::empty()),
+{
+    let l = Set::<int>::empty();
+    assert(pre.entries@.len() <= pre.contexts.reqs@.len());
+    assert(slot < pre.entries@.len() ==> pre.entries@[slot] is None) by {
+        if slot < pre.entries@.len() {
+            assert(pre.spec_link(slot, spec_lag(l, slot)));
+        }
+    };
+    assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
+        if s != slot {
+            if s < pre.entries@.len() {
+                assert(pre.spec_link(s, spec_lag(l, s)));
+                match pre.entries@[s] {
+                    None => {},
+                    Some(e) => {
+                        let x = e.id;
+                        assert(pre.ids.map_view()[x] == s);
+                        assert(x != id);
+                        assert(post.spec_scheduled(x) == pre.spec_scheduled(x));
+                        lemma_runs_tla_eq(
+                            post.requests.records_spec()[x],
+                            pre.requests.records_spec()[x],
+                            pre.contexts.reqs@[s],
+                            e,
+                            pre.spec_scheduled(x),
+                            0,
+                        );
+                    },
+                }
+            } else {
+                assert(post.entries@[s] is None);
+                assert(pre.contexts.reqs@[s].state == RequestState::Free);
+            }
+        }
+    };
+    assert forall|s: int| post.entries@.len() <= s < post.contexts.reqs@.len()
+        implies (#[trigger] post.contexts.reqs@[s]).state == RequestState::Free by {
+        assert(s != slot);
+        assert(pre.contexts.reqs@[s].state == RequestState::Free);
+    };
+    assert forall|x: RequestId| #[trigger] post.ids.map_view().dom().contains(x) implies {
+        let s = post.ids.map_view()[x];
+        &&& 0 <= s < post.entries@.len()
+        &&& post.entries@[s as int].is_some()
+        &&& post.entries@[s as int].unwrap().id == x
+    } by {
+        if x != id {
+            let s = pre.ids.map_view()[x];
+            assert(pre.entries@[s as int].is_some());
+            assert(s != slot);
+        }
+    };
+    assert(post.requests.records_spec().dom() =~= post.ids.map_view().dom());
+    assert forall|x: RequestId| #[trigger] post.scheduler.spec_requests_map().dom().contains(x)
+        implies post.ids.map_view().dom().contains(x) by {
+        assert(pre.ids.map_view().dom().contains(x));
+    };
+}
+
+impl Serving {
+    /// A request routed to this scheduler: `Contexts` registers it in its lowest free slot and
+    /// admits it, mapping the deepest cached prefix every context reaches, and `Requests` admits
+    /// and mounts its record, which reaches that prefix with no step; the backend's execution
+    /// cache takes its parameters ([`Admit`]) and the model is asked for its first step. A
+    /// request of a number served already, an empty prompt or one no shorter than the length
+    /// limit, or a group that does not exist, is refused.
+    fn arrive(&mut self, arrival: Arrival)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let Arrival { request, prompt, seed, stop, home, params } = arrival;
+        if self.ids.contains_key(&request) || prompt.len() == 0 || prompt.len() >= self.contexts.max_len
+            || home as usize >= self.contexts.shared.len()
+        {
+            self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+
+        // `Contexts` registers the request in its lowest free slot, which holds no request.
+        let slot = self.contexts.first_free();
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let registered = copy_tokens(&prompt);
+        self.contexts.take(CtxInput::AddRequest { home: home as usize, prompt: registered });
+        let ghost added = self.contexts;
+        let _ = self.drain_contexts(request, slot, home, 0, &mut none);
+        let waits = slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {
+            RequestState::Waiting => true,
+            _ => false,
+        };
+        if !waits {
+            proof {
+                if !spec_stutter(pre.contexts, added) {
+                    lemma_added(pre.contexts, added, home as usize, prompt@);
+                }
+            }
+            self.refuse();
+            self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        proof {
+            assert(!spec_stutter(pre.contexts, added));
+            lemma_added(pre.contexts, added, home as usize, prompt@);
+        }
+        let ghost waiting = self.contexts;
+
+        // `Contexts` admits it, mapping the deepest cached prefix every context reaches.
+        self.contexts.take(CtxInput::Admit { request: slot });
+        let ghost admitted = self.contexts;
+        let _ = self.drain_contexts(request, slot, home, 0, &mut none);
+        proof {
+            if !spec_stutter(waiting, admitted) {
+                lemma_admitted(waiting, admitted, slot);
+            }
+        }
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        if !runs {
+            // `Contexts` did not admit it: the registration is undone.
+            proof {
+                if !spec_stutter(waiting, admitted) {
+                    lemma_admitted(waiting, admitted, slot);
+                }
+                assert(spec_discard_enabled(self.contexts, slot));
+            }
+            let ghost undone = self.contexts;
+            self.contexts.discard(slot);
+            let ghost discarded = self.contexts;
+            let _ = self.drain_contexts(request, slot, home, 0, &mut none);
+            let ghost drained = self.contexts;
+            self.contexts.forget(slot);
+            let ghost forgotten = self.contexts;
+            let _ = self.drain_contexts(request, slot, home, 0, &mut none);
+            self.refuse();
+            self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
+            proof {
+                lemma_unregistered(undone, discarded, drained, forgotten, slot);
+                lemma_refused_arrival(pre, *self, slot as int);
+            }
+            return;
+        }
+        proof {
+            assert(!spec_stutter(waiting, admitted));
+            lemma_admitted(waiting, admitted, slot);
+        }
+
+        // `Requests` admits and mounts the record, which reaches the cached prefix with no step.
+        let prefix = self.contexts.reqs[slot].n;
+        let prompt_len = prompt.len();
+        let ghost before = *self;
+        self.requests.take(ReqInput::Admit { request, prompt, seed, stop });
+        self.drain_requests(End::Refused);
+        let ghost admitted_r = self.requests;
+        self.requests.take(ReqInput::Mount { request });
+        self.drain_requests(End::Refused);
+        let ghost mounted_r = self.requests;
+        if prefix > 0 {
+            self.requests.take(ReqInput::Mapped { request, prefix });
+            self.drain_requests(End::Refused);
+        }
+        let ghost recorded = *self;
+        proof {
+            assert(!before.requests.records_spec().dom().contains(request));
+            let r = self.requests.records_spec()[request];
+            assert(r.state == RecordState::Running);
+            assert(r.mounted);
+            assert(r.rec_pos == prefix);
+            assert(r.steps@.len() == 0);
+            assert(r.generated@.len() == 0);
+            assert(crate::requests::other_records_unchanged(before.requests, self.requests, request)) by {
+                assert forall|x: RequestId| x != request && before.requests.records_spec().dom().contains(x)
+                    implies crate::requests::rec_tla_eq(self.requests.records_spec()[x], before.requests.records_spec()[x]) by {
+                    lemma_tla_eq_trans(
+                        mounted_r.records_spec()[x],
+                        admitted_r.records_spec()[x],
+                        before.requests.records_spec()[x],
+                    );
+                    if prefix == 0 {
+                        lemma_tla_eq_refl(mounted_r.records_spec()[x]);
+                    }
+                    lemma_tla_eq_trans(
+                        self.requests.records_spec()[x],
+                        mounted_r.records_spec()[x],
+                        before.requests.records_spec()[x],
+                    );
+                };
+            };
+        }
+
+        // The slot's entry, and the request's number.
+        let ghost unextended = *self;
+        while self.entries.len() <= slot
+            invariant
+                self.wf(),
+                Serving::spec_same_machines(unextended, *self),
+                self.entries@.len() >= unextended.entries@.len(),
+                forall|s: int| 0 <= s < unextended.entries@.len() ==> #[trigger] self.entries@[s] == unextended.entries@[s],
+                forall|s: int| unextended.entries@.len() <= s < self.entries@.len() ==> (#[trigger] self.entries@[s]) is None,
+                self.entries@.len() <= if (slot as int) < unextended.entries@.len() { unextended.entries@.len() as int } else { slot as int + 1 },
+            decreases slot + 1 - self.entries@.len(),
+        {
+            self.entries.push(None);
+        }
+        let ghost extended = *self;
+        self.put_entry(slot, Some(Entry {
+            id: request,
+            group: home,
+            prompt: prompt_len,
+            ended: None,
+            reserved: false,
+            rows: 0,
+            question: None,
+            asked_at: (usize::MAX, usize::MAX),
+            function: 0,
+            deferred: Vec::new(),
+        }));
+        let _ = self.ids.insert(request, slot);
+        self.emit(Output::Admit(Admit { request, params }));
+        proof {
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(c.rec@ =~= r.prompt@ + r.generated@);
+            assert(self.spec_scheduled(request) is None);
+            assert(self.spec_link(slot as int, 0));
+            lemma_arrived(pre, *self, slot as int, request);
+        }
+        self.ask_next(slot);
     }
 }
 
@@ -1113,12 +3410,13 @@ impl Machine for Serving {
     type Input = Input;
     type Output = Output;
 
+    /// Every machine's invariant, and the agreements between them (`links.rs`).
     open spec fn inv(&self) -> bool {
-        self.wf()
+        self.spec_inv()
     }
 
     /// Every input steps each machine only through its own transitions, so each machine's
-    /// invariant holds after it.
+    /// invariant holds after it; the agreements hold after it too (`inv`).
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
         Serving::spec_composed(pre, post)
     }
@@ -1127,10 +3425,7 @@ impl Machine for Serving {
         match input {
             Input::Arrived(arrival) => self.arrive(arrival),
             Input::Cancelled { request } => self.cancelled(request),
-            Input::Tick { now } => {
-                self.scheduler.take(SchedInput::Tick { now });
-                let _ = self.drain_scheduler();
-            },
+            Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),
             Input::Nexted(nexted) => self.nexted(nexted),
             Input::Grown(grown) => self.grown(grown),
@@ -1140,11 +3435,17 @@ impl Machine for Serving {
     }
 
     fn next(&mut self) -> Option<Output> {
-        self.outputs.pop_front()
+        let ghost pre = *self;
+        let out = self.outputs.pop_front();
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
+        out
     }
 }
 
 } // verus!
+
 
 /// An answer of the step's decision: each batch's group, and the requests it computes with their
 /// tokens, every one a pick of the decision.

@@ -452,3 +452,68 @@ fn two_steps_of_a_request_in_flight_land_in_order() {
         ]
     );
 }
+
+/// A row that fails on the device ends its request: its client is told it failed, nothing of the
+/// step commits, and the positions it held are released and the request forgotten.
+#[test]
+fn a_failed_row_ends_its_request_and_releases_its_positions() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(1, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("launched");
+
+    s.take(launch.finished(vec![RowOutcome::Failed]));
+    let out = settled(&mut s);
+    assert_eq!(told(&out), vec![(1, &Event::End(End::Failed))]);
+    assert!(!contains(&out, |o| matches!(o, Output::Publish(_))));
+    assert!(contains(&out, |o| matches!(o, Output::Release(_))));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+    ));
+    assert!(!s.ids.contains_key(&1));
+}
+
+/// A request whose record reaches the length limit is told the tokens of its last step, then
+/// that it ended at the limit.
+#[test]
+fn a_request_at_the_length_limit_ends_after_its_last_tokens() {
+    let mut s = serving(2);
+    let prompt: Vec<Token> = (1..=62).collect();
+    let out = arrive(&mut s, 1, &prompt, 1000);
+    // The prompt in chunks of the step bound (16), the last one sampling a token.
+    let mut out = answer_next(&mut s, out, 16);
+    let mut computed = 0;
+    while computed < 62 {
+        let chunk = (62 - computed).min(16);
+        let decided = decide(&mut s, &[(1, chunk)]);
+        let mut placed = place(&mut s, decided);
+        let launch = launches(&mut placed).pop_front().expect("a prompt chunk launches");
+        computed += chunk;
+        let _ = answer_next(&mut s, placed, 16);
+        let tokens: &[Token] = if computed == 62 { &[70] } else { &[] };
+        out = finish(&mut s, launch, &[tokens]);
+        if computed == 62 {
+            assert_eq!(told(&out), vec![(1, &Event::Tokens(vec![70]))]);
+        }
+        out = answer_next(&mut s, out, 16);
+    }
+    let _ = out;
+
+    // One decode step reaches the limit.
+    let out = decide(&mut s, &[(1, 1)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("a decode step launches");
+    let _ = answer_next(&mut s, out, 1);
+    let out = finish(&mut s, launch, &[&[71]]);
+    assert_eq!(
+        told(&out),
+        vec![(1, &Event::Tokens(vec![71])), (1, &Event::End(End::Length))]
+    );
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+    ));
+}

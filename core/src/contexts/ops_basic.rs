@@ -743,7 +743,12 @@ impl Contexts {
     pub(crate) fn first_free(&self) -> (r: usize)
         ensures
             r as int == spec_first_free(self.reqs@, 0),
+            r <= self.reqs@.len(),
+            r < self.reqs@.len() ==> self.reqs@[r as int].state == RequestState::Free,
     {
+        proof {
+            lemma_first_free(self.reqs@, 0);
+        }
         let len = self.reqs.len();
         let mut i: usize = 0;
         while i < len

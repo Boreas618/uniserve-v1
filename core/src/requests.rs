@@ -2934,6 +2934,7 @@ impl Requests {
             res.inv(),
             spec_init(res),
             res.max_in_flight_spec() == max_in_flight as nat,
+            res.ranks_spec() =~= ranks_vec@.to_set(),
     {
         let mut ranks = RankSet::new();
         let n = ranks_vec.len();
@@ -2945,15 +2946,39 @@ impl Requests {
                 n == ranks_vec@.len(),
                 n > 0,
                 i > 0 ==> !ranks.set_view().is_empty(),
+                ranks.set_view() =~= ranks_vec@.subrange(0, i as int).to_set(),
             decreases n - i,
         {
             let r = ranks_vec[i];
+            let ghost before = ranks.set_view();
             let _ = ranks.insert(r);
             proof {
                 assert(ranks.set_view().contains(r));
                 assert(!ranks.set_view().is_empty());
+                let next = ranks_vec@.subrange(0, i as int + 1);
+                assert(next =~= ranks_vec@.subrange(0, i as int).push(r));
+                assert forall|x: RankId| next.to_set().contains(x) <==> ranks.set_view().contains(x) by {
+                    if next.to_set().contains(x) {
+                        let k = choose|k: int| 0 <= k < next.len() && next[k] == x;
+                        if k < i {
+                            assert(ranks_vec@.subrange(0, i as int)[k] == x);
+                            assert(ranks_vec@.subrange(0, i as int).to_set().contains(x));
+                        }
+                    }
+                    if ranks.set_view().contains(x) && x != r {
+                        assert(before.contains(x));
+                        let k = choose|k: int| 0 <= k < i && ranks_vec@.subrange(0, i as int)[k] == x;
+                        assert(next[k] == x);
+                    }
+                    if x == r {
+                        assert(next[i as int] == r);
+                    }
+                };
             }
             i += 1;
+        }
+        proof {
+            assert(ranks_vec@.subrange(0, n as int) =~= ranks_vec@);
         }
         let res = Self {
             ranks,
