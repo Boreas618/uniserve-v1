@@ -113,13 +113,33 @@ fn update(recorder: &Recorder, report: &UpdateReport) {
     log(recorder, "update", labels, fields_of(report), message);
 }
 
+/// Records that a target engine of launch `launch` of the update `report` states was lost on
+/// trial and starts again in its place: an `update` event of kind `lost` (`event`), the target
+/// side's.
+fn lost(recorder: &Recorder, report: &UpdateReport, launch: u64) {
+    let labels = [("update".to_owned(), report.update.to_string())].into();
+    let mut fields = Fields::new();
+    fields.insert("event".to_owned(), "lost".into());
+    fields.insert("side".to_owned(), "target".into());
+    fields.insert("launch".to_owned(), launch.into());
+    let message = format!(
+        "update {}: its target engine of launch generation {launch} was lost on trial and starts \
+         again in its place",
+        report.update
+    );
+    log(recorder, "update", labels, fields, message);
+}
+
 /// Records the transitions of `leader` and samples its gauges into `recorder` until `stop`.
 pub(crate) fn watch(leader: &Arc<Leader>, recorder: Recorder, stop: &CancellationToken) {
     if let Some(mut transitions) = leader.update_transitions() {
         let recorder = recorder.clone();
         tokio::spawn(async move {
             while let Some(transition) = transitions.recv().await {
-                update(&recorder, &transition.report);
+                match transition.lost {
+                    Some(launch) => lost(&recorder, &transition.report, launch),
+                    None => update(&recorder, &transition.report),
+                }
             }
         });
     }

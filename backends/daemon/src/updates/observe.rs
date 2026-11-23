@@ -288,6 +288,9 @@ pub(crate) fn controller_options(
     for (name, bound) in &rollback.metrics {
         extra.insert(format!("rollback.metric.{name}"), bound.to_string());
     }
+    if rollback.target_lost == proto::admin::TargetLost::Relaunch {
+        extra.insert("rollback.target_lost".to_owned(), "relaunch".to_owned());
+    }
     if let Some(side) = side {
         extra.insert("trial.side".to_owned(), side.to_owned());
     }

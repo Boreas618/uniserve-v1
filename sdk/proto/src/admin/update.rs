@@ -188,6 +188,20 @@ pub struct RollbackConfig {
     /// chosen token the `agreement` probe finds the update departing from the code it replaces.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub metrics: std::collections::BTreeMap<String, f64>,
+    /// What a target main process lost on trial does to the trial, which the updater starts
+    /// again in its place in either case.
+    pub target_lost: TargetLost,
+}
+
+/// What a target main process lost on trial does to the trial (`update_config.rollback`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetLost {
+    /// The trial rolls back.
+    #[default]
+    Rollback,
+    /// The trial goes on with the process started again in its place.
+    Relaunch,
 }
 
 /// Average step time and throughput of one epoch over a span.

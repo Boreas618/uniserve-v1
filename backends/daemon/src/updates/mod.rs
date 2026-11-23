@@ -50,13 +50,18 @@ pub(crate) enum UpdateError {
     Failed(#[from] anyhow::Error),
 }
 
-/// One phase an update entered, for the admin event log.
+/// One phase an update entered, or the loss of one of its targets on trial, for the admin event
+/// log.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Transition {
     pub(crate) update: u64,
+    /// The phase the update entered, or the one it is in when a target was `lost`.
     pub(crate) phase: Phase,
-    /// The update as it stood when it entered the phase.
+    /// The update as it stood then.
     pub(crate) report: UpdateReport,
+    /// The launch of the update's target engine lost on trial, which starts again in its place
+    /// (`None` for a phase entered).
+    pub(crate) lost: Option<u64>,
 }
 
 /// The lowercase hexadecimal SHA-256 digest of `value`'s JSON encoding: what names a
@@ -211,6 +216,8 @@ struct Driven {
     entered: Vec<(u64, Phase)>,
     rooms: Vec<core::Room>,
     ended: Option<(u64, UpdateReport)>,
+    /// The targets lost on trial, each by its update and launch.
+    lost: Vec<(u64, u64)>,
     refused_in_progress: bool,
     relaunch: bool,
     program: bool,
@@ -539,6 +546,19 @@ impl Updater {
             core::Output::RefusedInProgress => {
                 driven.refused_in_progress = true;
             }
+            core::Output::TargetLost {
+                update,
+                launch,
+                epoch,
+            } => {
+                tracing::warn!(
+                    update,
+                    launch,
+                    epoch,
+                    "a target engine was lost on trial and starts again in its place"
+                );
+                driven.lost.push((update, launch));
+            }
             core::Output::Retained { kept, reason, .. } => {
                 if let Some(retained) = state.retained.take() {
                     let _ = retained.send(if kept { Ok(()) } else { Err(reason) });
@@ -675,6 +695,7 @@ impl Updater {
                         phase,
                         ..report.clone()
                     },
+                    lost: None,
                 });
             }
             self.phase.send_replace(None);
@@ -692,6 +713,15 @@ impl Updater {
                     phase,
                     ..report.clone()
                 },
+                lost: None,
+            });
+        }
+        for (update, launch) in driven.lost {
+            let _ = self.transitions.send(Transition {
+                update,
+                phase: report.phase,
+                report: report.clone(),
+                lost: Some(launch),
             });
         }
         self.phase

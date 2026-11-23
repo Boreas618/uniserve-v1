@@ -24,6 +24,7 @@ pub use config::{
 pub use state::ServingState;
 pub use update::{
     ChangeForm, EngineCounts, EpochSwitchReport, Failure, FailureKind, Phase, PreviousEpoch, Rates,
-    ReplicaReading, RollbackConfig, StepTime, Threshold, Throttles, TrialReport, Unavailable,
+    ReplicaReading, RollbackConfig, StepTime, TargetLost, Threshold, Throttles, TrialReport,
+    Unavailable,
     UpdateReport,
 };

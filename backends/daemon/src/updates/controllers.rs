@@ -302,7 +302,8 @@ fn lent(event: &Event) -> Option<wire::ControllerEvent> {
         Kind::Log => {
             let source = event.labels.get("source")?.as_str();
             let kind = match source {
-                "update" => field("phase"),
+                // A phase entered, or what befell the update (`event`: a target `lost`).
+                "update" => field("event").or_else(|| field("phase")),
                 "engine" => field("to"),
                 "node" => field("state"),
                 _ => None,
