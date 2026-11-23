@@ -223,10 +223,11 @@ pub mod u13 {}
 /// }
 /// ```
 ///
-/// The daemon's command that has an engine take a program carries a program of the daemon's
-/// own, not the updater's [`Program`], so the daemon's leader can still issue it outside an
-/// update: that it issues it only for a [`Program`] rests on the daemon, a backend
-/// (`defects.toml`).
+/// The daemon's command that has an engine take a program carries the updater's [`Program`]
+/// (`daemon::engine::client::EngineClient::take_program`, whose doctests show that a take without
+/// it, and the daemon's former operation of its own, do not compile: E0061, E0599), and hands it
+/// back with the engine's reply, so the daemon's leader issues one only for a [`Program`] the
+/// updater asked for.
 ///
 /// [`Program`]: evoserve_core::updater::Program
 pub mod u14 {}

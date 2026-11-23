@@ -198,7 +198,8 @@ async fn take_program(
     if !program.builds() {
         return take(&client, taken, program).await;
     }
-    match apply_program(&client, taken).await {
+    let (program, applied) = apply_program(&client, program, taken).await;
+    match applied {
         Ok(Some(made)) => {
             *service::lock(built) = Some(target.clone().built(made));
             Ended::Swapped(program)
@@ -210,37 +211,37 @@ async fn take_program(
 
 /// Has `client`'s engine take `taken`, which `program` asks of it, and returns how it took it.
 pub(super) async fn take(client: &EngineClient, taken: Program, program: core::Program) -> Ended {
-    match apply_program(client, taken).await {
+    let (program, applied) = apply_program(client, program, taken).await;
+    match applied {
         Ok(Some(_)) => Ended::Swapped(program),
         Ok(None) => Ended::Declined(program),
         Err(reason) => Ended::Failed(program, reason),
     }
 }
 
-/// Has `client`'s engine execute `taken` from its next step, within [`PROGRAM_BOUND`]: the
-/// modules it built of it once it does, `None` when it declined it (its modules compute
-/// otherwise on the devices), or why it did not take it.
+/// Has `client`'s engine execute `taken`, which `program` asks of it, from its next step, within
+/// [`PROGRAM_BOUND`]: the modules it built of it once it does, `None` when it declined it (its
+/// modules compute otherwise on the devices), or why it did not take it; with `program` back,
+/// whose end the caller makes of it. The engine's own command carries the updater's effect, so
+/// no program the updater did not ask for reaches an engine.
 async fn apply_program(
     client: &EngineClient,
+    program: core::Program,
     taken: Program,
-) -> Result<Option<crate::engine::client::Built>, String> {
+) -> (core::Program, Result<Option<crate::engine::client::Built>, String>) {
     let asked = std::time::Instant::now();
-    let reply =
-        tokio::time::timeout(PROGRAM_BOUND, client.operate(EngineOp::ApplyProgram(taken))).await;
+    let (program, reply) = client.take_program(program, taken, PROGRAM_BOUND).await;
     service::logging::phase("program", asked);
-    match reply {
-        Ok(Ok(EngineReply::ProgramApplied {
+    let taken = match reply {
+        Ok(EngineReply::ProgramApplied {
             swapped: true,
             built,
-        })) => Ok(Some(built)),
-        Ok(Ok(EngineReply::ProgramApplied { swapped: false, .. })) => Ok(None),
-        Ok(Ok(_)) => Err("an unexpected reply to the program".to_owned()),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(format!(
-            "the engine did not answer within {}s",
-            PROGRAM_BOUND.as_secs()
-        )),
-    }
+        }) => Ok(Some(built)),
+        Ok(EngineReply::ProgramApplied { swapped: false, .. }) => Ok(None),
+        Ok(_) => Err("an unexpected reply to the program".to_owned()),
+        Err(error) => Err(error),
+    };
+    (program, taken)
 }
 
 /// How an engine took a program.

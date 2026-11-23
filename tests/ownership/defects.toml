@@ -226,9 +226,9 @@ rule = "Conservation"
 act = "Base code swaps a replica's host programs (schedule, handler, controller) without the update machine."
 baseline = "silent"
 baseline_evidence = "Host-only swaps had no trial and no rollback mark (backends/daemon/src/leader/updates.rs:375-467), dropped the result of restoring the other replicas (:436-446), and restarted closed replicas outside the `Updater` (:516-697)."
-now = "trusted-base"
-trusted = "The daemon's leader has an engine take a program only for the updater's `Program` output (backends/daemon/src/leader/updates.rs:156-300); the engine operation it sends, `EngineOp::ApplyProgram`, carries the daemon's own program value, not the updater's permit (backends/daemon/src/engine/client.rs:125, :1327)"
-now_evidence = "938ac48bd: a change of host code alone is a program update the updater decides, each replica's take an effect whose end is an input, and forging the updater's `Program` does not compile (doctest u14). Mount points are resources of the permission map in the registry, where a replacement waits for every decision lent at the mount point (backends/registry/src/mount_table.rs; II.8 item 1); neither types the daemon's command, so the act compiles in the daemon."
+now = "compile-error"
+code = "E0451, E0061, E0599"
+now_evidence = "938ac48bd: a change of host code alone is a program update the updater decides, each replica's take an effect whose end is an input, and forging the updater's `Program` does not compile (doctest u14, E0451). The engine's command that takes a program is `EngineClient::take_program(program, taken, bound)`, which takes the updater's `Program` and hands it back with the reply; a take without it (E0061) and an operation of the daemon's own carrying a program (`EngineOp::ApplyProgram`, removed: E0599) do not compile (doctests of `take_program` in backends/daemon/src/engine/client.rs)."
 tests = ["doc:audit::u14"]
 
 [[defect]]
