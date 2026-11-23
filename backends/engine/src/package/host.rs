@@ -467,17 +467,26 @@ pub(super) struct Record {
     pub(crate) generated: u64,
     pub(crate) pending: u64,
     pub(crate) prompt: u64,
+    /// The positions whose results reached the host (`Request::computed`).
+    pub(crate) computed: u64,
+    /// The positions the request's steps still on the device may commit at most
+    /// (`Request::in_flight`).
+    pub(crate) in_flight: u64,
 }
 
 const GENERATED: u32 = 3;
 const PENDING: u32 = 4;
 const PROMPT: u32 = 5;
+const COMPUTED: u32 = 7;
+const IN_FLIGHT: u32 = 8;
 
 pub(super) fn record_field(record: Option<&Record>, field: u32) -> u64 {
     match field {
         GENERATED => record.map_or(0, |record| record.generated),
         PENDING => record.map_or(0, |record| record.pending),
         PROMPT => record.map_or(0, |record| record.prompt),
+        COMPUTED => record.map_or(0, |record| record.computed),
+        IN_FLIGHT => record.map_or(0, |record| record.in_flight),
         _ => 0,
     }
 }

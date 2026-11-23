@@ -209,9 +209,10 @@ pub struct Scheduler {
     /// ([`Scheduler::measure_step`]); a schedule reads it in its budget's buckets.
     step_times: HashMap<(String, u32, u32), u64>,
     /// What the model said each request computes next (`Model::next`), with how far the request
-    /// had come when it was asked ([`Request::computed`]); a request is asked again once it came
-    /// further. Empty for a scheduler that asks no model ([`Scheduler::serve_model`]).
-    next: HashMap<RequestId, (request::Progress, Option<evoserve::model::Forward>)>,
+    /// had come when it was asked ([`Request::computed`]) and its `(computed, in_flight)` in the
+    /// core's record then; a request is asked again once either changed. Empty for a scheduler
+    /// that asks no model ([`Scheduler::serve_model`]).
+    next: HashMap<RequestId, ((request::Progress, (u32, u32)), Option<evoserve::model::Forward>)>,
     executor: Box<dyn Executor>,
     output: Sender<Output>,
     /// While `update` applies a batch's output, the events it has produced, which leave together

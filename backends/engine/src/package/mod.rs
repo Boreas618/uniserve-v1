@@ -188,13 +188,17 @@ impl std::fmt::Debug for Next {
     }
 }
 
-/// What a model's `next` reads of a request: its prompt's tokens, the tokens it generated and
-/// those the base has not computed yet (the rest of the prompt, or the token just sampled and
-/// the drafts that follow it), and the fields its client sent.
+/// What a model's `next` reads of a request: its prompt's tokens, the tokens it generated, the
+/// positions whose results reached the host and those its steps on the device may still commit
+/// (the core's record of the request), those the base has not computed yet (the rest of the
+/// prompt, or the token just sampled and the drafts that follow it), and the fields its client
+/// sent.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Waiting {
     pub(crate) prompt: u32,
     pub(crate) generated: u32,
+    pub(crate) computed: u32,
+    pub(crate) in_flight: u32,
     pub(crate) uncomputed: u32,
     pub(crate) extra: HashMap<String, String>,
 }
@@ -252,12 +256,7 @@ impl Next {
         &mut self,
         waiting: Waiting,
     ) -> nn::Result<Option<evoserve::model::Forward>> {
-        lock(&self.host).begin_next(
-            waiting.prompt,
-            waiting.generated,
-            waiting.uncomputed,
-            waiting.extra,
-        );
+        lock(&self.host).begin_next(waiting);
         let raw = self
             .registry
             .invoke(MODEL, &self.architecture, NEXT, &self.next_input);
