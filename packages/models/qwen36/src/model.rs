@@ -392,18 +392,15 @@ impl Model for Qwen36 {
         }
     }
 
+    /// The prompt positions no step was issued for, as one prompt step; once every prompt
+    /// position is issued, a verification of the token the request continues from and the
+    /// drafter's proposals after it, or a decode of that token alone without a drafter. The
+    /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
     fn next(&self, request: &Request) -> Option<Forward> {
-        // The tokens not yet computed: the rest of the prompt, or the token(s) to verify/decode.
-        match request.pending() {
-            0 => None,
-            tokens => {
-                let function = if self.mtp.is_some() && request.generated() > 0 {
-                    "verify"
-                } else {
-                    "forward"
-                };
-                Some(Forward::new(function, tokens))
-            }
+        match (request.unissued(), &self.mtp) {
+            (0, Some(mtp)) => Some(Forward::new("verify", mtp.drafts() as u32 + 1)),
+            (0, None) => Some(Forward::new("forward", 1)),
+            (left, _) => Some(Forward::new("forward", left)),
         }
     }
 

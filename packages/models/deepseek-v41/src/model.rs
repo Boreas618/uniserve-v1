@@ -310,6 +310,7 @@ impl Model for DeepseekV41 {
                 &config,
                 &weights,
                 mesh,
+                checkpoint.drafts(),
                 &checkpoint.acceptance(),
             )?),
             false => None,
@@ -352,16 +353,16 @@ impl Model for DeepseekV41 {
         }
     }
 
+    /// The prompt positions no step was issued for, as one prompt step; once every prompt
+    /// position is issued, a verification of the token the request continues from and the
+    /// drafter's proposals after it, or a decode of that token alone without a drafter. The
+    /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
     fn next(&self, request: &Request) -> Option<Forward> {
-        let tokens = request.pending();
-        if tokens == 0 {
-            return None;
+        match (request.unissued(), &self.dspark) {
+            (0, Some(dspark)) => Some(Forward::new("verify", dspark.drafts() as u32 + 1)),
+            (0, None) => Some(Forward::new("forward", 1)),
+            (left, _) => Some(Forward::new("forward", left)),
         }
-        let function = match self.dspark.is_some() && request.generated() > 0 {
-            true => "verify",
-            false => "forward",
-        };
-        Some(Forward::new(function, tokens))
     }
 
     fn forward(&self, batch: &mut Batch<DeepseekV41State>) -> Result<Outputs> {
