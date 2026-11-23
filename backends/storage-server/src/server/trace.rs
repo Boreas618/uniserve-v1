@@ -1,7 +1,8 @@
 //! The server's trace (`storage_config.server_trace`): every input its ledger takes
-//! ([`super::ledger`]) and every event around it (hellos, requests with their status,
-//! disconnects, the Transfer Server's tasks, an exec), each with the server's state after it: the
-//! ledger's image, what its numbers stand for, and the Transfer Server's tasks. A run's ledger
+//! ([`super::ledger`]) and every event around it (hellos, requests with their status and a task's
+//! regions, disconnects, the Transfer Server's tasks, an exec, the server's stop), each with the
+//! server's state after it: the ledger's image, what its numbers stand for, and the Transfer
+//! Server's tasks. A run's ledger
 //! inputs replay on a machine of their own (`evoserve_core::machine::replay`), and every state
 //! is one the ledger's invariant holds of.
 //!
@@ -85,6 +86,8 @@ mod recording {
 
     use ::storage::protocol::Role;
     use serde_json::{Value, json};
+
+    use evoserve_core::device_storage::Image;
 
     use super::super::ledger::Input;
     use super::super::{Handling, Server};
@@ -182,6 +185,35 @@ mod recording {
         format!("c{id}")
     }
 
+    /// The ledger's image as JSON, each deployment's claim token (`secret`, 128 bits) as its
+    /// decimal string: a JSON value holds integers of 64 bits at most, so `serde_json` refuses to
+    /// make one of a token past them.
+    fn ledger_image(mut image: Image) -> Value {
+        let secrets: Vec<String> = image
+            .deployments
+            .iter_mut()
+            .map(|(_, deployment)| std::mem::take(&mut deployment.secret).to_string())
+            .collect();
+        let mut value = match serde_json::to_value(&image) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(%error, "the ledger's image does not encode for the trace");
+                return Value::Null;
+            }
+        };
+        let deployments = value
+            .get_mut("deployments")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten();
+        for (entry, secret) in deployments.zip(secrets) {
+            if let Some(deployment) = entry.get_mut(1).and_then(Value::as_object_mut) {
+                deployment.insert("secret".to_owned(), Value::String(secret));
+            }
+        }
+        value
+    }
+
     impl Server {
         /// Records `event` with the server's state after it, when the server records its trace.
         pub(crate) fn traced(&mut self, event: impl FnOnce(&Self) -> Value) {
@@ -226,7 +258,7 @@ mod recording {
         /// Server's process and its tasks, and whether an exec is under way.
         fn trace_state(&self) -> Value {
             json!({
-                "ledger": serde_json::to_value(self.ledger.image()).unwrap_or(Value::Null),
+                "ledger": ledger_image(self.ledger.image()),
                 "names": serde_json::to_value(&self.names).unwrap_or(Value::Null),
                 // The Transfer Server's process is up from its hello until it is reaped.
                 "transfer": {
@@ -236,6 +268,32 @@ mod recording {
                 "tasks": self.trace_tasks(),
                 "exec": self.exec.is_some(),
             })
+        }
+
+        /// A task's region as the trace states it: a retained tensor by its key (hex) and the
+        /// ledger's number of the location the region names (`null` for the key's only copy),
+        /// or what else it is, which the device storage model leaves out.
+        fn trace_region(&self, region: &::storage::protocol::Region) -> Value {
+            use ::storage::protocol::Region;
+            match region {
+                Region::Tensor { key, at } => {
+                    let hex: String = key.0.iter().map(|byte| format!("{byte:02x}")).collect();
+                    let at = at
+                        .as_ref()
+                        .map(|location| match self.names.find_location(location) {
+                            Some(id) => json!(id),
+                            // A location the server has not seen holds no copy.
+                            None => json!("unknown"),
+                        })
+                        .unwrap_or(Value::Null);
+                    json!({ "key": hex, "at": at })
+                }
+                Region::Part { .. } => json!({ "outside": "a host region's part" }),
+                Region::Fabric { .. } => {
+                    json!({ "outside": "another host's NVLink fabric allocation" })
+                }
+                Region::Remote { .. } => json!({ "outside": "another host's storage" }),
+            }
         }
 
         /// Records client `id`'s `request` with its status.
@@ -248,12 +306,31 @@ mod recording {
             if !self.trace.on() {
                 return;
             }
-            self.traced(|_| {
+            self.traced(|server| {
                 let mut event = json!({
                     "kind": "request",
                     "client": client(id),
                     "request": <&str>::from(request),
                 });
+                // A task's regions, which the model's `Submit` names (each span's source and
+                // destination), and its priority as the model orders them (a larger one first,
+                // as the tasks' states state it).
+                if let ::storage::protocol::Request::Submit {
+                    spans, priority, ..
+                } = request
+                {
+                    event["priority"] = json!(4 - priority.rank());
+                    let spans: Vec<Value> = spans
+                        .iter()
+                        .map(|span| {
+                            json!([
+                                server.trace_region(&span.source),
+                                server.trace_region(&span.destination),
+                            ])
+                        })
+                        .collect();
+                    event["spans"] = Value::Array(spans);
+                }
                 if let (Some(fields), Value::Object(more)) = (event.as_object_mut(), status) {
                     fields.extend(more);
                 }
