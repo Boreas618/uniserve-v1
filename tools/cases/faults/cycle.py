@@ -1,4 +1,4 @@
-"""Mounts one faulting plugin through the operator path and holds it to its fault.
+"""Mounts one faulting plugin through the operator path and holds it to fault.
 
 `evoserve-eval` runs this script as a `command` change of a timeline load, in
 the deployment's working directory and environment (protocol.md section 4):
