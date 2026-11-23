@@ -224,7 +224,8 @@ RetireSteps(w, retire) ==
                            retire, << >>, i - 1))
 
 \* Whether the engine of launch `l`, a serving engine or a target of the epoch update `u`, was
-\* proven ended: its node reaped it (`proven`).
+\* proven ended: its node reaped it (`proven`), or, for a target, its revocation completed
+\* (`RevocationDone`): it can serve nothing more.
 Proven(u, l) ==
     IF u.form # "epoch" THEN FALSE
     ELSE LET i == FirstIndex(u.nodes, LAMBDA n : n.launch = l)
@@ -348,13 +349,19 @@ StartClaims(w, steps, finish, stopped) == StartWith(w, steps, finish, stopped, C
 
 \* `resolve_stops`: the stops the claim sequence awaits that are now resolved, `dropped`'s
 \* (a launch whose stop ended without proof, 0 for none) and every engine proven ended; its
-\* claims start once it awaits none.
+\* claims start once it awaits none. A rollback keeps awaiting a target whose stop ended
+\* without proof, which may serve on, and asks its revocation: the rollback ends only once
+\* every target is proven unable to serve, by its exit observed or its revocation completed.
 ResolveStops(w, dropped) ==
     LET c == w.d.cont
+        revoke == c.finish.k = "rollback" /\ dropped \in c.awaiting
     IN IF ~w.d.active \/ c.k # "claims" \/ c.ticket # 0 \/ c.awaiting = {} THEN w
-       ELSE LET left == Unproven(U(w), c.awaiting) \ {dropped}
-            IN IF left # {} THEN [w EXCEPT !.d.cont.awaiting = left]
-               ELSE BeginClaims(SetCont(w, NoCont), c.steps, c.finish, c.stopped)
+       ELSE LET left == Unproven(U(w), c.awaiting) \ (IF revoke THEN {} ELSE {dropped})
+                w1 == IF revoke
+                      THEN Ask(w, [k |-> "revoke", ticket |-> Ticket(w), launch |-> dropped, epoch |-> U(w).te])
+                      ELSE w
+            IN IF left # {} THEN [w1 EXCEPT !.d.cont.awaiting = left]
+               ELSE BeginClaims(SetCont(w1, NoCont), c.steps, c.finish, c.stopped)
 
 (***************************************************************************)
 (* `previous_serves`: a previous-epoch engine serves again on the way      *)
@@ -1052,6 +1059,16 @@ Relaunched(w, previous, outcome) ==
             IN Settle(Progress(PreviousServes(w1, i)))
        ELSE Settle(Progress(SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i})))
 
+\* `handle_revoked`: a target whose stop ended without proof was revoked: no replica routes to its
+\* epoch and its storage's leases are revoked, so nothing it computes reaches a client or the
+\* storage. It counts as proven unable to serve, and the claims the rollback awaits go on.
+RevocationDone(w, launch, outcome) ==
+    LET u == U(w)
+    IN IF ~w.d.active \/ u.form # "epoch" \/ outcome.k # "done"
+          \/ ~\E j \in DOMAIN u.targets : u.targets[j].launch = launch
+       THEN w
+       ELSE ResolveStops(SetU(w, "texited", u.texited \cup {launch}), 0)
+
 \* `handle_room_made`: the target that asked is answered; a room not made abandons the update.
 RoomMade(w, e, outcome) ==
     LET u == U(w)
@@ -1080,6 +1097,7 @@ HandleDone(w, input) ==
               [] e.k = "stop" -> IF Retains(w0, t) THEN RetentionStopped(w0, t, o)
                                  ELSE Settle(Progress(StopEnded(w0, e.launch, o.k = "done")))
               [] e.k = "relaunch" -> Relaunched(w0, e.launch, o)
+              [] e.k = "revoke" -> Settle(Progress(RevocationDone(w0, e.launch, o)))
               [] e.k = "room" -> RoomMade(w0, e, o)
               [] e.k = "program" -> ProgramDone(w0, t, o)
               [] e.k \in {"publish", "restart"} -> w0
