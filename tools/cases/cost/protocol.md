@@ -64,7 +64,7 @@ A point's value is the median of its three repetitions, with their minimum and m
 
 ## 6. The checks' own cost (EvoServe)
 
-The build counts, on each scheduler's thread, every ledger operation the scheduler performs on the verified core (`backends/engine/src/scheduler/cost.rs`, `core_driver.rs`) and every decision it asks across the WebAssembly boundary (`scheduler/package.rs`), and the buffer pool's thread of the Storage Server counts every input its verified `BufferPool` takes (`backends/storage-server/src/server/sessions/polling.rs`). Each entry is timed by two reads of the monotonic clock around it on its own thread; nothing reads the counts back on the serving path. The scheduler's counts leave with its statistics once a second as counters of the deployment's time series, and the harness reads every counter's total just before and just after each point's window (`server_metrics.json`), so a point's value is the counter's increase over its window:
+The build counts, on each scheduler's thread, every ledger operation the scheduler performs on the verified core (`backends/engine/src/scheduler/cost.rs`, `core_driver.rs`) and every decision it asks across the WebAssembly boundary (`scheduler/package.rs`), and the buffer pool's thread of the Storage Server counts every input its verified `BufferPool` takes (`backends/storage-server/src/server/sessions/polling.rs`). Each entry is timed by two reads of the monotonic clock around it on its own thread; nothing reads the counts back on the serving path. The scheduler's counts leave with its statistics once a second as counters of the deployment's time series, which `run.sh` scrapes from the deployment's `/metrics` once a second over the server's life (`tools/cases/cost/sample_metrics.py`, `metrics.jsonl` of the run); a point's value is a counter's increase between the scrapes nearest its window's start and end, over the time between those two scrapes. The harness also reads every counter's total just before and after each window (`server_metrics.json`), but with a statement (`CASE WHEN`) that the deployment's SQL evaluator at the measured commit does not parse, so those reads come back empty; `report.py` uses them where they are present:
 
 | Counter (labels) | What it counts |
 | --- | --- |
@@ -77,9 +77,9 @@ The build counts, on each scheduler's thread, every ledger operation the schedul
 
 The buffer pool's thread logs `the buffer pool's ledger` every 10 s in which its pool took inputs: the requests taken (`BufferPool::take`), the `completed` words acted on (`advance`) and the clock ticks (`tick`), with the host microseconds of each. Its rates over the lines that lie inside a point's window are reported per second and per step.
 
-From these, for each EvoServe point, with `W` the window and `S` the increase of `operation="step"` (steps formed):
+From these, for each EvoServe point, with `W` the time between the two scrapes and `S` the increase of `operation="step"` (the scheduler's decisions, a decision that formed no batch included; the batches the device ran are `evoserve_batches_total`):
 
-- step period `T = W / S`;
+- step period `T = W / S`, and the batch period `W / batches`;
 - ledger operations per step `Σ operations / S` (and by operation), machine inputs per step, and ledger time per step `L = Σ ledger seconds / S`;
 - boundary time per step by call and fuel per call; the answer checks' time per step `A = answers seconds / S`;
 - the checks' share of the step `(L + A) / T`;
@@ -108,6 +108,7 @@ A run is valid only if all hold:
 - Vision tower: vLLM's script sets `--limit-mm-per-prompt '{"image":0,"video":0}'`, which skips its multimodal profiling; EvoServe and SGLang load the declared vision tower. No request carries an image.
 - vLLM's script sets `--max-logprobs 20`; no request asks for logprobs.
 - Graph capture: vLLM's default capture sizes reach 512 (above the 256 running requests), SGLang's are bounded to 256, EvoServe's buckets end at the 256 it admits.
+- Kernel compilation: EvoServe's deployment reserves 16 GiB of host memory for each CUDA compile job (`compile_config.peak_memory.cuda`, default 4 GiB), since a job runs its four compiler processes at once and the built-in kernel package's largest translation unit exceeded the default together. It bounds compilation at startup only and changes nothing that is served.
 
 ## 10. Resolutions of what the plan leaves open
 
@@ -120,4 +121,4 @@ A run is valid only if all hold:
 | Allocator call | No allocator plugin is on the serving path at the measured commit (device pages are allocated by the Storage Server's verified `BufferPool` on requests from the engine, section 6); the boundary's decision calls measured are `Model::next` and `Schedule::reject`, `pick` and `preempt`. |
 | Ledger scope | The ledger is the verified core's machines on the serving path: the scheduler's `Scheduler` and `Requests` (synchronous on the scheduler's thread) and the Storage Server's `BufferPool` (on its own thread, asynchronous to the step). The engine's native KV bookkeeping (`scheduler/kv/`) and the WebAssembly runtime's per-call handle table are not counted as ledger operations: the first is the native ledger the design removes, the second is inside the boundary's call times. |
 | Warm-up | 8 concurrent requests of the first row before each point's window. |
-| Time base of the cost counters | The scheduler reports once a second; the harness reads the totals the store holds just before and after the window, so a point's counters can include up to one report period beyond either edge. The step count `S` comes from the same counters, so per-step ratios are unaffected; the shares of the window use `S · T` with `T` from the harness's window. |
+| Time base of the cost counters | The scheduler reports once a second and the scrape runs once a second, so a counter's increase between the two scrapes nearest the window's edges covers the window to within about a second at each edge. The step count `S` comes from the same scrapes, so per-step ratios are unaffected; the step period and the shares use the time between the two scrapes, over which the counted steps ran. The scrape reads the daemon's exposition and adds no work to the scheduler or the device. |
