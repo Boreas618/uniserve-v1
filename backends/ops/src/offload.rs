@@ -37,14 +37,17 @@
 //!
 //! The forwards that read one stack are issued on one computing stream at a time: the slots are
 //! the stack's, and two streams computing over them at once would overwrite each other's layers.
-//! A rehearsal ([`crate::Context::rehearsal`]), which runs on a stream of its own beside the
+//! A stretch that copies on another stream than the one whose stretch is open is refused
+//! ([`claim`]); a capture copies nothing until its graph replays on the stream that serves, in
+//! turn with its other work, and claims nothing. A rehearsal ([`crate::Context::rehearsal`]), which runs on a stream of its own beside the
 //! serving one, therefore copies nothing: its launches read what the slots hold, a layer's
 //! weights or the zeros the owner fills them with, and its outputs are discarded.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use platform::{Event, EventFlags, Stream};
+use platform::{CaptureStatus, Event, EventFlags, Stream};
 
 use crate::abi::Word;
 use crate::base::{Error, Result};
@@ -184,6 +187,43 @@ impl Drop for Installed {
         let mut stacks = STACKS.write().unwrap_or_else(PoisonError::into_inner);
         stacks.retain(|installed| !Arc::ptr_eq(installed, &self.stack));
         INSTALLED.store(stacks.len(), Ordering::Release);
+    }
+}
+
+/// The stream whose open stretch copies into each stack's slots, by the stack's base: the stream
+/// of an eager forward between its first copy and its join.
+static CLAIMS: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+
+/// Claims the slots of the stack at `base` for the stretch `compute` opens: `false` for a capture,
+/// whose copies run when its graph replays on the serving stream.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] while another stream's stretch holds the slots.
+fn claim(base: u64, compute: &Stream) -> Result<bool> {
+    if compute.capture_status()? != CaptureStatus::None {
+        return Ok(false);
+    }
+    let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
+    match claims.get(&base) {
+        Some(stream) if *stream != compute.raw() => Err(Error::Unsupported {
+            operation: "a read of an offloaded layer",
+            reason: "the layer stack's slots are copied into by a forward on another stream; \
+                     the forwards that read one stack run on one stream at a time"
+                .to_owned(),
+        }),
+        _ => {
+            claims.insert(base, compute.raw());
+            Ok(true)
+        }
+    }
+}
+
+/// Ends `compute`'s claim of the slots of the stack at `base`.
+fn release(base: u64, compute: &Stream) {
+    let mut claims = CLAIMS.lock().unwrap_or_else(PoisonError::into_inner);
+    if claims.get(&base) == Some(&compute.raw()) {
+        claims.remove(&base);
     }
 }
 
@@ -338,6 +378,8 @@ pub(crate) struct Streaming {
     /// follows the work queued before it.
     fork: Event,
     forked: bool,
+    /// Whether this state's eager stretch holds the stack's slots ([`claim`]).
+    claimed: bool,
     /// Recorded on the copy stream behind the last copy, which the computing stream waits for at
     /// a join; `pending` while a copy was issued since the last join.
     joined: Event,
@@ -356,6 +398,7 @@ impl Streaming {
             reads: vec![false; SLOTS],
             fork: event(),
             forked: false,
+            claimed: false,
             joined: event(),
             pending: false,
         })
@@ -370,6 +413,7 @@ impl Streaming {
         for copied in copies {
             let slot = copied % SLOTS;
             if !self.forked {
+                self.claimed = claim(self.base, compute)?;
                 self.fork.record(compute)?;
                 self.copy.wait_event(&self.fork)?;
                 self.forked = true;
@@ -418,6 +462,9 @@ impl Streaming {
             self.pending = false;
         }
         self.forked = false;
+        if std::mem::take(&mut self.claimed) {
+            release(self.base, compute);
+        }
         Ok(())
     }
 }
