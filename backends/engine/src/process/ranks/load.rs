@@ -12,9 +12,7 @@ use platform::{DeviceId, Stream};
 use proto::config::EngineArgs;
 
 use super::memory::{Peaks, fewest_units, replaces};
-use super::model::{
-    Collective, Mapping, ModelRunner, graph_buckets_with_modules, placed_ranks,
-};
+use super::model::{Collective, Mapping, ModelRunner, graph_buckets_with_modules, placed_ranks};
 use super::text::{Keys, encoder_class, keys, profile};
 use crate::batch::Batch;
 use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
@@ -949,27 +947,16 @@ fn load_rank(
         let mut keys = keys(&profiled)?;
         keys.extend(meta.open_keys().iter().cloned());
         let graphs = crate::runner::Forward::graphs(&profiled);
-        keys.extend(ops::comparison::profile_difference(
-            Arc::clone(&unserved),
-            meta.packages(),
-            &graphs.written_layouts(),
-        ));
         let peaks = Peaks {
             graph: graphs.peak(),
-            shadow: graphs.shadow_peak(StepRunner::cache_writes(&meta_config, &layout)),
+            shadow: 0,
             inputs: graphs.input_peak(),
         };
         drop(profiled);
 
         if has_content {
-            let (encode_keys, encode_layouts) =
-                ContentState::profile_encode(meta.as_ref(), &unserved)?;
+            let (encode_keys, _) = ContentState::profile_encode(meta.as_ref(), &unserved)?;
             keys.extend(encode_keys);
-            keys.extend(ops::comparison::profile_difference(
-                Arc::clone(&unserved),
-                meta.packages(),
-                &encode_layouts,
-            ));
         }
         if let Some(guard) = lead_guard {
             guard.complete(SharedProfile {
@@ -1262,7 +1249,7 @@ fn profile_instances(
 /// # Errors
 ///
 /// What the runner's config or the owner refuses.
-fn meta_owners(
+pub(crate) fn meta_owners(
     model_runner: &ModelRunner,
     model: &crate::package::PackageModel,
     layout: &Arc<CacheLayout>,
@@ -1318,7 +1305,7 @@ pub(super) fn join_hook(targets: Members, place: usize) -> JoinHook {
 ///
 /// `meet` is how the group's ranks in this process meet before each collective launch outside a
 /// capture (`ops::Group::with_meet`, [`meetings`]); `None` for a group that does not meet.
-pub(super) fn group_over(
+pub(crate) fn group_over(
     host: &HostGroup,
     device: DeviceId,
     collective: &Collective,
@@ -1345,7 +1332,7 @@ pub(super) fn group_over(
 /// Per rank of `model_runners`: a lock-free per-step spin-barrier shared across local ranks of
 /// each text tensor-parallel group (`local.len() > 1`), used right before `cuGraphLaunch` to
 /// eliminate Layer-0 cross-rank launch stagger.
-fn step_barriers(
+pub(crate) fn step_barriers(
     model_runners: &[ModelRunner],
 ) -> Result<Vec<Option<Arc<ops::collective::StepBarrier>>>> {
     let groups: Vec<Option<usize>> = model_runners
@@ -1390,7 +1377,7 @@ fn step_barriers(
 /// # Errors
 ///
 /// As [`meeting_groups`].
-fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<Meet>>>> {
+pub(crate) fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<Meet>>>> {
     let groups = model_runners
         .iter()
         .map(meeting_groups)

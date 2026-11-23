@@ -357,22 +357,6 @@ impl GraphPool {
             })
     }
 
-    /// A region of `bytes` of the scratch pool for the shadow outputs of one runner's paired
-    /// forwards: what [`Graphs::set_shadow`](crate::runner::graphs::Graphs::set_shadow) takes.
-    ///
-    /// # Errors
-    ///
-    /// When the pool was opened without scratch, its addresses are exhausted, or the quota
-    /// refuses the mapping.
-    pub fn shadow(&mut self, bytes: u64) -> Result<Buffer> {
-        let bytes = usize::try_from(bytes.max(ops::allocator::ALIGNMENT)).map_err(|_| {
-            Error::Invalid(format!(
-                "a shadow region of {bytes} bytes is larger than usize::MAX"
-            ))
-        })?;
-        Ok(self.allocator.allocate(PoolKind::Scratch, bytes)?)
-    }
-
     /// The bytes the pools map now: what the rank's process holds through them, which a
     /// measurement of the process leaves out
     /// ([`process_bytes`](super::division::process_bytes)).

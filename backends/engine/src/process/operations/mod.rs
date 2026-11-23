@@ -463,7 +463,6 @@ fn operate(
             let bound = tuning.load().compare_timeout;
             encoded(&prepared(preparations, generation, bound)?)
         }
-        Operation::Uncompared => encoded(&super::generation::uncompared(workers)),
         // A peer runs the operation on its own ranks alone: the scheduler node asks every peer.
         // The scheduler node's step values become this peer's snapshot, which its control
         // thread takes at its next turn (`MainProcess::retune`).

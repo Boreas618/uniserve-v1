@@ -87,18 +87,18 @@ mod update;
 
 pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::input_bound;
-pub(crate) use self::update::{Chosen, RetargetPlan, Retargeted};
 use self::update::{
-    Cuda, Prepared, Read, State, Update, acquire_rehearsal_memory, backend, begin_preparing,
-    bracket, check_prepared_copies, check_steady_for_next, first_uses, host_rows, host_tokens,
-    needs_generation_capture, same_launches, shadowed, split_region,
+    Cuda, Prepared, State, acquire_rehearsal_memory, backend, begin_preparing, bracket,
+    check_prepared_copies, check_steady_for_next, first_uses, needs_generation_capture,
+    same_launches, shadowed, split_region,
 };
 pub use self::update::{Graph, Launches};
+pub(crate) use self::update::{RetargetPlan, Retargeted};
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ops::Generation;
@@ -664,6 +664,30 @@ impl Graphs {
         Ok(table)
     }
 
+    /// Profiles one shadow probe bucket by running `run` (e.g. `StepRunner::shadow_forward`)
+    /// under the meta profile context so every kernel launched by the shadow forward (including
+    /// logits gather/projection) is recorded in `profiles`, `written_layouts`, `peak`, and
+    /// `input_peak`.
+    pub(crate) fn profile_shadow(
+        &self,
+        bucket: &Bucket,
+        run: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.profile.reset();
+        self.profile.record_launches();
+        let forward = {
+            let _guard = self.profile.enter();
+            run()
+        };
+        let (table, _, shadow) = shadowed(self.profile.take_launches());
+        let copies = self.profile.take_input_copies();
+        forward?;
+        let written = self.profile.take_written_layouts();
+        self.keep_profile(bucket, &table, &copies, shadow);
+        self.state.borrow_mut().written_layouts.extend(written);
+        Ok(())
+    }
+
     /// What the profile runs of these graphs found of every bucket ([`Profiles`]), those they
     /// adopted included.
     pub fn profiles(&self) -> Profiles {
@@ -851,24 +875,6 @@ impl Graphs {
         self.state.borrow().written_layouts.clone()
     }
 
-    /// Whether the shadow comparison attached to these graphs holds superseded page-locked buffers
-    /// awaiting quiescent boundary reclamation.
-    pub(crate) fn has_retired(&self) -> bool {
-        self.state
-            .borrow()
-            .shadow
-            .as_ref()
-            .is_some_and(|comparison| ops::comparison::lock(comparison).has_retired())
-    }
-
-    /// Drops superseded page-locked buffers retained by this runner's shadow comparison, returning
-    /// the number of buffers released.
-    pub(crate) fn drain_retired(&self) -> usize {
-        self.state.borrow().shadow.as_ref().map_or(0, |comparison| {
-            ops::comparison::lock(comparison).drain_retired()
-        })
-    }
-
     /// The bytes of device memory a runner of the profiled buckets needs for its region: its
     /// input tensors, and the furthest byte any profiled forward allocated.
     pub fn peak(&self) -> u64 {
@@ -1030,15 +1036,6 @@ impl Graphs {
             bytes,
         ));
         Ok(())
-    }
-
-    /// Prepares, in place of inputs, a paired forward of `bucket` that is not run, for
-    /// `reason`: its runner cannot compute the shadow batch it was given without writing what a
-    /// serving request reads (its rows need more scratch pages than its set holds). The paired
-    /// forward [`Graphs::compare`] then issues for the bucket runs nothing, and
-    /// [`Graphs::uncompared`] names the bucket with the reason.
-    pub(crate) fn unpaired(&self, bucket: &Bucket, reason: String) {
-        self.state.borrow_mut().prepared = Some(Prepared::Unpaired(bucket.clone(), reason));
     }
 
     /// Issues the step [`Graphs::prepare_inputs`] prepared for `bucket`: the batched copy of
@@ -1258,7 +1255,10 @@ impl Graphs {
         if let Some(buf) = &pinned {
             // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
             // synchronizes below and the buffer pointer is cleared.
-            unsafe { cuda.launching.set_input_buffer(buf.as_ptr(), buf.len() as u64) };
+            unsafe {
+                cuda.launching
+                    .set_input_buffer(buf.as_ptr(), buf.len() as u64)
+            };
         }
         cuda.launching.reset();
         let out = {
@@ -1361,7 +1361,7 @@ impl Graphs {
         *state.pending.entry((bucket.clone(), None)).or_default() += 1;
     }
 
-    /// Transfers settled serving counters and shadow comparison state from `from` into `self`.
+    /// Transfers settled serving counters from `from` into `self`.
     fn transfer_runtime_state(&self, from: &Self) {
         if let (Some(cuda), Some(held)) = (&self.device, &from.device) {
             let counters = held.load.borrow_mut().take();
@@ -1370,7 +1370,6 @@ impl Graphs {
         let mut held = from.state.borrow_mut();
         held.settle();
         let mut state = self.state.borrow_mut();
-        state.shadow = held.shadow.take();
         state.uses = std::mem::take(&mut held.uses);
         state.kernels = std::mem::take(&mut held.kernels);
         state.launches = held.launches;
@@ -1702,170 +1701,103 @@ impl Graphs {
 
     /// Runs the step [`Graphs::prepare_inputs`] prepared for `bucket` as a paired forward of
     /// the functions at the paths `changed`: `forward`, the serving shape computing with the
-    /// prepared model, runs eagerly under the generation being prepared, and each call of a
-    /// changed function is computed by both sides over the same inputs, the reference writing the
-    /// Computes a paired forward of `bucket` whose step was prepared for it, comparing every call
-    /// of a function in `changed` by both sides ([`ops::comparison`]).
-    /// Returns the calls compared and the largest difference among them; `None` for a step
-    /// prepared without paired inputs, which is reported uncompared.
-    ///
-    /// # Errors
-    ///
-    /// When no generation is being prepared, no step was prepared for `bucket`, these graphs
-    /// hold no device or shadow region, or the forward fails.
-    pub(crate) fn compare(
+    /// Runs one continuous eager forward of `bucket` in the isolated resident shadow sandbox under
+    /// `kernels`, issuing every kernel back-to-back on the CUDA stream without intermediate host
+    /// syncs (so hardware PDL overlap fires identically to production), then synchronizes once,
+    /// checks the device's sticky CUDA error, and returns the closure's extracted host outputs.
+    pub(crate) fn run_shadow_eager<T>(
         &self,
-        (forward, judge): (&dyn Forward, Arc<dyn ops::Packages>),
+        runner: &dyn Forward,
         bucket: &Bucket,
-        changed: &[String],
-    ) -> Result<Option<(usize, f32)>> {
-        let (slot, copy_bytes) = match self.take_step(bucket)? {
-            Prepared::Inputs(_, slot, _, copy_bytes) => (slot, copy_bytes),
-            Prepared::Unpaired(_, reason) => {
-                self.state.borrow_mut().uncompared.push(format!(
-                    "the changed functions in bucket {bucket}: {reason}"
-                ));
-                return Ok(None);
-            }
-        };
+        kernels: Arc<Generation>,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        run: impl FnOnce(&Stream) -> Result<T>,
+    ) -> Result<T> {
+        self.prepare_inputs(runner, bucket, fill)?;
+        let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
         let cuda = self.cuda()?;
-        let (serving, next, comparison) = {
-            let state = self.state.borrow();
-            let Update::Preparing { next, .. } = &state.update else {
-                return Err(Error::State("no generation is being prepared"));
-            };
-            let comparison = state
-                .shadow
-                .clone()
-                .ok_or(Error::State("the graphs were given no shadow region"))?;
-            (Arc::clone(&state.serving), Arc::clone(next), comparison)
-        };
-        ops::comparison::lock(&comparison).begin(
-            changed.to_vec(),
-            Arc::clone(&serving),
-            judge,
-        );
+        let serving = Arc::clone(&self.state.borrow().serving);
 
         self.with_buffer(|buffer| {
             buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
-        // A paired forward runs a batch the runner served already, so it counts no expert's
-        // tokens again.
         let load = cuda.launching.expert_load();
         cuda.launching.set_expert_load(None);
-        cuda.launching.set_kernels(next);
-        cuda.launching.set_comparison(Some(Arc::clone(&comparison)));
+        cuda.launching.set_kernels(kernels);
         cuda.launching.reset();
-        let outputs = {
+        let result = {
             let _guard = cuda.launching.enter();
-            forward.forward(bucket)
+            run(&cuda.stream)
         };
-        cuda.launching.set_comparison(None);
         cuda.launching.set_kernels(serving);
         cuda.launching.set_expert_load(load);
 
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
         cuda.done.record(&cuda.stream)?;
-        outputs?;
-        let compared = ops::comparison::lock(&comparison).finish()?;
-        Ok(Some(compared))
+        let value = result?;
+        cuda.stream.synchronize()?;
+        if let Some(sticky) =
+            platform::PrimaryContext::retain(cuda.stream.device())?.sticky_error()?
+        {
+            return Err(sticky.into());
+        }
+        Ok(value)
     }
 
-    /// What the step of `bucket` chooses over the prepared inputs when each side of an update
-    /// computes it whole: the reference `reference` with the kernels
-    /// `kernels.0` and the candidate `candidate` with `kernels.1`. While a generation is
-    /// prepared, the reference is a paired forward of the serving model with the serving
-    /// generation's kernels and the candidate one of the prepared model (the serving one when the
-    /// generation changes no model) with the prepared generation's; while one is on trial, the
-    /// reference is a forward of the kept model (the serving one when the generation changed no
-    /// model) with the kept generation's kernels and the candidate one of the serving model with
-    /// the serving generation's. A kernel a deployment's module registers belongs to its model,
-    /// so each side runs its own model's forward. `read` takes a forward's chosen tokens and its
-    /// most likely tokens at each position from its outputs. Returns `(candidate, reference)`,
-    /// or `None` when the step has no paired inputs or the runner chooses no token.
-    ///
-    /// # Errors
-    ///
-    /// When a forward fails, or the device cannot be read.
-    pub(crate) fn agreement(
-        &self,
-        (reference, candidate): (&dyn Forward, &dyn Forward),
-        kernels: (Arc<Generation>, Arc<Generation>),
-        bucket: &Bucket,
-        read: &Read<'_>,
-    ) -> Result<Option<(Chosen, Chosen)>> {
-        let (slot, copy_bytes) = match self.take_step(bucket)? {
-            Prepared::Inputs(_, slot, _, copy_bytes) => (slot, copy_bytes),
-            Prepared::Unpaired(..) => return Ok(None),
-        };
-        let cuda = self.cuda()?;
-        let serving = Arc::clone(&self.state.borrow().serving);
-
-        // The reference first, then the candidate, each over the same inputs issued again: a
-        // paired forward writes nothing the other side reads, so the second reads what the
-        // first read.
-        let mut chosen = Vec::with_capacity(2);
-        for (forward, kernels) in [(reference, kernels.0), (candidate, kernels.1)] {
-            chosen.push(self.run_agreement_side(
-                cuda, slot, copy_bytes, forward, kernels, &serving, bucket, read,
-            )?);
-        }
-        self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
-        cuda.done.record(&cuda.stream)?;
-
-        match (chosen.pop().flatten(), chosen.pop().flatten()) {
-            (Some(candidate), Some(reference)) => Ok(Some((candidate, reference))),
-            _ => Ok(None),
-        }
-    }
-
-    /// Runs one side of a paired agreement forward over `slot` and reads its chosen tokens.
+    /// On-demand per-operator diagnostic comparison executed ONLY inside the isolated resident
+    /// shadow sandbox when end-to-end continuous eager comparison detects numerical divergence.
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal helper splitting agreement side execution"
+        reason = "internal isolated shadow diagnostic comparison"
     )]
-    fn run_agreement_side(
+    pub(crate) fn run_shadow_diagnostic(
         &self,
-        cuda: &Cuda,
-        slot: usize,
-        copy_bytes: u64,
-        forward: &dyn Forward,
-        kernels: Arc<Generation>,
-        serving: &Arc<Generation>,
+        runner: &dyn Forward,
         bucket: &Bucket,
-        read: &Read<'_>,
-    ) -> Result<Option<Chosen>> {
+        serving: Arc<Generation>,
+        candidate: Arc<Generation>,
+        judge: Arc<dyn ops::Packages>,
+        changed: &[String],
+        comparison: Arc<Mutex<ops::Comparison>>,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<(usize, f32)> {
+        self.prepare_inputs(runner, bucket, fill)?;
+        let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
+        let cuda = self.cuda()?;
+        let prev = Arc::clone(&self.state.borrow().serving);
+
+        ops::comparison::lock(&comparison).begin(changed.to_vec(), serving, judge);
+
         self.with_buffer(|buffer| {
             buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
         })?;
         self.lend_values(&cuda.launching, slot)?;
+
         let load = cuda.launching.expert_load();
         cuda.launching.set_expert_load(None);
-        cuda.launching.set_kernels(kernels);
+        cuda.launching.set_kernels(candidate);
+        cuda.launching.set_comparison(Some(Arc::clone(&comparison)));
         cuda.launching.reset();
-        // The side's choices are read on the host under the same context, once the stream
-        // passed the forward: the other side's forward reuses the outputs' memory.
-        let side = {
+        let outputs = {
             let _guard = cuda.launching.enter();
-            forward.forward(bucket).and_then(|outputs| {
-                cuda.stream.synchronize()?;
-                match read(&outputs) {
-                    Some((tokens, candidates)) => Ok(Some(Chosen {
-                        tokens: host_tokens(&tokens)?,
-                        candidates: candidates
-                            .map(|top| host_rows(&top))
-                            .transpose()?
-                            .unwrap_or_default(),
-                    })),
-                    None => Ok(None),
-                }
-            })
+            runner.forward(bucket)
         };
-        cuda.launching.set_kernels(Arc::clone(serving));
+        cuda.launching.set_comparison(None);
+        cuda.launching.set_kernels(prev);
         cuda.launching.set_expert_load(load);
-        side
+
+        self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
+        cuda.done.record(&cuda.stream)?;
+        cuda.stream.synchronize()?;
+        outputs?;
+        if let Some(sticky) =
+            platform::PrimaryContext::retain(cuda.stream.device())?.sticky_error()?
+        {
+            return Err(sticky.into());
+        }
+        Ok(ops::comparison::lock(&comparison).finish()?)
     }
 
     // ---- What the public operations share ----
@@ -1974,12 +1906,8 @@ impl Graphs {
     /// The slot holding the inputs prepared for `bucket`, which the caller now issues, the
     /// generation of the graph they were prepared for, and the leading column bytes to copy.
     fn take_prepared(&self, bucket: &Bucket) -> Result<(usize, Option<u64>, u64)> {
-        match self.take_step(bucket)? {
-            Prepared::Inputs(_, slot, generation, copy_bytes) => Ok((slot, generation, copy_bytes)),
-            Prepared::Unpaired(..) => Err(Error::Invariant(format!(
-                "bucket {bucket}'s step is a paired forward its runner prepared no inputs for"
-            ))),
-        }
+        let Prepared::Inputs(_, slot, generation, copy_bytes) = self.take_step(bucket)?;
+        Ok((slot, generation, copy_bytes))
     }
 
     /// The step prepared for `bucket`, which the caller now issues.

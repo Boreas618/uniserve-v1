@@ -232,14 +232,14 @@ pub trait Runner: Forward {
     /// Whether the runner holds any superseded page-locked buffers awaiting quiescent boundary
     /// reclamation.
     fn has_retired(&self) -> bool {
-        self.graphs().has_retired()
+        false
     }
 
     /// Drops superseded page-locked buffers retained by this runner, returning the number of
     /// buffers released. Call only inside a quiescent batch boundary followed by
     /// `platform::reclaim::flush()`.
     fn drain_retired(&mut self) -> usize {
-        self.graphs().drain_retired()
+        0
     }
 
     /// The runner's member of an expert union, which the runner leaves: its worker takes it when
@@ -518,20 +518,6 @@ pub trait Runner: Forward {
     fn candidates(&self, outputs: &[Tensor]) -> Option<Tensor> {
         let _ = outputs;
         None
-    }
-
-    /// As [`Runner::prepare_inputs`], for a shadow batch of the generation being prepared: the
-    /// inputs of a paired forward ([`Graphs::shadow`]), which must write no state a serving
-    /// request reads, so the runner redirects what the forward writes to scratch memory.
-    ///
-    /// # Errors
-    ///
-    /// The default refuses: a runner that states no scratch memory shadows nothing.
-    fn prepare_shadow_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
-        let _ = (batch, tables);
-        Err(crate::error::Error::Unsupported(
-            "this runner prepares no inputs for a paired forward".to_owned(),
-        ))
     }
 
     /// One step: prepare the inputs from `batch` and `tables`, run the bucket's graph, read the

@@ -1221,25 +1221,6 @@ impl WeightBinding {
         Ok(changed.into_iter().collect())
     }
 
-    /// The operators every peer's ranks have no comparison for in the generation update in
-    /// flight, in rank order: those their preparation added, and those the shadow batches that
-    /// reached them could not compare, so the caller asks once its shadow pass ended. None on an
-    /// epoch of one process.
-    ///
-    /// # Errors
-    ///
-    /// A peer's failure.
-    pub(crate) fn uncompared_by_peers(&self) -> Result<Vec<String>> {
-        let responses = self.ask_peers(None, || DataOperation::Uncompared)?;
-        Ok(collect_replies(responses, |reply| match reply {
-            OperatedReply::Uncompared(operators) => Ok(operators),
-            other => Err(other),
-        })?
-        .into_iter()
-        .flatten()
-        .collect())
-    }
-
     /// What this process's ranks serve, in rank order; a rank whose worker closed serves none.
     pub(super) fn served_here(&self) -> Vec<Served> {
         self.ranks

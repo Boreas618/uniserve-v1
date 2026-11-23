@@ -190,11 +190,6 @@ impl Runner for LoggingRunner {
         Ok(bucket)
     }
 
-    fn prepare_shadow_inputs(&mut self, batch: &Batch, tables: &BlockTables) -> Result<Bucket> {
-        // The runner's forward writes no state, so a paired forward's inputs are a step's.
-        self.prepare_inputs(batch, tables)
-    }
-
     /// A runner with steps in flight launches every batch with rows and returns: the test ends
     /// its device work.
     fn start(
@@ -727,7 +722,6 @@ fn a_generation_is_prepared_switched_to_and_committed_on_every_runner_between_ba
     output_of(&worker.ready(2, None));
     assert_eq!(captures(&log).len(), 6);
     assert_eq!(generations(&worker), [1, 1]);
-    assert!(worker.uncompared().is_empty());
     lock(&log).clear();
 
     // The switch takes effect between the batch submitted before it and the one after it.
@@ -1083,40 +1077,6 @@ fn a_closed_queue_cancels_its_queued_jobs_and_takes_no_other() {
     output_of(&held);
     assert!(entries(&log).is_empty());
     worker.close().unwrap();
-}
-
-/// A shadow batch of a generation the worker does not hold is refused; one of a generation that
-/// changes no function compares nothing and states nothing uncompared.
-#[test]
-fn a_shadow_batch_compares_only_what_its_generation_changes() {
-    let log = Log::default();
-    let (worker, kernels) = worker(&["a"], &log);
-    output_of(&worker.warm_up().unwrap());
-
-    let mut sequence = 0;
-    let mut shadow = |generation: u64| {
-        let mut batch = batch(20, "decode", 3);
-        batch.kernels = generation;
-        sequence += 1;
-        worker.shadow(sequence, batch).unwrap()
-    };
-
-    // A generation the worker does not hold has nothing to be compared with.
-    let refused = failure_of(&shadow(2));
-    assert!(refused.contains("does not hold"), "{refused}");
-
-    // A generation that changes no function runs no paired forward.
-    output_of(
-        &worker
-            .prepare(
-                replacing(&kernels, 2, "elementwise_binary"),
-                Change::Kernels,
-            )
-            .unwrap(),
-    );
-    output_of(&shadow(2));
-    assert!(worker.uncompared().is_empty());
-    output_of(&worker.rollback(2).unwrap());
 }
 
 /// The buffer pool's end of a queue pair of `registers` registers, and the engine's mapping of

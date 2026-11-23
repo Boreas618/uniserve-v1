@@ -2,29 +2,28 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ops::Generation;
 use platform::DeviceId;
 use platform::cupti::blocking::{Calls, Watched};
-use service::lock;
 use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, Waker, add_stamp};
 use super::queue::{Entry, Queue};
 use super::{
-    COUNT_PERIOD, Change, Counters, Error, Fault, Job, MODEL_FORWARD, PassGate, PassGuard,
-    Profiled, Reshape, Result, Sequences, Started, admitted, alone, empty, forwards,
+    COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
+    Result, Sequences, Started, admitted, alone, empty, forwards,
 };
 use crate::batch::{Batch, BatchOutput};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::profiling;
+use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graph, Retargeted};
-use crate::runner::{Forward, Runner};
 
 /// The worker thread's state: the runners and the tables nothing else touches, and what the
 /// thread keeps between two jobs.
@@ -49,12 +48,6 @@ pub(super) struct Thread {
     /// thread examines no further bucket of it.
     cancelled: BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     counters: Arc<Counters>,
-    uncompared: Arc<Mutex<Vec<String>>>,
-    comparison_diffs: Arc<Mutex<Vec<f64>>>,
-    paired: Arc<AtomicU64>,
-    /// The functions the generation being prepared changes ([`Reshape`]): what its paired
-    /// forwards compare, when it changes the model.
-    compared: Vec<String>,
     /// The context's sticky error, once one was seen: every launch after it fails, so the
     /// worker issues nothing more and fails each job with this error.
     sticky: Option<platform::Error>,
@@ -98,9 +91,6 @@ impl Thread {
         capturer: Capturer,
         readiness: Arc<Readiness>,
         counters: Arc<Counters>,
-        uncompared: Arc<Mutex<Vec<String>>>,
-        comparison_diffs: Arc<Mutex<Vec<f64>>>,
-        paired: Arc<AtomicU64>,
         fault: Arc<Fault>,
         tables: BlockTables,
         sequences: Arc<Sequences>,
@@ -116,10 +106,6 @@ impl Thread {
             readiness,
             cancelled: BTreeMap::new(),
             counters,
-            uncompared,
-            comparison_diffs,
-            paired,
-            compared: Vec::new(),
             sticky: None,
             fault,
             blocking: Calls::default(),
@@ -355,7 +341,6 @@ impl Thread {
             Job::Execute { sequence, .. } => (*sequence, true),
             Job::Resume { sequence, .. } => (Some(*sequence), false),
             Job::Pass { sequence, .. } => (Some(*sequence), true),
-            Job::Shadow { sequence, .. } => (Some(*sequence), true),
             _ => (None, false),
         };
         if let Some(sequence) = sequence
@@ -441,13 +426,6 @@ impl Thread {
                 if let Some(gate) = wait {
                     self.pending_passes.push(gate);
                 }
-                Ok(done)
-            }
-            Job::Shadow { batch, .. } => {
-                for gate in self.pending_passes.drain(..) {
-                    gate.wait();
-                }
-                self.shadow(&batch)?;
                 Ok(done)
             }
             Job::Map {
@@ -931,135 +909,6 @@ impl Thread {
         self.runners.iter_mut().position(maps)
     }
 
-    /// The paired forward of the shadow batch `batch`: while a generation is prepared, every
-    /// call of a function it changed computed by both sides on the same inputs
-    /// (`Graphs::compare`), and the step computed whole by each side when a probe judges
-    /// `Model::forward`; while one is on trial, the step computed whole by the kept side and the
-    /// serving one for that probe (`Graphs::agreement`). The paired forwards are counted
-    /// ([`Worker::paired`]).
-    fn shadow(&mut self, batch: &Batch) -> Result<()> {
-        let index = self.runner_of(&batch.function)?;
-        if !self.kernels.contains_key(&batch.kernels) {
-            return Err(Error::Invariant(format!(
-                "shadow batch {} names generation {}, which this worker does not hold",
-                batch.id.0, batch.kernels
-            )));
-        }
-        self.write_tables()?;
-
-        // A shadow batch of the generation that serves is a trial's, judged against the
-        // generation kept before it; any other is of the generation being prepared.
-        let serving = self.serving()?;
-        let trial = serving.number() == batch.kernels;
-        let kernels = match trial {
-            true => self
-                .kernels
-                .range(..batch.kernels)
-                .next_back()
-                .map(|(_, kept)| (Arc::clone(kept), Arc::clone(&serving))),
-            false => self
-                .kernels
-                .get(&batch.kernels)
-                .map(|next| (Arc::clone(&serving), Arc::clone(next))),
-        };
-        let Some(kernels) = kernels else {
-            return Ok(());
-        };
-        let runner = &mut self.runners[index];
-
-        // The inputs are prepared again for the paired forward, which issues them; a paired
-        // forward writes nothing a serving request reads, which the runner's shadow inputs
-        // state.
-        let bucket = runner.prepare_shadow_inputs(batch, &self.tables)?;
-
-        // A probe of `Model::forward` judges the update by the tokens each side chooses over
-        // the batch's inputs, the step computed whole by each: while the generation prepares,
-        // the reference with the serving model and the candidate with the prepared one (the
-        // serving one when the generation changes no model); on trial, the reference with the
-        // kept model (the serving one when it changed none) and the candidate with the serving.
-        //
-        // It judges the steps of running requests. A batch the engine formed of its own, whose
-        // rows name no request slot (`runner::step::synthetic`), has no live state to copy in
-        // before each forward: its step advances the state its history left in the scratch set
-        // in place, so it is computed by the one paired forward that compares its calls, which
-        // reads that state as the history left it.
-        if crate::probes::attached(MODEL_FORWARD) {
-            let graphs = runner.graphs();
-            let serving = runner.reference(graphs.beside()?)?;
-            let sides = match trial {
-                true => runner.kept(graphs.beside()?)?.map(Some),
-                false => runner.compared(graphs.beside()?)?.map(Some),
-            };
-            if let Some(serving) = serving {
-                let other = sides.flatten();
-                let (reference, candidate): (&dyn Forward, &dyn Forward) = match (trial, &other) {
-                    (true, Some(kept)) => (&**kept, &*serving),
-                    (false, Some(prepared)) => (&*serving, &**prepared),
-                    (_, None) => (&*serving, &*serving),
-                };
-                let read = |outputs: &[tensor::Tensor]| {
-                    runner
-                        .chosen(outputs)
-                        .map(|tokens| (tokens, runner.candidates(outputs)))
-                };
-                let start = crate::probes::now();
-                let paired = graphs.agreement((reference, candidate), kernels, &bucket, &read)?;
-                if let Some((candidate, reference)) = paired {
-                    self.paired.fetch_add(1, Ordering::Relaxed);
-                    close_pair(batch, start, candidate, reference);
-                }
-            }
-            // The comparison of the changed functions takes inputs of its own.
-            if !trial && !self.compared.is_empty() {
-                self.runners[index].prepare_shadow_inputs(batch, &self.tables)?;
-            }
-        }
-
-        // A trial compares no function, and a generation that changes none has nothing to.
-        if trial || self.compared.is_empty() {
-            return Ok(());
-        }
-
-        // A generation of another model compares the functions it changes through its prepared
-        // model; one that keeps the serving model (such as a kernel-source-only update) compares
-        // them through the serving model itself, launching each changed call under the prepared
-        // generation and then again under the kept generation (`ops::comparison::keep`).
-        let runner = &self.runners[index];
-        let graphs = runner.graphs();
-        let forward = match runner.compared(graphs.beside()?)? {
-            Some(forward) => forward,
-            None => match runner.reference(graphs.beside()?)? {
-                Some(forward) => forward,
-                None => return Ok(()),
-            },
-        };
-        // Each call was logged as it was compared; the forward's summary is its count and its
-        // largest difference.
-        // Each pair is measured by the serving side's `difference` kernel.
-        let judge = runner.packages().ok_or_else(|| {
-            Error::Invariant("a runner of a compared forward computes with no packages".to_owned())
-        })?;
-        let compared = graphs.compare((&*forward, judge), &bucket, &self.compared)?;
-        if let Some((calls, largest)) = compared {
-            self.paired.fetch_add(1, Ordering::Relaxed);
-            if calls > 0 {
-                lock(&self.comparison_diffs).push(f64::from(largest));
-            }
-        }
-        let (calls, largest) = compared.unwrap_or_default();
-        tracing::info!(
-            device = ?self.device,
-            runner = index,
-            calls,
-            largest,
-            %bucket,
-            generation = batch.kernels,
-            "a paired forward compared the changed functions with the ones they replace"
-        );
-        self.publish_uncompared();
-        Ok(())
-    }
-
     /// Warms up: hands every bucket a runner states and has no graph of to the capture thread,
     /// under the serving generation, the runners in their order and each runner's buckets in
     /// its own, largest first. Each is installed as the capture thread hands it back
@@ -1190,12 +1039,8 @@ impl Thread {
         }
         self.queue.set_functions(functions);
 
-        // The update's evidence starts empty.
-        self.compared = compared;
-        self.paired.store(0, Ordering::Relaxed);
-        lock(&self.comparison_diffs).clear();
+        let _ = compared;
         self.kernels.insert(number, Arc::clone(next));
-        self.publish_uncompared();
 
         // The buckets no serving graph serves come first, every runner's, the most replayed
         // after them in each runner's order: they switch before the generation serves whole.
@@ -1261,25 +1106,23 @@ impl Thread {
         let mut retargets = Vec::new();
         let mut copies = Vec::with_capacity(self.runners.len());
         for (index, (mut held, captured, copied)) in planned.into_iter().enumerate() {
-            let begun = (|| -> Result<(
-                Vec<Bucket>,
-                Vec<(Key, crate::runner::graphs::RetargetPlan)>,
-            )> {
-                let graphs = self.runners[index].graphs();
-                let all: Vec<Bucket> = copied.iter().chain(captured.iter()).cloned().collect();
-                let order = graphs.prepare(all, Arc::clone(next))?;
-                let mut runner_retargets = Vec::with_capacity(copied.len());
-                let mut runner_captured = Vec::with_capacity(captured.len());
-                for bucket in order {
-                    if copied.contains(&bucket) {
-                        let plan = graphs.plan_retarget(number, &bucket, &sources.replaced)?;
-                        runner_retargets.push(((index, bucket), plan));
-                    } else {
-                        runner_captured.push(bucket);
+            let begun =
+                (|| -> Result<(Vec<Bucket>, Vec<(Key, crate::runner::graphs::RetargetPlan)>)> {
+                    let graphs = self.runners[index].graphs();
+                    let all: Vec<Bucket> = copied.iter().chain(captured.iter()).cloned().collect();
+                    let order = graphs.prepare(all, Arc::clone(next))?;
+                    let mut runner_retargets = Vec::with_capacity(copied.len());
+                    let mut runner_captured = Vec::with_capacity(captured.len());
+                    for bucket in order {
+                        if copied.contains(&bucket) {
+                            let plan = graphs.plan_retarget(number, &bucket, &sources.replaced)?;
+                            runner_retargets.push(((index, bucket), plan));
+                        } else {
+                            runner_captured.push(bucket);
+                        }
                     }
-                }
-                Ok((runner_captured, runner_retargets))
-            })();
+                    Ok((runner_captured, runner_retargets))
+                })();
             let (order, runner_retargets) = match begun {
                 Ok(built) => built,
                 Err(error) => {
@@ -1303,11 +1146,7 @@ impl Thread {
             }));
         }
 
-        self.compared = sources.compared.clone();
-        self.paired.store(0, Ordering::Relaxed);
-        lock(&self.comparison_diffs).clear();
         self.kernels.insert(number, Arc::clone(next));
-        self.publish_uncompared();
 
         tracing::info!(
             device = ?self.device,
@@ -1683,7 +1522,6 @@ impl Thread {
             .any(|runner| runner.graphs().generation() == number);
         if !serves {
             self.kernels.remove(&number);
-            self.publish_uncompared();
             self.readiness.forget(number);
         }
         self.queue.set_functions(self.served_functions());
@@ -1705,16 +1543,6 @@ impl Thread {
         self.kernels.get(&number).cloned().ok_or(Error::State(
             "the worker holds no generation of what its runners serve",
         ))
-    }
-
-    /// States what the update in flight has no comparison for, for [`Worker::uncompared`].
-    fn publish_uncompared(&self) {
-        let mut uncompared = Vec::new();
-        for runner in &self.runners {
-            uncompared.extend(runner.graphs().uncompared());
-        }
-
-        *lock(&self.uncompared) = uncompared;
     }
 
     /// Waits for the device to pass everything the runners issued: the last forward of every
@@ -1765,26 +1593,4 @@ impl Thread {
                 ))
             })
     }
-}
-
-/// Closes the span of `Model::forward` over `batch`, a shadow batch an update pairs, which the
-/// step began computing at `start`: what the candidate chose, with a reference span of the same
-/// call computed by the other side — the code that serves while the update
-/// prepares, the kept code while it is on trial.
-fn close_pair(
-    batch: &Batch,
-    start: u64,
-    candidate: crate::runner::graphs::Chosen,
-    reference: crate::runner::graphs::Chosen,
-) {
-    let end = crate::probes::now();
-    let function = || uniserve::probe::Function::new(MODEL_FORWARD, false);
-    let mut served = registry::Closed::new(function(), start, end, batch.id.0);
-    served.tokens = reference.tokens;
-    served.candidates = reference.candidates;
-    let mut closed = registry::Closed::new(function(), start, end, batch.id.0);
-    closed.tokens = candidate.tokens;
-    closed.candidates = candidate.candidates;
-    closed.reference = Some(Box::new(served));
-    crate::probes::close(closed);
 }

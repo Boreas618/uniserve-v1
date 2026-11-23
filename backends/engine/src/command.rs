@@ -20,13 +20,19 @@ use service::{exit_reason, logging};
 pub struct Args {
     /// The descriptor of the launch the daemon passed (`proto::LAUNCH_OPTION`): a sealed file
     /// that holds this process's `proto::config::EngineArgs`.
-    #[arg(long, value_name = "FD")]
-    pub launch: i32,
+    #[arg(long, value_name = "FD", required_unless_present = "shadow_worker")]
+    pub launch: Option<i32>,
     /// The descriptor of the lifeline the supervising daemon passed (`proto::LIFELINE_OPTION`):
     /// the read end of a pipe whose write end the daemon holds. The process ends once the pipe
     /// does.
     #[arg(long, value_name = "FD")]
     pub lifeline: Option<i32>,
+    /// Internal: descriptor of the sealed `ShadowSpec` for a resident shadow sandbox worker.
+    #[arg(long, value_name = "FD", hide = true)]
+    pub shadow_worker: Option<i32>,
+    /// Internal: inherited Unix socket descriptor for parent <-> resident shadow worker IPC.
+    #[arg(long, value_name = "FD", hide = true)]
+    pub shadow_ipc: Option<i32>,
 }
 
 /// Serves the engine process `args` describes, logging at `levels`, until its daemon commands it
@@ -53,7 +59,18 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
 /// epoch until its daemon commands it down.
 fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     let lifeline = args.lifeline.map(take_lifeline);
-    let launch = read_launch(args.launch)?;
+    if let (Some(spec_fd), Some(ipc_fd)) = (args.shadow_worker, args.shadow_ipc) {
+        follow_lifeline(lifeline);
+        service::raise_descriptor_limit().context("raising the descriptor limit")?;
+        logging::init("Shadow", levels, logging::Output::Stderr);
+        exit_reason::report_panics();
+        return crate::process::run_shadow_worker(spec_fd, ipc_fd);
+    }
+
+    let launch_fd = args
+        .launch
+        .ok_or_else(|| anyhow::anyhow!("missing --launch descriptor"))?;
+    let launch = read_launch(launch_fd)?;
 
     follow_lifeline(lifeline);
     // A rank receives and creates a descriptor per part of its KV region's segments.

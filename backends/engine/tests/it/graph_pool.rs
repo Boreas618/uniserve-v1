@@ -112,13 +112,7 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     let graph = (first.bytes() + second.bytes()) as u64;
     assert_eq!(pool.mapped(), graph);
     assert_eq!(reserved(&client, device), graph);
-
-    // The shadow region of a runner comes from the scratch pool and joins the reservation.
-    let shadow = pool.shadow(MIB).unwrap().len() as u64;
-    assert!(shadow >= MIB);
     assert_eq!(reported(&pool, "graph"), graph);
-    assert_eq!(reported(&pool, "scratch"), shadow);
-    assert_eq!(reserved(&client, device), graph + shadow);
 
     // A resident owner's buffers come from the resident pool through the pool's allocator and
     // join the reservation too.
@@ -126,7 +120,7 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
     let resident = DeviceRange::from(&live).bytes() as u64;
     assert!(resident >= MIB);
     assert_eq!(reported(&pool, "resident"), resident);
-    assert_eq!(reserved(&client, device), graph + shadow + resident);
+    assert_eq!(reserved(&client, device), graph + resident);
 
     let total = device.memory_info().unwrap().total;
     assert_eq!(pool.usage().budget, quota_limit(total, 0.5));

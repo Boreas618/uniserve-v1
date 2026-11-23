@@ -182,35 +182,24 @@ impl Route {
     /// [`Error::Invalid`] when nothing here serves the batch's group and phase, or a rank it
     /// names; what a queue or a peer link refuses.
     pub fn submit(&self, batch: Batch) -> Result<Submission> {
-        self.numbered(Arc::new(batch), false)
+        self.numbered(Arc::new(batch))
     }
 
     /// Hands a shared `Arc<Batch>` to every rank of its group without cloning the batch on the
     /// scheduler hot path (`WorkerExecutor::submit`).
     pub(crate) fn submit_shared(&self, batch: Arc<Batch>) -> Result<Submission> {
-        self.numbered(batch, false)
+        self.numbered(batch)
     }
 
-    /// Hands the shadow batch `batch` to every rank of its group under the group's next number,
-    /// as [`Route::submit`] hands a batch.
-    ///
-    /// # Errors
-    ///
-    /// As [`Route::submit`].
-    pub(crate) fn shadow(&self, batch: Batch) -> Result<Submission> {
-        self.numbered(Arc::new(batch), true)
-    }
-
-    /// Numbers `batch` for its group and hands it to the group's ranks, as a shadow batch when
-    /// `shadow` is set.
-    fn numbered(&self, batch: Arc<Batch>, shadow: bool) -> Result<Submission> {
+    /// Numbers `batch` for its group and hands it to the group's ranks.
+    fn numbered(&self, batch: Arc<Batch>) -> Result<Submission> {
         let group = self.group(batch.group)?;
         let mut next = lock(&group.next);
 
         // A batch refused before any rank took it takes no number.
-        group.check(&batch, false, shadow)?;
+        group.check(&batch, false)?;
         *next += 1;
-        group.hand(*next, batch, false, shadow)
+        group.hand(*next, batch, false)
     }
 
     /// Hands `batch`, which the scheduler node numbered `sequence`, to this process's ranks of
@@ -222,16 +211,10 @@ impl Route {
     /// its ranks serve (a text encoding on a group whose text encoder lies on another host, a
     /// video encode round whose units no rank here decoded). Host work the scheduler node
     /// passed this process to run once is refused when nothing here serves it.
-    pub(super) fn run(
-        &self,
-        sequence: u64,
-        batch: Batch,
-        pass: bool,
-        shadow: bool,
-    ) -> Result<Submission> {
+    pub(super) fn run(&self, sequence: u64, batch: Batch, pass: bool) -> Result<Submission> {
         let group = self.group(batch.group)?;
         let once = group
-            .host_work(&batch, pass, shadow)?
+            .host_work(&batch, pass)?
             .is_some_and(|(dealt, _)| !dealt);
         let serving = group
             .workers
@@ -240,9 +223,9 @@ impl Route {
         let pass = pass || (!serving && !once);
         let mut next = lock(&group.next);
 
-        group.check(&batch, pass, shadow)?;
+        group.check(&batch, pass)?;
         *next = (*next).max(sequence);
-        group.hand(sequence, Arc::new(batch), pass, shadow)
+        group.hand(sequence, Arc::new(batch), pass)
     }
 
     /// Maps `completion`, the buffer pool's response to `request` numbered `id`, into the device
@@ -453,14 +436,9 @@ impl Group {
     /// (module documentation): `None` for any other job; otherwise whether every process runs
     /// it ([`crate::batch::StepMode::dealt`]) and the rank of this node that runs it, the first
     /// of this node's workers of the group that serves its phase, `None` when none here does.
-    fn host_work(
-        &self,
-        batch: &Batch,
-        pass: bool,
-        shadow: bool,
-    ) -> Result<Option<(bool, Option<u32>)>> {
+    fn host_work(&self, batch: &Batch, pass: bool) -> Result<Option<(bool, Option<u32>)>> {
         let mode = batch.shape.mode;
-        if pass || shadow || !mode.host || batch.media.is_empty() || alone(batch)?.is_some() {
+        if pass || !mode.host || batch.media.is_empty() || alone(batch)?.is_some() {
             return Ok(None);
         }
 
@@ -479,7 +457,7 @@ impl Group {
 
     /// Whether the group's ranks can take `batch`: a rank it names is one of this node's
     /// workers and serves its function, and a batch that is not passed has a rank to run it.
-    fn check(&self, batch: &Batch, pass: bool, shadow: bool) -> Result<()> {
+    fn check(&self, batch: &Batch, pass: bool) -> Result<()> {
         if pass {
             return Ok(());
         }
@@ -489,8 +467,8 @@ impl Group {
                 .any(|worker| worker.serves(&batch.function))
         };
 
-        match (alone(batch)?, shadow) {
-            (Some(rank), false) => {
+        match alone(batch)? {
+            Some(rank) => {
                 let named = self.workers.get(rank as usize);
                 if named.is_some_and(|worker| worker.serves(&batch.function)) {
                     return Ok(());
@@ -503,8 +481,8 @@ impl Group {
                     batch.function
                 )))
             }
-            _ if serving() || !self.remotes.is_empty() => Ok(()),
-            _ => Err(route_refusal(self, &batch.function)),
+            None if serving() || !self.remotes.is_empty() => Ok(()),
+            None => Err(route_refusal(self, &batch.function)),
         }
     }
 
@@ -512,15 +490,9 @@ impl Group {
     /// the ranks that run it run it, and the others pass its number. The peers take it first: it
     /// travels while this node's workers prepare their inputs, and the ranks' collectives meet
     /// in the batch's forward.
-    fn hand(
-        &self,
-        sequence: u64,
-        batch: Arc<Batch>,
-        pass: bool,
-        shadow: bool,
-    ) -> Result<Submission> {
-        let named = if pass || shadow { None } else { alone(&batch)? };
-        let host = self.host_work(&batch, pass, shadow)?;
+    fn hand(&self, sequence: u64, batch: Arc<Batch>, pass: bool) -> Result<Submission> {
+        let named = if pass { None } else { alone(&batch)? };
+        let host = self.host_work(&batch, pass)?;
 
         // Which peer links run the batch: none for a batch one rank here runs alone; for host
         // work, every link when each process runs its own part, otherwise the first link and
@@ -546,11 +518,7 @@ impl Group {
 
         for (index, link) in self.remotes.iter().enumerate() {
             let link_pass = !link_runs(index);
-            let frame = if shadow {
-                MainProcessRequest::shadow(sequence, (*batch).clone())
-            } else {
-                MainProcessRequest::submit(sequence, link_pass, (*batch).clone())
-            };
+            let frame = MainProcessRequest::submit(sequence, link_pass, (*batch).clone());
             let reporting = (&self.sequences, self.workers.len() + index);
             let part = link.send(frame, Some(reporting))?;
 
@@ -584,10 +552,10 @@ impl Group {
             .collect();
         let running_count = worker_runs.iter().filter(|&&runs| runs).count();
         let passing_count = worker_runs.len() - running_count;
-        // When a non-shadow batch runs on only a subset of this node's local ranks (e.g.,
-        // `encode_image` on rank 0 of a TP group), attach a `PassGate` so passing local ranks
-        // wait for the running rank(s) before launching the next collective step.
-        let (pass_gate, mut pass_guards) = if !shadow && running_count > 0 && passing_count > 0 {
+        // When a batch runs on only a subset of this node's local ranks (e.g., `encode_image` on
+        // rank 0 of a TP group), attach a `PassGate` so passing local ranks wait for the running
+        // rank(s) before launching the next collective step.
+        let (pass_gate, mut pass_guards) = if running_count > 0 && passing_count > 0 {
             let (gate, guards) = PassGate::new(running_count);
             (Some(gate), guards)
         } else {
@@ -595,13 +563,11 @@ impl Group {
         };
 
         for (worker, runs) in self.workers.iter().zip(worker_runs) {
-            match (runs, shadow) {
-                (true, true) => running.push(worker.shadow(sequence, Arc::clone(&own))?),
-                (true, false) => {
-                    let guard = pass_guards.pop();
-                    running.push(worker.submit_guarded(sequence, Arc::clone(&own), guard)?);
-                }
-                (false, _) => passing.push(worker.pass_guarded(sequence, pass_gate.clone())?),
+            if runs {
+                let guard = pass_guards.pop();
+                running.push(worker.submit_guarded(sequence, Arc::clone(&own), guard)?);
+            } else {
+                passing.push(worker.pass_guarded(sequence, pass_gate.clone())?);
             }
         }
 

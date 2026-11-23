@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
@@ -84,12 +84,6 @@ pub(super) struct State {
     /// The step id for aligning local TP ranks in [`Graphs::replay`]; kept independent of
     /// `step` so [`Graphs::bracket_step`] can consume `step` without suppressing replay alignment.
     pub(super) align_step: Option<u64>,
-    /// What paired forwards are compared with, once the device's scratch pool gave its region
-    /// ([`Graphs::set_shadow`]).
-    pub(super) shadow: Option<Arc<Mutex<ops::Comparison>>>,
-    /// The pairs the paired forwards of the generation being prepared could not compare, each
-    /// with the reason.
-    pub(super) uncompared: Vec<String>,
     /// The kernels the serving forwards launched since the graphs were made: a replay's
     /// captured kernel nodes, an eager forward's launches ([`Graphs::launches`]).
     pub(super) launches: u64,
@@ -107,21 +101,18 @@ pub(super) struct State {
     pub(super) kernels: BTreeMap<KernelLaunch, u64>,
 }
 
-/// The step prepared for a bucket ([`Graphs::prepare_inputs`], [`Graphs::unpaired`]).
+/// The step prepared for a bucket ([`Graphs::prepare_inputs`]).
 pub(super) enum Prepared {
     /// The bucket's inputs, in this slot of the input buffer, for the graph of the generation
     /// of this number (`None` for an eager forward), with the leading column bytes to copy.
     Inputs(Bucket, usize, Option<u64>, u64),
-    /// A paired forward of the bucket that its runner prepared no inputs for, with the reason:
-    /// it runs nothing, and the operator it was to compare is reported uncompared.
-    Unpaired(Bucket, String),
 }
 
 impl Prepared {
     /// The bucket the step is of.
     pub(super) const fn bucket(&self) -> &Bucket {
         match self {
-            Self::Inputs(bucket, _, _, _) | Self::Unpaired(bucket, _) => bucket,
+            Self::Inputs(bucket, _, _, _) => bucket,
         }
     }
 }
@@ -580,7 +571,6 @@ impl Graphs {
         let mut state = self.state.borrow_mut();
         check_steady_for_next(&state, &next)?;
 
-        state.uncompared.clear();
         state.update = Update::Preparing {
             next,
             examined: BTreeSet::new(),
@@ -704,25 +694,6 @@ impl Graphs {
             pending,
         };
         Ok(())
-    }
-
-    /// Gives these graphs the region the shadow outputs of compared calls are written in:
-    /// device memory of the scratch pool, which no serving forward reads.
-    ///
-    /// # Errors
-    ///
-    /// For graphs that hold no device.
-    pub fn set_shadow(&self, region: platform::Buffer) -> Result<()> {
-        self.cuda()?;
-
-        self.state.borrow_mut().shadow = Some(Arc::new(Mutex::new(ops::Comparison::new(region))));
-        Ok(())
-    }
-
-    /// The pairs the paired forwards of the generation being prepared could not compare, each
-    /// with the reason: what the update has no evidence for.
-    pub fn uncompared(&self) -> Vec<String> {
-        self.state.borrow().uncompared.clone()
     }
 
     /// Commits the trial of generation `number`: every bucket the generation still held switches
@@ -938,47 +909,6 @@ impl Graphs {
     }
 }
 
-/// `tokens`, a step's chosen tokens on the device, on the host as `u32`s.
-///
-/// # Errors
-///
-/// A tensor of no integer element type, or a device that cannot be read.
-/// What reads a forward's chosen tokens, and its most likely tokens at each position when the
-/// runner states them, from the forward's outputs ([`Graphs::agreement`]).
-pub(crate) type Read<'a> = dyn Fn(&[Tensor]) -> Option<(Tensor, Option<Tensor>)> + 'a;
-
-/// What one side of a paired forward chose ([`Graphs::agreement`]): the token at each position,
-/// and the most likely tokens at each, most likely first (empty when the runner states none).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Chosen {
-    pub(crate) tokens: Vec<u32>,
-    pub(crate) candidates: Vec<Vec<u32>>,
-}
-
-/// The rows of `rows`, a `[positions, k]` tensor of token ids, on the host.
-pub(super) fn host_rows(rows: &Tensor) -> Result<Vec<Vec<u32>>> {
-    let read = match rows.dtype() {
-        tensor::DType::U32 => rows.to_vec2::<u32>(),
-        _ => rows
-            .to_dtype(tensor::DType::U32)
-            .and_then(|rows| rows.to_vec2::<u32>()),
-    };
-    read.map_err(|error| Error::Invalid(format!("reading the most likely tokens: {error}")))
-}
-
-pub(super) fn host_tokens(tokens: &Tensor) -> Result<Vec<u32>> {
-    let read = match tokens.dtype() {
-        tensor::DType::U32 => tokens.to_vec1::<u32>(),
-        tensor::DType::I64 => tokens
-            .to_vec1::<i64>()
-            .map(|tokens| tokens.into_iter().map(|token| token as u32).collect()),
-        _ => tokens
-            .to_dtype(tensor::DType::U32)
-            .and_then(|tokens| tokens.to_vec1::<u32>()),
-    };
-    read.map_err(|error| Error::Invalid(format!("reading the chosen tokens: {error}")))
-}
-
 /// Whether two launch tables hold the same launches: the same operators with the same keys in
 /// the same order, breaks included. Module paths are not compared: they name where a launch
 /// was issued, not what it launches.
@@ -1108,7 +1038,6 @@ pub(super) fn check_prepared_copies(
 /// pending until installed.
 pub(super) fn begin_preparing(state: &mut State, next: Arc<Generation>, buckets: &[Bucket]) {
     let examined: BTreeSet<Bucket> = buckets.iter().cloned().collect();
-    state.uncompared.clear();
     state.update = Update::Preparing {
         next,
         pending: examined.clone(),
@@ -1237,8 +1166,6 @@ impl State {
             prepared: None,
             step: None,
             align_step: None,
-            shadow: None,
-            uncompared: Vec::new(),
             launches: 0,
             replays: 0,
             eager: 0,

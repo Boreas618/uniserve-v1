@@ -26,11 +26,10 @@
 //! whose other ends play the daemon.
 
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use ::engine::executor::{Executor, Shadow};
+use ::engine::executor::Executor;
 use ::engine::scheduler::Message;
 use ::engine::{Engine, Start};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -39,7 +38,7 @@ use proto::config::EngineArgs;
 use service::Connection;
 use storage::QueuePair;
 use storage::protocol::Segment;
-use storage::runtime::{Open, Opened, Region, Medium};
+use storage::runtime::{Medium, Open, Opened, Region};
 
 use crate::{FakeExecutor, InProcessPool};
 
@@ -197,8 +196,7 @@ fn start(launch: &EngineArgs, fixture: Fixture) -> Result<Engine> {
             relay(receiver, inbox.clone())?;
             inboxes.push(inbox);
 
-            let shadow = Arc::new(Mutex::new(Shadow::default()));
-            Ok((Box::new(fake) as Box<dyn Executor>, shadow))
+            Ok(Box::new(fake) as Box<dyn Executor>)
         },
         session,
     )?;

@@ -74,9 +74,6 @@ impl StepRunner {
 
         let mut runner = Self::new(model, config, graphs, stream, groups, views)?;
         runner.state_table = cache.state_table()?;
-        if cache.scratch_capacity() > 0 && runner.config.scratch_pages > 0 {
-            runner.lend_scratch(cache)?;
-        }
         Ok(runner)
     }
 
@@ -95,30 +92,6 @@ impl StepRunner {
         };
         runner.page_work = Some(page_work(Arc::clone(cache), stream));
         Ok(runner)
-    }
-
-    /// Lends the runner the scratch page set `cache` opened, for its paired forwards: each
-    /// attention group's planes over the scratch pages, the set's page table, whose row `i`
-    /// names the set's pages from page `i` on, and for a model that keeps a recurrent state the
-    /// views of its fields over the set.
-    ///
-    /// # Errors
-    ///
-    /// A cache whose scratch pages are not open, or what [`StepRunner::set_scratch`]
-    /// refuses: a set of other pages than the config's.
-    pub(crate) fn lend_scratch(&mut self, cache: &KvCacheMemory) -> Result<()> {
-        let table = cache.scratch_table()?;
-
-        let mut groups = Vec::new();
-        for group in attention_groups(cache) {
-            groups.push(cache.lend_scratch(group, table.clone())?);
-        }
-        let fields = state_layers(&self.model.contexts());
-        let state = match fields.is_empty() {
-            true => None,
-            false => Some(cache.scratch_state_views(&fields)?),
-        };
-        self.set_scratch(groups, state)
     }
 }
 
@@ -197,31 +170,6 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                 }
             }
             PageWork::Holds(region, held) => held.set(cache.holds(region)),
-            PageWork::BeforeShadow(batch, first) => {
-                let Some(stream) = &stream else {
-                    return Ok(());
-                };
-
-                // A row's history is the keys before its own tokens, which the forward writes
-                // itself; a row on no slot copies nothing.
-                let rows = &batch.columns.rows;
-                let slots: Vec<u32> = batch
-                    .columns
-                    .slots
-                    .iter()
-                    .map(|slot| u32::try_from(*slot).unwrap_or(NO_SLOT))
-                    .collect();
-                let lengths: Vec<u32> = rows
-                    .seq_lens
-                    .iter()
-                    .zip(rows.query_offsets.windows(2))
-                    .map(|(keys, span)| (keys - (span[1] - span[0])).max(0) as u32)
-                    .collect();
-
-                for group in attention_groups(&cache) {
-                    cache.copy_history(group, &slots, &lengths, first, stream)?;
-                }
-            }
         }
         Ok(())
     })
