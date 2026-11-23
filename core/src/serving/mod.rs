@@ -46,6 +46,12 @@
 //!   reaches that prefix. The positions past it are computed again: the request's steps stage its
 //!   whole record from the host (its [`RequestView::prompt`] is the record's length from then
 //!   on), and a step that ends before the record does commits no token.
+//! - **A change of group** ([`Input::MoveGroup`]): a running or preempted request with no step
+//!   in flight, no reservation and no row on the device moves to another group, keeping every
+//!   position it holds: the pool copies its private cells and the shared blocks it holds that the
+//!   group does not know there ([`Migrate`]), and states the identities of the copies
+//!   ([`Migrate::migrated`]). Its next steps run on that group: a prompt computed by a prefill
+//!   group is decoded by a decode group of the same engine.
 //! - **The end of a request**: a stop fact met, the record reaching the length limit, a
 //!   cancellation ([`Input::Cancelled`]), or a failed row ends it in all three machines. The
 //!   positions it held are released once no launched step of it still runs on the device, and
@@ -229,6 +235,14 @@ pub struct Learned {
     blocks: Vec<(usize, BlockKey)>,
 }
 
+/// The pool's identities of the shared blocks a [`Migrate`] copied. Only [`Migrate::migrated`]
+/// constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Migrated {
+    group: GroupId,
+    blocks: Vec<(usize, Key)>,
+}
+
 /// Everything that reaches [`Serving`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
@@ -240,6 +254,10 @@ pub enum Input {
     Preempt { request: RequestId },
     /// A preempted request is admitted again at the deepest cached prefix of its record.
     Resume { request: RequestId },
+    /// A request with no step in flight, no reservation and no row on the device moves to
+    /// `group`: its later steps run there.
+    MoveGroup { request: RequestId, group: GroupId },
+    Migrated(Migrated),
     /// The time.
     Tick { now: u64 },
     /// The buffer pool would reclaim unheld shared block `block`: it is granted ([`Reclaim`])
@@ -306,6 +324,19 @@ pub struct Map {
     live: Vec<usize>,
 }
 
+/// A request changes groups: the pool copies every private cell of the request's table from
+/// group `from` to group `to`, and each shared block it holds that `to` does not know (named by
+/// digest in `copied`); the other shared blocks it holds are those `to` already knows under the
+/// same digests, which its table in `to` maps.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Migrate {
+    request: RequestId,
+    slot: usize,
+    from: GroupId,
+    to: GroupId,
+    copied: Vec<Key>,
+}
+
 /// Cells of a request's table that it no longer holds: `(context, index)`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Release {
@@ -345,6 +376,7 @@ pub enum Output {
     Publish(Publish),
     Map(Map),
     Release(Release),
+    Migrate(Migrate),
     Reclaim(Reclaim),
     Emit(Emit),
     Forget(Forget),
@@ -498,6 +530,60 @@ impl Map {
 
     pub fn live(&self) -> &Vec<usize> {
         &self.live
+    }
+}
+
+impl Migrate {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// The group the request leaves.
+    pub fn from(&self) -> GroupId {
+        self.from
+    }
+
+    /// The group the request's later steps run on.
+    pub fn to(&self) -> GroupId {
+        self.to
+    }
+
+    /// The digests of the shared blocks copied to [`Migrate::to`].
+    pub fn copied(&self) -> &Vec<Key> {
+        &self.copied
+    }
+
+    /// The pool copied the request's cells and published the copied shared blocks in
+    /// [`Migrate::to`] under the identities `ids`, one per digest of [`Migrate::copied`] in
+    /// order; a block with no identity is not held there.
+    pub fn migrated(self, ids: Vec<usize>) -> Input {
+        let mut blocks: Vec<(usize, Key)> = Vec::new();
+        let mut keys = self.copied;
+        while keys.len() > ids.len()
+            decreases keys@.len(),
+        {
+            let _ = keys.pop();
+        }
+        let n = keys.len();
+        let mut i: usize = n;
+        while i > 0
+            invariant
+                i <= n,
+                n <= ids@.len(),
+                keys@.len() == i,
+            decreases i,
+        {
+            i -= 1;
+            match keys.pop() {
+                Some(key) => blocks.push((ids[i], key)),
+                None => {},
+            }
+        }
+        Input::Migrated(Migrated { group: self.to, blocks })
     }
 }
 

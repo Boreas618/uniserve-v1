@@ -23,6 +23,10 @@ fn settled(s: &mut Serving) -> Vec<Output> {
 const B: usize = 4;
 
 fn serving(window: u32) -> Serving {
+    serving_on(1, window)
+}
+
+fn serving_on(groups: u32, window: u32) -> Serving {
     let budget = Budget {
         tokens: 64,
         requests: 8,
@@ -30,7 +34,7 @@ fn serving(window: u32) -> Serving {
         call_window: window,
     };
     Serving::try_new(
-        1,
+        groups,
         budget,
         1000,
         B,
@@ -601,4 +605,74 @@ fn a_preempted_request_resumes_from_its_cached_prefix() {
     // A request that runs is not resumed.
     s.take(Input::Resume { request: 7 });
     assert!(settled(&mut s).is_empty());
+}
+
+/// A request whose prompt was computed on one group moves to another with no step in flight:
+/// the pool copies what it holds, and its next steps launch on the new group only.
+#[test]
+fn a_request_moves_to_another_group_between_steps() {
+    let mut s = serving_on(2, 2);
+
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("the prompt step launches");
+    assert_eq!(launch.group(), 0);
+    let question = out;
+
+    // With a step on the device, to its own group, or to no group: refused.
+    for group in [1, 0, 2] {
+        s.take(Input::MoveGroup { request: 7, group });
+        assert!(settled(&mut s).is_empty());
+    }
+    assert_eq!(s.refused, 3);
+
+    let _ = finish(&mut s, launch, &[&[10]]);
+    s.take(Input::MoveGroup { request: 7, group: 1 });
+    let mut out = settled(&mut s);
+    let migrate = match out.pop() {
+        Some(Output::Migrate(m)) => m,
+        other => panic!("expected the migration, got {other:?}"),
+    };
+    assert!(out.is_empty());
+    assert_eq!((migrate.request(), migrate.from(), migrate.to()), (7, 0, 1));
+    assert_eq!(migrate.copied().len(), 1, "the published prompt block is copied");
+    s.take(migrate.migrated(vec![40]));
+    assert!(settled(&mut s).is_empty());
+
+    // The next step runs on group 1; an answer placing it on group 0 is refused.
+    let _ = answer_next(&mut s, question, 1);
+    s.decide(|requests, groups| {
+        let (group, _) = groups.split().into_iter().find(|(_, g)| *g == 0).expect("group 0");
+        let work = requests
+            .split()
+            .into_iter()
+            .map(|(pick, _)| (pick, NonZeroU32::new(1).expect("a token")))
+            .collect();
+        vec![(group, work)]
+    });
+    assert!(contains(&settled(&mut s), |o| matches!(o, Output::Fault(_))));
+    s.decide(|requests, groups| {
+        let (group, _) = groups.split().into_iter().find(|(_, g)| *g == 1).expect("group 1");
+        let work = requests
+            .split()
+            .into_iter()
+            .map(|(pick, _)| (pick, NonZeroU32::new(1).expect("a token")))
+            .collect();
+        vec![(group, work)]
+    });
+    let out = settled(&mut s);
+    assert!(contains(&out, |o| matches!(o, Output::Grow(g) if g.group() == 1)));
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("the decode step launches");
+    assert_eq!(launch.group(), 1);
+    let out = finish(&mut s, launch, &[&[11]]);
+    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
+
+    // The copy's identity binds it in group 1: the pool may reclaim it once no request holds it.
+    s.take(Input::Cancelled { request: 7 });
+    let _ = settled(&mut s);
+    s.take(Input::Reclaim { block: 40 });
+    assert!(contains(&settled(&mut s), |o| matches!(o, Output::Reclaim(r) if r.block() == 40 && r.granted())));
 }
