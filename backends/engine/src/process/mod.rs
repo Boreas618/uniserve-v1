@@ -745,6 +745,7 @@ fn subscribed(
             close_after: false,
             compute: None,
             subscription: None,
+            job: None,
         });
     }
     let Some(evoserve::request::Action::Subscribe { head, after, kinds }) = request.action() else {
@@ -770,7 +771,88 @@ fn subscribed(
             after,
             kinds,
         }),
+        job: None,
     })
+}
+
+/// The operation on the leader daemon's job records `request` asks for: the record, the listing,
+/// the cancellation or the media of a background request. `None` for a request that computes, a
+/// background video request included, whose lowering creates its job.
+fn job_operation(request: &evoserve::request::Request) -> Option<wire::job_request::Kind> {
+    use evoserve::request::Action;
+    use wire::job_request::Kind;
+
+    match request.action()? {
+        Action::Retrieve(id) => Some(Kind::Retrieve(id.clone())),
+        Action::List => Some(Kind::List(wire::JobList {})),
+        Action::Cancel(id) => Some(Kind::Cancel(id.clone())),
+        Action::Content(id) => Some(Kind::Content(id.clone())),
+        _ => None,
+    }
+}
+
+/// The handler's view of the job record `record` (`evoserve::handler::Job`).
+fn job_of(record: wire::JobRecord) -> evoserve::handler::Job {
+    use evoserve::handler::JobStatus;
+
+    let status = match wire::JobStatus::try_from(record.status) {
+        Ok(wire::JobStatus::Queued) | Err(_) => JobStatus::Queued,
+        Ok(wire::JobStatus::InProgress) => JobStatus::InProgress,
+        Ok(wire::JobStatus::Completed) => JobStatus::Completed,
+        Ok(wire::JobStatus::Failed) => JobStatus::Failed,
+    };
+    evoserve::handler::Job {
+        id: record.id,
+        model: record.model,
+        created_at: record.created_at,
+        completed_at: record.completed_at,
+        expires_at: record.expires_at,
+        seconds: record.seconds,
+        num_frames: record.num_frames,
+        fps: record.fps,
+        size: record.size,
+        status,
+        phase: record.phase,
+        completed_steps: record.completed_steps,
+        total_steps: record.total_steps,
+        inference_time_s: record.inference_time_s,
+        stage_durations: (!record.stage_durations.is_empty())
+            .then(|| record.stage_durations.into_iter().collect()),
+        error: record.error.map(failure_of),
+    }
+}
+
+/// The handler's view of a job's failure (`evoserve::handler::Failure`).
+fn failure_of(failure: wire::JobFailure) -> evoserve::handler::Failure {
+    evoserve::handler::Failure {
+        status: u16::try_from(failure.status).unwrap_or(500),
+        code: failure.code,
+        message: failure.message,
+        param: failure.param,
+    }
+}
+
+/// The outputs a handler responds to an operation on the job records with (`FormatJob`): the
+/// refusal alone when the daemon refused it; otherwise each record it concerns, then the media
+/// whose bytes the daemon writes after the handler's.
+fn job_outputs(format: wire::FormatJob) -> Vec<evoserve::handler::Output> {
+    use evoserve::handler::Output;
+
+    if let Some(failure) = format.failure {
+        return vec![Output::Failed(failure_of(failure))];
+    }
+    let mut outputs: Vec<Output> = format
+        .jobs
+        .into_iter()
+        .map(|record| Output::Job(Box::new(job_of(record))))
+        .collect();
+    if let Some(media) = format.media {
+        outputs.push(Output::Media {
+            content_type: media.content_type,
+            length: media.length,
+        });
+    }
+    outputs
 }
 
 /// Refuses a launch that states no epoch or host, or a world whose inherited sockets disagree
@@ -1273,6 +1355,7 @@ impl MainProcess {
                         close_after: false,
                         compute: None,
                         subscription: None,
+                        job: None,
                     },
                     handlers::AcceptedFrame::Reply { consumed, bytes } => wire::HandledBytes {
                         need_more: false,
@@ -1281,6 +1364,7 @@ impl MainProcess {
                         close_after: false,
                         compute: None,
                         subscription: None,
+                        job: None,
                     },
                     handlers::AcceptedFrame::Close { consumed, bytes } => wire::HandledBytes {
                         need_more: false,
@@ -1289,6 +1373,7 @@ impl MainProcess {
                         close_after: true,
                         compute: None,
                         subscription: None,
+                        job: None,
                     },
                     handlers::AcceptedFrame::Compute {
                         consumed,
@@ -1344,8 +1429,46 @@ impl MainProcess {
                                     close_after: false,
                                     compute: None,
                                     subscription: None,
+                                    job: None,
                                 })
                             };
+                        // An operation on a background request's record is the leader
+                        // daemon's to serve: it holds the records.
+                        if let Some(asked) = job_operation(&request) {
+                            if agreed.0 < proto::JOBS {
+                                let failure = evoserve::handler::Failure {
+                                    status: 501,
+                                    code: "unsupported_action".to_owned(),
+                                    message: "this deployment's daemon keeps no background \
+                                              requests"
+                                        .to_owned(),
+                                    param: None,
+                                };
+                                return Ok(Some(wire::operated::Reports::HandledBytes(
+                                    respond_failed(host, &key, &request, failure)?,
+                                )));
+                            }
+                            let session = handlers::Subscription {
+                                key,
+                                request: request.accepted(),
+                            };
+                            let session = service::msgpack::encode(&session)
+                                .map_err(|err| anyhow::anyhow!("encoding a job session: {err}"))?;
+                            return Ok(Some(wire::operated::Reports::HandledBytes(
+                                wire::HandledBytes {
+                                    need_more: false,
+                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                    response: Vec::new(),
+                                    close_after: false,
+                                    compute: None,
+                                    subscription: None,
+                                    job: Some(wire::JobRequest {
+                                        session,
+                                        kind: Some(asked),
+                                    }),
+                                },
+                            )));
+                        }
                         // A chat request renders its messages into one choice and a
                         // completion tokenizes its prompts into one choice per prompt and
                         // sample; every choice lowers into a generation request of its own,
@@ -1477,6 +1600,7 @@ impl MainProcess {
                                 choices: tasks,
                             }),
                             subscription: None,
+                            job: None,
                         }
                     }
                     handlers::AcceptedFrame::Subscribe {
@@ -1637,6 +1761,45 @@ impl MainProcess {
                 id: req.id,
                 result,
             }
+        }));
+    }
+
+    /// `FormatJob`: responds to an operation on the leader daemon's job records through the
+    /// engine-hosted wasm `Handler` that accepted it, called once with the records and the media
+    /// the daemon read, or with the daemon's refusal. The response finishes the request; the
+    /// daemon writes the media's bytes after it.
+    fn format_job(&mut self, front: usize, req: wire::FormatJob) {
+        let handlers = Arc::clone(&self.handlers);
+        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+
+        self.work_pooled(Box::new(move || {
+            let id = req.id;
+            let result = (|| -> Result<Option<wire::operated::Reports>> {
+                let handlers::Subscription { key, request } =
+                    service::msgpack::decode(&req.session)
+                        .map_err(|err| anyhow::anyhow!("decoding a job session: {err}"))?;
+                let failed = req.failure.is_some();
+                let outputs = job_outputs(req);
+                let mut pooled = handlers.checkout(
+                    &builtins,
+                    package.as_ref(),
+                    handlers::HandlerContext::default(),
+                )?;
+                let response = pooled
+                    .get_mut()
+                    .respond(&key, &request, &outputs)
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                Ok(Some(wire::operated::Reports::FormattedEvents(
+                    wire::FormattedEvents {
+                        session: Vec::new(),
+                        response: response.bytes,
+                        finished: true,
+                        failed,
+                        samples: Vec::new(),
+                    },
+                )))
+            })();
+            Completed::Operated { front, id, result }
         }));
     }
 
@@ -3560,6 +3723,7 @@ impl MainProcess {
             Kind::FormatEvents(format) => self.format_events(front, format),
             Kind::Route(route) => self.route(front, route),
             Kind::Notify(notify) => self.notify(front, notify),
+            Kind::FormatJob(format) => self.format_job(front, format),
             Kind::ApplyProgram(program) => self.apply_program(front, program),
             Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
             Kind::Series(series) => {
@@ -3673,6 +3837,119 @@ mod tests {
 
     /// Every host's base objects, read through each host's object table.
     mod objects;
+
+    /// The built-in video endpoints (`openai::Videos`) ask the daemon's job records for each
+    /// operation on a job, and respond to what the daemon read of them: a record as OpenAI's
+    /// video object, a listing of every record, a cancellation as a deletion, a download's head
+    /// for the bytes the daemon writes after it, and a refusal of the records with its status.
+    #[test]
+    fn the_video_endpoints_serve_the_job_records_the_daemon_reads() {
+        use evoserve::request::Action;
+        use wire::job_request::Kind;
+
+        let mut host = handlers::HandlerHost::new(
+            registry::tree_builtins().expect("the built-in packages build"),
+            None,
+            "/",
+            handlers::HandlerContext::default(),
+        )
+        .expect("a handler host");
+        let record = wire::JobRecord {
+            id: "c0ffee".to_owned(),
+            model: "FastH3".to_owned(),
+            created_at: 100,
+            completed_at: Some(160),
+            expires_at: Some(3760),
+            seconds: "5.167".to_owned(),
+            num_frames: 124,
+            fps: 24,
+            size: "1344x768".to_owned(),
+            status: wire::JobStatus::Completed as i32,
+            completed_steps: 8,
+            total_steps: 8,
+            ..wire::JobRecord::default()
+        };
+        let mut respond = |head: &str, format: wire::FormatJob| -> (Kind, String) {
+            let input = format!("{head} HTTP/1.1\r\nHost: local\r\n\r\n");
+            let handlers::AcceptedFrame::Compute { key, request, .. } =
+                host.accept(input.as_bytes()).expect("the request parses")
+            else {
+                panic!("{head} asks nothing of the base");
+            };
+            let asked = job_operation(&request).expect("an operation on the job records");
+            let response = host
+                .respond(&key, &request.accepted(), &job_outputs(format))
+                .expect("the handler responds");
+            assert!(response.finished);
+            (asked, String::from_utf8(response.bytes).unwrap())
+        };
+        let read = |jobs: Vec<wire::JobRecord>| wire::FormatJob {
+            jobs,
+            ..wire::FormatJob::default()
+        };
+        let body = |response: &str| -> serde_json::Value {
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+
+        let (asked, response) = respond("GET /v1/videos/c0ffee", read(vec![record.clone()]));
+        assert_eq!(asked, Kind::Retrieve("c0ffee".to_owned()));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let video = body(&response);
+        assert_eq!(
+            (&video["id"], &video["object"], &video["status"]),
+            (&"c0ffee".into(), &"video".into(), &"completed".into())
+        );
+        assert_eq!(
+            (&video["expires_at"], &video["total_steps"]),
+            (&3760.into(), &8.into())
+        );
+
+        let (asked, response) = respond("GET /v1/videos", read(vec![record.clone(); 2]));
+        assert_eq!(asked, Kind::List(wire::JobList {}));
+        assert_eq!(body(&response)["data"].as_array().unwrap().len(), 2);
+
+        let (asked, response) = respond("DELETE /v1/videos/c0ffee", read(vec![record.clone()]));
+        assert_eq!(asked, Kind::Cancel("c0ffee".to_owned()));
+        assert_eq!(body(&response)["deleted"], true);
+
+        let media = wire::FormatJob {
+            jobs: vec![record],
+            media: Some(wire::JobMedia {
+                content_type: "video/mp4".to_owned(),
+                length: 4096,
+            }),
+            ..wire::FormatJob::default()
+        };
+        let (asked, response) = respond("GET /v1/videos/c0ffee/content", media);
+        assert_eq!(asked, Kind::Content("c0ffee".to_owned()));
+        let lower = response.to_ascii_lowercase();
+        assert!(lower.contains("content-type: video/mp4"), "{response}");
+        assert!(lower.contains("content-length: 4096"), "{response}");
+        assert!(response.ends_with("\r\n\r\n"), "the head alone: {response}");
+
+        let refused = wire::FormatJob {
+            failure: Some(wire::JobFailure {
+                status: 404,
+                code: "job_not_found".to_owned(),
+                message: "no job `gone` is kept".to_owned(),
+                param: None,
+            }),
+            ..wire::FormatJob::default()
+        };
+        let (_, response) = respond("GET /v1/videos/gone", refused);
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        assert_eq!(body(&response)["error"]["code"], "job_not_found");
+
+        // A video request computes: its lowering, not the records, creates its job.
+        let handlers::AcceptedFrame::Compute { request, .. } = host
+            .accept(b"POST /v1/videos HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+            .unwrap()
+        else {
+            panic!("a video request computes");
+        };
+        assert!(matches!(request.action(), Some(Action::Video { .. })));
+        assert!(request.is_background() && job_operation(&request).is_none());
+    }
 
     /// The deployment `tests/deployments/handler-trap`, whose chat endpoint traps on a request
     /// that names `trap` and asks for more bytes of every other.

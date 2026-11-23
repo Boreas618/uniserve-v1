@@ -118,6 +118,16 @@ pub enum EngineOp {
         session: Vec<u8>,
         events_json: Vec<u8>,
     },
+    /// Responds to an operation on the job records (`HandledBytes::job`) through the wasm
+    /// protocol `Handler` that accepted it, whose state `session` carries: with the records it
+    /// concerns and the media whose bytes the daemon writes after the response, or with why the
+    /// daemon refused it. Sent to an engine of version `proto::JOBS` or later.
+    FormatJob {
+        session: Vec<u8>,
+        jobs: Vec<wire::JobRecord>,
+        media: Option<wire::JobMedia>,
+        failure: Option<wire::JobFailure>,
+    },
     /// Replaces the serving generation's packages with the program's at the next step boundary
     /// (`Effect::Program`) when their modules differ in host code alone, or reports that a
     /// module's device slice or the device probes differ (`swapped = false`), a generation's
@@ -206,6 +216,7 @@ pub enum EngineReply {
         close_after: bool,
         compute: Option<wire::ComputeTask>,
         subscription: Option<wire::Subscription>,
+        job: Option<wire::JobRequest>,
     },
     FormattedEvents {
         session: Vec<u8>,
@@ -1152,6 +1163,12 @@ impl EngineClient {
                 session,
                 events_json,
             } => self.notify(session, events_json).await,
+            EngineOp::FormatJob {
+                session,
+                jobs,
+                media,
+                failure,
+            } => self.format_job(session, jobs, media, failure).await,
             EngineOp::ApplyProgram(program) => self.apply_program(program).await,
             EngineOp::Series(metrics) => self.series(metrics).await,
             EngineOp::TuneControllers {
@@ -1197,6 +1214,7 @@ impl EngineClient {
                 close_after: handled.close_after,
                 compute: handled.compute,
                 subscription: handled.subscription,
+                job: handled.job,
             }),
             other => Err(unexpected("handle_bytes", other)),
         }
@@ -1278,6 +1296,41 @@ impl EngineClient {
                 })
             }
             other => Err(unexpected("notify", other)),
+        }
+    }
+
+    async fn format_job(
+        &self,
+        session: Vec<u8>,
+        jobs: Vec<wire::JobRecord>,
+        media: Option<wire::JobMedia>,
+        failure: Option<wire::JobFailure>,
+    ) -> Result<EngineReply, String> {
+        if self.interface.is_some_and(|version| version < proto::JOBS) {
+            return Err("the engine's interface formats no job records".to_owned());
+        }
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::FormatJob(wire::FormatJob {
+                    id,
+                    session,
+                    jobs,
+                    media,
+                    failure,
+                })
+            })
+            .await?
+        {
+            Some(wire::operated::Reports::FormattedEvents(formatted)) => {
+                Ok(EngineReply::FormattedEvents {
+                    session: formatted.session,
+                    response: formatted.response,
+                    finished: formatted.finished,
+                    failed: formatted.failed,
+                    samples: Vec::new(),
+                })
+            }
+            other => Err(unexpected("format_job", other)),
         }
     }
 
