@@ -295,9 +295,11 @@ impl Router {
     }
 
     /// Routes with `served` from the next request on, prepared beside serving
-    /// ([`Served::prepare`]).
-    pub(super) fn install(&mut self, served: Served) {
-        self.served = Some(served);
+    /// ([`Served::prepare`]), and returns the registry it replaces, which the caller drops
+    /// outside the router's lock (`crate::reaper`).
+    #[must_use]
+    pub(super) fn install(&mut self, served: Served) -> Option<Served> {
+        self.served.replace(served)
     }
 
     /// Ensures the registry of the serving generation's built-in packages `builtins` and

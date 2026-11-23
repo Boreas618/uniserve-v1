@@ -390,6 +390,8 @@ impl Schedule {
         }
         if let Some(ended) = self.binding.commit() {
             self.ended(&ended);
+            // The scheduler's thread, between two steps, does not wait for its teardown.
+            crate::reaper::reap(ended);
         }
         self.restored = false;
     }

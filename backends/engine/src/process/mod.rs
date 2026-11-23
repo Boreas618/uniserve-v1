@@ -213,11 +213,13 @@ impl HandlerPool {
 
     /// Serves the next calls with `hosts`, instances of a program's modules prepared beside
     /// serving, in place of every cached instance: a host checked out before is dropped when it
-    /// returns ([`PooledHandler`]).
+    /// returns ([`PooledHandler`]). The instances replaced are taken out under the pool's lock,
+    /// which every response takes, and dropped beside it (`crate::reaper`).
     fn install(&self, hosts: Vec<handlers::HandlerHost>) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        *service::lock(&self.pool) = hosts;
-        *service::lock(&self.admin) = None;
+        let replaced = std::mem::replace(&mut *service::lock(&self.pool), hosts);
+        let admin = service::lock(&self.admin).take();
+        crate::reaper::reap((replaced, admin));
     }
 
     /// The instances idle in the pool: how many calls ran at once lately, which a program
@@ -2593,12 +2595,15 @@ impl MainProcess {
             if result.is_ok() {
                 // The requests that arrive from here on are routed and handled by the program's
                 // instances, prepared beside serving.
-                service::lock(&router).install(routed);
-                handlers.install(hosts);
-                chat.adopt_processor(
-                    &crate::package::processor::Modules::of(&target.0, target.1.as_ref()),
-                    schedule,
-                );
+                service::logging::timed("adopt", || {
+                    let replaced = service::lock(&router).install(routed);
+                    crate::reaper::reap(replaced);
+                    handlers.install(hosts);
+                    chat.adopt_processor(
+                        &crate::package::processor::Modules::of(&target.0, target.1.as_ref()),
+                        schedule,
+                    );
+                });
             }
             Completed::ProgramInstalled {
                 front,

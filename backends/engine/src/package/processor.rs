@@ -170,10 +170,20 @@ impl Processors {
         let Some(pool) = pool else {
             return;
         };
-        let mut pools = lock(&self.pools);
-        pools.retain(|(named, _)| named != modules);
-        pools.push_front((modules.clone(), pool));
-        pools.truncate(POOLS);
+        // The pools replaced are taken out under the lock every request's processor takes, and
+        // dropped beside it (`crate::reaper`).
+        let replaced = {
+            let mut pools = lock(&self.pools);
+            let previous = pools
+                .iter()
+                .position(|(named, _)| named == modules)
+                .and_then(|at| pools.remove(at));
+            pools.push_front((modules.clone(), pool));
+            let kept = pools.len().min(POOLS);
+            let beyond = pools.split_off(kept);
+            (previous, beyond)
+        };
+        crate::reaper::reap(replaced);
     }
 
     /// The pool of `modules`, opened when none is.
