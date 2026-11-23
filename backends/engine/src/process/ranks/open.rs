@@ -54,7 +54,7 @@ use crate::worker::{Sequences, Worker};
 ///
 /// Returns, per device region by name, the segments its ranks created, as
 /// `(segment, first unit, units)`: the head grants each once every rank that maps the region
-/// holds it. The ranks of a media deployment are opened by [`open_video_ranks`] and create none.
+/// holds it.
 ///
 /// # Errors
 ///
@@ -623,8 +623,8 @@ fn set_regions(
 
 /// The host regions of blocks one rank holds whole that the session `layout` states and the
 /// process of `rank` copies with, by name: one part of each, part 0, which the process's first
-/// media rank, or its first text rank that encodes images, takes ([`open_media_memory`],
-/// [`encoder_memory`]). A text deployment's host regions of KV pages are each rank's own.
+/// rank that encodes images takes ([`encoder_memory`]). A deployment's host regions of KV pages
+/// are each rank's own.
 ///
 /// # Errors
 ///
@@ -950,8 +950,7 @@ fn text_regions(layout: &Open, opened: &Opened, group: Option<&Group>) -> Vec<u8
 /// What each worker group of `ranks`, this process's, and of the epoch's peers serves
 /// (`Capacity`), by the session's number of the group: the statements of its ranks, joined
 /// ([`join`]), with `stated_by_peers`, what each peer's ranks state per group, and `peers`, what
-/// every peer's rank serves, in rank order. The ranks of a text group state alike; a media
-/// group's ranks each state the phases of the blocks that hold them.
+/// every peer's rank serves, in rank order. The ranks of a group state alike.
 ///
 /// A cache group's page seed is `storage::key::page_seed` of its page identity
 /// (`KvCacheMemory::page_identities`) for the identity of the weights every rank of the deployment
@@ -965,11 +964,6 @@ fn text_regions(layout: &Open, opened: &Opened, group: Option<&Group>) -> Vec<u8
 /// with whatever else those ranks hold, which keys the outputs (`storage::key::encoder_output`)
 /// so that an output other weights computed is another block. A group none of whose ranks
 /// encodes states none.
-///
-/// A group that denoises states the latent seed of the identities of the weights of every rank
-/// of the deployment (`storage::key::latent_seed`), which keys the trajectories it stores
-/// (`storage::key::latent_content`): a trajectory follows from the denoiser's weights and from
-/// the encoders' that compute its conditioning.
 ///
 /// # Errors
 ///
