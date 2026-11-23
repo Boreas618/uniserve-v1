@@ -1,0 +1,791 @@
+# The fault experiment's points
+# (tools/cases/faults/protocol.md), written by profiles.py.
+root = "../../.."
+
+[servers.plugin]
+host = "127.0.0.1"
+port = 18812
+ready_path = "/health"
+command = ["${E5_BIN}/evoserve", "serve", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/base"]
+
+[servers.plugin.environment]
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
+HF_HUB_OFFLINE = "1"
+XDG_CACHE_HOME = "/var/tmp/evoserve-e4e5/cache"
+XDG_STATE_HOME = "${E5_STATE}"
+MAX_JOBS = "8"
+CARGO_BUILD_JOBS = "16"
+
+[servers.deadline]
+host = "127.0.0.1"
+port = 18812
+ready_path = "/health"
+command = ["${E5_BIN}/evoserve", "serve", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/base"]
+
+[servers.deadline.environment]
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
+HF_HUB_OFFLINE = "1"
+XDG_CACHE_HOME = "/var/tmp/evoserve-e4e5/cache"
+XDG_STATE_HOME = "${E5_STATE}"
+MAX_JOBS = "8"
+CARGO_BUILD_JOBS = "16"
+
+[servers.remote]
+host = "127.0.0.1"
+port = 18812
+ready_path = "/health"
+command = ["${E5_BIN}/evoserve", "serve", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/remote/base"]
+
+[servers.remote.environment]
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
+HF_HUB_OFFLINE = "1"
+XDG_CACHE_HOME = "/var/tmp/evoserve-e4e5/cache"
+XDG_STATE_HOME = "${E5_STATE}"
+MAX_JOBS = "8"
+CARGO_BUILD_JOBS = "16"
+
+[benchmarks.control]
+server = "plugin"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.control.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 300.0
+settle_s = 0.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.control.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.control.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.control.metrics]
+output_throughput = "higher"
+
+[benchmarks.control.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[benchmarks.plugin-slice]
+server = "plugin"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.plugin-slice.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 30.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.plugin-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.plugin-slice.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.plugin-slice.metrics]
+output_throughput = "higher"
+
+[benchmarks.plugin-slice.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.plugin-slice.changes]]
+name = "trap-01"
+at_s = 30.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-slice.changes]]
+name = "fuel-01"
+after = "trap-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-slice.changes]]
+name = "handler-01"
+after = "fuel-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-slice.changes]]
+name = "stall-01"
+after = "handler-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/stall-a", "--hold-s", "45.0"]
+
+[benchmarks.plugin-run]
+server = "plugin"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.plugin-run.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 30.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.plugin-run.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.plugin-run.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.plugin-run.metrics]
+output_throughput = "higher"
+
+[benchmarks.plugin-run.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-01"
+at_s = 30.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-02"
+after = "trap-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-03"
+after = "trap-02"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-04"
+after = "trap-03"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-05"
+after = "trap-04"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-06"
+after = "trap-05"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-07"
+after = "trap-06"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-08"
+after = "trap-07"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-09"
+after = "trap-08"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "trap-10"
+after = "trap-09"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/trap-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-01"
+after = "trap-10"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-02"
+after = "fuel-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-03"
+after = "fuel-02"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-04"
+after = "fuel-03"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-05"
+after = "fuel-04"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-06"
+after = "fuel-05"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-07"
+after = "fuel-06"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-08"
+after = "fuel-07"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-09"
+after = "fuel-08"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "fuel-10"
+after = "fuel-09"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/fuel-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-01"
+after = "fuel-10"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-02"
+after = "handler-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-03"
+after = "handler-02"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-04"
+after = "handler-03"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-05"
+after = "handler-04"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-06"
+after = "handler-05"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-07"
+after = "handler-06"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-08"
+after = "handler-07"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-09"
+after = "handler-08"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-a", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "handler-10"
+after = "handler-09"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/handler-b", "--hold-s", "10.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "stall-01"
+after = "handler-10"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/stall-a", "--hold-s", "45.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "stall-02"
+after = "stall-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/stall-b", "--hold-s", "45.0"]
+
+[[benchmarks.plugin-run.changes]]
+name = "stall-03"
+after = "stall-02"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/plugin/stall-a", "--hold-s", "45.0"]
+
+[benchmarks.deadline-slice]
+server = "deadline"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.deadline-slice.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 30.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.deadline-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.deadline-slice.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.deadline-slice.metrics]
+output_throughput = "higher"
+
+[benchmarks.deadline-slice.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.deadline-slice.changes]]
+name = "deadline-01"
+at_s = 30.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-a", "--hold-s", "15.0"]
+
+[benchmarks.deadline-run]
+server = "deadline"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.deadline-run.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 30.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.deadline-run.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.deadline-run.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.deadline-run.metrics]
+output_throughput = "higher"
+
+[benchmarks.deadline-run.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-01"
+at_s = 30.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-a", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-02"
+after = "deadline-01"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-b", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-03"
+after = "deadline-02"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-a", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-04"
+after = "deadline-03"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-b", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-05"
+after = "deadline-04"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-a", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-06"
+after = "deadline-05"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-b", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-07"
+after = "deadline-06"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-a", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-08"
+after = "deadline-07"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-b", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-09"
+after = "deadline-08"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-a", "--hold-s", "15.0"]
+
+[[benchmarks.deadline-run.changes]]
+name = "deadline-10"
+after = "deadline-09"
+delay_s = 15.0
+command = ["python3", "tools/cases/faults/cycle.py", "--evoserve", "${E5_BIN}/evoserve", "--package", "${E5_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/faults}/packages/deadline/deadline-b", "--hold-s", "15.0"]
+
+[benchmarks.remote-engine-slice]
+server = "remote"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.remote-engine-slice.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 180.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.remote-engine-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.remote-engine-slice.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.remote-engine-slice.metrics]
+output_throughput = "higher"
+
+[benchmarks.remote-engine-slice.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.remote-engine-slice.changes]]
+name = "kill-engine"
+at_s = 60.0
+command = ["python3", "tools/cases/faults/kill.py", "--host", "${E5_PEER}", "--marker", "XDG_RUNTIME_DIR=${E5_PEER_RUNTIME}", "--pattern", "engine --launch"]
+
+[benchmarks.remote-engine-run]
+server = "remote"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.remote-engine-run.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 180.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.remote-engine-run.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.remote-engine-run.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.remote-engine-run.metrics]
+output_throughput = "higher"
+
+[benchmarks.remote-engine-run.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.remote-engine-run.changes]]
+name = "kill-engine"
+at_s = 60.0
+command = ["python3", "tools/cases/faults/kill.py", "--host", "${E5_PEER}", "--marker", "XDG_RUNTIME_DIR=${E5_PEER_RUNTIME}", "--pattern", "engine --launch"]
+
+[benchmarks.remote-transfer-slice]
+server = "remote"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.remote-transfer-slice.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 180.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.remote-transfer-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.remote-transfer-slice.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.remote-transfer-slice.metrics]
+output_throughput = "higher"
+
+[benchmarks.remote-transfer-slice.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.remote-transfer-slice.changes]]
+name = "kill-transfer"
+at_s = 60.0
+command = ["python3", "tools/cases/faults/kill.py", "--host", "${E5_PEER}", "--marker", "XDG_RUNTIME_DIR=${E5_PEER_RUNTIME}", "--pattern", "storage-server child"]
+
+[benchmarks.remote-transfer-run]
+server = "remote"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.remote-transfer-run.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 180.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.remote-transfer-run.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.remote-transfer-run.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.remote-transfer-run.metrics]
+output_throughput = "higher"
+
+[benchmarks.remote-transfer-run.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.remote-transfer-run.changes]]
+name = "kill-transfer"
+at_s = 60.0
+command = ["python3", "tools/cases/faults/kill.py", "--host", "${E5_PEER}", "--marker", "XDG_RUNTIME_DIR=${E5_PEER_RUNTIME}", "--pattern", "storage-server child"]
+
+[benchmarks.remote-daemon-slice]
+server = "remote"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.remote-daemon-slice.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 180.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.remote-daemon-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.remote-daemon-slice.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.remote-daemon-slice.metrics]
+output_throughput = "higher"
+
+[benchmarks.remote-daemon-slice.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.remote-daemon-slice.changes]]
+name = "kill-daemon"
+at_s = 60.0
+command = ["python3", "tools/cases/faults/kill.py", "--host", "${E5_PEER}", "--marker", "XDG_RUNTIME_DIR=${E5_PEER_RUNTIME}", "--pattern", "evoserve serve "]
+
+[benchmarks.remote-daemon-run]
+server = "remote"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E5_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}"
+
+[benchmarks.remote-daemon-run.load]
+num_prompts = 96
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 1
+seed = 42
+duration_s = 180.0
+settle_s = 15.0
+quiet_s = 20.0
+request_timeout_s = 3600.0
+
+[benchmarks.remote-daemon-run.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.remote-daemon-run.sampling.extra_body]
+logprobs = true
+top_logprobs = 5
+return_token_ids = true
+return_tokens_as_token_ids = true
+chat_template_kwargs = { enable_thinking = false }
+
+[benchmarks.remote-daemon-run.metrics]
+output_throughput = "higher"
+
+[benchmarks.remote-daemon-run.provenance]
+experiment = "E5 faults"
+protocol = "tools/cases/faults/protocol.md"
+
+[[benchmarks.remote-daemon-run.changes]]
+name = "kill-daemon"
+at_s = 60.0
+command = ["python3", "tools/cases/faults/kill.py", "--host", "${E5_PEER}", "--marker", "XDG_RUNTIME_DIR=${E5_PEER_RUNTIME}", "--pattern", "evoserve serve "]
