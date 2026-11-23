@@ -44,8 +44,7 @@ pub mod tensor;
 
 pub use media::{MappedMedia, MediaReceiver};
 
-/// Shared wire messages imported by `process.proto`, `request.proto`, and `handoff.proto`
-/// (`common.proto`).
+/// Shared wire messages imported by `process.proto` and `request.proto` (`common.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod common {
     include!(concat!(env!("OUT_DIR"), "/evoserve.common.rs"));
@@ -58,17 +57,10 @@ pub mod process {
     pub use crate::common::{GraphOptions, VersionRefusal};
 }
 
-/// The state a hot restart hands its successor for the responses in flight
-/// (`handoff.proto`).
-#[allow(clippy::all, reason = "code generated from the schema")]
-pub mod handoff {
-    include!(concat!(env!("OUT_DIR"), "/evoserve.handoff.rs"));
-    pub use crate::common::{PositionLogprobs, TokenLogprob};
-}
-
-/// The versions of the engine interface this build speaks: the process, request and handoff
-/// messages an engine exchanges with its daemon, and a daemon with its members and with the
-/// successor of its hot restart (this crate's schemas).
+/// The versions of the engine interface this build speaks: the process and request messages an
+/// engine exchanges with its daemon and a daemon with its members (this crate's schemas), and
+/// those a daemon's hot restart hands its successor inside its handoff (the records and events of
+/// the responses in flight, `backends/daemon/src/node/handoff.rs`).
 ///
 /// A peer states the window in its hello and the daemon serves it in the newest version both
 /// speak ([`agree`]), refusing a peer whose window shares none with a typed refusal that names
