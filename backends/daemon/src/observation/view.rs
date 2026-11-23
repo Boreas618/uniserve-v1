@@ -26,6 +26,19 @@ impl Stats {
         Self { core }
     }
 
+    /// The name of every metric the table holds a series of.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .core
+            .stats_series(None)
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// Every series of the metric `name`, across label sets and revisions.
     pub fn series(&self, name: &str) -> Series {
         Series {

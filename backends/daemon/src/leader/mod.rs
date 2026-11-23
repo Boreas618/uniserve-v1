@@ -10,6 +10,7 @@ pub mod experts;
 pub mod migration;
 pub(crate) mod prepare;
 pub(crate) mod replica;
+pub(crate) mod series;
 pub mod standby;
 #[cfg(test)]
 mod tests;
