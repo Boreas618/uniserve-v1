@@ -633,7 +633,10 @@ fn model_objects_with(
     launched: Arc<Mutex<Vec<String>>>,
     checkpoint_backend: TestCheckpoint,
 ) -> Objects {
-    let mut objects = Objects::new();
+    let mut objects = Objects::new(
+        std::sync::Arc::new(registry::Unread),
+        std::sync::Arc::new(registry::Discard),
+    );
     objects.register_backend(checkpoint_backend);
     objects.register_backend(TestTensor {
         launched: Arc::clone(&launched),
@@ -718,7 +721,10 @@ fn pick(
 }
 
 fn schedule_objects() -> Objects {
-    let mut objects = Objects::new();
+    let mut objects = Objects::new(
+        std::sync::Arc::new(registry::Unread),
+        std::sync::Arc::new(registry::Discard),
+    );
     objects.register_service::<dyn QueueObject>(Box::new(TestQueue), Access::Read);
     objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
     objects
@@ -1698,7 +1704,10 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
     assert!(functions.iter().any(|name| name == WAITING_FIRST));
 
     let state = ProbeState::default();
-    let mut objects = Objects::new();
+    let mut objects = Objects::new(
+        std::sync::Arc::new(registry::Unread),
+        std::sync::Arc::new(registry::Discard),
+    );
     objects.register_service::<dyn SpanStoreObject>(Box::new(state.clone()), Access::Read);
     objects.register_service::<dyn StatsObject>(Box::new(state.clone()), Access::Write);
     let mut registry = Registry::new(None, Some(&module), objects, BUDGET).expect("registers");
@@ -1787,7 +1796,7 @@ fn a_probe_that_faults_attaching_leaves_the_others_attached() {
         builtins,
         Some(&module()),
         &functions,
-        Box::new(registry::Unread),
+        std::sync::Arc::new(registry::Unread),
         Budget::MODEL,
     )
     .expect("the modules load");

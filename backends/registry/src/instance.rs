@@ -262,7 +262,10 @@ impl Module {
     /// [`Error::Load`] if instantiation or `main` fails.
     pub fn registrations(&self, budget: Budget) -> Result<&CoreRegistry<()>> {
         let result = self.registrations.get_or_init(|| {
-            let instance = Instance::new(self, Objects::new(), budget)?;
+            // Reading the registrations runs `main` alone: it is lent the services of every
+            // host, and what it writes or reads of the deployment's series is none.
+            let objects = Objects::new(Arc::new(crate::Unread), Arc::new(crate::Discard));
+            let instance = Instance::new(self, objects, budget)?;
             let mut keys = CoreRegistry::new();
             let table = instance.table();
             for interface in table.interfaces() {
@@ -2032,8 +2035,12 @@ mod tests {
         assert!(first.resolve("Schedule", "schedule").is_some());
         assert!(first.resolve("Runner", "runner").is_some());
 
-        let instance =
-            Instance::new(builtins, Objects::new(), Budget::MODEL).expect("builtins instantiate");
+        let instance = Instance::new(
+            builtins,
+            crate::Objects::new(Arc::new(crate::Unread), Arc::new(crate::Discard)),
+            Budget::MODEL,
+        )
+        .expect("builtins instantiate");
         assert!(
             instance.exports.invoke_fast.is_some(),
             "evoserve-builtins must export evoserve_invoke_fast"

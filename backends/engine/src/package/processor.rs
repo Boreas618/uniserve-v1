@@ -10,7 +10,7 @@ use evoserve::interface::Interface;
 use evoserve::objects::{CheckpointObject, MediaObject};
 use evoserve::processor::{Completion, Messages, Prompt, Refusal};
 use registry::{
-    Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Objects, Term,
+    Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Term,
 };
 use registry::{Registry, decode_borrowed, reply};
 use serde::{Deserialize, Serialize};
@@ -142,7 +142,7 @@ impl Processors {
         let Some(pool) = self.pooled(builtins.clone(), package.cloned()) else {
             return Ok(());
         };
-        let mut objects = Objects::new();
+        let mut objects = crate::stats::objects();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
         objects.register_charged_service::<dyn MediaObject>((self.media)(), Access::Read);
         let mut registry = Registry::with_builtins(
@@ -266,7 +266,7 @@ impl Pool {
     }
 
     fn open(&self) -> Result<Instance, String> {
-        let mut objects = Objects::new();
+        let mut objects = crate::stats::objects();
         objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
         objects.register_charged_service::<dyn MediaObject>((self.media)(), Access::Read);
         let mut registry = Registry::with_builtins(

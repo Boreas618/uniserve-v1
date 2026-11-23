@@ -1139,7 +1139,7 @@ impl MainProcess {
         let engine_config = self.launch.engine_config.clone();
         let probes = Arc::clone(&self.next_request);
         let agreed = self.agreed;
-        let arrived_at = crate::probes::now();
+        let arrived_at = registry::clock::now();
 
         let is_observability =
             req.is_admin || !req.stats_json.is_empty() || !req.events_json.is_empty();
@@ -2527,13 +2527,16 @@ impl MainProcess {
                         "comparison.max_relative_diff".to_owned(),
                         controllers::SeriesReadings::from_samples(diffs),
                     );
+                    // The comparison's differences are lent as observed now: the phase the
+                    // controllers judge begins and is read at this instant of the base's clock.
+                    let now_ns = registry::clock::now();
                     let ctx = controllers::ControllerContext {
                         trial: Some(evoserve::controller::Trial {
                             kept: kept_opts.clone(),
-                            since: evoserve::time::Instant::from_nanos(0),
+                            since: evoserve::time::Instant::from_nanos(now_ns),
                             phase: evoserve::controller::TrialPhase::Preparing,
                         }),
-                        now_ns: 1_000_000_000,
+                        now_ns,
                         series,
                         events: Vec::new(),
                     };
@@ -3488,6 +3491,13 @@ impl MainProcess {
                 judged = req.trial.is_some(),
                 "an engine command (TuneControllers)"
             ),
+            // The leader daemon hands the deployment's series every second.
+            Kind::Series(series) => tracing::trace!(
+                front,
+                id = series.id,
+                metrics = series.metrics.len(),
+                "an engine command (Series)"
+            ),
             _ => tracing::info!(front, command = ?kind, "an engine command"),
         }
         match kind {
@@ -3552,6 +3562,11 @@ impl MainProcess {
             Kind::Notify(notify) => self.notify(front, notify),
             Kind::ApplyProgram(program) => self.apply_program(front, program),
             Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
+            Kind::Series(series) => {
+                let id = series.id;
+                crate::stats::feed(series);
+                self.operated(front, id, Ok(None));
+            }
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::MeasureRoom(measure) => self.measure_room(front, measure),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
@@ -3655,6 +3670,9 @@ impl MainProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every host's base objects, read through each host's object table.
+    mod objects;
 
     /// The deployment `tests/deployments/handler-trap`, whose chat endpoint traps on a request
     /// that names `trap` and asks for more bytes of every other.

@@ -6,7 +6,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::{SchedulerConfig, Tuning};
@@ -356,29 +356,25 @@ where
     stated.all(|other| *other == first).then_some(first)
 }
 
-/// The scheduler's one reading of the host's clocks, taken once per process, from which every
-/// instant is placed: an `Instant`, the buffer pool's protocol clock in nanoseconds at that
-/// instant (`storage::runtime::monotonic_nanos`), and the wall clock in seconds since the Unix
-/// epoch. An instant maps to the same value however the wall clock moves after.
-fn clocks() -> (Instant, u64, f64) {
-    static ORIGIN: OnceLock<(Instant, u64, f64)> = OnceLock::new();
-    *ORIGIN.get_or_init(|| {
-        let monotonic = storage::runtime::monotonic_nanos();
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-        (Instant::now(), monotonic, wall)
-    })
+/// The scheduler's one reading of the host's monotonic clocks, taken once per process, from
+/// which every instant is placed: an `Instant` and the buffer pool's protocol clock in
+/// nanoseconds at that instant (`storage::runtime::monotonic_nanos`).
+fn clocks() -> (Instant, u64) {
+    static ORIGIN: OnceLock<(Instant, u64)> = OnceLock::new();
+    *ORIGIN.get_or_init(|| (Instant::now(), storage::runtime::monotonic_nanos()))
 }
 
-/// Nanoseconds of the host's monotonic clock at `at`: the clock of `Cached::last_used`, of every
-/// instant the policy is told (the guest's `Nanos`), and of a `Prefetch`'s deadline, which the
-/// buffer pool compares with its own reading of the clock in its own process
-/// (`storage::runtime::Request::Prefetch`).
+/// `span` in whole nanoseconds, saturating.
+fn nanos(span: Duration) -> u64 {
+    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Nanoseconds of the host's monotonic clock at `at`: the clock of `Cached::last_used` and of a
+/// `Prefetch`'s deadline, which the buffer pool compares with its own reading of the clock in
+/// its own process (`storage::runtime::Request::Prefetch`). A package is lent instants on the
+/// base's clock instead ([`base_nanos`]).
 pub(super) fn monotonic_nanos(at: Instant) -> u64 {
-    let (origin, monotonic, _) = clocks();
-    let nanos = |span: Duration| u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
+    let (origin, monotonic) = clocks();
     if at >= origin {
         monotonic.saturating_add(nanos(at - origin))
     } else {
@@ -386,15 +382,22 @@ pub(super) fn monotonic_nanos(at: Instant) -> u64 {
     }
 }
 
-/// The wall-clock time, in seconds since the Unix epoch, of the instant `at` (SD §7.2 "Timestamps
+/// The instant `monotonic` ([`monotonic_nanos`]) on the base's clock, nanoseconds since the UNIX
+/// epoch (`registry::clock`): what a schedule is lent of a block's last use.
+pub(super) fn base_nanos(monotonic: u64) -> u64 {
+    let (origin, at) = clocks();
+    let instant = if monotonic >= at {
+        origin.checked_add(Duration::from_nanos(monotonic - at))
+    } else {
+        origin.checked_sub(Duration::from_nanos(at - monotonic))
+    };
+    instant.map_or(0, registry::clock::at)
+}
+
+/// The base's clock, in seconds since the Unix epoch, at the instant `at` (SD §7.2 "Timestamps
 /// of `Scheduled`", `S/clock.rs:39`).
 pub(super) fn unix_secs(at: Instant) -> f64 {
-    let (origin, _, wall) = clocks();
-    if at >= origin {
-        wall + (at - origin).as_secs_f64()
-    } else {
-        wall - (origin - at).as_secs_f64()
-    }
+    registry::clock::at(at) as f64 / 1e9
 }
 
 /// The owner a request names.

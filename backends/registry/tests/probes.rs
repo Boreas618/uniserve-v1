@@ -22,7 +22,7 @@ fn builtins(functions: &[Function]) -> Runtime {
         registry::tree_builtins().expect("the built-in packages build"),
         None,
         functions,
-        Box::new(Unread),
+        std::sync::Arc::new(Unread),
         Budget::MODEL,
     )
     .expect("the probes attach")

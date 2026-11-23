@@ -88,7 +88,10 @@ fn registry() -> Registry {
     Registry::new(
         Some(&builtins()),
         Some(&deployment()),
-        Objects::new(),
+        Objects::new(
+            std::sync::Arc::new(registry::Unread),
+            std::sync::Arc::new(registry::Discard),
+        ),
         Budget::MODEL,
     )
     .expect("both modules load")

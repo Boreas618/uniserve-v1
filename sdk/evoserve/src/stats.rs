@@ -1,8 +1,9 @@
 //! `stats`: the metrics a package writes and the time series it reads.
 //!
-//! A probe writes counters, gauges and histograms. The base keeps each as a time series, prints
-//! it on the serving command's output, exports it at `/metrics`, and lends it to schedules and
-//! controllers, which read a window of it by name.
+//! A package writes counters, gauges and histograms. The base keeps each as a time series, prints
+//! it on the serving command's output, exports it at `/metrics`, and lends it to every package,
+//! whatever interface it implements, which reads a window of it by name: every host of a package
+//! lends the same `Stats` and `Series` objects, as it lends the clock and the log.
 
 use crate::base;
 use crate::time::Duration;

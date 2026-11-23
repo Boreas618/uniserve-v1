@@ -419,7 +419,7 @@ impl ShapeHost {
     /// ([`super::TensorHost::into_objects`]).
     pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
         let host = Arc::new(Mutex::new(self));
-        let mut objects = Objects::new();
+        let mut objects = crate::stats::objects();
         // The checkpoint is lent to a model for the call that opens it.
         objects.register_backend(ShapeCheckpointBackend(Arc::clone(&host)));
         objects.register_backend(ShapeTensorBackend(Arc::clone(&host)));

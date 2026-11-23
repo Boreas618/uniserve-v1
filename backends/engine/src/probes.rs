@@ -6,8 +6,8 @@
 //! (`proto::config::EngineConfig::builtins`) and the probes of its deployment's module, attached
 //! to the functions the engine calls and launches. A call of an attached function is recorded where
 //! it returns as a [`Closed`] and passed to that thread ([`close`]), so no step waits for a probe;
-//! the metrics the probes wrote leave with the next statistics of a scheduler ([`take`]), which
-//! the daemon keeps as the deployment's time series.
+//! the metrics the probes wrote leave with the next statistics of a scheduler
+//! (`crate::stats::take`), which the daemon keeps as the deployment's time series.
 //!
 //! The functions the engine knows, and how each is observed:
 //!
@@ -31,11 +31,10 @@
 use std::collections::BTreeSet;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
 use arc_swap::ArcSwap;
 use proto::config::Package;
-use registry::{Budget, Closed, Module, Probes, Runtime, Sample, Unread};
+use registry::{Budget, Closed, Module, Probes, Runtime, Sample};
 use service::lock;
 use evoserve::probe::Function;
 
@@ -43,12 +42,10 @@ use evoserve::probe::Function;
 /// the spans beyond, counted in the log, and never slows the loop.
 const QUEUE: usize = 1 << 16;
 
-/// The process's probe runtime: the thread's queue, what its probes attached to, and the
-/// metrics they wrote.
+/// The process's probe runtime: the thread's queue and what its probes attached to.
 struct Probing {
     sender: Mutex<std::sync::mpsc::SyncSender<Message>>,
     attached: ArcSwap<Probes>,
-    samples: Mutex<Vec<Sample>>,
 }
 
 enum Message {
@@ -77,7 +74,6 @@ pub(crate) fn start(builtins: &Package, package: Option<&Package>) {
         Probing {
             sender: Mutex::new(sender),
             attached: ArcSwap::from_pointee(attached.unwrap_or_default()),
-            samples: Mutex::new(Vec::new()),
         }
     });
     load(probing, builtins, package);
@@ -133,25 +129,6 @@ pub(crate) fn close_sync(closed: Closed) -> Vec<Sample> {
     rx.recv().unwrap_or_default()
 }
 
-/// The metrics the probes wrote since the last take.
-pub(crate) fn take() -> Vec<Sample> {
-    PROBING
-        .get()
-        .map(|probing| std::mem::take(&mut *lock(&probing.samples)))
-        .unwrap_or_default()
-}
-
-/// Nanoseconds since the UNIX epoch now: the base's clock, which spans state.
-pub(crate) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos() as u64)
-}
-
-/// Nanoseconds since the UNIX epoch at the monotonic instant `instant`.
-pub(crate) fn unix(instant: std::time::Instant) -> u64 {
-    now().saturating_sub(instant.elapsed().as_nanos() as u64)
-}
 
 /// The probe thread: closes spans, loads the runtime again when the serving generation's
 /// packages change, and publishes what the probes wrote. It holds no runtime until the first
@@ -186,12 +163,7 @@ fn run(receiver: &Receiver<Message>) {
                 if let Some(runtime) = runtime.as_mut() {
                     // Flush any samples left by prior messages into the shared queue first so this
                     // reply contains strictly the samples produced by `closed`.
-                    let mut prior = runtime.take();
-                    if !prior.is_empty()
-                        && let Some(probing) = PROBING.get()
-                    {
-                        lock(&probing.samples).append(&mut prior);
-                    }
+                    crate::stats::write(runtime.take());
                     if let Err(error) = runtime.close(*closed) {
                         tracing::warn!("a probe failed on a span: {error}");
                     } else {
@@ -203,12 +175,7 @@ fn run(receiver: &Receiver<Message>) {
             }
         }
         if let Some(runtime) = runtime.as_mut() {
-            let mut samples = runtime.take();
-            if !samples.is_empty()
-                && let Some(probing) = PROBING.get()
-            {
-                lock(&probing.samples).append(&mut samples);
-            }
+            crate::stats::write(runtime.take());
         }
     }
 }
@@ -252,7 +219,7 @@ fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option
         builtins,
         deployment.map(|(_, module)| module),
         &functions,
-        Box::new(Unread),
+        Arc::clone(crate::stats::store()) as Arc<dyn registry::Series>,
         Budget::MODEL,
     )
     .inspect_err(|error| tracing::warn!("the engine's probes do not load: {error}"))

@@ -58,7 +58,7 @@ impl Scheduler {
     /// UNIX epoch): the queue it decided over, every running and waiting request with its
     /// record, and the groups.
     pub(super) fn close_pick(&self, start: u64) {
-        let end = crate::probes::now();
+        let end = registry::clock::now();
         prune_completed_requests(self);
         let view = |id: &super::RequestId| {
             let request = self.requests.get(id)?;
@@ -101,7 +101,7 @@ impl Scheduler {
         let roundtrip_us = [timing.device_us, timing.copy_us, timing.host_us]
             .into_iter()
             .fold(timing.queued_us, u64::saturating_add);
-        let end = crate::probes::now();
+        let end = registry::clock::now();
         let start = end.saturating_sub(roundtrip_us.saturating_mul(1_000));
 
         // Each request's tokens are its call's rows of a token batch, one row of a media batch.
@@ -174,8 +174,8 @@ fn prune_completed_requests(scheduler: &Scheduler) {
 /// admission instant across subsequent decode steps) and `emitted_at` whenever new tokens are
 /// emitted (`newly_emitted` from `close_run`, or `request.generated()` advancing on later polls).
 fn record(request: &Request, newly_emitted: Option<(u64, u32)>) -> Record {
-    let arrived = crate::probes::unix(request.arrival);
-    let progress = crate::probes::unix(request.last_progress).max(arrived);
+    let arrived = registry::clock::at(request.arrival);
+    let progress = registry::clock::at(request.last_progress).max(arrived);
     let current_generated = request.generated();
     let (emitted_now, added_tokens) = match newly_emitted {
         Some((ts, count)) => (Some(ts.max(arrived)), count),

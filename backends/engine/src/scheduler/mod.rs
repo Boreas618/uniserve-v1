@@ -86,8 +86,11 @@ use group::resolved;
 use kv::Kv;
 pub use package::Fault;
 pub(crate) use package::ISOLATION_KEY;
-pub use package::{Preparation, Prepared};
 use package::Schedule;
+pub use package::{Preparation, Prepared};
+/// A schedule's object table, which the process's tests read beside every other host's.
+#[cfg(test)]
+pub(crate) use package::{Records, objects};
 pub(crate) use request::{Blocks, Request, RequestStatus};
 use schedule::Deferred;
 pub(crate) use types::Budget;
@@ -822,7 +825,7 @@ impl Scheduler {
             self.judge_calls();
             let ready = self.ready_with_room();
             let view = self.kv.observed();
-            let picked = Self::picks_observed().then(crate::probes::now);
+            let picked = Self::picks_observed().then(registry::clock::now);
             let batches = self.schedule();
             if let Some(start) = picked {
                 self.close_pick(start);

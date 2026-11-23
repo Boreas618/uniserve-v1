@@ -42,6 +42,7 @@ mod profiling;
 mod reaper;
 pub mod runner;
 pub mod scheduler;
+mod stats;
 pub mod worker;
 
 pub use process::handlers;

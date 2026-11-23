@@ -11,13 +11,10 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use evoserve::controller::{Event, Trial};
-use evoserve::interface::Interface;
-use evoserve::objects::{ClockObject, ControllerHostObject, LogObject, SeriesObject, StatsObject};
+use evoserve::objects::ControllerHostObject;
 use evoserve::options::Options;
 use evoserve::time::Duration;
-use registry::{
-    Access, Budget, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Objects, Registry,
-};
+use registry::{Access, Budget, Module, Objects, Registry};
 
 /// Interface name of deployment controllers.
 const INTERFACE: &str = "Controller";
@@ -81,15 +78,31 @@ impl SeriesReadings {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ControllerContext {
     pub(crate) trial: Option<Trial>,
+    /// The call's instant on the base's clock (nanoseconds since the UNIX epoch), at which the
+    /// controllers called periodically are due ([`Asked::Due`]).
     pub(crate) now_ns: u64,
+    /// The readings the call lends of the update it judges (`TuneControllers::series`), each the
+    /// daemon's reading over the span it judges: a controller reading one of these names reads
+    /// it whatever window it asks, and every other name of the deployment's series
+    /// (`crate::stats::store`) over the window it asks.
     pub(crate) series: BTreeMap<String, SeriesReadings>,
     /// The lifecycle events the call lends (`controller::events()`), oldest first.
     pub(crate) events: Vec<Event>,
 }
 
+/// What a controller's call lends it, which the host replaces before each call.
 #[derive(Clone)]
-struct SharedState {
+pub(super) struct SharedState {
     ctx: Arc<ArcSwap<ControllerContext>>,
+}
+
+impl SharedState {
+    /// The state of a host that lends `ctx` until its next call.
+    pub(super) fn new(ctx: ControllerContext) -> Self {
+        Self {
+            ctx: Arc::new(ArcSwap::from_pointee(ctx)),
+        }
+    }
 }
 
 impl ControllerHostObject for SharedState {
@@ -102,124 +115,47 @@ impl ControllerHostObject for SharedState {
     }
 }
 
-impl ClockObject for SharedState {
-    fn now(&self) -> u64 {
-        self.ctx.load().now_ns
+/// The series a controller reads: the readings its call lends of the update it judges, by name,
+/// and the deployment's series over the window asked for every other name.
+struct CallSeries(SharedState);
+
+impl CallSeries {
+    fn lent(&self, name: &str) -> Option<SeriesReadings> {
+        self.0.ctx.load().series.get(name).copied()
     }
 }
 
-impl LogObject for SharedState {
-    fn log(&mut self, level: u32, message: &str) {
-        match level {
-            0 => tracing::error!(target: "evoserve::controller", "{message}"),
-            1 => tracing::warn!(target: "evoserve::controller", "{message}"),
-            2 => tracing::info!(target: "evoserve::controller", "{message}"),
-            _ => tracing::debug!(target: "evoserve::controller", "{message}"),
+impl registry::Series for CallSeries {
+    fn quantile(&self, name: &str, window: std::time::Duration, quantile: f64) -> f64 {
+        match self.lent(name) {
+            Some(lent) if quantile >= 0.9 => lent.p99,
+            Some(lent) => lent.p50,
+            None => crate::stats::store().quantile(name, window, quantile),
         }
     }
-}
 
-struct ControllerStats;
-
-impl InterfaceBackend for ControllerStats {
-    fn interface(&self) -> &'static str {
-        <dyn StatsObject as Interface>::NAME
+    fn rate(&self, name: &str, window: std::time::Duration) -> f64 {
+        self.lent(name).map_or_else(
+            || crate::stats::store().rate(name, window),
+            |lent| lent.rate,
+        )
     }
 
-    fn access(&self, method: u32) -> Access {
-        <dyn StatsObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Write)
+    fn sum(&self, name: &str, window: std::time::Duration) -> f64 {
+        self.lent(name)
+            .map_or_else(|| crate::stats::store().sum(name, window), |lent| lent.sum)
     }
 
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        _handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        match method {
-            0 => {
-                let (name,): (String,) = evoserve::abi::decode(input)?;
-                // The series is the instance's until it ends.
-                let handle = handles
-                    .lend(
-                        <dyn SeriesObject as Interface>::NAME,
-                        ObjectEntry::Payload(Box::new(name)),
-                        registry::Extent::whole(),
-                        Access::Read,
-                        registry::Term::Mount,
-                    )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
-                registry::ok_reply(&handle)
-            }
-            1 => {
-                let (_kind, _message, _value): (u32, Vec<u8>, f64) = evoserve::abi::decode(input)?;
-                registry::ok_reply(&())
-            }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
-        }
-    }
-}
-
-struct ControllerSeries(SharedState);
-
-impl InterfaceBackend for ControllerSeries {
-    fn interface(&self) -> &'static str {
-        <dyn SeriesObject as Interface>::NAME
+    fn max(&self, name: &str, window: std::time::Duration) -> f64 {
+        self.lent(name)
+            .map_or_else(|| crate::stats::store().max(name, window), |lent| lent.max)
     }
 
-    fn access(&self, method: u32) -> Access {
-        <dyn SeriesObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Read)
-    }
-
-    fn call(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        let name = handles
-            .check(handle, self.interface(), Access::Read)
-            .ok()
-            .and_then(ObjectEntry::downcast_ref::<String>)
-            .cloned();
-        let snap = self.0.ctx.load();
-        let entry = name.as_deref().and_then(|n| snap.series.get(n));
-        match method {
-            0 => {
-                let (_window_ns, quantile): (u64, f64) = evoserve::abi::decode(input)?;
-                let value = entry.map_or(f64::NAN, |s| if quantile >= 0.9 { s.p99 } else { s.p50 });
-                registry::ok_reply(&value)
-            }
-            1 => {
-                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                let value = entry.map_or(f64::NAN, |s| s.rate);
-                registry::ok_reply(&value)
-            }
-            2 => {
-                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                let value = entry.map_or(0.0, |s| s.sum);
-                registry::ok_reply(&value)
-            }
-            3 => {
-                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                let value = entry.map_or(f64::NAN, |s| s.max);
-                registry::ok_reply(&value)
-            }
-            4 => {
-                let (_window_ns,): (u64,) = evoserve::abi::decode(input)?;
-                let value = entry.map_or(0, |s| s.count);
-                registry::ok_reply(&value)
-            }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
-        }
+    fn count(&self, name: &str, window: std::time::Duration) -> u64 {
+        self.lent(name).map_or_else(
+            || crate::stats::store().count(name, window),
+            |lent| lent.count,
+        )
     }
 }
 
@@ -284,6 +220,18 @@ impl Tuned {
     }
 }
 
+/// The object table of a controller's instance: what every host lends
+/// (`crate::stats::objects`), its series read through the call ([`CallSeries`]), with the update
+/// it judges and the lifecycle events it is lent (`ControllerHost`).
+pub(super) fn objects(shared: &SharedState) -> Objects {
+    let mut objects = Objects::new(
+        Arc::new(CallSeries(shared.clone())),
+        Arc::new(crate::stats::Written),
+    );
+    objects.register_service::<dyn ControllerHostObject>(Box::new(shared.clone()), Access::Read);
+    objects
+}
+
 /// Engine-hosted wasm [`Controller`](evoserve::controller::Controller) runtime.
 pub(crate) struct ControllerHost {
     registry: Registry,
@@ -296,18 +244,8 @@ pub(crate) struct ControllerHost {
 impl ControllerHost {
     /// Opens a controller runtime layered over `builtins` and an optional deployment `package`.
     pub(crate) fn open(builtins: &Module, package: Option<&Module>) -> Result<Self, String> {
-        let shared = SharedState {
-            ctx: Arc::new(ArcSwap::from_pointee(ControllerContext::default())),
-        };
-        let mut objects = Objects::new();
-        objects
-            .register_service::<dyn ControllerHostObject>(Box::new(shared.clone()), Access::Read);
-        objects.register_service::<dyn ClockObject>(Box::new(shared.clone()), Access::Read);
-        objects.register_service::<dyn LogObject>(Box::new(shared.clone()), Access::Write);
-        objects.register_backend_service(ControllerStats, Access::Write);
-        objects.register_backend(ControllerSeries(shared.clone()));
-
-        let registry = Registry::with_builtins(builtins, package, objects, Budget::MODEL)
+        let shared = SharedState::new(ControllerContext::default());
+        let registry = Registry::with_builtins(builtins, package, objects(&shared), Budget::MODEL)
             .map_err(|error| format!("opening controller host registry: {error}"))?;
         Ok(Self {
             registry,

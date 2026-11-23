@@ -20,6 +20,7 @@ use storage::runtime::{self, Cause, Completion, GroupId, Groups, Medium};
 use evoserve::schedule::{Block, BlockId};
 use evoserve::time::Instant as Moment;
 
+use super::super::types::base_nanos;
 use super::super::{Request, WorkerGroup, monotonic_nanos};
 use super::{DEVICE, HOST, Kv, REMOTE};
 
@@ -856,7 +857,7 @@ impl Kv {
             .filter_map(|&id| self.cache.get(&id).map(|row| (id, row)))
             .take(SHORTAGE_BLOCKS)
             .map(|(id, row)| {
-                let used_at = Moment::from_nanos(row.last_used);
+                let used_at = Moment::from_nanos(base_nanos(row.last_used));
                 Block::new(BlockId(id), 0, used_at, u32::from(row.tokens))
             })
             .collect()
@@ -1053,7 +1054,7 @@ impl Kv {
                         .filter_map(|&id| self.cache.get(&id).map(|row| (id, row)))
                         .take(take_count)
                         .map(|(id, row)| {
-                            let used_at = Moment::from_nanos(row.last_used);
+                            let used_at = Moment::from_nanos(base_nanos(row.last_used));
                             Block::new(BlockId(id), 0, used_at, u32::from(row.tokens))
                         });
                     loop {
