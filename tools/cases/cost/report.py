@@ -71,6 +71,8 @@ COSTS = (
     ("boundary", "fuel_per_call", "next"),
     ("boundary", "fuel_per_call", "reject"),
     ("boundary", "fuel_per_call", "pick"),
+    ("boundary", "us_per_call", "route"),
+    ("boundary", "fuel_per_call", "route"),
     ("checks_us_per_step",),
     ("checks_share_of_step",),
     ("clock_bias_us_per_step",),
@@ -523,8 +525,10 @@ COST_NOTE = (
 BOUNDARY_NOTE = (
     "Host time per call (encoding, the call with its crossings back into the "
     "base, decoding) and fuel per call (WebAssembly instructions executed). "
-    "`views` is the step's queue made for the schedule, per step. The buffer "
-    "pool's ledger runs on the Storage Server's thread, beside the step."
+    "`views` is the step's queue made for the schedule, per step; `route` is "
+    "the engine process's routing decision of a request (protocol.md section "
+    "11.1), off the step. The buffer pool's ledger runs on the Storage "
+    "Server's thread, beside the step."
 )
 
 #: The mismatches between the systems that protocol.md section 9 discloses.
@@ -645,7 +649,7 @@ def summary_md(results: dict) -> str:
     for name, data in evo.items():
         a = data["aggregate"]
         cells = [name[1:]]
-        for call in ("next", "reject", "pick"):
+        for call in ("next", "reject", "pick", "route"):
             cells.append(cell(a.get(f"boundary.us_per_call.{call}"), 2))
             cells.append(cell(a.get(f"boundary.fuel_per_call.{call}"), 0))
         cells.append(cell(a.get("boundary.us_per_step.views")))
@@ -653,7 +657,8 @@ def summary_md(results: dict) -> str:
         cells.append(cell(a.get("buffer_pool.inputs_per_step")))
         rows.append(cells)
     header = ["c", "next µs", "next fuel", "reject µs", "reject fuel"]
-    header += ["pick µs", "pick fuel", "views µs/step"]
+    header += ["pick µs", "pick fuel", "route µs", "route fuel"]
+    header += ["views µs/step"]
     header += ["pool µs/step", "pool inputs/step"]
     lines += ["", "## EvoServe: the WebAssembly boundary", "", BOUNDARY_NOTE]
     lines += [""] + table(header, rows)
