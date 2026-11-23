@@ -3086,7 +3086,12 @@ impl MainProcess {
         }));
     }
 
-    fn prepared(&mut self, generation: u64, update: u64, prepared: Result<(Prepared, Vec<String>)>) {
+    fn prepared(
+        &mut self,
+        generation: u64,
+        update: u64,
+        prepared: Result<(Prepared, Vec<String>)>,
+    ) {
         // A preparation of an update the engine no longer prepares for (rolled back, and the
         // same generation number prepared again for another) answers nothing.
         if update != self.updating {
