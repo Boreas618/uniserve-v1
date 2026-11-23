@@ -9,8 +9,12 @@
 //!
 //! When a deployment's handler traps or faults after commit, [`HandlerHost`] calls
 //! `Registry::unregister("Handler", key)` so `evoserve-builtins` takes over immediately without
-//! dropping the open connection or losing buffered bytes.
+//! dropping the open connection or losing buffered bytes. The host records the key as disabled
+//! ([`HandlerHost::disabled`]), so that its owner disables the same handler in every other
+//! instance of the program ([`HandlerHost::disable`]): one fault ends the deployment's handler for
+//! the engine, as sched_ext's error exit ends a BPF scheduler for every CPU.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -645,7 +649,9 @@ pub struct HandlerHost {
     registry: Registry,
     context: Arc<ArcSwap<HandlerContext>>,
     key: String,
-    unregistered: usize,
+    /// The keys whose deployment handler this instance unregistered after it faulted, or that
+    /// its owner disabled because another instance's faulted.
+    disabled: BTreeSet<String>,
 }
 
 impl HandlerHost {
@@ -675,7 +681,7 @@ impl HandlerHost {
             registry,
             context: shared,
             key: key.into(),
-            unregistered: 0,
+            disabled: BTreeSet::new(),
         })
     }
 
@@ -685,10 +691,21 @@ impl HandlerHost {
         self.context.store(Arc::new(context));
     }
 
-    /// Number of times a faulting deployment handler was unregistered back to
-    /// `evoserve-builtins`.
-    pub fn unregistered_count(&self) -> usize {
-        self.unregistered
+    /// The keys whose deployment handler is disabled in this instance: it faulted here and was
+    /// unregistered, or [`Self::disable`] disabled it.
+    pub fn disabled(&self) -> impl Iterator<Item = &str> {
+        self.disabled.iter().map(String::as_str)
+    }
+
+    /// Unregisters the deployment's handler at `key` from this instance, as its fault in another
+    /// instance of the same program unregistered it there, so the handler it covered serves this
+    /// instance's calls too. Nothing changes when no deployment handler is registered at `key`.
+    pub fn disable(&mut self, key: &str) {
+        if self.registry.resolves_in_deployment(INTERFACE, key)
+            && self.registry.unregister(INTERFACE, key)
+        {
+            self.disabled.insert(key.to_owned());
+        }
     }
 
     /// Resolves which registered `Handler` key serves the HTTP request path `path` on a listener
@@ -975,7 +992,7 @@ impl HandlerHost {
                 if self.registry.resolves_in_deployment(INTERFACE, key) =>
             {
                 if self.registry.unregister(INTERFACE, key) {
-                    self.unregistered += 1;
+                    self.disabled.insert(key.to_owned());
                     fell_back(key, &err);
                     self.call_accept(key, bytes)?
                 } else {
@@ -1054,7 +1071,7 @@ impl HandlerHost {
                 if self.registry.resolves_in_deployment(INTERFACE, key) =>
             {
                 if self.registry.unregister(INTERFACE, key) {
-                    self.unregistered += 1;
+                    self.disabled.insert(key.to_owned());
                     fell_back(key, &err);
                     self.call_respond(key, request, outputs)
                 } else {

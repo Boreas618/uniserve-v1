@@ -372,6 +372,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-handler-trap"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
+]
+
+[[package]]
 name = "deployment-hierarchical"
 version = "2.0.0"
 dependencies = [
