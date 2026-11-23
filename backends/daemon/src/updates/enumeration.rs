@@ -205,6 +205,7 @@ fn configurations() -> Vec<Configuration> {
         Configuration {
             share: WHOLE / 2,
             relaunch: Some((9, 22)),
+            depth: 7,
             ..epoch("epoch-share", PreviousEpoch::Weights)
         },
         Configuration {
