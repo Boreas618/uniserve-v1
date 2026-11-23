@@ -4,10 +4,11 @@
 use std::io;
 use std::os::fd::OwnedFd;
 
-/// A memfd named `name` of `bytes`, backed by huge pages when the host has
+/// A memfd named `name` of at least `bytes`, backed by huge pages when the host has
 /// them to give, whose pages are allocated on `numa_node` when one is
-/// given: a rank's part of a host region, or the host copy of an epoch's
-/// weights.
+/// given: a rank's part of a host region, a worker's host storage, or the host copy of an
+/// epoch's weights. Returns the memfd and its size as made, a whole number of huge pages when
+/// huge pages back it: the size the server's ledger counts.
 ///
 /// Memory created `sealable` takes seals until the server seals it read-only once it holds
 /// published content ([`seal_read_only`]); any other memory is created with every seal closed,
@@ -17,7 +18,7 @@ pub(crate) fn shared_memory(
     bytes: u64,
     numa_node: Option<u32>,
     sealable: bool,
-) -> io::Result<OwnedFd> {
+) -> io::Result<(OwnedFd, u64)> {
     use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 
     // Huge pages hold the memory in fewer TLB entries for the copies that
@@ -49,7 +50,7 @@ pub(crate) fn shared_memory(
     if let Some(node) = numa_node {
         prefer_node(&descriptor, size, node)?;
     }
-    Ok(descriptor)
+    Ok((descriptor, size))
 }
 
 /// Makes the memory of `descriptor`, created [`shared_memory`] `sealable`, read-only from now on
@@ -165,7 +166,8 @@ mod tests {
             .find(|node| allowed[*node as usize / 64] & 1 << (node % 64) != 0)
             .unwrap();
         let bytes = 4 << 20;
-        let descriptor = shared_memory("evoserve-host-memory", bytes, Some(node), false).unwrap();
+        let (descriptor, _) =
+            shared_memory("evoserve-host-memory", bytes, Some(node), false).unwrap();
 
         // A process's first touch allocates the pages, wherever it runs.
         // SAFETY: a new shared mapping of the memfd, unmapped below.
@@ -224,7 +226,7 @@ mod tests {
         use rustix::mm::ProtFlags;
 
         let bytes = 4 << 20;
-        let published = shared_memory("evoserve-published", bytes, None, true).unwrap();
+        let (published, _) = shared_memory("evoserve-published", bytes, None, true).unwrap();
         let length = bytes as usize;
         assert!(maps(&published, length, ProtFlags::READ | ProtFlags::WRITE));
         seal_read_only(&published).unwrap();
@@ -235,7 +237,7 @@ mod tests {
         ));
         assert!(maps(&published, length, ProtFlags::READ));
 
-        let mutable = shared_memory("evoserve-mutable", bytes, None, false).unwrap();
+        let (mutable, _) = shared_memory("evoserve-mutable", bytes, None, false).unwrap();
         assert!(seal_read_only(&mutable).is_err());
         assert!(maps(&mutable, length, ProtFlags::READ | ProtFlags::WRITE));
     }

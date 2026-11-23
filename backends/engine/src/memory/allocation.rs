@@ -187,7 +187,7 @@ impl Storage {
 
     /// Device storage of segments of `lengths` bytes back to back, each a multiple of the
     /// allocation granularity, none mapped yet ([`Storage::create_segment`],
-    /// [`Storage::import_segment`]), addressed by `device` and every device in `access` once
+    /// [`Storage::import_segments`]), addressed by `device` and every device in `access` once
     /// mapped. Another process maps each segment by its own descriptor, never the storage as one
     /// allocation.
     pub(crate) fn segmented(
@@ -217,8 +217,9 @@ impl Storage {
         }
     }
 
-    /// Creates the storage of segment `index` and returns its descriptor for the Storage Server
-    /// to retain. Contents are uninitialized.
+    /// Creates the storage of segment `index`, this process's own, and returns its descriptor.
+    /// Contents are uninitialized. Retained segments are created by the Storage Server instead
+    /// and mapped through [`Storage::import_segments`].
     pub(crate) fn create_segment(&self, index: usize) -> Result<OwnedFd> {
         Ok(lock(self.segments()?).create(index)?)
     }
@@ -266,35 +267,6 @@ impl Storage {
         Ok(Arc::new(Self {
             kind: Kind::Mapped(Mutex::new(mapping)),
         }))
-    }
-
-    /// New device storage for the Storage Server to retain, of at least `bytes`, mapped
-    /// read-write for `device` and every device in `access`, and the descriptor that publishes
-    /// it. Contents are uninitialized.
-    ///
-    /// The creating allocation is released at once and the storage is used through a mapping of
-    /// its descriptor, as a later worker maps it, so that retained storage is uniformly held
-    /// through descriptors, which NVML attributes to no process.
-    pub(crate) fn retained(
-        device: DeviceId,
-        bytes: usize,
-        access: &[DeviceId],
-    ) -> Result<(Arc<Self>, OwnedFd)> {
-        let created = DeviceAllocation::retainable(device, bytes, access)?;
-        let descriptor = created.export_descriptor()?.ok_or_else(|| {
-            Error::Invariant("a retainable allocation exports a descriptor".into())
-        })?;
-
-        let storage = Self::map_device(
-            &descriptor,
-            created.len(),
-            device,
-            access,
-            Protection::ReadWrite,
-        )?;
-        drop(created);
-
-        Ok((storage, descriptor))
     }
 
     /// Maps host storage the Storage Server keeps, `bytes` long, through its `descriptor`,

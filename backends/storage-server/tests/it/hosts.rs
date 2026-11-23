@@ -253,6 +253,8 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
     // its host's Storage Server; the head states where the reader's lies.
     let buffers = [memfd(&[0; 1024]), memfd(&[0; 1024])];
     let mut ranks = Vec::new();
+    // The storages each host's server created for the buffers, which its copies write.
+    let mut stored = Vec::new();
     let mut claims = Vec::new();
     for ((server, group, name), buffer) in [(&here, "writer", 10), (&there, "reader", 11)]
         .into_iter()
@@ -264,9 +266,10 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         claims.push(claim);
         let mut worker = rank(&server.socket, group, 0, claim);
         let buffer_tensor = tensor(key(name), "products", 0, 0, Sharing::Private);
-        worker
+        let created = worker
             .put_whole(vec![buffer_tensor], &[(host(1024), buffer.as_fd())])
             .unwrap();
+        stored.extend(created);
         ranks.push(worker);
     }
     ranks[0]
@@ -312,7 +315,7 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
     };
     assert_eq!(writer.ask(allocate), allocated);
     let product = pattern(512, 7);
-    buffers[0].write_all_at(&product, 0).unwrap();
+    stored[0].write_all_at(&product, 0).unwrap();
 
     // The crossing takes a run in the reader's buffer, which the other
     // host's Transfer Server fills from this host's.
@@ -329,8 +332,8 @@ fn a_crossing_copies_a_product_into_a_main_process_of_another_host_through_that_
         evicted: Vec::new(),
     };
     assert_eq!(writer.ask(crossing), replicated);
-    assert_eq!(read(&buffers[1], 0, 512), product);
-    assert_eq!(read(&buffers[1], 512, 512), [0; 512], "only the run moves");
+    assert_eq!(read(&stored[1], 0, 512), product);
+    assert_eq!(read(&stored[1], 512, 512), [0; 512], "only the run moves");
 }
 
 /// Another host's Storage Server as this host's helpers reach it: a listener on the loopback
@@ -448,9 +451,10 @@ fn writing_for(here: &Running, peer: &str) -> (Scheduler, u8, u8, Vec<Box<dyn st
         .unwrap();
     let mut worker = rank(&here.socket, "writer", 0, claim);
     let products_tensor = tensor(key(10), "products", 0, 0, Sharing::Private);
-    worker
+    let buffer = worker
         .put_whole(vec![products_tensor], &[(host(1024), buffer.as_fd())])
-        .unwrap();
+        .unwrap()
+        .remove(0);
     worker
         .place(
             "products a".into(),

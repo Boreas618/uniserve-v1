@@ -33,15 +33,17 @@
 //! part by the segment the region's segment table names (the epoch that created it and its
 //! ordinal), and a storage that is not split into segments by the epoch of the table's first
 //! segment ([`ExclusiveConfig::epoch`]). Every epoch that names the region, a standby and a
-//! restarted engine of the same scope map the same storages, writable, with an access that
-//! records no writer (`Mode::Region`): the buffer pool, not a writer, keeps the blocks they
-//! write apart, so nothing of the cache is copied or passed on between them.
+//! restarted engine of the same scope map the same storages, writable, each as a standby of them
+//! that is never promoted to their writer (`Mode::Standby`): the buffer pool, not a writer, keeps
+//! the blocks they write apart, so nothing of the cache is copied or passed on between them, and
+//! a new claim of the deployment fences every process that maps them. The server creates each
+//! storage ([`Client::allocate`]) and the rank maps the descriptor it grants.
 //!
 //! A rank makes no Storage Server call while it serves: only at startup, when the segments of
 //! its planes are given back or created again, and at its orderly close.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -485,7 +487,7 @@ impl StorageClient {
     /// The Storage Server's half of taking the segmented storage of `config`, whose parts are
     /// retained under `keys` in their order: only the parts whose `create` is set (the segments
     /// the buffer pool's table grants, or that a fresh start is about to grant) are requested from
-    /// the server as `Mode::Region`. Parts with `create == false` stay unmapped, and any leftover
+    /// the server as `Mode::Standby`. Parts with `create == false` stay unmapped, and any leftover
     /// retained storages of `config.name` in this epoch outside the taken set (such as orphan
     /// segments left by a process killed mid-grow before `grant` or mid-release after `withdraw`)
     /// are released so a relaunch opens cleanly and later grows do not collide with stale keys.
@@ -514,7 +516,7 @@ impl StorageClient {
         } else {
             state
                 .client
-                .get(wanted, Mode::Region, Vec::new())
+                .get(wanted, Mode::Standby, Vec::new())
                 .map_err(|error| storage_error("taking a segmented storage", error))?
         };
 
@@ -653,13 +655,16 @@ impl StorageClient {
             })
     }
 
-    /// Allocates, maps, and publishes `requests` (each `(plane_index, part_index, key)`) across
-    /// `planes` in one atomic Storage Server `put`.
+    /// Has the Storage Server create, then maps and publishes, `requests` (each
+    /// `(plane_index, part_index, key)`) across `planes` in one atomic Storage Server `put`.
     ///
-    /// Each mapped segment part receives its own physical VMM allocation mapped at offset 0
-    /// (CUDA's `cuMemMap` requires `offset == 0`), and every created part across all planes is
-    /// admitted against the GPU quota and published together. On any failure, every newly mapped
-    /// part across all planes is unmapped before returning the error.
+    /// Each segment part is a device allocation of its own the server creates
+    /// ([`Client::allocate`]), admitted against the GPU's quota at the size its creator made it,
+    /// and mapped at its part's offset through the granted descriptor (CUDA's `cuMemMap` maps a
+    /// whole allocation from its offset 0); the parts of one plane are mapped together. Every
+    /// created part across all planes is published together. On any failure, every newly mapped
+    /// part across all planes is unmapped before returning the error; the server frees the
+    /// allocations no put named when the rank's connection closes.
     fn create_and_publish_segments(
         state: &mut State,
         planes: &[(&SegmentedConfig<'_>, &Storage)],
@@ -671,29 +676,30 @@ impl StorageClient {
 
         let mut mapped_by_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
         let mut tensors = Vec::with_capacity(requests.len());
-        let mut records_and_fds: Vec<(StorageRecord, OwnedFd)> = Vec::with_capacity(requests.len());
+        let mut storages: Vec<u64> = Vec::with_capacity(requests.len());
 
         let result: Result<()> = (|| {
+            // Each plane's granted descriptors, by part, mapped once the plane's parts are all
+            // created.
+            let mut granted_by_plane: Vec<Vec<(usize, OwnedFd)>> =
+                (0..planes.len()).map(|_| Vec::new()).collect();
             for &(plane_idx, part_idx, key) in requests {
-                let (config, storage) = planes[plane_idx];
+                let (config, _) = planes[plane_idx];
                 let gpu = state.gpu(config.device)?;
                 let part = &config.parts[part_idx];
                 let bytes = part.length as u64;
-                let descriptor = storage.create_segment(part_idx)?;
-                mapped_by_plane[plane_idx].push(part_idx);
-
-                let storage_idx = u32::try_from(records_and_fds.len())
-                    .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
-                let record = StorageRecord {
-                    location: Location::Device { gpu },
-                    bytes,
-                    // The quota reserves the storages of one segment together, as the cache's.
-                    segment: Some(Segment {
-                        epoch: part.segment.epoch,
-                        ordinal: part.segment.ordinal,
-                    }),
-                    fabric: None,
+                // The quota reserves the storages of one segment together, as the cache's.
+                let segment = Segment {
+                    epoch: part.segment.epoch,
+                    ordinal: part.segment.ordinal,
                 };
+                let (storage_id, _, descriptor) = state
+                    .client
+                    .allocate(Location::Device { gpu }, bytes, Some(segment))
+                    .map_err(|error| storage_error("creating a cache plane's segment", error))?;
+
+                let storage_idx = u32::try_from(storages.len())
+                    .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
                 let mut tensor = byte_tensor(
                     key,
                     segment_name(config.name, part),
@@ -703,16 +709,25 @@ impl StorageClient {
                 );
                 tensor.storage = storage_idx;
                 tensors.push(tensor);
-                records_and_fds.push((record, descriptor));
+                storages.push(storage_id);
+                granted_by_plane[plane_idx].push((part_idx, descriptor));
             }
 
-            let storages: Vec<(StorageRecord, std::os::fd::BorrowedFd<'_>)> = records_and_fds
-                .iter()
-                .map(|(record, descriptor)| (*record, descriptor.as_fd()))
-                .collect();
+            for (plane_idx, granted) in granted_by_plane.iter().enumerate() {
+                if granted.is_empty() {
+                    continue;
+                }
+                let imports: Vec<(usize, &OwnedFd)> = granted
+                    .iter()
+                    .map(|(part_idx, descriptor)| (*part_idx, descriptor))
+                    .collect();
+                planes[plane_idx].1.import_segments(&imports)?;
+                mapped_by_plane[plane_idx].extend(granted.iter().map(|(part_idx, _)| *part_idx));
+            }
+
             state
                 .client
-                .put(tensors, &storages)
+                .put(std::mem::take(&mut storages), std::mem::take(&mut tensors))
                 .map_err(|error| storage_error("publishing a cache plane's segments", error))
         })();
 
@@ -1141,7 +1156,7 @@ impl StorageClient {
             .collect();
         let (got, descriptors) = state
             .client
-            .get(keys.clone(), Mode::Region, Vec::new())
+            .get(keys.clone(), Mode::Standby, Vec::new())
             .map_err(|error| storage_error("taking a region's storage", error))?;
         let mut found: BTreeMap<Key, OwnedFd> = BTreeMap::new();
         let mut held: Vec<Option<OwnedFd>> = descriptors.into_iter().map(Some).collect();
@@ -1155,34 +1170,36 @@ impl StorageClient {
 
         let storage = Storage::segmented(device, &vec![length; keys.len()], access)?;
         let mut tensors = Vec::new();
-        let mut made = Vec::new();
-        // The parts the server holds are mapped together, the rest created.
+        let mut made: Vec<u64> = Vec::new();
+        let mut granted: Vec<(usize, OwnedFd)> = Vec::new();
+        // The parts the server holds are mapped together; the server creates the rest, which are
+        // mapped together too and then published.
         let imported = import_found(&storage, &keys, found)?;
         for (index, (key, name)) in keys.iter().zip(&names).enumerate() {
             if imported[index] {
                 continue;
             }
+            let (storage_id, _, descriptor) = state
+                .client
+                .allocate(Location::Device { gpu }, length as u64, None)
+                .map_err(|error| storage_error("creating a region's storage", error))?;
             let mut tensor = byte_tensor(*key, name.clone(), 0, length as u64, Sharing::Private);
             tensor.storage = u32::try_from(made.len())
                 .map_err(|_| Error::Invalid("a region has too many parts".into()))?;
             tensors.push(tensor);
-            made.push(storage.create_segment(index)?);
+            made.push(storage_id);
+            granted.push((index, descriptor));
         }
 
         if !made.is_empty() {
-            let record = StorageRecord {
-                location: Location::Device { gpu },
-                bytes: length as u64,
-                segment: None,
-                fabric: None,
-            };
-            let storages: Vec<_> = made
+            let imports: Vec<(usize, &OwnedFd)> = granted
                 .iter()
-                .map(|descriptor| (record, descriptor.as_fd()))
+                .map(|(index, descriptor)| (*index, descriptor))
                 .collect();
+            storage.import_segments(&imports)?;
             state
                 .client
-                .put(tensors, &storages)
+                .put(made, tensors)
                 .map_err(|error| storage_error("publishing a region's storage", error))?;
         }
         state.taken.extend(keys.iter().copied());
@@ -1255,8 +1272,10 @@ pub(crate) fn unit_runs(runs: &[CachePlaneRun]) -> Vec<UnitRun> {
 }
 
 /// The storages of a cache's planes are the memory of a buffer pool region: they are taken
-/// with `Mode::Region`, which records no writer and shoots no other process down, so every
-/// epoch that names the region maps them writable at once.
+/// with `Mode::Standby`, which maps them without making the rank their writer and shoots no
+/// other process down, so every epoch that names the region maps them (writable, as the rank
+/// maps them itself) at once; the buffer pool, not a writer, keeps their blocks apart. The rank
+/// is recorded as a standby of each, so a new claim of the deployment fences it.
 impl ExclusiveStorage for StorageClient {
     /// Maps the storages the server holds under the configs' keys, and creates and publishes
     /// the others.
@@ -1273,7 +1292,7 @@ impl ExclusiveStorage for StorageClient {
 
         let (got, descriptors) = state
             .client
-            .get(keys, Mode::Region, Vec::new())
+            .get(keys, Mode::Standby, Vec::new())
             .map_err(|error| storage_error("taking exclusive storages", error))?;
         if !got.missing.is_empty() {
             let taking = got.tensors.iter().map(|tensor| tensor.key).collect();
@@ -1318,21 +1337,31 @@ impl ExclusiveStorage for StorageClient {
                 }
 
                 None => {
-                    let (storage, descriptor) =
-                        Storage::retained(config.device, config.bytes, config.access)?;
-                    let bytes = storage.bytes() as u64;
-                    let record = StorageRecord {
-                        location: Location::Device { gpu: *gpu },
-                        segment: None,
-                        bytes,
-                        fabric: None,
-                    };
-                    let tensor =
-                        byte_tensor(*key, config.name.to_owned(), 0, bytes, Sharing::Private);
+                    // The server creates the storage and the rank maps it through the granted
+                    // descriptor, as a later worker maps it: retained storage is held through
+                    // descriptors alone, which NVML attributes to no process.
+                    let (storage_id, record, descriptor) = state
+                        .client
+                        .allocate(Location::Device { gpu: *gpu }, config.bytes as u64, None)
+                        .map_err(|error| storage_error("creating an exclusive storage", error))?;
+                    let storage = Storage::map_device(
+                        &descriptor,
+                        record.bytes as usize,
+                        config.device,
+                        config.access,
+                        Protection::ReadWrite,
+                    )?;
+                    let tensor = byte_tensor(
+                        *key,
+                        config.name.to_owned(),
+                        0,
+                        record.bytes,
+                        Sharing::Private,
+                    );
 
                     state
                         .client
-                        .put(vec![tensor], &[(record, descriptor.as_fd())])
+                        .put(vec![storage_id], vec![tensor])
                         .map_err(|error| storage_error("publishing an exclusive storage", error))?;
                     (storage, true)
                 }
@@ -1650,9 +1679,10 @@ fn import_found(
     Ok(imported)
 }
 
-/// The record of the one-dimensional byte tensor of `bytes` bytes at byte `offset` of the
-/// storage a `put` carries with it. The server never interprets a tensor's bytes, so every
-/// storage this crate publishes is stated as bytes; its owner knows what they hold.
+/// The record of the one-dimensional byte tensor of `bytes` bytes at byte `offset` of the first
+/// storage a `put` names (the caller sets [`TensorRecord::storage`] for another). The server
+/// never interprets a tensor's bytes, so every storage this crate publishes is stated as bytes;
+/// its owner knows what they hold.
 pub(super) fn byte_tensor(
     key: Key,
     name: String,
@@ -1665,6 +1695,7 @@ pub(super) fn byte_tensor(
         name,
         storage: 0,
         offset,
+        bytes,
         dtype: "uint8".into(),
         shape: vec![bytes],
         strides: vec![1],
@@ -1768,7 +1799,7 @@ mod tests {
 
         // The lost rank (launch generation 6) left its parts of segment 2/0 of the key and the
         // value planes, and a part of the key plane of another length that its relaunch does
-        // not ask for. The server never interprets a storage, so memfds stand in for them.
+        // not ask for. The server never interprets a storage, so host storage stands in for them.
         let (found, next, stale, created) =
             (Key([1; 32]), Key([2; 32]), Key([3; 32]), Key([4; 32]));
         let parts = [
@@ -1786,33 +1817,22 @@ mod tests {
             },
         )
         .unwrap();
-        let memfds: Vec<OwnedFd> = parts
-            .iter()
-            .map(|(_, _, bytes)| {
-                let memfd =
-                    rustix::fs::memfd_create("segment", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
-                rustix::fs::ftruncate(&memfd, *bytes).unwrap();
-                memfd
-            })
-            .collect();
         let mut tensors = Vec::new();
         let mut storages = Vec::new();
-        for (index, ((key, name, bytes), memfd)) in parts.iter().zip(&memfds).enumerate() {
+        for (index, (key, name, bytes)) in parts.iter().enumerate() {
+            let segment = Segment {
+                epoch: EPOCH,
+                ordinal: 0,
+            };
+            let (storage, _, _) = lost
+                .allocate(Location::Host { numa_node: None }, *bytes, Some(segment))
+                .unwrap();
             let mut tensor = byte_tensor(*key, name.clone(), 0, *bytes, Sharing::Private);
             tensor.storage = index as u32;
             tensors.push(tensor);
-            let record = StorageRecord {
-                location: Location::Host { numa_node: None },
-                bytes: *bytes,
-                segment: Some(Segment {
-                    epoch: EPOCH,
-                    ordinal: 0,
-                }),
-                fabric: None,
-            };
-            storages.push((record, memfd.as_fd()));
+            storages.push(storage);
         }
-        lost.put(tensors, &storages).unwrap();
+        lost.put(storages, tensors).unwrap();
         drop(lost);
 
         // The relaunch (generation 7) takes its key plane of segments 2/0, which its predecessor
@@ -1916,33 +1936,22 @@ mod tests {
             },
         )
         .unwrap();
-        let memfds: Vec<OwnedFd> = parts
-            .iter()
-            .map(|_| {
-                let memfd =
-                    rustix::fs::memfd_create("segment", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
-                rustix::fs::ftruncate(&memfd, 4096).unwrap();
-                memfd
-            })
-            .collect();
         let mut tensors = Vec::new();
         let mut storages = Vec::new();
-        for (index, ((key, name, ordinal), memfd)) in parts.iter().zip(&memfds).enumerate() {
+        for (index, (key, name, ordinal)) in parts.iter().enumerate() {
+            let segment = Segment {
+                epoch: EPOCH,
+                ordinal: *ordinal,
+            };
+            let (storage, _, _) = lost
+                .allocate(Location::Host { numa_node: None }, 4096, Some(segment))
+                .unwrap();
             let mut tensor = byte_tensor(*key, name.clone(), 0, 4096, Sharing::Private);
             tensor.storage = index as u32;
             tensors.push(tensor);
-            let record = StorageRecord {
-                location: Location::Host { numa_node: None },
-                bytes: 4096,
-                segment: Some(Segment {
-                    epoch: EPOCH,
-                    ordinal: *ordinal,
-                }),
-                fabric: None,
-            };
-            storages.push((record, memfd.as_fd()));
+            storages.push(storage);
         }
-        lost.put(tensors, &storages).unwrap();
+        lost.put(storages, tensors).unwrap();
         drop(lost);
 
         // Relaunch opens against the buffer pool's granted table: segment 0 granted (`create = true`),

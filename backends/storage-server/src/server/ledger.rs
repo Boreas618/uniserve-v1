@@ -1,0 +1,713 @@
+//! The server's backend of its device storage ledger ([`DeviceStorage`]): the only record of
+//! the storage the server retains, its claims, epochs, writers, quotas, weight moves and the
+//! authority over its buffer pool sessions.
+//!
+//! Each request that changes the ledger becomes one [`Input`]; the server then carries out every
+//! output the input gave ([`Server::take`]) and answers the request from the rest. An effect on
+//! the ledger's behalf (a fence, an allocation, a copy, a session's close, a storage's release)
+//! is made only from an output, and what it came to is fed back by consuming that output
+//! ([`Kill::exited`], [`Allocate::done`], [`Move::done`], [`Close::closed`]).
+//!
+//! The server's loop waits on its clients, its children and its timers at once, so it cannot
+//! hand the ledger a [`machine::Backend`] whose `wait` blocks ([`machine::run`]); and carrying
+//! an output out needs the rest of the server (its connections, its Transfer Server, its buffer
+//! pools), which a backend borrowed beside the ledger could not reach. The server therefore
+//! takes, drains and performs in the same order `machine::run` does, one input at a time.
+//!
+//! The ledger states deployments, scopes, locations and claimants by number. [`Names`] holds
+//! what each number stands for: the names the protocol states, interned as the server first
+//! sees them. GPUs take the location numbers below [`GPUS`], which the ledger's quotas hold on;
+//! host locations take the numbers past them.
+//!
+//! The descriptor of every storage the ledger holds lives in the server's table of storages
+//! ([`Backing`]), under the ledger's number of it; a rank's part of a host region, which lives
+//! with its deployment's buffer pool outside the ledger, is numbered from [`PARTS`] on, a range
+//! the ledger's numbers never reach.
+
+use std::collections::BTreeSet;
+use std::os::fd::OwnedFd;
+
+use ::storage::protocol::{
+    Allocation, Claimant, ErrorKind, Item, Key, Location, Mode, Scope, Sharing, StorageRecord,
+    TensorRecord,
+};
+use evoserve_core::device_storage::{
+    ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId, Refusal,
+    Release, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
+};
+use evoserve_core::machine::{self, Machine as _};
+use serde::{Deserialize, Serialize};
+
+pub(super) use evoserve_core::device_storage::{DeviceStorage, Input};
+
+use super::Server;
+
+/// How many GPUs a host's ledger holds quotas on: the location numbers below it are GPUs, each
+/// given to a GPU's UUID as the server first sees it.
+pub(super) const GPUS: LocationId = 64;
+
+/// The first number of a rank's part of a host region in the server's table of storages: the
+/// ledger numbers its storages from 0 up, and never reaches it.
+pub(super) const PARTS: StorageId = 1 << 63;
+
+/// One storage the server holds: its record, as its creator made it, and the descriptor that
+/// keeps it alive and travels with every response that maps it.
+pub(super) struct Backing {
+    pub(super) record: StorageRecord,
+    pub(super) descriptor: OwnedFd,
+}
+
+/// What the ledger's numbers stand for, interned as the server first sees each name; carried
+/// across an exec with the ledger's image.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(super) struct Names {
+    /// Deployments by number.
+    deployments: Vec<String>,
+    /// Worker scopes by number.
+    scopes: Vec<Scope>,
+    /// GPUs by location number.
+    gpus: Vec<[u8; 16]>,
+    /// Host locations (their NUMA nodes) by location number less [`GPUS`].
+    hosts: Vec<Option<u32>>,
+    /// Each deployment's claimants by the number the ledger knows them by.
+    claimants: Vec<((DeploymentId, Claimant), ClaimantId)>,
+}
+
+impl Names {
+    /// The number of deployment `name`, interned when it has none.
+    pub(super) fn deployment_id(&mut self, name: &str) -> DeploymentId {
+        intern(
+            &mut self.deployments,
+            name,
+            |known| known == name,
+            str::to_owned,
+        )
+    }
+
+    /// The number of deployment `name`, if the server has seen it.
+    pub(super) fn find_deployment(&self, name: &str) -> Option<DeploymentId> {
+        position(&self.deployments, |known| known == name)
+    }
+
+    /// The name of deployment `id`.
+    pub(super) fn deployment(&self, id: DeploymentId) -> &str {
+        self.deployments.get(id as usize).map_or("", String::as_str)
+    }
+
+    /// The number of `scope`, interned when it has none.
+    pub(super) fn scope_id(&mut self, scope: &Scope) -> ScopeId {
+        intern(
+            &mut self.scopes,
+            scope,
+            |known| known == scope,
+            Scope::clone,
+        )
+    }
+
+    /// The numbers of `scopes`, interned when they have none.
+    pub(super) fn scope_ids(&mut self, scopes: &[Scope]) -> Vec<ScopeId> {
+        scopes.iter().map(|scope| self.scope_id(scope)).collect()
+    }
+
+    /// Scope `id`.
+    pub(super) fn scope(&self, id: ScopeId) -> Option<&Scope> {
+        self.scopes.get(id as usize)
+    }
+
+    /// The number of `location`, given to it when it has none; refused for a GPU past the
+    /// [`GPUS`] the ledger holds quotas on.
+    pub(super) fn location_id(
+        &mut self,
+        location: Location,
+    ) -> Result<LocationId, (ErrorKind, String)> {
+        match location {
+            Location::Device { gpu } => {
+                let id = intern(&mut self.gpus, &gpu, |known| *known == gpu, |gpu| *gpu);
+                if id >= GPUS {
+                    self.gpus.pop();
+                    return Err((
+                        ErrorKind::Invalid,
+                        format!(
+                            "GPU {} is past the {GPUS} GPUs a host's server holds quotas on",
+                            ::storage::protocol::gpu_name(&gpu)
+                        ),
+                    ));
+                }
+                Ok(id)
+            }
+            Location::Host { numa_node } => {
+                let id = intern(
+                    &mut self.hosts,
+                    &numa_node,
+                    |known| *known == numa_node,
+                    |node| *node,
+                );
+                Ok(GPUS + id)
+            }
+        }
+    }
+
+    /// The number of `location`, if the server has seen it.
+    pub(super) fn find_location(&self, location: &Location) -> Option<LocationId> {
+        match location {
+            Location::Device { gpu } => self.find_gpu(gpu),
+            Location::Host { numa_node } => {
+                position(&self.hosts, |known| known == numa_node).map(|id| GPUS + id)
+            }
+        }
+    }
+
+    /// The numbers of `locations`, given to them when they have none.
+    pub(super) fn location_ids(
+        &mut self,
+        locations: &[Location],
+    ) -> Result<Vec<LocationId>, (ErrorKind, String)> {
+        locations
+            .iter()
+            .map(|location| self.location_id(*location))
+            .collect()
+    }
+
+    /// Location `id`.
+    pub(super) fn location(&self, id: LocationId) -> Option<Location> {
+        if id < GPUS {
+            let gpu = *self.gpus.get(id as usize)?;
+            Some(Location::Device { gpu })
+        } else {
+            let numa_node = *self.hosts.get((id - GPUS) as usize)?;
+            Some(Location::Host { numa_node })
+        }
+    }
+
+    /// The UUID of the GPU at location `id`; `None` for a host location.
+    pub(super) fn gpu(&self, id: LocationId) -> Option<[u8; 16]> {
+        match self.location(id)? {
+            Location::Device { gpu } => Some(gpu),
+            Location::Host { .. } => None,
+        }
+    }
+
+    /// The location number of GPU `gpu`, if the server has seen it.
+    pub(super) fn find_gpu(&self, gpu: &[u8; 16]) -> Option<LocationId> {
+        position(&self.gpus, |known| known == gpu)
+    }
+
+    /// The number deployment `deployment` knows `claimant` by: the one it has, or the smallest
+    /// no claimant of the deployment that `named` lists (those its epochs name) holds. `None`
+    /// when every number is held.
+    pub(super) fn claimant_id(
+        &mut self,
+        deployment: DeploymentId,
+        claimant: Claimant,
+        named: &BTreeSet<ClaimantId>,
+    ) -> Option<ClaimantId> {
+        // A number no epoch names any more is free to give again.
+        self.claimants
+            .retain(|((of, _), id)| *of != deployment || named.contains(id));
+        if let Some((_, id)) = self
+            .claimants
+            .iter()
+            .find(|(known, _)| *known == (deployment, claimant))
+        {
+            return Some(*id);
+        }
+        let id = (0..=ClaimantId::MAX).find(|id| {
+            !named.contains(id)
+                && !self
+                    .claimants
+                    .iter()
+                    .any(|((of, _), known)| *of == deployment && known == id)
+        })?;
+        self.claimants.push(((deployment, claimant), id));
+        Some(id)
+    }
+}
+
+/// The index of the entry `matches` finds in `known`, interning `value` when there is none.
+fn intern<T, V: ?Sized>(
+    known: &mut Vec<T>,
+    value: &V,
+    matches: impl Fn(&T) -> bool,
+    own: impl FnOnce(&V) -> T,
+) -> u32 {
+    if let Some(id) = position(known, matches) {
+        return id;
+    }
+    known.push(own(value));
+    (known.len() - 1) as u32
+}
+
+fn position<T>(known: &[T], matches: impl Fn(&T) -> bool) -> Option<u32> {
+    known.iter().position(matches).map(|id| id as u32)
+}
+
+/// The item number the ledger reserves `item` under: one of the items processes reserve
+/// themselves ([`Item::of_process`]); the server derives the others from its storages.
+pub(super) fn item_id(item: Item) -> Option<ItemId> {
+    match item {
+        Item::GraphPool => Some(0),
+        Item::Process => Some(1),
+        Item::Staging => Some(2),
+        Item::TransferContext => Some(3),
+        Item::Weights | Item::CacheSegment | Item::Exclusive => None,
+    }
+}
+
+/// The item the ledger's item number `id` stands for ([`item_id`]).
+pub(super) fn item_of(id: ItemId) -> Option<Item> {
+    match id {
+        0 => Some(Item::GraphPool),
+        1 => Some(Item::Process),
+        2 => Some(Item::Staging),
+        3 => Some(Item::TransferContext),
+        _ => None,
+    }
+}
+
+pub(super) fn access_of(sharing: Sharing) -> TensorAccess {
+    match sharing {
+        Sharing::Shared => TensorAccess::Shared,
+        Sharing::Private => TensorAccess::Private,
+    }
+}
+
+pub(super) fn sharing_of(access: TensorAccess) -> Sharing {
+    match access {
+        TensorAccess::Shared => Sharing::Shared,
+        TensorAccess::Private => Sharing::Private,
+    }
+}
+
+pub(super) fn mode_of(mode: Mode) -> GetMode {
+    match mode {
+        Mode::Read => GetMode::Read,
+        Mode::Write => GetMode::Write,
+        Mode::Standby => GetMode::Standby,
+    }
+}
+
+/// A claim token as the protocol states it ([`::storage::protocol::Claim`]), as the ledger
+/// holds it.
+pub(super) fn token(claim: ::storage::protocol::Claim) -> u128 {
+    u128::from_le_bytes(claim.0)
+}
+
+/// A fresh claim token, from the kernel's random source (`getrandom(2)`): the ledger's secret of
+/// a claim, which only the claim's holder learns and passes to the processes it launches.
+pub(super) fn random_token() -> std::io::Result<u128> {
+    let mut token = [0_u8; 16];
+    let filled = rustix::rand::getrandom(&mut token, rustix::rand::GetRandomFlags::empty())?;
+    if filled != token.len() {
+        return Err(std::io::Error::other(
+            "the kernel gave fewer random bytes than asked",
+        ));
+    }
+    Ok(u128::from_le_bytes(token))
+}
+
+/// What a tensor's DLPack record states beside the ledger's facts, which the ledger carries as
+/// bytes and never reads ([`evoserve_core::device_storage::TensorRecord::meta`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Meta {
+    pub(super) name: String,
+    pub(super) dtype: String,
+    pub(super) shape: Vec<u64>,
+    /// Strides in elements.
+    pub(super) strides: Vec<u64>,
+}
+
+impl Meta {
+    pub(super) fn of(record: &TensorRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            dtype: record.dtype.clone(),
+            shape: record.shape.clone(),
+            strides: record.strides.clone(),
+        }
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        // A record of strings and integers always encodes.
+        rmp_serde::to_vec_named(self).unwrap_or_default()
+    }
+
+    /// The record `bytes` encode; an empty one for bytes the server did not write.
+    pub(super) fn decode(bytes: &[u8]) -> Self {
+        rmp_serde::from_slice(bytes).unwrap_or(Self {
+            name: String::new(),
+            dtype: String::new(),
+            shape: Vec::new(),
+            strides: Vec::new(),
+        })
+    }
+
+    /// The tensor record of `key`, `bytes` long at `offset` of storage `storage` of a response.
+    pub(super) fn record(
+        self,
+        key: Key,
+        storage: u32,
+        (offset, bytes): (u64, u64),
+        access: TensorAccess,
+    ) -> TensorRecord {
+        TensorRecord {
+            key,
+            name: self.name,
+            storage,
+            offset,
+            bytes,
+            dtype: self.dtype,
+            shape: self.shape,
+            strides: self.strides,
+            access: sharing_of(access),
+        }
+    }
+}
+
+/// A ledger refusal as the protocol states it, for a request doing `what`.
+pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
+    let (kind, why) = match reason {
+        Refusal::NotHead => (
+            ErrorKind::Invalid,
+            "the caller is not its deployment's connected head",
+        ),
+        Refusal::StaleClaim => (
+            ErrorKind::Invalid,
+            "the caller states no current claim of its deployment: it belongs to a previous \
+             head of its deployment",
+        ),
+        Refusal::UnheldEpoch => (
+            ErrorKind::Invalid,
+            "the caller belongs to a previous head of its deployment or to an epoch its head \
+             does not hold",
+        ),
+        Refusal::BlockedByWriter => (
+            ErrorKind::Held,
+            "a live worker of the current head holds write access",
+        ),
+        Refusal::ExclusiveReadForbidden => (
+            ErrorKind::Invalid,
+            "an exclusive tensor is taken for writing or in standby, not read",
+        ),
+        Refusal::ForeignDeployment => (
+            ErrorKind::Invalid,
+            "another deployment retains the key at the location",
+        ),
+        Refusal::StorageExists => (ErrorKind::Invalid, "the storage exists already"),
+        Refusal::ExclusivePutExists => (
+            ErrorKind::Invalid,
+            "an exclusive tensor is already retained, or lies beside another tensor",
+        ),
+        Refusal::QuotaExceeded => (
+            ErrorKind::Quota,
+            "the storage would take its deployment's quota of the GPU past its limit",
+        ),
+        Refusal::NotStandby => (ErrorKind::Invalid, "the tensor is not held in standby"),
+        Refusal::UnknownProcess => (
+            ErrorKind::Invalid,
+            "the caller is no connected worker the server knows",
+        ),
+        Refusal::NotAllocated => (
+            ErrorKind::Invalid,
+            "a storage is no allocation the caller holds and has not put, at that location, \
+             holding that range; or its creator made none",
+        ),
+        Refusal::ShootDownFailed => (
+            ErrorKind::ShootDown,
+            "a previous writer did not leave its GPU after it was killed; the GPU needs a reset",
+        ),
+        Refusal::Unanswered => (ErrorKind::Invalid, "nothing waits for that report"),
+        Refusal::SessionOpen => (
+            ErrorKind::Held,
+            "the engine's session is open, or its engine's processes have not left yet",
+        ),
+        Refusal::NotOpener => (
+            ErrorKind::Invalid,
+            "this connection opened no such session, or it closes already",
+        ),
+        Refusal::Overflow => (
+            ErrorKind::Resource,
+            "a counter of the ledger would overflow",
+        ),
+        Refusal::Repeated => (ErrorKind::Invalid, "the request names one item twice"),
+    };
+    (kind, format!("{what}: {why}"))
+}
+
+/// What one input of a request came to.
+pub(super) enum Answer {
+    Done(evoserve_core::device_storage::Done),
+    Refused(Refusal),
+    /// The request waits for the fences it started, or that run already, to end.
+    Wait,
+    Grant(evoserve_core::device_storage::Grant),
+    Granting(evoserve_core::device_storage::Granting),
+    Open(evoserve_core::device_storage::Open),
+    Allocate(evoserve_core::device_storage::Allocate),
+    Moves(Vec<evoserve_core::device_storage::Move>),
+    /// The input changed what it names and answered nothing (a session's close).
+    Taken,
+}
+
+impl Server {
+    /// Takes `input` and carries out every fence, release and session close it gave; returns
+    /// what is left for the request that fed it: its response, or the allocations and copies it
+    /// performs itself ([`Answer`]).
+    pub(super) fn take(&mut self, input: Input) -> Answer {
+        self.trace_input(&input);
+        self.ledger.take(input);
+        // Every output of this input is drained before any is carried out: carrying one out
+        // may feed the ledger an input of its own, whose outputs follow these.
+        let outputs = machine::drain(&mut self.ledger);
+        let mut answer = Answer::Taken;
+        let mut moves = Vec::new();
+        for output in outputs {
+            match output {
+                Output::Kill(kill) => self.fence(kill),
+                Output::Release(release) => self.release_storages(&release),
+                Output::Close(close) => self.close_session(close),
+                Output::Move(copy) => moves.push(copy),
+                Output::Done(done) => answer = Answer::Done(done),
+                Output::Refused { reason } => answer = Answer::Refused(reason),
+                Output::Wait => answer = Answer::Wait,
+                Output::Grant(grant) => answer = Answer::Grant(grant),
+                Output::Granting(granting) => answer = Answer::Granting(granting),
+                Output::Open(open) => answer = Answer::Open(open),
+                Output::Allocate(allocate) => answer = Answer::Allocate(allocate),
+            }
+        }
+        if moves.is_empty() {
+            answer
+        } else {
+            Answer::Moves(moves)
+        }
+    }
+
+    /// Takes an input that reports how an output ended, whose own answer is the ledger's alone:
+    /// a refusal says the report was not one the ledger waited for, which a correct backend
+    /// never makes.
+    pub(super) fn report(&mut self, input: Input) {
+        if let Answer::Refused(reason) = self.take(input) {
+            tracing::error!(?reason, "the ledger refused a report of an output it gave");
+        }
+    }
+
+    /// Frees the storages the ledger released: their descriptors close, and the Transfer Server
+    /// unmaps each it was given once no task copies it.
+    fn release_storages(&mut self, release: &Release) {
+        for storage in release.storages() {
+            if self.storages.remove(storage).is_some() {
+                self.allocation_released(Allocation::Storage { storage: *storage });
+            }
+        }
+    }
+
+    /// Starts the fence of process `kill` names: it is killed with its process group, and its
+    /// fence ends once it exited and left every GPU it held storage on ([`super::shoot`]).
+    fn fence(&mut self, kill: Kill) {
+        let proc_id = kill.proc_id();
+        let Some((pid, pidfd)) = self.peers.get(&proc_id).cloned() else {
+            // Every process the ledger knows connected on the host with its pidfd: one the
+            // server cannot name is one whose leaving it cannot tell.
+            tracing::error!(proc_id, "a process to fence has no pidfd");
+            self.report(kill.failed());
+            return;
+        };
+        let gpus = self.gpus_held_by(proc_id);
+        self.shootdowns.start(kill, pid, pidfd, gpus);
+    }
+
+    /// The GPUs whose storage process `proc_id` may still address: those of the tensors it
+    /// writes, holds in standby or wrote, and of the allocations it was granted and not put.
+    fn gpus_held_by(&self, proc_id: ProcId) -> Vec<[u8; 16]> {
+        let mut gpus = BTreeSet::new();
+        for ((_, location), tensor) in self.ledger.list_tensors() {
+            let holds = tensor.writer == Some(proc_id)
+                || tensor.standby.contains(&proc_id)
+                || tensor.wrote.contains(&proc_id);
+            if holds && let Some(gpu) = self.names.gpu(*location) {
+                gpus.insert(gpu);
+            }
+        }
+        for (_, storage) in self.ledger.list_storages() {
+            let held = matches!(
+                storage.state,
+                StorageState::Allocating(StorageHolder::Proc(holder))
+                    | StorageState::Allocated(StorageHolder::Proc(holder))
+                    if holder == proc_id
+            );
+            if held && let Some(gpu) = self.names.gpu(storage.location) {
+                gpus.insert(gpu);
+            }
+        }
+        gpus.into_iter().collect()
+    }
+
+    /// Closes the session `close` names: at once when its opener closed it, or once the
+    /// engine's processes and its opener are out of every GPU when its opener's connection
+    /// closed ([`super::shoot::ShootDowns::follow`]).
+    fn close_session(&mut self, close: Close) {
+        let (deployment, epoch, generation) = close.session();
+        let engine = (
+            self.names.deployment(deployment).to_owned(),
+            epoch,
+            generation,
+        );
+        if !close.follow() {
+            self.sessions.close_engine(&engine);
+            self.report(close.closed());
+            return;
+        }
+        let mut processes = Vec::new();
+        for proc_id in close.procs().iter().chain([&close.head()]) {
+            if let Some((pid, pidfd)) = self.peers.get(proc_id) {
+                processes.push((*pid, std::sync::Arc::clone(pidfd)));
+            }
+        }
+        if processes.is_empty() {
+            // Nothing of the engine's is left to leave a GPU.
+            self.sessions.close_engine(&engine);
+            self.report(close.closed());
+            return;
+        }
+        let gpus: Vec<[u8; 16]> = close
+            .locations()
+            .iter()
+            .filter_map(|location| self.names.gpu(*location))
+            .collect();
+        tracing::info!(
+            deployment = engine.0,
+            epoch,
+            generation,
+            processes = processes.len(),
+            "an engine's main process left; its session closes once its processes are out"
+        );
+        self.sessions.mark_engine_gone(&engine);
+        self.shootdowns.follow(close, processes, gpus);
+    }
+
+    /// The fences and follows the shoot-downs ended: each fence's end and each closed session
+    /// is reported to the ledger.
+    pub(super) fn settle_shootdowns(&mut self, ended: Vec<super::shoot::Ended>) {
+        for end in ended {
+            match end {
+                super::shoot::Ended::Fence(kill, true) => self.report(kill.exited()),
+                super::shoot::Ended::Fence(kill, false) => self.report(kill.failed()),
+                super::shoot::Ended::Follow(close) => {
+                    let (deployment, epoch, generation) = close.session();
+                    let engine = (
+                        self.names.deployment(deployment).to_owned(),
+                        epoch,
+                        generation,
+                    );
+                    tracing::info!(
+                        deployment = engine.0,
+                        epoch,
+                        generation,
+                        "an engine's processes are out; its session closes"
+                    );
+                    self.sessions.close_engine(&engine);
+                    self.report(close.closed());
+                }
+            }
+        }
+    }
+
+    /// Forgets every process and head the ledger no longer refers to, and the pidfds of those
+    /// no connection and no ledger record names.
+    pub(super) fn prune(&mut self) {
+        self.report(Input::Prune);
+        let clients = &self.clients;
+        let ledger = &self.ledger;
+        self.peers
+            .retain(|id, _| clients.contains_key(id) || ledger.proc(*id).is_some());
+    }
+
+    /// Whether `token` is the claim token of `deployment`'s current claim: a worker's request
+    /// reaches the deployment's storage, its quota and its Transfer Server only under it.
+    pub(super) fn claimed_by(&self, deployment: &str, claim: ::storage::protocol::Claim) -> bool {
+        self.names
+            .find_deployment(deployment)
+            .and_then(|id| self.ledger.deployment(id))
+            .is_some_and(|entry| entry.claim > 0 && entry.secret == token(claim))
+    }
+
+    /// Whether the head connection `head` holds `deployment`'s current claim on this host.
+    pub(super) fn claim_held_by(&self, deployment: &str, head: crate::ClientId) -> bool {
+        self.names
+            .find_deployment(deployment)
+            .and_then(|id| self.ledger.deployment(id))
+            .is_some_and(|entry| entry.claim > 0 && entry.head == Some(head))
+    }
+
+    /// Whether `claim` is `deployment`'s current claim and holds `epoch`: a head's or a worker's
+    /// request reaches its deployment's sessions only so.
+    pub(super) fn holds(
+        &self,
+        deployment: &str,
+        epoch: u64,
+        claim: ::storage::protocol::Claim,
+    ) -> bool {
+        self.names
+            .find_deployment(deployment)
+            .and_then(|id| self.ledger.deployment(id))
+            .is_some_and(|entry| {
+                entry.claim > 0 && entry.secret == token(claim) && entry.epochs.contains(&epoch)
+            })
+    }
+
+    /// The copies of `key` at the locations `at` selects (every location when empty) that
+    /// `deployment` retains: the tensor's location, storage, offset, length, access and name.
+    pub(super) fn retained_copies(
+        &self,
+        deployment: &str,
+        key: &Key,
+        at: &[Location],
+    ) -> Vec<Copy> {
+        let Some(deployment) = self.names.find_deployment(deployment) else {
+            return Vec::new();
+        };
+        self.ledger
+            .copies(*key)
+            .into_iter()
+            .filter_map(|location| {
+                let named = self.names.location(location)?;
+                if !at.is_empty() && !at.contains(&named) {
+                    return None;
+                }
+                let tensor = self.ledger.tensor(*key, location)?;
+                tensor
+                    .retainers
+                    .iter()
+                    .any(|(of, _, _)| *of == deployment)
+                    .then(|| Copy {
+                        storage: tensor.storage,
+                        offset: tensor.offset,
+                        bytes: tensor.len,
+                        access: sharing_of(tensor.access),
+                        name: Meta::decode(&tensor.meta).name,
+                    })
+            })
+            .collect()
+    }
+
+    /// Whether the Transfer Server maps `storage` for writing: it holds an exclusive tensor.
+    /// Read-only tensors are immutable, so a storage of read-only tensors alone is mapped
+    /// read-only.
+    pub(super) fn holds_exclusive(&self, storage: StorageId) -> bool {
+        self.ledger.storage_tensors(storage).any(|(key, location)| {
+            self.ledger
+                .tensor(*key, *location)
+                .is_some_and(|tensor| tensor.access == TensorAccess::Private)
+        })
+    }
+}
+
+/// One copy of a key a deployment retains ([`Server::retained_copies`]).
+pub(super) struct Copy {
+    pub(super) storage: StorageId,
+    pub(super) offset: u64,
+    /// The tensor's length from its offset, as its put stated it.
+    pub(super) bytes: u64,
+    pub(super) access: Sharing,
+    pub(super) name: String,
+}

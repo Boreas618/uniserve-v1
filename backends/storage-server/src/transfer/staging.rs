@@ -189,7 +189,7 @@ impl Staging {
                 (mapping, Some(hold.clone()))
             }
             None => {
-                let descriptor =
+                let (descriptor, bytes) =
                     crate::memory::shared_memory("evoserve-staging", bytes, None, false)
                         .map_err(|error| format!("creating host storage for a staging: {error}"))?;
                 let mapping =

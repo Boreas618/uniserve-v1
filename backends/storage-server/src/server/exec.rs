@@ -8,13 +8,16 @@
 //! The process's owner asks for the exec ([`crate::serve::Storage::freeze`]). From then on the
 //! buffer pools' thread takes no request and reads no `completed` word, so no work starts there
 //! while the tasks end; an engine's requests wait in its queue pairs meanwhile. Once nothing is
-//! in flight (no request waits, no shoot-down runs, neither the connector nor the Transfer
-//! Server runs a task, the buffer pools have no task outstanding, and every reply was written),
-//! the server stops both children and writes its state ([`Handoff`]): the listening sockets and
-//! their lock, the socket's path and the settings it serves with next, each client's connection
-//! and pidfd, each storage's descriptor and each queue pair's memfd and doorbells. The buffer
-//! pools travel as images, with the sessions, the parts of the host regions and where the units
-//! lie, and the queue pairs keep their indices.
+//! in flight (no request waits, every output of the server's ledger was answered: no fence, no
+//! follow of a session's engine, no allocation and no weight move runs; neither the connector
+//! nor the Transfer Server runs a task, the buffer pools have no task outstanding, and every
+//! reply was written), the server stops both children and writes its state ([`Handoff`]): the
+//! listening sockets and their lock, the socket's path and the settings it serves with next, the
+//! ledger's image ([`DeviceStorage::image`]) and what its numbers stand for, each client's
+//! connection and pidfd, each storage's descriptor and each queue pair's memfd and doorbells.
+//! The buffer pools travel as images, with the sessions, the parts of the host regions and where
+//! the units lie, and the queue pairs keep their indices. The next image restores the ledger
+//! from its image only once the image holds the ledger's invariant ([`DeviceStorage::restore`]).
 //!
 //! The image that reads the state ([`Server::thaw`]) may be of another build: it goes on with
 //! the state when its windows hold every version in use (the protocol version each client's
@@ -32,24 +35,24 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ::storage::protocol::{Sharing, Claim, Key, Location, Role, Scope, StorageRecord, VERSIONS};
+use ::storage::protocol::{Role, StorageRecord, VERSIONS};
 use ::storage::runtime;
+use evoserve_core::device_storage::{DeviceStorage, Image as LedgerImage};
 use serde::{Deserialize, Serialize};
 use service::host::SocketLock;
 use service::{Connection, SocketHandoff};
 
 use super::kv_storage::KvStorage;
+use super::ledger::{Backing, Input, Names};
 use super::moves::Moves;
-use super::quota::Quotas;
 use super::sessions::{Sessions, SessionsHandoff};
 use super::shoot::ShootDowns;
 use super::trace::Trace;
 use super::transfers::Transfers;
-use super::{Client, Deployment, Holder, Server, StorageEntry, TensorEntry};
+use super::{Client, Server};
 use crate::ClientId;
 use crate::buffer_pool::FORMATS;
 use crate::child::Program;
-use ::storage::protocol::Retainer;
 
 /// The server's state as it crosses an exec, its descriptors travelling apart
 /// ([`Handoff::descriptors`], in the order [`State`] names them).
@@ -69,7 +72,7 @@ impl Handoff {
     ///
     /// Why this build does not go on with the state.
     pub fn speaks(state: &[u8]) -> Result<(), String> {
-        // Decode only the version header, skipping the full tensor and session tables so the
+        // Decode only the version header, skipping the ledger and the session tables so the
         // pre-exec compatibility probe never allocates or copies tens of thousands of entries.
         let image: ImageHeader = ::storage::protocol::decode(state)
             .map_err(|error| format!("the storage server's state does not read: {error}"))?;
@@ -112,33 +115,27 @@ struct State {
     settings: ::storage::Settings,
     /// The address the TCP listener for other hosts is bound to, whose descriptor travels.
     tcp: Option<std::net::SocketAddr>,
-    /// How many pidfds travel; holders and clients name theirs by index.
+    /// How many pidfds travel; clients and peers name theirs by index.
     pidfds: usize,
     clients: Vec<ClientHandoff>,
     next_client: ClientId,
-    /// Each storage, its tensors and whether it is a host region's part.
-    storages: Vec<(u64, StorageRecord, usize, bool)>,
-    /// The host copies of epochs' weights, with the GPU each left
-    /// ([`crate::moves`]).
-    moved: Vec<(u64, [u8; 16])>,
-    next_storage: u64,
-    tensors: Vec<(Key, TensorHandoff)>,
-    /// Each deployment's claim, its head and its epochs.
-    deployments: Vec<(String, Deployment)>,
-    /// The pidfds of the processes shot down that left every GPU, and of
-    /// those that did not leave one in time.
-    shot_finished: Vec<usize>,
-    shot_failed: Vec<usize>,
-    /// The GPUs' totals, the epochs' limits and the reservations of the
-    /// clients the handoff carries.
-    quotas: Quotas,
+    /// The ledger, every output of which was carried out and answered.
+    ledger: LedgerImage,
+    /// What the ledger's numbers stand for.
+    names: Names,
+    /// The process behind each worker and head the ledger may name: its pid and its pidfd's
+    /// index.
+    peers: Vec<(ClientId, i32, usize)>,
+    /// Each storage's number and record, its descriptor travelling apart.
+    storages: Vec<(u64, StorageRecord)>,
+    /// The number the next part of a host region takes.
+    next_part: u64,
+    /// Each GPU's total storage, as the processes that reserved on it stated it.
+    totals: Vec<([u8; 16], u64)>,
     /// What each deployment's tasks copied, by priority.
     task_totals: Vec<(String, Vec<::storage::protocol::TaskTotal>)>,
     /// The sessions with the buffer pools and the pools' images.
     sessions: SessionsHandoff,
-    /// The processes followed for a session whose engine is gone: each
-    /// process's id, its pidfd's index and the GPUs it must leave.
-    followed: Vec<(i32, usize, Vec<[u8; 16]>)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -182,33 +179,6 @@ fn speaks(protocol: &[u32], sessions: &[u32], format: u32) -> Result<(), String>
     Ok(())
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct TensorHandoff {
-    name: String,
-    storage: u64,
-    offset: u64,
-    dtype: String,
-    shape: Vec<u64>,
-    strides: Vec<u64>,
-    access: Sharing,
-    retainers: BTreeSet<Retainer>,
-    /// The deployment and epoch that published the tensor.
-    publisher: (String, u64),
-    writer: Option<HolderHandoff>,
-    standby: Vec<HolderHandoff>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct HolderHandoff {
-    client: Option<ClientId>,
-    pid: i32,
-    pidfd: usize,
-    scope: Scope,
-    generation: u64,
-    claim: Claim,
-    epoch: u64,
-}
-
 /// The pidfds a handoff names, each once.
 #[derive(Default)]
 struct Pidfds {
@@ -227,18 +197,6 @@ impl Pidfds {
         self.descriptors.push(Arc::clone(pidfd));
         self.descriptors.len() - 1
     }
-
-    fn holder(&mut self, holder: &Holder) -> HolderHandoff {
-        HolderHandoff {
-            client: holder.client,
-            pid: holder.pid,
-            pidfd: self.index(&holder.pidfd),
-            scope: holder.scope.clone(),
-            generation: holder.generation,
-            claim: holder.claim,
-            epoch: holder.epoch,
-        }
-    }
 }
 
 impl Server {
@@ -250,21 +208,12 @@ impl Server {
         if self.exec.is_some() {
             return;
         }
-        // The device storage model's restart in place: its request, and its successor's
-        // agreement, which an exec's next image gives by reading the state.
         let settings = settings.unwrap_or_else(|| self.settings.clone());
         self.sessions.freeze();
-        // The exec is agreed on as soon as it is asked, as the model's restart is once its
-        // successor responded: the next image states a refusal by executing the image the process
-        // ran before.
+        // The exec is agreed on as soon as it is asked: the next image states a refusal by
+        // executing the image the process ran before.
         self.exec = Some(settings);
-        self.traced(|_| {
-            serde_json::json!({
-                "kind": "request", "client": "exec", "role": "other", "request": "restart",
-                "status": "ok",
-            })
-        });
-        self.traced(|_| serde_json::json!({ "kind": "restart_agreed" }));
+        self.traced(|_| serde_json::json!({ "kind": "exec_agreed" }));
         tracing::info!(
             "the storage server passes itself on to the next image once nothing is in flight"
         );
@@ -298,17 +247,20 @@ impl Server {
         self.quiescent()
     }
 
-    /// Whether nothing is in flight: no request waits or is held, no
-    /// shoot-down runs, neither the connector nor the Transfer Server runs a
-    /// task (nor a lost connector may still run one), the buffer pools have
-    /// no task outstanding, and every reply was
-    /// written. The processes followed for a session pass over.
+    /// Whether nothing is in flight: no request waits or is held, the ledger has no output out
+    /// (no fence, no follow of a session's engine, no allocation and no move runs), neither the
+    /// connector nor the Transfer Server runs a task (nor a lost connector may still run one),
+    /// the buffer pools have no task outstanding, and every reply was written. The ledger's
+    /// image crosses the exec, and an output it gave cannot: the image is taken once every
+    /// output was answered.
     ///
     /// # Errors
     ///
     /// The buffer pools' thread ended, which leaves nothing to hand over.
     pub(crate) fn quiescent(&self) -> io::Result<bool> {
-        Ok(!self.shootdowns.killing()
+        Ok(self.shootdowns.is_empty()
+            && self.allocating.is_empty()
+            && self.moves.is_empty()
             && self.kv_storage.is_quiescent()
             && self.transfers.tasks.is_empty()
             && self.events.is_empty()
@@ -329,7 +281,7 @@ impl Server {
     pub fn freeze(mut self, settings: ::storage::Settings, lock: OwnedFd) -> io::Result<Handoff> {
         self.traced(|_| serde_json::json!({ "kind": "handover", "successor": std::process::id() }));
         // The next image starts a connector and a Transfer Server of its own; the channels of
-        // these end with them.
+        // these end with them, and the Transfer Server's reservations with its connection.
         self.kv_storage.stop();
         if self.transfers.process.stop() {
             // What its process held ended with it: the copies it lost and its exposures'
@@ -339,11 +291,7 @@ impl Server {
             self.settle_lost();
         }
         self.clients.retain(|_, client| client.child.is_none());
-        // The quotas carry the reservations of the clients the state carries: the children's
-        // end with their connections, and the next image's Transfer Server reserves its own
-        // (`tools/verification/device-storage`, S3).
-        let clients = &self.clients;
-        self.quotas.keep_clients(|id| clients.contains_key(&id));
+        self.report(Input::TransferServerReset);
         let (protocol, runtime) = self.versions_in_use();
         let socket = self.socket()?;
         let mut pidfds = Pidfds::default();
@@ -367,42 +315,18 @@ impl Server {
                 received,
             });
         }
-        let mut tensors = Vec::with_capacity(self.tensors.len());
-        self.copies.clear();
-        for ((key, _), tensor) in std::mem::take(&mut self.tensors) {
-            tensors.push((
-                key,
-                TensorHandoff {
-                    name: tensor.name,
-                    storage: tensor.storage,
-                    offset: tensor.offset,
-                    dtype: tensor.dtype,
-                    shape: tensor.shape,
-                    strides: tensor.strides,
-                    access: tensor.access,
-                    retainers: tensor.retainers,
-                    publisher: tensor.publisher,
-                    writer: tensor.writer.as_ref().map(|holder| pidfds.holder(holder)),
-                    standby: tensor
-                        .standby
-                        .iter()
-                        .map(|holder| pidfds.holder(holder))
-                        .collect(),
-                },
-            ));
-        }
-        let (shot_finished, shot_failed, followed) = self
-            .shootdowns
-            .freeze_pidfds(&mut |pidfd| pidfds.index(pidfd));
+        let peers = self
+            .peers
+            .iter()
+            .map(|(id, (pid, pidfd))| (*id, *pid, pidfds.index(pidfd)))
+            .collect();
         let mut storages = Vec::with_capacity(self.storages.len());
         let mut storage_descriptors = Vec::with_capacity(self.storages.len());
-        let mut moved = Vec::new();
-        for (id, storage) in std::mem::take(&mut self.storages) {
-            storages.push((id, storage.record, storage.tensors, storage.part));
-            moved.extend(storage.moved_from.map(|gpu| (id, gpu)));
-            storage_descriptors.push(storage._descriptor);
+        for (id, backing) in std::mem::take(&mut self.storages) {
+            storages.push((id, backing.record));
+            storage_descriptors.push(backing.descriptor);
         }
-        let (sessions, queue_descriptors) = self.sessions.hand_over(|pidfd| pidfds.index(pidfd))?;
+        let (sessions, queue_descriptors) = self.sessions.hand_over()?;
 
         // A listener for other hosts the next settings state otherwise is bound after the exec;
         // this one closes with this server.
@@ -427,17 +351,18 @@ impl Server {
             pidfds: pidfds.descriptors.len(),
             clients,
             next_client: self.next_client,
+            ledger: self.ledger.image(),
+            names: std::mem::take(&mut self.names),
+            peers,
             storages,
-            moved,
-            next_storage: self.next_storage,
-            tensors,
-            deployments: self.deployments.drain().collect(),
-            shot_finished,
-            shot_failed,
-            quotas: std::mem::take(&mut self.quotas),
+            next_part: self.next_part,
+            totals: self
+                .totals
+                .iter()
+                .map(|(gpu, bytes)| (*gpu, *bytes))
+                .collect(),
             task_totals: self.transfers.task_totals(),
             sessions,
-            followed,
         };
 
         let image = Image {
@@ -529,88 +454,33 @@ impl Server {
                 },
             );
         }
-        let holder = |holder: HolderHandoff| -> io::Result<Holder> {
-            Ok(Holder {
-                client: holder.client,
-                pid: holder.pid,
-                pidfd: pidfd(holder.pidfd)?,
-                scope: holder.scope,
-                generation: holder.generation,
-                claim: holder.claim,
-                epoch: holder.epoch,
-            })
-        };
-        // A tensor lies where its storage lies.
-        let locations: HashMap<u64, Location> = handoff
-            .storages
-            .iter()
-            .map(|(id, record, _, _)| (*id, record.location))
-            .collect();
-        let mut tensors = HashMap::with_capacity(handoff.tensors.len());
-        let mut copies: HashMap<Key, Vec<Location>> = HashMap::new();
-        let mut exclusive_by_storage: HashMap<u64, usize> = HashMap::new();
-        for (key, tensor) in handoff.tensors {
-            let location = *locations.get(&tensor.storage).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("the handoff's tensor {} names no storage", tensor.name),
-                )
-            })?;
-            if tensor.access == ::storage::protocol::Sharing::Private {
-                *exclusive_by_storage.entry(tensor.storage).or_default() += 1;
-            }
-            copies.entry(key).or_default().push(location);
-            tensors.insert(
-                (key, location),
-                TensorEntry {
-                    name: tensor.name,
-                    storage: tensor.storage,
-                    offset: tensor.offset,
-                    dtype: tensor.dtype,
-                    shape: tensor.shape,
-                    strides: tensor.strides,
-                    access: tensor.access,
-                    retainers: tensor.retainers,
-                    publisher: tensor.publisher,
-                    writer: tensor.writer.map(holder).transpose()?,
-                    standby: tensor
-                        .standby
-                        .into_iter()
-                        .map(holder)
-                        .collect::<io::Result<_>>()?,
-                },
-            );
+        let mut peers = HashMap::with_capacity(handoff.peers.len());
+        for (id, pid, index) in handoff.peers {
+            peers.insert(id, (pid, pidfd(index)?));
         }
-        let moved: HashMap<u64, [u8; 16]> = handoff.moved.into_iter().collect();
         let mut storages = HashMap::with_capacity(handoff.storages.len());
-        for (id, record, count, part) in handoff.storages {
+        for (id, record) in handoff.storages {
             storages.insert(
                 id,
-                StorageEntry {
+                Backing {
                     record,
-                    _descriptor: next()?,
-                    tensors: count,
-                    exclusive_tensors: exclusive_by_storage.remove(&id).unwrap_or(0),
-                    moved_from: moved.get(&id).copied(),
-                    moving: false,
-                    part,
+                    descriptor: next()?,
                 },
             );
         }
+        // The image is checked against the ledger's invariant before the ledger is rebuilt
+        // from it: a state that does not hold it is not gone on with.
+        let ledger = DeviceStorage::restore(handoff.ledger).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the handoff's ledger does not hold the ledger's invariant",
+            )
+        })?;
         let queues = (0..handoff.sessions.queues)
             .map(|_| next())
             .collect::<io::Result<Vec<_>>>()?;
-        let sessions = Sessions::resume(handoff.sessions, queues, pidfd, &handoff.settings.server)?;
-        let mut shootdowns = ShootDowns::new(handoff.settings.server.shoot_down())?;
-        for index in handoff.shot_finished {
-            shootdowns.note_finished(pidfd(index)?);
-        }
-        for index in handoff.shot_failed {
-            shootdowns.note_failed(pidfd(index)?);
-        }
-        for (pid, index, gpus) in handoff.followed {
-            shootdowns.follow(pid, pidfd(index)?, gpus);
-        }
+        let sessions = Sessions::resume(handoff.sessions, queues, &handoff.settings.server)?;
+        let shootdowns = ShootDowns::new(handoff.settings.server.shoot_down())?;
         let children = program
             .map(|program| crate::Children::of(program, &handoff.settings))
             .transpose()
@@ -623,12 +493,13 @@ impl Server {
             clients,
             next_client: handoff.next_client,
             storages,
-            next_storage: handoff.next_storage,
-            tensors,
-            copies,
-            deployments: handoff.deployments.into_iter().collect(),
+            next_part: handoff.next_part,
+            ledger,
+            names: handoff.names,
+            peers,
+            allocating: BTreeMap::new(),
+            totals: handoff.totals.into_iter().collect(),
             shootdowns,
-            quotas: handoff.quotas,
             kv_storage: KvStorage::new(connector),
             transfers: {
                 let mut transfers = Transfers::new(transfer);
@@ -648,25 +519,13 @@ impl Server {
             settings: handoff.settings.clone(),
         };
         server.watch_pools(handoff.settings.server.buffer_pool_trace.clone());
-        // The trace goes on in a new file: its holders are named after the clients that
-        // connected them, and its first record is the state the server resumed with.
+        // The trace goes on in a new file, whose first record is the state the server resumed
+        // with.
         server.trace = Trace::open(handoff.settings.server.server_trace.as_deref());
-        let named: Vec<(Arc<OwnedFd>, ClientId)> = server
-            .tensors
-            .values()
-            .flat_map(|tensor| tensor.writer.iter().chain(&tensor.standby))
-            .filter_map(|holder| holder.client.map(|id| (Arc::clone(&holder.pidfd), id)))
-            .chain(server.clients.iter().filter_map(|(id, client)| {
-                client.pidfd.as_ref().map(|pidfd| (Arc::clone(pidfd), *id))
-            }))
-            .collect();
-        for (pidfd, id) in named {
-            server.trace.name(&pidfd, id);
-        }
         server.traced(|_| serde_json::json!({ "kind": "resumed" }));
         tracing::info!(
             clients = server.clients.len(),
-            tensors = server.tensors.len(),
+            tensors = server.ledger.list_tensors().count(),
             "the storage server goes on after the exec"
         );
         Ok((server, SocketLock::resume(lock, handoff.socket)))
@@ -679,11 +538,37 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use ::storage::protocol::{Item, Location, Mode, TensorRecord};
+    use ::storage::protocol::{Item, Key, Location, Mode, Scope, Sharing, TensorRecord};
     use ::storage::{Claimant, Client};
 
-    use super::super::{Control, quota, readiness};
+    use super::super::{Control, readiness};
     use super::*;
+
+    /// Has `worker` put the read-only tensor `key`, four bytes, in host storage the server
+    /// created for it.
+    fn publish(worker: &mut Client, key: Key, name: &str) {
+        let (storage, _, descriptor) = worker
+            .allocate(Location::Host { numa_node: None }, 4, None)
+            .unwrap();
+        let mut file = std::fs::File::from(descriptor);
+        file.write_all(b"abcd").unwrap();
+        worker
+            .put(
+                vec![storage],
+                vec![TensorRecord {
+                    key,
+                    name: name.into(),
+                    storage: 0,
+                    offset: 0,
+                    bytes: 4,
+                    dtype: "uint8".into(),
+                    shape: vec![4],
+                    strides: vec![1],
+                    access: Sharing::Shared,
+                }],
+            )
+            .unwrap();
+    }
 
     /// Runs `server` on a thread of its own under `control`: the server and the exec under way
     /// once one may pass it on, or nothing once stopped.
@@ -756,31 +641,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"abcd").unwrap();
-        worker
-            .put(
-                vec![TensorRecord {
-                    key: Key([1; 32]),
-                    name: "weight".into(),
-                    storage: 0,
-                    offset: 0,
-                    dtype: "uint8".into(),
-                    shape: vec![4],
-                    strides: vec![1],
-                    access: Sharing::Shared,
-                }],
-                &[(
-                    StorageRecord {
-                        location: Location::Host { numa_node: None },
-                        bytes: 4,
-                        segment: None,
-                        fabric: None,
-                    },
-                    file.as_fd(),
-                )],
-            )
-            .unwrap();
+        publish(&mut worker, Key([1; 32]), "weight");
         // The worker reserves its process storage on a GPU under a quota.
         let gpu = [9; 16];
         worker
@@ -802,29 +663,7 @@ mod tests {
                 },
             )
             .unwrap();
-            replica
-                .put(
-                    vec![TensorRecord {
-                        key: Key([epoch as u8; 32]),
-                        name: "replica_weight".into(),
-                        storage: 0,
-                        offset: 0,
-                        dtype: "uint8".into(),
-                        shape: vec![4],
-                        strides: vec![1],
-                        access: Sharing::Shared,
-                    }],
-                    &[(
-                        StorageRecord {
-                            location: Location::Host { numa_node: None },
-                            bytes: 4,
-                            segment: None,
-                            fabric: None,
-                        },
-                        file.as_fd(),
-                    )],
-                )
-                .unwrap();
+            publish(&mut replica, Key([epoch as u8; 32]), "replica_weight");
         }
         head.publish(vec![2]).unwrap();
 
@@ -833,15 +672,12 @@ mod tests {
         // with the exec, is not carried either.
         control.ask_exec(None);
         let (mut server, settings) = thread.join().unwrap().unwrap();
-        let child = server.next_client + 1;
-        server.quotas.reserve(
-            child,
-            quota::Reserver::Transfer,
-            gpu,
-            1000,
-            None,
-            &[(Item::TransferContext, 200)],
-        );
+        let location = server.names.location_id(Location::Device { gpu }).unwrap();
+        let reserved = server.take(Input::TransferServerReserve {
+            gpu: location,
+            items: vec![(3, 200)],
+        });
+        assert!(matches!(reserved, super::super::ledger::Answer::Done(_)));
         let handoff = server.freeze(settings, lock.hand_over()).unwrap();
         let (server, _lock) = Server::thaw(handoff, None).unwrap();
         assert_eq!(server.socket().unwrap(), path);
@@ -919,7 +755,7 @@ mod tests {
     #[test]
     fn a_session_survives_an_exec_with_a_request_deferred_across_it() {
         use ::storage::runtime::{
-            Class, Completion, Group, GroupId, Open, OwnerId, Region, Request, RequestId, Medium,
+            Class, Completion, Group, GroupId, Medium, Open, OwnerId, Region, Request, RequestId,
             VERSIONS,
         };
 

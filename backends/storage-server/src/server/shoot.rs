@@ -16,18 +16,20 @@
 //! them ([`ShootDowns::follow`]), and a process is out once it has exited
 //! and no GPU lists it. The deadline then runs from its exit.
 //!
+//! Each fence and follow is an output of the server's ledger ([`Kill`], [`Close`]), which the
+//! shoot-down holds until it ends and then consumes to report the end: the ledger alone records
+//! which processes are out.
+//!
 //! Processes are identified by their pidfd, never by a process id alone, so
 //! a reused id is never mistaken for a process that was shot down.
 
-#[cfg(feature = "verification")]
-use std::collections::BTreeSet;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustix::event::{PollFd, PollFlags, poll};
-
+use evoserve_core::device_storage::{Close, Kill};
 use platform::{DeviceUuid, Nvml};
+use rustix::event::{PollFd, PollFlags, poll};
 
 use crate::timer::Timer;
 
@@ -40,13 +42,14 @@ const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
 /// period, on the shoot-downs' own timer.
 const NVML_PERIOD: Duration = Duration::from_millis(20);
 
-struct ShootDown {
+/// One process watched until it is out: it exited and no GPU of `gpus` lists it.
+struct Watched {
     pid: i32,
     pidfd: Arc<OwnedFd>,
     gpus: Vec<[u8; 16]>,
     exited: bool,
-    /// When the process was killed, or for a process followed when it was
-    /// seen to exit: the deadline runs from then.
+    /// When the process was killed, or for a process followed when it was seen to exit: the
+    /// deadline runs from then.
     started: Instant,
     /// Whether the server killed the process, or only follows it.
     killed: bool,
@@ -56,15 +59,55 @@ struct ShootDown {
     /// Every other process of its session seen so far, by process id: each must have left the
     /// GPUs too before the process is out.
     members: Vec<i32>,
+    /// How the watch ended: out (`Some(true)`), or failed to leave a GPU by the deadline or NVML
+    /// could not tell (`Some(false)`).
+    end: Option<bool>,
 }
 
-/// A followed process carried across an exec handover: its pid, pidfd index, and GPU UUIDs.
-pub(super) type FollowedProcess = (i32, usize, Vec<[u8; 16]>);
+impl Watched {
+    fn new(pid: i32, pidfd: Arc<OwnedFd>, gpus: Vec<[u8; 16]>, killed: bool) -> Self {
+        Self {
+            pid,
+            pidfd,
+            gpus,
+            exited: false,
+            started: Instant::now(),
+            killed,
+            session: leads_own_session(pid),
+            members: Vec::new(),
+            end: None,
+        }
+    }
 
-/// Finished, failed, and followed shoot-downs indexed for an exec handover.
-pub(super) type FrozenShootDowns = (Vec<usize>, Vec<usize>, Vec<FollowedProcess>);
+    /// Whether the watch waits on something no descriptor signals: NVML, or its deadline. A
+    /// process followed that has not exited waits on its pidfd.
+    fn polling(&self) -> bool {
+        self.end.is_none() && (self.killed || self.exited)
+    }
+}
 
-/// The shoot-downs in progress and their results.
+/// A fence the ledger asked for: its process, and the output its end answers.
+struct Fence {
+    kill: Kill,
+    process: Watched,
+}
+
+/// The processes of an engine whose main process's connection closed, followed until all are
+/// out, and the session close their end answers.
+struct Follow {
+    close: Close,
+    processes: Vec<Watched>,
+}
+
+/// A fence or a follow that ended.
+pub(super) enum Ended {
+    /// The fence's process exited and left every GPU (`true`), or did not (`false`).
+    Fence(Kill, bool),
+    /// Every followed process of the session's engine is out.
+    Follow(Close),
+}
+
+/// The fences and follows under way.
 pub(super) struct ShootDowns {
     /// How long a process may take to leave every GPU it held once it exited
     /// (`storage_config.shoot_down_s`).
@@ -72,12 +115,8 @@ pub(super) struct ShootDowns {
     /// Fires when a shoot-down that waits on NVML or on its deadline is to be asked again;
     /// armed only while one does.
     timer: Timer,
-    running: Vec<ShootDown>,
-    /// Processes that left every GPU; dropped once nothing else refers to
-    /// their pidfd.
-    finished: Vec<Arc<OwnedFd>>,
-    /// Processes that did not leave a GPU in time, or whose leaving NVML could not tell.
-    failed: Vec<Arc<OwnedFd>>,
+    fences: Vec<Fence>,
+    follows: Vec<Follow>,
     /// The NVML session the shoot-downs ask whether a GPU lists a process: opened at the first
     /// question, and opened again after a question failed.
     nvml: Option<Nvml>,
@@ -93,9 +132,8 @@ impl ShootDowns {
         Ok(Self {
             deadline,
             timer: Timer::new()?,
-            running: Vec::new(),
-            finished: Vec::new(),
-            failed: Vec::new(),
+            fences: Vec::new(),
+            follows: Vec::new(),
             nvml: None,
         })
     }
@@ -107,277 +145,214 @@ impl ShootDowns {
         self.deadline = settings.shoot_down();
     }
 
-    /// Kill the process behind `pidfd` and follow it until it left `gpus`.
-    /// A process already being shot down, or already out, is not killed
-    /// again.
-    pub(super) fn start(&mut self, pid: i32, pidfd: Arc<OwnedFd>, gpus: Vec<[u8; 16]>) {
-        let known = |list: &[Arc<OwnedFd>]| list.iter().any(|other| Arc::ptr_eq(other, &pidfd));
-        if known(&self.finished)
-            || known(&self.failed)
-            || self
-                .running
-                .iter()
-                .any(|shot| Arc::ptr_eq(&shot.pidfd, &pidfd))
-        {
-            return;
-        }
-        let session = leads_own_session(pid);
+    /// Kills the process behind `pidfd`, the one `kill` names, with its process group, and
+    /// watches it until it left `gpus`; its end answers `kill`.
+    pub(super) fn start(&mut self, kill: Kill, pid: i32, pidfd: Arc<OwnedFd>, gpus: Vec<[u8; 16]>) {
         if let Err(error) = kill_via_pidfd(pid, pidfd.as_fd())
             && error != rustix::io::Errno::SRCH
         {
             tracing::warn!(pid, %error, "the storage server could not kill a previous writer");
         }
-        let members = if session {
-            kill_session(pid, pidfd.as_fd())
-        } else {
-            Vec::new()
-        };
+        let mut process = Watched::new(pid, pidfd, gpus, true);
+        if process.session {
+            process.members = kill_session(pid, process.pidfd.as_fd());
+        }
         tracing::warn!(
             pid,
-            members = members.len(),
+            members = process.members.len(),
             "shooting down a previous writer"
         );
-        self.running.push(ShootDown {
-            pid,
-            pidfd,
-            gpus,
-            exited: false,
-            started: Instant::now(),
-            killed: true,
-            session,
-            members,
-        });
+        self.fences.push(Fence { kill, process });
+        self.rearm();
     }
 
-    /// Follow the process behind `pidfd`, without killing it, until it has
-    /// exited and left `gpus`. A process already followed or out is not
-    /// followed again.
-    pub(super) fn follow(&mut self, pid: i32, pidfd: Arc<OwnedFd>, gpus: Vec<[u8; 16]>) {
-        let known = |list: &[Arc<OwnedFd>]| list.iter().any(|other| Arc::ptr_eq(other, &pidfd));
-        if known(&self.finished)
-            || known(&self.failed)
-            || self
-                .running
-                .iter()
-                .any(|shot| Arc::ptr_eq(&shot.pidfd, &pidfd))
-        {
-            return;
-        }
-        self.running.push(ShootDown {
-            pid,
-            session: leads_own_session(pid),
-            pidfd,
-            gpus,
-            exited: false,
-            started: Instant::now(),
-            killed: false,
-            members: Vec::new(),
-        });
-    }
-
-    /// Indexes the finished, failed, and followed processes through `index` for an exec handover.
-    pub(super) fn freeze_pidfds(
-        &self,
-        index: &mut impl FnMut(&Arc<OwnedFd>) -> usize,
-    ) -> FrozenShootDowns {
-        let finished = self.finished.iter().map(&mut *index).collect();
-        let failed = self.failed.iter().map(&mut *index).collect();
-        let followed = self
-            .running
-            .iter()
-            .filter(|shot| !shot.killed)
-            .map(|shot| (shot.pid, index(&shot.pidfd), shot.gpus.clone()))
+    /// Follows `processes`, without killing them, until each has exited and left `gpus`; their
+    /// end answers `close`.
+    pub(super) fn follow(
+        &mut self,
+        close: Close,
+        processes: Vec<(i32, Arc<OwnedFd>)>,
+        gpus: Vec<[u8; 16]>,
+    ) {
+        let processes = processes
+            .into_iter()
+            .map(|(pid, pidfd)| Watched::new(pid, pidfd, gpus.clone(), false))
             .collect();
-        (finished, failed, followed)
+        self.follows.push(Follow { close, processes });
+        self.rearm();
     }
 
-    /// Whether a process the server killed has not left yet: a restart in
-    /// place waits for it.
-    pub(super) fn killing(&self) -> bool {
-        self.running.iter().any(|shot| shot.killed)
+    /// Whether no fence and no follow is under way: every output of the ledger's they carry out
+    /// was answered, which an exec waits for.
+    pub(super) fn is_empty(&self) -> bool {
+        self.fences.is_empty() && self.follows.is_empty()
     }
 
-    /// The pidfds of victims that have not exited, which become readable
-    /// when they do.
-    pub(super) fn pending_pidfds(&self) -> Vec<Arc<OwnedFd>> {
-        self.running
+    fn watched(&self) -> impl Iterator<Item = &Watched> {
+        self.fences
             .iter()
-            .filter(|shot| !shot.exited)
-            .map(|shot| Arc::clone(&shot.pidfd))
-            .collect()
+            .map(|fence| &fence.process)
+            .chain(self.follows.iter().flat_map(|follow| &follow.processes))
     }
 
-    /// Whether a shoot-down waits on something no descriptor signals: NVML,
-    /// or its deadline. A process followed that has not exited waits on its
-    /// pidfd.
-    fn polling(&self) -> bool {
-        self.running.iter().any(|shot| shot.killed || shot.exited)
+    /// The pidfds of watched processes that have not exited, which become readable when they
+    /// do.
+    pub(super) fn pending_pidfds(&self) -> Vec<Arc<OwnedFd>> {
+        self.watched()
+            .filter(|watched| watched.end.is_none() && !watched.exited)
+            .map(|watched| Arc::clone(&watched.pidfd))
+            .collect()
     }
 
     /// The timer the loop waits on while a shoot-down waits on NVML or its deadline: readable
     /// when it is to be asked again ([`Self::advance`]).
-    pub(super) fn timer(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        self.polling().then(|| self.timer.as_fd())
+    pub(super) fn timer(&self) -> Option<BorrowedFd<'_>> {
+        self.watched()
+            .any(Watched::polling)
+            .then(|| self.timer.as_fd())
     }
 
-    /// Follow every running shoot-down. Returns whether any ended.
-    pub(super) fn advance(&mut self) -> bool {
-        let mut ended = false;
-        let mut still = Vec::with_capacity(self.running.len());
-        for mut shot in std::mem::take(&mut self.running) {
-            if !shot.exited {
-                let mut fd = [PollFd::new(shot.pidfd.as_ref(), PollFlags::IN)];
-                shot.exited = matches!(poll(&mut fd, Some(&rustix::time::Timespec::default())), Ok(count) if count > 0);
-                if shot.exited && !shot.killed {
-                    shot.started = Instant::now();
-                }
-            }
-            // A session's other processes keep the process from being out while any is left; one
-            // the server killed is killed again, as a member may have started another meanwhile.
-            let session_left = shot.session && {
-                let members = if shot.killed {
-                    kill_session(shot.pid, shot.pidfd.as_fd())
-                } else {
-                    alive_members(shot.pid, shot.pidfd.as_fd())
-                };
-                for member in &members {
-                    if !shot.members.contains(member) {
-                        shot.members.push(*member);
-                    }
-                }
-                !members.is_empty()
-            };
-            let out = match (shot.exited && !session_left).then(|| self.left_every_gpu(&shot)) {
-                None => false,
-                Some(Ok(left)) => left,
-                Some(Err(error)) => {
-                    tracing::error!(
-                        pid = shot.pid,
-                        %error,
-                        "NVML cannot tell whether a process left its GPU; its shoot-down fails"
-                    );
-                    self.failed.push(shot.pidfd);
-                    ended = true;
-                    continue;
-                }
-            };
-            if out {
-                tracing::info!(
-                    pid = shot.pid,
-                    elapsed_ms = shot.started.elapsed().as_millis() as u64,
-                    killed = shot.killed,
-                    "a process is out"
-                );
-                self.finished.push(shot.pidfd);
-                ended = true;
-            } else if (shot.killed || shot.exited) && shot.started.elapsed() > self.deadline {
-                tracing::error!(
-                    pid = shot.pid,
-                    exited = shot.exited,
-                    "a killed writer did not leave its GPU; the GPU needs a reset"
-                );
-                self.failed.push(shot.pidfd);
-                ended = true;
-            } else {
-                still.push(shot);
-            }
-        }
-        self.running = still;
-        // A record nothing else refers to names no holder any more.
-        self.finished.retain(|pidfd| Arc::strong_count(pidfd) > 1);
-        // The next question to NVML, while a shoot-down waits on it or on its deadline.
+    /// Arms the timer while a shoot-down waits on NVML or its deadline, so the loop asks again.
+    fn rearm(&mut self) {
         let _ = self.timer.fired();
-        if self.polling()
+        if self.watched().any(Watched::polling)
             && let Err(error) = self.timer.arm(NVML_PERIOD)
         {
             tracing::error!(%error, "the shoot-downs' next question cannot be scheduled");
         }
-        ended
     }
 
-    /// The processes being shot down.
-    pub(super) fn running_pidfds(&self) -> Vec<Arc<OwnedFd>> {
-        self.running
-            .iter()
-            .map(|shot| Arc::clone(&shot.pidfd))
-            .collect()
-    }
-
-    /// The running and failed shoot-downs named through `name`, for the server's trace state.
-    #[cfg(feature = "verification")]
-    pub(super) fn trace_state(
-        &self,
-        name: impl Fn(&Arc<OwnedFd>) -> String,
-    ) -> (BTreeSet<String>, BTreeSet<String>) {
-        let killing = self.running.iter().map(|shot| name(&shot.pidfd)).collect();
-        let failed = self.failed.iter().map(&name).collect();
-        (killing, failed)
-    }
-
-    /// Of the processes in `before` (running before an advance), those that left every GPU and
-    /// all currently failed shoot-downs, named through `name` for the server's trace.
-    #[cfg(feature = "verification")]
-    pub(super) fn trace_ended(
-        &self,
-        before: &[Arc<OwnedFd>],
-        name: impl Fn(&Arc<OwnedFd>) -> String,
-    ) -> (BTreeSet<String>, BTreeSet<String>) {
-        let out = before
-            .iter()
-            .filter(|pidfd| {
-                !self
-                    .running
-                    .iter()
-                    .any(|still| Arc::ptr_eq(&still.pidfd, pidfd))
-            })
-            .filter(|pidfd| !self.failed.iter().any(|failed| Arc::ptr_eq(failed, pidfd)))
-            .map(&name)
-            .collect();
-        let failed = self.failed.iter().map(&name).collect();
-        (out, failed)
-    }
-
-    /// Records, for a server that goes on after an exec, that the process behind
-    /// `pidfd` left every GPU.
-    pub(super) fn note_finished(&mut self, pidfd: Arc<OwnedFd>) {
-        self.finished.push(pidfd);
-    }
-
-    /// Records, for a server a restart in place resumes, that the process behind
-    /// `pidfd` did not leave a GPU in time.
-    pub(super) fn note_failed(&mut self, pidfd: Arc<OwnedFd>) {
-        self.failed.push(pidfd);
-    }
-
-    pub(super) fn finished(&self, pidfd: &Arc<OwnedFd>) -> bool {
-        self.finished.iter().any(|other| Arc::ptr_eq(other, pidfd))
-    }
-
-    /// Whether no GPU of `shot` lists its process or a process of its session, through the
-    /// shoot-downs' NVML session; a failed question closes the NVML session, so the next opens it
-    /// again.
-    fn left_every_gpu(&mut self, shot: &ShootDown) -> platform::Result<bool> {
-        let nvml = match &mut self.nvml {
-            Some(nvml) => nvml,
-            slot @ None => slot.insert(Nvml::init()?),
-        };
-        let pids = std::iter::once(shot.pid).chain(shot.members.iter().copied());
-        let listed = pids
-            .flat_map(|pid| shot.gpus.iter().map(move |gpu| (pid, gpu)))
-            .map(|(pid, gpu)| nvml.lists_process(DeviceUuid(*gpu), pid.unsigned_abs()))
-            .collect::<platform::Result<Vec<bool>>>();
-        match listed {
-            Ok(listed) => Ok(listed.iter().all(|listed| !listed)),
-            Err(error) => {
-                self.nvml = None;
-                Err(error)
+    /// Follows every fence and follow under way; returns those that ended.
+    pub(super) fn advance(&mut self) -> Vec<Ended> {
+        let deadline = self.deadline;
+        let mut nvml = self.nvml.take();
+        for fence in &mut self.fences {
+            step(&mut fence.process, deadline, &mut nvml);
+        }
+        for follow in &mut self.follows {
+            for process in &mut follow.processes {
+                step(process, deadline, &mut nvml);
             }
         }
-    }
+        self.nvml = nvml;
 
-    /// Whether the process behind `pidfd` did not leave its GPU in time.
-    pub(super) fn failed(&self, pidfd: &Arc<OwnedFd>) -> bool {
-        self.failed.iter().any(|other| Arc::ptr_eq(other, pidfd))
+        let mut ended = Vec::new();
+        let mut fences = Vec::with_capacity(self.fences.len());
+        for fence in std::mem::take(&mut self.fences) {
+            match fence.process.end {
+                Some(out) => ended.push(Ended::Fence(fence.kill, out)),
+                None => fences.push(fence),
+            }
+        }
+        self.fences = fences;
+
+        // A follow ends once every process is out. One whose process failed to leave a GPU
+        // stays: its session closes only once a process the server can no longer tell is out
+        // would be, which no later question tells.
+        let mut follows = Vec::with_capacity(self.follows.len());
+        for follow in std::mem::take(&mut self.follows) {
+            if follow
+                .processes
+                .iter()
+                .all(|process| process.end == Some(true))
+            {
+                ended.push(Ended::Follow(follow.close));
+            } else {
+                follows.push(follow);
+            }
+        }
+        self.follows = follows;
+        self.rearm();
+        ended
+    }
+}
+
+/// Follows `watched` one step: whether it exited, then whether it left every GPU, or passed its
+/// deadline.
+fn step(watched: &mut Watched, deadline: Duration, nvml: &mut Option<Nvml>) {
+    if watched.end.is_some() {
+        return;
+    }
+    if !watched.exited {
+        let mut fd = [PollFd::new(watched.pidfd.as_ref(), PollFlags::IN)];
+        watched.exited = matches!(
+            poll(&mut fd, Some(&rustix::time::Timespec::default())),
+            Ok(count) if count > 0
+        );
+        if watched.exited && !watched.killed {
+            watched.started = Instant::now();
+        }
+    }
+    // A session's other processes keep the process from being out while any is left; one the
+    // server killed is killed again, as a member may have started another meanwhile.
+    let session_left = watched.session && {
+        let members = if watched.killed {
+            kill_session(watched.pid, watched.pidfd.as_fd())
+        } else {
+            alive_members(watched.pid, watched.pidfd.as_fd())
+        };
+        for member in &members {
+            if !watched.members.contains(member) {
+                watched.members.push(*member);
+            }
+        }
+        !members.is_empty()
+    };
+    let out = match (watched.exited && !session_left).then(|| left_every_gpu(watched, nvml)) {
+        None => false,
+        Some(Ok(left)) => left,
+        Some(Err(error)) => {
+            tracing::error!(
+                pid = watched.pid,
+                %error,
+                "NVML cannot tell whether a process left its GPU; its shoot-down fails"
+            );
+            watched.end = Some(false);
+            return;
+        }
+    };
+    if out {
+        tracing::info!(
+            pid = watched.pid,
+            elapsed_ms = watched.started.elapsed().as_millis() as u64,
+            killed = watched.killed,
+            "a process is out"
+        );
+        watched.end = Some(true);
+    } else if (watched.killed || watched.exited) && watched.started.elapsed() > deadline {
+        tracing::error!(
+            pid = watched.pid,
+            exited = watched.exited,
+            "a process did not leave its GPU; the GPU needs a reset"
+        );
+        watched.end = Some(false);
+    }
+}
+
+/// Whether no GPU of `watched` lists its process or a process of its session, through the
+/// shoot-downs' NVML session; a failed question closes the session, so the next opens it again.
+/// A process that held no GPU is out once it exited.
+fn left_every_gpu(watched: &Watched, nvml: &mut Option<Nvml>) -> platform::Result<bool> {
+    if watched.gpus.is_empty() {
+        return Ok(true);
+    }
+    if nvml.is_none() {
+        *nvml = Some(Nvml::init()?);
+    }
+    let listed = match nvml.as_ref() {
+        Some(session) => std::iter::once(watched.pid)
+            .chain(watched.members.iter().copied())
+            .flat_map(|pid| watched.gpus.iter().map(move |gpu| (pid, gpu)))
+            .map(|(pid, gpu)| session.lists_process(DeviceUuid(*gpu), pid.unsigned_abs()))
+            .collect::<platform::Result<Vec<bool>>>(),
+        None => Ok(Vec::new()),
+    };
+    match listed {
+        Ok(listed) => Ok(listed.iter().all(|listed| !listed)),
+        Err(error) => {
+            *nvml = None;
+            Err(error)
+        }
     }
 }
 
@@ -479,6 +454,52 @@ mod tests {
 
     use super::*;
 
+    /// The fence a new claim of a deployment asks of a ledger for the process the previous
+    /// claim launched, as the server receives it.
+    fn fence_of_a_writer() -> Kill {
+        use evoserve_core::Machine as _;
+        use evoserve_core::device_storage::{DeviceStorage, Input, Output, ProcIdentity};
+
+        let mut ledger = DeviceStorage::new(vec![0]);
+        let claim = |head| Input::Claim {
+            head,
+            claimant: 0,
+            scopes: vec![1],
+            epoch: 1,
+            retire: Vec::new(),
+            secret: u128::from(head),
+        };
+        ledger.take(Input::HeadConnect {
+            head: 1,
+            deployment: 1,
+        });
+        ledger.take(claim(1));
+        ledger.take(Input::LaunchProc {
+            proc_id: 10,
+            identity: ProcIdentity {
+                deployment: 1,
+                scope: 1,
+                generation: 1,
+            },
+            epoch: 1,
+            token: Some(1),
+        });
+        ledger.take(Input::ConnectProc { proc_id: 10 });
+        ledger.take(Input::HeadConnect {
+            head: 2,
+            deployment: 1,
+        });
+        ledger.take(Input::HeadDisconnect { head: 1 });
+        ledger.take(claim(2));
+        evoserve_core::machine::drain(&mut ledger)
+            .into_iter()
+            .find_map(|output| match output {
+                Output::Kill(kill) => Some(kill),
+                _ => None,
+            })
+            .expect("the new claim fences the previous claim's process")
+    }
+
     /// Whether process `pid` still runs (exists and is no zombie).
     fn runs(pid: libc::pid_t) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -531,7 +552,7 @@ mod tests {
         let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
 
         let mut shoot_downs = ShootDowns::new(Duration::from_secs(30)).unwrap();
-        shoot_downs.start(writer_pid, Arc::new(pidfd), Vec::new());
+        shoot_downs.start(fence_of_a_writer(), writer_pid, Arc::new(pidfd), Vec::new());
         assert_eq!(writer.wait().unwrap().signal(), Some(libc::SIGKILL));
         let deadline = Instant::now() + Duration::from_secs(30);
         while runs(job) {

@@ -372,4 +372,39 @@ impl DeviceStorage {
     pub fn list_storages(&self) -> impl Iterator<Item = (&StorageId, &StorageRecord)> {
         self.storages.iter()
     }
+
+    /// The tensors that lie in storage `s`, in no particular order; none when the ledger holds
+    /// no `s`.
+    pub fn storage_tensors(&self, s: StorageId) -> impl Iterator<Item = &TensorId> {
+        self.storages
+            .get(&s)
+            .into_iter()
+            .flat_map(|record| record.members.iter().map(|(id, ())| id))
+    }
+
+    /// Every deployment the ledger knows, with its record.
+    pub fn list_deployments(&self) -> impl Iterator<Item = &(DeploymentId, DeploymentState)> {
+        self.deployments.iter()
+    }
+
+    /// Every process the ledger knows, with its record (its reservations among it).
+    pub fn list_procs(&self) -> impl Iterator<Item = &(ProcId, ProcState)> {
+        self.procs.iter()
+    }
+
+    /// What each lost process left reserved for its relaunch, by its retainer: its reservations
+    /// by GPU and item.
+    pub fn list_lost(&self) -> impl Iterator<Item = &(Retainer, Vec<((LocationId, ItemId), u64)>)> {
+        self.lost.iter()
+    }
+
+    /// The limit each epoch of a deployment stated for a GPU.
+    pub fn list_limits(&self) -> impl Iterator<Item = &((DeploymentId, LocationId, EpochId), u64)> {
+        self.limits.iter()
+    }
+
+    /// The Transfer Server's reservations, by GPU and item.
+    pub fn transfer_reservations(&self) -> &[((LocationId, ItemId), u64)] {
+        &self.ts_reservations
+    }
 }

@@ -21,8 +21,8 @@ use service::Connection;
 use crate::PATIENCE;
 use crate::server::PutWhole as _;
 use crate::server::{
-    PEER_SECRET, Running, engine_head, host, key, memfd, peer_head, scope, server_error, tensor,
-    worker,
+    PEER_SECRET, Running, engine_head, host, key, memfd, peer_head, publish, scope, server_error,
+    tensor, whole, worker,
 };
 use crate::sessions::{KV, PREFILL, Scheduler, attach, handoff_ranks, layout};
 use crate::transfer::{Gpus, serving, span, tensor_region, transfer_pid};
@@ -147,17 +147,14 @@ fn an_unproven_connection_from_another_host_is_served_nothing() {
     ));
     assert!(closed(&mut proving), "a refused connection stays open");
 
-    // A peer of a version before proofs is refused at its hello.
-    let old = Hello::new(
-        service::Versions::new(VERSIONS.oldest(), protocol::PROVEN - 1),
-        remote_head(),
-    );
+    // A peer of a version before proofs (36) is refused at its hello: the server speaks none.
+    let old = Hello::new(service::Versions::one(36), remote_head());
     let (mut old, answer) = hello_at(&server, old);
     assert!(
         matches!(
             answer,
             ServerMessage::Welcome(Welcome::Refused {
-                refusal: Refusal::Unproven { .. }
+                refusal: Refusal::Version(_)
             })
         ),
         "{answer:?}"
@@ -197,8 +194,8 @@ fn extent(byte: u8, offset: u64, bytes: u64) -> Extent {
 }
 
 /// An exposure reaches exactly the ranges it names, each within its region: a range of a tensor
-/// that reaches past the tensor's own bytes, into the tensor packed after it in its storage, is
-/// refused, and so is a span of a task that does; a range of a read-only tensor is refused for
+/// that reaches past the tensor's own bytes, into the tensor packed after it in its storage or
+/// into the rest of its storage, is refused, and so is a span of a task that does; a range of a read-only tensor is refused for
 /// writes, and is exposed for reads; a range of an exclusive tensor is exposed for writes.
 #[test]
 fn an_exposure_reaches_its_ranges_alone_and_writes_none_it_may_not() {
@@ -207,22 +204,27 @@ fn an_exposure_reaches_its_ranges_alone_and_writes_none_it_may_not() {
         .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
         .unwrap();
     let mut source = worker(&server.socket, scope("text", 0), 1, claim);
-    // One storage of 64 bytes holds the read-only weights, 32 bytes, then 32 bytes of an
-    // exclusive cache, packed.
-    let storage = memfd(&[7; 64]);
-    let mut weights = tensor(key(1), "weights", 0, 0, Sharing::Shared);
-    weights.shape = vec![32];
-    let mut cache = tensor(key(2), "cache", 0, 32, Sharing::Private);
-    cache.shape = vec![32];
-    source
-        .put(vec![weights, cache], &[(host(64), storage.as_fd())])
-        .unwrap();
+    // One storage of 64 bytes holds the read-only weights, 32 bytes, then 32 bytes of read-only
+    // norms, packed; an exclusive cache of 32 bytes lies alone in a storage of 64.
+    let weights = whole(tensor(key(1), "weights", 0, 0, Sharing::Shared), 32);
+    let norms = whole(tensor(key(3), "norms", 0, 32, Sharing::Shared), 32);
+    let cache = whole(tensor(key(2), "cache", 1, 0, Sharing::Private), 32);
+    let storages = [memfd(&[7; 64]), memfd(&[7; 64])];
+    publish(
+        &mut source,
+        vec![weights, norms, cache],
+        &[
+            (host(64), storages[0].as_fd()),
+            (host(64), storages[1].as_fd()),
+        ],
+    )
+    .unwrap();
 
     let mut peer = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
     let mut expose = |ranges: Vec<Extent>, write: bool| {
         peer.expose("model".into(), ranges, evoserve::kv::Transport::Nixl, write)
     };
-    // Past the weights' 32 bytes, into the cache packed after them.
+    // Past the weights' 32 bytes, into the norms packed after them, and past the cache's.
     assert_eq!(
         server_error(expose(vec![extent(1, 16, 32)], false)),
         ErrorKind::Invalid

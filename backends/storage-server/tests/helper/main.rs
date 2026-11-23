@@ -11,16 +11,26 @@
 //!   until its standard input reaches its end.
 //!
 //! A client says it is ready by writing one byte to its standard output, a pipe its test reads.
+//!
+//! A test of no GPU runs its server's Transfer Server as a stand-in from this executable
+//! (`stand-in-transfer`, [`stand_in_transfer`]): it creates the "device storage" the server asks
+//! for as host memory, in whole multiples of [`GRANULARITY`] bytes as a GPU allocates in whole
+//! multiples of its allocation granularity, and reports the size it made. It copies nothing.
 
 use std::io::{Read as _, Write as _};
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ::storage::protocol::{Sharing, Claim, Key, Location, Role, Scope, StorageRecord, TensorRecord};
+use ::storage::client::Wait;
+use ::storage::protocol::{Claim, Event, Key, Location, Role, Scope, Sharing, TensorRecord};
 use ::storage::runtime::{Completion, GroupId, Open, OwnerId, Request, RequestId};
 use ::storage::{Client, Interest, QueuePair};
 use clap::Parser as _;
+
+/// The bytes the stand-in Transfer Server allocates in whole multiples of.
+const GRANULARITY: u64 = 10;
 
 /// The helper's command line: the `storage-server` command, or a client.
 #[derive(Debug, clap::Parser)]
@@ -61,6 +71,13 @@ enum HelperRole {
         #[arg(long)]
         fill: u8,
     },
+    /// The server's Transfer Server, as the stand-in a test of no GPU runs: the server starts it
+    /// with the entry it starts its children with (`child --channel FD`).
+    #[command(name = "stand-in-transfer")]
+    StandInTransfer {
+        #[command(subcommand)]
+        entry: ChildEntry,
+    },
     /// An engine of epoch `epoch` of deployment `model` that opens, under `claim`, the session
     /// `open` states (its MessagePack, as hexadecimal), attaches owner 1 to group 0 through its
     /// first scheduler's queue pair, closes its connection and stays until its standard input
@@ -75,6 +92,16 @@ enum HelperRole {
         claim: String,
         #[arg(long)]
         open: String,
+    },
+}
+
+/// The entry a server starts a child with.
+#[derive(Debug, clap::Subcommand)]
+enum ChildEntry {
+    /// A child on the channel the server made for it at this descriptor.
+    Child {
+        #[arg(long)]
+        channel: RawFd,
     },
 }
 
@@ -113,6 +140,121 @@ fn main() -> anyhow::Result<()> {
             claim,
             open,
         } => engine(&socket, epoch, &claim, &open),
+        HelperRole::StandInTransfer {
+            entry: ChildEntry::Child { channel },
+        } => {
+            // SAFETY: the server that started this process made the channel and placed it at
+            // this descriptor for it; nothing else in this process owns the descriptor.
+            let channel = unsafe { OwnedFd::from_raw_fd(channel) };
+            stand_in_transfer(channel)
+        }
+    }
+}
+
+/// The first message a server sends its child, the launch, which the stand-in reads past: it
+/// creates storage and states nothing a launch configures.
+struct Launch;
+
+impl service::Message for Launch {
+    fn encode(&self) -> std::io::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    fn decode(_payload: &[u8]) -> std::io::Result<Self> {
+        Ok(Self)
+    }
+}
+
+/// The stand-in Transfer Server on `channel`, until the server closes the channel: says hello as
+/// the Transfer Server, answers each [`Event::Allocate`] with a memfd of the size asked for
+/// rounded up to [`GRANULARITY`], reporting that size, and copies each task's moves between the
+/// allocations the server gave it, all of which are host memory here, reporting each task
+/// complete once its bytes were copied.
+fn stand_in_transfer(channel: OwnedFd) -> anyhow::Result<()> {
+    use ::storage::protocol::{Allocation, Request as ServerRequest, TaskStatus};
+
+    let mut connection = service::Connection::new(UnixStream::from(channel))?;
+    connection
+        .recv::<Launch>(Duration::MAX)?
+        .ok_or_else(|| anyhow::anyhow!("the server closed the channel before the launch"))?;
+    let mut client = Client::on_connection(connection, Role::Transfer)?;
+    // The stand-in's one link, host memory to host memory, as a Transfer Server reports the
+    // links its calibration states once it started.
+    let host = ::storage::protocol::Link {
+        source: ::storage::protocol::LinkEnd::Host,
+        destination: ::storage::protocol::LinkEnd::Host,
+    };
+    let measured = ServerRequest::Measured {
+        links: vec![::storage::protocol::LinkBandwidth {
+            link: host,
+            bytes_per_second: 1 << 30,
+        }],
+        contexts: Vec::new(),
+    };
+    client.submit(&measured, &[])?;
+    let mut allocations: std::collections::BTreeMap<Allocation, OwnedFd> =
+        std::collections::BTreeMap::new();
+    loop {
+        let (event, descriptors) = match client.wait_next_event(None, None) {
+            Ok(Wait::Done(event)) => event,
+            Ok(Wait::Interrupted | Wait::TimedOut) => continue,
+            // The server closed the channel: the stand-in ends with it.
+            Err(_) => return Ok(()),
+        };
+        match event {
+            Event::Allocate { request, bytes, .. } => {
+                let made = bytes.div_ceil(GRANULARITY) * GRANULARITY;
+                let storage =
+                    rustix::fs::memfd_create("stand-in-device", rustix::fs::MemfdFlags::CLOEXEC)?;
+                rustix::fs::ftruncate(&storage, made)?;
+                let report = ServerRequest::Allocated {
+                    request,
+                    bytes: made,
+                    failure: None,
+                };
+                client.submit(&report, &[storage.as_fd()])?;
+            }
+            Event::Allocation { allocation, .. } => {
+                if let Some(descriptor) = descriptors.into_iter().next() {
+                    allocations.insert(allocation, descriptor);
+                }
+            }
+            Event::AllocationReleased { allocation } => {
+                allocations.remove(&allocation);
+            }
+            Event::Task { task, moves, .. } => {
+                let mut copied = 0;
+                let mut status = TaskStatus::Complete;
+                for copy in &moves {
+                    let (Some(source), Some(destination)) = (
+                        allocations.get(&copy.source),
+                        allocations.get(&copy.destination),
+                    ) else {
+                        status = TaskStatus::Failed {
+                            failure: ::storage::protocol::TaskFailure::Copy,
+                            message: "the stand-in was not given an allocation".into(),
+                        };
+                        break;
+                    };
+                    // Each row of the move, at its pitches.
+                    let mut row = vec![0_u8; usize::try_from(copy.bytes)?];
+                    for index in 0..copy.rows {
+                        let from = copy.source_offset + index * copy.source_pitch;
+                        let to = copy.destination_offset + index * copy.destination_pitch;
+                        rustix::io::pread(source, &mut row, from)?;
+                        rustix::io::pwrite(destination, &row, to)?;
+                        copied += copy.bytes;
+                    }
+                }
+                let report = ServerRequest::Copied {
+                    task,
+                    bytes: copied,
+                    status: Some(status),
+                };
+                client.submit(&report, &[])?;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -164,29 +306,23 @@ fn writer(
             epoch: 0,
         },
     )?;
-    let storage = rustix::fs::memfd_create("storage-writer", rustix::fs::MemfdFlags::CLOEXEC)?;
-    let mut file = std::fs::File::from(storage);
+    let (storage, _, descriptor) =
+        client.allocate(Location::Host { numa_node: None }, bytes, None)?;
+    let mut file = std::fs::File::from(descriptor);
     file.write_all(&vec![fill; usize::try_from(bytes)?])?;
     client.put(
+        vec![storage],
         vec![TensorRecord {
             key,
             name: "latents".into(),
             storage: 0,
             offset: 0,
+            bytes,
             dtype: "uint8".into(),
             shape: vec![bytes],
             strides: vec![1],
             access: Sharing::Private,
         }],
-        &[(
-            StorageRecord {
-                location: Location::Host { numa_node: None },
-                bytes,
-                segment: None,
-                fabric: None,
-            },
-            file.as_fd(),
-        )],
     )?;
     ready()?;
     // Holds the tensor until the server's shoot-down kills the process.
@@ -196,8 +332,7 @@ fn writer(
 }
 
 fn engine(socket: &std::path::Path, epoch: u64, claim: &str, open: &str) -> anyhow::Result<()> {
-    let open: Open =
-        ::storage::protocol::decode::<::storage::runtime::Open>(&unhex(open)?)?;
+    let open: Open = ::storage::protocol::decode::<::storage::runtime::Open>(&unhex(open)?)?;
     let mut engine = Client::connect(
         socket,
         Role::Head {

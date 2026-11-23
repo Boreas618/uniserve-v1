@@ -311,13 +311,14 @@ impl std::ops::DerefMut for PeerHead {
 
 /// A worker's put of tensors that each take the rest of their storage from their offset: what
 /// a transfer case copies from or into reaches the bytes a span names, since a copy reaches its
-/// tensor's own bytes alone ([`tensor`] states four of them).
+/// tensor's own bytes alone ([`tensor`] states four of them). Puts as [`publish`] does, and
+/// returns the storages the server created.
 pub(crate) trait PutWhole {
     fn put_whole(
         &mut self,
         tensors: Vec<TensorRecord>,
         storages: &[(StorageRecord, std::os::fd::BorrowedFd<'_>)],
-    ) -> ::storage::Result<()>;
+    ) -> Result<Vec<std::fs::File>, Error>;
 }
 
 impl PutWhole for Client {
@@ -325,20 +326,43 @@ impl PutWhole for Client {
         &mut self,
         tensors: Vec<TensorRecord>,
         storages: &[(StorageRecord, std::os::fd::BorrowedFd<'_>)],
-    ) -> ::storage::Result<()> {
-        let whole = tensors
-            .into_iter()
-            .map(|tensor| {
-                let bytes = storages[tensor.storage as usize].0.bytes - tensor.offset;
-                TensorRecord {
-                    dtype: "uint8".into(),
-                    shape: vec![bytes],
-                    strides: vec![1],
-                    ..tensor
-                }
-            })
-            .collect();
-        self.put(whole, storages)
+    ) -> Result<Vec<std::fs::File>, Error> {
+        publish_whole(self, tensors, storages)
+    }
+}
+
+/// [`publish`] of tensors that each take the rest of their storage from their offset.
+pub(crate) fn publish_whole(
+    client: &mut Client,
+    tensors: Vec<TensorRecord>,
+    storages: &[(StorageRecord, std::os::fd::BorrowedFd<'_>)],
+) -> Result<Vec<std::fs::File>, Error> {
+    let tensors = wholes(tensors, |storage| storages[storage].0.bytes);
+    publish(client, tensors, storages)
+}
+
+/// Each of `tensors` as a byte tensor through the end of its storage, of `bytes(storage)`.
+pub(crate) fn wholes(
+    tensors: Vec<TensorRecord>,
+    bytes: impl Fn(usize) -> u64,
+) -> Vec<TensorRecord> {
+    tensors
+        .into_iter()
+        .map(|tensor| {
+            let length = bytes(tensor.storage as usize) - tensor.offset;
+            whole(tensor, length)
+        })
+        .collect()
+}
+
+/// `tensor` as a byte tensor `bytes` long from its offset.
+pub(crate) fn whole(tensor: TensorRecord, bytes: u64) -> TensorRecord {
+    TensorRecord {
+        bytes,
+        dtype: "uint8".into(),
+        shape: vec![bytes],
+        strides: vec![1],
+        ..tensor
     }
 }
 
@@ -396,6 +420,7 @@ pub(crate) fn contents(descriptor: OwnedFd) -> Vec<u8> {
     bytes
 }
 
+/// A tensor of four bytes at `offset` of storage `storage` of a put.
 pub(crate) fn tensor(
     key: Key,
     name: &str,
@@ -408,11 +433,76 @@ pub(crate) fn tensor(
         name: name.into(),
         storage,
         offset,
+        bytes: 4,
         dtype: "uint8".into(),
         shape: vec![4],
         strides: vec![1],
         access,
     }
+}
+
+/// The children of a test's server of no GPU: its Transfer Server is the stand-in of the tests'
+/// helper, which creates the device storage the server asks for as host memory, in whole
+/// multiples of 10 bytes, and copies nothing.
+pub(crate) fn stand_in_transfer() -> Children {
+    let settings = ::storage::ServerSettings::default();
+    Children {
+        program: stand_in_program(),
+        connector: None,
+        transfer: Some(storage_server::transfer::Options::of(
+            &settings,
+            crate::transfer::calibration(crate::transfer::Paths::HOST),
+        )),
+    }
+}
+
+/// The helper executable as the program a test's server runs the stand-in Transfer Server of
+/// the tests' helper from ([`stand_in_transfer`]).
+pub(crate) fn stand_in_program() -> Program {
+    let path = Path::new(env!("CARGO_BIN_EXE_storage-server-helper"));
+    Program::open(
+        path,
+        vec![
+            "--log-level".into(),
+            "warn".into(),
+            "stand-in-transfer".into(),
+        ],
+    )
+    .unwrap()
+}
+
+/// A server whose Transfer Server is the stand-in of the tests' helper ([`stand_in_transfer`]),
+/// connected.
+pub(crate) fn with_stand_in() -> Running {
+    let server = Running::with_children(Some(stand_in_transfer()));
+    crate::transfer::transfer_pid(&server.socket, None);
+    server
+}
+
+/// Has `client` put `tensors` in storages the server creates for it, one for each of
+/// `storages`: at the location its record states, of at least its bytes, for its segment, and
+/// holding the bytes the descriptor beside it holds. Each tensor's storage indexes `storages`.
+/// Returns the storages the server created, in order, which the test reads what the server's
+/// copies wrote through.
+pub(crate) fn publish(
+    client: &mut Client,
+    tensors: Vec<TensorRecord>,
+    storages: &[(StorageRecord, std::os::fd::BorrowedFd<'_>)],
+) -> Result<Vec<std::fs::File>, Error> {
+    let mut numbers = Vec::with_capacity(storages.len());
+    let mut created = Vec::with_capacity(storages.len());
+    for (record, source) in storages {
+        let (number, _, descriptor) =
+            client.allocate(record.location, record.bytes, record.segment)?;
+        let mut bytes = vec![0_u8; usize::try_from(record.bytes).unwrap()];
+        let read = rustix::io::pread(source, &mut bytes, 0).unwrap();
+        bytes.truncate(read);
+        rustix::io::pwrite(&descriptor, &bytes, 0).unwrap();
+        numbers.push(number);
+        created.push(std::fs::File::from(descriptor));
+    }
+    client.put(numbers, tensors)?;
+    Ok(created)
 }
 
 pub(crate) fn host(bytes: u64) -> StorageRecord {
@@ -447,15 +537,16 @@ fn a_published_read_only_tensor_is_shared_with_other_workers_and_retained_by_sco
     // Two tensors packed in one storage, published by rank 0.
     let mut first = worker(&server.socket, scope("text", 0), 1, claim);
     let storage = memfd(b"abcdefgh");
-    first
-        .put(
-            vec![
-                tensor(key(1), "a", 0, 0, Sharing::Shared),
-                tensor(key(2), "b", 0, 4, Sharing::Shared),
-            ],
-            &[(host(8), storage.as_fd())],
-        )
-        .unwrap();
+    let storage = publish(
+        &mut first,
+        vec![
+            tensor(key(1), "a", 0, 0, Sharing::Shared),
+            tensor(key(2), "b", 0, 4, Sharing::Shared),
+        ],
+        &[(host(8), storage.as_fd())],
+    )
+    .unwrap()
+    .remove(0);
     drop(storage);
 
     // Rank 1 maps the same bytes; one storage travels for both tensors.
@@ -501,23 +592,25 @@ fn putting_a_retained_read_only_key_again_keeps_the_retained_bytes_for_both_scop
         .unwrap();
     let mut first = worker(&server.socket, scope("text", 0), 1, claim);
     let storage = memfd(b"abcd");
-    first
-        .put(
-            vec![tensor(key(4), "weight", 0, 0, Sharing::Shared)],
-            &[(host(4), storage.as_fd())],
-        )
-        .unwrap();
+    let storage = publish(
+        &mut first,
+        vec![tensor(key(4), "weight", 0, 0, Sharing::Shared)],
+        &[(host(4), storage.as_fd())],
+    )
+    .unwrap()
+    .remove(0);
 
     // A key names its content: a second publisher of the same key adds its
     // scope, and the server keeps the bytes it retains.
     let mut second = worker(&server.socket, scope("text", 1), 1, claim);
     let copy = memfd(b"abcd");
-    second
-        .put(
-            vec![tensor(key(4), "weight", 0, 0, Sharing::Shared)],
-            &[(host(4), copy.as_fd())],
-        )
-        .unwrap();
+    let copy = publish(
+        &mut second,
+        vec![tensor(key(4), "weight", 0, 0, Sharing::Shared)],
+        &[(host(4), copy.as_fd())],
+    )
+    .unwrap()
+    .remove(0);
     let listing = second.list().unwrap();
     assert_eq!(listing.tensors.len(), 1);
     assert_eq!(
@@ -534,14 +627,15 @@ fn putting_a_retained_read_only_key_again_keeps_the_retained_bytes_for_both_scop
     );
 
     // Exclusive tensors are created once.
-    second
-        .put(
-            vec![tensor(key(5), "planes", 0, 0, Sharing::Private)],
-            &[(host(4), copy.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut second,
+        vec![tensor(key(5), "planes", 0, 0, Sharing::Private)],
+        &[(host(4), copy.as_fd())],
+    )
+    .unwrap();
     assert_eq!(
-        server_error(first.put(
+        server_error(publish(
+            &mut first,
             vec![tensor(key(5), "planes", 0, 0, Sharing::Private)],
             &[(host(4), storage.as_fd())],
         )),
@@ -557,12 +651,12 @@ fn write_access_to_an_exclusive_tensor_passes_on_by_release() {
         .unwrap();
     let mut writer = worker(&server.socket, scope("flow", 0), 1, claim);
     let storage = memfd(&[0; 4]);
-    writer
-        .put(
-            vec![tensor(key(9), "planes", 0, 0, Sharing::Private)],
-            &[(host(4), storage.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut writer,
+        vec![tensor(key(9), "planes", 0, 0, Sharing::Private)],
+        &[(host(4), storage.as_fd())],
+    )
+    .unwrap();
 
     // Exclusive tensors are not mapped for reading, and a second current
     // worker of the same launch does not take a live writer's access.
@@ -602,12 +696,12 @@ fn a_new_head_is_refused_while_the_previous_one_is_connected_and_drops_unlisted_
         let mut client = worker(&server.socket, scope(group, 0), 1, claim);
         let storage = memfd(&[1; 4]);
         let key = key(group.len() as u8);
-        client
-            .put(
-                vec![tensor(key, group, 0, 0, Sharing::Shared)],
-                &[(host(4), storage.as_fd())],
-            )
-            .unwrap();
+        publish(
+            &mut client,
+            vec![tensor(key, group, 0, 0, Sharing::Shared)],
+            &[(host(4), storage.as_fd())],
+        )
+        .unwrap();
         client.close().unwrap();
     }
 
@@ -634,7 +728,8 @@ fn a_new_head_is_refused_while_the_previous_one_is_connected_and_drops_unlisted_
     assert_ne!(stale, claim);
     let mut client = worker(&server.socket, scope("text", 0), 1, stale);
     let storage = memfd(&[2; 4]);
-    let result = client.put(
+    let result = publish(
+        &mut client,
         vec![tensor(key(7), "late", 0, 0, Sharing::Shared)],
         &[(host(4), storage.as_fd())],
     );
@@ -705,7 +800,12 @@ fn a_relaunched_worker_takes_write_access_by_shooting_down_its_predecessor() {
         .get(vec![key(5)], Mode::Write, Vec::new())
         .unwrap();
     assert_eq!(got.tensors.len(), 1);
-    let status = child.wait().unwrap();
+    // Write access passed on only once the fence completed: the previous writer had exited
+    // when the response arrived.
+    let status = child
+        .try_wait()
+        .unwrap()
+        .expect("the previous writer was out before write access passed on");
     assert_eq!(
         std::os::unix::process::ExitStatusExt::signal(&status),
         Some(libc::SIGKILL)
@@ -763,12 +863,12 @@ fn an_engine_s_claim_keeps_another_engine_of_its_epoch_retained() {
     // The first replica's worker publishes its exclusive planes.
     let mut first = epoch_worker(&server.socket, scope("model-0", 0), 1, token);
     let planes = memfd(&[1; 4]);
-    first
-        .put(
-            vec![tensor(key(1), "planes", 0, 0, Sharing::Private)],
-            &[(host(4), planes.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut first,
+        vec![tensor(key(1), "planes", 0, 0, Sharing::Private)],
+        &[(host(4), planes.as_fd())],
+    )
+    .unwrap();
     assert_eq!(retained_names(&mut observer), vec!["planes"]);
 
     // The second replica of the same epoch claims its own scope, and the
@@ -819,12 +919,12 @@ fn a_claimant_s_claim_never_ends_another_claimant_s_retention() {
         .unwrap();
     let mut first = epoch_worker(&server.socket, scope("model-0", 0), 1, token);
     let planes = memfd(&[1; 4]);
-    first
-        .put(
-            vec![tensor(key(1), "planes", 0, 0, Sharing::Private)],
-            &[(host(4), planes.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut first,
+        vec![tensor(key(1), "planes", 0, 0, Sharing::Private)],
+        &[(host(4), planes.as_fd())],
+    )
+    .unwrap();
 
     // Another claimant of the epoch names other scopes alone, and the head on
     // the epoch's behalf names none: the first claimant's storage stays.
@@ -876,12 +976,12 @@ fn an_unclaim_ends_an_epochs_scope_and_keeps_its_others() {
     for (index, name, group) in [(1, "moved", "model-0"), (2, "staying", "model-1")] {
         let mut worker = epoch_worker(&server.socket, scope(group, 0), 1, token);
         let planes = memfd(&[1; 4]);
-        worker
-            .put(
-                vec![tensor(key(index), name, 0, 0, Sharing::Private)],
-                &[(host(4), planes.as_fd())],
-            )
-            .unwrap();
+        publish(
+            &mut worker,
+            vec![tensor(key(index), name, 0, 0, Sharing::Private)],
+            &[(host(4), planes.as_fd())],
+        )
+        .unwrap();
     }
     assert_eq!(retained_names(&mut observer), vec!["moved", "staying"]);
 
@@ -915,20 +1015,20 @@ fn epochs_retain_their_own_storage_and_a_claim_retires_one() {
     // buffer of its own.
     let mut first = epoch_worker(&server.socket, scope("text", 0), 1, first_claim);
     let storages = [memfd(&[1; 4]), memfd(&[2; 4]), memfd(&[3; 4])];
-    first
-        .put(
-            vec![
-                tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                tensor(key(2), "planes", 1, 0, Sharing::Private),
-                tensor(key(3), "buffer", 2, 0, Sharing::Private),
-            ],
-            &[
-                (host(4), storages[0].as_fd()),
-                (host(4), storages[1].as_fd()),
-                (host(4), storages[2].as_fd()),
-            ],
-        )
-        .unwrap();
+    publish(
+        &mut first,
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "planes", 1, 0, Sharing::Private),
+            tensor(key(3), "buffer", 2, 0, Sharing::Private),
+        ],
+        &[
+            (host(4), storages[0].as_fd()),
+            (host(4), storages[1].as_fd()),
+            (host(4), storages[2].as_fd()),
+        ],
+    )
+    .unwrap();
 
     // Epoch 2 claims the same scope under the same token: epoch 1's worker
     // stays current.
@@ -942,12 +1042,12 @@ fn epochs_retain_their_own_storage_and_a_claim_retires_one() {
     let (got, _) = second.get(vec![key(2)], Mode::Standby, Vec::new()).unwrap();
     assert_eq!(got.tensors.len(), 1);
     let buffer = memfd(&[4; 4]);
-    second
-        .put(
-            vec![tensor(key(4), "buffer", 0, 0, Sharing::Private)],
-            &[(host(4), buffer.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut second,
+        vec![tensor(key(4), "buffer", 0, 0, Sharing::Private)],
+        &[(host(4), buffer.as_fd())],
+    )
+    .unwrap();
 
     // Epoch 2's worker retains what it uses; epoch 1's buffer, which it
     // never took, stays epoch 1's.
@@ -1027,7 +1127,7 @@ fn put_read_only(worker: &mut Client, keys: &[Key]) {
         .iter()
         .map(|storage| (host(4), storage.as_fd()))
         .collect();
-    worker.put(tensors, &storages).unwrap();
+    publish(worker, tensors, &storages).unwrap();
 }
 
 /// The keys of `keys` whose read-only tensors `worker` reads, in key order.
@@ -1107,18 +1207,18 @@ fn a_rollback_discards_what_the_epoch_on_trial_published() {
 
     // Epoch 2 publishes two read-only tensors.
     let trial_bytes = [memfd(b"bad!"), memfd(b"new!")];
-    trial_worker
-        .put(
-            vec![
-                tensor(key(6), "weights", 0, 0, Sharing::Shared),
-                tensor(key(7), "other", 1, 0, Sharing::Shared),
-            ],
-            &[
-                (host(4), trial_bytes[0].as_fd()),
-                (host(4), trial_bytes[1].as_fd()),
-            ],
-        )
-        .unwrap();
+    publish(
+        &mut trial_worker,
+        vec![
+            tensor(key(6), "weights", 0, 0, Sharing::Shared),
+            tensor(key(7), "other", 1, 0, Sharing::Shared),
+        ],
+        &[
+            (host(4), trial_bytes[0].as_fd()),
+            (host(4), trial_bytes[1].as_fd()),
+        ],
+    )
+    .unwrap();
 
     // The serving epoch reads none of them and retains none.
     let (got, _) = serving_worker
@@ -1129,12 +1229,12 @@ fn a_rollback_discards_what_the_epoch_on_trial_published() {
     serving_worker.retain(vec![key(6)], Vec::new()).unwrap();
     // A key it puts itself holds its own bytes, for every epoch.
     let serving_bytes = memfd(b"good");
-    serving_worker
-        .put(
-            vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
-            &[(host(4), serving_bytes.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut serving_worker,
+        vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
+        &[(host(4), serving_bytes.as_fd())],
+    )
+    .unwrap();
     let (_, mut descriptors) = trial_worker
         .get(vec![key(6)], Mode::Read, Vec::new())
         .unwrap();
@@ -1164,12 +1264,12 @@ fn a_epoch_reads_what_it_published_that_only_a_epoch_on_trial_retains() {
     daemon.publish(vec![1]).unwrap();
     let mut serving = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     let planes = memfd(&[1; 4]);
-    serving
-        .put(
-            vec![tensor(key(10), "planes", 0, 0, Sharing::Private)],
-            &[(host(4), planes.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut serving,
+        vec![tensor(key(10), "planes", 0, 0, Sharing::Private)],
+        &[(host(4), planes.as_fd())],
+    )
+    .unwrap();
     daemon
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
@@ -1194,17 +1294,20 @@ fn host_storage_is_admitted_before_allocation_and_retires_with_its_owner() {
             .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
             .unwrap();
         let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-        let result = worker.allocate_host(key(42), "staged cache".into(), 4096);
+        let result = worker.allocate(Location::Host { numa_node: None }, 4096, None);
         if refused {
             assert_eq!(server_error(result), ErrorKind::Resource);
             assert!(worker.list().unwrap().tensors.is_empty());
             continue;
         }
-        let (got, descriptors) = result.unwrap();
-        assert_eq!(got.tensors[0].shape, [4096]);
-        let descriptor = descriptors.into_iter().next().unwrap();
+        let (storage, record, descriptor) = result.unwrap();
+        assert!(record.bytes >= 4096, "{record:?}");
         let mut file = std::fs::File::from(descriptor);
         file.write_all(b"cache bytes").unwrap();
+        let mut cache = tensor(key(42), "staged cache", 0, 0, Sharing::Private);
+        cache.bytes = 4096;
+        cache.shape = vec![4096];
+        worker.put(vec![storage], vec![cache]).unwrap();
         file.seek(std::io::SeekFrom::Start(0)).unwrap();
         let mut bytes = [0; 11];
         file.read_exact(&mut bytes).unwrap();
@@ -1239,7 +1342,8 @@ fn a_running_server_takes_the_settings_it_reads_when_it_acts() {
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
         .unwrap();
     let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-    let refused = worker.allocate_host(key(42), "staged cache".into(), 4096);
+    let host = Location::Host { numa_node: None };
+    let refused = worker.allocate(host, 4096, None);
     assert_eq!(server_error(refused), ErrorKind::Resource);
 
     let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
@@ -1252,10 +1356,8 @@ fn a_running_server_takes_the_settings_it_reads_when_it_acts() {
         ..::storage::ServerSettings::default()
     };
     operator.configure(lowered.clone()).unwrap();
-    let (admitted, _) = worker
-        .allocate_host(key(42), "staged cache".into(), 4096)
-        .unwrap();
-    assert_eq!(admitted.tensors[0].shape, [4096]);
+    let (_, admitted, _) = worker.allocate(host, 4096, None).unwrap();
+    assert!(admitted.bytes >= 4096, "{admitted:?}");
     assert_eq!(operator.status().unwrap().settings.server, lowered);
 
     let listening = ::storage::ServerSettings {
@@ -1368,19 +1470,19 @@ fn one_key_keeps_a_copy_at_each_location() {
     let mut first = worker(&server.socket, scope("text", 0), 1, claim);
     let mut second = worker(&server.socket, scope("text", 1), 1, claim);
     let storage = memfd(b"aaaa");
-    first
-        .put(
-            vec![tensor(key(1), "near", 0, 0, Sharing::Shared)],
-            &[(on(near), storage.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut first,
+        vec![tensor(key(1), "near", 0, 0, Sharing::Shared)],
+        &[(on(near), storage.as_fd())],
+    )
+    .unwrap();
     let storage = memfd(b"bbbb");
-    second
-        .put(
-            vec![tensor(key(1), "far", 0, 0, Sharing::Shared)],
-            &[(on(far), storage.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut second,
+        vec![tensor(key(1), "far", 0, 0, Sharing::Shared)],
+        &[(on(far), storage.as_fd())],
+    )
+    .unwrap();
 
     // A get selects the copy where the caller needs it, or every copy.
     let (got, descriptors) = second.get(vec![key(1)], Mode::Read, vec![far]).unwrap();
@@ -1402,12 +1504,12 @@ fn one_key_keeps_a_copy_at_each_location() {
 
     // A put of the same key at a location with a copy shares that copy.
     let storage = memfd(b"cccc");
-    first
-        .put(
-            vec![tensor(key(1), "again", 0, 0, Sharing::Shared)],
-            &[(on(far), storage.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut first,
+        vec![tensor(key(1), "again", 0, 0, Sharing::Shared)],
+        &[(on(far), storage.as_fd())],
+    )
+    .unwrap();
     let (_, descriptors) = first.get(vec![key(1)], Mode::Read, vec![far]).unwrap();
     let descriptor = descriptors.into_iter().next().unwrap();
     assert_eq!(contents(descriptor), b"bbbb");

@@ -23,6 +23,7 @@ use anyhow::Context;
 use service::host::{Bound, SocketLock};
 
 use super::exec::Handoff;
+use super::ledger::{Meta, sharing_of};
 use super::{Control, Server, StorageId, bind_tcp};
 use crate::child::{Children, Program};
 use crate::transfer::storage_name;
@@ -185,48 +186,64 @@ impl Drop for Storage {
         }
     }
 }
-
 impl Server {
-    /// Builds the operator's listing for [`::storage::protocol::Request::List`].
+    /// Builds the operator's listing for [`::storage::protocol::Request::List`], from the
+    /// ledger: every tensor, the bytes of the storages each scope and epoch retains (a storage
+    /// shared by scopes counts for each), every claimed deployment and every quota.
     pub(super) fn listing(&self) -> Listing {
         let mut device = BTreeMap::<([u8; 16], Retainer), u64>::new();
         let mut host = BTreeMap::<Retainer, u64>::new();
         let mut counted = BTreeSet::<(StorageId, Retainer)>::new();
-        let mut tensors = Vec::with_capacity(self.tensors.len());
-        for ((key, _), tensor) in &self.tensors {
-            let Some(storage) = self.storages.get(&tensor.storage) else {
+        let mut tensors = Vec::new();
+        for ((key, location), tensor) in self.ledger.list_tensors() {
+            let (Some(storage), Some(location)) = (
+                self.ledger.storage(tensor.storage),
+                self.names.location(*location),
+            ) else {
                 continue;
             };
-            for retainer in &tensor.retainers {
+            let retainers: BTreeSet<Retainer> = tensor
+                .retainers
+                .iter()
+                .filter_map(|(_, scope, epoch)| {
+                    Some(Retainer {
+                        scope: self.names.scope(*scope)?.clone(),
+                        epoch: *epoch,
+                    })
+                })
+                .collect();
+            for retainer in &retainers {
                 if !counted.insert((tensor.storage, retainer.clone())) {
                     continue;
                 }
-                match storage.record.location {
+                match location {
                     Location::Device { gpu } => {
-                        *device.entry((gpu, retainer.clone())).or_default() += storage.record.bytes;
+                        *device.entry((gpu, retainer.clone())).or_default() += storage.size;
                     }
                     Location::Host { .. } => {
-                        *host.entry(retainer.clone()).or_default() += storage.record.bytes;
+                        *host.entry(retainer.clone()).or_default() += storage.size;
                     }
                 }
             }
+            let meta = Meta::decode(&tensor.meta);
             tensors.push(TensorListing {
                 key: *key,
-                name: tensor.name.clone(),
-                scopes: tensor
-                    .retainers
+                name: meta.name,
+                scopes: retainers
                     .iter()
                     .map(|retainer| retainer.scope.clone())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect(),
-                retainers: tensor.retainers.iter().cloned().collect(),
-                location: storage.record.location,
-                storage_bytes: storage.record.bytes,
-                dtype: tensor.dtype.clone(),
-                shape: tensor.shape.clone(),
-                access: tensor.access,
-                writer: tensor.writer.as_ref().map(|writer| writer.pid),
+                retainers: retainers.into_iter().collect(),
+                location,
+                storage_bytes: storage.size,
+                dtype: meta.dtype,
+                shape: meta.shape,
+                access: sharing_of(tensor.access),
+                writer: tensor
+                    .writer
+                    .and_then(|writer| self.peers.get(&writer).map(|(pid, _)| *pid)),
             });
         }
         tensors.sort_by(|left, right| left.name.cmp(&right.name));
@@ -257,14 +274,15 @@ impl Server {
                     bytes,
                 })
                 .collect(),
+            // The deployments a head claimed: the ledger knows a deployment from a worker's
+            // hello on, and records a claim's head only while it is connected.
             deployments: self
-                .deployments
-                .iter()
+                .ledger
+                .list_deployments()
+                .filter(|(_, entry)| entry.claim > 0)
                 .map(|(deployment, entry)| DeploymentListing {
-                    deployment: deployment.clone(),
-                    head_connected: entry
-                        .head
-                        .is_some_and(|head| self.clients.contains_key(&head)),
+                    deployment: self.names.deployment(*deployment).to_owned(),
+                    head_connected: entry.head.is_some(),
                 })
                 .collect(),
             connector: self.kv_storage.is_connected(),
