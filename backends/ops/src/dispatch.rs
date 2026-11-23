@@ -465,7 +465,31 @@ pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> R
         key: module.key.to_string(),
     })?;
 
-    match image.as_ref() {
+    // The layers of offloaded stacks the launch reads are in their slots before it, and their
+    // slots are marked read behind it ([`crate::offload`]). A rehearsal copies nothing: it runs
+    // beside the serving stream, whose copies the slots belong to.
+    let offloaded = match context.is_rehearsal() {
+        true => Vec::new(),
+        false => crate::offload::reads(arguments),
+    };
+    if !offloaded.is_empty() {
+        crate::offload::before(&mut context.state().offload, &offloaded, stream)?;
+    }
+    let launched = launch_image(image, grid, arguments, stream);
+    if !offloaded.is_empty() && launched.is_ok() {
+        crate::offload::after(&mut context.state().offload, &offloaded, stream)?;
+    }
+    launched
+}
+
+/// Launches `image` over `grid` with `arguments` on `stream`, as [`launch`] states.
+fn launch_image(
+    image: &Image,
+    grid: LaunchGrid,
+    arguments: &mut [Arg<'_>],
+    stream: &platform::Stream,
+) -> Result<()> {
+    match image {
         Image::Cubin { metadata, .. } => {
             let mut packed = Arguments::new("launch");
             for (position, argument) in arguments.iter().enumerate() {

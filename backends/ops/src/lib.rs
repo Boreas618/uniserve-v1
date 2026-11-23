@@ -19,6 +19,7 @@ mod linear;
 mod media;
 pub mod microbatch;
 pub mod moe;
+pub mod offload;
 mod sequence;
 mod sources;
 
