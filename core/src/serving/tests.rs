@@ -676,3 +676,49 @@ fn a_request_moves_to_another_group_between_steps() {
     s.take(Input::Reclaim { block: 40 });
     assert!(contains(&settled(&mut s), |o| matches!(o, Output::Reclaim(r) if r.block() == 40 && r.granted())));
 }
+
+/// A drained scheduler admits nothing, lets its preempted requests leave at once and its
+/// running ones at the deadline, evicted; uncordoned, it admits again.
+#[test]
+fn a_drained_scheduler_evicts_its_requests_at_the_deadline() {
+    let mut s = serving(2);
+
+    // Request 7 runs a step; request 8 computed its prompt and is preempted.
+    let out = arrive(&mut s, 8, &[5, 6, 7], 8);
+    let _ = answer_next(&mut s, out, 3);
+    let out = decide(&mut s, &[(8, 3)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("8's prompt launches");
+    let _ = finish(&mut s, launch, &[&[9]]);
+    s.take(Input::Preempt { request: 8 });
+    let _ = settled(&mut s);
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("7's prompt launches");
+
+    s.take(Input::Drain { deadline: Some(100) });
+    let out = settled(&mut s);
+    assert_eq!(told(&out), vec![(8, &Event::End(End::Evicted))]);
+    assert!(contains(&out, |o| matches!(o, Output::Forget(f) if f.request() == 8)));
+    let out = arrive(&mut s, 9, &[1, 2], 8);
+    assert_eq!(told(&out), vec![(9, &Event::End(End::Refused))]);
+
+    // Before the deadline the running request runs on.
+    s.take(Input::Tick { now: 50 });
+    assert!(told(&settled(&mut s)).is_empty());
+    let out = finish(&mut s, launch, &[&[10]]);
+    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![10]))]);
+    assert!(!s.drained());
+
+    s.take(Input::Tick { now: 100 });
+    let out = settled(&mut s);
+    assert_eq!(told(&out), vec![(7, &Event::End(End::Evicted))]);
+    assert!(contains(&out, |o| matches!(o, Output::Forget(f) if f.request() == 7)));
+    assert!(s.drained());
+
+    s.take(Input::Uncordon);
+    let out = arrive(&mut s, 9, &[1, 2], 8);
+    assert!(contains(&out, |o| matches!(o, Output::Admit(a) if a.request() == 9)));
+}

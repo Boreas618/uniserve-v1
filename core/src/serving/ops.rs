@@ -666,6 +666,12 @@ impl Serving {
             crate::scheduler::lemma_sched_step(pre.scheduler, taken, SchedInput::Tick { now });
             lemma_same_links(pre, *self, Set::empty());
         }
+        let ghost ticked = *self;
+        self.now = now;
+        proof {
+            lemma_same_links(ticked, *self, Set::empty());
+        }
+        self.evict_due();
     }
 
     // -----------------------------------------------------------------------
@@ -1190,6 +1196,123 @@ impl Serving {
             lemma_conclude(pre, *self, slot as int, request, Set::empty());
         }
         self.ask_next(slot);
+    }
+}
+
+impl Serving {
+    // -----------------------------------------------------------------------
+    // Drain
+    // -----------------------------------------------------------------------
+
+    /// The scheduler admits nothing from now on; every preempted request leaves at once, and
+    /// every request, once `deadline` passed.
+    fn drain(&mut self, deadline: Option<u64>)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        self.cordoned = true;
+        self.deadline = deadline;
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
+        self.evict_all(true);
+        self.evict_due();
+    }
+
+    /// The scheduler admits requests again; a drain's deadline no longer applies.
+    fn uncordon(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        self.cordoned = false;
+        self.deadline = None;
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
+    }
+
+    /// Evicts every request a draining scheduler still holds once its deadline passed.
+    fn evict_due(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let due = self.cordoned && match self.deadline {
+            Some(deadline) => self.now >= deadline,
+            None => false,
+        };
+        if due {
+            self.evict_all(false);
+        }
+    }
+
+    /// Ends, as evicted, every request whose record has not ended (with `waiting`, the
+    /// preempted ones only).
+    fn evict_all(&mut self, waiting: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let n = self.entries.len();
+        let mut slot: usize = 0;
+        while slot < n
+            invariant
+                self.spec_inv(),
+            decreases n - slot,
+        {
+            self.evict(slot, waiting);
+            slot += 1;
+        }
+    }
+
+    /// Ends the request in `slot` as evicted when its record has not ended (with `waiting`,
+    /// only when it is preempted).
+    fn evict(&mut self, slot: usize, waiting: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            return;
+        }
+        let id = match &self.entries[slot] {
+            Some(e) => match e.ended {
+                Some(_) => return,
+                None => e.id,
+            },
+            None => return,
+        };
+        let preempted = match self.contexts.reqs[slot].state {
+            RequestState::Waiting => true,
+            _ => false,
+        };
+        if waiting && !preempted {
+            return;
+        }
+        match self.slot_of(id) {
+            Some(s) => {
+                if s != slot {
+                    return;
+                }
+            },
+            None => return,
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+            assert(Set::<int>::empty().remove(slot as int) =~= Set::<int>::empty());
+        }
+        self.end(slot, End::Evicted, Ghost(Set::empty()));
     }
 }
 
@@ -3731,7 +3854,7 @@ impl Serving {
     {
         let ghost pre = *self;
         let Arrival { request, prompt, seed, stop, home, params } = arrival;
-        if self.ids.contains_key(&request) || prompt.len() == 0 || prompt.len() >= self.contexts.max_len
+        if self.cordoned || self.ids.contains_key(&request) || prompt.len() == 0 || prompt.len() >= self.contexts.max_len
             || home as usize >= self.contexts.shared.len()
         {
             self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
@@ -3919,6 +4042,8 @@ impl Machine for Serving {
             Input::Preempt { request } => self.preempt(request),
             Input::Resume { request } => self.resume(request),
             Input::MoveGroup { request, group } => self.move_group(request, group),
+            Input::Drain { deadline } => self.drain(deadline),
+            Input::Uncordon => self.uncordon(),
             Input::Migrated(migrated) => self.migrated(migrated),
             Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),
@@ -4038,6 +4163,11 @@ impl Serving {
                     .then_some(e.id)
             })
             .collect()
+    }
+
+    /// Whether the scheduler drains ([`Input::Drain`]) and holds no request any more.
+    pub fn drained(&self) -> bool {
+        self.cordoned && self.entries.iter().all(Option::is_none)
     }
 
     /// The preempted requests, waiting to be resumed ([`Input::Resume`]).
