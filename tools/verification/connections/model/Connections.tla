@@ -41,6 +41,7 @@ VARIABLES
     execCount,     \* Nat: execs started so far
     intakeOpen,    \* BOOLEAN: takes from the listeners' backlogs are granted (C4)
     taking,        \* Nat: granted takes not yet settled by Accept or Untake (C4)
+    dialing,       \* Nat: dials asked (Connect) not yet settled by Establish or DialFailed (C4)
 
     \* Engine state (lost on LoseEngine, recreated on RestartEngine).
     engineAlive,   \* BOOLEAN
@@ -54,11 +55,11 @@ VARIABLES
     lastEvent      \* STRING: tag of most recent notable event
 
 daemonVars == <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
-                intakeOpen, taking>>
+                dialing>>
 engineVars == <<engineAlive, engineGen, lossCount, acceptFlight>>
 obsVars == <<delivered, written, lastEvent>>
 vars == <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
-          intakeOpen, taking, engineAlive, engineGen, lossCount, acceptFlight,
+          dialing, engineAlive, engineGen, lossCount, acceptFlight,
           delivered, written, lastEvent>>
 
 Init ==
@@ -72,6 +73,7 @@ Init ==
     /\ execCount = 0
     /\ intakeOpen = TRUE
     /\ taking = 0
+    /\ dialing = 0
     /\ engineAlive = TRUE
     /\ engineGen = 0
     /\ lossCount = 0
@@ -94,28 +96,28 @@ Take(l) ==
     /\ taking' = taking + 1
     /\ lastEvent' = NONE
     /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount,
-                   intakeOpen, engineVars, delivered, written>>
+                   intakeOpen, dialing, engineVars, delivered, written>>
 
 Untake(l) ==
     /\ taking > 0
     /\ taking' = taking - 1
     /\ lastEvent' = NONE
     /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount,
-                   intakeOpen, engineVars, delivered, written>>
+                   intakeOpen, dialing, engineVars, delivered, written>>
 
 \* The exec's first transition: no take is granted from here on.
 StopIntake ==
     /\ ~execing
     /\ intakeOpen' = FALSE
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, taking,
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, taking, dialing,
                    engineVars, delivered, written>>
 
 ResumeIntake ==
     /\ ~execing
     /\ intakeOpen' = TRUE
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, taking,
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, taking, dialing,
                    engineVars, delivered, written>>
 
 Accept(l, c) ==
@@ -127,15 +129,39 @@ Accept(l, c) ==
     /\ cstate' = [cstate EXCEPT ![c] = "open"]
     /\ lastEvent' = "Accepted"
     /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen,
-                   engineVars, delivered, written>>
+                   dialing, engineVars, delivered, written>>
 
-Connect(c) ==
+\* C4: the backend dials only under a dial the machine asked for (`Connect`, a package's dial
+\* the daemon's allowlist admitted), which the dialed connection's `Establish` or the dial's
+\* `DialFailed` settles; a dial reserves one of the unused connection slots.
+Connect ==
+    /\ ~execing
+    /\ intakeOpen
+    /\ dialing < Cardinality({c \in Conns : cstate[c] = "unused"})
+    /\ dialing' = dialing + 1
+    /\ lastEvent' = NONE
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen,
+                   taking, engineVars, delivered, written>>
+
+\* A dial the machine asked for reached its peer: connection c opens, served like an accepted one.
+Establish(c) ==
     /\ ~execing
     /\ cstate[c] = "unused"
+    /\ dialing > 0
+    /\ dialing' = dialing - 1
     /\ cstate' = [cstate EXCEPT ![c] = "open"]
     /\ lastEvent' = "Connected"
     /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
                    engineVars, delivered, written>>
+
+\* A dial the machine asked for failed (refused, unreachable, timed out): the dial settles and
+\* no connection opens, so the package that asked is answered with the failure.
+DialFailed ==
+    /\ dialing > 0
+    /\ dialing' = dialing - 1
+    /\ lastEvent' = "DialFailed"
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen,
+                   taking, engineVars, delivered, written>>
 
 SocketRead(c, b) ==
     /\ ~execing
@@ -143,7 +169,7 @@ SocketRead(c, b) ==
     /\ Len(rxBuf[c]) < MaxIn
     /\ rxBuf' = [rxBuf EXCEPT ![c] = Append(@, b)]
     /\ lastEvent' = "Read"
-    /\ UNCHANGED <<listeners, cstate, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
+    /\ UNCHANGED <<listeners, cstate, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking, dialing,
                    engineVars, delivered, written>>
 
 AcceptStart(c, n) ==
@@ -188,7 +214,7 @@ AcceptCommit(c) ==
        /\ lastEvent' = IF execCount > 0 \/ lossCount > 0
                        THEN "DeliveredAfterRecovery"
                        ELSE "Delivered"
-       /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount, intakeOpen, taking,
+       /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount, intakeOpen, taking, dialing,
                       engineAlive, engineGen, lossCount, written>>
 
 (***************************************************************************)
@@ -202,7 +228,7 @@ HandlerRespond(c, b) ==
     /\ Len(txBuf[c]) < MaxOut
     /\ txBuf' = [txBuf EXCEPT ![c] = Append(@, b)]
     /\ lastEvent' = "Responded"
-    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txOff, execing, execCount, intakeOpen, taking,
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txOff, execing, execCount, intakeOpen, taking, dialing,
                    engineVars, delivered, written>>
 
 SocketWrite(c, k) ==
@@ -222,7 +248,7 @@ SocketWrite(c, k) ==
        /\ lastEvent' = IF execCount > 0 \/ lossCount > 0
                        THEN "WrittenAfterRecovery"
                        ELSE "Written"
-       /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, execing, execCount, intakeOpen, taking,
+       /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, execing, execCount, intakeOpen, taking, dialing,
                       engineVars, delivered>>
 
 WriteError(c) ==
@@ -236,7 +262,7 @@ WriteError(c) ==
             /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
             /\ UNCHANGED txOff
     /\ lastEvent' = "WriteErrorClosed"
-    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, execing, execCount, intakeOpen, taking,
+    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, execing, execCount, intakeOpen, taking, dialing,
                    engineAlive, engineGen, lossCount, delivered, written>>
 
 CloseConn(c) ==
@@ -245,7 +271,7 @@ CloseConn(c) ==
     /\ cstate' = [cstate EXCEPT ![c] = "closed"]
     /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
     /\ lastEvent' = "Closed"
-    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking,
+    /\ UNCHANGED <<listeners, rxBuf, rxOff, txBuf, txOff, execing, execCount, intakeOpen, taking, dialing,
                    engineAlive, engineGen, lossCount, delivered, written>>
 
 (***************************************************************************)
@@ -256,6 +282,7 @@ DaemonExecStart ==
     /\ ~execing
     /\ ~intakeOpen
     /\ taking = 0
+    /\ dialing = 0 \/ "ExecWhileDialing" \in Hazards
     /\ execCount < MaxExecs
     /\ execing' = TRUE
     /\ execCount' = execCount + 1
@@ -277,14 +304,14 @@ DaemonExecStart ==
               /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf>>
        ELSE UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff>>
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<intakeOpen, taking, engineVars, delivered, written>>
+    /\ UNCHANGED <<intakeOpen, taking, dialing, engineVars, delivered, written>>
 
 DaemonExecFinish ==
     /\ execing
     /\ execing' = FALSE
     /\ intakeOpen' = TRUE
     /\ lastEvent' = "ExecDone"
-    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execCount, taking,
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execCount, taking, dialing,
                    engineVars, delivered, written>>
 
 \* An exec whose handover began did not replace the image, which goes on with the machine it
@@ -293,7 +320,7 @@ DaemonExecCancel ==
     /\ execing
     /\ execing' = FALSE
     /\ lastEvent' = "ExecCancelled"
-    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execCount, intakeOpen, taking,
+    /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, execCount, intakeOpen, taking, dialing,
                    engineVars, delivered, written>>
 
 LoseEngine ==
@@ -309,12 +336,12 @@ LoseEngine ==
               /\ Len(rxBuf[c]) > 0
               /\ rxBuf' = [rxBuf EXCEPT ![c] = <<>>]
               /\ rxOff' = [rxOff EXCEPT ![c] = 0]
-              /\ UNCHANGED <<listeners, cstate, txBuf, txOff, execing, execCount, intakeOpen, taking>>
+              /\ UNCHANGED <<listeners, cstate, txBuf, txOff, execing, execCount, intakeOpen, taking, dialing>>
        ELSE IF "ResetRxOffOnLoss" \in Hazards /\ \E c \in Conns : rxOff[c] > 0
        THEN \E c \in Conns :
               /\ rxOff[c] > 0
               /\ rxOff' = [rxOff EXCEPT ![c] = 0]
-              /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount, intakeOpen, taking>>
+              /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount, intakeOpen, taking, dialing>>
        ELSE UNCHANGED daemonVars
     /\ lastEvent' = NONE
     /\ UNCHANGED <<engineGen, delivered, written>>
@@ -343,7 +370,9 @@ Next ==
     \/ StopIntake
     \/ ResumeIntake
     \/ \E l \in Listeners, c \in Conns : Accept(l, c)
-    \/ \E c \in Conns : Connect(c)
+    \/ Connect
+    \/ \E c \in Conns : Establish(c)
+    \/ DialFailed
     \/ \E c \in Conns, b \in Bytes : SocketRead(c, b)
     \/ \E c \in Conns, n \in 1..MaxIn : AcceptStart(c, n)
     \/ \E c \in Conns : AcceptNeedMore(c)

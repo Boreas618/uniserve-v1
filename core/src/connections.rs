@@ -24,22 +24,28 @@
 //!   the machine committed, and [`Connections::restore`] reproduces in the next image every
 //!   listener, live connection with its offsets and buffered bytes, closed connection identity,
 //!   and counter [`Connections::snapshot`] handed over.
-//! - **C4 (no taken connection outside the handover):** the OS backend takes a connection from a
-//!   listener's backlog only under a take the machine granted (`Take`), which the connection's
-//!   `Accept` or an `Untake` settles; an exec's first transition stops the intake
-//!   (`StopIntake`), after which no take is granted, and `DaemonExecStart` holds only once the
-//!   intake is stopped and no take is outstanding. So every connection the kernel handed this
-//!   image is a connection of the handover's snapshot, and every later one waits in the
-//!   backlog of the listener the next image inherits (`execing ==> !intake_open && taking == 0`).
+//! - **C4 (no taken or dialed connection outside the handover):** the OS backend takes a
+//!   connection from a listener's backlog only under a take the machine granted (`Take`), which
+//!   the connection's `Accept` or an `Untake` settles, and dials an address only under a dial the
+//!   machine asked for (`Connect`), which the dialed connection's `Establish` or the dial's
+//!   `DialFailed` settles; an exec's first transition stops the intake (`StopIntake`), after
+//!   which no take or dial is granted, and `DaemonExecStart` holds only once the intake is
+//!   stopped and no take or dial is outstanding. So every connection the kernel handed this
+//!   image, accepted or dialed, is a connection of the handover's snapshot, a failed dial is a
+//!   stated outcome rather than a slot without a socket, and every later client waits in the
+//!   backlog of the listener the next image inherits
+//!   (`execing ==> !intake_open && taking == 0 && dialing == 0`).
 //!
 //! # Only the machine permits a connection's effects
 //!
 //! Every effect on a connection leaves the machine as an output only it constructs (its fields
 //! are private and it has no public constructor) and that is not `Clone`: a take from a backlog
-//! ([`Grant`]), serving an accepted socket ([`Accepted`]), handing bytes to a handler
+//! ([`Grant`]), serving an accepted socket ([`Accepted`]), a dial ([`Dial`]) and serving the
+//! socket it established ([`Established`]), handing bytes to a handler
 //! ([`Call`]), acting on committed request bytes ([`Delivered`]), writing bytes ([`Write`]),
 //! closing ([`Close`]) and handing the machine to the next image ([`Handover`]). Every input that
-//! answers one is made by consuming it ([`Grant::accepted`], [`Call::commit`], [`Write::wrote`],
+//! answers one is made by consuming it ([`Grant::accepted`], [`Dial::established`],
+//! [`Dial::failed`], [`Call::commit`], [`Write::wrote`],
 //! [`Handover::failed`], ...), so the OS backend cannot act on a commit the machine refused,
 //! report a write it was not handed, or report one twice. The machine still checks each response
 //! (a recorded trace may replay one out of order) and refuses, counts
@@ -75,7 +81,10 @@
 //! fn send(_: Write) {}
 //!
 //! let mut machine = Connections::new([0]);
-//! machine.take(Input::Connect { connection: 1, address: "peer:80".to_owned() });
+//! machine.take(Input::Connect { address: "peer:80".to_owned() });
+//! if let Some(Output::Connect(dial)) = machine.next() {
+//!     machine.take(dial.established(1));
+//! }
 //! machine.take(Input::Respond { connection: 1, generation: 0, bytes: b"hi".to_vec() });
 //! while let Some(output) = machine.next() {
 //!     if let Output::Write(write) = output {
@@ -255,8 +264,12 @@ pub enum ConnectionFault {
     NoTake,
     /// `Take` past the takes the machine counts.
     TooManyTakes,
-    /// `DaemonExecStart` while the intake is open or a take is outstanding.
+    /// `DaemonExecStart` while the intake is open or a take or a dial is outstanding.
     IntakeOpen,
+    /// `Establish` or `DialFailed` with no dial outstanding.
+    NoDial,
+    /// `Connect` past the dials the machine counts.
+    TooManyDials,
     /// `RestartEngine` while engine is already alive.
     EngineAlreadyAlive,
 }
@@ -286,11 +299,18 @@ pub enum Input {
     /// OS listener accepted an inbound connection under a granted take (`Accept(l, c)`), from
     /// [`Grant::accepted`].
     Accept(Accepting),
-    /// Outbound connection dialed by a package (`Connect(c)`).
+    /// A package asks to dial `address`, which the daemon's egress allowlist admitted
+    /// (`Connect`): the OS backend dials only once the machine answers with a [`Dial`], which
+    /// settles with the dialed connection's `Establish` or the dial's `DialFailed`.
     Connect {
-        connection: ConnId,
         address: String,
     },
+    /// A dial reached its peer: the dialed connection opens under an identity the OS backend
+    /// never used (`Establish(c)`), from [`Dial::established`].
+    Establish(Establishing),
+    /// A dial failed: refused, unreachable or timed out (`DialFailed`), from [`Dial::failed`].
+    /// No connection opens.
+    DialFailed(DialFailure),
     /// OS socket delivered inbound bytes into the daemon's receive buffer (`SocketRead(c, b)`).
     Read {
         connection: ConnId,
@@ -352,6 +372,18 @@ pub struct Accepting {
     connection: ConnId,
 }
 
+/// A dialed connection that reached its peer; only [`Dial::established`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Establishing {
+    connection: ConnId,
+}
+
+/// A dial that failed; only [`Dial::failed`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialFailure {
+    address: String,
+}
+
 /// A handler call that needs more bytes; only [`Call::need_more`] makes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeedMore {
@@ -398,7 +430,7 @@ pub struct Cancelled {
 /// An output that permits an effect is a value only the machine constructs (its fields are
 /// private and it has no public constructor) and is not `Clone`: the OS backend takes a
 /// connection only under a [`Grant`], serves a socket only for an [`Accepted`] connection,
-/// dials only for a [`Dial`], hands bytes to a handler only from a [`Call`], acts on consumed
+/// dials only for a [`Dial`], serves a dialed socket only for an [`Established`] connection, hands bytes to a handler only from a [`Call`], acts on consumed
 /// request bytes only for a [`Delivered`] commit, writes bytes only from a [`Write`], closes only
 /// for a [`Close`], and hands the machine to a next image only under a [`Handover`]. Records
 /// (`Flushed`, `ExecFinished`, `ExecCancelled`, `EngineLost`, `EngineRestarted`, `Fault`) permit
@@ -409,8 +441,10 @@ pub enum Output {
     Grant(Grant),
     /// A listener accepted `connection`: the OS backend serves its socket.
     Accepted(Accepted),
-    /// Asks the OS backend to dial an address for a connection.
+    /// Asks the OS backend to dial an address.
     Connect(Dial),
+    /// A dial reached its peer as `connection`: the OS backend serves its socket.
+    Established(Established),
     /// Hands the unread bytes of a connection to `Handler::accept`.
     Call(Call),
     /// C1 commit record: bytes at an offset were committed to `Handler::accept`, and what the
@@ -461,11 +495,16 @@ pub struct Accepted {
     connection: ConnId,
 }
 
-/// A dial the machine asks of the OS backend.
+/// A dial the machine asks of the OS backend; settling it consumes it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dial {
-    connection: ConnId,
     address: String,
+}
+
+/// A dialed connection the machine opened, whose socket the OS backend serves.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Established {
+    connection: ConnId,
 }
 
 /// A `Handler::accept` call over a connection's unread bytes; answering it consumes it.
@@ -526,6 +565,12 @@ impl Accepting {
         self.listener
     }
 
+    pub closed spec fn spec_connection(&self) -> ConnId {
+        self.connection
+    }
+}
+
+impl Establishing {
     pub closed spec fn spec_connection(&self) -> ConnId {
         self.connection
     }
@@ -610,8 +655,12 @@ impl Output {
         Output::Accepted(Accepted { listener, connection })
     }
 
-    pub closed spec fn spec_dial(connection: ConnId, address: String) -> Output {
-        Output::Connect(Dial { connection, address })
+    pub closed spec fn spec_dial(address: String) -> Output {
+        Output::Connect(Dial { address })
+    }
+
+    pub closed spec fn spec_established(connection: ConnId) -> Output {
+        Output::Established(Established { connection })
     }
 
     pub closed spec fn spec_call(
@@ -2315,6 +2364,8 @@ pub struct Connections {
     intake_open: bool,
     /// Granted takes not yet settled by an `Accept` or an `Untake`.
     taking: u64,
+    /// Dials asked (`Connect`) not yet settled by an `Establish` or a `DialFailed`.
+    dialing: u64,
 
     engine_alive: bool,
     engine_gen: EngineGen,
@@ -2423,6 +2474,11 @@ impl Connections {
         self.taking
     }
 
+    /// Dials asked and not yet settled (`dialing` in `Connections.tla`).
+    pub closed spec fn spec_dialing(&self) -> u64 {
+        self.dialing
+    }
+
     pub closed spec fn spec_engine_alive(&self) -> bool {
         self.engine_alive
     }
@@ -2464,8 +2520,9 @@ impl Connections {
     /// with their ghost histories.
     pub closed spec fn spec_inv(&self) -> bool {
         &&& self.outputs.wf()
-        // C4: while an exec hands the machine over, every connection taken was accepted.
-        &&& (self.execing ==> (!self.intake_open && self.taking == 0))
+        // C4: while an exec hands the machine over, every connection taken was accepted and
+        // every dial settled.
+        &&& (self.execing ==> (!self.intake_open && self.taking == 0 && self.dialing == 0))
         &&& listeners_sorted(self.listeners@)
         &&& conns_sorted(self.connections@)
         &&& ranges_wf(self.closed_ranges@)
@@ -2540,10 +2597,11 @@ impl Connections {
         &&& Self::spec_engine_unchanged(pre, post)
     }
 
-    /// Helper: the listeners' intake is unchanged.
+    /// Helper: the listeners' intake and the dials outstanding are unchanged.
     pub open spec fn spec_intake_unchanged(pre: Connections, post: Connections) -> bool {
         &&& post.spec_intake_open() == pre.spec_intake_open()
         &&& post.spec_taking() == pre.spec_taking()
+        &&& post.spec_dialing() == pre.spec_dialing()
     }
 
     /// Initial state predicate (`Init` in `Connections.tla`).
@@ -2553,6 +2611,7 @@ impl Connections {
         &&& s.spec_exec_count() == 0
         &&& s.spec_intake_open()
         &&& s.spec_taking() == 0
+        &&& s.spec_dialing() == 0
         &&& s.spec_engine_alive()
         &&& s.spec_engine_gen() == 0
         &&& s.spec_loss_count() == 0
@@ -2584,6 +2643,7 @@ impl Connections {
         &&& pre.spec_taking() > 0
         &&& post.spec_taking() == pre.spec_taking() - 1
         &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& post.spec_dialing() == pre.spec_dialing()
         &&& post.spec_listeners() == pre.spec_listeners()
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -2598,15 +2658,30 @@ impl Connections {
             == pre.spec_outputs().push(Output::spec_accepted(listener, connection))
     }
 
-    /// `Connect(c)` in `Connections.tla`.
-    pub open spec fn spec_connect(
-        pre: Connections,
-        post: Connections,
-        connection: ConnId,
-        address: String,
-    ) -> bool {
+    /// `Connect` in `Connections.tla` (C4): a dial of `address`, asked while the intake is open.
+    pub open spec fn spec_connect(pre: Connections, post: Connections, address: String) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_intake_open()
+        &&& pre.spec_dialing() < u64::MAX
+        &&& post.spec_dialing() == pre.spec_dialing() + 1
+        &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& post.spec_taking() == pre.spec_taking()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_dial(address))
+    }
+
+    /// `Establish(c)` in `Connections.tla` (C4): a dial reached its peer, which opens as
+    /// `connection` and settles the dial.
+    pub open spec fn spec_establish(pre: Connections, post: Connections, connection: ConnId) -> bool {
         &&& !pre.spec_execing()
         &&& pre.spec_cstate(connection) == ConnState::Unused
+        &&& pre.spec_dialing() > 0
+        &&& post.spec_dialing() == pre.spec_dialing() - 1
+        &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& post.spec_taking() == pre.spec_taking()
         &&& post.spec_listeners() == pre.spec_listeners()
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -2618,7 +2693,20 @@ impl Connections {
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
         &&& post.spec_outputs()
-            == pre.spec_outputs().push(Output::spec_dial(connection, address))
+            == pre.spec_outputs().push(Output::spec_established(connection))
+    }
+
+    /// `DialFailed` in `Connections.tla` (C4): a dial failed and settles; no connection opens.
+    pub open spec fn spec_dial_failed(pre: Connections, post: Connections) -> bool {
+        &&& pre.spec_dialing() > 0
+        &&& post.spec_dialing() == pre.spec_dialing() - 1
+        &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& post.spec_taking() == pre.spec_taking()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_outputs() == pre.spec_outputs()
     }
 
     /// `SocketRead(c, bytes)` in `Connections.tla`.
@@ -2869,6 +2957,7 @@ impl Connections {
         &&& pre.spec_taking() < u64::MAX
         &&& post.spec_taking() == pre.spec_taking() + 1
         &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& post.spec_dialing() == pre.spec_dialing()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -2881,6 +2970,7 @@ impl Connections {
         &&& pre.spec_taking() > 0
         &&& post.spec_taking() == pre.spec_taking() - 1
         &&& post.spec_intake_open() == pre.spec_intake_open()
+        &&& post.spec_dialing() == pre.spec_dialing()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -2894,6 +2984,7 @@ impl Connections {
         &&& !pre.spec_execing()
         &&& !post.spec_intake_open()
         &&& post.spec_taking() == pre.spec_taking()
+        &&& post.spec_dialing() == pre.spec_dialing()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -2906,6 +2997,7 @@ impl Connections {
         &&& !pre.spec_execing()
         &&& post.spec_intake_open()
         &&& post.spec_taking() == pre.spec_taking()
+        &&& post.spec_dialing() == pre.spec_dialing()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
@@ -2921,6 +3013,7 @@ impl Connections {
         &&& !pre.spec_execing()
         &&& !pre.spec_intake_open()
         &&& pre.spec_taking() == 0
+        &&& pre.spec_dialing() == 0
         &&& Self::spec_intake_unchanged(pre, post)
         &&& post.spec_execing()
         &&& post.spec_exec_count() == next_cnt
@@ -2964,6 +3057,7 @@ impl Connections {
         &&& !post.spec_execing()
         &&& post.spec_intake_open()
         &&& post.spec_taking() == 0
+        &&& post.spec_dialing() == 0
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
@@ -3043,8 +3137,10 @@ impl Connections {
             Input::ResumeIntake => Self::spec_resume_intake(pre, post),
             Input::Accept(accepting) =>
                 Self::spec_accept(pre, post, accepting.spec_listener(), accepting.spec_connection()),
-            Input::Connect { connection, address } =>
-                Self::spec_connect(pre, post, connection, address),
+            Input::Connect { address } => Self::spec_connect(pre, post, address),
+            Input::Establish(establishing) =>
+                Self::spec_establish(pre, post, establishing.spec_connection()),
+            Input::DialFailed(_) => Self::spec_dial_failed(pre, post),
             Input::Read { connection, bytes } =>
                 Self::spec_socket_read(pre, post, connection, bytes@),
             Input::AcceptStart { connection, len } =>
@@ -3150,6 +3246,7 @@ impl Connections {
             exec_count: 0,
             intake_open: true,
             taking: 0,
+            dialing: 0,
             engine_alive: true,
             engine_gen: 0,
             loss_count: 0,
@@ -3199,6 +3296,7 @@ impl Connections {
             res.spec_execing(),
             !res.spec_intake_open(),
             res.spec_taking() == 0,
+            res.spec_dialing() == 0,
             res.spec_listeners() =~= listeners@.to_set(),
             res.spec_exec_count() == exec_count,
             res.spec_engine_alive() == engine_alive,
@@ -3395,6 +3493,7 @@ impl Connections {
             exec_count,
             intake_open: false,
             taking: 0,
+            dialing: 0,
             engine_alive,
             engine_gen,
             loss_count,
@@ -3643,6 +3742,15 @@ impl Connections {
             res == self.spec_taking(),
     {
         self.taking
+    }
+
+    /// Dials asked and not yet settled by an `Establish` or a `DialFailed`: zero once an exec's
+    /// stopped intake holds every connection the backend dialed.
+    pub fn dialing(&self) -> (res: u64)
+        ensures
+            res == self.spec_dialing(),
+    {
+        self.dialing
     }
 
     /// Number of daemon `exec` handovers started so far.
@@ -3908,13 +4016,34 @@ impl Connections {
         }
     }
 
-    fn handle_connect(&mut self, connection: ConnId, address: String)
+    fn handle_connect(&mut self, address: String)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             Self::spec_stutter_fault(*old(self), *final(self))
-                || Self::spec_connect(*old(self), *final(self), connection, address),
+                || Self::spec_connect(*old(self), *final(self), address),
+    {
+        // C4: no dial begins once an exec stopped the intake, so the handover settles them all.
+        if self.execing || !self.intake_open {
+            self.fault(ConnectionFault::IntakeStopped);
+            return;
+        }
+        if self.dialing == u64::MAX {
+            self.fault(ConnectionFault::TooManyDials);
+            return;
+        }
+        self.dialing = self.dialing + 1;
+        self.outputs.push_back(Output::Connect(Dial { address }));
+    }
+
+    fn handle_establish(&mut self, connection: ConnId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_establish(*old(self), *final(self), connection),
     {
         if self.execing {
             self.fault(ConnectionFault::ExecInProgress);
@@ -3924,6 +4053,12 @@ impl Connections {
             self.fault(ConnectionFault::ConnectionAlreadyUsed(connection));
             return;
         }
+        // C4: the connection settles the dial the backend was asked before it dialed.
+        if self.dialing == 0 {
+            self.fault(ConnectionFault::NoDial);
+            return;
+        }
+        self.dialing = self.dialing - 1;
         let rec = ConnectionRecord {
             state: ConnState::Open,
             rx_buf: Vec::new(),
@@ -3934,11 +4069,7 @@ impl Connections {
         conn_upsert(&mut self.connections, connection, rec);
         self.ghost_rx_delivered = Ghost(self.ghost_rx_delivered@.insert(connection, Seq::empty()));
         self.ghost_tx_written = Ghost(self.ghost_tx_written@.insert(connection, Seq::empty()));
-        let ghost addr_ghost = address;
-        self.outputs.push_back(Output::Connect(Dial {
-            connection,
-            address,
-        }));
+        self.outputs.push_back(Output::Established(Established { connection }));
         proof {
             assert(self.ghost_rx_delivered@.dom() =~= conns_to_map(self.connections@).dom());
             assert(self.ghost_tx_written@.dom() =~= conns_to_map(self.connections@).dom());
@@ -3980,12 +4111,25 @@ impl Connections {
             };
             assert(self.spec_rx_buf(connection) =~= Seq::empty());
             assert(self.spec_tx_buf(connection) =~= Seq::empty());
-            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Connect(Dial {
-                connection,
-                address: addr_ghost,
-            })));
-            assert(Self::spec_connect(*old(self), *self, connection, addr_ghost));
+            assert(self.spec_outputs()
+                =~= old(self).spec_outputs().push(Output::Established(Established { connection })));
+            assert(Self::spec_establish(*old(self), *self, connection));
         }
+    }
+
+    fn handle_dial_failed(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_dial_failed(*old(self), *final(self)),
+    {
+        if self.dialing == 0 {
+            self.fault(ConnectionFault::NoDial);
+            return;
+        }
+        self.dialing = self.dialing - 1;
     }
 
     fn handle_read(&mut self, connection: ConnId, bytes: Vec<u8>)
@@ -4838,8 +4982,9 @@ impl Connections {
             self.fault(ConnectionFault::AlreadyExecing);
             return;
         }
-        // C4: the handover holds every connection taken: the intake is stopped and settled.
-        if self.intake_open || self.taking != 0 {
+        // C4: the handover holds every connection taken or dialed: the intake is stopped, and
+        // every take and dial settled.
+        if self.intake_open || self.taking != 0 || self.dialing != 0 {
             self.fault(ConnectionFault::IntakeOpen);
             return;
         }
@@ -4904,6 +5049,7 @@ impl Connections {
             final(self).exec_count == old(self).exec_count,
             final(self).intake_open == old(self).intake_open,
             final(self).taking == old(self).taking,
+            final(self).dialing == old(self).dialing,
             final(self).engine_alive == old(self).engine_alive,
             final(self).engine_gen == old(self).engine_gen,
             final(self).loss_count == old(self).loss_count,
@@ -4926,6 +5072,7 @@ impl Connections {
                 self.exec_count == old(self).exec_count,
                 self.intake_open == old(self).intake_open,
                 self.taking == old(self).taking,
+                self.dialing == old(self).dialing,
                 self.listeners@ =~= old(self).listeners@,
                 self.connections@ =~= old(self).connections@,
                 self.closed_ranges@ =~= old(self).closed_ranges@,
@@ -5075,10 +5222,9 @@ impl Machine for Connections {
             Input::Accept(accepting) => {
                 self.handle_accept(accepting.listener, accepting.connection)
             },
-            Input::Connect {
-                connection,
-                address,
-            } => self.handle_connect(connection, address),
+            Input::Connect { address } => self.handle_connect(address),
+            Input::Establish(establishing) => self.handle_establish(establishing.connection),
+            Input::DialFailed(_) => self.handle_dial_failed(),
             Input::Read { connection, bytes } => self.handle_read(connection, bytes),
             Input::AcceptStart { connection, len } => self.handle_accept_start(connection, len),
             Input::AcceptNeedMore(answer) => {
@@ -5277,7 +5423,7 @@ proof fn lemma_concat_subrange(buf: Seq<u8>, off: int, n: int)
 spec fn spec_touched(input: Input) -> Option<ConnId> {
     match input {
         Input::Accept(accepting) => Some(accepting.connection),
-        Input::Connect { connection, .. } => Some(connection),
+        Input::Establish(establishing) => Some(establishing.connection),
         Input::Read { connection, .. } => Some(connection),
         Input::AcceptCommit(commit) => Some(commit.connection),
         Input::Respond { connection, .. } => Some(connection),
@@ -5300,6 +5446,7 @@ proof fn lemma_untouched_unchanged(pre: Connections, post: Connections, input: I
     match input {
         Input::Take { .. } | Input::Untake(_) | Input::StopIntake | Input::ResumeIntake => {},
         Input::Accept(_) | Input::Connect { .. } | Input::Read { .. } => {},
+        Input::Establish(_) | Input::DialFailed(_) => {},
         Input::AcceptStart { .. } | Input::AcceptNeedMore(_) | Input::AcceptCommit(_) => {},
         Input::Respond { .. } | Input::Written(_) | Input::WriteError(_) | Input::Close { .. } => {},
         Input::DaemonExecStart | Input::DaemonExecFinish(_) | Input::DaemonExecCancel(_) => {},
@@ -5477,18 +5624,32 @@ pub proof fn lemma_conn_write_error_closes_without_drop(
 }
 
 /// C4 theorem: a daemon `exec` starts only once every connection the OS backend took from a
-/// listener's backlog under a granted take is a connection of the machine, so the handover's
-/// snapshot holds it, and no take is granted while the exec holds the machine: a client that
-/// connects meanwhile is in the backlog of a listener the next image inherits.
+/// listener's backlog under a granted take, or dialed under a dial the machine asked for, is a
+/// connection of the machine (or a dial that failed), so the handover's snapshot holds it, and no
+/// take or dial is granted while the exec holds the machine: a client that connects meanwhile is
+/// in the backlog of a listener the next image inherits.
 pub proof fn lemma_conn_exec_holds_every_taken_connection(pre: Connections, post: Connections)
     requires
         pre.inv(),
         Connections::spec_daemon_exec_start(pre, post),
     ensures
         pre.spec_taking() == 0,
+        pre.spec_dialing() == 0,
         !pre.spec_intake_open(),
         post.spec_taking() == 0,
+        post.spec_dialing() == 0,
         !post.spec_intake_open(),
+{
+}
+
+/// C4 theorem: no dial is asked while an exec holds the machine.
+pub proof fn lemma_conn_no_dial_while_execing(pre: Connections, post: Connections, address: String)
+    requires
+        pre.inv(),
+        pre.spec_execing(),
+        Connections::spec_next(pre, post, Input::Connect { address }),
+    ensures
+        Connections::spec_stutter_fault(pre, post),
 {
 }
 
@@ -5634,8 +5795,10 @@ impl fmt::Display for ConnectionFault {
             Self::NoTake => f.write_str("a take was settled with none outstanding"),
             Self::TooManyTakes => f.write_str("too many takes are outstanding"),
             Self::IntakeOpen => {
-                f.write_str("an exec started with the intake open or a take outstanding")
+                f.write_str("an exec started with the intake open or a take or dial outstanding")
             }
+            Self::NoDial => f.write_str("a dial was settled with none outstanding"),
+            Self::TooManyDials => f.write_str("too many dials are outstanding"),
             Self::EngineAlreadyAlive => f.write_str("engine is already alive"),
         }
     }
@@ -5792,12 +5955,27 @@ impl Accepted {
 }
 
 impl Dial {
-    pub fn connection(&self) -> ConnId {
-        self.connection
-    }
-
+    /// The address the OS backend dials.
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// The dial reached its peer, served as `connection` (an identity the OS backend never used).
+    pub fn established(self, connection: ConnId) -> Input {
+        Input::Establish(Establishing { connection })
+    }
+
+    /// The dial failed: the peer refused it, it was unreachable, or it timed out.
+    pub fn failed(self) -> Input {
+        Input::DialFailed(DialFailure {
+            address: self.address,
+        })
+    }
+}
+
+impl Established {
+    pub fn connection(&self) -> ConnId {
+        self.connection
     }
 }
 
@@ -5945,6 +6123,18 @@ impl Accepting {
     }
 }
 
+impl Establishing {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+}
+
+impl DialFailure {
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+}
+
 impl NeedMore {
     pub fn connection(&self) -> ConnId {
         self.connection
@@ -6046,6 +6236,14 @@ pub mod recorded {
         Input::WriteError(WriteFailed { connection })
     }
 
+    pub fn establish(connection: ConnId) -> Input {
+        Input::Establish(Establishing { connection })
+    }
+
+    pub fn dial_failed(address: String) -> Input {
+        Input::DialFailed(DialFailure { address })
+    }
+
     pub fn exec_finish(exec_count: u64) -> Input {
         Input::DaemonExecFinish(Finishing { exec_count })
     }
@@ -6065,11 +6263,12 @@ pub mod recorded {
         })
     }
 
-    pub fn dial(connection: ConnId, address: String) -> Output {
-        Output::Connect(Dial {
-            connection,
-            address,
-        })
+    pub fn dial(address: String) -> Output {
+        Output::Connect(Dial { address })
+    }
+
+    pub fn established(connection: ConnId) -> Output {
+        Output::Established(Established { connection })
     }
 
     pub fn call(
@@ -6152,6 +6351,53 @@ mod tests {
     /// back: every connection, offset and buffered byte as it was, the queued response bytes
     /// handed to the writers again from the committed offset, reading and committing allowed
     /// again, and the intake back once the exec's stop resumes it.
+    /// C4: a dial is settled by the connection it established or by its failure, which opens no
+    /// connection; once an exec stopped the intake no dial is asked, and the exec starts only
+    /// once every dial asked before it settled.
+    #[test]
+    fn a_dial_settles_by_its_connection_or_its_failure_before_an_exec() {
+        let mut machine = Connections::new([0]);
+        machine.take(Input::Connect {
+            address: "127.0.0.1:4317".to_owned(),
+        });
+        machine.take(Input::Connect {
+            address: "127.0.0.1:5557".to_owned(),
+        });
+        let mut dials = drain(&mut machine).into_iter().map(|output| match output {
+            Output::Connect(dial) => dial,
+            other => panic!("expected a dial, got {other:?}"),
+        });
+        let (otlp, events) = (dials.next().unwrap(), dials.next().unwrap());
+        assert_eq!(machine.dialing(), 2);
+
+        machine.take(Input::StopIntake);
+        machine.take(Input::Connect {
+            address: "127.0.0.1:9000".to_owned(),
+        });
+        assert_eq!(
+            drain(&mut machine),
+            vec![Output::Fault(ConnectionFault::IntakeStopped)]
+        );
+        machine.take(Input::DaemonExecStart);
+        assert_eq!(drain(&mut machine), vec![Output::Fault(ConnectionFault::IntakeOpen)]);
+
+        machine.take(otlp.established(1));
+        assert_eq!(drain(&mut machine), vec![recorded::established(1)]);
+        assert_eq!(machine.state(1), ConnState::Open);
+
+        machine.take(events.failed());
+        assert!(drain(&mut machine).is_empty());
+        assert_eq!(machine.state(2), ConnState::Unused);
+        assert_eq!(machine.dialing(), 0);
+
+        machine.take(recorded::dial_failed("127.0.0.1:5557".to_owned()));
+        assert_eq!(drain(&mut machine), vec![Output::Fault(ConnectionFault::NoDial)]);
+
+        machine.take(Input::DaemonExecStart);
+        assert_eq!(drain(&mut machine), vec![recorded::handover(1)]);
+        assert!(machine.invariants_hold());
+    }
+
     #[test]
     fn an_exec_that_does_not_happen_gives_the_machine_back() {
         let mut machine = Connections::new([1]);
@@ -6400,13 +6646,14 @@ mod tests {
     fn c2_outbound_order_and_write_error_closes_connection() {
         let mut machine = Connections::new([1]);
         machine.take(Input::Connect {
-            connection: 7,
             address: "127.0.0.1:2379".to_owned(),
         });
-        assert_eq!(
-            drain(&mut machine),
-            vec![recorded::dial(7, "127.0.0.1:2379".to_owned())]
-        );
+        let Some(Output::Connect(dial)) = machine.next() else {
+            panic!("the machine asked for no dial");
+        };
+        assert_eq!(dial.address(), "127.0.0.1:2379");
+        machine.take(dial.established(7));
+        assert_eq!(drain(&mut machine), vec![recorded::established(7)]);
 
         machine.take(Input::Respond {
             connection: 7,

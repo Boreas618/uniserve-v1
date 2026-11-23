@@ -4,7 +4,7 @@
 
 Copies the shipped `core/src/{collections,handles,fault,machine,
 connections}.rs` into a temporary directory, verifies the unmutated baseline
-satisfies C1, C2, and C3, then applies each of the 11 surgical 1-guard
+satisfies C1, C2, and C3, then applies each of the 12 surgical 1-guard
 mutations matching `Connections.tla` hazards to fresh temp copies and asserts
 every mutated build fails with the expected `VIOLATED:<Property>` marker.
 
@@ -195,6 +195,15 @@ fn step_and_check(
         }
     }
 
+    // C4_HandoverHoldsTaken: an exec holds the machine only with the intake stopped and every
+    // take and dial settled.
+    if m.execing() && (m.intake_open() || m.taking() != 0 || m.dialing() != 0) {
+        fail(
+            "C4_HandoverHoldsTaken",
+            "an exec holds the machine with the intake open or a take or dial outstanding",
+        );
+    }
+
     if !m.invariants_hold() {
         fail("C1_InboundOrder", "Connections::invariants_hold returned false");
     }
@@ -235,9 +244,18 @@ fn main() {
     step_and_check(
         &mut m,
         Input::Connect {
-            connection: 2,
             address: "127.0.0.1:2379".to_owned(),
         },
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        recorded::establish(2),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -333,11 +351,46 @@ fn main() {
         &mut obs_written,
     );
 
+    // A dial outstanding when the exec stops the intake: the exec starts only once the dial
+    // settled (covers ExecWhileDialing).
+    step_and_check(
+        &mut m,
+        Input::Connect {
+            address: "127.0.0.1:4317".to_owned(),
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+
     // Daemon exec with open connections, non-empty rx_buf/tx_buf, and rx_off > 0, tx_off > 0
     // (covers DropConnOnExec, DropBufOnExec, ResetTxOffOnExec).
     step_and_check(
         &mut m,
         Input::StopIntake,
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::DaemonExecStart,
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        recorded::dial_failed("127.0.0.1:4317".to_owned()),
         &init_listeners,
         &conns,
         &mut obs_read,
@@ -514,8 +567,8 @@ fn main() {
 
 CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
     name="connections",
-    core_modules=("collections", "handles", "fault", "machine", "connections"),
-    core_dirs=(),
+    core_modules=("collections", "decision", "handles", "fault", "machine", "connections"),
+    core_dirs=("handles", "ledger"),
     harness_rs=CONNECTIONS_HARNESS_RS,
     hazards=(
         shared_rust_hazards.HazardSpec(
@@ -744,6 +797,17 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             return;
         };
         let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {""",
+                ),
+            ),
+        ),
+        shared_rust_hazards.HazardSpec(
+            name="ExecWhileDialing",
+            expected_prop="C4_HandoverHoldsTaken",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="core/src/connections.rs",
+                    old="""        if self.intake_open || self.taking != 0 || self.dialing != 0 {""",
+                    new="""        if self.intake_open || self.taking != 0 {""",
                 ),
             ),
         ),

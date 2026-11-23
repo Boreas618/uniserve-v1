@@ -39,10 +39,22 @@ LEMMA StepAccept ==
          Accept, ConnStates, engineVars
 
 LEMMA StepConnect ==
-  ASSUME IndInv, NEW c \in Conns, Connect(c)
+  ASSUME IndInv, Connect
   PROVE  IndInv'
   BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
-         Connect, ConnStates, engineVars
+         Connect, engineVars
+
+LEMMA StepEstablish ==
+  ASSUME IndInv, NEW c \in Conns, Establish(c)
+  PROVE  IndInv'
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         Establish, ConnStates, engineVars
+
+LEMMA StepDialFailed ==
+  ASSUME IndInv, DialFailed
+  PROVE  IndInv'
+  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
+         DialFailed, engineVars
 
 LEMMA StepSocketRead ==
   ASSUME IndInv, NEW c \in Conns, NEW b \in Bytes, SocketRead(c, b)
@@ -126,10 +138,16 @@ LEMMA StepAcceptCommit ==
   <1>2. newDel \in Seq(Bytes) /\ Len(newDel) = off + n
         /\ \A i \in 1..(off + n) : newDel[i] = rxBuf[c][i]
     BY <1>0, <1>1, ConcatSubSeq
-  <1>8. intakeOpen' = intakeOpen /\ taking' = taking
+  <1>8. intakeOpen' = intakeOpen /\ taking' = taking /\ dialing' = dialing
+    BY DEF AcceptCommit
+  <1>10. /\ UNCHANGED <<listeners, cstate, rxBuf, txBuf, txOff, execing, execCount,
+                       engineAlive, engineGen, lossCount, written>>
+         /\ rxOff' = [rxOff EXCEPT ![c] = off + n]
+         /\ delivered' = [delivered EXCEPT ![c] = newDel]
+         /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
     BY DEF AcceptCommit
   <1>3. TypeOK'
-    BY <1>1, <1>2, <1>8 DEF IndInv, TypeOK, AcceptCommit, NoFlight, FlightRecs
+    BY <1>1, <1>2, <1>8, <1>10 DEF IndInv, TypeOK, NoFlight, FlightRecs
   <1>4. C1_InboundOrder'
     <2> SUFFICES ASSUME NEW d \in Conns
                  PROVE  /\ rxOff'[d] <= Len(rxBuf'[d])
@@ -262,8 +280,8 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     OBVIOUS
   <1>1. CASE \E l \in Listeners, c \in Conns : Accept(l, c)
     BY <1>1, StepAccept
-  <1>2. CASE \E c \in Conns : Connect(c)
-    BY <1>2, StepConnect
+  <1>2. CASE Connect \/ (\E c \in Conns : Establish(c)) \/ DialFailed
+    BY <1>2, StepConnect, StepEstablish, StepDialFailed
   <1>3. CASE \E c \in Conns, b \in Bytes : SocketRead(c, b)
     BY <1>3, StepSocketRead
   <1>4. CASE \E c \in Conns, n \in 1..MaxIn : AcceptStart(c, n)
@@ -312,8 +330,8 @@ LEMMA NextSurvival ==
   PROVE  SurvivalAction
   <1>1. CASE \E l \in Listeners, c \in Conns : Accept(l, c)
     BY <1>1, PrefixSelf DEF IndInv, TypeOK, Accept, engineVars, SurvivalAction
-  <1>2. CASE \E c \in Conns : Connect(c)
-    BY <1>2, PrefixSelf DEF IndInv, TypeOK, Connect, engineVars, SurvivalAction
+  <1>2. CASE Connect \/ (\E c \in Conns : Establish(c)) \/ DialFailed
+    BY <1>2, PrefixSelf DEF IndInv, TypeOK, Connect, Establish, DialFailed, engineVars, SurvivalAction
   <1>3. CASE \E c \in Conns, b \in Bytes : SocketRead(c, b)
     <2> PICK c \in Conns, b \in Bytes : SocketRead(c, b)
       BY <1>3
@@ -326,9 +344,22 @@ LEMMA NextSurvival ==
   <1>5. CASE \E c \in Conns : AcceptNeedMore(c)
     BY <1>5, PrefixSelf DEF IndInv, TypeOK, AcceptNeedMore, daemonVars, SurvivalAction
   <1>6. CASE \E c \in Conns : AcceptCommit(c)
-    BY <1>6, PrefixSelf DEF IndInv, TypeOK, AcceptCommit, SurvivalAction
+    <2> PICK c \in Conns : AcceptCommit(c)
+      BY <1>6
+    <2>1. execing' = execing /\ engineAlive' = engineAlive /\ rxBuf' = rxBuf /\ txBuf' = txBuf
+      BY DEF AcceptCommit
+    <2> QED
+      BY <2>1, PrefixSelf DEF IndInv, TypeOK, SurvivalAction
   <1>7. CASE \E c \in Conns, b \in Bytes : HandlerRespond(c, b)
-    BY <1>7, PrefixSelf, PrefixAppend DEF IndInv, TypeOK, HandlerRespond, engineVars, SurvivalAction
+    <2> PICK c \in Conns, b \in Bytes : HandlerRespond(c, b)
+      BY <1>7
+    <2>1. IsPrefix(txBuf[c], Append(txBuf[c], b))
+      BY PrefixAppend DEF IndInv, TypeOK
+    <2>2. /\ execing' = execing /\ engineAlive' = engineAlive /\ rxBuf' = rxBuf
+          /\ txBuf' = [txBuf EXCEPT ![c] = Append(txBuf[c], b)]
+      BY DEF HandlerRespond, engineVars
+    <2> QED
+      BY <2>1, <2>2, PrefixSelf DEF IndInv, TypeOK, SurvivalAction
   <1>8. CASE \E c \in Conns, k \in 1..MaxOut : SocketWrite(c, k)
     BY <1>8, PrefixSelf DEF IndInv, TypeOK, SocketWrite, engineVars, SurvivalAction
   <1>9. CASE \E c \in Conns : WriteError(c)

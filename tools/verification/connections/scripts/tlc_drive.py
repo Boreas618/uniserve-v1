@@ -78,6 +78,7 @@ fn assert_state_matches_tla(
     assert_eq!(m.exec_count(), st.get("execCount").as_u64(), "{ctx}: exec_count");
     assert_eq!(m.intake_open(), st.get("intakeOpen").as_bool(), "{ctx}: intake_open");
     assert_eq!(m.taking(), st.get("taking").as_u64(), "{ctx}: taking");
+    assert_eq!(m.dialing(), st.get("dialing").as_u64(), "{ctx}: dialing");
     assert_eq!(m.engine_alive(), st.get("engineAlive").as_bool(), "{ctx}: engine_alive");
     assert_eq!(m.engine_gen(), st.get("engineGen").as_u64(), "{ctx}: engine_gen");
     assert_eq!(m.loss_count(), st.get("lossCount").as_u64(), "{ctx}: loss_count");
@@ -267,14 +268,20 @@ fn main() {
                     vec![recorded::accepted(listener, connection)]
                 }
                 "Connect" => {
-                    let c_str = args[0].as_str();
-                    let connection = *conn_ids.get(c_str).unwrap();
-                    let address = format!("peer-{c_str}");
+                    let address = format!("peer-{si}");
                     m.take(Input::Connect {
-                        connection,
                         address: address.clone(),
                     });
-                    vec![recorded::dial(connection, address)]
+                    vec![recorded::dial(address)]
+                }
+                "Establish" => {
+                    let connection = *conn_ids.get(args[0].as_str()).unwrap();
+                    m.take(recorded::establish(connection));
+                    vec![recorded::established(connection)]
+                }
+                "DialFailed" => {
+                    m.take(recorded::dial_failed(format!("peer-{si}")));
+                    vec![]
                 }
                 "SocketRead" => {
                     let connection = *conn_ids.get(args[0].as_str()).unwrap();
@@ -461,8 +468,8 @@ CONNECTIONS_REPLAY = shared_tlc_drive.ReplaySpec(
         ("MC_Recovery", 30, 40),
         ("MC_MultiRecovery", 30, 40),
     ),
-    core_modules=("collections", "handles", "fault", "machine", "connections"),
-    core_dirs=(),
+    core_modules=("collections", "decision", "handles", "fault", "machine", "connections"),
+    core_dirs=("handles", "ledger"),
     driver_rs=CONNECTIONS_DRIVER_RS,
 )
 

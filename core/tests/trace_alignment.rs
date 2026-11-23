@@ -1433,6 +1433,7 @@ impl ConnectionsDriver {
             ("exec_count", Json::Uint(self.machine.exec_count())),
             ("intake_open", Json::Bool(self.machine.intake_open())),
             ("taking", Json::Uint(self.machine.taking())),
+            ("dialing", Json::Uint(self.machine.dialing())),
             ("engine_alive", Json::Bool(self.machine.engine_alive())),
             ("engine_gen", Json::Uint(self.machine.engine_gen())),
             ("loss_count", Json::Uint(self.machine.loss_count())),
@@ -1492,10 +1493,12 @@ impl ConnectionsDriver {
                     ("c", Json::Uint(accepting.connection())),
                 ]),
             ),
-            ConnInput::Connect { connection, .. } => (
-                "Connect",
-                Json::obj(vec![("c", Json::Uint(*connection))]),
+            ConnInput::Connect { .. } => ("Connect", Json::obj(vec![])),
+            ConnInput::Establish(establishing) => (
+                "Establish",
+                Json::obj(vec![("c", Json::Uint(establishing.connection()))]),
             ),
+            ConnInput::DialFailed(_) => ("DialFailed", Json::obj(vec![])),
             ConnInput::Read { connection, bytes } => (
                 "Read",
                 Json::obj(vec![
@@ -1643,25 +1646,32 @@ fn export_connections_traces() {
 
         drv.apply(ConnInput::Take { listener: 1 });
         drv.apply(recorded::accept(1, 1));
-        // Refusal: duplicate Accept / Connect on already-used connection.
+        // Refusal: duplicate Accept / Establish on an already-used connection, and a dial's
+        // settlement with no dial outstanding.
         assert!(matches!(
             drv.apply(recorded::accept(1, 1))
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
-            drv.apply(ConnInput::Connect {
-                connection: 1,
-                address: "127.0.0.1:80".to_owned()
-            })
+            drv.apply(recorded::dial_failed("127.0.0.1:80".to_owned()))
 .as_slice(),
             [ConnOutput::Fault(_)]
         ));
+        drv.apply(ConnInput::Connect {
+            address: "127.0.0.1:80".to_owned(),
+        });
+        assert!(matches!(
+            drv.apply(recorded::establish(1)).as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        // A dial that failed opens no connection.
+        drv.apply(recorded::dial_failed("127.0.0.1:80".to_owned()));
 
         drv.apply(ConnInput::Connect {
-            connection: 2,
             address: "127.0.0.1:2379".to_owned(),
         });
+        drv.apply(recorded::establish(2));
 
         // Partial read + NeedMore.
         drv.apply(ConnInput::Read {
@@ -1913,9 +1923,9 @@ fn export_connections_traces() {
         drv.apply(ConnInput::Take { listener: 2 });
         drv.apply(recorded::accept(2, 2));
         drv.apply(ConnInput::Connect {
-            connection: 3,
             address: "10.0.0.1:9000".to_owned(),
         });
+        drv.apply(recorded::establish(3));
         drv.apply(ConnInput::Read {
             connection: 1,
             bytes: b"aa".to_vec(),
