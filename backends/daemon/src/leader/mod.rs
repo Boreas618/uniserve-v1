@@ -679,6 +679,28 @@ impl Leader {
         &self.jobs
     }
 
+    /// What the base serves the deployment's handlers as its capabilities, as JSON
+    /// (`evoserve::handler::capabilities`): for a deployment of a video model, the bounds of its
+    /// job records (`video_jobs`: `max_jobs`, `max_retained_bytes`, `retention_seconds`), as
+    /// `server_config.video_jobs` states them now; empty for a deployment whose model generates
+    /// no video.
+    pub(crate) fn capabilities(&self) -> Vec<u8> {
+        match self.model_kind {
+            ModelKind::Chat => Vec::new(),
+            ModelKind::Video => {
+                let jobs = self.server_config().video_jobs;
+                let capabilities = serde_json::json!({
+                    "video_jobs": {
+                        "max_jobs": jobs.max_jobs,
+                        "max_retained_bytes": jobs.max_retained_bytes,
+                        "retention_seconds": jobs.retention.as_secs(),
+                    },
+                });
+                capabilities.to_string().into_bytes()
+            }
+        }
+    }
+
     /// The single model name the deployment serves.
     pub fn served_model_name(&self) -> Arc<str> {
         Arc::clone(&service::lock(&self.served_model_name))

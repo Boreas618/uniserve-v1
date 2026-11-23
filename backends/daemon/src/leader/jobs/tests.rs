@@ -335,3 +335,44 @@ async fn a_job_submits_its_lowered_request() {
     let Request::Generation(lowered) = video_jobs::request();
     assert_eq!(submitted.prompt_token_ids, lowered.prompt_token_ids);
 }
+
+/// The bounds of the records are capabilities of a video deployment alone, as its
+/// `server_config.video_jobs` states them; a deployment whose model generates no video states no
+/// capabilities.
+#[tokio::test]
+async fn a_video_deployment_states_its_job_bounds_as_capabilities() {
+    use crate::config::Config;
+    use crate::test_support::{SERVED_MODEL, leader_over, leader_serving};
+
+    let (chat, _engine) = engine(1, Vec::new());
+    let chat = leader_over(SERVED_MODEL.to_owned(), vec![chat]);
+    assert!(chat.capabilities().is_empty());
+
+    let (video, _engine) = engine(1, Vec::new());
+    let options = Config {
+        model: Some(SERVED_MODEL.to_owned()),
+        video_config: proto::config::VideoConfig {
+            max_seconds: Some(5.0),
+            ..proto::config::VideoConfig::default()
+        },
+        server_config: proto::config::ServerConfig {
+            video_jobs: VideoJobs {
+                max_jobs: 7,
+                max_retained_bytes: 1 << 20,
+                retention: Duration::from_secs(90),
+            },
+            ..proto::config::ServerConfig::default()
+        },
+        ..Config::default()
+    };
+    let video = leader_serving(options, vec![video]);
+    let capabilities: serde_json::Value = serde_json::from_slice(&video.capabilities()).unwrap();
+    assert_eq!(
+        capabilities,
+        serde_json::json!({"video_jobs": {
+            "max_jobs": 7,
+            "max_retained_bytes": 1 << 20,
+            "retention_seconds": 90,
+        }})
+    );
+}

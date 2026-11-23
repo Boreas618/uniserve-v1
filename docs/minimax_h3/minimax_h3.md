@@ -129,7 +129,7 @@ curl --fail-with-body http://127.0.0.1:8000/health
 curl --fail-with-body http://127.0.0.1:8000/v1/capabilities | python -m json.tool
 ```
 
-`/v1/capabilities` reports, under `video.model`, the served tasks with their reference rules, the served `sizes` in the order the deployment names them, the resolution rule (`resolution_rule`), the output frame rate (`fps`) and audio sample rate, the frame rule of the video VAE (`frames`), the shortest and longest durations (`min_seconds`, `max_seconds`, and the model's own `model_max_seconds`), `num_inference_steps` and the schedule's shifts; beside it, `video` holds the prompt capacity (`max_prompt_tokens`), the media policy (`media`) and the accepted request fields (`request_fields`), and `video_jobs` the job store's settings.
+`/v1/capabilities` reports, under `video.model`, the served tasks with their reference rules, the served `sizes` in the order the deployment names them, the resolution rule (`resolution_rule`), the output frame rate (`fps`) and audio sample rate, the frame rule of the video VAE (`frames`), the shortest and longest durations (`min_seconds`, `max_seconds`, and the model's own `model_max_seconds`), `num_inference_steps` and the schedule's shifts; beside it, `video` holds the prompt capacity (`max_prompt_tokens`), the media policy (`media`) and the accepted request fields (`request_fields`), and `video_jobs` the bounds of the job records (`max_jobs`, `max_retained_bytes`, `retention_seconds`).
 
 ### Deployments
 

@@ -424,7 +424,8 @@ async fn document(address: &str, method: &str, path: &str) -> serde_json::Value 
 /// each operation (`test_support::video_jobs`): a created job is returned queued at once,
 /// completes apart from its connection, is listed and retrieved by its identifier on other
 /// connections, and its video is downloaded whole, twice alike; the records refuse a creation
-/// beyond `max_jobs`; a cancelled job's record and video are gone.
+/// beyond `max_jobs`, which the capabilities state with the records' other bounds; a cancelled
+/// job's record and video are gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
     use crate::test_support::{SERVED_MODEL, leader_serving, scripted_client, video_jobs};
@@ -449,18 +450,23 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
             },
         ]
     });
-    let server_config = proto::config::ServerConfig {
-        video_jobs: proto::config::VideoJobs {
-            max_jobs: 1,
-            ..proto::config::VideoJobs::default()
+    // A video deployment whose records hold one job at once.
+    let options = Config {
+        model: Some(SERVED_MODEL.to_owned()),
+        video_config: proto::config::VideoConfig {
+            max_seconds: Some(5.0),
+            ..proto::config::VideoConfig::default()
         },
-        ..proto::config::ServerConfig::default()
+        server_config: proto::config::ServerConfig {
+            video_jobs: proto::config::VideoJobs {
+                max_jobs: 1,
+                ..proto::config::VideoJobs::default()
+            },
+            ..proto::config::ServerConfig::default()
+        },
+        ..Config::default()
     };
-    let leader = Arc::new(leader_serving(
-        SERVED_MODEL.to_owned(),
-        server_config,
-        vec![Arc::new(client)],
-    ));
+    let leader = Arc::new(leader_serving(options, vec![Arc::new(client)]));
     let config = leader.serving_config();
     let listener = Listener::bind(&AdminConfig {
         host: "127.0.0.1".to_owned(),
@@ -506,6 +512,17 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
         command,
         First::Serving(Box::new(brought)),
     ));
+
+    // The capabilities state the records' bounds as the deployment states them.
+    let capabilities = document(&address, "GET", "/v1/capabilities").await;
+    assert_eq!(
+        capabilities["video_jobs"],
+        serde_json::json!({
+            "max_jobs": 1,
+            "max_retained_bytes": 1_u64 << 30,
+            "retention_seconds": 3600,
+        })
+    );
 
     let created = document(&address, "POST", "/v1/videos").await;
     assert_eq!(created["status"], "queued");
