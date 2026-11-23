@@ -96,6 +96,7 @@ use platform::DeviceId;
 use rustix::event::{PollFd, PollFlags, poll};
 
 pub use calibration::Calibration;
+pub use contexts::{IDLE_GRACE, RDMA_IDLE_GRACE};
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
 use network::{Direction, Exposure, Inbound, Lease, Network};
