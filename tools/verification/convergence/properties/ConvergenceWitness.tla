@@ -43,6 +43,9 @@ NoHeldStorage ==
         /\ Alive(l)
         /\ (FALSE \in retained \/ Ends("committed"))
         /\ \E h \in DOMAIN pages : \E k \in DOMAIN pages[h] : Info[l].epoch \in pages[h][k].owners
+\* A rollback ends once a target whose stop ended without proof was revoked: no lost target keeps
+\* it from ending.
+NoRevokedRollback == ~\E l \in rolled : eng[l].life = "revoked"
 \* A program update's first replica declines the target's program, and the generation update it
 \* leaves commits.
 NoDeclinedCommit == \A l \in Launches : eng[l].gen = 1

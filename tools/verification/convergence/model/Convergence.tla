@@ -16,9 +16,11 @@
 (*   carries it out (copies, spawns, stops, claims, publications,          *)
 (*   retentions of weights, and the relaunches and restarts that start an  *)
 (*   engine there, by host, in the order asked) or at the leader (rooms    *)
-(*   and programs); each performs the one at                               *)
-(*   the head of its queue, and its end queues to the daemon, which takes  *)
-(*   it as an input of its own. A node spawns (or refuses, or loses the    *)
+(*   and programs, and the revocation of a target whose stop ended         *)
+(*   without proof, once no replica routes to its epoch: its requests end  *)
+(*   and it serves nothing more); each performs the one at the head of its *)
+(*   queue, and its end queues to the daemon, which takes it as an input   *)
+(*   of its own. A node spawns (or refuses, or loses the                   *)
 (*   reply), stops (reaping the process, which proves its end, or not in   *)
 (*   time) and claims an epoch's storage per host on its Storage Server    *)
 (*   (which retires epochs and ends retentions), or refuses as `Refusals`  *)
@@ -166,7 +168,8 @@ Init ==
 (* retention's end is the leader's.                                       *)
 (***************************************************************************)
 CommandKinds == {"prepare", "switch", "commit", "rollback", "promote", "drain", "grow", "room"}
-EffectKinds == {"copy", "spawn", "stop", "claim", "publish", "keep", "relaunch", "ask_room", "program", "restart"}
+EffectKinds == {"copy", "spawn", "stop", "claim", "publish", "keep", "relaunch", "ask_room", "program", "restart",
+                "revoke"}
 
 \* The leader's service routes every request that names a host to that host's node, which acts on
 \* them one at a time in the order they arrive (`supervision/service.rs`: the updater's requests
@@ -315,6 +318,10 @@ Restarted(env, l) ==
                             IF env.pages[h][k].owners = {} THEN [env.pages[h][k] EXCEPT !.owners = {e}]
                             ELSE env.pages[h][k]]]
 
+\* A revocation of `l`: the leases of its storage are revoked and no replica routes to its epoch, so
+\* the requests it holds end and it serves nothing more; a process already ended stays so.
+Revoke(env, l) == EndRequests([env EXCEPT !.eng[l].life = IF @ \in Living THEN "revoked" ELSE @], l)
+
 Outcome(k) == [k |-> k, launch |-> 0]
 Started(l) == [k |-> "started", launch |-> l]
 End(o, env) == [o |-> o, env |-> env]
@@ -360,6 +367,9 @@ EndsOf(m, env) ==
          [] m.k = "restart" ->
               {End(Started(Restarts[m.replica]), Restarted(env, Restarts[m.replica]))}
               \cup IfEnd([k |-> "restart", replica |-> m.replica] \in Refusals, "failed", env)
+         [] m.k = "revoke" ->
+              IF \A r \in DOMAIN env.route : env.route[r] # m.epoch
+              THEN {End(Outcome("done"), Revoke(env, m.launch))} ELSE {}
 
 \* The effect an end names, as the output it consumed named it.
 EffectOf(m) ==
@@ -373,11 +383,12 @@ EffectOf(m) ==
       [] m.k = "ask_room" -> [k |-> "room", update |-> m.update, host |-> m.host, launch |-> m.launch, id |-> m.id]
       [] m.k = "program" -> [k |-> "program", launch |-> m.launch, restore |-> m.restore]
       [] m.k = "restart" -> [k |-> "restart", replica |-> m.replica]
+      [] m.k = "revoke" -> [k |-> "revoke", launch |-> m.launch]
 
 Perform(x) ==
     /\ asks[x] # << >> /\ Len(replies) < MaxReplies
     /\ LET m == Head(asks[x])
-       IN \E e \in EndsOf(m, [eng |-> eng, pages |-> pages, req |-> req, exits |-> exits]) :
+       IN \E e \in EndsOf(m, [eng |-> eng, pages |-> pages, req |-> req, exits |-> exits, route |-> route]) :
             /\ asks' = [asks EXCEPT ![x] = Tail(@)]
             /\ replies' = Append(replies, [k |-> "done", ticket |-> m.ticket, effect |-> EffectOf(m), outcome |-> e.o])
             /\ eng' = e.env.eng /\ pages' = e.env.pages /\ req' = e.env.req /\ exits' = e.env.exits
