@@ -66,6 +66,7 @@ CONFIGS: tuple[tuple[str, int, int], ...] = (
     ("MC_Replicas", 20, 80),
     ("MC_Unproven", 20, 60),
     ("MC_Recovery", 20, 60),
+    ("MC_Steer", 20, 80),
 )
 REVISIONS = ("MC_Revisions", 20, 30)
 
@@ -73,6 +74,7 @@ REVISIONS = ("MC_Revisions", 20, 30)
 DAEMON_ACTIONS = {
     "Apply",
     "Decide",
+    "Steer",
     "Wake",
     "TakeEnd",
     "StopEngine",
@@ -249,6 +251,9 @@ def daemon_input(
         return model_json(constants["plan"][pre["next"] - 1])
     if action == "Decide":
         return {"k": args[0]}
+    if action == "Steer":
+        # The step options the step set.
+        return model_json(args[0])
     if action == "Wake":
         a = len(pre["hellos"]) - len(post["hellos"])
         b = len(pre["reports"]) - len(post["reports"])

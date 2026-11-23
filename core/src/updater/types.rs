@@ -78,6 +78,11 @@ impl EpochStatus {
     }
 }
 
+/// The share of new requests an epoch update's targets take while both sides serve, in
+/// thousandths (`update_config.share`, `Updater.tla` `Whole`): every new request goes to the
+/// target.
+pub const WHOLE: u32 = 1000;
+
 /// What an epoch update keeps of the previous epoch during its trial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeepPrevious {
@@ -204,6 +209,11 @@ pub struct EpochPlan {
     pub keeps: KeepPrevious,
     pub recompute: bool,
     pub drain_ms: u64,
+    /// The thousandths of new requests the targets take while the previous epoch serves the
+    /// rest beside them ([`WHOLE`]: every one, the previous epoch draining once every target
+    /// serves). Below [`WHOLE`] the previous epoch serves on into the trial and drains once the
+    /// share is whole ([`Input::Steer`]) or the update commits.
+    pub share: u32,
     pub complete: bool,
     pub target_layouts: Vec<String>,
     pub bystanders: Vec<Node>,
@@ -597,6 +607,17 @@ pub enum Input {
     /// Stop the engine of launch `launch` of worker group `group`, which the deployment serves
     /// with no more (a replica whose engine stopped answering), outside an update.
     StopEngine { group: String, launch: u64 },
+    /// The step options of the epoch update in flight change: what the previous epoch keeps,
+    /// how migrated requests continue, the drain's deadline, and the thousandths of new requests
+    /// the targets take, which change until the previous epoch drains ([`EpochPlan::share`]).
+    /// Any other update, and one that turned back or ended, is left as it is.
+    Steer {
+        keeps: KeepPrevious,
+        recompute: bool,
+        drain_ms: u64,
+        share: u32,
+        now_ns: u64,
+    },
 }
 
 /// Summary snapshot of the active update for operator status reports and model projection.
@@ -662,8 +683,13 @@ pub enum Output {
     Spawn(Spawn),
     Command(Command),
     Stop(Stop),
-    /// Route new requests to `epoch`.
-    Serve { epoch: u64 },
+    /// Route `share` thousandths of the new requests of the replicas the update moves to
+    /// `epoch`, and the rest to the epoch each serves ([`WHOLE`]: every one to `epoch`).
+    Route { epoch: u64, share: u32 },
+    /// Notify that the engine of launch `launch`, a target of update `update` at epoch `epoch`
+    /// on trial, was lost and is started again in its place ([`Relaunch`]): the trial goes on,
+    /// and the deployment's controllers read the loss.
+    TargetLost { update: u64, launch: u64, epoch: u64 },
     Claim(Claim),
     Publish(Publish),
     KeepWeights(KeepWeights),
@@ -891,6 +917,15 @@ pub(super) fn fmt_process_exit(launch: u64, host: &str, status: &str, reason: &s
         out.push_str(": ");
         out.push_str(reason);
     }
+    out
+}
+
+pub(super) fn fmt_target_unstarted(launch: u64, reason: &str) -> String {
+    let mut out = String::new();
+    out.push_str("the target engine of launch generation ");
+    push_u64(&mut out, launch);
+    out.push_str(", lost on trial, did not start again: ");
+    out.push_str(reason);
     out
 }
 
@@ -1382,6 +1417,23 @@ pub(super) fn u64_vec_contains(v: &[u64], target: u64) -> bool {
         i = i + 1;
     }
     false
+}
+
+/// The values of `v` but `x`, in order.
+pub(super) fn u64_vec_without(v: &[u64], x: u64) -> Vec<u64> {
+    let mut rest: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+        decreases v@.len() - i,
+    {
+        if v[i] != x {
+            rest.push(v[i]);
+        }
+        i = i + 1;
+    }
+    rest
 }
 
 pub(super) fn u64_vec_extend(dst: &mut Vec<u64>, src: &[u64]) {
@@ -2239,6 +2291,12 @@ pub(super) struct EpochTrial {
     /// The launches of the targets proven ended: their node reaped them, after a stop or as they
     /// exited by themselves.
     pub(super) targets_exited: Vec<u64>,
+    /// The launches of the targets lost on trial whose start in their place is in flight
+    /// ([`Relaunch`]): a commit, and a rollback's end, wait for each.
+    pub(super) relaunching: Vec<u64>,
+    /// The launches of the targets lost on trial that no started engine replaced yet: each is
+    /// being started again while the trial goes on (`Updater.tla` `tlost`).
+    pub(super) lost: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -3164,6 +3222,11 @@ pub struct ActiveEpochModel {
     pub weights_kept: BTreeSet<usize>,
     pub relaunch_due: BTreeSet<usize>,
     pub claimed: bool,
+    pub share: u32,
+    /// The targets lost on trial and not replaced yet, by index.
+    pub lost: BTreeSet<usize>,
+    /// The targets lost on trial whose start in their place is in flight, by index.
+    pub relaunching: BTreeSet<usize>,
     pub keeps: KeepPrevious,
     pub recompute: bool,
     pub complete: bool,
@@ -3172,6 +3235,16 @@ pub struct ActiveEpochModel {
     pub bystanders: Vec<Node>,
     /// The launches of the targets proven ended.
     pub targets_exited: Vec<u64>,
+}
+
+/// The indices of the targets whose launch is among `launches`.
+fn indices_of(targets: &[Node], launches: &[u64]) -> BTreeSet<usize> {
+    targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| launches.contains(&target.launch))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// The model's index (1-based) of a machine index (0-based).
@@ -3274,6 +3347,9 @@ impl Updater {
                 weights_kept: t.weights_kept.iter().copied().collect(),
                 relaunch_due: t.relaunch_due.iter().copied().collect(),
                 claimed: t.claimed,
+                share: t.plan.share,
+                lost: indices_of(&t.targets, &t.lost),
+                relaunching: indices_of(&t.targets, &t.relaunching),
                 keeps: t.plan.keeps,
                 recompute: t.plan.recompute,
                 complete: t.plan.complete,

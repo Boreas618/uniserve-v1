@@ -594,11 +594,12 @@ impl Processes {
         self.epochs.set_processes(processes);
     }
 
-    /// States that `epoch` serves from now on: the record every request path of this daemon
-    /// follows.
-    pub(crate) fn serve(&mut self, epoch: u64) {
-        self.note(|| serde_json::json!({"k": "serve", "epoch": epoch}));
-        self.epochs.announce_serve(epoch);
+    /// States that `epoch` takes `share` thousandths of the new requests of the replicas the
+    /// update moves from now on, the rest staying on the epoch each serves: the record every
+    /// request path of this daemon follows.
+    pub(crate) fn route(&mut self, epoch: u64, share: u32) {
+        self.note(|| serde_json::json!({"k": "route", "epoch": epoch, "share": share}));
+        self.epochs.announce_route(epoch, share);
     }
 
     /// Asks `keep`'s node to retain its epoch's weights, whose engines on the node were all

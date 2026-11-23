@@ -43,6 +43,12 @@ NoHeldStorage ==
         /\ Alive(l)
         /\ (FALSE \in retained \/ Ends("committed"))
         /\ \E h \in DOMAIN pages : \E k \in DOMAIN pages[h] : Info[l].epoch \in pages[h][k].owners
+\* An epoch update's trial runs with the previous epoch serving a part of the new requests.
+NoPartTrial == ~(d.active /\ d.u.form = "epoch" /\ d.u.phase = "trial" /\ d.u.share # Whole)
+\* A target lost on trial serves again, started in its place.
+NoRelaunchedTarget == ~\E l \in DOMAIN Relaunch : Info[l].kind = "target" /\ eng[Relaunch[l]].life = "serving"
+\* An update commits after a target lost on its trial was started again.
+NoCommitAfterLoss == ~(Ends("committed") /\ \E l \in DOMAIN Relaunch : Info[l].kind = "target" /\ eng[l].life = "exited")
 \* A rollback ends once a target whose stop ended without proof was revoked: no lost target keeps
 \* it from ending.
 NoRevokedRollback == ~\E l \in rolled : eng[l].life = "revoked"

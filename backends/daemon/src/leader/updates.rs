@@ -1145,6 +1145,7 @@ impl Leader {
                 recompute: options.in_flight == InFlight::Recompute,
                 drain: Duration::from_secs_f64(options.drain_s),
                 complete: processes_otherwise,
+                share: evoserve_core::updater::WHOLE,
                 target_layouts,
                 bystanders,
             },

@@ -1,4 +1,5 @@
 use super::*;
+use evoserve_core::updater::WHOLE;
 
 /// The epoch form covers every node of both epochs: a target whose world
 /// spans two hosts starts one engine on each, its scheduler node inheriting
@@ -984,14 +985,45 @@ fn a_target_that_faults_on_trial_is_stopped_instead_of_drained() {
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
 }
 
-/// A target that exits on trial rolls the update back as a fault does.
+/// A target lost on trial is started again in its place and the trial goes on: once it started,
+/// the update commits at the operator's decision onto it.
 #[test]
-fn a_target_that_exits_on_trial_rolls_the_update_back() {
+fn a_target_lost_on_trial_starts_again_and_the_trial_goes_on() {
+    const STARTED: u64 = 22;
+
     let mut deployment = Deployment::new(Refusals::default());
     let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
     deployment.apply(update);
 
     deployment.engines.exit(HOST, SPAWNED, "signal: 11");
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "trial");
+
+    deployment.relaunch(SPAWNED, Ok(STARTED));
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "trial");
+    deployment.updater.commit().expect("an update is on trial");
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "committed");
+    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+}
+
+/// A target lost on trial whose start in its place fails rolls the update back: the previous
+/// epoch serves again.
+#[test]
+fn a_target_lost_on_trial_that_does_not_start_again_rolls_the_update_back() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment.apply(update);
+
+    deployment.engines.exit(HOST, SPAWNED, "signal: 11");
+    deployment.run();
+    // A commit asked while the target starts again waits for it.
+    deployment.updater.commit().expect("an update is on trial");
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "trial");
+
+    deployment.relaunch(SPAWNED, Err("no device is free"));
     deployment.run();
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
@@ -1259,4 +1291,51 @@ fn a_proven_stop_lets_the_commit_retire_the_previous_epoch() {
     assert!(seen_at(&timeline, stopping(PREVIOUS)) < seen_at(&timeline, retiring(HOST, SERVING)));
     let report = deployment.updater.status().expect("the update ran");
     assert!(report.storage_kept.is_empty());
+}
+
+/// An epoch update whose target takes half of the new requests at first.
+fn part_share(deployment: &mut Deployment) -> Update {
+    let nodes = deployment.nodes(1);
+    let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
+    switch.share = WHOLE / 2;
+    deployment.epoch_over(1, nodes, switch, LONG)
+}
+
+/// With a part share the previous epoch serves on beside the target into the trial, the target
+/// taking that share of the new requests; once the operator sets the share whole the previous
+/// epoch drains, and the update commits.
+#[test]
+fn a_part_share_keeps_the_previous_epoch_serving_until_it_is_whole() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = part_share(&mut deployment);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(*deployment.epochs.share().borrow(), WHOLE / 2);
+    assert!(names(&deployment.engines.received(PREVIOUS)).is_empty());
+
+    deployment
+        .updater
+        .steer(PreviousEpoch::Parked, false, Duration::from_secs(1), WHOLE);
+    deployment.run();
+    assert_eq!(*deployment.epochs.share().borrow(), WHOLE);
+    assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);
+
+    deployment.updater.commit().expect("an update is on trial");
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "committed");
+}
+
+/// A commit of an update whose target takes a part of the new requests makes the share whole
+/// first: the previous epoch drains, and the update commits once it drained.
+#[test]
+fn a_commit_makes_a_part_share_whole_and_drains_the_previous_epoch_first() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = part_share(&mut deployment);
+    deployment.apply(update);
+    deployment.updater.commit().expect("an update is on trial");
+    deployment.run();
+    assert_eq!(*deployment.epochs.share().borrow(), WHOLE);
+    assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);
+    assert_eq!(deployment.status()["phase"], "committed");
 }

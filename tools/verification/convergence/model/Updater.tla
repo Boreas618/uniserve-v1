@@ -11,7 +11,8 @@
 (*                                                                         *)
 (* `Act(d, input)` is the daemon state after `input` with what it sent    *)
 (* doing so (`out`): commands to engines, which are ordered messages whose *)
-(* delivery is not awaited, the routed epoch, and requests for effects.   *)
+(* delivery is not awaited, the routed epoch with the share of new        *)
+(* requests it takes, notices, and requests for effects.                  *)
 (* Every effect is a request whose end is a separate input: the machine   *)
 (* gives it the next ticket (`Ask`, `Phases::issue`) and awaits it        *)
 (* (`asked`); the environment carries it out and its end comes back as   *)
@@ -40,6 +41,10 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANT Hazards
+
+\* The share of new requests an epoch update's targets take while both sides serve, in
+\* thousandths (`update_config.share`): `Whole` routes every new request to the target.
+Whole == 1000
 
 Ended(phase) == phase \in {"committed", "rolled_back", "abandoned"}
 
@@ -103,6 +108,7 @@ NoUpdate ==
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
      prevStopped |-> FALSE, prevExited |-> {}, weightsKept |-> {}, relaunchDue |-> {},
      claimed |-> FALSE, keeps |-> "parked", recompute |-> FALSE, complete |-> FALSE, tlayouts |-> {},
+     share |-> Whole, tlost |-> {}, trelaunchDue |-> {},
      retire |-> {}, bystanders |-> << >>, program |-> NoProgram, replicas |-> << >>, rhosts |-> << >>,
      started |-> {}, rfailed |-> FALSE]
 
@@ -128,7 +134,9 @@ DrainCmd(w, node, epoch, shrink) ==
     Send(w, [k |-> "drain", to |-> node.launch, epoch |-> epoch, shrink |-> shrink,
              complete |-> U(w).complete])
 Stop(w, launch) == Ask(w, [k |-> "stop", ticket |-> Ticket(w), launch |-> launch])
-Serve(w, epoch) == Send(w, [k |-> "serve", epoch |-> epoch])
+\* `Output::Route`: `share` thousandths of the new requests of the replicas the update moves go to
+\* `epoch`, the rest to the epoch each serves.
+Route(w, epoch, share) == Send(w, [k |-> "route", epoch |-> epoch, share |-> share])
 
 (***************************************************************************)
 (* Epoch records: [status, mods, prev, gen]. `mods` names the modules the *)
@@ -371,7 +379,7 @@ PreviousServes(w, i) ==
     LET u == U(w)
         e == u.nodes[i].epoch
         first == ~\E j \in u.acked : u.nodes[j].epoch = e
-        w1 == IF first /\ u.form = "epoch" THEN Serve(w, e) ELSE w
+        w1 == IF first /\ u.form = "epoch" THEN Route(w, e, Whole) ELSE w
     IN SetU(w1, "acked", u.acked \cup {i})
 
 PromotePrevious(w, i) ==
@@ -446,7 +454,8 @@ ProgressRollback(w) ==
             THEN Settle(Enter(IF u.trialBegan THEN OnRecords(w, PreviousRecords(w), "rolled_back") ELSE w,
                               "rolled_back"))
             ELSE LET w1 == IF ~u.tdraining THEN DrainTargets(SetU(w, "tdraining", TRUE)) ELSE w
-                 IN IF U(w1).tleft # DOMAIN u.targets
+                 \* A target being started again ends first: its engine is stopped with the rest.
+                 IN IF U(w1).tleft # DOMAIN u.targets \/ U(w1).trelaunchDue # {}
                     THEN (IF early THEN Settle(Enter(w1, "rolled_back")) ELSE w1)
                     \* Every target left: each is stopped, and the target epoch's storage is
                     \* reclaimed once they are proven ended.
@@ -613,18 +622,51 @@ RollBack(w, failed) ==
                       ELSE w6
             IN ProgressRollback(w7)
 
+\* An epoch update whose targets take part of the new requests (`share` below `Whole`): the
+\* previous epoch serves the rest beside them, through the trial, and drains once the share is
+\* whole.
+Part(u) == u.form = "epoch" /\ u.share # Whole
+
+\* `trial_progress`: on an epoch update's trial, the previous epoch drains once the share is
+\* whole, is stopped once drained unless it stays parked, and a commit asked meanwhile is made
+\* once it drained and no target is being started again.
+ProgressTrial(w) ==
+    LET u == U(w)
+        w1 == IF ~u.draining /\ ~Part(u) THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
+        u1 == U(w1)
+        drained == u1.draining /\ u1.drained = DOMAIN u1.nodes
+        stops == drained /\ ~u1.prevStopped /\ u1.keeps # "parked"
+        w2 == IF stops THEN StopAll(SetU(w1, "prevStopped", TRUE), u1.nodes) ELSE w1
+    IN IF drained /\ u1.commitAsked /\ u1.trelaunchDue = {}
+       THEN Committed(SetU(w2, "commitAsked", FALSE))
+       ELSE w2
+
+\* `commit_trial`: the commit of an update on trial. An epoch update commits with every new
+\* request on its targets: a part share becomes whole and the previous epoch drains first, and a
+\* target being started again ends first; until then the commit is asked.
+\* Hazard `CommitPart`: the commit is made with the previous epoch serving a part of the new
+\* requests.
+CommitTrial(w) ==
+    LET u == U(w)
+    IN IF u.form # "epoch" THEN Committed(w)
+       ELSE IF Part(u) /\ "CommitPart" \in Hazards THEN Committed(w)
+       ELSE IF Part(u) THEN ProgressTrial(SetU(Route(SetU(w, "share", Whole), u.te, Whole), "commitAsked", TRUE))
+       ELSE ProgressTrial(SetU(w, "commitAsked", TRUE))
+
 ProgressSwitch(w) ==
     LET u == U(w)
-        w1 == IF u.form = "epoch" /\ ~u.draining /\ u.tserving = DOMAIN u.targets
+        w1 == IF u.form = "epoch" /\ ~u.draining /\ u.tserving = DOMAIN u.targets /\ ~Part(u)
               THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
         u1 == U(w1)
-        done == IF u.form = "epoch" THEN u1.draining /\ u1.drained = DOMAIN u1.nodes
+        \* With a part share the switch ends once every target serves, the previous epoch serving.
+        done == IF Part(u) THEN u1.tserving = DOMAIN u1.targets
+                ELSE IF u.form = "epoch" THEN u1.draining /\ u1.drained = DOMAIN u1.nodes
                 ELSE u1.acked = DOMAIN u1.nodes
     IN IF ~done THEN w1
        ELSE LET asked == u1.rollbackAsked
                 commit == ~asked /\ u1.commitAsked
-                \* The previous epoch is stopped for the trial unless it stays parked.
-                stops == u.form = "epoch" /\ ~asked /\ u.keeps # "parked"
+                \* The previous epoch is stopped for the trial unless it stays parked or serves.
+                stops == u.form = "epoch" /\ ~asked /\ u.keeps # "parked" /\ ~Part(u)
                 w2 == IF u.form # "epoch" THEN OnRecords(w1, PreviousRecords(w1), "switched")
                       ELSE SetRec(w1, u.te, "status", "trial")
                 w3 == Enter([w2 EXCEPT !.d.u.trialBegan = TRUE, !.d.u.prevStopped = @ \/ stops,
@@ -632,7 +674,7 @@ ProgressSwitch(w) ==
                                        !.d.u.commitAsked = IF asked THEN @ ELSE FALSE], "trial")
             IN IF asked THEN RollBack(w3, 0)
                ELSE LET w4 == IF stops THEN StopAll(w3, U(w3).nodes) ELSE w3
-                    IN IF commit THEN Committed(w4) ELSE w4
+                    IN IF commit THEN CommitTrial(w4) ELSE w4
 
 Progress(w) ==
     LET u == U(w)
@@ -640,6 +682,7 @@ Progress(w) ==
        ELSE IF u.phase = "preparing" /\ Prepared(u) THEN Switch(w)
        ELSE IF u.phase = "switching" /\ ~u.back THEN ProgressSwitch(w)
        ELSE IF u.phase = "switching" /\ u.back THEN ProgressRollback(w)
+       ELSE IF u.phase = "trial" /\ u.form = "epoch" THEN ProgressTrial(w)
        ELSE w
 
 (***************************************************************************)
@@ -685,7 +728,7 @@ TargetReport(w, j, r) ==
        ELSE IF u.phase = "preparing" THEN (IF IsFailure(r) \/ r.k = "prepare_failed" THEN Abandon(w) ELSE w)
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "serving"
             THEN IF w.d.recs[u.te].gen # 0 /\ w.d.recs[u.te].gen # r.g THEN RollBack(w, j)
-                 ELSE SetU(IF u.tserving = {} THEN Serve(w, u.te) ELSE w, "tserving", u.tserving \cup {j})
+                 ELSE SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j})
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "drained" THEN SetU(w, "tleft", u.tleft \cup {j})
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "shrunk"
             THEN GrowOn(w, {r.host}, Filter(u.nodes, LAMBDA n : DrainsAcross(u, n)))
@@ -696,7 +739,8 @@ TargetReport(w, j, r) ==
 
 PreviousReport(w, i, r) ==
     LET u == U(w)
-    IN IF u.phase = "switching" /\ r.k = "drained" /\ r.epoch = u.nodes[i].epoch
+    IN IF (u.phase = "switching" \/ (u.phase = "trial" /\ u.draining)) /\ r.k = "drained"
+          /\ r.epoch = u.nodes[i].epoch
        THEN LET w1 == SetU(w, "drained", u.drained \cup {i})
             IN IF u.back /\ i \notin u.relaunchDue THEN PromotePrevious(w1, i) ELSE w1
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "serving" THEN PreviousServes(w, i)
@@ -740,6 +784,16 @@ KeepWeights(w, i) ==
                        ELSE Ask(w2, [k |-> "keep", ticket |-> Ticket(w2), host |-> n.host, epoch |-> n.epoch,
                                      toHost |-> u.keeps = "host"])
 
+\* `relaunch_target`: a target engine lost on trial is started again at the target epoch in its
+\* place (a relaunch, whose end is an input); the loss is a notice the controllers read
+\* (`Output::TargetLost`, which the backend keeps, as every notice): whether the trial goes on is
+\* theirs to decide.
+RelaunchTarget(w, j, launch) ==
+    LET u == U(w)
+    IN IF j \in u.trelaunchDue THEN w
+       ELSE Ask(SetU(SetU(w, "trelaunchDue", u.trelaunchDue \cup {j}), "tlost", u.tlost \cup {j}),
+                [k |-> "relaunch", ticket |-> Ticket(w), launch |-> launch])
+
 \* `prove_exit`: the engine of `launch` was proven ended: its node reaped it.
 ProveExit(w, launch) ==
     LET u == U(w)
@@ -771,10 +825,12 @@ Exit(w, host, launch) ==
             \* Its node reaped it: the target is proven ended.
             THEN LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
                  IN IF u.phase = "preparing" THEN Abandon(w1)
-                    ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(w1, i)
+                    ELSE IF u.phase = "trial" THEN RelaunchTarget(w1, i, launch)
+                    ELSE IF u.phase = "switching" /\ ~u.back THEN RollBack(w1, i)
                     ELSE w1
        ELSE LET w1 == SetU(w, "prevExited", u.prevExited \cup {i})
-                w2 == IF u.phase = "switching" /\ ~u.back THEN SetU(w1, "drained", u.drained \cup {i})
+                \* A previous engine that exited serves no request: it counts as drained.
+                w2 == IF u.phase \in {"switching", "trial"} /\ ~u.back THEN SetU(w1, "drained", u.drained \cup {i})
                       ELSE IF u.phase = "switching" /\ u.back
                       THEN LET w3 == SetU(w1, "drained", u.drained \ {i})
                            \* The previous epoch's engine exited during the rollback: it starts
@@ -817,7 +873,7 @@ Undelivered(w, host, launch) ==
                  THEN IF i \notin u.acked THEN Stop(w, launch) ELSE w
                  ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(w, i)
                  ELSE w
-       ELSE IF u.phase = "switching" /\ ~u.back /\ i \notin u.drained
+       ELSE IF u.phase \in {"switching", "trial"} /\ ~u.back /\ i \notin u.drained
             THEN Stop(SetU(w, "drained", u.drained \cup {i}), launch)
        ELSE IF u.phase = "switching" /\ u.back /\ i \notin u.acked
             THEN Stop(SetU(w, "acked", u.acked \cup {i}), launch)
@@ -870,6 +926,7 @@ NewUpdate(input, d) ==
           !.digest = input.digest, !.se = input.se, !.phase = "preparing", !.nodes = input.nodes,
           !.tmods = input.tmods, !.source = input.source, !.te = input.te, !.launches = input.launches,
           !.keeps = input.keeps, !.recompute = input.recompute, !.complete = input.complete,
+          !.share = IF "share" \in DOMAIN input THEN input.share ELSE Whole,
           !.tlayouts = input.tlayouts,
           \* An epoch update retires with its first claim the epochs earlier updates dropped.
           !.retire = IF input.form = "epoch" THEN d.retire ELSE {},
@@ -898,7 +955,7 @@ RecoverySettle(w) ==
         w2 == Record(w1, u.te, [status |-> IF started THEN "serving" ELSE "released", mods |-> u.tmods,
                                 prev |-> "none", gen |-> 0])
     IN IF ~started THEN Settle(Enter(w2, "abandoned"))
-       ELSE LET st == Fold(u.rhosts, [w |-> Serve(w2, u.te), p |-> << >>], LAMBDA s, h :
+       ELSE LET st == Fold(u.rhosts, [w |-> Route(w2, u.te, Whole), p |-> << >>], LAMBDA s, h :
                              [w |-> Ask(s.w, [k |-> "publish", ticket |-> Ticket(s.w), host |-> h, epoch |-> u.te]),
                               p |-> Append(s.p, Pending(Ticket(s.w), 0, FALSE, 0))])
             IN IF st.p # << >>
@@ -1046,10 +1103,31 @@ Reply(w, ticket, effect, outcome) ==
 \* `handle_relaunched`: the previous epoch's engine a rollback asked to start again serves at the
 \* launch it started at, or did not start: its replica then serves nothing, and the rollback
 \* goes on without it.
+\* `target_relaunched`: the target `j` lost on trial serves again at the launch it started at, in
+\* its place; on the way back it is stopped with the other targets. One that did not start rolls
+\* the trial back.
+\* Hazard `RelaunchStale`: the target keeps the launch it was lost at.
+\* Hazard `RelaunchFailedServes`: a target that did not start leaves the trial going on.
+TargetRelaunched(w, j, previous, outcome) ==
+    LET u == U(w)
+        w1 == SetU(w, "trelaunchDue", u.trelaunchDue \ {j})
+    IN IF outcome.k = "started"
+       THEN LET launch == outcome.launch
+                targets == IF "RelaunchStale" \in Hazards THEN u.targets
+                           ELSE [k \in DOMAIN u.targets |->
+                                   [u.targets[k] EXCEPT !.launch = IF k = j THEN launch ELSE @,
+                                                        !.head = IF @ = previous THEN launch ELSE @]]
+                w2 == SetU(SetU(w1, "targets", targets), "tlost", u.tlost \ {j})
+            IN Settle(Progress(IF u.back THEN w2 ELSE SetU(w2, "tleft", u.tleft \ {j})))
+       ELSE IF u.back \/ "RelaunchFailedServes" \in Hazards THEN Settle(Progress(w1))
+       ELSE Settle(RollBack(w1, 0))
+
 Relaunched(w, previous, outcome) ==
     LET u == U(w)
         i == FirstIndex(u.nodes, LAMBDA n : n.launch = previous)
-    IN IF ~w.d.active \/ ~(u.phase = "switching" /\ u.back) \/ i = 0 THEN w
+        j == IF u.form = "epoch" THEN FirstIndex(u.targets, LAMBDA t : t.launch = previous) ELSE 0
+    IN IF w.d.active /\ j # 0 /\ j \in u.trelaunchDue THEN TargetRelaunched(w, j, previous, outcome)
+       ELSE IF ~w.d.active \/ ~(u.phase = "switching" /\ u.back) \/ i = 0 THEN w
        ELSE IF outcome.k = "started"
        THEN LET launch == outcome.launch
                 nodes == [k \in DOMAIN u.nodes |->
@@ -1113,7 +1191,7 @@ CommitUpdate(w) ==
     LET u == U(w)
     IN IF ~w.d.active \/ u.form = "recovery" THEN w
        ELSE IF u.phase = "preparing" \/ (u.phase = "switching" /\ ~u.back) THEN SetU(w, "commitAsked", TRUE)
-       ELSE IF u.phase = "trial" THEN Settle(Committed(w))
+       ELSE IF u.phase = "trial" THEN Settle(CommitTrial(w))
        ELSE w
 
 RollbackUpdate(w) ==
@@ -1123,6 +1201,22 @@ RollbackUpdate(w) ==
        ELSE IF u.phase = "switching" /\ ~u.back THEN SetU(w, "rollbackAsked", TRUE)
        ELSE IF u.phase = "trial" THEN Settle(RollBack(w, 0))
        ELSE w
+
+(***************************************************************************)
+(* `steer`: the step options of an epoch update in flight change while it *)
+(* has not ended or turned back (`Input::Steer`): what the previous epoch *)
+(* keeps (`keeps`), how migrated requests continue (`recompute`), and the *)
+(* share of new requests its targets take, which changes until the       *)
+(* previous epoch drains. A whole share drains it; any other update, and  *)
+(* a share once the drain began, are left as they are.                    *)
+(***************************************************************************)
+SteerUpdate(w, input) ==
+    LET u == U(w)
+    IN IF ~w.d.active \/ u.form # "epoch" \/ u.back \/ Ended(u.phase) THEN w
+       ELSE LET share == IF u.draining THEN u.share ELSE input.share
+                w1 == SetU(SetU(SetU(w, "keeps", input.keeps), "recompute", input.recompute), "share", share)
+                w2 == IF share # u.share /\ u.tserving # {} THEN Route(w1, u.te, share) ELSE w1
+            IN Settle(Progress(w2))
 
 (***************************************************************************)
 (* Revisions: `revs[n]` = [result], `cur` the revision `current` names (0  *)
@@ -1191,6 +1285,7 @@ Act(d, input) ==
          [] input.k = "apply" -> ApplyUpdate(w, input)
          [] input.k = "advance" -> AdvanceUpdater(w, input.events)
          [] input.k = "commit" -> CommitUpdate(w)
+         [] input.k = "steer" -> SteerUpdate(w, input)
          [] input.k = "rollback" -> RollbackUpdate(w)
          [] input.k = "threshold" ->
                IF w.d.active /\ U(w).phase = "trial" /\ w.d.trial THEN Settle(RollBack(w, 0)) ELSE w

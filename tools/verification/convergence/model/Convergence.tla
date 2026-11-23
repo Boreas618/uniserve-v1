@@ -57,6 +57,7 @@ CONSTANTS
     Restarts,       \* each replica a recovery may start again: the launch its engine starts at
     StopEngines,    \* the launches the leader may stop as serving its replica no more
     Retention,      \* the retention of closed epochs' weights the leader may ask for
+    Steers,         \* the step options the operator or a controller may set during an update
     MaxReplies,     \* the most ends of effects queued to the daemon at once
     Builds,         \* the builds a target may greet with
     Buckets,        \* the graph buckets of a world
@@ -188,7 +189,9 @@ Executor(m) ==
 DeliverOne(env, m) ==
     CASE m.k \in CommandKinds -> [env EXCEPT !.cmds[m.to] = Append(@, m)]
       [] m.k \in EffectKinds -> [env EXCEPT !.asks[Executor(m)] = Append(@, m)]
-      [] m.k = "serve" -> [env EXCEPT !.served = m.epoch]
+      \* Every replica that serves the routed epoch takes new requests there; with a part share
+      \* the previous epoch's engines serve on beside it until they drain.
+      [] m.k = "route" -> [env EXCEPT !.served = m.epoch]
       [] m.k = "retained" -> [env EXCEPT !.retained = @ \cup {m.kept}]
       [] OTHER -> env
 
@@ -233,6 +236,13 @@ Decide(kind) ==
     /\ kind = "begin_trial" => d.u.phase = "trial" /\ ~d.trial
     /\ DaemonActs([k |-> kind], exits)
     /\ UNCHANGED <<next, hellos, reports, replies, issued>> /\ OutsideDaemon
+
+\* The step options of the update in flight change, each set at most once.
+Steer(s) ==
+    /\ d.active /\ s \notin issued
+    /\ DaemonActs(s, exits)
+    /\ issued' = issued \cup {s}
+    /\ UNCHANGED <<next, hellos, reports, replies>> /\ OutsideDaemon
 
 \* The daemon wakes and takes events: hellos first, then reports, then exits, each in order.
 Wake ==
@@ -753,6 +763,7 @@ RoleSwitch(r, x) ==
 Next ==
     \/ Apply
     \/ \E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind)
+    \/ \E s \in Steers : Steer(s)
     \/ Wake
     \/ TakeEnd
     \/ RetainWeights

@@ -31,6 +31,7 @@ use crate::test_support::Engines;
 use crate::updates::Updater;
 use crate::updates::observe::Trial;
 use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
+use evoserve_core::updater::WHOLE;
 
 const SERVING: u64 = 1;
 const TARGET: u64 = 2;
@@ -64,9 +65,13 @@ struct Configuration {
     targets: Vec<Engine>,
     across: bool,
     keeps: PreviousEpoch,
+    /// The thousandths of new requests the targets take at first; below `WHOLE` the operator
+    /// may set it whole (`Input::Steer`).
+    share: u32,
     /// What the nodes refuse.
     refusals: Refusals,
-    /// The launch generation the owner of a previous-epoch engine starts it again at.
+    /// The launch generation the owner of a previous-epoch engine, or the leader of a target
+    /// lost on trial, starts it again at.
     relaunch: Option<(u64, u64)>,
     /// How many inputs a sequence holds at most.
     depth: usize,
@@ -113,6 +118,9 @@ enum Input {
     Rollback,
     BeginTrial,
     Threshold,
+    /// The operator sets the step options in flight: the share of new requests the targets
+    /// take becomes whole.
+    Steer,
     Relaunched(u64, u64),
     RoomMade(u64, bool),
     /// The leader reports how the engine of the launch took the program asked of it.
@@ -147,6 +155,7 @@ fn configurations() -> Vec<Configuration> {
         targets: vec![engine(HOST, 9, 0, TARGET)],
         across: false,
         keeps,
+        share: WHOLE,
         refusals: Refusals::default(),
         relaunch: None,
         depth: 9,
@@ -163,6 +172,7 @@ fn configurations() -> Vec<Configuration> {
             targets: Vec::new(),
             across: false,
             keeps: PreviousEpoch::Parked,
+            share: WHOLE,
             refusals: Refusals::default(),
             relaunch: None,
             depth: 9,
@@ -189,6 +199,13 @@ fn configurations() -> Vec<Configuration> {
         Configuration {
             bystanders: vec![engine(HOST, 5, 1, SERVING)],
             ..epoch("epoch-replicas", PreviousEpoch::Weights)
+        },
+        // The target takes half of the new requests until the operator sets the share whole or
+        // a commit does; lost on trial, the leader starts it again at launch 22.
+        Configuration {
+            share: WHOLE / 2,
+            relaunch: Some((9, 22)),
+            ..epoch("epoch-share", PreviousEpoch::Weights)
         },
         Configuration {
             toggles_claims: true,
@@ -388,6 +405,7 @@ impl Deployment {
                     recompute: false,
                     drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
                     complete: false,
+                    share: configuration.share,
                     target_layouts,
                     bystanders: configuration.bystanders.iter().map(node).collect(),
                 };
@@ -485,8 +503,17 @@ impl Deployment {
                     .updater
                     .controller_rollback(1, "trial", "failure_rate breached".to_owned());
             }
+            Input::Steer => {
+                self.updater.steer(
+                    configuration.keeps,
+                    false,
+                    Duration::from_secs_f64(UpdateConfig::default().drain_s),
+                    WHOLE,
+                );
+            }
             Input::Relaunched(previous, launch) => {
-                // The owner of the previous epoch starts again the engine the update asks it to.
+                // The owner of the previous epoch, or the leader of a lost target, starts again
+                // the engine the update asks it to.
                 let asked = self.updater.relaunches();
                 for relaunch in asked {
                     if relaunch.launch() == *previous {
@@ -718,6 +745,9 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
     ]);
     if let Some((previous, launch)) = configuration.relaunch {
         inputs.push(Input::Relaunched(previous, launch));
+    }
+    if configuration.share != WHOLE {
+        inputs.push(Input::Steer);
     }
     if configuration.toggles_claims {
         inputs.push(Input::RefuseClaims(true));
@@ -982,6 +1012,11 @@ fn epoch_hosts() {
 #[test]
 fn epoch_replicas() {
     enumerate_named("epoch-replicas");
+}
+
+#[test]
+fn epoch_share() {
+    enumerate_named("epoch-share");
 }
 
 #[test]

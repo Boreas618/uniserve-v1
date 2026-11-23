@@ -203,6 +203,7 @@ impl Deployment {
             recompute: false,
             drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
             complete: false,
+            share: evoserve_core::updater::WHOLE,
             target_layouts: vec![self.layout()],
             bystanders: Vec::new(),
         }
@@ -1180,11 +1181,13 @@ fn a_relaunch_that_ends_the_rollback_grows_the_engine_it_started() {
     let mut deployment = Deployment::new(Refusals::default());
     let update = deployment.epoch(1, PreviousEpoch::Weights, LONG);
     deployment.apply(update);
-    // The trial stopped the previous epoch's engine; then the target is lost.
+    // The trial stopped the previous epoch's engine; then the target is lost and does not start
+    // again in its place.
     deployment.engines.exit(HOST, PREVIOUS, "exit status: 0");
     deployment.run();
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
+    deployment.relaunch(SPAWNED, Err("no device is free"));
     assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
 
     deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));

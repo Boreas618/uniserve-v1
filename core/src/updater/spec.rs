@@ -349,11 +349,15 @@ pub open spec fn spec_updater_room_made(pre: SpecUpdater, post: SpecUpdater) -> 
     }
 }
 
-/// Concrete updater transition for `Input::Relaunched`: no-op outside rollback
-/// (`Switching(back=true)`); during rollback, stays in rollback or settles strictly `RolledBack`.
+/// Concrete updater transition for the end of a relaunch (`Updater.tla` `Relaunched`): during
+/// rollback (`Switching(back=true)`) it stays in rollback or settles strictly `RolledBack`; on
+/// trial, where a lost target is started again, it moves on as an engine's event does (the
+/// trial goes on, commits, or goes back when the target did not start); otherwise it changes
+/// nothing.
 pub open spec fn spec_updater_relaunched(pre: SpecUpdater, post: SpecUpdater) -> bool {
     &&& spec_updater_inv(post)
     &&& match pre.active {
+        Some(u) if u.stage == Stage::Trial && !u.back => spec_updater_same_or_settled(pre, post),
         Some(u) if u.stage == Stage::Switching && u.back => {
             ||| {
                 &&& post.active.is_some()
@@ -699,12 +703,15 @@ pub open spec fn spec_updater_commit(pre: SpecUpdater, post: SpecUpdater) -> boo
                 &&& post.retire == pre.retire
                 &&& post.ended == pre.ended
             }
+            // An epoch update whose previous epoch has not drained, or whose lost target is being
+            // started again, stays on trial with the commit asked.
             Stage::Trial => {
                 ||| {
                     &&& post.active.is_some()
                     &&& post.active.unwrap().number == u.number
                     &&& post.active.unwrap().is_epoch == u.is_epoch
-                    &&& post.active.unwrap().stage == Stage::Committed
+                    &&& (post.active.unwrap().stage == Stage::Committed
+                        || (u.is_epoch && post.active.unwrap().stage == Stage::Trial))
                     &&& !post.active.unwrap().back
                     &&& post.ended == pre.ended
                 }
@@ -718,6 +725,12 @@ pub open spec fn spec_updater_commit(pre: SpecUpdater, post: SpecUpdater) -> boo
             _ => post == pre,
         }
     }
+}
+
+/// Abstract updater transition for `Steer`: the step options of an epoch update in flight change,
+/// and the update moves on as an engine's event moves it.
+pub open spec fn spec_updater_steer(pre: SpecUpdater, post: SpecUpdater) -> bool {
+    spec_updater_same_or_settled(pre, post)
 }
 
 /// Abstract updater transition for `Abandon`.
@@ -1518,6 +1531,13 @@ pub open spec fn spec_begin_trial(pre: SpecState, post: SpecState) -> bool {
     &&& post.commit_decided == pre.commit_decided
 }
 
+/// 5b. Change the step options of the update in flight (`Updater.tla` `SteerUpdate`).
+pub open spec fn spec_steer(pre: SpecState, post: SpecState) -> bool {
+    &&& spec_updater_steer(pre.daemon, post.daemon)
+    &&& spec_env_unchanged(pre, post)
+    &&& post.commit_decided == (pre.commit_decided || spec_daemon_has_committed(post.daemon))
+}
+
 /// 6. Commit an active update (`Updater.tla` `CommitUpdate` / `Committed` / `Settle`).
 pub open spec fn spec_commit(pre: SpecState, post: SpecState) -> bool {
     &&& spec_updater_commit(pre.daemon, post.daemon)
@@ -2100,6 +2120,7 @@ pub open spec fn spec_next(pre: SpecState, post: SpecState) -> bool {
     ||| spec_prepare(pre, post)
     ||| spec_switch(pre, post)
     ||| spec_begin_trial(pre, post)
+    ||| spec_steer(pre, post)
     ||| spec_commit(pre, post)
     ||| spec_rollback(pre, post)
     ||| spec_abandon(pre, post)
@@ -2335,6 +2356,7 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
             || spec_prepare(pre, post)
             || spec_switch(pre, post)
             || spec_begin_trial(pre, post)
+            || spec_steer(pre, post)
             || spec_commit(pre, post)
             || spec_rollback(pre, post)
             || spec_abandon(pre, post)
@@ -3024,6 +3046,7 @@ pub proof fn lemma_spec_next_preserves_inv(pre: SpecState, post: SpecState)
         || spec_prepare(pre, post)
         || spec_switch(pre, post)
         || spec_begin_trial(pre, post)
+        || spec_steer(pre, post)
         || spec_commit(pre, post)
         || spec_rollback(pre, post)
         || spec_abandon(pre, post)

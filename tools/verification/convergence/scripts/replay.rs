@@ -21,7 +21,7 @@ use evoserve_core::updater::{
     EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, Input, KeepPrevious,
     KeepWeights, Node, Output, Program, ProgramModel, Publish, Relaunch, Restart,
     RetentionModel, Room, Scope, Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec,
-    Updater,
+    Updater, WHOLE,
 };
 
 // -------------------------------------------------------------------------------------------
@@ -275,6 +275,9 @@ fn active(m: &ActiveModel) -> J {
             ("keeps", s(ep.keeps.name())),
             ("recompute", J::Bool(ep.recompute)),
             ("complete", J::Bool(ep.complete)),
+            ("share", J::Int(u64::from(ep.share))),
+            ("tlost", indices(ep.lost.iter().copied())),
+            ("trelaunchDue", indices(ep.relaunching.iter().copied())),
             ("tlayouts", str_set(&ep.target_layouts)),
             ("retire", int_set(&ep.retire)),
             ("bystanders", nodes(&ep.bystanders)),
@@ -299,6 +302,9 @@ fn active(m: &ActiveModel) -> J {
             ("keeps", s("parked")),
             ("recompute", J::Bool(false)),
             ("complete", J::Bool(false)),
+            ("share", J::Int(u64::from(WHOLE))),
+            ("tlost", J::Arr(Vec::new())),
+            ("trelaunchDue", J::Arr(Vec::new())),
             ("tlayouts", J::Arr(Vec::new())),
             ("retire", J::Arr(Vec::new())),
             ("bystanders", J::Arr(Vec::new())),
@@ -557,7 +563,11 @@ impl Backend {
                     out.push(J::Obj(vec![("k", s("stop")), ("ticket", J::Int(st.ticket())), ("launch", J::Int(st.launch()))]));
                     self.held.insert(st.ticket(), Held::Stop(st));
                 }
-                Output::Serve { epoch } => out.push(J::Obj(vec![("k", s("serve")), ("epoch", J::Int(epoch))])),
+                Output::Route { epoch, share } => out.push(J::Obj(vec![
+                    ("k", s("route")),
+                    ("epoch", J::Int(epoch)),
+                    ("share", J::Int(u64::from(share))),
+                ])),
                 Output::Claim(c) => {
                     out.push(J::Obj(vec![
                         ("k", s("claim")),
@@ -756,6 +766,8 @@ fn apply_spec(v: &JVal) -> UpdateSpec {
             recompute: v.get("recompute").as_bool(),
             drain_ms: 1000,
             complete: v.get("complete").as_bool(),
+            // A plan that states no share gives the targets every new request.
+            share: v.try_get("share").map_or(WHOLE, |share| share.as_u64() as u32),
             target_layouts: v.get("tlayouts").as_arr().iter().map(|x| x.as_str().to_owned()).collect(),
             bystanders: v.get("bystanders").as_arr().iter().map(parse_node).collect(),
         })),
@@ -857,6 +869,13 @@ fn input_of(v: &JVal, backend: &mut Backend, number: u64, now: u64, ctx: &str) -
             now_ns: now,
         },
         "begin_trial" => Input::BeginTrial,
+        "steer" => Input::Steer {
+            keeps: parse_keeps(v.get("keeps").as_str()),
+            recompute: v.get("recompute").as_bool(),
+            drain_ms: 1000,
+            share: v.get("share").as_u64() as u32,
+            now_ns: now,
+        },
         "done" => backend.end(v, now, ctx),
         "stop_engine" => Input::StopEngine {
             group: "engine".to_owned(),
