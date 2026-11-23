@@ -15,9 +15,9 @@
 //! module is built from is identified by a digest ([`Source::digest`]): the files of every path
 //! package the root package depends on, transitively, and the `Cargo.lock` that pins every
 //! other dependency, read by `compile::package::source`, as the built-in packages the deployment
-//! is served with are (`compile::package::builtins`). A package that depends on the interface crate `evoserve` has a module: the
-//! engines build it from the package's directory and serve what its `main` registers
-//! (`proto::config::Package`).
+//! is served with are (`compile::package::builtins`). A package that depends on the interface
+//! crate `evoserve` has a module: the engines build it from the package's directory and serve
+//! what its `main` registers (`proto::config::Package`).
 
 pub mod copy;
 pub mod revision;
@@ -141,16 +141,31 @@ impl Package {
         address: &str,
     ) -> anyhow::Result<(Self, BTreeMap<PathBuf, Content>)> {
         let (address, directory, commit) = checkout(cache, address)?;
-        // Resolving writes the lockfile of a package that has none, which the files then hold.
+        // The built-in packages and the commit of the repository the directory lies in (a run of
+        // git) are read on threads of their own while the package is: none reads what another
+        // writes.
+        let (read, files, commit, builtins) = std::thread::scope(|scope| {
+            let builtins =
+                scope.spawn(|| service::logging::timed("builtins", compile::package::builtins));
+            let commit = match commit {
+                Some(commit) => scope.spawn(move || Some(commit)),
+                None => scope.spawn(|| head_commit(&directory)),
+            };
+            // Resolving writes the lockfile of a package that has none, which the files then
+            // hold.
+            let read = service::logging::timed("source", || compile::package::source(&directory))
+                .with_context(|| format!("resolving the package in {}", directory.display()));
+            let files = read.as_ref().ok().map(|_| {
+                service::logging::timed("files", || compile::package::package_files(&directory))
+            });
+            (read, files, joined(commit), joined(builtins))
+        });
         let Read {
             digest,
             files: source_files,
             kernels,
-        } = service::logging::timed("source", || compile::package::source(&directory))
-            .with_context(|| format!("resolving the package in {}", directory.display()))?;
-        let files =
-            service::logging::timed("files", || compile::package::package_files(&directory))?;
-        let commit = commit.or_else(|| head_commit(&directory));
+        } = read?;
+        let files = files.context("the package's files were not read")??;
         let source = Source {
             address,
             directory,
@@ -161,10 +176,7 @@ impl Package {
         let mut package = Self::from_files(files, source)?;
         // A package read from its directory is served with the built-in packages of this
         // executable's source tree as they are now; a revision restores the ones it recorded.
-        package.config.builtins = Some(service::logging::timed(
-            "builtins",
-            compile::package::builtins,
-        )?);
+        package.config.builtins = Some(builtins?);
         Ok((package, source_files))
     }
 
@@ -456,6 +468,13 @@ fn git(directory: &Path, arguments: &[&str]) -> anyhow::Result<String> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// What the scoped thread `handle` returned, its panic resumed on this thread.
+fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// The commit checked out in the repository `directory` lies in, when it lies in one.

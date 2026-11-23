@@ -79,13 +79,10 @@ pub fn package_files(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> 
 /// valid glob.
 pub(super) fn package_paths(root: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
     let manifest = root.join(MANIFEST);
-    let text = std::fs::read_to_string(&manifest)
-        .with_context(|| format!("reading {}", manifest.display()))?;
-    let table: toml::Table =
-        toml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
-    let package = table.get("package").and_then(toml::Value::as_table);
-    let include = patterns(root, package, "include")?;
-    let exclude = patterns(root, package, "exclude")?;
+    let (_, facts) = super::manifest_at(&manifest)?
+        .with_context(|| format!("reading {}: no such file", manifest.display()))?;
+    let include = patterns(root, facts.include.as_deref(), "include")?;
+    let exclude = patterns(root, facts.exclude.as_deref(), "exclude")?;
 
     // The repository's ignore files above the package, shallowest first: a package that states
     // `include` reads none, as cargo reads none for it.
@@ -106,28 +103,19 @@ pub(super) fn package_paths(root: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
     Ok(files)
 }
 
-/// The patterns the package's manifest states in `field` (`include` or `exclude`), as gitignore
-/// patterns relative to the package's directory, which is how cargo reads them; `None` when it
-/// states none.
+/// The patterns `stated` of the package's manifest's `field` (`include` or `exclude`), as
+/// gitignore patterns relative to the package's directory, which is how cargo reads them; `None`
+/// when it states none.
 fn patterns(
     root: &Path,
-    package: Option<&toml::Table>,
+    stated: Option<&[String]>,
     field: &str,
 ) -> anyhow::Result<Option<Gitignore>> {
-    let Some(stated) = package.and_then(|package| package.get(field)) else {
+    let Some(stated) = stated else {
         return Ok(None);
     };
-    let stated = stated
-        .as_array()
-        .with_context(|| format!("`package.{field}` is no array of patterns"))?;
-    if stated.is_empty() {
-        return Ok(None);
-    }
     let mut builder = GitignoreBuilder::new(root);
     for pattern in stated {
-        let pattern = pattern
-            .as_str()
-            .with_context(|| format!("a pattern of `package.{field}` is no string"))?;
         builder
             .add_line(None, pattern)
             .with_context(|| format!("`package.{field}` states `{pattern}`"))?;
