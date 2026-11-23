@@ -370,12 +370,19 @@ impl From<Built> for proto::request::wire::BuiltModule {
     }
 }
 
-/// The module of `package`: the one `built` hands over, installed ([`install_wasm`]), or the one
-/// this process builds or holds ([`module`]) when none is handed over.
+/// The module of `package`: the one `built` hands over, or the one this process builds or holds
+/// ([`module`]) when none is handed over.
+///
+/// A module handed over with its bytes (an engine interface before `proto::MODULES_BY_DIGEST`)
+/// is installed from them ([`install_wasm`]). One handed over by its digest alone is the module
+/// another engine built of `package`: it is loaded from this host's sealed module cache, or built
+/// from this node's copy of the source, which the digest names; a node that holds neither refuses
+/// it rather than build whatever `package`'s directory holds on this host.
 ///
 /// # Errors
 ///
-/// A crate that does not build, or a module that does not compile.
+/// A crate that does not build, a module that does not compile, or a module handed over by a
+/// digest this node holds neither the module nor the source of.
 pub(crate) fn installed(
     package: &proto::config::Package,
     built: Option<&Built>,
@@ -384,8 +391,38 @@ pub(crate) fn installed(
         Some(built) if !built.wasm.is_empty() => {
             install_wasm(package, &built.wasm, built.slice.as_deref())
         }
+        Some(_) if !held(package)? => Err(refused(format!(
+            "this node holds neither the module of the source of digest {} nor that source's copy",
+            package.digest
+        ))),
         _ => module(package),
     }
+}
+
+/// Whether this process or host holds `package`'s module, or this node the copy of the source it
+/// is built from: what a module handed over by its digest is loaded or built from.
+///
+/// # Errors
+///
+/// The cache directory is not stated, or the copy's tree cannot be read.
+fn held(package: &proto::config::Package) -> nn::Result<bool> {
+    if lock(MODULES.get_or_init(Mutex::default)).contains_key(&kept(package)) {
+        return Ok(true);
+    }
+    let cache = service::cache_directory()
+        .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?
+        .join("packages");
+    if cached_wasm_path(&cache, &package.digest).is_some_and(|path| path.is_file()) {
+        return Ok(true);
+    }
+    let manifest = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
+    let tree = compile::package::copy::tree(&package.digest).map_err(|unread| {
+        refused(format!(
+            "this node's copy of the source of digest {} does not read: {unread:#}",
+            package.digest
+        ))
+    })?;
+    Ok(tree.is_some_and(|tree| tree.contains_key(&manifest)))
 }
 
 /// The key of `package`'s build lock, staging root and Cargo target directory: a 64-bit FNV-1a
@@ -831,6 +868,76 @@ mod tests {
             record.push(".seal");
             let _ = fs::remove_file(record);
         }
+    }
+
+    /// A module handed over by its digest alone is the one this host's module cache holds sealed
+    /// under that digest, with the device slice its build recorded there.
+    #[test]
+    fn a_module_handed_by_its_digest_loads_from_the_hosts_sealed_cache() {
+        use sha2::Digest as _;
+
+        // A digest no other package of the user's cache is of.
+        let digest: String = sha2::Sha256::digest(format!(
+            "handed-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+        let package = proto::config::Package {
+            directory: "/nonexistent/deployment".to_owned(),
+            digest,
+            kernels: proto::config::Kernels::new(),
+        };
+        let named = cached_wasm_path(
+            &service::cache_directory().unwrap().join("packages"),
+            &package.digest,
+        )
+        .unwrap();
+        fs::create_dir_all(named.parent().unwrap()).unwrap();
+
+        // The module the building engine kept under the digest.
+        let bytes = wat::parse_str(format!(
+            r#"(module (@custom "evoserve_abi" "{}") (func (export "built")))"#,
+            evoserve::abi::IDENTITY
+        ))
+        .unwrap();
+        let built = Module::new(&bytes).unwrap().with_slice("built-slice");
+        keep(&named, &built);
+
+        let handed = Built {
+            wasm: Vec::new(),
+            slice: Some("built-slice".to_owned()),
+        };
+        let loaded = installed(&package, Some(&handed)).expect("the host's cache holds it");
+        assert!(loaded.same_bytes(&built));
+        assert_eq!(loaded.slice(), Some("built-slice"));
+
+        for path in [named.clone(), slice_path(&named)] {
+            let _ = fs::remove_file(&path);
+            let mut record = path.into_os_string();
+            record.push(".seal");
+            let _ = fs::remove_file(record);
+        }
+    }
+
+    /// A module handed over by its digest alone, which this node holds neither in its module
+    /// cache nor as a copy of its source, is refused: the engine never builds whatever the
+    /// package's directory holds on this host in its stead.
+    #[test]
+    fn a_module_handed_by_a_digest_this_node_lacks_is_refused() {
+        let package = proto::config::Package {
+            directory: "/nonexistent/deployment".to_owned(),
+            digest: "f".repeat(64),
+            kernels: proto::config::Kernels::new(),
+        };
+        let handed = Built {
+            wasm: Vec::new(),
+            slice: Some("slice".to_owned()),
+        };
+        let refused = installed(&package, Some(&handed)).expect_err("nothing holds the module");
+        assert!(refused.to_string().contains("holds neither"), "{refused}");
     }
 
     /// Staging a copy writes only the files whose bytes changed: an unchanged dependency keeps

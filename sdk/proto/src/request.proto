@@ -512,7 +512,10 @@ message ApplyProgram {
 }
 
 // A module a replica built: its `.wasm` bytes and the digest of its device slice
-// (`registry::Module::slice`), absent when its build recorded none.
+// (`registry::Module::slice`), absent when its build recorded none. From version 23 of the engine
+// interface (`proto::MODULES_BY_DIGEST`) `wasm` is empty: the module is named by the digest of
+// its package's source, which its message states, and every process of a host loads it from the
+// host's sealed module cache.
 message BuiltModule {
   bytes wasm = 1;
   optional string slice = 2;
