@@ -370,6 +370,7 @@ pub type Ticket = u64;
 /// is [`CopySource::copied`] or [`CopySource::failed`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct CopySource {
     pub(super) ticket: Ticket,
     pub(super) host: String,
@@ -380,6 +381,7 @@ pub struct CopySource {
 /// (whether the node started it is unknown).
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Spawn {
     pub(super) ticket: Ticket,
     pub(super) index: usize,
@@ -393,6 +395,7 @@ pub struct Spawn {
 /// command that does not reach the engine is reported by [`Command::undelivered`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Command {
     pub(super) host: String,
     pub(super) launch: u64,
@@ -404,6 +407,7 @@ pub struct Command {
 /// whose end was not proven, whatever the reason, leaves the process's storage held.
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Stop {
     pub(super) ticket: Ticket,
     pub(super) group: String,
@@ -416,6 +420,7 @@ pub struct Stop {
 /// [`Updater`] constructs one; its result is [`Claim::claimed`] or [`Claim::refused`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Claim {
     pub(super) ticket: Ticket,
     pub(super) host: String,
@@ -429,6 +434,7 @@ pub struct Claim {
 /// [`Publish::published`] or [`Publish::failed`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Publish {
     pub(super) ticket: Ticket,
     pub(super) host: String,
@@ -441,6 +447,7 @@ pub struct Publish {
 /// [`KeepWeights::failed`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct KeepWeights {
     pub(super) ticket: Ticket,
     pub(super) host: String,
@@ -453,6 +460,7 @@ pub struct KeepWeights {
 /// [`Relaunch::started`] with the launch the engine started at, or [`Relaunch::failed`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Relaunch {
     pub(super) ticket: Ticket,
     pub(super) host: String,
@@ -466,6 +474,7 @@ pub struct Relaunch {
 /// is [`Revoke::revoked`], or [`Revoke::failed`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Revoke {
     pub(super) ticket: Ticket,
     pub(super) launch: u64,
@@ -477,6 +486,7 @@ pub struct Revoke {
 /// is [`Restart::started`] with the launch the engine started at, or [`Restart::failed`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Restart {
     pub(super) ticket: Ticket,
     pub(super) replica: u64,
@@ -491,6 +501,7 @@ pub struct Restart {
 /// [`Program::declined`] or [`Program::failed`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Program {
     pub(super) ticket: Ticket,
     pub(super) host: String,
@@ -505,6 +516,7 @@ pub struct Program {
 /// [`Room::refused`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Room {
     pub(super) ticket: Ticket,
     pub(super) update: u64,
@@ -2893,12 +2905,19 @@ impl Relaunch {
         self.head
     }
 
-    /// The engine started again at launch `launch`.
+    /// The engine started again at launch `launch`. Every start is a new process of a new launch
+    /// generation, so a start stated at the launch this relaunch replaces is no start: it ends
+    /// the relaunch as failed, and the replica serves nothing.
     pub fn started(self, launch: u64, now_ns: u64) -> Input {
         let effect = Effect::Relaunch {
             launch: self.launch,
         };
-        Done::of(self.ticket, effect, Outcome::Started(launch), now_ns)
+        let outcome = if launch == self.launch {
+            Outcome::Failed(fmt_restated_launch(launch))
+        } else {
+            Outcome::Started(launch)
+        };
+        Done::of(self.ticket, effect, outcome, now_ns)
     }
 
     /// The engine did not start again, for `reason`: its replica serves nothing.
@@ -3064,6 +3083,11 @@ impl Room {
 }
 
 // =============================================================================
+/// Why a relaunch stated started at the launch it replaces is no start.
+fn fmt_restated_launch(launch: u64) -> String {
+    format!("the start was stated at launch generation {launch}, the one it replaces: no engine started")
+}
+
 // Public projection helpers & daemon adapter types (outside `verus!`)
 // =============================================================================
 
