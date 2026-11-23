@@ -19,6 +19,7 @@
 //! | [`latent`] | The host latent region: the size of its units and of the rank's part, and the copy manifest of a trajectory saved under another parallel configuration |
 //! | [`graph_pool`] | [`GraphPool`](graph_pool::GraphPool): the runners' regions and the scratch pool of one device, mapped at fixed addresses and reserved in the GPU's quota |
 //! | [`weights`] | [`WeightStore`](weights::WeightStore): the retained weights of one device, which `nn::WeightLoader` publishes to and maps from |
+//! | [`offload`] | [`HostLayers`](offload::HostLayers): the layer stack a rank's blocks keep in host storage (`weights = "host"`), its weights' host copies and the device slots its layers stream through |
 //! | [`reload`] | A second load of a serving model: its order compared with the one that serves, and the load that publishes what changed for an update in place |
 //! | [`room`] | [`RoomAsk`](room::RoomAsk): a starting rank's ask for room in its GPU's quota, which the epoch serving beside it gives back, and the figures it asks with |
 //! | [`tables`] | [`BlockTables`](tables::BlockTables): the device block table of one rank of a worker group as its worker keeps it on the host, fed by the buffer pool's completions |
@@ -57,6 +58,7 @@ pub(crate) use self::host_pages::encoders;
 pub mod exclusive;
 pub mod graph_pool;
 pub(crate) mod host_pages;
+pub(crate) mod offload;
 pub mod pool;
 pub mod reload;
 pub(crate) mod room;

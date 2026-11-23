@@ -1,0 +1,883 @@
+//! A rank's offloaded layer stack: the weights a block placed with `weights = "host"` keeps in
+//! host storage, and the device slots its layers stream through ([`ops::offload`]).
+//!
+//! ## The plan
+//!
+//! A rank whose blocks keep their weights in host storage decides, from the meta load of its
+//! model (`MetaWeights`, which states every weight the load reads, in its order, before any byte
+//! is read), which weights go there ([`Plan::of`]): the matrices of the repeated layer stack of
+//! the tensors the blocks read. The stack is the checkpoint path whose numbered children, at least
+//! [`ops::offload::SLOTS`] of them, hold the most bytes of those matrices (`model.layers` of a
+//! text model, `transformer.transformer_blocks` of a diffusion network), as the tree of a
+//! checkpoint's names is the tree of its modules. A matrix is a weight of two axes that the model
+//! does not write after its load; vectors (norms, biases) and every weight outside the stack stay
+//! in device storage, as do expert stacks, which are no matrices. Within each layer the matrices
+//! lie back to back in the load's order, 256-byte aligned as a device allocation is, and every
+//! layer takes one range of the same extent: the largest layer's bytes, rounded up to the device's
+//! allocation granularity, so layers of other shapes (a hybrid model's) stream alike.
+//!
+//! ## The storage
+//!
+//! The weights are host storage of the host's Storage Server, filed under each weight's key
+//! before a GPU is named (`storage::key::weight`): one copy on the host, which every rank,
+//! epoch, standby and relaunch of the host that loads the same weights maps read-only, admitted
+//! under the host's storage rule (`storage_config.host_reserve_gib`). A rank that finds a weight
+//! retained there reads no byte of it; it writes the others into host storage the server creates
+//! for it and puts them when its load ends ([`HostLayers::finish`]), each at its offset. A rank
+//! that loses the race to put a weight maps the one the server kept.
+//!
+//! ## The slots
+//!
+//! The rank reserves one device address range per layer, back to back, and maps the range of
+//! layer `i` to slot `i mod SLOTS`, a device allocation of the extent's bytes the rank creates; the
+//! slots are the only device storage the stack takes. Each weight's tensor lies at its offset in
+//! its layer's range, so the address a kernel reads names the layer it needs, and the launches
+//! that read the stack copy each layer into its slot ahead of its use ([`ops::offload`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use nn::{Shape, Tensor, WeightKey};
+use platform::DeviceId;
+use storage::protocol::Sharing;
+use storage::{Key, Location, Mode, TensorRecord};
+
+use crate::error::{Error, Result};
+use crate::memory::allocation::Storage;
+use crate::memory::client::{StorageClient, byte_tensor};
+use crate::memory::weights::storage_key;
+use service::lock;
+
+/// The alignment of each weight in a layer's range: a device allocation's
+/// ([`ops::allocator::ALIGNMENT`]), so a kernel reads an offloaded weight as any other.
+const ALIGNMENT: u64 = ops::allocator::ALIGNMENT;
+
+/// The alignment of each layer's bytes in host storage: a page, so a layer's copy starts on one.
+const HOST_ALIGNMENT: u64 = 4096;
+
+/// Which checkpoint tensors the blocks a rank keeps in host storage read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Every tensor: the block is the whole model, or reads a flat checkpoint's own shards.
+    Whole,
+    /// The tensors of these components, a pipeline's directories, which name a tensor's first
+    /// path segment (`transformer.transformer_blocks.0.attn1.to_q.weight`).
+    Components(BTreeSet<String>),
+}
+
+impl Scope {
+    /// Whether the blocks read the checkpoint tensor `name`.
+    fn holds(&self, name: &str) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Components(components) => name
+                .split('.')
+                .next()
+                .is_some_and(|first| components.contains(first)),
+        }
+    }
+}
+
+/// Where an offloaded weight lies: its layer, in the stack's order, and its bytes in the layer's
+/// range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    layer: usize,
+    offset: u64,
+    length: u64,
+}
+
+/// The offloaded stack of one rank's load: which weights it holds and where each lies.
+#[derive(Clone, Debug)]
+pub(crate) struct Plan {
+    /// The checkpoint path whose numbered children are the layers (`model.layers`).
+    stack: String,
+    /// The layers' numbers in the checkpoint, in the stack's order.
+    layers: Vec<usize>,
+    /// The bytes of each layer's range and of each slot: a multiple of the allocation
+    /// granularity.
+    extent: u64,
+    /// Each weight's place.
+    places: HashMap<WeightKey, Place>,
+    /// The weights in the load's order, each once.
+    order: Vec<WeightKey>,
+}
+
+/// The stack path and layer number of the checkpoint tensor `name`: its path up to its first
+/// numbered segment, and that number (`model.layers.3.mlp.up_proj.weight` is layer 3 of
+/// `model.layers`). `None` for a name with no numbered segment.
+fn layer_of(name: &str) -> Option<(String, usize)> {
+    let segments: Vec<&str> = name.split('.').collect();
+    let at = segments.iter().position(|segment| {
+        !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
+    })?;
+    if at == 0 {
+        return None;
+    }
+    let number = segments[at].parse().ok()?;
+    Some((segments[..at].join("."), number))
+}
+
+impl Plan {
+    /// The stack of the weights a load of `loads`, `(key, writable, length)` in its order as a
+    /// meta load states them, reads within `scope`: the matrices of the stack path that holds
+    /// the most of their bytes among those with at least [`ops::offload::SLOTS`] numbered layers,
+    /// each layer's packed back to back, and every layer's range `granularity`-aligned.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when no stack of enough layers holds a matrix of the scope.
+    pub(crate) fn of(
+        loads: &[(WeightKey, bool, u64)],
+        scope: &Scope,
+        granularity: u64,
+    ) -> Result<Self> {
+        // Each candidate's stack and layer: a matrix the model only reads, every tensor of which
+        // lies in the scope and in one layer of one stack.
+        let mut candidates: Vec<(&WeightKey, String, usize, u64)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (key, writable, length) in loads {
+            if *writable || *length == 0 || key.shape.dims().len() != 2 {
+                continue;
+            }
+            if !key.tensors.iter().all(|name| scope.holds(name)) {
+                continue;
+            }
+            let mut layers = key.tensors.iter().map(|name| layer_of(name));
+            let Some(Some(first)) = layers.next() else {
+                continue;
+            };
+            if !layers.all(|layer| layer.as_ref() == Some(&first)) {
+                continue;
+            }
+            if seen.insert(key) {
+                candidates.push((key, first.0, first.1, *length));
+            }
+        }
+
+        // The stack: the path of at least as many numbered layers as slots whose matrices hold
+        // the most bytes, the first such path by name on a tie.
+        let mut stacks: BTreeMap<&str, (BTreeSet<usize>, u64)> = BTreeMap::new();
+        for (_, stack, layer, length) in &candidates {
+            let (layers, bytes) = stacks.entry(stack.as_str()).or_default();
+            layers.insert(*layer);
+            *bytes = bytes.saturating_add(*length);
+        }
+        let chosen = stacks
+            .iter()
+            .filter(|(_, (layers, _))| layers.len() >= ops::offload::SLOTS)
+            .max_by(|(left, (_, left_bytes)), (right, (_, right_bytes))| {
+                left_bytes.cmp(right_bytes).then_with(|| right.cmp(left))
+            })
+            .map(|(stack, (layers, _))| ((*stack).to_owned(), layers.iter().copied().collect()));
+        let Some((stack, layers)) = chosen else {
+            return Err(Error::Unsupported(format!(
+                "the block keeps its weights in host storage (`weights = \"host\"`), and no \
+                 checkpoint path among the tensors it reads holds the matrices of at least {} \
+                 numbered layers to stream",
+                ops::offload::SLOTS
+            )));
+        };
+        let layers: Vec<usize> = layers;
+
+        // Each layer's matrices back to back in the load's order.
+        let position: HashMap<usize, usize> = layers
+            .iter()
+            .enumerate()
+            .map(|(position, number)| (*number, position))
+            .collect();
+        let mut ends = vec![0_u64; layers.len()];
+        let mut places = HashMap::new();
+        let mut order = Vec::new();
+        for (key, path, number, length) in candidates {
+            if path != stack {
+                continue;
+            }
+            let layer = position[&number];
+            let offset = ends[layer].next_multiple_of(ALIGNMENT);
+            ends[layer] = offset.checked_add(length).ok_or_else(|| {
+                Error::Invalid(format!("layer {number} of `{stack}` overflows a length"))
+            })?;
+            places.insert(
+                key.clone(),
+                Place {
+                    layer,
+                    offset,
+                    length,
+                },
+            );
+            order.push(key.clone());
+        }
+        let largest = ends.iter().copied().max().unwrap_or(0);
+        let extent = largest.div_ceil(granularity).saturating_mul(granularity);
+
+        Ok(Self {
+            stack,
+            layers,
+            extent,
+            places,
+            order,
+        })
+    }
+
+    /// Whether the stack holds `key`.
+    pub(crate) fn holds(&self, key: &WeightKey) -> bool {
+        self.places.contains_key(key)
+    }
+
+    /// Whether `key` is a matrix of the stack's layers that the plan does not hold: a load that
+    /// reads other weights of the stack than the one the plan was made from.
+    fn strays(&self, key: &WeightKey) -> bool {
+        !self.holds(key)
+            && key.shape.dims().len() == 2
+            && key.tensors.iter().any(|name| {
+                layer_of(name).is_some_and(|(stack, number)| {
+                    stack == self.stack && self.layers.contains(&number)
+                })
+            })
+    }
+
+    /// The bytes of the stack's matrices.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.places.values().map(|place| place.length).sum()
+    }
+
+    /// The bytes of the device slots the stack streams through.
+    pub(crate) fn slot_bytes(&self) -> u64 {
+        self.extent.saturating_mul(ops::offload::SLOTS as u64)
+    }
+
+    /// Each layer's packed bytes, the end of its last weight.
+    fn layer_bytes(&self) -> Vec<u64> {
+        let mut ends = vec![0_u64; self.layers.len()];
+        for place in self.places.values() {
+            ends[place.layer] = ends[place.layer].max(place.offset + place.length);
+        }
+        ends
+    }
+
+    /// Where the weights of `keys` lie in host storage this rank writes them in: each layer's
+    /// weights at their offsets in the layer's range, the layers back to back from page-aligned
+    /// starts. Returns each weight's host offset and the storage's bytes.
+    fn host_layout(&self, keys: &HashSet<&WeightKey>) -> (HashMap<WeightKey, u64>, u64) {
+        let mut starts = vec![None; self.layers.len()];
+        let ends = self.layer_bytes();
+        let mut cursor = 0_u64;
+        for key in &self.order {
+            if !keys.contains(key) {
+                continue;
+            }
+            let layer = self.places[key].layer;
+            if starts[layer].is_none() {
+                starts[layer] = Some(cursor);
+                cursor = (cursor + ends[layer]).next_multiple_of(HOST_ALIGNMENT);
+            }
+        }
+        let offsets = keys
+            .iter()
+            .map(|key| {
+                let place = self.places[*key];
+                let start = starts[place.layer].unwrap_or(0);
+                ((*key).clone(), start + place.offset)
+            })
+            .collect();
+        (offsets, cursor)
+    }
+}
+
+/// The host storage this rank writes the weights no host copy held into, until its load ends.
+struct Region {
+    /// The server's number of the storage, which the put names.
+    storage: u64,
+    /// The storage's writable mapping.
+    mapping: Arc<Storage>,
+    /// Each weight's offset in it.
+    offsets: HashMap<WeightKey, u64>,
+    /// The weights written so far.
+    written: HashSet<WeightKey>,
+}
+
+/// What a [`HostLayers`] changes as its loads go.
+struct State {
+    /// The stack installed for the launches that read it, over the host copies of `held`.
+    /// Declared first, so it is uninstalled before the host storage it copies from is unmapped.
+    installed: Option<ops::offload::Installed>,
+    /// Each weight's host bytes: the index of its storage in `storages` and its offset there.
+    held: HashMap<WeightKey, (usize, u64)>,
+    /// The host storages the weights lie in, mapped and registered for device copies.
+    storages: Vec<Arc<Storage>>,
+    /// The storage this rank writes, while its load runs.
+    region: Option<Region>,
+}
+
+/// A rank's offloaded layer stack: its plan, its weights' host storage and its device slots.
+pub(crate) struct HostLayers {
+    plan: Plan,
+    device: DeviceId,
+    client: Arc<StorageClient>,
+    state: Mutex<State>,
+    /// The layers' address ranges, back to back, layer `i`'s mapping slot `i mod SLOTS`.
+    /// Declared last, so it is unmapped once the stack is uninstalled.
+    slots: Arc<Storage>,
+}
+
+impl HostLayers {
+    /// The stack of `plan` on `device`: its slots created and zeroed, the host copies the server
+    /// retains mapped, host storage created for the others, and the stack installed for the
+    /// launches that read it.
+    ///
+    /// # Errors
+    ///
+    /// The device's refusal of the slots, the server's of a lookup or of the host storage (the
+    /// host cannot hold it), or a retained copy of another length than the plan's.
+    pub(crate) fn new(plan: Plan, client: Arc<StorageClient>, device: DeviceId) -> Result<Self> {
+        let slots = Self::slots(&plan, device)?;
+        let layers = Self {
+            plan,
+            device,
+            client,
+            state: Mutex::new(State {
+                installed: None,
+                held: HashMap::new(),
+                storages: Vec::new(),
+                region: None,
+            }),
+            slots,
+        };
+
+        let mut state = lock(&layers.state);
+        let keys: Vec<&WeightKey> = layers.plan.order.iter().collect();
+        layers.map_retained(&mut state, &keys)?;
+
+        let missing: HashSet<&WeightKey> = layers
+            .plan
+            .order
+            .iter()
+            .filter(|key| !state.held.contains_key(*key))
+            .collect();
+        if !missing.is_empty() {
+            let (offsets, bytes) = layers.plan.host_layout(&missing);
+            let (storage, record, descriptor) = layers
+                .client
+                .call("creating host storage of offloaded weights", |client| {
+                    client.allocate(Location::Host { numa_node: None }, bytes, None)
+                })?;
+            let mapping = Storage::map_host(descriptor, record.bytes as usize, device, true)?;
+            let index = state.storages.len();
+            state.storages.push(Arc::clone(&mapping));
+            for (key, offset) in &offsets {
+                state.held.insert(key.clone(), (index, *offset));
+            }
+            state.region = Some(Region {
+                storage,
+                mapping,
+                offsets,
+                written: HashSet::new(),
+            });
+        }
+        layers.install(&mut state)?;
+        tracing::info!(
+            device = %device,
+            stack = %layers.plan.stack,
+            layers = layers.plan.layers.len(),
+            weights = layers.plan.order.len(),
+            bytes = layers.plan.bytes(),
+            retained = layers.plan.order.len() - missing.len(),
+            slot_bytes = layers.plan.slot_bytes(),
+            "the rank keeps its layer stack's weights in host storage"
+        );
+        drop(state);
+        Ok(layers)
+    }
+
+    /// The layers' address ranges on `device`, each mapping its slot: the slots this process
+    /// creates, zeroed, so a rehearsal that reads a slot before any copy filled it reads zeros.
+    fn slots(plan: &Plan, device: DeviceId) -> Result<Arc<Storage>> {
+        let extent = usize::try_from(plan.extent)
+            .map_err(|_| Error::Invalid("a layer's range overflows an address".into()))?;
+        let slots = Storage::segmented(device, &vec![extent; plan.layers.len()], &[])?;
+
+        let created = (0..ops::offload::SLOTS)
+            .map(|slot| slots.create_segment(slot))
+            .collect::<Result<Vec<_>>>()?;
+        let imports: Vec<(usize, &std::os::fd::OwnedFd)> = (ops::offload::SLOTS..plan.layers.len())
+            .map(|layer| (layer, &created[layer % ops::offload::SLOTS]))
+            .collect();
+        slots.import_segments(&imports)?;
+
+        let stream = platform::Stream::new(device)?;
+        for slot in 0..ops::offload::SLOTS {
+            // SAFETY: the slot's range is mapped above and written by nothing else yet; the fill
+            // completes before the synchronization returns.
+            unsafe {
+                platform::memset_d8(slots.address() + (slot * extent) as u64, 0, extent, &stream)?;
+            }
+        }
+        stream.synchronize()?;
+        Ok(slots)
+    }
+
+    /// Maps the host copies of `keys` the server retains, read-only, and records where each
+    /// lies; the keys it holds no copy of stay unheld.
+    fn map_retained(&self, state: &mut State, keys: &[&WeightKey]) -> Result<()> {
+        let stored: Vec<Key> = keys.iter().map(|key| storage_key(key)).collect();
+        let by_key: HashMap<Key, &WeightKey> =
+            stored.iter().copied().zip(keys.iter().copied()).collect();
+        let (got, descriptors) = self.client.call("taking offloaded weights", |client| {
+            client.get(
+                stored.clone(),
+                Mode::Read,
+                vec![Location::Host { numa_node: None }],
+            )
+        })?;
+
+        let mut mapped: HashMap<u32, usize> = HashMap::new();
+        let mut descriptors: Vec<Option<std::os::fd::OwnedFd>> =
+            descriptors.into_iter().map(Some).collect();
+        let mut found = Vec::new();
+        for tensor in &got.tensors {
+            let Some(key) = by_key.get(&tensor.key) else {
+                continue;
+            };
+            let place = self.plan.places[*key];
+            if tensor.bytes != place.length {
+                return Err(Error::Interface(format!(
+                    "the host copy of {key} holds {} bytes, and the weight {}",
+                    tensor.bytes, place.length
+                )));
+            }
+            let index = match mapped.get(&tensor.storage) {
+                Some(index) => *index,
+                None => {
+                    let record = got.storages.get(tensor.storage as usize).ok_or_else(|| {
+                        Error::Interface("an offloaded weight names no storage".into())
+                    })?;
+                    let descriptor = descriptors
+                        .get_mut(tensor.storage as usize)
+                        .and_then(Option::take)
+                        .ok_or_else(|| {
+                            Error::Interface(
+                                "an offloaded weight's storage has no descriptor".into(),
+                            )
+                        })?;
+                    let storage =
+                        Storage::map_host(descriptor, record.bytes as usize, self.device, false)?;
+                    state.storages.push(storage);
+                    mapped.insert(tensor.storage, state.storages.len() - 1);
+                    state.storages.len() - 1
+                }
+            };
+            let inside = tensor
+                .offset
+                .checked_add(tensor.bytes)
+                .is_some_and(|end| end <= state.storages[index].bytes() as u64);
+            if !inside {
+                return Err(Error::Interface(format!(
+                    "the host copy of {key} lies outside its storage"
+                )));
+            }
+            state.held.insert((*key).clone(), (index, tensor.offset));
+            found.push(tensor.key);
+        }
+        self.client.record_retained(found);
+        Ok(())
+    }
+
+    /// Installs the stack over where `state` holds each weight: per layer, one copy per run of
+    /// weights that lie in one storage as they lie in the layer's range.
+    fn install(&self, state: &mut State) -> Result<()> {
+        let mut layers: Vec<Vec<(u64, u64, u64)>> = vec![Vec::new(); self.plan.layers.len()];
+        for key in &self.plan.order {
+            let place = self.plan.places[key];
+            let (index, offset) = state.held[key];
+            let source = state.storages[index].address() + offset;
+            layers[place.layer].push((place.offset, source, place.length));
+        }
+
+        let mut copies = Vec::with_capacity(layers.len());
+        for mut weights in layers {
+            weights.sort_unstable();
+            let mut runs: Vec<ops::offload::Copy> = Vec::new();
+            for (offset, source, length) in weights {
+                // A weight that lies after the previous one in host storage as in the layer's
+                // range extends its copy, the alignment's gap between them included.
+                if let Some(run) = runs.last_mut()
+                    && offset >= run.offset + run.bytes
+                    && source.checked_sub(run.source) == Some(offset - run.offset)
+                {
+                    run.bytes = offset + length - run.offset;
+                    continue;
+                }
+                runs.push(ops::offload::Copy {
+                    source,
+                    offset,
+                    bytes: length,
+                });
+            }
+            copies.push(runs);
+        }
+
+        let stack = ops::offload::Stack::new(self.slots.address(), self.plan.extent, copies)?;
+        // Installing over the stack's base replaces the stack installed before, whose host
+        // storage the caller keeps until this returns.
+        state.installed = Some(ops::offload::install(stack));
+        Ok(())
+    }
+
+    /// Whether the stack holds `key`.
+    pub(crate) fn holds(&self, key: &WeightKey) -> bool {
+        self.plan.holds(key)
+    }
+
+    /// Whether `key` is a matrix of the stack's layers the plan does not hold.
+    pub(crate) fn strays(&self, key: &WeightKey) -> bool {
+        self.plan.strays(key)
+    }
+
+    /// The device bytes the stack takes: its slots.
+    pub(crate) fn device_bytes(&self) -> u64 {
+        self.plan.slot_bytes()
+    }
+
+    /// The tensor of `shape` elements over `key`'s place in its layer's range.
+    fn tensor(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor> {
+        let place = self.plan.places[key];
+        let length = key
+            .dtype
+            .storage_bytes(shape.elem_count())
+            .map_or(u64::MAX, |bytes| bytes as u64);
+        if length != place.length {
+            return Err(Error::Invalid(format!(
+                "{:?} of {} is {length} bytes, and the offloaded weight {}",
+                shape.dims(),
+                ops::abi::name(key.dtype),
+                place.length
+            )));
+        }
+
+        let address = self.slots.address() + place.layer as u64 * self.plan.extent + place.offset;
+        Ok(ops::retained(
+            address,
+            shape.clone(),
+            key.dtype,
+            &ops::cuda(self.device.0 as usize),
+        )?)
+    }
+
+    /// The tensor over `key` when its bytes lie in host storage already; `None` for a weight
+    /// this rank writes ([`Self::publish`]).
+    pub(crate) fn retained(&self, key: &WeightKey, shape: &Shape) -> Result<Option<Tensor>> {
+        let state = lock(&self.state);
+        let writes = state.region.as_ref().is_some_and(|region| {
+            region.offsets.contains_key(key) && !region.written.contains(key)
+        });
+        drop(state);
+        match writes {
+            true => Ok(None),
+            false => self.tensor(key, shape).map(Some),
+        }
+    }
+
+    /// Writes `bytes`, the weight `key` of `shape` elements, into this rank's host storage and
+    /// returns the tensor over its place.
+    pub(crate) fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> Result<Tensor> {
+        let tensor = self.tensor(key, shape)?;
+        if bytes.len() as u64 != self.plan.places[key].length {
+            return Err(Error::Invalid(format!(
+                "the offloaded weight {key} takes {} bytes, not {}",
+                self.plan.places[key].length,
+                bytes.len()
+            )));
+        }
+
+        let mut state = lock(&self.state);
+        let Some(region) = state.region.as_mut() else {
+            // The host copy the server retains holds the same bytes.
+            return Ok(tensor);
+        };
+        let Some(offset) = region.offsets.get(key).copied() else {
+            return Ok(tensor);
+        };
+        // SAFETY: the weight's bytes lie inside the writable mapping of the storage this rank
+        // created for them ([`Plan::host_layout`]), which no device copy reads before the stack
+        // is installed over it, and nothing else writes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (region.mapping.address() + offset) as *mut u8,
+                bytes.len(),
+            );
+        }
+        region.written.insert(key.clone());
+        Ok(tensor)
+    }
+
+    /// Ends a load: puts the weights this rank wrote, maps the host copies the server keeps of
+    /// every weight read-only, and installs the stack over them.
+    ///
+    /// # Errors
+    ///
+    /// A weight of the plan the load did not write, or the server's refusal of the put or the
+    /// lookup.
+    pub(crate) fn finish(&self) -> Result<()> {
+        let mut state = lock(&self.state);
+        let Some(region) = state.region.take() else {
+            return Ok(());
+        };
+        if region.written.len() != region.offsets.len() {
+            return Err(Error::Invariant(format!(
+                "the load wrote {} of the {} offloaded weights its plan places in host storage",
+                region.written.len(),
+                region.offsets.len()
+            )));
+        }
+
+        let tensors: Vec<TensorRecord> = region
+            .offsets
+            .iter()
+            .map(|(key, offset)| {
+                let stored = storage_key(key);
+                byte_tensor(
+                    stored,
+                    format!("offloaded-weight-{}", stored.hex()),
+                    *offset,
+                    self.plan.places[key].length,
+                    Sharing::Shared,
+                )
+            })
+            .collect();
+        self.client.call("publishing offloaded weights", |client| {
+            client.put(vec![region.storage], tensors)
+        })?;
+
+        // The server keeps one copy of each key on the host: this rank's, or one another rank
+        // put first, which this rank's launches copy from from here on.
+        let previous = std::mem::take(&mut state.storages);
+        state.held.clear();
+        let keys: Vec<&WeightKey> = self.plan.order.iter().collect();
+        self.map_retained(&mut state, &keys)?;
+        if let Some(key) = self
+            .plan
+            .order
+            .iter()
+            .find(|key| !state.held.contains_key(*key))
+        {
+            return Err(Error::Interface(format!(
+                "the server holds no host copy of the offloaded weight {key} once it was put"
+            )));
+        }
+        self.install(&mut state)?;
+        drop(previous);
+        drop(region);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nn::DType;
+
+    use super::*;
+    use crate::memory::fixtures::identity;
+
+    const MIB: u64 = 1 << 20;
+
+    /// A weight of `tensor` of `dims` BF16 elements, read from one file.
+    fn weight(tensor: &str, dims: &[usize]) -> (WeightKey, bool, u64) {
+        let directory = std::env::temp_dir();
+        let key = WeightKey {
+            files: vec![identity(&directory, "model.safetensors")],
+            dtype: DType::BF16,
+            layout: nn::Layout::default(),
+            tensors: vec![tensor.to_owned()],
+            start: 0,
+            shape: Shape::from(dims.to_vec()),
+            stride: None,
+            provenance: None,
+        };
+        let length = 2 * dims.iter().product::<usize>() as u64;
+        (key, false, length)
+    }
+
+    /// A text model's load: an embedding, `layers` layers of four projections and two norms,
+    /// and a final norm.
+    fn text(layers: usize) -> Vec<(WeightKey, bool, u64)> {
+        let mut loads = vec![weight("model.embed_tokens.weight", &[1024, 256])];
+        for layer in 0..layers {
+            let at = |name: &str| format!("model.layers.{layer}.{name}");
+            loads.push(weight(&at("input_layernorm.weight"), &[256]));
+            loads.push(weight(&at("self_attn.qkv_proj.weight"), &[768, 256]));
+            loads.push(weight(&at("self_attn.o_proj.weight"), &[256, 256]));
+            loads.push(weight(&at("mlp.up_proj.weight"), &[1024, 256]));
+            loads.push(weight(&at("mlp.down_proj.weight"), &[256, 1024]));
+            loads.push(weight(&at("post_attention_layernorm.weight"), &[256]));
+        }
+        loads.push(weight("model.norm.weight", &[256]));
+        loads
+    }
+
+    #[test]
+    fn a_name_states_its_stack_and_layer() {
+        assert_eq!(
+            layer_of("model.layers.3.mlp.up_proj.weight"),
+            Some(("model.layers".to_owned(), 3))
+        );
+        assert_eq!(
+            layer_of("transformer.transformer_blocks.12.ff.net.0.proj.weight"),
+            Some(("transformer.transformer_blocks".to_owned(), 12))
+        );
+        assert_eq!(layer_of("model.norm.weight"), None);
+        assert_eq!(layer_of("0.weight"), None);
+    }
+
+    /// The stack holds every layer's matrices and nothing else: the embedding, the norms and the
+    /// final norm stay on the device.
+    #[test]
+    fn the_stack_holds_the_matrices_of_the_numbered_layers() {
+        let loads = text(8);
+        let plan = Plan::of(&loads, &Scope::Whole, 2 * MIB).unwrap();
+
+        assert_eq!(plan.stack, "model.layers");
+        assert_eq!(plan.layers, (0..8).collect::<Vec<_>>());
+        let held: Vec<&str> = loads
+            .iter()
+            .filter(|(key, _, _)| plan.holds(key))
+            .map(|(key, _, _)| key.tensors[0].as_str())
+            .collect();
+        assert_eq!(held.len(), 8 * 4);
+        assert!(
+            held.iter()
+                .all(|name| name.starts_with("model.layers.") && name.contains("proj"))
+        );
+        // A layer's four matrices take (768 + 256 + 1024 + 1024) * 256 * 2 bytes, rounded up to
+        // the granularity.
+        let layer = (768 + 256 + 1024 + 1024) * 256 * 2;
+        assert_eq!(plan.bytes(), 8 * layer);
+        assert_eq!(plan.extent, layer.next_multiple_of(2 * MIB));
+        assert_eq!(plan.slot_bytes(), 4 * plan.extent);
+    }
+
+    /// Each layer's matrices lie at 256-byte aligned offsets of its range, in the load's order,
+    /// the same in every layer of one shape.
+    #[test]
+    fn a_layer_packs_its_matrices_in_the_load_order() {
+        let loads = text(4);
+        let plan = Plan::of(&loads, &Scope::Whole, 2 * MIB).unwrap();
+        let place = |name: &str| {
+            let (key, _, _) = loads
+                .iter()
+                .find(|(key, _, _)| key.tensors[0] == name)
+                .unwrap();
+            plan.places[key]
+        };
+
+        let qkv = place("model.layers.2.self_attn.qkv_proj.weight");
+        let output = place("model.layers.2.self_attn.o_proj.weight");
+        assert_eq!((qkv.layer, qkv.offset), (2, 0));
+        assert_eq!(
+            output.offset,
+            (768 * 256 * 2_u64).next_multiple_of(ALIGNMENT)
+        );
+        assert_eq!(place("model.layers.0.mlp.down_proj.weight").offset, {
+            place("model.layers.3.mlp.down_proj.weight").offset
+        });
+    }
+
+    /// Layers of other shapes, as a hybrid model's, take ranges of the largest one's extent.
+    #[test]
+    fn layers_of_other_shapes_take_the_largest_extent() {
+        let mut loads = text(4);
+        loads.push(weight(
+            "model.layers.3.linear_attn.in_proj.weight",
+            &[4096, 1024],
+        ));
+        let plan = Plan::of(&loads, &Scope::Whole, 2 * MIB).unwrap();
+
+        let ends = plan.layer_bytes();
+        assert!(ends[3] > ends[0]);
+        assert_eq!(plan.extent, ends[3].next_multiple_of(2 * MIB));
+    }
+
+    /// A pipeline's block reads its components alone: a network's stack is chosen among them, and
+    /// another component's layers, even larger ones, are not.
+    #[test]
+    fn a_block_streams_the_stack_of_its_components() {
+        let mut loads = Vec::new();
+        for layer in 0..6 {
+            loads.push(weight(
+                &format!("text_encoder.model.layers.{layer}.mlp.up_proj.weight"),
+                &[4096, 4096],
+            ));
+            loads.push(weight(
+                &format!("transformer.transformer_blocks.{layer}.attn1.to_q.weight"),
+                &[512, 512],
+            ));
+        }
+        let scope = Scope::Components(["transformer".to_owned()].into());
+        let plan = Plan::of(&loads, &scope, 2 * MIB).unwrap();
+
+        assert_eq!(plan.stack, "transformer.transformer_blocks");
+        assert_eq!(plan.order.len(), 6);
+    }
+
+    /// The stack is the path whose layers hold the most bytes: a vision tower of fewer bytes
+    /// stays on the device beside the language model's layers.
+    #[test]
+    fn the_stack_of_the_most_bytes_is_streamed() {
+        let mut loads = text(4);
+        for layer in 0..8 {
+            loads.push(weight(
+                &format!("model.visual.blocks.{layer}.attn.qkv.weight"),
+                &[96, 32],
+            ));
+        }
+        let plan = Plan::of(&loads, &Scope::Whole, 2 * MIB).unwrap();
+        assert_eq!(plan.stack, "model.layers");
+    }
+
+    /// Writable tables, expert stacks and weights of fewer than four layers are not streamed,
+    /// and a block that reads no stack is refused.
+    #[test]
+    fn a_block_without_a_stack_is_refused() {
+        let mut loads = text(3);
+        let (key, _, length) = weight("model.layers.0.mlp.experts.w13", &[8, 512, 256]);
+        loads.push((key, false, length));
+        assert!(Plan::of(&loads, &Scope::Whole, 2 * MIB).is_err());
+
+        let tables: Vec<_> = text(8)
+            .into_iter()
+            .map(|(key, _, length)| (key, true, length))
+            .collect();
+        assert!(Plan::of(&tables, &Scope::Whole, 2 * MIB).is_err());
+    }
+
+    /// A load that reads another matrix of the stack's layers than the plan's strays from it.
+    #[test]
+    fn a_matrix_of_the_stack_outside_the_plan_strays() {
+        let plan = Plan::of(&text(4), &Scope::Whole, 2 * MIB).unwrap();
+        let (other, _, _) = weight("model.layers.1.mlp.gate_proj.weight", &[1024, 256]);
+        let (norm, _, _) = weight("model.layers.1.input_layernorm.weight", &[256]);
+        let (embedding, _, _) = weight("model.embed_tokens.weight", &[1024, 256]);
+
+        assert!(plan.strays(&other));
+        assert!(!plan.strays(&norm));
+        assert!(!plan.strays(&embedding));
+    }
+
+    /// The weights this rank writes lie in host storage layer after layer, each at its offset in
+    /// its layer's range from a page-aligned start.
+    #[test]
+    fn written_weights_lie_layer_after_layer_in_host_storage() {
+        let loads = text(4);
+        let plan = Plan::of(&loads, &Scope::Whole, 2 * MIB).unwrap();
+        let keys: HashSet<&WeightKey> = plan.order.iter().collect();
+        let (offsets, bytes) = plan.host_layout(&keys);
+
+        let layer = plan.layer_bytes()[0].next_multiple_of(HOST_ALIGNMENT);
+        assert_eq!(bytes, 4 * layer);
+        for key in &plan.order {
+            let place = plan.places[key];
+            assert_eq!(offsets[key], place.layer as u64 * layer + place.offset);
+        }
+    }
+}

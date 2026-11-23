@@ -56,12 +56,20 @@
 //! same length, or at the same offset of a shared allocation of its own), and
 //! [`WeightStore::rebind`] then maps each replacement's allocation at the address of the weight
 //! it replaces. No module is rebuilt and no published byte is written.
+//!
+//! ## An offloaded layer stack
+//!
+//! A rank whose blocks keep their weights in host storage (`weights = "host"`) holds the matrices
+//! of its layer stack in host storage instead ([`HostLayers`], set by [`WeightStore::offload`]):
+//! the store answers for them through the stack, which maps or writes their host copies and
+//! returns tensors over the device slots their layers stream through, and answers for every other
+//! weight as above.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nn::{RetainedWeights, Shape, Tensor, WeightKey};
 use platform::{DeviceId, HandleType, Protection, Stream};
@@ -72,6 +80,7 @@ use crate::error::report;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, byte_tensor};
+use crate::memory::offload::{HostLayers, Plan, Scope};
 use crate::memory::room::RoomAsk;
 use service::lock;
 
@@ -252,6 +261,9 @@ pub struct WeightStore {
     /// concurrent KV-cache regrow consumes free quota mid-load so the first refusal asks for the
     /// remaining load in one round rather than once per tensor.
     planned_remaining: AtomicU64,
+    /// The rank's offloaded layer stack, whose weights the store holds in host storage; unset
+    /// for a rank that keeps every weight in device storage.
+    offload: OnceLock<Arc<HostLayers>>,
     state: Mutex<State>,
 }
 
@@ -279,8 +291,44 @@ impl WeightStore {
             stream: Stream::new(device)?,
             room: None,
             planned_remaining: AtomicU64::new(0),
+            offload: OnceLock::new(),
             state: Mutex::new(State::default()),
         })
+    }
+
+    /// Holds the matrices of the layer stack the weights of a load of `loads` (as a meta load
+    /// states them) form within `scope` in host storage from here on: every load of the store
+    /// answers for them through the stack ([`HostLayers`]). Returns the stack's plan.
+    ///
+    /// # Errors
+    ///
+    /// A store that holds a stack already, no stack among the weights of the scope, or the
+    /// refusal of the stack's slots or host storage.
+    pub(crate) fn offload(
+        &self,
+        loads: &[(WeightKey, bool, u64)],
+        scope: &Scope,
+    ) -> Result<Arc<HostLayers>> {
+        if self.offload.get().is_some() {
+            return Err(Error::State(
+                "the rank's store holds an offloaded layer stack already",
+            ));
+        }
+        let plan = Plan::of(loads, scope, self.granularity as u64)?;
+        let layers = Arc::new(HostLayers::new(
+            plan,
+            Arc::clone(&self.client),
+            self.device,
+        )?);
+        self.offload
+            .set(Arc::clone(&layers))
+            .map_err(|_| Error::State("the rank's store holds an offloaded layer stack already"))?;
+        Ok(layers)
+    }
+
+    /// The rank's offloaded layer stack when `key` is one of its weights.
+    fn offloaded(&self, key: &WeightKey) -> Option<&Arc<HostLayers>> {
+        self.offload.get().filter(|layers| layers.holds(key))
     }
 
     /// The store, whose publications the GPU's quota refuses asking `room` for room for their
@@ -371,7 +419,13 @@ impl WeightStore {
         let serving = state.serving_tables.as_deref().map_or(0, bytes);
         let loading = bytes(&state.loading_tables);
         let staged = state.staged_tables.as_deref().map_or(0, bytes);
-        serving.saturating_add(loading).saturating_add(staged)
+        // The slots an offloaded layer stack streams through are device storage of this process
+        // as the tables are.
+        let slots = self.offload.get().map_or(0, |layers| layers.device_bytes());
+        serving
+            .saturating_add(loading)
+            .saturating_add(staged)
+            .saturating_add(slots)
     }
 
     /// Ends the load: publishes the shared allocations of the weights packed since the last
@@ -385,6 +439,11 @@ impl WeightStore {
     ///
     /// When the Storage Server refuses a put: its weights are not retained, and the load fails.
     pub fn finish(&self) -> Result<Vec<(WeightKey, bool)>> {
+        // The offloaded weights this load wrote are put before the device weights: every weight
+        // of the load is retained once its order is returned.
+        if let Some(layers) = self.offload.get() {
+            layers.finish()?;
+        }
         let mut state = lock(&self.state);
 
         // Each pack's storage was created, and counted by the GPU's quota, when the pack began
@@ -764,7 +823,11 @@ impl WeightStore {
         let granularity = self.granularity as u64;
         let alignment = ops::allocator::ALIGNMENT;
         let (mut own, mut packed) = (0_u64, 0_u64);
-        for (_, writable, length) in weights {
+        for (key, writable, length) in weights {
+            // An offloaded weight lies in host storage and takes no device storage of its own.
+            if self.offloaded(key).is_some() {
+                continue;
+            }
             if *writable {
                 own = own.saturating_add(length.next_multiple_of(alignment));
             } else if self.packs(*length) {
@@ -1186,10 +1249,39 @@ impl Drop for WeightStore {
 
 impl RetainedWeights for WeightStore {
     fn retained(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Option<Tensor>> {
+        if let Some(layers) = self.offloaded(key) {
+            let found = layers
+                .retained(key, shape)
+                .map_err(|error| refusal(key, error))?;
+            if found.is_some() {
+                lock(&self.state).order.push((key.clone(), false));
+            }
+            return Ok(found);
+        }
         self.find(key, shape).map_err(|error| refusal(key, error))
     }
 
     fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+        if let Some(layers) = self.offloaded(key) {
+            let tensor = layers
+                .publish(key, shape, bytes)
+                .map_err(|error| refusal(key, error))?;
+            lock(&self.state).order.push((key.clone(), false));
+            return Ok(tensor);
+        }
+        // A load of other weights of the stack than the ones its host storage holds would read
+        // them from device storage beside it, without the slots: a rank serves the stack it
+        // started with.
+        if self.offload.get().is_some_and(|layers| layers.strays(key)) {
+            return Err(refusal(
+                key,
+                Error::Unsupported(
+                    "the rank keeps its layer stack in host storage, and this load reads other \
+                     weights of the stack than the ones it holds there"
+                        .into(),
+                ),
+            ));
+        }
         self.publish_bytes(key, shape, bytes, None)
             .map_err(|error| refusal(key, error))
     }
