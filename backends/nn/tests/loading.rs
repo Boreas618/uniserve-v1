@@ -261,6 +261,7 @@ fn a_pipelines_stages_are_the_components_its_index_declares() {
             "transformer": ["diffusers", "Network", {"subfolder": "network"}],
             "text_encoder": ["transformers", "Encoder"],
             "scheduler": ["diffusers", "Scheduler"],
+            "audio_vae": ["diffusers", "AudioVae"],
             "tokenizer": [null, null]
         }"#,
     )
@@ -304,8 +305,10 @@ fn a_pipelines_stages_are_the_components_its_index_declares() {
     );
     assert!(index.directory("scheduler", &source).is_ok());
 
-    // Opened whole, the pipeline is every declared component from its source: a stage where
-    // its directory holds a shard set, a directory of configuration where it holds none.
+    // Opened whole, the pipeline is every declared component its source holds: a stage where
+    // its directory holds a shard set, a directory of configuration where it holds none, and
+    // nothing of a declared component it does not hold (`audio_vae`).
+    assert!(index.declares("audio_vae"));
     let pipeline = index.open(&source).unwrap();
     assert_eq!(
         pipeline.stages().collect::<Vec<_>>(),

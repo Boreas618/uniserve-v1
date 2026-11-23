@@ -149,21 +149,23 @@ impl PipelineIndex {
         self.components.contains_key(name)
     }
 
-    /// The pipeline at `source` composed of every component the index declares, each from
-    /// `source` itself: a stage when its directory holds a shard set of its library
-    /// ([`PipelineIndex::stage`]), a directory of configuration otherwise
-    /// ([`PipelineIndex::directory`]). A checkpoint that holds every component of its pipeline,
-    /// as a release and a complete export do, is opened this way.
+    /// The pipeline at `source` composed of every component the index declares that `source`
+    /// holds, each from `source` itself: a stage when its directory holds a shard set of its
+    /// library ([`PipelineIndex::stage`]), a directory of configuration otherwise
+    /// ([`PipelineIndex::directory`]). A declared component `source` does not hold (an export's
+    /// index declares every component of its pipeline class, such as a network it was not
+    /// distilled from) is not part of the pipeline, and a read of it is refused by its name.
     ///
     /// # Errors
     ///
-    /// A component whose directory `source` does not hold, a stage whose shards do not parse, or
-    /// a pipeline of no stage.
+    /// A stage whose shards do not parse, or a pipeline of no stage.
     pub fn open(&self, source: &Source) -> Result<Checkpoint> {
         let mut stages = BTreeMap::new();
         let mut directories = BTreeMap::new();
         for (name, component) in &self.components {
-            let directory = self.directory(name, source)?;
+            let Ok(directory) = self.directory(name, source) else {
+                continue;
+            };
             let stored = Library::named(&component.library)
                 .is_some_and(|library| library.declares_shards(directory.directory()));
             if stored {
