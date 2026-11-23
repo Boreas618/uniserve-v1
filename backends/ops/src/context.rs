@@ -772,6 +772,10 @@ pub(crate) struct State {
     /// The order of a cut step's parts while they compute ([`crate::microbatch`]); `None`
     /// outside one.
     pub(crate) order: Option<crate::microbatch::Order>,
+
+    /// This context's streaming of each offloaded layer stack its launches read
+    /// ([`crate::offload`]), made at the first launch that reads the stack.
+    pub(crate) offload: Vec<crate::offload::Streaming>,
 }
 
 /// One entry in a recorded launch table: `(operator, key, module path, shadow bytes,
@@ -1049,6 +1053,41 @@ impl Context {
         state.reached.clear();
         state.input_cursor = 0;
         state.input_copies.clear();
+
+        // A forward starts a stretch of offloaded-layer copies that trusts no slot it did not
+        // fill itself ([`crate::offload`]).
+        self.end_offload(&mut state);
+    }
+
+    /// Ends the stretch of offloaded-layer copies of `state`, this context's: the stream waits for
+    /// every copy, and the next stretch knows nothing of the slots ([`crate::offload`]). A copy
+    /// the stream cannot be made to wait for leaves the slots unknown to every later stretch
+    /// alike: the states are dropped, and the next launch that reads a stack copies anew on a new
+    /// copy stream.
+    fn end_offload(&self, state: &mut State) {
+        let Some(stream) = self.stream() else {
+            return;
+        };
+        if let Err(error) = crate::offload::end_stretch(&mut state.offload, stream) {
+            tracing::error!(%error, "the stream did not wait for its offloaded-layer copies");
+            state.offload.clear();
+        }
+    }
+
+    /// [`Self::end_offload`] with the failure returned: the end of a captured segment, whose
+    /// capture fails when a copy it issued is not joined.
+    pub(crate) fn end_offload_stretch(&self) -> Result<()> {
+        let Some(stream) = self.stream() else {
+            return Ok(());
+        };
+        let mut state = self.state();
+        crate::offload::end_stretch(&mut state.offload, stream)
+    }
+
+    /// Drops this context's offloaded-layer streaming: what a failed capture leaves of its copy
+    /// streams is not reused.
+    pub(crate) fn discard_offload(&self) {
+        self.state().offload.clear();
     }
 
     /// The furthest byte of the region any forward reached.
@@ -1387,6 +1426,7 @@ impl State {
             input_peak: 0,
             input_copies: Vec::new(),
             order: None,
+            offload: Vec::new(),
         }
     }
 }
@@ -1394,6 +1434,18 @@ impl State {
 impl Drop for ContextGuard<'_> {
     fn drop(&mut self) {
         let previous = self.previous.take();
+
+        // The context's work ends here for now: its stream waits for the offloaded-layer copies
+        // it issued, so no copy is left behind the forward that issued it ([`crate::offload`]).
+        if let Ok(Some(installed)) = INSTALLED.try_with(|slot| slot.borrow().clone())
+            && let Some(stream) = installed.stream()
+        {
+            let mut state = installed.state();
+            if let Err(error) = crate::offload::join(&mut state.offload, stream) {
+                tracing::error!(%error, "the stream did not wait for its offloaded-layer copies");
+                state.offload.clear();
+            }
+        }
 
         // A guard dropped while the thread's own storage is being torn down has nothing left to
         // restore.
@@ -1969,6 +2021,11 @@ impl Session {
 /// next, keeping the break's host work.
 fn take_break(work: HostWork) -> Result<()> {
     crate::microbatch::refuse_break()?;
+    // The segment that ends here holds every offloaded-layer copy it issued, and the next one
+    // copies anew what it reads ([`crate::offload`]).
+    if let Some(context) = installed() {
+        context.end_offload_stretch()?;
+    }
     SESSION.with(|session| match session.borrow_mut().as_mut() {
         Some(session) => session.broken(work).map_err(Error::Platform),
         None => Err(Error::Break(
@@ -2027,6 +2084,9 @@ impl CudaRecording {
             "a meta context records no device work to replay".into(),
         ))?;
 
+        // The capture's first segment copies every offloaded layer it reads, and holds no copy
+        // issued before it ([`crate::offload`]).
+        context.end_offload_stretch()?;
         let capture = Capture::begin(&stream, CaptureMode::Relaxed)?;
         let began = SESSION.with(|session| {
             let mut session = session.borrow_mut();
@@ -2053,14 +2113,29 @@ impl CudaRecording {
         let output = forward();
         context.set_breaks(None);
 
+        // The last segment's offloaded-layer copies are joined before its capture ends, which
+        // refuses work left on a stream the capture forked.
+        let joined = match &output {
+            Ok(()) => context.end_offload_stretch(),
+            Err(_) => Ok(()),
+        };
+
         // The session is taken back whatever the forward returned: dropping it ends the
         // driver's capture, so a failed forward leaves the stream usable.
         let Some(mut session) = SESSION.with(|session| session.borrow_mut().take()) else {
+            context.discard_offload();
             return Err(Error::Break(
                 "the capture's session was taken during its forward".into(),
             ));
         };
-        output.map_err(|error| Error::Break(Box::new(error)))?;
+        if let Err(error) = output {
+            context.discard_offload();
+            return Err(Error::Break(Box::new(error)));
+        }
+        if let Err(error) = joined {
+            context.discard_offload();
+            return Err(error);
+        }
 
         let last = session
             .capture
