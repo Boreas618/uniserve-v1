@@ -451,6 +451,11 @@ pub struct Load {
     /// before it issues its next: a client's retry interval, so a server that
     /// refuses connections is not offered requests as fast as they fail.
     pub failure_delay_s: f64,
+    /// In a timeline load, how long the deployment is left without a request
+    /// after the warm-up and again after the last stream ended, so that what
+    /// it holds at rest can be read before and after the measured load; the
+    /// timeline records each interval as `quiet`.
+    pub quiet_s: f64,
     /// A timeline load whose traffic shifts: the mixes in turn, repeated until
     /// the load stops issuing. Empty: every row at `request_rate` throughout.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -482,6 +487,7 @@ impl Default for Load {
             duration_s: None,
             settle_s: 0.0,
             failure_delay_s: 1.0,
+            quiet_s: 0.0,
             mix: Vec::new(),
         }
     }
@@ -526,6 +532,14 @@ impl Load {
         ensure!(
             self.failure_delay_s.is_finite() && self.failure_delay_s >= 0.0,
             "failure_delay_s must be finite and non-negative"
+        );
+        ensure!(
+            self.quiet_s.is_finite() && self.quiet_s >= 0.0,
+            "quiet_s must be finite and non-negative"
+        );
+        ensure!(
+            self.quiet_s == 0.0 || self.duration_s.is_some(),
+            "quiet_s applies only with duration_s"
         );
         if !self.mix.is_empty() {
             ensure!(

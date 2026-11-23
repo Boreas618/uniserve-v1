@@ -26,7 +26,9 @@ pub const CANCELLED: &str = "cancelled";
 /// the file's path relative to the point's `video.reference_root`. `tools` are
 /// the functions a chat row offers, sent as the request's `tools`. Rows of one
 /// `session_id` are successive decisions: the next is sent only after the
-/// preceding response.
+/// preceding response. `cache_salt` is a chat row's prompt-cache salt, sent as
+/// the request's `cache_salt`: requests of one salt share cached prefixes with
+/// one another alone, and a server may name a tenant by it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Example {
@@ -69,6 +71,8 @@ pub struct Example {
     pub images: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
 }
 
 impl Example {
