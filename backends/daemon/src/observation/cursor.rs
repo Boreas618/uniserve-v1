@@ -1,6 +1,7 @@
 //! Cursors over the observation tables: their rows read a bounded batch at a time, so a reader in
-//! another process takes a table of any size a message at a time (`proto::FETCH_MAX_BYTES`)
-//! while the table goes on taking writes.
+//! another process takes a table of any size a message at a time (`proto::FETCH_MAX_BYTES`), and
+//! a bounded number of rows at a time (`proto::FETCH_MAX_ROWS`), while the table goes on taking
+//! writes.
 //!
 //! A cursor over `stats` is declared over the series its metrics hold at that moment, and reads
 //! them one after another. Each series is read whole under one hold of the table's lock, at the
@@ -104,22 +105,25 @@ impl Cursor {
         }
     }
 
-    /// The cursor's next rows as a JSON array of at most `max_bytes`, in the schema of the table's
-    /// snapshot (`Store::stats_snapshot_json`, `Store::events_snapshot_json`); an empty array once
-    /// it read every row. A row longer than `max_bytes` goes alone, so every fetch before the last
-    /// moves the cursor on.
-    pub fn fetch(&mut self, max_bytes: usize) -> Vec<u8> {
+    /// The cursor's next rows as a JSON array of at most `max_bytes` and at most `max_rows` rows,
+    /// in the schema of the table's snapshot (`Store::stats_snapshot_json`,
+    /// `Store::events_snapshot_json`); an empty array once it read every row. A row longer than
+    /// `max_bytes` goes alone, so every fetch before the last moves the cursor on.
+    pub fn fetch(&mut self, max_bytes: usize, max_rows: usize) -> Vec<u8> {
         let mut batch = Vec::with_capacity(max_bytes.min(1 << 20));
         batch.push(b'[');
         let mut first = true;
+        let mut rows = 0;
         loop {
             while let Some(&end) = self.ends.front() {
                 let row = &self.rest[self.start..end];
-                // The row, its separator and the closing bracket must fit the batch.
-                if !first && batch.len() + 1 + row.len() + 1 > max_bytes {
+                // The row, its separator and the closing bracket must fit the batch, and the
+                // batch must have room for another row.
+                if !first && (rows >= max_rows || batch.len() + 1 + row.len() + 1 > max_bytes) {
                     batch.push(b']');
                     return batch;
                 }
+                rows += 1;
                 if !first {
                     batch.push(b',');
                 }

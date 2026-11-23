@@ -248,3 +248,38 @@ fn writes_keep_names_and_instruments_consistent() {
         Err(Error::Instrument { .. })
     ));
 }
+
+/// A cursor's batch holds no more rows than its fetch asks for, however many fit its bytes, and
+/// the batches together hold every row of the table once: the bound a reader's work per batch
+/// relies on (`proto::FETCH_MAX_ROWS`).
+#[tokio::test]
+async fn a_cursor_batch_holds_no_more_rows_than_its_fetch_asks_for() {
+    let (store, clock) = store(Retention::default());
+    // Five series written in each of four seconds: twenty rows, each in a bucket of its own.
+    for second in 0..4 {
+        at(&clock, f64::from(second));
+        for series in 0..5 {
+            let labels = labels(&[("series", &series.to_string())]);
+            store.add("evoserve_tokens_total", &labels, 1, 1.0).unwrap();
+        }
+    }
+
+    let mut cursor = store.cursor("stats", &[]).await.unwrap();
+    let mut sizes = Vec::new();
+    let mut total = 0.0;
+    loop {
+        let batch = cursor.fetch(usize::MAX, 6);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&batch).unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        sizes.push(rows.len());
+        total += rows
+            .iter()
+            .map(|row| row["value"].as_f64().unwrap())
+            .sum::<f64>();
+    }
+
+    assert_eq!(sizes, [6, 6, 6, 2]);
+    assert_eq!(total, 20.0);
+}

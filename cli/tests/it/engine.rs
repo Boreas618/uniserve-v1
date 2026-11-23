@@ -498,7 +498,7 @@ fn admin_query(
                         .block_on(store.cursor(&fetch.table, &fetch.names))
                         .unwrap()
                 });
-                let rows = cursor.fetch(proto::FETCH_MAX_BYTES);
+                let rows = cursor.fetch(proto::FETCH_MAX_BYTES, proto::FETCH_MAX_ROWS);
                 assert!(rows.len() <= proto::FETCH_MAX_BYTES, "{}", rows.len());
                 fetches += 1;
                 *ids += 1;
@@ -533,14 +533,22 @@ fn admin_query(
 /// interface answers over every row of the table: the engine's `sql-query` handler reads it
 /// through cursors over the daemon's observation store, a message of rows at a time
 /// (`proto::FETCH_MAX_BYTES`), and folds each row into its result as it reads it. The store holds
-/// what a mixture-of-experts deployment writes in half a minute of serving: the per-expert
-/// counter of 40 layers of 256 experts every second for 32 seconds, 327,680 rows. Its count, and
+/// what a mixture-of-experts deployment writes in a few minutes of serving: the per-expert counter
+/// of 40 layers of 256 experts, 10,240 series, every second for [`SECONDS`] seconds. Its count, and
 /// the counter totals the evaluation harness reads of a server (`tools/eval`, its telemetry),
 /// answer as the store's rows state them, and a statement that reads no table fetches nothing.
+/// The totals take the handler more work than one call's budget allows
+/// (`registry::Budget::MODEL`): they answer because each batch of rows starts the call's budget
+/// over, and only while no batch takes the whole budget.
 /// The `events` table reads the same way, all of its 300,002 events, and a result longer than a
 /// message crosses back in parts.
 #[test]
 fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row() {
+    /// The seconds of per-expert counter rows the store holds.
+    const SECONDS: u64 = 64;
+    /// The seconds whose rows a statement returns whole, a result longer than a message.
+    const RETURNED: u64 = 32;
+
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::start();
     let launch = launch(directory.path());
@@ -567,7 +575,8 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
     .unwrap();
     let name = "evoserve_expert_tokens_total";
     let mut totals = std::collections::BTreeMap::new();
-    for second in 0..32_u64 {
+    let mut returned = 0.0;
+    for second in 0..SECONDS {
         *clock.0.lock().unwrap() = start + Duration::from_secs(second);
         let mut batch = Vec::new();
         for layer in 0..40_u64 {
@@ -581,6 +590,9 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
                 .into();
                 let tokens = ((layer * 256 + expert) % 13 + 1 + second) as f64;
                 *totals.entry(labels.clone()).or_insert(0.0) += tokens;
+                if second < RETURNED {
+                    returned += tokens;
+                }
                 batch.push((labels, tokens));
             }
         }
@@ -598,7 +610,7 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
         "SELECT count(*) AS n FROM stats",
     );
     assert_eq!(status, "HTTP/1.1 200 OK");
-    assert_eq!(rows, serde_json::json!([{"n": 40 * 256 * 32}]));
+    assert_eq!(rows, serde_json::json!([{"n": 40 * 256 * SECONDS}]));
     // Every batch but the last is all but full: the table took more than a message's worth.
     assert!(
         fetches > whole / proto::FETCH_MAX_BYTES,
@@ -630,21 +642,28 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
     assert_eq!(rows, serde_json::json!([{"col_0": 1}]));
     assert_eq!(fetches, 0);
 
-    // A result longer than a message crosses in parts: every row of the table, its labels twice.
+    // A result longer than a message crosses in parts: every row of the first `RETURNED`
+    // seconds, its labels twice.
+    let until = (start + Duration::from_secs(RETURNED))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let (status, rows, _) = admin_query(
         &mut requests,
         &store,
         &mut ids,
-        "SELECT time, name, labels, value, revision, labels AS again FROM stats \
-         WHERE name = 'evoserve_expert_tokens_total'",
+        &format!(
+            "SELECT time, name, labels, value, revision, labels AS again FROM stats \
+             WHERE name = 'evoserve_expert_tokens_total' AND CAST(time AS BIGINT) < {until}"
+        ),
     );
     assert_eq!(status, "HTTP/1.1 200 OK");
     let rows = rows.as_array().unwrap();
-    assert_eq!(rows.len(), 40 * 256 * 32);
+    assert_eq!(rows.len(), 40 * 256 * RETURNED as usize);
     let length = serde_json::to_vec(rows).unwrap().len();
     assert!(length > bound, "a result of {length} bytes fits a message");
     let total: f64 = rows.iter().map(|row| row["value"].as_f64().unwrap()).sum();
-    assert_eq!(total, totals.values().sum::<f64>());
+    assert_eq!(total, returned);
 
     // `events` reads the same way: 300,000 log events, more than a message of rows and more than
     // the 65,536 a request once carried, between two revision events.
