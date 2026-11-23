@@ -37,6 +37,12 @@
 //!   thread hands the holds it ends to the contexts' release thread
 //!   ([`Contexts::release`]), which drops them in turn.
 //!
+//! - A peer's staging on a GPU ([`super::staging`]) is device storage the Transfer Server
+//!   creates for that peer alone, so its bytes count in every quota of the GPU too, as
+//!   [`Item::Staging`]: a chunk is reserved before it is created ([`Hold::reserve_staging`]),
+//!   and its reservation ends once the chunk's storage is released. The chunk's hold keeps the
+//!   GPU's session, and so its context's reservation, while the peer's staging lives.
+//!
 //! The main thread, which holds the connection to the server, places the
 //! reservations ([`Reservations`]); a session starts on the thread that first uses
 //! the GPU, never on the main thread, which waits for no reservation.
@@ -50,8 +56,9 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext};
+use ::storage::protocol::Item;
 use evoserve::kv::Transport;
+use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext};
 
 use super::network::Network;
 use super::storage::{HostMap, Mapping};
@@ -84,12 +91,13 @@ pub(super) struct GpuContext {
 }
 
 /// A change of a GPU's reservation the main thread places in the server's
-/// quotas ([`Request::Quota`](::storage::protocol::Request::Quota) of
-/// [`Item::TransferContext`](::storage::protocol::Item::TransferContext)).
+/// quotas ([`Request::Quota`](::storage::protocol::Request::Quota)): of the
+/// context ([`Item::TransferContext`]) or of the peers' stagings ([`Item::Staging`]).
 pub(super) struct Reservation {
     pub(super) gpu: [u8; 16],
     pub(super) total: u64,
-    /// The context's bytes; 0 ends the reservation.
+    pub(super) item: Item,
+    /// The item's bytes on the GPU in all; 0 ends the reservation.
     pub(super) bytes: u64,
     /// Where the server's response goes: a refusal's message, or nothing when
     /// it reserved. `None` for an ending, which is never refused.
@@ -198,6 +206,7 @@ impl Contexts {
                         changing: false,
                     }),
                     changed: Condvar::new(),
+                    staging: Mutex::new(0),
                 })
             })
             .collect();
@@ -334,6 +343,10 @@ pub(super) struct Slot {
     state: Mutex<State>,
     /// Signalled when a session started or closed.
     changed: Condvar,
+    /// The bytes of the peers' stagings on the GPU, as the server's quotas reserve them. The
+    /// lock is held across a reservation's wait for the server, so reservations of stagings
+    /// on one GPU are placed one at a time and each states the total of the ones before it.
+    staging: Mutex<u64>,
 }
 
 struct State {
@@ -390,6 +403,7 @@ impl Slot {
         self.reservations.send(Reservation {
             gpu: self.gpu.uuid,
             total: self.gpu.total,
+            item: Item::TransferContext,
             bytes: self.gpu.context,
             response: Some(response),
         })?;
@@ -455,6 +469,7 @@ impl Slot {
         let _ = self.reservations.send(Reservation {
             gpu: self.gpu.uuid,
             total: self.gpu.total,
+            item: Item::TransferContext,
             bytes: 0,
             response: None,
         });
@@ -537,6 +552,69 @@ impl Hold {
     /// never on the main thread, which places the reservation.
     pub(super) fn session(&self) -> Result<Arc<Session>, String> {
         self.0.slot.session()
+    }
+
+    /// Reserves `bytes` more of the peers' stagings on the GPU in every quota of the GPU, before
+    /// the caller creates a staging chunk of them; the reservation ends when the returned
+    /// reservation drops, which the caller drops once the chunk's storage is released. Waits for
+    /// the server, so never on the main thread.
+    ///
+    /// # Errors
+    ///
+    /// A quota of the GPU has no room for the bytes, or the Transfer Server stops.
+    pub(super) fn reserve_staging(&self, bytes: u64) -> Result<StagingReservation, String> {
+        let slot = &self.0.slot;
+        let mut reserved = ::service::lock(&slot.staging);
+        let total = *reserved + bytes;
+        let (response, responded) = mpsc::sync_channel(1);
+        slot.reservations.send(Reservation {
+            gpu: slot.gpu.uuid,
+            total: slot.gpu.total,
+            item: Item::Staging,
+            bytes: total,
+            response: Some(response),
+        })?;
+        responded
+            .recv()
+            .map_err(|_| "the Transfer Server stops".to_owned())?
+            .map_err(|refusal| {
+                format!(
+                    "the quotas of {} have no room for {bytes} bytes of a peer's staging: \
+                     {refusal}",
+                    slot.name()
+                )
+            })?;
+        *reserved = total;
+        Ok(StagingReservation {
+            slot: Arc::clone(slot),
+            bytes,
+        })
+    }
+}
+
+/// Bytes of a peer's staging chunk reserved in every quota of its GPU ([`Hold::reserve_staging`]).
+/// Dropping it, after the chunk's storage is unmapped, waits for the driver calls the process
+/// deferred, so the storage is free, and then ends the reservation of its bytes.
+pub(super) struct StagingReservation {
+    slot: Arc<Slot>,
+    bytes: u64,
+}
+
+impl Drop for StagingReservation {
+    fn drop(&mut self) {
+        if let Err(error) = platform::reclaim::flush() {
+            tracing::warn!(%error, gpu = %self.slot.name(), "releasing a staging chunk failed");
+        }
+        let mut reserved = ::service::lock(&self.slot.staging);
+        *reserved = reserved.saturating_sub(self.bytes);
+        // An ending is never refused: the main thread places it without a response.
+        let _ = self.slot.reservations.send(Reservation {
+            gpu: self.slot.gpu.uuid,
+            total: self.slot.gpu.total,
+            item: Item::Staging,
+            bytes: *reserved,
+            response: None,
+        });
     }
 }
 

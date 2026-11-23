@@ -107,8 +107,8 @@ use std::time::Duration;
 
 use ::storage::client::Client;
 use ::storage::protocol::{
-    Allocation, ContextBytes, Event, FabricHandle, Item, Link, LinkEnd, Move, Priority,
-    Registration, Request, Response, Role, TaskFailure, TaskStatus,
+    Allocation, ContextBytes, Event, FabricHandle, Link, LinkEnd, Move, Priority, Registration,
+    Request, Response, Role, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use platform::{DeviceId, PhysicalAllocation};
@@ -575,13 +575,15 @@ impl TransferServer {
     }
 
     /// Place `reservation` in the server's quotas: a GPU's context, reserved at
-    /// its bytes before a thread retains it, or ended once it was released.
+    /// its bytes before a thread retains it, or ended once it was released; or
+    /// the peers' stagings on a GPU, reserved before a chunk is created and
+    /// reduced once one is released.
     fn reserve(&mut self, client: &mut Client, reservation: Reservation) -> Result<(), Error> {
         let request = Request::Quota {
             gpu: reservation.gpu,
             total: reservation.total,
             limit: None,
-            reservations: vec![(Item::TransferContext, reservation.bytes)],
+            reservations: vec![(reservation.item, reservation.bytes)],
         };
         let id = client.submit(&request, &[])?;
         match reservation.response {
