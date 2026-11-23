@@ -12,7 +12,7 @@ use evoserve::compute::collective;
 
 use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
 use crate::config::Config;
-use crate::dspark::Dspark;
+use crate::dspark::{Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, Hashing};
 use crate::hyper::{Connection, NormQuant, Spread, Streams};
 use crate::kernels::{
@@ -390,7 +390,8 @@ impl Model for DeepseekV41 {
             step.hashes = Some(hashing.hash(ids, positions, offsets)?);
         }
 
-        let mut captured: Vec<Tensor> = Vec::with_capacity(3);
+        // The inputs of the drafter's target layers, each in its capture slot.
+        let mut captured: [Option<Tensor>; TARGET_LAYERS] = Default::default();
         let mut pre = None;
         let mut pre_input = None;
         for (layer_id, block) in self.blocks.iter().enumerate() {
@@ -402,9 +403,9 @@ impl Model for DeepseekV41 {
             let (next, spread, next_input) =
                 block.forward(&h, pre, pre_input, next_attn_norm, &self.streams, &mut step)?;
             if let Some(dspark) = &self.dspark
-                && dspark.target_layers.contains(&layer_id)
+                && let Some(slot) = dspark.target_layers.slot(layer_id)
             {
-                captured.push(h);
+                captured[slot] = Some(h);
             }
             h = next;
             pre = Some(spread);
@@ -437,7 +438,7 @@ impl Model for DeepseekV41 {
             .drafter
             .as_mut()
             .ok_or_else(|| Error::new("DSpark drafter enabled without lent `drafter` context"))?;
-        let main_x = dspark.combine_hidden(&captured[0], &captured[1], &captured[2])?;
+        let main_x = dspark.combine_hidden(&captured)?;
         drop(captured);
 
         if is_verify {
