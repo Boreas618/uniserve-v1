@@ -1135,14 +1135,28 @@ impl ShadowSession {
                     FailedVerify::clean(format!("aiming shadow rank: {e:#}"))
                 })?;
                 let experts = aimed.experts();
-                let meta = aimed.load_text(&nn::MetaWeights::new(), &experts).map_err(|e| {
-                    cleanup_tables(&self.ranks);
-                    FailedVerify::clean(format!("meta-loading candidate model: {e:#}"))
-                })?;
                 let unserved = Arc::new(
                     crate::modules::kernels::generation(generation)
                         .with_sources(Arc::clone(&sources)),
                 );
+                // Key any open-time kernels in `Model::open` against the candidate generation's
+                // sources rather than falling back to the base startup sources.
+                let open_ctx = ops::Context::meta(None);
+                open_ctx.set_kernels(Arc::clone(&unserved));
+                open_ctx.record_launches();
+                let meta = {
+                    let _guard = open_ctx.enter();
+                    aimed.load_text(&nn::MetaWeights::new(), &experts)
+                }
+                .map_err(|e| {
+                    cleanup_tables(&self.ranks);
+                    FailedVerify::clean(format!("meta-loading candidate model: {e:#}"))
+                })?;
+                let open_keys: crate::modules::kernels::Keys = open_ctx
+                    .take_launches()
+                    .into_iter()
+                    .map(|(operator, key, ..)| (operator, key))
+                    .collect();
                 let (
                     candidate_profiles,
                     mut candidate_entries,
@@ -1156,7 +1170,7 @@ impl ShadowSession {
                         cleanup_tables(&self.ranks);
                         FailedVerify::clean(format!("profiling candidate model: {e:#}"))
                     })?;
-                candidate_entries.extend(meta.open_keys().iter().cloned());
+                candidate_entries.extend(open_keys);
 
                 let all_keys = crate::modules::kernels::module_keys(&candidate_entries).map_err(
                     |e| {
