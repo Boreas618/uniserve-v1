@@ -189,5 +189,176 @@ output_throughput = "higher"
 experiment = "E4 composition"
 protocol = "tools/cases/composition/protocol.md"
 
+[benchmarks.single-low]
+server = "single"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+
+[benchmarks.single-low.load]
+num_prompts = 2400
+request_rate = 14.0
+warmup_requests = 8
+seed = 42
+request_timeout_s = 3600.0
+
+[benchmarks.single-low.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.single-low.metrics]
+output_throughput = "higher"
+
+[benchmarks.single-low.provenance]
+experiment = "E4 composition"
+protocol = "tools/cases/composition/protocol.md"
+
+[benchmarks.single-high]
+server = "single"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+
+[benchmarks.single-high.load]
+num_prompts = 2400
+request_rate = 28.0
+warmup_requests = 8
+seed = 42
+request_timeout_s = 3600.0
+
+[benchmarks.single-high.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.single-high.metrics]
+output_throughput = "higher"
+
+[benchmarks.single-high.provenance]
+experiment = "E4 composition"
+protocol = "tools/cases/composition/protocol.md"
+
+[benchmarks.role-low]
+server = "role"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+
+[benchmarks.role-low.load]
+num_prompts = 2400
+request_rate = 14.0
+warmup_requests = 8
+seed = 42
+request_timeout_s = 3600.0
+
+[benchmarks.role-low.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.role-low.metrics]
+output_throughput = "higher"
+
+[benchmarks.role-low.provenance]
+experiment = "E4 composition"
+protocol = "tools/cases/composition/protocol.md"
+
+[benchmarks.role-high]
+server = "role"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+
+[benchmarks.role-high.load]
+num_prompts = 2400
+request_rate = 28.0
+warmup_requests = 8
+seed = 42
+request_timeout_s = 3600.0
+
+[benchmarks.role-high.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.role-high.metrics]
+output_throughput = "higher"
+
+[benchmarks.role-high.provenance]
+experiment = "E4 composition"
+protocol = "tools/cases/composition/protocol.md"
+
+[benchmarks.tenant-low]
+server = "tenant"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+
+[benchmarks.tenant-low.load]
+num_prompts = 2400
+request_rate = 14.0
+warmup_requests = 8
+seed = 42
+request_timeout_s = 3600.0
+
+[benchmarks.tenant-low.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.tenant-low.metrics]
+output_throughput = "higher"
+
+[benchmarks.tenant-low.provenance]
+experiment = "E4 composition"
+protocol = "tools/cases/composition/protocol.md"
+
+[benchmarks.tenant-high]
+server = "tenant"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+
+[benchmarks.tenant-high.load]
+num_prompts = 2400
+request_rate = 28.0
+warmup_requests = 8
+seed = 42
+request_timeout_s = 3600.0
+
+[benchmarks.tenant-high.sampling]
+temperature = 0.0
+top_p = 1.0
+sampling_seed = 42
+ignore_eos = true
+stream = true
+
+[benchmarks.tenant-high.metrics]
+output_throughput = "higher"
+
+[benchmarks.tenant-high.provenance]
+experiment = "E4 composition"
+protocol = "tools/cases/composition/protocol.md"
+
 [suites]
-calibration = { points = ["alone", "calibration"] }
+capacity = { points = ["alone", "calibration"] }
+single-rates = { points = ["single-low", "single-high"] }
+role-rates = { points = ["role-low", "role-high"] }
+tenant-rates = { points = ["tenant-low", "tenant-high"] }

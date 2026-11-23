@@ -3,7 +3,7 @@
 `python3 profiles.py [--capacity REQ_PER_S]` writes `profiles.toml` beside this
 script (protocol.md):
 
-- `alone`, `calibration` (server `single`, suite `calibration`): each
+- `alone`, `calibration` (server `single`, suite `capacity`): each
   tenant's rows one at a time, and a closed loop of `CALIBRATION_STREAMS`
   streams over the rows, whose request throughput is the capacity;
 - `slice-<config>`: `SLICE_PROMPTS` rows at `SLICE_RATE`, a probe of the setup;
@@ -168,7 +168,7 @@ def main() -> None:
             None,
             8,
         )
-    suites = {"calibration": ["alone", "calibration"]}
+    suites = {"capacity": ["alone", "calibration"]}
     if args.capacity is not None:
         rates = {
             "low": round(LOW * args.capacity, 1),
