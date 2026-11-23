@@ -47,7 +47,8 @@
 //! The thread acts on its inputs at one place per input, and there each
 //! pool's [`Watch`] sees them: when the server's options say so, a trace of
 //! every input and completion ([`Trace`], the architecture documentation), whose
-//! replay checks the pool's tables after every input.
+//! replay checks the pool's tables after every input. Each pool's [`Ledger`] counts
+//! its inputs and their host time, and the thread logs it every ten seconds.
 //!
 //! An exec of the process freezes the thread: it takes no request and reads
 //! no `completed` word, so no work starts, while the tasks run to their end
@@ -66,7 +67,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use service::{Wake, Waker};
@@ -361,6 +362,76 @@ struct Deployment {
     next: ClientId,
     /// Whether the pool changed since its capacity words were written.
     dirty: bool,
+    /// What the pool's inputs cost the thread since the account last reported.
+    ledger: Ledger,
+}
+
+/// How often a pool's thread reports what its pool's inputs cost, while it takes any.
+const LEDGER_PERIOD: Duration = Duration::from_secs(10);
+
+/// The inputs a buffer pool took and the host time it spent on them, by kind, since its last
+/// report: the cost of the memory ledger's operations, which the thread logs every
+/// [`LEDGER_PERIOD`] in which the pool took any (`the buffer pool's ledger`). The account only
+/// observes; each input is timed by two reads of the monotonic clock around the pool's call.
+#[derive(Debug)]
+struct Ledger {
+    /// Requests taken from the submission queues (`BufferPool::take`).
+    requests: u64,
+    /// `completed` words acted on (`BufferPool::advance`).
+    completed: u64,
+    /// Clock ticks (`BufferPool::tick`), one a turn.
+    ticks: u64,
+    /// Host nanoseconds of the three, in the same order.
+    nanos: [u64; 3],
+    /// The start of the period the account covers.
+    since: Instant,
+}
+
+impl Ledger {
+    fn new() -> Self {
+        Self {
+            requests: 0,
+            completed: 0,
+            ticks: 0,
+            nanos: [0; 3],
+            since: Instant::now(),
+        }
+    }
+
+    /// Adds the time since `started` to the input kind `kind` (0 request, 1 completed, 2 tick).
+    fn add(&mut self, kind: usize, started: Instant) {
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.nanos[kind] = self.nanos[kind].saturating_add(nanos);
+        match kind {
+            0 => self.requests += 1,
+            1 => self.completed += 1,
+            _ => self.ticks += 1,
+        }
+    }
+
+    /// Logs the period's account once it has lasted [`LEDGER_PERIOD`], and starts the next; a
+    /// period in which the pool took no request or `completed` word is not logged.
+    fn report(&mut self, deployment: &str) {
+        let period = self.since.elapsed();
+        if period < LEDGER_PERIOD {
+            return;
+        }
+        if self.requests + self.completed > 0 {
+            let micros = |nanos: u64| nanos / 1_000;
+            tracing::info!(
+                deployment,
+                period_ms = u64::try_from(period.as_millis()).unwrap_or(u64::MAX),
+                requests = self.requests,
+                completed = self.completed,
+                ticks = self.ticks,
+                request_us = micros(self.nanos[0]),
+                completed_us = micros(self.nanos[1]),
+                tick_us = micros(self.nanos[2]),
+                "the buffer pool's ledger"
+            );
+        }
+        *self = Self::new();
+    }
 }
 
 /// The buffer pool's end of one scheduler's queue pair.
@@ -532,6 +603,7 @@ impl Deployment {
             queues: BTreeMap::new(),
             next: 1,
             dirty: true,
+            ledger: Ledger::new(),
         }
     }
 
@@ -579,7 +651,9 @@ impl Deployment {
                     if completed != *last {
                         *last = completed;
                         busy = true;
+                        let started = Instant::now();
                         self.pool.advance(queue.0, *group, completed);
+                        self.ledger.add(1, started);
                         let input = || Input::Completed(queue.0, *group, completed);
                         self.watch.acted(deployment, input);
                     }
@@ -600,7 +674,9 @@ impl Deployment {
                     busy = true;
                     match Request::decode(&record) {
                         Ok((id, request)) => {
+                            let started = Instant::now();
                             self.pool.take(*queue, id, request);
+                            self.ledger.add(0, started);
                         }
                         Err(error) => {
                             tracing::warn!(deployment, scheduler = queue.1, %error, "an engine submitted a record of no request");
@@ -619,7 +695,10 @@ impl Deployment {
                 }
             }
         }
+        let started = Instant::now();
         let late = self.pool.tick(now);
+        self.ledger.add(2, started);
+        self.ledger.report(deployment);
         self.watch.ticked(deployment, now, late);
 
         let delivered = self.deliver(deployment);

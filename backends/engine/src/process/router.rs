@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use proto::config::{EngineConfig, Package};
 use proto::request::{GenerationRequest, wire};
@@ -476,6 +477,11 @@ impl Router {
             .served
             .as_mut()
             .ok_or_else(|| "router registry unavailable".to_owned())?;
+        // The decision's host time and fuel, from its lend to its checked answer, go to the
+        // process's routing account (`scheduler::cost::ROUTES`); what the registry ran before
+        // (its `main`s) is not this decision's fuel.
+        let started = Instant::now();
+        served.registry.take_fuel();
         let mut call = |method: u32, input: &[u8]| {
             served
                 .registry
@@ -502,10 +508,14 @@ impl Router {
                 })
                 .collect::<Vec<_>>()
         });
-        if let Some(failure) = schedule.failure() {
-            return Err(failure.to_string());
-        }
-        checked(answer, fields.pending, &budget)
+        let failure = schedule.failure();
+        let fuel = served.registry.take_fuel();
+        let routed = match failure {
+            Some(failure) => Err(failure.to_string()),
+            None => checked(answer, fields.pending, &budget),
+        };
+        crate::scheduler::cost::ROUTES.add(fuel, started);
+        routed
     }
 }
 
