@@ -221,12 +221,9 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
     assert!(ends.contains(&Stage::Abandoned));
 }
 
-#[test]
-fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
-    let mut u = Updater::new();
-    adopt_serving(&mut u);
-
-    // Prepare and switch both nodes into Trial.
+/// `gen_spec`'s update applied to `u`, its two nodes prepared and switched: on trial.
+fn generation_on_trial(u: &mut Updater) {
+    adopt_serving(u);
     for input in [
         Input::Apply {
             spec: gen_spec(),
@@ -270,10 +267,16 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
         },
     ] {
         u.take(input);
-        let _ = drain(&mut u);
+        let _ = drain(u);
         assert!(u.check().is_ok());
     }
     assert_eq!(u.stage_of(1), Some(Stage::Trial));
+}
+
+#[test]
+fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
+    let mut u = Updater::new();
+    generation_on_trial(&mut u);
 
     // Node 1 faults in Trial (triggering rollback across both nodes), node 0 rolls back,
     // and node 1 exits instead of reporting RolledBack: the update must settle to RolledBack.
@@ -313,6 +316,68 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
             reason: "engine crashed".to_owned(),
         }],
         now_ns: 60,
+    });
+    let _ = drain(&mut u);
+    assert!(u.check().is_ok());
+    assert_eq!(u.stage_of(1), Some(Stage::RolledBack));
+}
+
+/// A node whose rollback command does not reach it runs the generation rolled back until its
+/// process ends: it is stopped, and the rollback ends only once its exit is taken, not when its
+/// stop is asked.
+#[test]
+fn a_generation_rollback_that_does_not_reach_a_node_ends_at_its_exit() {
+    let mut u = Updater::new();
+    generation_on_trial(&mut u);
+
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "the operator".to_owned()),
+        now_ns: 40,
+    });
+    let outputs = drain(&mut u);
+    let unreached = outputs
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Command(command)
+                if command.launch() == 5
+                    && matches!(command.command(), EngineCommand::Rollback { .. }) =>
+            {
+                Some(command)
+            }
+            _ => None,
+        })
+        .expect("node 5 is told to roll back");
+    u.take(unreached.undelivered("the link closed".to_owned(), 50));
+    let outputs = drain(&mut u);
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, Output::Stop(stop) if stop.launch() == 5)),
+        "the node the rollback did not reach is stopped"
+    );
+
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "rank-0".to_owned(),
+            launch: 4,
+            report: EngineReport::RolledBack {
+                reason: "rollback requested".to_owned(),
+            },
+        }],
+        now_ns: 60,
+    });
+    let _ = drain(&mut u);
+    assert!(u.check().is_ok());
+    assert_eq!(u.stage_of(1), Some(Stage::Switching), "its stop is not its end");
+
+    u.take(Input::Events {
+        events: vec![EngineEvent::Exit {
+            host: "rank-1".to_owned(),
+            launch: 5,
+            status: "signal: 9".to_owned(),
+            reason: String::new(),
+        }],
+        now_ns: 70,
     });
     let _ = drain(&mut u);
     assert!(u.check().is_ok());
