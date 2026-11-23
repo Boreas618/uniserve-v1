@@ -27,7 +27,7 @@ use crate::contexts::{
     spec_add_request, spec_admit, spec_commit, spec_discard, spec_discard_enabled, spec_forget,
     spec_forget_enabled, spec_forward, spec_learned, spec_pick, spec_pick_enabled, spec_placed,
     spec_reclaim, spec_short, spec_stutter, spec_upper, spec_withdraw, spec_withdraw_enabled,
-    spec_preempt,
+    spec_preempt, spec_move,
     spec_dev_n, spec_dev_rec, spec_ran_count, spec_placed_count, spec_trim, commit_rest,
 };
 #[cfg(verus_keep_ghost)]
@@ -327,6 +327,9 @@ impl Serving {
                     if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
                     }
+                },
+                Some(CtxOutput::MovedGroup { from, to, copied, .. }) => {
+                    self.emit(Output::Migrate(Migrate { request: id, slot, from: from as u32, to: to as u32, copied }));
                 },
                 Some(CtxOutput::Reclaimed { block, .. }) => {
                     drained.reclaimed = true;
@@ -1188,6 +1191,184 @@ impl Serving {
         }
         self.ask_next(slot);
     }
+}
+
+impl Serving {
+    // -----------------------------------------------------------------------
+    // A change of group
+    // -----------------------------------------------------------------------
+
+    /// The request `request`, running or preempted, with no step in flight, no reservation of
+    /// the pending answer and no row on the device, moves to `group`, keeping every position it
+    /// holds: `Contexts` moves it (the shared blocks it holds that `group` does not know are
+    /// copied there under their keys), the pool performs the copy ([`Migrate`]), and its later
+    /// steps run on `group`. Any other request, an unknown group, or the request's own group is
+    /// refused.
+    fn move_group(&mut self, request: RequestId, group: GroupId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let slot = match self.slot_of(request) {
+            Some(slot) => slot,
+            None => {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            },
+        };
+        let (idle, from) = match &self.entries[slot] {
+            Some(e) => (e.id == request && !e.reserved && e.rows == 0 && match e.ended {
+                Some(_) => false,
+                None => true,
+            }, e.group),
+            None => (false, 0),
+        };
+        let held = match self.contexts.reqs[slot].state {
+            RequestState::Running | RequestState::Waiting => true,
+            _ => false,
+        };
+        if !idle || !held || self.contexts.reqs[slot].steps.len() > 0 || group == from
+            || group as usize >= self.contexts.shared.len()
+        {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+        }
+        let mut e = match self.take_entry(slot) {
+            Some(e) => e,
+            None => return,
+        };
+        let ghost taken = *self;
+        proof {
+            lemma_same_frame(pre, taken, slot as int, request);
+        }
+
+        // `Contexts` moves the request: it keeps its positions, cells and steps.
+        let ghost before = self.contexts;
+        self.contexts.move_group(slot, group as usize);
+        let ghost moved = self.contexts;
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let _ = self.drain_contexts(request, slot, group, 0, &mut none);
+        proof {
+            if !spec_stutter(before, moved) {
+                lemma_moved(before, moved, slot, group as usize);
+            }
+        }
+        let there = self.contexts.reqs[slot].group == group as usize;
+        if there {
+            e.group = group;
+        }
+        let ghost unput = *self;
+        self.put_entry(slot, Some(e));
+        if !there {
+            self.refuse();
+        }
+        proof {
+            // Moved or not, the slot's request keeps every field the agreements read.
+            if spec_stutter(before, moved) {
+                assert(moved.reqs@ == before.reqs@);
+            }
+            lemma_ctx_frame(taken, unput, slot as int, request);
+            lemma_frame_trans(pre, taken, unput, slot as int, request);
+            lemma_same_frame(unput, *self, slot as int, request);
+            lemma_frame_trans(pre, unput, *self, slot as int, request);
+            let r = self.requests.records_spec()[request];
+            let c0 = pre.contexts.reqs@[slot as int];
+            let c = self.contexts.reqs@[slot as int];
+            let e0 = pre.entries@[slot as int].unwrap();
+            let e1 = self.entries@[slot as int].unwrap();
+            assert(r == pre.requests.records_spec()[request]);
+            assert(self.spec_scheduled(request) == pre.spec_scheduled(request));
+            assert(c.steps@ == c0.steps@);
+            assert(c.state == c0.state && c.n == c0.n && c.rec@ == c0.rec@);
+            if c0.state == RequestState::Waiting {
+                assert(spec_waits(r, c0, e0, pre.spec_scheduled(request)));
+                assert(spec_waits(r, c, e1, self.spec_scheduled(request)));
+            } else {
+                assert(spec_runs(r, c0, e0, pre.spec_scheduled(request), 0));
+                assert(spec_runs(r, c, e1, self.spec_scheduled(request), 0));
+            }
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(pre, *self, slot as int, request, Set::empty());
+        }
+    }
+
+    /// The pool's identities of the shared blocks a [`Migrate`] copied: each binds the copy
+    /// `Contexts` keeps in the group under its digest, so a later [`Input::Reclaim`] of it finds
+    /// it. A digest the group does not know, or one already bound, binds nothing.
+    fn migrated(&mut self, migrated: Migrated)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let Migrated { group, blocks } = migrated;
+        let mut keys: Vec<(usize, BlockKey)> = Vec::new();
+        let mut blocks = blocks;
+        if (group as usize) < self.contexts.shared.len() {
+            while blocks.len() > 0
+                invariant
+                    self.spec_inv(),
+                    (group as usize) < self.contexts.shared@.len(),
+                decreases blocks@.len(),
+            {
+                let (block, digest) = match blocks.pop() {
+                    Some(b) => b,
+                    None => break,
+                };
+                proof {
+                    assert(self.contexts.shared@[group as int].wf());
+                }
+                match self.contexts.shared[group as usize].get(&digest) {
+                    Some(entry) => {
+                        let unbound = match entry.id {
+                            Some(_) => false,
+                            None => true,
+                        };
+                        if unbound {
+                            keys.push((block, BlockKey {
+                                ver: entry.ver,
+                                ctx: entry.ctx,
+                                form: entry.form,
+                                digest,
+                                tokens: Ghost(entry.tokens@),
+                            }));
+                        }
+                    },
+                    None => {},
+                }
+            }
+        }
+        self.learned(Learned { group, blocks: keys });
+    }
+}
+
+/// `MoveGroup` of an idle request: it is in the new group with every position, cell, step and
+/// its record kept, and no other request changed.
+proof fn lemma_moved(pre: Contexts, post: Contexts, slot: usize, group: usize)
+    requires
+        spec_move(pre, post, slot, group),
+    ensures
+        post.reqs@.len() == pre.reqs@.len(),
+        forall|s: int| 0 <= s < pre.reqs@.len() && s != slot ==> #[trigger] post.reqs@[s] == pre.reqs@[s],
+        post.reqs@[slot as int].group == group,
+        post.reqs@[slot as int].state == pre.reqs@[slot as int].state,
+        post.reqs@[slot as int].rec@ == pre.reqs@[slot as int].rec@,
+        post.reqs@[slot as int].n == pre.reqs@[slot as int].n,
+        post.reqs@[slot as int].steps@ == pre.reqs@[slot as int].steps@,
+{
+    reveal(spec_move);
 }
 
 /// `Preempt` of an idle running request: it waits with no position and no step, its record
@@ -3737,6 +3918,8 @@ impl Machine for Serving {
             Input::Cancelled { request } => self.cancelled(request),
             Input::Preempt { request } => self.preempt(request),
             Input::Resume { request } => self.resume(request),
+            Input::MoveGroup { request, group } => self.move_group(request, group),
+            Input::Migrated(migrated) => self.migrated(migrated),
             Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),
             Input::Nexted(nexted) => self.nexted(nexted),
