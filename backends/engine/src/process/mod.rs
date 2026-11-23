@@ -2628,6 +2628,8 @@ impl MainProcess {
         built: (crate::modules::Built, Option<crate::modules::Built>),
         result: Result<()>,
     ) {
+        // When the control thread took the swap's end from the operations thread.
+        service::logging::phase("installed", std::time::Instant::now());
         if let Err(error) = result {
             return self.operated(front, id, Err(error));
         }
@@ -2640,6 +2642,8 @@ impl MainProcess {
         crate::probes::serve(&self.options.builtins, self.options.package.as_ref());
         *service::lock(&self.controller) = None;
         self.operated(front, id, Ok(Some(reports::program_applied(true, built))));
+        // When the reply left: the daemon's `program` phase ends once its updater takes it.
+        service::logging::phase("replied", std::time::Instant::now());
         self.keep_program(replaced);
     }
 
