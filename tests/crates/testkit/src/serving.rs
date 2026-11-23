@@ -17,6 +17,15 @@ use proto::config::{EngineArgs, WorkerGroupConfig};
 /// they wait for, long before it.
 pub const LONG: Duration = Duration::from_secs(60);
 
+/// The bound of a test's wait for an engine's start, which builds the module of its packages:
+/// the registry's limit of one build (`registry::BUILD_TIMEOUT`), past which the build and the
+/// start fail, and [`LONG`] for every other step of the start. A build waits behind every other
+/// build of the same package on the host (its build lock), whose own sources may have changed
+/// since the last, so the time a start takes on a host of other engines and other source trees
+/// is no defect's, while a start that fails ends the wait at once: the engine states `Failed`
+/// or closes its interfaces.
+pub const START_TIMEOUT: Duration = registry::BUILD_TIMEOUT.saturating_add(LONG);
+
 /// A kernel a test's generation holds and never launches: the C library's `getpid`, which takes
 /// no argument and touches no state, stands in for a package's launch entry, so a runner's
 /// generation, its graphs' bindings and their comparisons hold entries without a device.

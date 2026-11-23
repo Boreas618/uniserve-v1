@@ -31,7 +31,7 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use service::{Connection, Listener};
 use testkit::LONG;
-use testkit::serving::{DEPLOYMENT, StorageServer};
+use testkit::serving::{DEPLOYMENT, START_TIMEOUT, StorageServer};
 
 /// The launch of epoch 1's one main process, serving the Qwen3-MoE fixture on one rank of one
 /// group on the meta device, with one scheduler, as engine 1 of the scheduler node; its daemon's
@@ -579,7 +579,7 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
         _claim: _held,
         ..
     } = started(directory.path(), &launch, &storage, &[]);
-    until(&mut requests, LONG, |kind| match kind {
+    until(&mut requests, START_TIMEOUT, |kind| match kind {
         from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
             Some(())
         }
@@ -778,7 +778,7 @@ fn a_statement_waiting_for_its_rows_delays_neither_metrics_nor_another_statement
         _claim: _held,
         ..
     } = started(directory.path(), &launch, &storage, &[]);
-    until(&mut requests, LONG, |kind| match kind {
+    until(&mut requests, START_TIMEOUT, |kind| match kind {
         from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
             Some(())
         }
@@ -1209,7 +1209,7 @@ impl Reserved {
 /// Reads the start of an epoch of two processes to its end: the scheduler node `a` states
 /// `Serving` with its one scheduler, and both report their first generation to their daemons.
 fn both_serve(a: &mut Daemon, b: &mut Daemon) {
-    let info = until(&mut a.requests, LONG, |kind| match kind {
+    let info = until(&mut a.requests, START_TIMEOUT, |kind| match kind {
         from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
             Some(state.info.expect("a serving engine states what it serves"))
         }
