@@ -197,7 +197,7 @@ def _step(
     kernels._gated_delta_rule_kernel[(VALUE_DIM // block, VALUE_HEADS, grid_rows)](
         query, key, value, a, b, inputs["a_log"], inputs["dt_bias"], offsets_t, queries, lengths,
         blocks, no_checkpoint, no_checkpoint, token_blocks, states, out, row_stride,
-        gate_stride, block_stride, scale, 0, recurrent_tokens,
+        gate_stride, block_stride, scale, 0, recurrent_tokens, tokens,
         KEY_HEADS=KEY_HEADS, VALUE_HEADS=VALUE_HEADS, KEY_DIM=KEY_DIM, VALUE_DIM=VALUE_DIM,
         BLOCK=block, VALUE_ROWS=False, num_warps=4,
     )  # fmt: skip
