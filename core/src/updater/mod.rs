@@ -111,12 +111,14 @@
 //!     fn perform(&mut self, output: Output) {
 //!         let report = match output {
 //!             Output::Command(command) => match command.command() {
-//!                 EngineCommand::Prepare => EngineReport::Prepared {
+//!                 EngineCommand::Prepare { update } => EngineReport::Prepared {
 //!                     generation: 2,
 //!                     uncompared: Vec::new(),
+//!                     update: *update,
 //!                 },
-//!                 EngineCommand::Switch { generation } => EngineReport::Switched {
+//!                 EngineCommand::Switch { generation, update } => EngineReport::Switched {
 //!                     generation: *generation,
+//!                     update: *update,
 //!                 },
 //!                 _ => return,
 //!             },

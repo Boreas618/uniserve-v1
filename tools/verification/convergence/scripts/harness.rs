@@ -115,6 +115,8 @@ struct GenEnv {
     gst: BTreeMap<u64, &'static str>,
     cur_gen: BTreeMap<u64, u64>,
     next_gen: BTreeMap<u64, u64>,
+    /// The update each engine's last generation command named, which its reports echo.
+    tag: BTreeMap<u64, u64>,
     installed: BTreeMap<u64, BTreeSet<(&'static str, u64)>>,
     graph: BTreeMap<u64, BTreeMap<&'static str, u64>>,
     released: BTreeMap<u64, BTreeSet<u64>>,
@@ -160,6 +162,7 @@ impl GenEnv {
             gst,
             cur_gen,
             next_gen,
+            tag: BTreeMap::new(),
             installed,
             graph,
             released,
@@ -241,20 +244,23 @@ impl GenEnv {
     fn receive_one(&mut self, l: u64) {
         let cmd = self.cmds.get_mut(&l).unwrap().remove(0);
         match cmd {
-            EngineCommand::Prepare => {
+            EngineCommand::Prepare { update } => {
+                self.tag.insert(l, update);
                 self.gst.insert(l, "preparing");
                 self.next_gen.insert(l, 2);
             }
-            EngineCommand::Switch { generation } => {
+            EngineCommand::Switch { generation, update } => {
+                self.tag.insert(l, update);
                 if l == 1 {
                     self.gst.insert(1, "switching");
                     self.stream.push(StreamJob::Policy { g: generation });
                 } else {
                     self.gst.insert(l, "trial");
-                    self.wake_report(l, EngineReport::Switched { generation });
+                    self.wake_report(l, EngineReport::Switched { generation, update });
                 }
             }
-            EngineCommand::Rollback { .. } => {
+            EngineCommand::Rollback { update, .. } => {
+                self.tag.insert(l, update);
                 let g = self.next_gen[&l];
                 let kept = self.cur_gen[&l];
                 let was_active = matches!(self.gst[&l], "switching" | "trial");
@@ -277,10 +283,11 @@ impl GenEnv {
                     l,
                     EngineReport::RolledBack {
                         reason: "rolled_back".to_owned(),
+                        update,
                     },
                 );
             }
-            EngineCommand::Commit => {
+            EngineCommand::Commit { .. } => {
                 let old_g = self.cur_gen[&l];
                 let next_g = self.next_gen[&l];
                 self.gst.insert(l, "steady");
@@ -302,6 +309,7 @@ impl GenEnv {
             EngineReport::Prepared {
                 generation: g,
                 uncompared: Vec::new(),
+                update: self.tag.get(&l).copied().unwrap_or(0),
             },
         );
     }
@@ -343,7 +351,8 @@ impl GenEnv {
         if release_at_switch {
             self.stream.push(StreamJob::Release { g: kept });
         }
-        self.wake_report(1, EngineReport::Switched { generation: g });
+        let update = self.tag.get(&1).copied().unwrap_or(0);
+        self.wake_report(1, EngineReport::Switched { generation: g, update });
     }
 
     fn form_batch(&mut self, b: &'static str) {
@@ -942,7 +951,7 @@ impl EpochEnv {
                 EngineCommand::Drain { .. } => {
                     self.eng_life.insert(l, "draining");
                 }
-                EngineCommand::Grow => {
+                EngineCommand::Grow { .. } => {
                     let ep = self.eng_epoch[&l];
                     let hs: BTreeSet<u64> = self
                         .eng_epoch

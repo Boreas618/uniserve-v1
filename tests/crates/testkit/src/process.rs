@@ -49,6 +49,9 @@ pub struct Engine {
     /// The room its start asks for before it parks, when armed: the ask's id and each GPU's
     /// identity with the bytes its quota must hold.
     wanting: Option<(u64, Vec<GpuRoom>)>,
+    /// The update its last generation command named, which the reports of its generation
+    /// echo (`proto::UPDATE_TAGS`).
+    update: u64,
 }
 
 impl Engine {
@@ -66,6 +69,7 @@ impl Engine {
 
     fn new(launch_generation: u64, lifecycle: EngineState) -> Self {
         Self {
+            update: 0,
             launch_generation,
             lifecycle,
             generation: 1,
@@ -185,6 +189,7 @@ impl Engine {
         self.prepared = None;
         report(report::Kind::RolledBack(process::RolledBack {
             reason: reason.to_owned(),
+            update: self.update,
         }))
     }
 
@@ -196,23 +201,29 @@ impl Engine {
         };
         self.received.push(kind.clone());
         match kind {
-            command::Kind::Prepare(_) => match self.prepare_refusal.take() {
-                Some(reason) => {
-                    vec![report(report::Kind::PrepareFailed(
-                        process::PrepareFailed { reason },
-                    ))]
+            command::Kind::Prepare(prepare) => {
+                self.update = prepare.update;
+                match self.prepare_refusal.take() {
+                    Some(reason) => {
+                        vec![report(report::Kind::PrepareFailed(process::PrepareFailed {
+                            reason,
+                            update: prepare.update,
+                        }))]
+                    }
+                    None => {
+                        let generation = self.generation + 1;
+                        self.prepared = Some(generation);
+                        vec![report(report::Kind::Prepared(process::Prepared {
+                            generation,
+                            uncompared: Vec::new(),
+                            module_keys: Vec::new(),
+                            update: prepare.update,
+                        }))]
+                    }
                 }
-                None => {
-                    let generation = self.generation + 1;
-                    self.prepared = Some(generation);
-                    vec![report(report::Kind::Prepared(process::Prepared {
-                        generation,
-                        uncompared: Vec::new(),
-                        module_keys: Vec::new(),
-                    }))]
-                }
-            },
+            }
             command::Kind::Switch(switch) => {
+                self.update = switch.update;
                 if let Some(reason) = self.switch_fault.take() {
                     return vec![self.rolled_back(&reason)];
                 }
@@ -226,13 +237,17 @@ impl Engine {
                 self.kept = Some(std::mem::replace(&mut self.generation, switch.generation));
                 vec![report(report::Kind::Switched(process::Switched {
                     generation: switch.generation,
+                    update: switch.update,
                 }))]
             }
             command::Kind::Commit(_) => {
                 self.kept = None;
                 vec![report(report::Kind::Committed(process::Committed {}))]
             }
-            command::Kind::Rollback(rollback) => vec![self.rolled_back(&rollback.reason)],
+            command::Kind::Rollback(rollback) => {
+                self.update = rollback.update;
+                vec![self.rolled_back(&rollback.reason)]
+            }
             command::Kind::Drain(drain) => {
                 self.lifecycle = EngineState::Parked;
                 self.prepared = None;
@@ -418,20 +433,25 @@ mod tests {
                 generation: 2,
                 uncompared: Vec::new(),
                 module_keys: Vec::new(),
+                update: 0,
             }))
         );
         assert_eq!(engine.generation(), 1, "serving is untouched");
 
         let switched = engine.command(kind(command::Kind::Switch(process::Switch {
             generation: 2,
+            update: 3,
         })));
         assert_eq!(
             switched[0].kind,
-            Some(report::Kind::Switched(process::Switched { generation: 2 }))
+            Some(report::Kind::Switched(process::Switched {
+                generation: 2,
+                update: 3
+            }))
         );
         assert_eq!(engine.generation(), 2);
 
-        engine.command(kind(command::Kind::Commit(process::Commit {})));
+        engine.command(kind(command::Kind::Commit(process::Commit::default())));
         let rolled = engine.command(kind(command::Kind::Rollback(process::Rollback::default())));
         assert!(matches!(rolled[0].kind, Some(report::Kind::RolledBack(_))));
         assert_eq!(engine.generation(), 2, "nothing is kept after a commit");
@@ -445,14 +465,17 @@ mod tests {
         engine.command(kind(command::Kind::Prepare(process::Prepare::default())));
         engine.command(kind(command::Kind::Switch(process::Switch {
             generation: 2,
+            update: 3,
         })));
         let rolled = engine.command(kind(command::Kind::Rollback(process::Rollback {
             reason: "a threshold".to_owned(),
+            update: 3,
         })));
         assert_eq!(
             rolled[0].kind,
             Some(report::Kind::RolledBack(process::RolledBack {
                 reason: "a threshold".to_owned(),
+                update: 3,
             }))
         );
         assert_eq!(engine.generation(), 1);

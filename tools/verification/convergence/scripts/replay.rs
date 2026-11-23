@@ -475,12 +475,21 @@ fn daemon(u: &Updater) -> J {
 
 fn command(launch: u64, c: &EngineCommand) -> J {
     match c {
-        EngineCommand::Prepare => J::Obj(vec![("k", s("prepare")), ("to", J::Int(launch))]),
-        EngineCommand::Switch { generation } => {
-            J::Obj(vec![("k", s("switch")), ("to", J::Int(launch)), ("g", J::Int(*generation))])
+        EngineCommand::Prepare { update } => {
+            J::Obj(vec![("k", s("prepare")), ("to", J::Int(launch)), ("n", J::Int(*update))])
         }
-        EngineCommand::Commit => J::Obj(vec![("k", s("commit")), ("to", J::Int(launch))]),
-        EngineCommand::Rollback { .. } => J::Obj(vec![("k", s("rollback")), ("to", J::Int(launch))]),
+        EngineCommand::Switch { generation, update } => J::Obj(vec![
+            ("k", s("switch")),
+            ("to", J::Int(launch)),
+            ("g", J::Int(*generation)),
+            ("n", J::Int(*update)),
+        ]),
+        EngineCommand::Commit { update } => {
+            J::Obj(vec![("k", s("commit")), ("to", J::Int(launch)), ("n", J::Int(*update))])
+        }
+        EngineCommand::Rollback { update, .. } => {
+            J::Obj(vec![("k", s("rollback")), ("to", J::Int(launch)), ("n", J::Int(*update))])
+        }
         EngineCommand::Promote { recompute, grow } => J::Obj(vec![
             ("k", s("promote")),
             ("to", J::Int(launch)),
@@ -499,7 +508,9 @@ fn command(launch: u64, c: &EngineCommand) -> J {
             ("shrink", J::Bool(*shrink)),
             ("complete", J::Bool(*complete)),
         ]),
-        EngineCommand::Grow => J::Obj(vec![("k", s("grow")), ("to", J::Int(launch))]),
+        EngineCommand::Grow { update } => {
+            J::Obj(vec![("k", s("grow")), ("to", J::Int(launch)), ("n", J::Int(*update))])
+        }
         EngineCommand::Room { id, refused } => J::Obj(vec![
             ("k", s("room")),
             ("to", J::Int(launch)),
@@ -798,6 +809,11 @@ fn apply_spec(v: &JVal) -> UpdateSpec {
     }
 }
 
+/// The update a report names (`n`); 0, an untagged report, when the behaviour states none.
+fn tag(r: &JVal) -> u64 {
+    r.try_get("n").map_or(0, JVal::as_u64)
+}
+
 fn parse_event(v: &JVal) -> EngineEvent {
     let host = v.get("host").as_str().to_owned();
     let launch = v.get("launch").as_u64();
@@ -819,15 +835,19 @@ fn parse_event(v: &JVal) -> EngineEvent {
                 "prepared" => EngineReport::Prepared {
                     generation: r.get("g").as_u64(),
                     uncompared: Vec::new(),
+                    update: tag(r),
                 },
                 "prepare_failed" => EngineReport::PrepareFailed {
                     reason: "prepare failed".to_owned(),
+                    update: tag(r),
                 },
                 "switched" => EngineReport::Switched {
                     generation: r.get("g").as_u64(),
+                    update: tag(r),
                 },
                 "rolled_back" => EngineReport::RolledBack {
                     reason: "rolled back".to_owned(),
+                    update: tag(r),
                 },
                 "parked" => EngineReport::Parked {
                     generation: r.get("g").as_u64(),

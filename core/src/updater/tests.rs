@@ -81,6 +81,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
                     report: EngineReport::Prepared {
                         generation: 2,
                         uncompared: Vec::new(),
+                                            update: 1,
                     },
                 },
                 EngineEvent::Report {
@@ -89,6 +90,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
                     report: EngineReport::Prepared {
                         generation: 2,
                         uncompared: Vec::new(),
+                                            update: 1,
                     },
                 },
             ],
@@ -99,12 +101,12 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
                 EngineEvent::Report {
                     host: "rank-0".to_owned(),
                     launch: 4,
-                    report: EngineReport::Switched { generation: 2 },
+                    report: EngineReport::Switched { generation: 2, update: 1 },
                 },
                 EngineEvent::Report {
                     host: "rank-1".to_owned(),
                     launch: 5,
-                    report: EngineReport::Switched { generation: 2 },
+                    report: EngineReport::Switched { generation: 2, update: 1 },
                 },
             ],
             now_ns: 30,
@@ -149,6 +151,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                 report: EngineReport::Prepared {
                     generation: 2,
                     uncompared: Vec::new(),
+                                    update: 1,
                 },
             }],
             now_ns: 10,
@@ -160,6 +163,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                 report: EngineReport::Prepared {
                     generation: 2,
                     uncompared: Vec::new(),
+                                    update: 1,
                 },
             }],
             now_ns: 10,
@@ -168,7 +172,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
             events: vec![EngineEvent::Report {
                 host: "rank-0".to_owned(),
                 launch: 4,
-                report: EngineReport::Switched { generation: 2 },
+                report: EngineReport::Switched { generation: 2, update: 1 },
             }],
             now_ns: 20,
         },
@@ -176,7 +180,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
             events: vec![EngineEvent::Report {
                 host: "rank-1".to_owned(),
                 launch: 5,
-                report: EngineReport::Switched { generation: 2 },
+                report: EngineReport::Switched { generation: 2, update: 1 },
             }],
             now_ns: 20,
         },
@@ -237,6 +241,7 @@ fn generation_on_trial(u: &mut Updater) {
                     report: EngineReport::Prepared {
                         generation: 2,
                         uncompared: Vec::new(),
+                                            update: 1,
                     },
                 },
                 EngineEvent::Report {
@@ -245,6 +250,7 @@ fn generation_on_trial(u: &mut Updater) {
                     report: EngineReport::Prepared {
                         generation: 2,
                         uncompared: Vec::new(),
+                                            update: 1,
                     },
                 },
             ],
@@ -255,12 +261,12 @@ fn generation_on_trial(u: &mut Updater) {
                 EngineEvent::Report {
                     host: "rank-0".to_owned(),
                     launch: 4,
-                    report: EngineReport::Switched { generation: 2 },
+                    report: EngineReport::Switched { generation: 2, update: 1 },
                 },
                 EngineEvent::Report {
                     host: "rank-1".to_owned(),
                     launch: 5,
-                    report: EngineReport::Switched { generation: 2 },
+                    report: EngineReport::Switched { generation: 2, update: 1 },
                 },
             ],
             now_ns: 30,
@@ -300,6 +306,7 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
             launch: 4,
             report: EngineReport::RolledBack {
                 reason: "rollback requested".to_owned(),
+                            update: 1,
             },
         }],
         now_ns: 50,
@@ -362,6 +369,7 @@ fn a_generation_rollback_that_does_not_reach_a_node_ends_at_its_exit() {
             launch: 4,
             report: EngineReport::RolledBack {
                 reason: "rollback requested".to_owned(),
+                            update: 1,
             },
         }],
         now_ns: 60,
@@ -386,6 +394,92 @@ fn a_generation_rollback_that_does_not_reach_a_node_ends_at_its_exit() {
     let _ = drain(&mut u);
     assert!(u.check().is_ok());
     assert_eq!(u.stage_of(1), Some(Stage::RolledBack));
+}
+
+/// The reports an earlier update's commands caused answer nothing the next update awaits
+/// (`Updater.tla` `GenerationReport`, the `SpuriousProbe` behaviour): update 1, abandoned while it
+/// prepared, has its engines' `Prepared` and `RolledBack` arrive while update 2 prepares and
+/// switches, and update 2 still prepares, switches and commits on its own reports.
+#[test]
+fn an_earlier_updates_reports_answer_nothing_the_next_update_awaits() {
+    let report = |launch: u64, report: EngineReport| EngineEvent::Report {
+        host: if launch == 4 { "rank-0" } else { "rank-1" }.to_owned(),
+        launch,
+        report,
+    };
+    let stale_prepared = |launch| {
+        report(
+            launch,
+            EngineReport::Prepared {
+                generation: 2,
+                uncompared: Vec::new(),
+                update: 1,
+            },
+        )
+    };
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: UpdateSpec {
+            number: 2,
+            ..gen_spec()
+        },
+        now_ns: 10,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Events {
+        events: vec![stale_prepared(4), stale_prepared(5)],
+        now_ns: 20,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.stage_of(2), Some(Stage::Preparing), "update 1's prepared is not update 2's");
+
+    for launch in [4, 5] {
+        u.take(Input::Events {
+            events: vec![report(
+                launch,
+                EngineReport::Prepared {
+                    generation: 2,
+                    uncompared: Vec::new(),
+                    update: 2,
+                },
+            )],
+            now_ns: 30,
+        });
+        let _ = drain(&mut u);
+    }
+    assert_eq!(u.stage_of(2), Some(Stage::Switching));
+    u.take(Input::Events {
+        events: vec![report(
+            4,
+            EngineReport::RolledBack {
+                reason: "update 1's rollback".to_owned(),
+                update: 1,
+            },
+        )],
+        now_ns: 40,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.stage_of(2), Some(Stage::Switching), "update 1's rollback is not update 2's");
+
+    for launch in [4, 5] {
+        u.take(Input::Events {
+            events: vec![report(
+                launch,
+                EngineReport::Switched {
+                    generation: 2,
+                    update: 2,
+                },
+            )],
+            now_ns: 50,
+        });
+        let _ = drain(&mut u);
+    }
+    assert_eq!(u.stage_of(2), Some(Stage::Trial));
+    u.take(Input::Commit { now_ns: 60 });
+    let _ = drain(&mut u);
+    assert!(u.check().is_ok());
+    assert_eq!(u.stage_of(2), Some(Stage::Committed));
 }
 
 /// A program update of `gen_spec`'s two replicas, whose engines of launches 4 and 5 each hold
@@ -553,7 +647,7 @@ fn a_program_the_first_replica_declines_goes_on_as_a_generation_update() {
     let prepared: BTreeSet<u64> = others
         .iter()
         .filter_map(|output| match output {
-            Output::Command(command) if *command.command() == EngineCommand::Prepare => {
+            Output::Command(command) if matches!(command.command(), EngineCommand::Prepare { .. }) => {
                 Some(command.launch())
             }
             _ => None,

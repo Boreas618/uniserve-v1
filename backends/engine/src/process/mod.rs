@@ -102,8 +102,10 @@ enum Completed {
         job: Box<dyn FnOnce() -> Result<()> + Send>,
         reply: Sender<Result<()>>,
     },
+    /// The preparation of `generation` for update `update` ended.
     Prepared {
         generation: u64,
+        update: u64,
         result: Box<Result<(Prepared, Vec<String>)>>,
     },
     Switched {
@@ -121,8 +123,10 @@ enum Completed {
         generation: u64,
         result: Result<()>,
     },
+    /// The switch back to `kept` for update `update` ended.
     RolledBack {
         kept: u64,
+        update: u64,
         reason: String,
         result: Result<()>,
     },
@@ -922,6 +926,10 @@ pub(crate) struct MainProcess {
     launch: EngineArgs,
     lifecycle: Lifecycle,
     update: Update,
+    /// The number of the daemon's update the generation update in flight (`update`) is for, which
+    /// every report of it names (`proto::UPDATE_TAGS`); the last such update once none is in
+    /// flight.
+    updating: u64,
     /// The generation that executes; the one a trial keeps, once a switch took effect; and what a
     /// preparation made ready.
     generation: u64,
@@ -1130,6 +1138,7 @@ impl MainProcess {
             launch,
             lifecycle: Lifecycle::Starting,
             update: Update::Steady,
+            updating: 0,
             // A start installs the epoch's module set as its first generation, with nothing kept.
             generation: ranks::FIRST_GENERATION,
             kept: None,
@@ -1968,7 +1977,11 @@ impl MainProcess {
                 job,
                 reply,
             } => self.make_room(generation, job, reply),
-            Completed::Prepared { generation, result } => self.prepared(generation, *result),
+            Completed::Prepared {
+                generation,
+                update,
+                result,
+            } => self.prepared(generation, update, *result),
             Completed::Switched {
                 generation,
                 shaped,
@@ -1981,9 +1994,10 @@ impl MainProcess {
             Completed::Committed { generation, result } => self.committed(generation, result),
             Completed::RolledBack {
                 kept,
+                update,
                 reason,
                 result,
-            } => self.rolled_back(kept, reason, result),
+            } => self.rolled_back(kept, update, reason, result),
             Completed::Draining { epoch, replies } => self.draining(epoch, replies),
             Completed::DrainRepliesDone { epoch } => {
                 self.outputs_sent();
@@ -2460,8 +2474,8 @@ impl MainProcess {
         );
         match kind {
             command::Kind::Prepare(prepare) => self.prepare(prepare),
-            command::Kind::Switch(switch) => self.switch(switch.generation),
-            command::Kind::Commit(_) => self.commit(),
+            command::Kind::Switch(switch) => self.switch(switch.generation, switch.update),
+            command::Kind::Commit(commit) => self.commit(commit.update),
             command::Kind::Rollback(rollback) => {
                 let reason = if rollback.reason.is_empty() {
                     "the daemon rolled the update back".to_owned()
@@ -2470,7 +2484,8 @@ impl MainProcess {
                 };
                 match lifecycle::rollback(self.lifecycle, &mut self.update, &reason) {
                     Ok((generation, executed)) => self.roll_back(generation, executed, reason),
-                    Err(report) => self.report(report),
+                    // A refusal answers the command's own update.
+                    Err(report) => self.report(lifecycle::tagged(report, rollback.update)),
                 }
             }
             command::Kind::Drain(drain) => self.drain(drain),
@@ -2521,8 +2536,11 @@ impl MainProcess {
         let generation = match lifecycle::prepare(self.lifecycle, &mut self.update, self.generation)
         {
             Ok(generation) => generation,
-            Err(report) => return self.report(report),
+            Err(report) => return self.report(lifecycle::tagged(report, prepare.update)),
         };
+        // The generation update in flight is the prepare's update's from here on.
+        self.updating = prepare.update;
+        let updating = self.updating;
         let shaped = match self.shaped(prepare.graphs.clone()) {
             Ok(shaped) => shaped,
             Err(reason) => {
@@ -2660,6 +2678,7 @@ impl MainProcess {
                 }
                 return Completed::Prepared {
                     generation,
+                    update: updating,
                     result: Box::new(Err(error)),
                 };
             }
@@ -2749,6 +2768,7 @@ impl MainProcess {
             });
             Completed::Prepared {
                 generation,
+                update: updating,
                 result: Box::new(prepared),
             }
         }));
@@ -3066,7 +3086,12 @@ impl MainProcess {
         }));
     }
 
-    fn prepared(&mut self, generation: u64, prepared: Result<(Prepared, Vec<String>)>) {
+    fn prepared(&mut self, generation: u64, update: u64, prepared: Result<(Prepared, Vec<String>)>) {
+        // A preparation of an update the engine no longer prepares for (rolled back, and the
+        // same generation number prepared again for another) answers nothing.
+        if update != self.updating {
+            return self.discard(generation);
+        }
         // A peer's preparation is what the scheduler node's waits for before its shadow pass.
         if let Some(told) = self
             .engine
@@ -3094,6 +3119,7 @@ impl MainProcess {
                         // The generation's modules are loaded: the daemon adds every key to
                         // the record of the revision that converges.
                         module_keys: crate::modules::kernels::loaded_keys(),
+                        update,
                     },
                 )));
             }
@@ -3135,9 +3161,9 @@ impl MainProcess {
     /// scheduler, its hottest group of buckets as every rank captured them, then its kernels
     /// whole, the previous generation kept; `Switched` is reported then, which begins the trial,
     /// and the other groups switch during the trial ([`generation::Switching`]).
-    fn switch(&mut self, generation: u64) {
+    fn switch(&mut self, generation: u64, update: u64) {
         if let Err(report) = lifecycle::switch(self.lifecycle, &mut self.update, generation) {
-            return self.report(report);
+            return self.report(lifecycle::tagged(report, update));
         }
         let (Some(engine), Some(prepared)) = (self.engine.as_ref(), self.prepared.take()) else {
             lifecycle::switch_failed(&mut self.update, generation);
@@ -3248,16 +3274,19 @@ impl MainProcess {
         // graphs.
         self.announce(true);
         self.report(lifecycle::report(proto::process::report::Kind::Switched(
-            proto::process::Switched { generation },
+            proto::process::Switched {
+                generation,
+                update: self.updating,
+            },
         )));
     }
 
     /// `Commit`: the generation on trial stays, and the kept one is released after its last
     /// batch.
-    fn commit(&mut self) {
+    fn commit(&mut self, update: u64) {
         let generation = match lifecycle::commit(&mut self.update, self.generation) {
             Ok(generation) => generation,
-            Err(report) => return self.report(report),
+            Err(report) => return self.report(lifecycle::tagged(report, update)),
         };
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -3292,6 +3321,7 @@ impl MainProcess {
         let numerics = engine.numerics;
         let kept_numerics = self.kept_numerics.unwrap_or(numerics);
         let renumbered = (kept_numerics != numerics).then_some(numerics);
+        let updating = self.updating;
         self.serial(Box::new(move || {
             // The trial's buckets after its hottest group switch before the commit; a switch
             // that failed ends the trial in a rollback instead.
@@ -3310,6 +3340,7 @@ impl MainProcess {
                     limits.as_ref(),
                 );
                 return Completed::RolledBack {
+                    update: updating,
                     kept,
                     reason,
                     result: rolled,
@@ -3378,7 +3409,8 @@ impl MainProcess {
         // regions the generation mapped on its devices are given back at its next preparation,
         // once those ranks no longer address them.
         if engine.upstream.is_some() {
-            return self.rolled_back(kept, reason, Ok(()));
+            let updating = self.updating;
+            return self.rolled_back(kept, updating, reason, Ok(()));
         }
         let schedulers = engine.inboxes();
         let route = engine.groups.clone();
@@ -3400,6 +3432,7 @@ impl MainProcess {
         if let Some(switching) = &switching {
             switching.stop();
         }
+        let updating = self.updating;
         self.serial(Box::new(move || {
             let rolled = generation::rollback(
                 &schedulers,
@@ -3413,6 +3446,7 @@ impl MainProcess {
                 tracing::info!(generation, %error, "the trial's buckets stopped switching");
             }
             Completed::RolledBack {
+                update: updating,
                 kept,
                 reason,
                 result: rolled,
@@ -3443,7 +3477,7 @@ impl MainProcess {
     }
 
     /// A switch back to `kept` ended.
-    fn rolled_back(&mut self, kept: u64, reason: String, rolled: Result<()>) {
+    fn rolled_back(&mut self, kept: u64, update: u64, reason: String, rolled: Result<()>) {
         if let Err(error) = rolled {
             let reason = format!("the rollback to generation {kept} failed: {error:#}");
             return self.fail(
@@ -3471,7 +3505,7 @@ impl MainProcess {
         // bounds.
         self.announce(true);
         self.grow_after_update();
-        self.report(lifecycle::rolled_back(reason));
+        self.report(lifecycle::tagged(lifecycle::rolled_back(reason), update));
     }
 
     /// `Drain`: every scheduler admits nothing more and steps its requests in flight until each

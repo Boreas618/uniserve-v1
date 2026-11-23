@@ -489,15 +489,19 @@ fn report_to_core(report: &Report) -> Option<core::EngineReport> {
         Some(report::Kind::Prepared(p)) => Some(core::EngineReport::Prepared {
             generation: p.generation,
             uncompared: p.uncompared.clone(),
+            update: p.update,
         }),
         Some(report::Kind::PrepareFailed(f)) => Some(core::EngineReport::PrepareFailed {
             reason: f.reason.clone(),
+            update: f.update,
         }),
         Some(report::Kind::Switched(s)) => Some(core::EngineReport::Switched {
             generation: s.generation,
+            update: s.update,
         }),
         Some(report::Kind::RolledBack(r)) => Some(core::EngineReport::RolledBack {
             reason: r.reason.clone(),
+            update: r.update,
         }),
         Some(report::Kind::Parked(p)) => Some(core::EngineReport::Parked {
             generation: p.generation,
@@ -531,15 +535,16 @@ pub(crate) fn command_from_core(
     target: Option<&Epoch>,
 ) -> process::Command {
     let kind = match cmd {
-        core::EngineCommand::Prepare => command::Kind::Prepare(process::Prepare {
+        core::EngineCommand::Prepare { update } => command::Kind::Prepare(process::Prepare {
             graphs: target.map(|t| (&t.engine.graph_options()).into()),
+            update,
         }),
-        core::EngineCommand::Switch { generation } => {
-            command::Kind::Switch(process::Switch { generation })
+        core::EngineCommand::Switch { generation, update } => {
+            command::Kind::Switch(process::Switch { generation, update })
         }
-        core::EngineCommand::Commit => command::Kind::Commit(process::Commit {}),
-        core::EngineCommand::Rollback { reason } => {
-            command::Kind::Rollback(process::Rollback { reason })
+        core::EngineCommand::Commit { update } => command::Kind::Commit(process::Commit { update }),
+        core::EngineCommand::Rollback { reason, update } => {
+            command::Kind::Rollback(process::Rollback { reason, update })
         }
         core::EngineCommand::Promote { recompute, grow } => {
             command::Kind::Promote(process::Promote { recompute, grow })
@@ -555,7 +560,7 @@ pub(crate) fn command_from_core(
             shrink,
             complete,
         }),
-        core::EngineCommand::Grow => command::Kind::Grow(process::Grow {}),
+        core::EngineCommand::Grow { .. } => command::Kind::Grow(process::Grow {}),
         core::EngineCommand::Room { id, refused } => {
             command::Kind::Room(process::Room { id, refused })
         }
@@ -976,12 +981,16 @@ pub(crate) fn retention_json(retention: Option<&core::RetentionModel>) -> Value 
 /// A command to the engine of launch `launch` as the model states it.
 fn engine_command_json(launch: u64, command: &core::EngineCommand) -> Value {
     match command {
-        core::EngineCommand::Prepare => json!({"k": "prepare", "to": launch}),
-        core::EngineCommand::Switch { generation } => {
-            json!({"k": "switch", "to": launch, "g": generation})
+        core::EngineCommand::Prepare { update } => {
+            json!({"k": "prepare", "to": launch, "n": update})
         }
-        core::EngineCommand::Commit => json!({"k": "commit", "to": launch}),
-        core::EngineCommand::Rollback { .. } => json!({"k": "rollback", "to": launch}),
+        core::EngineCommand::Switch { generation, update } => {
+            json!({"k": "switch", "to": launch, "g": generation, "n": update})
+        }
+        core::EngineCommand::Commit { update } => json!({"k": "commit", "to": launch, "n": update}),
+        core::EngineCommand::Rollback { update, .. } => {
+            json!({"k": "rollback", "to": launch, "n": update})
+        }
         core::EngineCommand::Promote { recompute, grow } => json!({
             "k": "promote", "to": launch, "recompute": recompute, "grow": grow,
         }),
@@ -993,7 +1002,7 @@ fn engine_command_json(launch: u64, command: &core::EngineCommand) -> Value {
         } => json!({
             "k": "drain", "to": launch, "epoch": epoch, "shrink": shrink, "complete": complete,
         }),
-        core::EngineCommand::Grow => json!({"k": "grow", "to": launch}),
+        core::EngineCommand::Grow { update } => json!({"k": "grow", "to": launch, "n": update}),
         core::EngineCommand::Room { id, refused } => json!({
             "k": "room", "to": launch, "id": id, "refused": !refused.is_empty(),
         }),

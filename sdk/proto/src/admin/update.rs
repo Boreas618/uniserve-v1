@@ -606,7 +606,10 @@ mod tests {
                 })),
             },
             crate::process::Report {
-                kind: Some(Kind::Switched(crate::process::Switched { generation: 4 })),
+                kind: Some(Kind::Switched(crate::process::Switched {
+                    generation: 4,
+                    ..Default::default()
+                })),
             },
             crate::process::Report {
                 kind: Some(Kind::Committed(crate::process::Committed {})),
@@ -619,6 +622,7 @@ mod tests {
             crate::process::Report {
                 kind: Some(Kind::PrepareFailed(crate::process::PrepareFailed {
                     reason: "the package has no module for this descriptor".to_owned(),
+                    ..Default::default()
                 })),
             },
         ] {

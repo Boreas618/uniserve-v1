@@ -59,6 +59,8 @@ convergence_steps = _load_module("_convergence_steps", HERE / "steps.py")
 CONFIGS: tuple[tuple[str, int, int], ...] = (
     ("MC_Generation", 20, 60),
     ("MC_GenerationUndeliver", 100, 60),
+    ("MC_GenerationTwice", 100, 80),
+    ("MC_GenerationQuiet", 100, 80),
     ("MC_GenerationWake", 15, 60),
     ("MC_Program", 20, 50),
     ("MC_Epoch", 20, 80),
@@ -76,6 +78,7 @@ REVISIONS = ("MC_Revisions", 20, 30)
 DAEMON_ACTIONS = {
     "Apply",
     "Decide",
+    "FirstRollback",
     "Steer",
     "Wake",
     "TakeEnd",
@@ -253,6 +256,9 @@ def daemon_input(
         return model_json(constants["plan"][pre["next"] - 1])
     if action == "Decide":
         return {"k": args[0]}
+    if action == "FirstRollback":
+        # `MC_GenerationQuiet`'s operator rollback of its first update.
+        return {"k": "rollback"}
     if action == "Steer":
         # The step options the step set.
         return model_json(args[0])

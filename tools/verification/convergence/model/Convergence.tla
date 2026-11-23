@@ -207,8 +207,8 @@ DaemonActsOn(input, xs) ==
         ended == d.active /\ ~a.d.active /\ a.d.ended # << >>
                   /\ a.d.ended[Len(a.d.ended)] = <<d.u.n, "rolled_back">>
         \* The update is committed after this input, or this input ended it committed: the update
-        \* active before it, or the one an apply started. The daemon keeps only its last ends
-        \* (`EndedKept`), so what was decided is kept here.
+        \* active before it, or the one an apply started; what was decided is kept here, apart
+        \* from the daemon's ends.
         last == a.d.ended[Len(a.d.ended)]
         commits == (IF a.d.active /\ a.d.u.phase = "committed" THEN {a.d.u.n} ELSE {})
                    \cup (IF (d.active \/ input.k = "apply") /\ ~a.d.active /\ a.d.ended # << >>

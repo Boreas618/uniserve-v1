@@ -101,13 +101,15 @@ fn trace_event(event: &Event) -> Value {
 fn report_of(report: &process::Report) -> Value {
     match &report.kind {
         Some(report::Kind::Prepared(prepared)) => {
-            json!({"k": "prepared", "g": prepared.generation})
+            json!({"k": "prepared", "g": prepared.generation, "n": prepared.update})
         }
-        Some(report::Kind::PrepareFailed(_)) => json!({"k": "prepare_failed"}),
+        Some(report::Kind::PrepareFailed(failed)) => {
+            json!({"k": "prepare_failed", "n": failed.update})
+        }
         Some(report::Kind::Switched(switched)) => {
-            json!({"k": "switched", "g": switched.generation})
+            json!({"k": "switched", "g": switched.generation, "n": switched.update})
         }
-        Some(report::Kind::RolledBack(_)) => json!({"k": "rolled_back"}),
+        Some(report::Kind::RolledBack(rolled)) => json!({"k": "rolled_back", "n": rolled.update}),
         Some(report::Kind::Parked(parked)) => json!({
             "k": "parked",
             "g": parked.generation,

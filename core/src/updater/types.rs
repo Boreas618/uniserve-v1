@@ -273,21 +273,28 @@ pub struct UnavailableMark {
     pub at_ns: u64,
 }
 
-/// One report arriving from an engine process.
+/// One report arriving from an engine process. A report a generation command causes names the
+/// update whose command caused it (`update`, `Updater.tla` `r.n`), and an update takes no report
+/// of another; 0 is an engine of an interface version before the update tags, whose report is
+/// taken as the update's in flight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineReport {
     Prepared {
         generation: u64,
         uncompared: Vec<String>,
+        update: u64,
     },
     PrepareFailed {
         reason: String,
+        update: u64,
     },
     Switched {
         generation: u64,
+        update: u64,
     },
     RolledBack {
         reason: String,
+        update: u64,
     },
     Parked {
         generation: u64,
@@ -333,13 +340,21 @@ pub enum EngineEvent {
 /// Command emitted by [`Updater`] to an engine process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineCommand {
-    Prepare,
+    /// Each generation command names the update that sends it (`update`), which the reports it
+    /// causes echo.
+    Prepare {
+        update: u64,
+    },
     Switch {
         generation: u64,
+        update: u64,
     },
-    Commit,
+    Commit {
+        update: u64,
+    },
     Rollback {
         reason: String,
+        update: u64,
     },
     Promote {
         recompute: bool,
@@ -351,7 +366,10 @@ pub enum EngineCommand {
         shrink: bool,
         complete: bool,
     },
-    Grow,
+    /// The engine grows into what an update's release freed; `update` names that update.
+    Grow {
+        update: u64,
+    },
     Room {
         id: u64,
         refused: String,

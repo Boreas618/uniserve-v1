@@ -7,10 +7,13 @@
 (* cause after it ended.                                                    *)
 EXTENDS MC_GenerationTwice
 
+\* The operator's rollback of the first update, named so that a behaviour states it.
+FirstRollback == d.u.n = 1 /\ Decide("rollback")
+
 QuietNext ==
     \/ Apply
     \/ Decide("commit") \/ Decide("begin_trial")
-    \/ d.u.n = 1 /\ Decide("rollback")
+    \/ FirstRollback
     \/ Wake
     \/ TakeEnd
     \/ \E x \in Executors : Perform(x)
