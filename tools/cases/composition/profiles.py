@@ -1,4 +1,4 @@
-"""Writes profiles.toml: the composition experiment's points for `evoserve-eval`.
+"""Writes profiles.toml: the composition experiment's points for evoserve-eval.
 
 `python3 profiles.py [--capacity REQ_PER_S]` writes `profiles.toml` beside this
 script (protocol.md):
