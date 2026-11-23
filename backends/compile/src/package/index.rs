@@ -17,10 +17,16 @@
 //! writer's clock that runs up to a second ahead of this host's. A file digested while it was
 //! racily clean is digested again the next time it is read, and is trusted from then on.
 //!
+//! **Manifests** are read by what they hold: the index keeps what the base reads of a manifest
+//! ([`Manifest`]) by the SHA-256 of its bytes, which the file's entry names by `stat`, so a
+//! manifest is parsed once per content and reading a package again parses none that did not
+//! change. A content-addressed fact never goes stale; only the file's entry decides which
+//! content a path holds, under the rules above.
+//!
 //! The index is one file of the user's cache directory, sealed ([`crate::seal`]) so an index
 //! no base process wrote is never trusted: a process that finds none, or one that does not
 //! verify, reads every file and writes the index again. A process keeps the index in memory
-//! once read and saves it when an entry changed.
+//! once read and saves it, on a thread of its own, when an entry changed ([`save`]).
 
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt as _;
@@ -31,8 +37,8 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-/// The index's file in the user's cache directory.
-const FILE: &str = "evoserve/index";
+/// The index's file in EvoServe's cache directory (`$XDG_CACHE_HOME/evoserve/index`).
+const FILE: &str = "index";
 
 /// What the index's file is sealed as.
 const CONTEXT: &str = "package index";
@@ -44,6 +50,9 @@ const SETTLED: i64 = 2;
 /// The entries the index keeps at most: the files of every package read on this host's cache,
 /// the least recently confirmed dropped first beyond it.
 const ENTRIES: usize = 1 << 17;
+
+/// The manifests' facts the index keeps at most, the least recently confirmed dropped first.
+const MANIFESTS: usize = 1 << 12;
 
 /// What `stat` states of a file that an entry is keyed by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +113,33 @@ pub(super) struct Graph {
     pub(super) directories: Vec<PathBuf>,
 }
 
+/// What the base reads of a manifest (`Cargo.toml`), kept by the SHA-256 of its bytes: what
+/// its digest covers of it and what the reading of a package asks of it, so a manifest whose
+/// bytes the index knows is not parsed again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Manifest {
+    /// The length and SHA-256 of the manifest without the deployment's options
+    /// (`super::without_options`), which a module's digest covers.
+    pub(super) bare: u64,
+    #[serde(with = "hex_digest")]
+    pub(super) bare_digest: [u8; 32],
+    /// Whether it states `[workspace]`.
+    pub(super) workspace: bool,
+    /// Whether it states `[package]`.
+    pub(super) package: bool,
+    /// The name its `[package]` states.
+    pub(super) name: Option<String>,
+    /// Whether its `[dependencies]` name the interface crate (`super::INTERFACE`).
+    pub(super) interface: bool,
+    /// `package.include` and `package.exclude`, each pattern as stated; `None` when unstated or
+    /// empty.
+    pub(super) include: Option<Vec<String>>,
+    pub(super) exclude: Option<Vec<String>>,
+    /// The save that last confirmed it, as [`Entry::confirmed`]: set by the index.
+    #[serde(default)]
+    pub(super) confirmed: u64,
+}
+
 /// The index as a process holds it.
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
@@ -111,6 +147,9 @@ struct Index {
     /// The path graph of each root package's directory resolved on this host.
     #[serde(default)]
     graphs: HashMap<PathBuf, Graph>,
+    /// What the base read of each manifest, by the lowercase hexadecimal SHA-256 of its bytes.
+    #[serde(default)]
+    manifests: HashMap<String, Manifest>,
     /// The number of the last save.
     saves: u64,
     /// Whether an entry changed since the index was last saved.
@@ -147,8 +186,10 @@ fn load() -> Option<Index> {
 ///
 /// The file cannot be read.
 pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
+    // The file a symbolic link names is the one read, so its `stat` is the one an entry records:
+    // retargeting the link changes the inode.
     let stat_of = |path: &Path| {
-        std::fs::symlink_metadata(path)
+        std::fs::metadata(path)
             .map(|meta| Stat::of(&meta))
             .with_context(|| format!("reading {}", path.display()))
     };
@@ -189,6 +230,37 @@ pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
     Ok((bytes.len() as u64, digest))
 }
 
+/// [`digest`] of the file at `path`, `None` when no file lies there.
+///
+/// # Errors
+///
+/// The path cannot be read for another reason than its absence.
+pub(super) fn digest_if_present(path: &Path) -> anyhow::Result<Option<(u64, [u8; 32])>> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => digest(path).map(Some),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// What the base read of the manifest whose bytes have the SHA-256 `digest`, when it read it.
+pub(super) fn manifest(digest: &[u8; 32]) -> Option<Manifest> {
+    let mut index = service::lock(index());
+    let confirmed = index.saves + 1;
+    let manifest = index.manifests.get_mut(&crate::key::hex(digest))?;
+    manifest.confirmed = confirmed;
+    Some(manifest.clone())
+}
+
+/// Records `manifest`, read of the manifest whose bytes have the SHA-256 `digest`.
+pub(super) fn keep_manifest(digest: &[u8; 32], mut manifest: Manifest) {
+    let mut index = service::lock(index());
+    manifest.confirmed = index.saves + 1;
+    index.manifests.insert(crate::key::hex(digest), manifest);
+    index.dirty = true;
+}
+
 /// The path graph last resolved for the root package in `base`, which its caller checks against
 /// the lockfile and the manifests it records before it stands.
 pub(super) fn graph(base: &Path) -> Option<Graph> {
@@ -202,16 +274,47 @@ pub(super) fn keep_graph(base: &Path, graph: Graph) {
     index.dirty = true;
 }
 
+/// Whether a thread saves the index ([`save`]).
+static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Saves the index when an entry changed since it was last saved, sealed, into the user's
-/// cache directory. A save that fails leaves the index unsaved: a process that starts later
-/// digests the files again.
+/// cache directory, on a thread of its own: the index is a cache, which no read waits to be
+/// durable, and its file is written outside the index's lock, so a read that digests files
+/// meanwhile never waits for the write. One thread saves at a time, again while entries changed
+/// since its last save. A save that fails, or one a process that ends first never completes, leaves the
+/// index unsaved: a process that starts later digests those files again.
 pub(super) fn save() {
+    use std::sync::atomic::Ordering;
+
     let Some(path) = path() else {
         return;
     };
+    if !service::lock(index()).dirty || SAVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("package-index".to_owned())
+        .spawn(move || {
+            while let Some(bytes) = snapshot() {
+                if let Err(error) = crate::seal::write_file(&path, &bytes, CONTEXT) {
+                    tracing::warn!("saving the package index failed: {error:#}");
+                    service::lock(index()).dirty = true;
+                    break;
+                }
+            }
+            SAVING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        SAVING.store(false, Ordering::Release);
+    }
+}
+
+/// The index's bytes as its file holds them when an entry changed since the last snapshot, the
+/// least recently confirmed entries beyond the bounds dropped; `None` when nothing changed.
+fn snapshot() -> Option<Vec<u8>> {
     let mut index = service::lock(index());
     if !index.dirty {
-        return;
+        return None;
     }
     index.saves += 1;
     if index.entries.len() > ENTRIES {
@@ -224,14 +327,27 @@ pub(super) fn save() {
         let oldest = ages[ages.len() - ENTRIES];
         index.entries.retain(|_, entry| entry.confirmed >= oldest);
     }
-    let saved = serde_json::to_vec(&*index)
-        .map_err(anyhow::Error::from)
-        .and_then(|bytes| {
-            crate::seal::write_file(&path, &bytes, CONTEXT).map_err(anyhow::Error::from)
-        });
-    match saved {
-        Ok(()) => index.dirty = false,
-        Err(error) => tracing::warn!("saving the package index failed: {error:#}"),
+    if index.manifests.len() > MANIFESTS {
+        let mut ages: Vec<u64> = index
+            .manifests
+            .values()
+            .map(|manifest| manifest.confirmed)
+            .collect();
+        ages.sort_unstable();
+        let oldest = ages[ages.len() - MANIFESTS];
+        index
+            .manifests
+            .retain(|_, manifest| manifest.confirmed >= oldest);
+    }
+    match serde_json::to_vec(&*index) {
+        Ok(bytes) => {
+            index.dirty = false;
+            Some(bytes)
+        }
+        Err(error) => {
+            tracing::warn!("printing the package index failed: {error:#}");
+            None
+        }
     }
 }
 

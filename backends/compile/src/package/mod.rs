@@ -77,8 +77,6 @@ pub fn builtins() -> anyhow::Result<proto::config::Package> {
 }
 
 /// The wall-clock limit of resolving a package's path packages (`cargo metadata`), which reads
-
-/// The wall-clock limit of resolving a package's path packages (`cargo metadata`), which reads
 /// manifests and the local registry index alone.
 const METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -144,11 +142,87 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
-/// Computes the SHA-256 hash of a file, or of empty bytes when the file does not exist.
-fn file_hash_or_empty(path: &Path) -> [u8; 32] {
-    std::fs::read(path)
-        .map(|bytes| sha256(&bytes))
-        .unwrap_or_else(|_| sha256(&[]))
+/// The SHA-256 of the lockfile at `path` by its stat ([`index::digest`]), or of empty bytes when
+/// there is none: what a resolved path graph records of the lockfile it was resolved from.
+///
+/// # Errors
+///
+/// The lockfile cannot be read.
+fn lockfile_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
+    Ok(index::digest_if_present(path)?.map_or_else(|| sha256(&[]), |(_, digest)| digest))
+}
+
+/// What the base reads of the manifest at `path` ([`index::Manifest`]) and the SHA-256 of its
+/// bytes; `None` when no file lies there. The bytes are named by the file's stat
+/// ([`index::digest`]) and the facts by the bytes' digest, so a manifest that did not change is
+/// neither read nor parsed.
+///
+/// # Errors
+///
+/// The manifest cannot be read or is no valid manifest, or it changed while it was read.
+fn manifest_at(path: &Path) -> anyhow::Result<Option<([u8; 32], index::Manifest)>> {
+    let Some((_, digest)) = index::digest_if_present(path)? else {
+        return Ok(None);
+    };
+    if let Some(manifest) = index::manifest(&digest) {
+        return Ok(Some((digest, manifest)));
+    }
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    ensure!(
+        sha256(&bytes) == digest,
+        "{} changed while it was read: read the package again",
+        path.display()
+    );
+    let manifest = read_manifest(&bytes).with_context(|| format!("reading {}", path.display()))?;
+    index::keep_manifest(&digest, manifest.clone());
+    Ok(Some((digest, manifest)))
+}
+
+/// What the base reads of the manifest `bytes` ([`index::Manifest`]), parsed once.
+///
+/// # Errors
+///
+/// The bytes are not UTF-8 or not TOML, or `package.include` or `package.exclude` is no array
+/// of strings.
+fn read_manifest(bytes: &[u8]) -> anyhow::Result<index::Manifest> {
+    let text = std::str::from_utf8(bytes).context("the manifest is not UTF-8")?;
+    let table: toml::Table = toml::from_str(text).context("the manifest is not TOML")?;
+    let package = table.get("package").and_then(toml::Value::as_table);
+    let patterns = |field: &str| -> anyhow::Result<Option<Vec<String>>> {
+        let Some(stated) = package.and_then(|package| package.get(field)) else {
+            return Ok(None);
+        };
+        let stated = stated
+            .as_array()
+            .with_context(|| format!("`package.{field}` is no array of patterns"))?
+            .iter()
+            .map(|pattern| {
+                pattern
+                    .as_str()
+                    .map(str::to_owned)
+                    .with_context(|| format!("a pattern of `package.{field}` is no string"))
+            })
+            .collect::<anyhow::Result<Vec<String>>>()?;
+        Ok((!stated.is_empty()).then_some(stated))
+    };
+    let bare = bare_bytes(table.clone())?;
+    Ok(index::Manifest {
+        bare: bare.len() as u64,
+        bare_digest: sha256(&bare),
+        workspace: table.contains_key("workspace"),
+        package: package.is_some(),
+        name: package
+            .and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned),
+        interface: table
+            .get("dependencies")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|dependencies| dependencies.contains_key(INTERFACE)),
+        include: patterns("include")?,
+        exclude: patterns("exclude")?,
+        confirmed: 0,
+    })
 }
 
 /// Resolves the workspace root and sorted transitive path-package directories for `directory`,
@@ -184,46 +258,32 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
     }
 
     let root_manifest_path = base.join(MANIFEST);
-    let root_manifest_bytes = std::fs::read(&root_manifest_path)
-        .with_context(|| format!("reading {}", root_manifest_path.display()))?;
-    let root_table: toml::Table = std::str::from_utf8(&root_manifest_bytes)
-        .context("the manifest is not UTF-8")?
-        .parse()
-        .context("the manifest is not TOML")?;
+    let (_, root_manifest) = manifest_at(&root_manifest_path)?
+        .with_context(|| format!("reading {}: no such file", root_manifest_path.display()))?;
     ensure!(
-        root_table.get("package").is_some_and(toml::Value::is_table),
+        root_manifest.package,
         "the manifest is a virtual workspace, not a package"
     );
-    let depends_on_interface = root_table
-        .get("dependencies")
-        .and_then(toml::Value::as_table)
-        .is_some_and(|dependencies| dependencies.contains_key(INTERFACE));
-    if !depends_on_interface {
+    if !root_manifest.interface {
         return Ok((workspace_root(base), vec![base.to_path_buf()]));
     }
 
     // The graph resolved before stands while the lockfile and every manifest it read hold what
-    // they held then ([`index::Graph`]): an edit of options or of sources leaves it.
-    let root_hash = sha256(&without_options(&root_manifest_bytes)?);
-    if let Some(hit) = index::graph(base).and_then(|entry| {
-        let lock_ok =
-            file_hash_or_empty(&entry.workspace_root.join(LOCKFILE)) == entry.lockfile_hash;
-        if !lock_ok {
-            return None;
-        }
-        let manifests_ok = entry.manifests.iter().all(|(path, expected)| {
-            if *path == root_manifest_path {
-                root_hash == *expected
-            } else {
-                std::fs::read(path)
-                    .ok()
-                    .and_then(|bytes| without_options(&bytes).ok())
-                    .is_some_and(|stripped| sha256(&stripped) == *expected)
-            }
-        });
-        manifests_ok.then_some((entry.workspace_root, entry.directories))
-    }) {
-        return Ok(hit);
+    // they held then ([`index::Graph`]): an edit of options or of sources leaves it. Each is
+    // checked by its stat and its manifest's facts, so a graph that stands costs a stat per
+    // manifest, on several threads, and parses nothing.
+    if let Some(entry) = index::graph(base)
+        && lockfile_digest(&entry.workspace_root.join(LOCKFILE))? == entry.lockfile_hash
+        && service::fork_join(&entry.manifests, |(path, expected)| {
+            manifest_at(path)
+                .ok()
+                .flatten()
+                .is_some_and(|(_, manifest)| manifest.bare_digest == *expected)
+        })
+        .into_iter()
+        .all(|stands| stands)
+    {
+        return Ok((entry.workspace_root, entry.directories));
     }
 
     let root = workspace_root(base);
@@ -263,19 +323,16 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
     directories.sort_unstable();
     directories.dedup();
 
-    let mut manifests = Vec::with_capacity(directories.len());
-    for dir in &directories {
-        let path = dir.join(MANIFEST);
-        let hash = if path == root_manifest_path {
-            root_hash
-        } else {
-            let bytes =
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            sha256(&without_options(&bytes)?)
-        };
-        manifests.push((path, hash));
-    }
-    let lockfile_hash = file_hash_or_empty(&metadata.workspace_root.join(LOCKFILE));
+    let manifests = directories
+        .iter()
+        .map(|directory| {
+            let path = directory.join(MANIFEST);
+            let (_, manifest) = manifest_at(&path)?
+                .with_context(|| format!("reading {}: no such file", path.display()))?;
+            Ok((path, manifest.bare_digest))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let lockfile_hash = lockfile_digest(&metadata.workspace_root.join(LOCKFILE))?;
     index::keep_graph(
         base,
         index::Graph {
@@ -292,6 +349,8 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
 /// manifest at or above it that declares a workspace, else the package's own directory.
 fn workspace_root(base: &Path) -> PathBuf {
     workspace_manifest(base)
+        .ok()
+        .flatten()
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| base.to_path_buf())
 }
@@ -345,10 +404,10 @@ fn seed_lock(root: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if !lock.contains_key("version") {
-        if let Some(version) = held.get("version") {
-            lock.insert("version".to_owned(), version.clone());
-        }
+    if !lock.contains_key("version")
+        && let Some(version) = held.get("version")
+    {
+        lock.insert("version".to_owned(), version.clone());
     }
     lock.insert(
         "package".to_owned(),
@@ -454,37 +513,42 @@ pub struct Read {
     pub kernels: proto::config::Kernels,
 }
 
-/// A file of a module's source as a copy of the source holds it ([`copy`]).
+/// A file of a module's source as a copy of the source holds it ([`copy`]), its bytes read only
+/// when a copy is written ([`Content::bytes`]).
 #[derive(Debug)]
 pub enum Content {
-    /// Bytes read as the source was digested: a manifest, which the digest covers without the
-    /// deployment's options, and a workspace's manifest as the copy states it.
-    Read(Vec<u8>),
-    /// A file of a path package that the digest covers by the SHA-256 of its bytes, read only
-    /// when a copy is written ([`Content::bytes`]).
+    /// A file whose bytes the copy holds as they are: the SHA-256 of the bytes read with it.
     File { path: PathBuf, digest: [u8; 32] },
+    /// A workspace's manifest, which the copy states as the workspace of the path packages
+    /// `directories` alone ([`workspace_of`]): the SHA-256 of the manifest's own bytes.
+    Workspace {
+        path: PathBuf,
+        digest: [u8; 32],
+        directories: Vec<PathBuf>,
+    },
 }
 
 impl Content {
-    /// The file's bytes: those read, or the file's, read now.
+    /// The file's bytes as the copy holds them, read now.
     ///
     /// # Errors
     ///
     /// The file cannot be read, or no longer holds the bytes the source's digest covers: the
     /// package changed since it was read.
     pub fn bytes(self) -> anyhow::Result<Vec<u8>> {
+        let (Self::File { path, digest } | Self::Workspace { path, digest, .. }) = &self;
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        ensure!(
+            sha256(&bytes) == *digest,
+            "{} changed since the package was read: read the package again",
+            path.display()
+        );
         match self {
-            Self::Read(bytes) => Ok(bytes),
-            Self::File { path, digest } => {
-                let bytes =
-                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-                ensure!(
-                    sha256(&bytes) == digest,
-                    "{} changed since the package was read: read the package again",
-                    path.display()
-                );
-                Ok(bytes)
-            }
+            Self::File { .. } => Ok(bytes),
+            Self::Workspace {
+                path, directories, ..
+            } => workspace_of(&bytes, &path, &directories)
+                .with_context(|| format!("reading {}", path.display())),
         }
     }
 }
@@ -531,6 +595,16 @@ pub fn contents(files: BTreeMap<PathBuf, Content>) -> anyhow::Result<BTreeMap<St
 /// kernel source (`registry::Module::build`), so the module's digest covers everything it is built
 /// from.
 pub fn source(directory: &Path) -> anyhow::Result<Read> {
+    /// A file of a path package as it was digested.
+    enum Digested {
+        /// A kernel source, by its lowercase hexadecimal digest.
+        Kernel(String),
+        /// A manifest: its bytes' SHA-256, and the length and SHA-256 it is covered by.
+        Manifest([u8; 32], u64, [u8; 32]),
+        /// Any other file: its length and SHA-256.
+        File(u64, [u8; 32]),
+    }
+
     // Cargo states canonical manifest paths. The root package's files are named by their place
     // in it, so copies of one source at two places have one digest, and returned under
     // `directory` as the deployment names it; a file outside it by its own path.
@@ -543,61 +617,108 @@ pub fn source(directory: &Path) -> anyhow::Result<Read> {
         Ok(inside) => directory.join(inside),
         Err(_) => file.to_path_buf(),
     };
+
+    // Every path package listed, then every file of them digested, each on several threads: a
+    // read of a package again costs a stat per file and per directory, each a round trip of a
+    // network file system, which the threads overlap.
+    let listed = service::logging::timed("list", || {
+        service::fork_join(&directories, |root| files::package_paths(root))
+            .into_iter()
+            .collect::<anyhow::Result<Vec<BTreeSet<PathBuf>>>>()
+    })?;
+    let files: Vec<(usize, &PathBuf)> = listed
+        .iter()
+        .enumerate()
+        .flat_map(|(package, paths)| paths.iter().map(move |path| (package, path)))
+        .collect();
+    let digesting = std::time::Instant::now();
+    let digested = service::fork_join(&files, |&(package, path)| -> anyhow::Result<Digested> {
+        let file = directories[package].join(path);
+        if path.starts_with(KERNELS) {
+            let (_, digest) = index::digest(&file)?;
+            let digest = hex(&digest);
+            keep_kernel_file(&digest, &file)?;
+            return Ok(Digested::Kernel(digest));
+        }
+        if path == Path::new(MANIFEST) {
+            let (digest, manifest) = manifest_at(&file)?
+                .with_context(|| format!("reading {}: no such file", file.display()))?;
+            return Ok(Digested::Manifest(
+                digest,
+                manifest.bare,
+                manifest.bare_digest,
+            ));
+        }
+        let (length, digest) = index::digest(&file)?;
+        Ok(Digested::File(length, digest))
+    })
+    .into_iter()
+    .collect::<anyhow::Result<Vec<Digested>>>()?;
+    service::logging::phase("digest", digesting);
+
     let mut hasher = sha2::Sha256::new();
     let mut source = BTreeMap::new();
     let mut kernels = proto::config::Kernels::new();
     let lockfile = workspace_root.join(LOCKFILE);
-    if let Ok(lock) = std::fs::read(&lockfile) {
-        hasher.update(sha256(&lock));
-        source.insert(placed(&lockfile), Content::Read(lock));
+    if let Some((_, digest)) = index::digest_if_present(&lockfile)? {
+        hasher.update(digest);
+        source.insert(
+            placed(&lockfile),
+            Content::File {
+                path: lockfile,
+                digest,
+            },
+        );
     }
     let mut add = |name: &Path, length: u64, digest: &[u8; 32]| {
         hasher.update(name.to_string_lossy().as_bytes());
         hasher.update(length.to_le_bytes());
         hasher.update(digest);
     };
-    for root in &directories {
+    let mut held: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); directories.len()];
+    for (&(package, path), digested) in files.iter().zip(digested) {
+        let root = &directories[package];
         let named = root.strip_prefix(&base).unwrap_or(root);
-        let mut held = BTreeMap::new();
-        for path in files::package_paths(root)? {
-            let file = root.join(&path);
-            if let Ok(kernel) = path.strip_prefix(KERNELS) {
-                let (_, digest) = index::digest(&file)?;
-                let digest = hex(&digest);
-                keep_kernel_file(&digest, &file)?;
-                held.insert(kernel.to_string_lossy().into_owned(), digest);
+        let file = root.join(path);
+        let digest = match digested {
+            Digested::Kernel(digest) => {
+                let kernel = path.strip_prefix(KERNELS).unwrap_or(path);
+                held[package].insert(kernel.to_string_lossy().into_owned(), digest);
                 continue;
             }
-            if path == Path::new(MANIFEST) {
-                let contents =
-                    std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-                let hashed = without_options(&contents)
-                    .with_context(|| format!("reading {}", file.display()))?;
-                add(&named.join(&path), hashed.len() as u64, &sha256(&hashed));
-                source.insert(placed(&file), Content::Read(contents));
-                continue;
+            Digested::Manifest(digest, length, bare) => {
+                add(&named.join(path), length, &bare);
+                digest
             }
-            let (length, digest) = index::digest(&file)?;
-            add(&named.join(&path), length, &digest);
-            source.insert(placed(&file), Content::File { path: file, digest });
+            Digested::File(length, digest) => {
+                add(&named.join(path), length, &digest);
+                digest
+            }
+        };
+        source.insert(placed(&file), Content::File { path: file, digest });
+    }
+    for (root, held) in directories.iter().zip(held) {
+        if held.is_empty() {
+            continue;
         }
-        if !held.is_empty() {
-            let name = package_name(root)?;
-            ensure!(
-                kernels.insert(name.clone(), held).is_none(),
-                "two path packages named {name} hold kernel sources"
-            );
-        }
+        let name = package_name(root)?;
+        ensure!(
+            kernels.insert(name.clone(), held).is_none(),
+            "two path packages named {name} hold kernel sources"
+        );
     }
 
     // What cargo and rustup read beside the packages: the manifest of each workspace a package
     // inherits its fields from, and the toolchain and configuration of the root package's
     // directory and its parents.
-    let mut beside: BTreeSet<PathBuf> = directories
-        .iter()
-        .filter_map(|root| workspace_manifest(root))
-        .filter(|manifest| !source.contains_key(&placed(manifest)))
-        .collect();
+    let mut beside: BTreeSet<PathBuf> =
+        service::fork_join(&directories, |root| workspace_manifest(root))
+            .into_iter()
+            .collect::<anyhow::Result<Vec<Option<PathBuf>>>>()?
+            .into_iter()
+            .flatten()
+            .filter(|manifest| !source.contains_key(&placed(manifest)))
+            .collect();
     for ancestor in base.ancestors() {
         for name in [
             "rust-toolchain.toml",
@@ -612,21 +733,27 @@ pub fn source(directory: &Path) -> anyhow::Result<Read> {
         }
     }
     for file in beside {
-        let contents =
-            std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-        let mut hashed = contents.clone();
-        let mut copied = contents;
-        if file.file_name() == Some(MANIFEST.as_ref()) {
-            hashed =
-                without_options(&copied).with_context(|| format!("reading {}", file.display()))?;
-            copied = workspace_of(&copied, &file, &directories)
-                .with_context(|| format!("reading {}", file.display()))?;
-        }
         let named = file.strip_prefix(&base).unwrap_or(&file);
-        add(named, hashed.len() as u64, &sha256(&hashed));
-        source.insert(placed(&file), Content::Read(copied));
+        let content = if file.file_name() == Some(MANIFEST.as_ref()) {
+            let (digest, manifest) = manifest_at(&file)?
+                .with_context(|| format!("reading {}: no such file", file.display()))?;
+            add(named, manifest.bare, &manifest.bare_digest);
+            Content::Workspace {
+                path: file.clone(),
+                digest,
+                directories: directories.clone(),
+            }
+        } else {
+            let (length, digest) = index::digest(&file)?;
+            add(named, length, &digest);
+            Content::File {
+                path: file.clone(),
+                digest,
+            }
+        };
+        source.insert(placed(&file), content);
     }
-    index::save();
+    service::logging::timed("index", index::save);
     Ok(Read {
         digest: hex(&hasher.finalize()),
         files: source,
@@ -667,18 +794,10 @@ fn workspace_of(manifest: &[u8], file: &Path, directories: &[PathBuf]) -> anyhow
 
 /// The name the manifest of the package in `directory` states (`[package].name`).
 fn package_name(directory: &Path) -> anyhow::Result<String> {
-    let manifest = directory.join(MANIFEST);
-    let text = std::fs::read_to_string(&manifest)
-        .with_context(|| format!("reading {}", manifest.display()))?;
-    let table: toml::Table =
-        toml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
-    table
-        .get("package")
-        .and_then(toml::Value::as_table)
-        .and_then(|package| package.get("name"))
-        .and_then(toml::Value::as_str)
-        .map(str::to_owned)
-        .with_context(|| format!("{} states no package name", manifest.display()))
+    let path = directory.join(MANIFEST);
+    manifest_at(&path)?
+        .and_then(|(_, manifest)| manifest.name)
+        .with_context(|| format!("{} states no package name", path.display()))
 }
 
 /// Keeps the kernel source `contents`, of digest `digest`, on this host
@@ -699,8 +818,17 @@ pub fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
 ///
 /// As [`keep_kernel`], or a file that cannot be read or changed since it was digested.
 fn keep_kernel_file(digest: &str, file: &Path) -> anyhow::Result<()> {
+    // A kept kernel source is never removed, so one this process found kept is not looked up
+    // again.
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let known = KEPT.get_or_init(Default::default);
+    if service::lock(known).contains(digest) {
+        return Ok(());
+    }
     let kept = service::kernel_source(digest).context("naming a kernel source")?;
     if kept.is_file() {
+        service::lock(known).insert(digest.to_owned());
         return Ok(());
     }
     let contents = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
@@ -709,28 +837,41 @@ fn keep_kernel_file(digest: &str, file: &Path) -> anyhow::Result<()> {
         "{} changed since the package was read: read the package again",
         file.display()
     );
-    keep_kernel(digest, &contents)
+    keep_kernel(digest, &contents)?;
+    service::lock(known).insert(digest.to_owned());
+    Ok(())
 }
 
 /// The manifest of the workspace the package in `directory` belongs to, as cargo finds it for a
 /// package that inherits its fields: its own manifest when it states `[workspace]`, else the
-/// first manifest of a parent directory that does; `None` for a package of no workspace.
-fn workspace_manifest(directory: &Path) -> Option<PathBuf> {
-    directory.ancestors().find_map(|ancestor| {
+/// first manifest of a parent directory that does; `None` for a package of no workspace. Each
+/// manifest on the way is read by its stat and its facts ([`manifest_at`]).
+///
+/// # Errors
+///
+/// A manifest on the way cannot be read or is no valid manifest.
+fn workspace_manifest(directory: &Path) -> anyhow::Result<Option<PathBuf>> {
+    for ancestor in directory.ancestors() {
         let manifest = ancestor.join(MANIFEST);
-        let text = std::fs::read_to_string(&manifest).ok()?;
-        let table: toml::Table = toml::from_str(&text).ok()?;
-        table.contains_key("workspace").then_some(manifest)
-    })
+        if manifest_at(&manifest)?.is_some_and(|(_, facts)| facts.workspace) {
+            return Ok(Some(manifest));
+        }
+    }
+    Ok(None)
 }
 
 /// A package's manifest `manifest` as its module is built from it: without the deployment's
 /// options (`[package.metadata.evoserve]`), which cargo neither reads nor hands to a build, so a
 /// change of options alone is no change of the module and takes the effect its options state.
 /// The rest is the manifest's table as TOML, in its keys' order.
+#[cfg(test)]
 fn without_options(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
     let text = std::str::from_utf8(manifest).context("the manifest is not UTF-8")?;
-    let mut table: toml::Table = toml::from_str(text).context("the manifest is not TOML")?;
+    bare_bytes(toml::from_str(text).context("the manifest is not TOML")?)
+}
+
+/// The manifest `table` as its module is built from it ([`without_options`]), as TOML.
+fn bare_bytes(mut table: toml::Table) -> anyhow::Result<Vec<u8>> {
     if let Some(package) = table.get_mut("package").and_then(toml::Value::as_table_mut) {
         let empty_metadata = package
             .get_mut("metadata")
