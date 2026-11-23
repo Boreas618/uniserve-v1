@@ -4,7 +4,7 @@
 # The default is every module that proves a property of the model as it stands: RevisionsProof
 # (`Revisions` C1), ActionProperties (E1, E2 and E4 of `Convergence`), and FoldLemmas,
 # UpdaterTypeInvariant and ConvergenceTypeInvariant (the typing of every daemon output and of
-# `Convergence`, and E3). The modules `Convergence*.tla` prove the synchronous model's invariant
+# `Convergence`, and E3), and StreamInvariant (C2's engine streams). The modules `Convergence*.tla` prove the synchronous model's invariant
 # and run only when named. Each runs in proof/, which keeps the fingerprints of proved
 # obligations (.tlacache), with model/ and properties/ on its include path, and writes its log
 # to proof/<module>.log.
@@ -15,7 +15,7 @@ T=$(resolve_tla_tools)
 export PATH=$T/tlaps/bin:$T/jdk-21.0.13+9/bin:$PATH
 export Z3_MEMORY_MB=${Z3_MEMORY_MB:-8000}
 here=$(cd "$(dirname "$0")/.." && pwd)
-modules=${*:-RevisionsProof ActionProperties FoldLemmas UpdaterTypeInvariant ConvergenceTypeInvariant}
+modules=${*:-RevisionsProof ActionProperties FoldLemmas UpdaterTypeInvariant ConvergenceTypeInvariant StreamInvariant}
 cd "$here/proof"
 status=0
 for module in $modules; do
