@@ -1,15 +1,25 @@
 //! The machines of the core as a defect meets them: one buffer pool with a session admitted the
-//! way an engine admits it, driven only through its queue pair, and one context machine.
+//! way an engine admits it, driven only through its queue pair; one context machine; and one
+//! serving machine, driven as the engine's scheduler drives it, only through its effect tokens.
 
 #![allow(dead_code, unreachable_pub)]
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use evoserve_core::Machine;
 use evoserve_core::buffer_pool::{BufferPool, Input, Output};
 use evoserve_core::contexts::{
     ContextDecl, Contexts, Input as ContextInput, Kind, Output as ContextOutput,
 };
+use evoserve_core::fault::RequestId as ServingRequest;
 use evoserve_core::key::Key;
 use evoserve_core::machine::drain;
+use evoserve_core::requests::{Stop, Token};
+use evoserve_core::scheduler::Budget;
+use evoserve_core::serving::{
+    Arrival, Input as ServingInput, Launch, Output as ServingOutput, RowOutcome, Serving,
+};
 use evoserve_core::storage::{
     BufferPoolListing, Class, Completion, Group, GroupId, Medium, Open, OwnerId, Region, Request,
     RequestId, VERSIONS,
@@ -250,6 +260,171 @@ pub fn landed(machine: &mut Contexts, prompt: Vec<u32>) -> usize {
         "{committed:?}"
     );
     request
+}
+
+/// Positions of a block in [`serving`]'s one appended context.
+pub const BLOCK: usize = 4;
+
+/// A serving machine as the engine's scheduler runs it: one group, one appended context in
+/// blocks of [`BLOCK`] positions, requests of up to 64 positions, two steps of a request in
+/// flight.
+pub fn serving() -> Serving {
+    let budget = Budget {
+        tokens: 64,
+        requests: 8,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
+    match Serving::try_new(1, budget, 1000, BLOCK, 64, 16, declarations, Vec::new()) {
+        Some(machine) => machine,
+        None => panic!("the serving machine's dimensions are valid"),
+    }
+}
+
+/// The outputs of the serving machine's last input, once its machines' invariants and the
+/// agreements between them were checked.
+pub fn settled(machine: &mut Serving) -> Vec<ServingOutput> {
+    if let Err(disagreement) = machine.check() {
+        panic!("the serving machine's records disagree: {disagreement}");
+    }
+    drain(machine)
+}
+
+/// Request `request` of `prompt` arrives on group 0, generating up to 8 tokens.
+pub fn arrive(
+    machine: &mut Serving,
+    request: ServingRequest,
+    prompt: &[Token],
+) -> Vec<ServingOutput> {
+    machine.take(ServingInput::Arrived(Arrival {
+        request,
+        prompt: prompt.to_vec(),
+        seed: 0,
+        stop: Stop {
+            max_tokens: 8,
+            min_tokens: 0,
+            eos: Vec::new(),
+            ignore_eos: true,
+        },
+        home: 0,
+        params: Vec::new(),
+    }));
+    settled(machine)
+}
+
+/// Answers every question to the model among `outputs` with `positions` positions of function
+/// 0, and returns the other outputs with the ones the answers gave.
+pub fn answer_next(
+    machine: &mut Serving,
+    outputs: Vec<ServingOutput>,
+    positions: u32,
+) -> Vec<ServingOutput> {
+    let mut rest = Vec::new();
+    for output in outputs {
+        match output {
+            ServingOutput::Next(next) => {
+                machine.take(next.answer(Some((0, positions))));
+                rest.extend(settled(machine));
+            }
+            other => rest.push(other),
+        }
+    }
+    rest
+}
+
+/// Lends the step's decision to a schedule that computes `work`'s tokens of each lent request
+/// it names, on the first lent group.
+pub fn decide(machine: &mut Serving, work: &[(ServingRequest, u32)]) -> Vec<ServingOutput> {
+    let tokens: BTreeMap<ServingRequest, u32> = work.iter().copied().collect();
+    machine.decide(|requests, groups| {
+        let Some((group, _)) = groups.split().into_iter().next() else {
+            return Vec::new();
+        };
+        let mut answer = Vec::new();
+        for (pick, request) in requests.split() {
+            if let Some(count) = tokens.get(&request).copied().and_then(NonZeroU32::new) {
+                answer.push((pick, count));
+            }
+        }
+        vec![(group, answer)]
+    });
+    settled(machine)
+}
+
+/// The pool places every reservation among `outputs`; returns the other outputs with the ones
+/// the placements gave.
+pub fn place(machine: &mut Serving, outputs: Vec<ServingOutput>) -> Vec<ServingOutput> {
+    let mut rest = Vec::new();
+    for output in outputs {
+        match output {
+            ServingOutput::Grow(grow) => {
+                machine.take(grow.placed());
+                rest.extend(settled(machine));
+            }
+            other => rest.push(other),
+        }
+    }
+    rest
+}
+
+/// Takes the launches out of `outputs`, in order.
+pub fn launches(outputs: &mut Vec<ServingOutput>) -> Vec<Launch> {
+    let mut found = Vec::new();
+    let mut rest = Vec::new();
+    for output in outputs.drain(..) {
+        match output {
+            ServingOutput::Launch(launch) => found.push(launch),
+            other => rest.push(other),
+        }
+    }
+    *outputs = rest;
+    found
+}
+
+/// Every rank of the group ended `launch`, each row having computed and sampled `token`.
+pub fn finish(machine: &mut Serving, launch: Launch, token: Token) -> Vec<ServingOutput> {
+    let outcomes = launch
+        .rows()
+        .iter()
+        .map(|_| RowOutcome::Done {
+            tokens: vec![token],
+            named: BTreeMap::new(),
+        })
+        .collect();
+    machine.take(launch.finished(outcomes));
+    settled(machine)
+}
+
+/// The pool publishes every block among `outputs` under identities from `first` on; returns
+/// the other outputs with the ones the publications gave.
+pub fn publish(
+    machine: &mut Serving,
+    outputs: Vec<ServingOutput>,
+    first: usize,
+) -> Vec<ServingOutput> {
+    let mut rest = Vec::new();
+    let mut next = first;
+    for output in outputs {
+        match output {
+            ServingOutput::Publish(publish) => {
+                let ids: Vec<usize> = (next..next + publish.blocks().len()).collect();
+                next += ids.len();
+                machine.take(publish.learned(ids));
+                rest.extend(settled(machine));
+            }
+            other => rest.push(other),
+        }
+    }
+    rest
+}
+
+/// The prefix the admission of `request` among `outputs` mapped.
+pub fn mapped_prefix(outputs: &[ServingOutput], request: ServingRequest) -> Option<usize> {
+    outputs.iter().find_map(|output| match output {
+        ServingOutput::Map(map) if map.request() == request => Some(map.prefix()),
+        _ => None,
+    })
 }
 
 /// What a caller sees of a context machine: equal before and after a refused input when the

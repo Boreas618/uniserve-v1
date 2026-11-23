@@ -14,7 +14,9 @@
 //! - **ledger refusal**: the code compiles, its act reaches a ledger of the core as an input,
 //!   and the ledger refuses it and changes nothing. The defect is a test in `tests/`.
 //! - **trusted base**: the act happens inside a part the rules trust (a GPU kernel body, a
-//!   backend performing an output, a toolchain); the classification names the part.
+//!   backend performing an output, a toolchain); the classification names the part. Where an
+//!   interface of the core types part of the act (a result made only by consuming its effect),
+//!   a doctest shows that part, which does not compile, and the act itself, which does.
 //! - **pending**: the interface that would stop it is not built yet; the classification names
 //!   what it waits for, and a test shows the core part already built where there is one.
 //!

@@ -8,7 +8,54 @@ use evoserve_core::Fault;
 use evoserve_core::contexts::{Input, Output};
 use evoserve_core::handles::{Access, Extent, Handles};
 use evoserve_core::ledger::Term;
-use support::{context_state, contexts, landed, step};
+use evoserve_core::serving::{Output as ServingOutput, RequestView};
+use support::{
+    answer_next, arrive, context_state, contexts, decide, landed, launches, place, serving, step,
+};
+
+/// Audit finding 1: the engine advanced each request's progress for a step and launched it
+/// before the core's scheduler refused the step. In the serving machine a request's progress is
+/// the core's record, which only a launch advances, and a launch exists only once the scheduler
+/// accepted the step and the pool placed it: an answer the scheduler refuses leaves its fault
+/// and nothing else, and the request is lent again with the positions the model stated.
+#[test]
+fn u01_a_step_the_core_refuses_launches_nothing_and_advances_no_progress() {
+    let mut machine = serving();
+    let arrived = arrive(&mut machine, 1, &[1, 2, 3]);
+    let _ = answer_next(&mut machine, arrived, 3);
+    let fresh = RequestView {
+        prompt: 3,
+        computed: 0,
+        in_flight: 0,
+        generated: 0,
+    };
+    assert_eq!(machine.view(1), Some(fresh));
+    let candidates = machine.candidates();
+
+    // The schedule computes one token more than the model stated: the step is refused.
+    let refused = decide(&mut machine, &[(1, 4)]);
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [ServingOutput::Fault(Fault::BeyondPending {
+                request: 1,
+                ..
+            })]
+        ),
+        "{refused:?}"
+    );
+    assert!(!machine.deciding());
+    assert_eq!(machine.view(1), Some(fresh));
+    assert_eq!(machine.stated(1), Some(3));
+    assert_eq!(machine.candidates(), candidates);
+
+    // The step the model stated is accepted, placed and launched, and only then in flight.
+    let accepted = decide(&mut machine, &[(1, 3)]);
+    let mut placed = place(&mut machine, accepted);
+    assert_eq!(launches(&mut placed).len(), 1);
+    let in_flight = machine.view(1).map(|view| (view.computed, view.in_flight));
+    assert_eq!(in_flight, Some((0, 3)));
+}
 
 /// Audit finding 3: a model's code derives, from a tensor lent to it for reading, a view it then
 /// writes, keeps after the call returns, makes reach past its source, or hands to another module
