@@ -12,12 +12,14 @@ EXTENDS Revisions
 TypeOK ==
     /\ serves \in 0..MaxRevision
     /\ leader \in BOOLEAN
+    /\ failed \subseteq 1..MaxRevision
 
 CurrentConverged ==
     d.cur # 0 => /\ d.cur \in DOMAIN d.revs
                  /\ d.revs[d.cur].result = "converged"
 
-CurrentCommitted == d.cur # 0 => ~UpdateFailed(d, d.cur)
+\* Stated over the ghost of every failed update, which no bound of the daemon's ends trims.
+CurrentCommitted == d.cur # 0 => d.cur \notin failed
 
 ServesCurrent == leader => serves = d.cur
 

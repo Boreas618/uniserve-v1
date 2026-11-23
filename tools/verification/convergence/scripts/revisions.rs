@@ -231,6 +231,11 @@ fn run_revisions_replay(root: &JVal, tmp_dir: &Path) {
                     let n = args[0].as_u64();
                     revs.discard(n);
                 }
+                "Recover" => {
+                    // An update no revision names ends among the revisions' updates.
+                    assert!(leader, "{ctx}: Recover while leader down");
+                    ended.push((0, "committed".to_owned()));
+                }
                 "Crash" => {
                     assert!(leader);
                     leader = false;

@@ -95,19 +95,15 @@ pub open spec fn spec_updater_init() -> SpecUpdater {
     }
 }
 
-/// Bounded ring-buffer append on `ended` (`Updater.tla` `Settle`).
+/// The end of an update appended to `ended` (`Updater.tla` `Settle`): every end is kept, so a
+/// decision about an update (a revision's converge, a reader of its stage) never reads an end
+/// that is gone.
 pub open spec fn spec_ended_append(ended: Seq<(u64, Stage)>, entry: (u64, Stage)) -> Seq<(u64, Stage)> {
-    let trimmed = if ended.len() == ENDED_KEPT {
-        ended.subrange(1, ended.len() as int)
-    } else {
-        ended
-    };
-    trimmed.push(entry)
+    ended.push(entry)
 }
 
 /// Inductive invariant on `SpecUpdater` (`Updater.tla`).
 pub open spec fn spec_updater_inv(d: SpecUpdater) -> bool {
-    &&& d.ended.len() <= ENDED_KEPT
     &&& forall|i: int| 0 <= i < d.ended.len() ==> (#[trigger] d.ended[i]).1.spec_ended()
     &&& d.trial_observing ==> d.active.is_some()
     &&& d.active.is_none() ==> d.continuation == SpecContinuation::None
@@ -2250,16 +2246,8 @@ pub(super) proof fn lemma_ended_append_preserves_not_failed(
     {
         let k = choose|k: int| 0 <= k < app.len() && (#[trigger] app[k]).0 as nat == cur
             && (app[k].1 == Stage::RolledBack || app[k].1 == Stage::Abandoned);
-        let trimmed = if ended.len() == ENDED_KEPT {
-            ended.subrange(1, ended.len() as int)
-        } else {
-            ended
-        };
-        if k == trimmed.len() {
+        if k == ended.len() {
             assert(app[k] == (n, st));
-            assert(false);
-        } else if ended.len() == ENDED_KEPT {
-            assert(app[k] == ended[k + 1]);
             assert(false);
         } else {
             assert(app[k] == ended[k]);
@@ -2471,16 +2459,9 @@ pub(super) proof fn lemma_ended_append_committed(ended: Seq<(u64, Stage)>, entry
         exists|j: int| 0 <= j < ended.len() && (#[trigger] ended[j]).1 == Stage::Committed,
 {
     let appended = spec_ended_append(ended, entry);
-    if ended.len() == ENDED_KEPT {
-        let trimmed = ended.subrange(1, ended.len() as int);
-        assert(appended == trimmed.push(entry));
-        assert(k < trimmed.len());
-        assert(appended[k] == ended[k + 1]);
-    } else {
-        assert(appended == ended.push(entry));
-        assert(k < ended.len());
-        assert(appended[k] == ended[k]);
-    }
+    assert(appended == ended.push(entry));
+    assert(k < ended.len());
+    assert(appended[k] == ended[k]);
 }
 
 pub(super) proof fn lemma_step_rev_actions(pre: SpecState, post: SpecState)

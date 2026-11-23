@@ -177,7 +177,6 @@ impl Phases {
         &&& self.queue_wf()
         &&& records_wf(self.records@)
         &&& unavail_wf(self.unavailable@)
-        &&& self.ended@.len() <= ENDED_KEPT
         &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
         &&& self.trial_observing ==> self.active.is_some()
         &&& self.active.is_none() ==> self.continuation.is_none()
@@ -576,7 +575,7 @@ impl Phases {
         None
     }
 
-    /// Recently completed `(number, stage)` pairs, oldest first.
+    /// Every completed update as `(number, stage)`, oldest first.
     pub fn ended_updates(&self) -> &[(u64, Stage)] {
         self.ended.as_slice()
     }
@@ -914,7 +913,6 @@ impl Phases {
             old(self).queue_wf(),
             records_wf(old(self).records@),
             unavail_wf(old(self).unavailable@),
-            old(self).ended@.len() <= ENDED_KEPT,
             forall|i: int| 0 <= i < old(self).ended@.len() ==> (#[trigger] old(self).ended@[i]).1.spec_ended(),
             old(self).trial_observing ==> old(self).active.is_some(),
             old(self).active.is_none() ==> old(self).continuation.is_none(),
@@ -1063,13 +1061,8 @@ impl Phases {
             ActiveForm::Epoch(t) => t.retire,
         };
         u64_vec_extend(&mut self.retire, retire.as_slice());
+        // Every end is kept: a decision about an update never reads an end that is gone.
         let ghost old_ended = self.ended@;
-        if self.ended.len() == ENDED_KEPT {
-            let _ = self.ended.remove(0);
-            proof {
-                assert(self.ended@ =~= old_ended.subrange(1, old_ended.len() as int));
-            }
-        }
         self.ended.push((u.number, u.stage));
         proof {
             assert(self.ended@ =~= spec_ended_append(old_ended, (u.number, u.stage)));
@@ -1419,7 +1412,6 @@ impl Phases {
         &&& self.queue_wf()
         &&& records_wf(self.records@)
         &&& unavail_wf(self.unavailable@)
-        &&& self.ended@.len() <= ENDED_KEPT
         &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
         &&& self.trial_observing ==> self.active.is_some()
         &&& self.continuation.is_none()
@@ -1467,7 +1459,6 @@ impl Phases {
         &&& self.queue_wf()
         &&& records_wf(self.records@)
         &&& unavail_wf(self.unavailable@)
-        &&& self.ended@.len() <= ENDED_KEPT
         &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
         &&& self.trial_observing ==> self.active.is_some()
         &&& self.continuation.is_none()
@@ -2798,7 +2789,6 @@ impl Phases {
             old(self).queue_wf(),
             records_wf(old(self).records@),
             unavail_wf(old(self).unavailable@),
-            old(self).ended@.len() <= ENDED_KEPT,
             forall|i: int| 0 <= i < old(self).ended@.len() ==> (#[trigger] old(self).ended@[i]).1.spec_ended(),
             old(self).continuation.is_none(),
             old(self).active.is_some(),
@@ -2871,7 +2861,6 @@ impl Phases {
             old(self).queue_wf(),
             records_wf(old(self).records@),
             unavail_wf(old(self).unavailable@),
-            old(self).ended@.len() <= ENDED_KEPT,
             forall|i: int| 0 <= i < old(self).ended@.len() ==> (#[trigger] old(self).ended@[i]).1.spec_ended(),
             old(self).continuation.is_none(),
             old(self).active.is_some(),
@@ -7856,7 +7845,6 @@ impl Phases {
                     records_wf(self.records@),
                     unavail_wf(self.unavailable@),
                     self.ended@ == old(self).ended@,
-                    self.ended@.len() <= ENDED_KEPT,
                     forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended(),
                     self.continuation.is_none(),
                     self.active.is_some(),
@@ -8423,7 +8411,7 @@ impl Updater {
         self.phases.stage_of(number)
     }
 
-    /// Recently completed `(number, stage)` pairs, oldest first.
+    /// Every completed update as `(number, stage)`, oldest first.
     pub fn ended_updates(&self) -> &[(u64, Stage)] {
         self.phases.ended_updates()
     }

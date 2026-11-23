@@ -10,9 +10,6 @@ use super::spec::SpecEpochRecord;
 
 verus! {
 
-/// Maximum number of completed updates whose terminal stage [`Updater`] remembers.
-pub const ENDED_KEPT: usize = 16;
-
 /// Where an update stands in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage {

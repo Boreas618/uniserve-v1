@@ -48,6 +48,7 @@ MC_Revisions PruneCurrent CurrentConverged
 MC_Revisions UncheckedConverge CurrentCommitted
 MC_Revisions ConvergeInFlight CurrentCommitted
 MC_Revisions RefuseCommitted WaitsForCommitted
+MC_Revisions TrimEnds CurrentCommitted
 MC_Revisions StartNewest ServesCurrent
 "
 

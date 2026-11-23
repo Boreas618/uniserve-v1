@@ -277,18 +277,22 @@ StartWith(w, steps, finish, stopped, Fin(_, _, _, _, _)) ==
 
 (***************************************************************************)
 (* `finish_if_ended`: an update that ended and awaits no effect of its    *)
-(* continuation leaves; the updater keeps nothing of it but how it ended. *)
+(* continuation leaves; the updater keeps nothing of it but how it ended, *)
+(* which it keeps for good: a revision converges only if its update did   *)
+(* not fail (`ConvergeAllowed`), whenever that update ended.              *)
 (***************************************************************************)
-EndedKept == 16
+\* Hazard `TrimEnds`: the daemon keeps only its last `EndedKept` ends, so the end of an update
+\* that failed is lost once later updates end.
+EndedKept == 1
+KeepEnds(s) == IF "TrimEnds" \in Hazards /\ Len(s) > EndedKept THEN Tail(s) ELSE s
 
 Settle(w) ==
     IF ~w.d.active \/ ~Ended(U(w).phase) \/ w.d.cont.k # "none" THEN w
     ELSE LET u == U(w)
              marks == IF u.phase = "rolled_back" /\ u.failed THEN w.d.unavailable \cup {u.digest}
                       ELSE w.d.unavailable
-             ended == IF Len(w.d.ended) = EndedKept THEN Tail(w.d.ended) ELSE w.d.ended
          IN [w EXCEPT !.d.active = FALSE, !.d.unavailable = marks, !.d.retire = @ \cup u.retire,
-                      !.d.ended = Append(ended, <<u.n, u.phase>>), !.d.trial = FALSE,
+                      !.d.ended = KeepEnds(Append(w.d.ended, <<u.n, u.phase>>)), !.d.trial = FALSE,
                       !.d.u = NoUpdate]
 
 \* `set_stage_and_emit`: the phase the update enters; the acknowledgements it waits for start
