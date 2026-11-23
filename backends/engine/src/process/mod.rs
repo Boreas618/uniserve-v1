@@ -193,11 +193,18 @@ const QUERY_POOL_THREADS: usize = 4;
 /// - a pooled set of [`QUERY_POOL_THREADS`] for `/admin/query` statements, and
 /// - a dedicated `admin` slot for `/metrics` and the other `/admin*` routes, so observability
 ///   traffic never serializes or stalls token streaming, nor waits behind a statement.
+///
+/// Every instance serves the same program, so a deployment handler that faulted in one instance
+/// is disabled in all of them: the pool keeps the keys an instance disabled (`disabled`), learns
+/// them as each instance comes back, and disables them in every instance it hands out, idle or
+/// built on demand, until the next program's instances replace them.
 struct HandlerPool {
     pool: std::sync::Mutex<Vec<handlers::HandlerHost>>,
     queries: std::sync::Mutex<Vec<handlers::HandlerHost>>,
     admin: std::sync::Mutex<Option<handlers::HandlerHost>>,
     epoch: AtomicU64,
+    /// The keys whose deployment handler faulted in an instance of the current epoch's program.
+    disabled: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl HandlerPool {
@@ -207,6 +214,7 @@ impl HandlerPool {
             queries: std::sync::Mutex::new(Vec::new()),
             admin: std::sync::Mutex::new(None),
             epoch: AtomicU64::new(0),
+            disabled: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -216,6 +224,7 @@ impl HandlerPool {
         service::lock(&self.pool).clear();
         service::lock(&self.queries).clear();
         *service::lock(&self.admin) = None;
+        service::lock(&self.disabled).clear();
     }
 
     /// Serves the next calls with `hosts`, instances of a program's modules prepared beside
@@ -227,6 +236,24 @@ impl HandlerPool {
         let replaced = std::mem::replace(&mut *service::lock(&self.pool), hosts);
         let admin = service::lock(&self.admin).take();
         crate::reaper::reap((replaced, admin));
+        service::lock(&self.disabled).clear();
+    }
+
+    /// Disables in `host` every deployment handler that faulted in another instance of the
+    /// current program.
+    fn disable_faulted(&self, host: &mut handlers::HandlerHost) {
+        for key in service::lock(&self.disabled).iter() {
+            host.disable(key);
+        }
+    }
+
+    /// Learns the deployment handlers `host`, an instance of the program of `epoch`, disabled:
+    /// an instance of an earlier program teaches nothing about the current one.
+    fn learn_disabled(&self, epoch: u64, host: &handlers::HandlerHost) {
+        let mut disabled = service::lock(&self.disabled);
+        if self.epoch.load(Ordering::Acquire) == epoch {
+            disabled.extend(host.disabled().map(str::to_owned));
+        }
     }
 
     /// The instances idle in the pool: how many calls ran at once lately, which a program
@@ -287,13 +314,14 @@ impl HandlerPool {
     ) -> Result<PooledHandler<'a>> {
         let epoch = self.epoch.load(Ordering::Acquire);
         let existing = service::lock(hosts).pop();
-        let host = match existing {
+        let mut host = match existing {
             Some(host) => {
                 host.set_context(context);
                 host
             }
             None => Self::build(builtins, package, context)?,
         };
+        self.disable_faulted(&mut host);
         Ok(PooledHandler {
             pool: self,
             hosts,
@@ -312,6 +340,7 @@ impl HandlerPool {
         context: handlers::HandlerContext,
         f: impl FnOnce(&mut handlers::HandlerHost) -> std::result::Result<T, registry::Error>,
     ) -> Result<T> {
+        let epoch = self.epoch.load(Ordering::Acquire);
         let mut guard = service::lock(&self.admin);
         if let Some(host) = guard.as_ref() {
             host.set_context(context);
@@ -321,7 +350,10 @@ impl HandlerPool {
         let host = guard
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("admin handler host missing"))?;
-        match f(host) {
+        self.disable_faulted(host);
+        let result = f(host);
+        self.learn_disabled(epoch, host);
+        match result {
             Ok(value) => Ok(value),
             Err(err) => {
                 if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_)) {
@@ -349,8 +381,12 @@ impl PooledHandler<'_> {
         self.host.as_mut().expect("pooled handler present")
     }
 
+    /// Drops the instance after a fault its fallback did not answer; the handlers it disabled
+    /// stay disabled in the others.
     fn discard(&mut self) {
-        self.host = None;
+        if let Some(host) = self.host.take() {
+            self.pool.learn_disabled(self.epoch, &host);
+        }
     }
 }
 
@@ -359,6 +395,7 @@ impl Drop for PooledHandler<'_> {
         let Some(host) = self.host.take() else {
             return;
         };
+        self.pool.learn_disabled(self.epoch, &host);
         if self.pool.epoch.load(Ordering::Acquire) != self.epoch {
             return;
         }
@@ -3573,5 +3610,79 @@ impl MainProcess {
         self.next_metrics = self.next_metrics.min(Instant::now() + tuning.report_period);
         crate::profiling::ranges::set_enabled(tuning.nvtx_ranges);
         self.tuned = Some(tuning);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The deployment `tests/deployments/handler-trap`, whose chat endpoint traps on a request
+    /// that names `trap` and asks for more bytes of every other.
+    fn handler_trap() -> proto::config::Package {
+        proto::config::Package {
+            directory: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/deployments/handler-trap")
+                .to_string_lossy()
+                .into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        }
+    }
+
+    /// A complete chat request whose body is `content`.
+    fn chat(content: &str) -> Vec<u8> {
+        let body =
+            format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{content}"}}]}}"#);
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// Whether the instance accepted `bytes` as a complete request to compute: the built-in chat
+    /// endpoint does, the deployment's asks for more bytes.
+    fn computes(pooled: &mut PooledHandler<'_>, bytes: &[u8]) -> bool {
+        match pooled.get_mut().accept(bytes) {
+            Ok(handlers::AcceptedFrame::Compute { .. }) => true,
+            Ok(handlers::AcceptedFrame::NeedMore) => false,
+            other => panic!("a complete chat request is computed or held, not {other:?}"),
+        }
+    }
+
+    /// A deployment handler that faulted in one instance of the program serves no later call of
+    /// any instance: neither one idle in the pool when it faulted nor one built after.
+    #[test]
+    fn a_handler_that_faulted_in_one_instance_serves_no_instance_after() {
+        let builtins = testkit::serving::launch().engine_config.builtins;
+        let deployment = handler_trap();
+        let pool = HandlerPool::new();
+        let checkout = || {
+            // The built-in chat endpoint computes a request only for a model the engine serves.
+            let context = handlers::HandlerContext {
+                models: vec!["m".to_owned()],
+                ..handlers::HandlerContext::default()
+            };
+            pool.checkout(&builtins, Some(&deployment), context)
+                .expect("an instance of the program")
+        };
+
+        // Two instances of the program; the deployment's endpoint serves both.
+        let mut faulting = checkout();
+        let mut idle = checkout();
+        assert!(!computes(&mut idle, &chat("hello")));
+
+        // It traps in one, which falls back to the built-in endpoint for the same call.
+        assert!(computes(&mut faulting, &chat("trap")));
+        drop(faulting);
+        drop(idle);
+
+        // Every instance handed out after, both returned ones and one built on demand, is
+        // served by the built-in endpoint.
+        let mut instances = [checkout(), checkout(), checkout()];
+        for instance in &mut instances {
+            assert!(computes(instance, &chat("hello")));
+        }
     }
 }
