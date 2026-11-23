@@ -292,6 +292,24 @@ pub(crate) fn loader<'a>(
     Ok(WeightLoader::new(checkpoint, weights, None))
 }
 
+/// The checkpoint at `root` as a model package reads it: the shard set of a transformers
+/// checkpoint, whose `config.json` states its architecture, or the pipeline a diffusers modular
+/// pipeline's `modular_model_index.json` declares, each of its components from its own
+/// directory under `root` with its own shards (`nn::PipelineIndex::open`). A pipeline holds no
+/// shard set at its root.
+///
+/// # Errors
+///
+/// A directory that states neither, a pipeline component it does not hold, or shards that do
+/// not parse.
+pub(crate) fn open_checkpoint(root: &Path) -> nn::Result<nn::Checkpoint> {
+    if root.join(nn::RootFile::Config.name()).is_file() {
+        return nn::Checkpoint::open(root);
+    }
+    let source = nn::Source::Local(root.to_path_buf());
+    nn::PipelineIndex::read(&source, nn::RootFile::ModularIndex)?.open(&source)
+}
+
 /// The architecture the checkpoint states: the first of
 /// `architectures` in its `config.json`, or the class a diffusers pipeline's index names
 /// (`_class_name` of `model_index.json`, or of `modular_model_index.json` for a modular
@@ -410,7 +428,7 @@ pub(crate) fn load_with_format(
     let opened = if load_format == "dummy" {
         Arc::new(nn::Checkpoint::config_only(checkpoint.root()))
     } else {
-        Arc::new(nn::Checkpoint::open(checkpoint.root())?)
+        Arc::new(open_checkpoint(checkpoint.root())?)
     };
     let (shape_objects, shape_host) = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)

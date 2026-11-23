@@ -304,9 +304,24 @@ fn a_pipelines_stages_are_the_components_its_index_declares() {
     );
     assert!(index.directory("scheduler", &source).is_ok());
 
+    // Opened whole, the pipeline is every declared component from its source: a stage where
+    // its directory holds a shard set, a directory of configuration where it holds none.
+    let pipeline = index.open(&source).unwrap();
+    assert_eq!(
+        pipeline.stages().collect::<Vec<_>>(),
+        ["text_encoder", "transformer"]
+    );
+    assert_eq!(
+        pipeline.components().collect::<Vec<_>>(),
+        ["text_encoder", "transformer", "scheduler"]
+    );
+    assert_eq!(read_bf16(pipeline.stage("transformer").unwrap(), "weight"), [1.0]);
+    assert_eq!(pipeline.component("scheduler"), Some(root.path().join("scheduler").as_path()));
+
     // A declared directory its source does not hold is refused, not skipped.
     let empty = tempfile::tempdir().unwrap();
     assert!(index.directory("scheduler", &local(empty.path())).is_err());
+    assert!(index.open(&local(empty.path())).is_err());
     let error = PipelineIndex::read(&local(empty.path()), RootFile::ModularIndex).unwrap_err();
     assert!(
         error.to_string().contains("modular_model_index.json"),
