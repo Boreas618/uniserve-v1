@@ -34,7 +34,7 @@ use ::storage::protocol::LinkEnd;
 use evoserve::kv::Transport;
 use platform::{DeviceId, Stream, memcpy_async};
 
-use super::contexts::Hold;
+use super::contexts::{Hold, StagingReservation};
 use super::network::Network;
 use super::storage::Mapping;
 use super::transport::LocalRegion;
@@ -70,10 +70,12 @@ struct Chunk {
 }
 
 /// A chunk's storage. Fields drop in order: the mapping first, whose last reference undoes its
-/// registration and unmaps it, then the hold on its GPU, which keeps the GPU's session, in which
-/// the device storage is mapped and registered, open until then.
+/// registration and unmaps it, then the reservation of device storage in the GPU's quotas, which
+/// ends once the storage is free, then the hold on its GPU, which keeps the GPU's session, in
+/// which the device storage is mapped and registered, open until then.
 struct Storage {
     mapping: Arc<Mapping>,
+    _reserved: Option<StagingReservation>,
     _hold: Option<Hold>,
     /// The address of the storage's first byte in this process, which copies take.
     address: u64,
@@ -176,8 +178,14 @@ impl Staging {
             device,
             on_drop,
         } = &self.origin;
-        let (mapping, hold) = match device {
+        let (mapping, reserved, hold) = match device {
             Some((device, readers, hold)) => {
+                // Device storage counts in the GPU's quotas at its whole size, reserved before
+                // it is created.
+                let granularity = platform::PhysicalAllocation::granularity(*device)
+                    .map_err(|error| format!("the device storage granularity: {error}"))?;
+                let bytes = bytes.next_multiple_of(granularity as u64);
+                let reserved = hold.reserve_staging(bytes)?;
                 // A staging is copied and registered by this process alone and never exposed by
                 // a fabric handle: its creating handle goes, and this process's import of the
                 // descriptor keeps the storage.
@@ -189,7 +197,7 @@ impl Staging {
                     Some((*device, readers.clone())),
                     Arc::clone(on_drop),
                 );
-                (mapping, Some(hold.clone()))
+                (mapping, Some(reserved), Some(hold.clone()))
             }
             None => {
                 let (descriptor, bytes) =
@@ -197,7 +205,7 @@ impl Staging {
                         .map_err(|error| format!("creating host storage for a staging: {error}"))?;
                 let mapping =
                     Mapping::created(end.clone(), bytes, descriptor, None, Arc::clone(on_drop));
-                (mapping, None)
+                (mapping, None, None)
             }
         };
         let region = network.register_local(self.transport, &mapping, hold.as_ref())?;
@@ -213,6 +221,7 @@ impl Staging {
         );
         Ok(Storage {
             mapping: Arc::new(mapping),
+            _reserved: reserved,
             _hold: hold,
             address,
             region,

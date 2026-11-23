@@ -225,6 +225,83 @@ mod device {
             .map_err(|error| error.to_string())
     }
 
+    /// A peer's staging on a GPU counts in every quota of the GPU while the peer stays
+    /// connected, at the bytes of the staging's chunks, beside the Transfer Server's context,
+    /// which the staging's hold keeps: an exposure's end leaves both, and the end of the peer's
+    /// connection ends both.
+    #[test]
+    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    fn a_peer_s_staging_counts_in_the_gpu_s_quotas_while_the_peer_is_connected() {
+        let host = rdma_host(false);
+        let [gpu] = gpus::<1>();
+        let uuid = gpu.uuid().unwrap().0;
+        let granularity = DeviceAllocation::granularity(gpu).unwrap();
+
+        let mut head = peer_head(&host.socket);
+        let claim = head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut source_worker = worker(&host.socket, scope("text", 0), 1, claim);
+        let _source = publish_device_whole(
+            &mut source_worker,
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Private)],
+            &[(record(gpu, granularity), &pattern(granularity, 7))],
+        );
+        // The Transfer Server's reservation of `item` in the deployment's quota of the GPU.
+        let reserved = |head: &mut Client, item: ::storage::Item| -> u64 {
+            head.usage(vec![uuid])
+                .unwrap()
+                .quotas
+                .iter()
+                .flat_map(|quota| &quota.reservations)
+                .filter(|entry| entry.item == item && entry.scope.is_none())
+                .map(|entry| entry.bytes)
+                .sum()
+        };
+        assert_eq!(reserved(&mut head, ::storage::Item::Staging), 0);
+
+        let endpoint = endpoint(&host.socket);
+        let mut peer = Client::connect_peer(&endpoint, "model", &PEER_SECRET).unwrap();
+        let (exposure, _, _) = peer
+            .expose(
+                "model".into(),
+                vec![Extent {
+                    region: tensor_region(1),
+                    offset: 0,
+                    bytes: granularity as u64,
+                }],
+                evoserve::kv::Transport::Nixl,
+                false,
+            )
+            .unwrap();
+        // The staging's first chunk takes a quarter of the bytes a peer's live exposures take
+        // at most, whatever the exposure's own length.
+        let staged = reserved(&mut head, ::storage::Item::Staging);
+        assert!(
+            staged >= ::storage::protocol::STAGING_BYTES / 4,
+            "the quota reserves {staged} bytes of the peer's staging"
+        );
+        assert!(reserved(&mut head, ::storage::Item::TransferContext) > 0);
+        peer.unexpose(exposure, false).unwrap();
+        assert_eq!(reserved(&mut head, ::storage::Item::Staging), staged);
+
+        // Once the peer's connection ends, its staging is released and its reservation ends,
+        // and the context's once its session's idle grace passed.
+        drop(peer);
+        let deadline = Instant::now()
+            + storage_server::transfer::IDLE_GRACE
+            + std::time::Duration::from_secs(30);
+        while reserved(&mut head, ::storage::Item::Staging) > 0
+            || reserved(&mut head, ::storage::Item::TransferContext) > 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the quota still reserves the peer's staging or the context after the peer left"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// A server whose settings name no transfer calibration runs its Transfer Server all the
     /// same, the allocator of its device storage: a worker's device allocation is created on the
     /// GPU, holds what the worker writes, and the Transfer Server lists the context it measured

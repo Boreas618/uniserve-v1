@@ -26,7 +26,8 @@ pub enum Item {
     /// product storage it has yet to make resident. Reserved by the worker.
     Process,
     /// Device storage a process holds to stage transfers. Reserved by the
-    /// process.
+    /// process; the Transfer Server reserves the stagings it keeps for other
+    /// hosts' peers on the GPU in every quota of the GPU.
     Staging,
     /// The device storage of the Transfer Server's CUDA context, at the
     /// bytes its host's calibration states ([`Request::Measured`]). Reserved by
