@@ -48,7 +48,13 @@ such pin.
 
 The cache is the compile cache's: a build is passed its root in its request
 (:attr:`evoserve_compile.request.Request.cache`), and
-``evoserve-compile provision PIN --cache DIR`` fills it by hand.
+``evoserve-compile provision PIN --cache DIR`` fills it. A compile job runs a
+package's code, and the cache is shared by every compile job of the host, so a
+job only reads it (:func:`read_only`): a file it lacks is a miss, which the job
+records and fails with, and the compile cache provisions what the job missed,
+running nothing of the package, and runs the job again. Every file a job uses
+is therefore one ``provision`` verified when it wrote it, and none a job can
+change after another verified it.
 """
 
 from __future__ import annotations
@@ -62,6 +68,7 @@ import importlib.machinery
 import importlib.metadata
 import importlib.resources
 import importlib.util
+import json
 import os
 import platform
 import shutil
@@ -89,6 +96,43 @@ TIMEOUT = urllib3.Timeout(connect=30, read=120)
 
 class FetchError(RuntimeError):
     """A pinned source cannot be fetched, verified or staged."""
+
+
+#: The file this process records each miss of the cache in, one JSON object a
+#: line (``{"pin": name, "files": [path, ...]}``, no files for the pin's
+#: published manifest alone), when it only reads the cache (:func:`read_only`);
+#: ``None`` for a process that writes the cache (``provision``).
+_misses: Path | None = None
+
+
+def read_only(misses: Path) -> None:
+    """Makes this process a reader of the cache of pins alone.
+
+    From now on a pinned file the cache lacks, or holds with other content
+    than its manifest states, is a miss: it is appended to ``misses`` and the
+    fetch fails, so the compile cache, which reads ``misses`` once the
+    process ended, can provision it and run the process again.
+    """
+    global _misses
+    _misses = misses
+
+
+def _miss(
+    misses: Path, source: Pin, cache: Path, names: Iterable[str]
+) -> FetchError:
+    """Records in ``misses`` a miss of ``names`` of ``source`` (its
+    published manifest alone when none) and returns the error the fetch fails
+    with.
+    """  # noqa: D205
+    names = sorted(names)
+    with misses.open("a") as record:
+        record.write(json.dumps({"pin": source.name, "files": names}) + "\n")
+    what = f"{len(names)} files" if names else "the manifest"
+    return FetchError(
+        f"{what} of the {source.name} pin are not in the cache of pins at "
+        f"{source.directory(cache)}, which a compile job only reads; the "
+        "compile cache provisions them and runs the job again"
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -526,6 +570,8 @@ def manifest(source: Pin, cache: Path, offline: bool = False) -> dict[str, str]:
 
     path = source.directory(cache) / source.manifest
     if not (path.is_file() and sha256_of_file(path) == source.sha256):
+        if _misses is not None:
+            raise _miss(_misses, source, cache, [])
         if offline:
             raise FetchError(
                 f"{source.name} is not cached at {source.directory(cache)}"
@@ -576,6 +622,8 @@ def fetch(
         if name not in cached(source, cache, {name: digest})
     }
     if missing:
+        if _misses is not None:
+            raise _miss(_misses, source, cache, missing)
         # A local installation is no network fetch: offline does not refuse it.
         if offline and not isinstance(source.origin, Distribution):
             raise FetchError(
@@ -591,15 +639,13 @@ def stage(
     cache: Path,
     out: Path,
     names: Iterable[str],
-    copy: bool = False,
 ) -> list[str]:
     """Stages cached files of a pin into ``out`` under their manifest paths.
 
-    A staged file is a hard link to the cached one: the cache and every build's
-    workspace are directories of the compile cache's one root, so a build
-    holds its inputs inside its own workspace without copying gigabytes of
-    cubins. ``copy`` writes files of the build's own instead, for a build that
-    changes them (a patch) and must not change the cache.
+    A staged file is a copy of the build's own, never a link to the cached
+    one: a build writes its own directories, and a link would let it change the
+    file the cache holds for every other build, as a patch of the staged copy
+    would.
     """
     staged: list[str] = []
     for name in names:
@@ -611,10 +657,7 @@ def stage(
         destination = out / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.unlink(missing_ok=True)
-        if copy:
-            shutil.copyfile(cached_file, destination)
-        else:
-            os.link(cached_file, destination)
+        shutil.copyfile(cached_file, destination)
         staged.append(name)
     return staged
 

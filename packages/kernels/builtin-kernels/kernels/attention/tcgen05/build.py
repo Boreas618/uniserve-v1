@@ -46,7 +46,7 @@ def compile(request: Request) -> None:
         try:
             names = list(fetch.manifest(pinned, request.cache))
             fetch.fetch(pinned, request.cache, names, request.jobs)
-            fetch.stage(pinned, request.cache, staged, names, copy=True)
+            fetch.stage(pinned, request.cache, staged, names)
             fetch.apply_patch(staged, request.package / PATCH)
             headers = fetch.includes(pinned, staged)
         except fetch.FetchError as error:

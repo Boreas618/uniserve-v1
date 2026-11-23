@@ -18,7 +18,8 @@ The compile cache (``crates/compile``) runs it for three things:
 
 ``evoserve-compile provision PIN --cache DIR``
     fetches and verifies a pinned third-party source into the cache of pins
-    (:mod:`evoserve_compile.fetch`).
+    (:mod:`evoserve_compile.fetch`): what the compile cache runs for each pinned
+    file a compile job missed, since a job only reads the cache.
 """
 
 from __future__ import annotations
@@ -55,6 +56,9 @@ def compile_request(request: Request) -> None:
             f"environment; the compiled source kinds are {sorted(DRIVERS)}"
         )
     request.output.mkdir(parents=True, exist_ok=True)
+    # The job runs the package's code, and the cache of pins is every job's:
+    # the job only reads it, and what it misses the compile cache provisions.
+    fetch.read_only(request.misses)
     driver(request)
 
 

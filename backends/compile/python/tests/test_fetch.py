@@ -12,7 +12,9 @@ fetched.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import json
 import platform
 import sys
 
@@ -159,3 +161,56 @@ def test_a_machine_a_pin_states_nothing_for_has_no_such_pin(machine):
 def test_a_pin_without_a_library_refuses_to_name_one(tmp_path):
     with pytest.raises(fetch.FetchError, match="states no library"):
         fetch.library(fetch.pin("deepep"), tmp_path)
+
+
+def test_a_compile_job_only_reads_the_cache_and_records_what_it_misses(
+    tmp_path, monkeypatch
+):
+    """A compile job records what the cache of pins lacks and writes nothing.
+
+    A process that only reads the cache records each pinned file the cache
+    lacks, its published manifest first, and fails the fetch without writing
+    the cache or fetching anything; a staged file is the build's own copy,
+    never a link to the cached file.
+    """
+    listing = b"%s  data/file.h\n" % (
+        hashlib.sha256(b"pinned\n").hexdigest().encode()
+    )
+    source = fetch.Pin(
+        name="published",
+        sha256=hashlib.sha256(listing).hexdigest(),
+        # A documentation address (RFC 5737): a fetch that reached the network
+        # would fail rather than record a miss.
+        origin=fetch.Files("http://198.51.100.1/unreachable/"),
+        manifest="checksums.txt",
+    )
+    cache = tmp_path / "pins"
+    misses = tmp_path / "misses"
+    monkeypatch.setattr(fetch, "_misses", None)
+    fetch.read_only(misses)
+
+    with pytest.raises(fetch.FetchError, match="only reads"):
+        fetch.fetch(source, cache, ["data/file.h"])
+    assert not cache.exists(), "a reading process wrote the cache"
+
+    # The manifest provisioned: the file it lists is the next miss.
+    (cache / source.sha256).mkdir(parents=True)
+    (cache / source.sha256 / "checksums.txt").write_bytes(listing)
+    with pytest.raises(fetch.FetchError, match="only reads"):
+        fetch.fetch(source, cache, ["data/file.h"])
+
+    recorded = [json.loads(line) for line in misses.read_text().splitlines()]
+    assert recorded == [
+        {"pin": "published", "files": []},
+        {"pin": "published", "files": ["data/file.h"]},
+    ]
+
+    # The file provisioned: it is used from the cache, and staged as a copy.
+    cached = cache / source.sha256 / "data" / "file.h"
+    cached.parent.mkdir()
+    cached.write_bytes(b"pinned\n")
+    assert fetch.fetch(source, cache, ["data/file.h"]) == cache / source.sha256
+    staged = tmp_path / "staged"
+    fetch.stage(source, cache, staged, ["data/file.h"])
+    (staged / "data" / "file.h").write_bytes(b"changed by the build\n")
+    assert cached.read_bytes() == b"pinned\n"

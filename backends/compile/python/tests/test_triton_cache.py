@@ -80,6 +80,7 @@ def test_a_jobs_triton_cache_is_its_own(
                 target=Target.named("sm_100a"),
                 jobs=1,
                 cache=tmp_path / "pins",
+                misses=tmp_path / "misses",
                 toolchain=toolchain,
             )
         )

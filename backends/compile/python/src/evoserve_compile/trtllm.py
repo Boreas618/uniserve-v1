@@ -203,8 +203,7 @@ def stage(
 ) -> None:
     """Stages files of a pinned trtllm-gen library into ``staged``.
 
-    Each is verified against the pin and staged as a link into the Build
-    Server's cache of pins.
+    Each is verified against the pin and staged as a copy of its own.
     """
     names = list(names)
     try:
