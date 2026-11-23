@@ -676,7 +676,7 @@ pub open(crate) spec fn spec_req_shape(req: Request, nc: int, ni: int, b: nat) -
 pub open(crate) spec fn spec_chain_ok(req: Request, b: nat) -> bool {
     &&& req.chain@.len() == (req.rec@.len() as int) / (b as int) + 1
     &&& forall|k: int| 0 <= k < req.chain@.len() ==>
-        (#[trigger] req.chain@[k]).0@ == spec_chain(req.rec@, req.inputs@, k as nat, b)
+        (#[trigger] req.chain@[k]).0@ == spec_chain(req.salt@, req.rec@, req.inputs@, k as nat, b)
 }
 
 impl Contexts {
@@ -922,6 +922,7 @@ impl Contexts {
                         c as nat,
                         self.decls@[c].by_content,
                         self.decls@[c].after as nat,
+                        req.salt@,
                         req.rec@, req.inputs@,
                         k,
                         self.block_size as nat,
@@ -1003,6 +1004,7 @@ impl Contexts {
                             c as nat,
                             self.decls@[c].by_content,
                             self.decls@[c].after as nat,
+                            req.salt@,
                             drec,
                             req.inputs@,
                             block_of(i, b),
@@ -1099,6 +1101,35 @@ impl Contexts {
             self.ever@.contains(self.entry(g, d).tokens@)
     }
 
+    /// C15 (`SaltIsolated`): every shared block an appended context of a running request holds
+    /// is named by the digest of the request's own key for it, which is chained from the
+    /// request's isolation key (`keys::spec_chain_root`): under H1 a request maps no block a
+    /// request of another salt published. (A snapshot of an overwritten context is looked up and
+    /// published under the request's salt by `spec_admit` and `spec_commit`.)
+    pub open(crate) spec fn salt_isolated(&self) -> bool {
+        forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
+            let req = self.reqs@[r];
+            forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && 0 <= k < self.num_indices as int ==>
+                match #[trigger] req.tab@[c]@[k] {
+                    Cell::Shared(d) => d.0@ == spec_block_digest(
+                        self.ver as nat,
+                        c as nat,
+                        self.decls@[c].by_content,
+                        self.decls@[c].after as nat,
+                        req.salt@,
+                        req.rec@,
+                        req.inputs@,
+                        k,
+                        self.block_size as nat,
+                    ),
+                    _ => true,
+                }
+        }
+    }
+
     /// C12 (`Released`): a request holds private positions only through its committed ones and
     /// the reservation of its steps in flight; one that is not running holds no step and no
     /// position.
@@ -1168,6 +1199,7 @@ pub open(crate) spec fn spec_same_cells(pr: Request, qr: Request) -> bool {
 pub open(crate) spec fn spec_same_record(pr: Request, qr: Request) -> bool {
     &&& pr.rec@ == qr.rec@
     &&& pr.inputs@ == qr.inputs@
+    &&& pr.salt@ == qr.salt@
     &&& pr.chain@ == qr.chain@
     &&& pr.group == qr.group
 }
@@ -1199,6 +1231,7 @@ pub open(crate) spec fn spec_add_request(
     home: usize,
     prompt: Seq<Token>,
     inputs: Seq<Placeholder>,
+    salt: Seq<u8>,
 ) -> bool {
     let r = spec_first_free(pre.reqs@, 0);
     &&& spec_same_config(pre, post)
@@ -1218,6 +1251,7 @@ pub open(crate) spec fn spec_add_request(
         &&& q.state == RequestState::Waiting
         &&& q.rec@ == prompt
         &&& q.inputs@ == inputs
+        &&& q.salt@ == salt
         &&& q.n == 0
         &&& q.group == home
         &&& q.steps@.len() == 0
@@ -1235,9 +1269,9 @@ pub open(crate) spec fn spec_reaches(s: Contexts, r: int, g: int, c: int, d: int
     let x = s.reqs@[r].inputs@;
     if decl.kind == Kind::Append {
         forall|k: int| 0 <= k && (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > d) ==>
-            s.found(g, #[trigger] spec_block_digest(s.ver as nat, c as nat, decl.by_content, decl.after as nat, rec, x, k, b as nat))
+            s.found(g, #[trigger] spec_block_digest(s.ver as nat, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, rec, x, k, b as nat))
     } else {
-        d == 0 || s.found(g, spec_snap_digest(s.ver as nat, c as nat, rec, x, d, b as nat))
+        d == 0 || s.found(g, spec_snap_digest(s.ver as nat, c as nat, s.reqs@[r].salt@, rec, x, d, b as nat))
     }
 }
 
@@ -1283,12 +1317,12 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
             if decl.kind == Kind::Append {
                 if (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > d) {
                     exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_block_digest(
-                        pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.rec@, p.inputs@, k, b as nat)
+                        pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, p.inputs@, k, b as nat)
                 } else {
                     cell == Cell::Empty
                 }
             } else if d > 0 && (k + 1) * b == d {
-                exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_snap_digest(pre.ver as nat, c as nat, p.rec@, p.inputs@, d, b as nat)
+                exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_snap_digest(pre.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, d, b as nat)
             } else {
                 cell == Cell::Empty
             }
@@ -1609,7 +1643,7 @@ pub open(crate) spec fn commit_full(pre: Contexts, p: Request, c: int, k: int) -
 /// The digest a filled block is published under: its key over the record the step leaves.
 pub open(crate) spec fn commit_pub_bytes(pre: Contexts, p: Request, c: int, k: int) -> Seq<u8> {
     let decl = pre.decls@[c];
-    spec_block_digest(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.steps@[0].record@, p.inputs@, k, pre.block_size as nat)
+    spec_block_digest(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.steps@[0].record@, p.inputs@, k, pre.block_size as nat)
 }
 
 /// A filled block whose key a shared block of the group holds maps that block.
@@ -1649,7 +1683,7 @@ pub open(crate) spec fn commit_snap(pre: Contexts, p: Request, snapshots: Seq<us
 }
 
 pub open(crate) spec fn commit_snap_bytes(pre: Contexts, p: Request, c: int) -> Seq<u8> {
-    spec_snap_digest(pre.ver as nat, c as nat, p.steps@[0].record@, p.inputs@, commit_boundary(pre, p), pre.block_size as nat)
+    spec_snap_digest(pre.ver as nat, c as nat, p.salt@, p.steps@[0].record@, p.inputs@, commit_boundary(pre, p), pre.block_size as nat)
 }
 
 pub open(crate) spec fn commit_new_snap(pre: Contexts, p: Request, snapshots: Seq<usize>, c: int) -> bool {
@@ -1734,6 +1768,7 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
         &&& post.ever@ == add_prefixes(pre.ever@, r2, (m + 1) as nat)
         &&& q.rec@ == r2
         &&& q.inputs@ == p.inputs@
+        &&& q.salt@ == p.salt@
         &&& q.group == p.group
         &&& spec_chain_ok(q, pre.block_size as nat)
         &&& spec_req_shape(q, nc, ni, pre.block_size as nat)
@@ -1985,6 +2020,7 @@ pub open(crate) spec fn spec_move(pre: Contexts, post: Contexts, r: usize, group
         &&& q.n == p.n
         &&& q.rec@ == p.rec@
         &&& q.inputs@ == p.inputs@
+        &&& q.salt@ == p.salt@
         &&& q.chain@ == p.chain@
         &&& q.steps@.len() == 0
         &&& spec_same_cells(q, p)

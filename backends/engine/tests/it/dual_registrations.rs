@@ -257,6 +257,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         home: 0,
         prompt: prompt.clone(),
         inputs: Vec::new(),
+        salt: Vec::new(),
     });
     let ctx_req = match ctxs.next() {
         Some(CtxOutput::Added { request }) => request,

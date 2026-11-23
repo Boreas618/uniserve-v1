@@ -57,6 +57,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS
     Requests,    \* request slots
     Prompt,      \* [Requests -> Seq(tokens)]: each slot's prompt
+    Salt,        \* [Requests -> salts]: each slot's isolation key (an adapter, a cache salt)
     Vocab,       \* the tokens a draft may propose
     NextToken(_),\* the token the model samples after a token sequence
     B,           \* positions per block
@@ -125,19 +126,29 @@ StateAt(v, c, s, d) == <<v, c, Prefix(s, d)>>
 \* writes the block, §5.4); `Versionless` leaves it out.
 KeyVersion(v) == IF "Versionless" \in Hazards THEN 1 ELSE v
 
+\* A key carries the isolation key of the request that computes the block
+\* (an adapter's identity, a client's cache salt): requests of different
+\* isolation keys never share a block. `Saltless` leaves it out.
+KeySalt(x) == IF "Saltless" \in Hazards THEN "unsalted" ELSE x
+
 \* A key of a context declared `after` covers the token after the block;
 \* `KeyShort` keys the block by its own positions' tokens alone.
 KeyAfter(c) == IF "KeyShort" \in Hazards THEN 0 ELSE After[c]
 
-\* The key of block k of an appended context: the prefix through it and, with
-\* `after`, the token after it, or with `content` the block's own inputs.
-BlockKey(v, c, s, k) ==
+\* The key of block k of an appended context of a request of isolation key x:
+\* the prefix through it and, with `after`, the token after it, or with
+\* `content` the block's own inputs. The isolation key is the key's fifth
+\* component; what the key names (`KeyContent`) depends on the first four.
+BlockKey(v, c, x, s, k) ==
     IF ByContent[c]
-    THEN <<KeyVersion(v), c, "content", SubSeq(s, (k - 1) * B + 1, k * B)>>
-    ELSE <<KeyVersion(v), c, "prefix", Prefix(s, k * B + KeyAfter(c))>>
+    THEN <<KeyVersion(v), c, "content", SubSeq(s, (k - 1) * B + 1, k * B), KeySalt(x)>>
+    ELSE <<KeyVersion(v), c, "prefix", Prefix(s, k * B + KeyAfter(c)), KeySalt(x)>>
 
 \* The key of the snapshot of an overwritten context at depth d.
-SnapKey(v, c, s, d) == <<KeyVersion(v), c, "snapshot", Prefix(s, d)>>
+SnapKey(v, c, x, s, d) == <<KeyVersion(v), c, "snapshot", Prefix(s, d), KeySalt(x)>>
+
+\* The isolation key a key carries.
+SaltOf(key) == key[5]
 
 \* What a key names: the content every block under it must hold. A prefix
 \* key's tokens reach `after` past its block, so slot j holds the prefix that
@@ -258,8 +269,8 @@ Reaches(r, g, c, d) ==
     IF Kind[c] = "append"
     THEN \A k \in 1 .. (d \div B) :
             (Window[c] = 0 \/ k * B > d - Window[c])
-                => Found(g, BlockKey(ver, c, rec[r], k))
-    ELSE d = 0 \/ Found(g, SnapKey(ver, c, rec[r], d))
+                => Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
+    ELSE d = 0 \/ Found(g, SnapKey(ver, c, Salt[r], rec[r], d))
 
 Depths(r) == {d \in 0 .. (Len(rec[r]) - 1) : d % B = 0}
 Deepest(r, g, c) == Max({d \in Depths(r) : Reaches(r, g, c, d)})
@@ -282,10 +293,10 @@ Admit(r) ==
             IF Kind[c] = "append"
             THEN IF k * B <= d
                     /\ (Window[c] = 0 \/ k * B > d - Window[c])
-                    /\ Found(g, BlockKey(ver, c, rec[r], k))
-                 THEN Ref(BlockKey(ver, c, rec[r], k)) ELSE None
+                    /\ Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
+                 THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k)) ELSE None
             ELSE IF from(c) > 0 /\ k * B = from(c)
-                 THEN Ref(SnapKey(ver, c, rec[r], from(c))) ELSE None
+                 THEN Ref(SnapKey(ver, c, Salt[r], rec[r], from(c))) ELSE None
     IN
     /\ phase[r] = "waiting"
     /\ steps[r] = <<>>
@@ -433,7 +444,7 @@ Commit(r) ==
             /\ k * B <= kept
             /\ ~passed(c, k)
             /\ "KeepFilled" \notin Hazards
-        pubKey(c, k) == BlockKey(ver, c, r2, k)
+        pubKey(c, k) == BlockKey(ver, c, Salt[r], r2, k)
         \* A filled block whose key a shared block of the group holds already
         \* maps that block, and its own positions are released.
         dup(c, k) == full(c, k) /\ Found(g, pubKey(c, k))
@@ -462,7 +473,7 @@ Commit(r) ==
     \* The snapshots the base asks the pool for; one under a key the group
     \* holds is mapped.
     /\ \E snaps \in SUBSET Overwritten :
-        LET snapKey(c) == SnapKey(ver, c, s.inputs, boundary)
+        LET snapKey(c) == SnapKey(ver, c, Salt[r], s.inputs, boundary)
             newSnaps == {c \in snaps : ~Found(g, snapKey(c))}
             t == [c \in Contexts |-> [k \in Indices |->
                     IF c \in snaps /\ k * B = boundary THEN Ref(snapKey(c))

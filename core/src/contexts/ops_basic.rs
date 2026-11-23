@@ -60,6 +60,7 @@ pub(super) fn vacant_request() -> (res: Request) {
         state: RequestState::Free,
         rec: Vec::new(),
         inputs: Vec::new(),
+        salt: Ghost(Seq::empty()),
         n: 0,
         group: 0,
         chain: Vec::new(),
@@ -249,10 +250,11 @@ proof fn lemma_add_request_preserves(
     home: usize,
     prompt: Seq<Token>,
     inputs: Seq<Placeholder>,
+    salt: Seq<u8>,
 )
     requires
         pre.state_wf(),
-        spec_add_request(pre, post, home, prompt, inputs),
+        spec_add_request(pre, post, home, prompt, inputs, salt),
     ensures
         post.state_wf(),
         spec_recorded(pre, post),
@@ -774,12 +776,13 @@ impl Contexts {
     }
 
     /// `Input::AddRequest`.
-    pub(crate) fn add_request(&mut self, home: usize, prompt: Vec<Token>, inputs: Vec<Placeholder>)
+    pub(crate) fn add_request(&mut self, home: usize, prompt: Vec<Token>, inputs: Vec<Placeholder>, salt: Vec<u8>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_add_request(*old(self), *final(self), home, prompt@, inputs@) || spec_stutter(*old(self), *final(self)),
+            spec_add_request(*old(self), *final(self), home, prompt@, inputs@, salt@)
+                || spec_stutter(*old(self), *final(self)),
     {
         let ghost tokens = prompt@;
         let ghost rows = inputs@;
@@ -797,7 +800,8 @@ impl Contexts {
             return;
         }
 
-        let chain = chain_of(prompt.as_slice(), inputs.as_slice(), self.block_size);
+        // The chain starts from the request's isolation key, so every key of its blocks covers it.
+        let chain = chain_of(salt.as_slice(), prompt.as_slice(), inputs.as_slice(), self.block_size);
         if r < self.reqs.len() {
             // A free slot's tables are empty and of the layer's shape (`req_inv`): keep them and
             // give the slot the request's record.
@@ -806,6 +810,7 @@ impl Contexts {
             req.state = RequestState::Waiting;
             req.rec = prompt;
             req.inputs = inputs;
+            req.salt = Ghost(salt@);
             req.chain = chain;
             req.group = home;
             self.reqs.set_and_swap(r, &mut req);
@@ -833,6 +838,7 @@ impl Contexts {
                 state: RequestState::Waiting,
                 rec: prompt,
                 inputs,
+                salt: Ghost(salt@),
                 n: 0,
                 group: home,
                 chain,
@@ -851,8 +857,8 @@ impl Contexts {
             if (r as int) < old(self).reqs@.len() {
                 assert(old(self).reqs@[r as int] == old(self).reqs@[r as int]);
             }
-            assert(spec_add_request(*old(self), *self, home, tokens, rows));
-            lemma_add_request_preserves(*old(self), *self, home, tokens, rows);
+            assert(spec_add_request(*old(self), *self, home, tokens, rows, salt@));
+            lemma_add_request_preserves(*old(self), *self, home, tokens, rows, salt@);
         }
         let ghost mid = *self;
         self.emit(Output::Added { request: r });

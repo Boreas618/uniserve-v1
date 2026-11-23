@@ -56,6 +56,17 @@ fn stop(max_tokens: u32) -> Stop {
 }
 
 fn arrive(s: &mut Serving, request: RequestId, prompt: &[Token], max_tokens: u32) -> Vec<Output> {
+    arrive_salted(s, request, prompt, max_tokens, b"")
+}
+
+/// A request of isolation key `salt` arrives.
+fn arrive_salted(
+    s: &mut Serving,
+    request: RequestId,
+    prompt: &[Token],
+    max_tokens: u32,
+    salt: &[u8],
+) -> Vec<Output> {
     s.take(Input::Arrived(Arrival {
         request,
         prompt: prompt.to_vec(),
@@ -64,6 +75,7 @@ fn arrive(s: &mut Serving, request: RequestId, prompt: &[Token], max_tokens: u32
         home: 0,
         params: vec![request as u8],
         inputs: Vec::new(),
+        salt: salt.to_vec(),
     }));
     settled(s)
 }
@@ -412,6 +424,7 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
             home,
             params: Vec::new(),
             inputs: Vec::new(),
+            salt: Vec::new(),
         }));
         let out = settled(&mut s);
         assert_eq!(told(&out), vec![(request, &Event::End(End::Refused))]);
@@ -609,6 +622,37 @@ fn a_preempted_request_resumes_from_its_cached_prefix() {
     assert!(settled(&mut s).is_empty());
 }
 
+/// A request maps the cached prefix of an earlier request only when their isolation keys are
+/// equal: the same prompt under another salt is computed from its start.
+#[test]
+fn an_arrival_maps_only_blocks_published_under_its_own_salt() {
+    let mut s = serving(2);
+    let prompt = [1, 2, 3, 4, 5];
+    let mapped = |out: &[Output], request: RequestId| {
+        out.iter().find_map(|o| match o {
+            Output::Map(m) if m.request() == request => Some(m.prefix()),
+            _ => None,
+        })
+    };
+
+    // The first request's prompt step publishes the blocks of positions [0, 4).
+    let out = arrive_salted(&mut s, 7, &prompt, 8, b"tenant-a");
+    assert_eq!(mapped(&out, 7).unwrap_or(0), 0);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
+    let _ = finish(&mut s, launch, &[&[10]]);
+
+    // Another salt maps nothing; the same salt maps the four positions.
+    let out = arrive_salted(&mut s, 8, &prompt, 8, b"tenant-b");
+    assert_eq!(mapped(&out, 8).unwrap_or(0), 0);
+    let out = arrive_salted(&mut s, 9, &prompt, 8, b"tenant-a");
+    assert_eq!(mapped(&out, 9), Some(4));
+}
+
 /// A request whose prompt was computed on one group moves to another with no step in flight:
 /// the pool copies what it holds, and its next steps launch on the new group only.
 #[test]
@@ -773,6 +817,7 @@ fn arrive_with(s: &mut Serving, request: RequestId, inputs: Vec<Placeholder>) ->
         home: 0,
         params: Vec::new(),
         inputs,
+        salt: Vec::new(),
     }));
     settled(s)
 }

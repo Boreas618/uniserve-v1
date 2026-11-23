@@ -88,7 +88,7 @@ THEOREM StepPlaced ==
     <2>1. ReqI(r)'
       BY <1>R, <1>1, <1>6 DEF RInv, ReqI
     <2>2. IsoI(r)'
-      BY <1>R, <1>1 DEF RInv, IsoI, Found, Lookup
+      BY <1>R, <1>1 DEF RInv, IsoI, SaltI, Found, Lookup
     <2>3. RunI(r)
       BY <1>R, <1>1 DEF RInv
     <2>4. StepI(r)'
@@ -162,10 +162,10 @@ AdMapped(r, c, k) ==
     IF Kind[c] = "append"
     THEN IF k * B <= AdD(r)
             /\ (Window[c] = 0 \/ k * B > AdD(r) - Window[c])
-            /\ Found(grp[r], BlockKey(ver, c, rec[r], k))
-         THEN Ref(BlockKey(ver, c, rec[r], k)) ELSE None
+            /\ Found(grp[r], BlockKey(ver, c, Salt[r], rec[r], k))
+         THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k)) ELSE None
     ELSE IF AdD(r) > 0 /\ k * B = AdD(r)
-         THEN Ref(SnapKey(ver, c, rec[r], AdD(r))) ELSE None
+         THEN Ref(SnapKey(ver, c, Salt[r], rec[r], AdD(r))) ELSE None
 
 AdTab(r) == [c \in Contexts |-> [k \in Indices |-> AdMapped(r, c, k)]]
 
@@ -318,7 +318,7 @@ THEOREM StepAdmit ==
           /\ IsRef(AdMapped(r, c, k)) => Found(g, KeyOf(AdMapped(r, c, k)))
           /\ (c \in Appended /\ IsRef(AdMapped(r, c, k))) =>
                  /\ k * B <= d
-                 /\ KeyOf(AdMapped(r, c, k)) = BlockKey(ver, c, rec[r], k)
+                 /\ KeyOf(AdMapped(r, c, k)) = BlockKey(ver, c, Salt[r], rec[r], k)
                  /\ (Window[c] = 0 \/ k * B > d - Window[c])
     <2> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices
                  PROVE  /\ AdTab(r)[c][k] = AdMapped(r, c, k)
@@ -327,22 +327,22 @@ THEOREM StepAdmit ==
                         /\ IsRef(AdMapped(r, c, k)) => Found(g, KeyOf(AdMapped(r, c, k)))
                         /\ (c \in Appended /\ IsRef(AdMapped(r, c, k))) =>
                                /\ k * B <= d
-                               /\ KeyOf(AdMapped(r, c, k)) = BlockKey(ver, c, rec[r], k)
+                               /\ KeyOf(AdMapped(r, c, k)) = BlockKey(ver, c, Salt[r], rec[r], k)
                                /\ (Window[c] = 0 \/ k * B > d - Window[c])
       OBVIOUS
     <2>0. AdTab(r)[c][k] = AdMapped(r, c, k) /\ k \in Nat
       BY DEF AdTab, Indices
     <2>1. CASE Kind[c] = "append"
       <3>1. CASE k * B <= d /\ (Window[c] = 0 \/ k * B > d - Window[c])
-                 /\ Found(g, BlockKey(ver, c, rec[r], k))
-        <4>1. AdMapped(r, c, k) = Ref(BlockKey(ver, c, rec[r], k))
+                 /\ Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
+        <4>1. AdMapped(r, c, k) = Ref(BlockKey(ver, c, Salt[r], rec[r], k))
           BY <2>1, <3>1 DEF AdMapped, d, g
-        <4>2. Ref(BlockKey(ver, c, rec[r], k)) \in Cell
+        <4>2. Ref(BlockKey(ver, c, Salt[r], rec[r], k)) \in Cell
           BY <1>3, <2>0, CellProps
         <4> QED
           BY <2>0, <3>1, <4>1, <4>2, CellProps
       <3>2. CASE ~(k * B <= d /\ (Window[c] = 0 \/ k * B > d - Window[c])
-                   /\ Found(g, BlockKey(ver, c, rec[r], k)))
+                   /\ Found(g, BlockKey(ver, c, Salt[r], rec[r], k)))
         <4>1. AdMapped(r, c, k) = None
           BY <2>1, <3>2 DEF AdMapped, d, g
         <4> QED
@@ -353,11 +353,11 @@ THEOREM StepAdmit ==
       <3>0. c \notin Appended
         BY <2>2 DEF Appended
       <3>1. CASE d > 0 /\ k * B = d
-        <4>1. AdMapped(r, c, k) = Ref(SnapKey(ver, c, rec[r], d))
+        <4>1. AdMapped(r, c, k) = Ref(SnapKey(ver, c, Salt[r], rec[r], d))
           BY <2>2, <3>1 DEF AdMapped, d
-        <4>2. Ref(SnapKey(ver, c, rec[r], d)) \in Cell
+        <4>2. Ref(SnapKey(ver, c, Salt[r], rec[r], d)) \in Cell
           BY <1>2, <1>3, CellProps
-        <4>3. Found(g, SnapKey(ver, c, rec[r], d))
+        <4>3. Found(g, SnapKey(ver, c, Salt[r], rec[r], d))
           <5>1. Reaches(r, g, c, d)
             BY <1>2
           <5> QED
@@ -440,8 +440,17 @@ THEOREM StepAdmit ==
       <3>2. \A c \in Contexts, k \in Indices :
               IsRef(tab'[r][c][k]) => Known(shared', grp'[r], KeyOf(tab'[r][c][k]))
         BY <1>1, <1>4, <1>6 DEF Found, Lookup, Known, g
+      <3>3. SaltI(r)'
+        <4> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices, IsRef(AdMapped(r, c, k))
+                     PROVE  SaltOf(KeyOf(AdMapped(r, c, k))) = Salt[r]
+          BY <1>6 DEF SaltI, AdTab
+        <4>1. AdMapped(r, c, k) = Ref(BlockKey(ver, c, Salt[r], rec[r], k))
+              \/ AdMapped(r, c, k) = Ref(SnapKey(ver, c, Salt[r], rec[r], AdD(r)))
+          BY CellProps DEF AdMapped
+        <4> QED
+          BY <4>1, CellProps, SaltOfKey
       <3> QED
-        BY <3>1, <3>2 DEF IsoI, Found, Lookup, Known
+        BY <3>1, <3>2, <3>3 DEF IsoI, Found, Lookup, Known
     <2>3. StepI(r)'
       BY <1>6, EmptySeq DEF StepI
     <2>4. ResI(r)'
@@ -479,12 +488,12 @@ THEOREM StepAdmit ==
         BY <3>2, <3>3, <3>4
       <3>6. Kind[c] = "append" /\ c \in Contexts
         BY DEF Appended
-      <3>7. Found(g, BlockKey(ver, c, rec[r], k))
+      <3>7. Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
         <4>1. Reaches(r, g, c, d)
           BY <1>2, <3>6
         <4> QED
           BY <3>2, <3>5, <3>6, <4>1 DEF Reaches
-      <3>8. AdMapped(r, c, k) = Ref(BlockKey(ver, c, rec[r], k))
+      <3>8. AdMapped(r, c, k) = Ref(BlockKey(ver, c, Salt[r], rec[r], k))
         BY <3>2, <3>5, <3>6, <3>7 DEF AdMapped, d, g
       <3> QED
         BY <1>4, <1>6, <3>2, <3>6, <3>8, CellProps
@@ -679,8 +688,10 @@ THEOREM StepPick ==
     <2>4. \A c \in Contexts, i \in Indices :
             IsRef(tab'[r][c][i]) => Known(shared', grp'[r], KeyOf(tab'[r][c][i]))
       BY <1>RR, <1>1, <2>2 DEF IsoI, Found, Lookup, Known
+    <2>5. SaltI(r)'
+      BY <1>RR, <2>2 DEF IsoI, SaltI
     <2> QED
-      BY <2>3, <2>4 DEF IsoI, Found, Lookup, Known
+      BY <2>3, <2>4, <2>5 DEF IsoI, Found, Lookup, Known
   <1>13. StepI(r)'
     <2>1. \A j \in 1 .. Len(steps'[r]) :
             steps'[r][j].fwd => j \in 1 .. Len(steps[r]) /\ steps'[r][j] = steps[r][j]
@@ -1421,7 +1432,7 @@ THEOREM StepForward ==
       <3> QED
         BY <3>1, <3>2, <3>3
     <2> QED
-      BY <1>RR, <1>1, <2>1 DEF IsoI, Found, Lookup
+      BY <1>RR, <1>1, <2>1 DEF IsoI, SaltI, Found, Lookup
   <1>17. StepI(r)'
     <2>1. \A i2, j \in 1 .. Len(steps'[r]) : (j < i2 /\ steps'[r][i2].fwd) => steps'[r][j].fwd
       BY <1>3, <1>7, <1>9

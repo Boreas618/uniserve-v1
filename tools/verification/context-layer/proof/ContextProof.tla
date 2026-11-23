@@ -1356,6 +1356,15 @@ LEMMA KeyVersionDesign == \A v : KeyVersion(v) = v
 LEMMA KeyAfterDesign == \A c : KeyAfter(c) = After[c]
   BY Assumptions DEF KeyAfter, Design
 
+LEMMA KeySaltDesign == \A z : KeySalt(z) = z
+  BY Assumptions DEF KeySalt, Design
+
+(* The isolation key a block's or a snapshot's key carries.                *)
+LEMMA SaltOfKey ==
+  /\ \A v, c, z, s, k : SaltOf(BlockKey(v, c, z, s, k)) = z
+  /\ \A v, c, z, s, d : SaltOf(SnapKey(v, c, z, s, d)) = z
+  BY KeySaltDesign DEF SaltOf, BlockKey, SnapKey
+
 LEMMA AfterProps == \A c \in Contexts : After[c] \in Nat /\ After[c] <= 1
   BY Assumptions DEF Sizes
 
@@ -1392,18 +1401,18 @@ LEMMA PosContentExtend ==
     BY <1>5 DEF PosContent
 
 LEMMA BlockKeyContent ==
-  ASSUME NEW v, NEW c \in Contexts, NEW s \in Seq(Vocab),
+  ASSUME NEW v, NEW c \in Contexts, NEW z, NEW s \in Seq(Vocab),
          NEW k \in Nat, k >= 1, k * B + After[c] <= Len(s)
   PROVE  \A j \in Slots :
-           KeyContent(BlockKey(v, c, s, k))[j] = PosContent(v, c, s, (k - 1) * B + j)
+           KeyContent(BlockKey(v, c, z, s, k))[j] = PosContent(v, c, s, (k - 1) * B + j)
   <1>1. B \in Nat /\ B >= 1 /\ k - 1 \in Nat /\ ByContent[c] \in BOOLEAN /\ After[c] \in Nat
         /\ (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B /\ k * B <= Len(s)
     BY Assumptions, MulSub1, AfterProps DEF Sizes
   <1>2. CASE ByContent[c]
     <2> DEFINE x == SubSeq(s, (k - 1) * B + 1, k * B)
-               key == BlockKey(v, c, s, k)
-    <2>1. key = <<v, c, "content", x>>
-      BY <1>2, KeyVersionDesign DEF BlockKey
+               key == BlockKey(v, c, z, s, k)
+    <2>1. key = <<v, c, "content", x, z>>
+      BY <1>2, KeyVersionDesign, KeySaltDesign DEF BlockKey
     <2>2. x \in Seq(Vocab) /\ Len(x) = B /\ \A j \in Slots : x[j] = s[(k - 1) * B + j]
       BY <1>1, SubSeqBlockProps
     <2>3. SUFFICES ASSUME NEW j \in Slots
@@ -1418,9 +1427,9 @@ LEMMA BlockKeyContent ==
   <1>3. CASE ~ByContent[c]
     <2> DEFINE a == After[c]
                x == Prefix(s, k * B + a)
-               key == BlockKey(v, c, s, k)
-    <2>1. key = <<v, c, "prefix", x>>
-      BY <1>3, KeyVersionDesign, KeyAfterDesign DEF BlockKey
+               key == BlockKey(v, c, z, s, k)
+    <2>1. key = <<v, c, "prefix", x, z>>
+      BY <1>3, KeyVersionDesign, KeyAfterDesign, KeySaltDesign DEF BlockKey
     <2>2. x \in Seq(Vocab) /\ Len(x) = k * B + a
       BY <1>1, PrefixProps
     <2>3. SUFFICES ASSUME NEW j \in Slots
@@ -1444,10 +1453,10 @@ LEMMA BlockKeyContent ==
 (* A block's key over a record is its key over every record extending it, *)
 (* once the record holds the tokens the key covers.                        *)
 LEMMA BlockKeyExtend ==
-  ASSUME NEW v, NEW c \in Contexts, NEW s1 \in Seq(Vocab), NEW s2 \in Seq(Vocab),
+  ASSUME NEW v, NEW c \in Contexts, NEW z, NEW s1 \in Seq(Vocab), NEW s2 \in Seq(Vocab),
          NEW k \in Nat, k >= 1, k * B + After[c] <= Len(s1),
          Len(s1) <= Len(s2), Prefix(s2, Len(s1)) = s1
-  PROVE  BlockKey(v, c, s1, k) = BlockKey(v, c, s2, k)
+  PROVE  BlockKey(v, c, z, s1, k) = BlockKey(v, c, z, s2, k)
   <1>1. B \in Nat /\ B >= 1 /\ (k - 1) * B \in Nat /\ k * B \in Nat /\ k * B = (k - 1) * B + B
         /\ After[c] \in Nat /\ Len(s1) \in Nat /\ Len(s2) \in Nat /\ k * B <= Len(s1)
         /\ k * B <= Len(s2) /\ k * B + After[c] <= Len(s2)
@@ -1476,15 +1485,15 @@ LEMMA BlockKeyExtend ==
     <2> QED
       BY <2>1
   <1> QED
-    BY <1>3, <1>4, KeyVersionDesign, KeyAfterDesign DEF BlockKey
+    BY <1>3, <1>4, KeyVersionDesign, KeyAfterDesign, KeySaltDesign DEF BlockKey
 
 LEMMA SnapKeyContent ==
-  ASSUME NEW v, NEW c, NEW s, NEW d
-  PROVE  /\ SnapKey(v, c, s, d) = <<v, c, "snapshot", Prefix(s, d)>>
-         /\ KeyContent(SnapKey(v, c, s, d))
+  ASSUME NEW v, NEW c, NEW z, NEW s, NEW d
+  PROVE  /\ SnapKey(v, c, z, s, d) = <<v, c, "snapshot", Prefix(s, d), z>>
+         /\ KeyContent(SnapKey(v, c, z, s, d))
               = [j \in Slots |-> IF j = 1 THEN StateAt(v, c, s, d) ELSE Nothing]
-  <1>1. SnapKey(v, c, s, d) = <<v, c, "snapshot", Prefix(s, d)>>
-    BY KeyVersionDesign DEF SnapKey
+  <1>1. SnapKey(v, c, z, s, d) = <<v, c, "snapshot", Prefix(s, d), z>>
+    BY KeyVersionDesign, KeySaltDesign DEF SnapKey
   <1> QED
     BY <1>1 DEF KeyContent, StateAt
 
@@ -1503,31 +1512,37 @@ LEMMA CellProps ==
   /\ ~IsRef(None) /\ ~IsRef(Own)
   /\ \A x \in Cell : x = None \/ x = Own \/ IsRef(x)
   /\ \A key : IsRef(Ref(key)) /\ KeyOf(Ref(key)) = key /\ Ref(key) # None /\ Ref(key) # Own
-  /\ \A v \in Nat, c \in Contexts, s \in Seq(Vocab), k \in Nat : Ref(BlockKey(v, c, s, k)) \in Cell
-  /\ \A v \in Nat, c \in Contexts, s \in Seq(Vocab), d \in Nat : Ref(SnapKey(v, c, s, d)) \in Cell
+  /\ \A v \in Nat, c \in Contexts, r \in Requests, s \in Seq(Vocab), k \in Nat :
+        Ref(BlockKey(v, c, Salt[r], s, k)) \in Cell
+  /\ \A v \in Nat, c \in Contexts, r \in Requests, s \in Seq(Vocab), d \in Nat :
+        Ref(SnapKey(v, c, Salt[r], s, d)) \in Cell
   <1>1. None \in Cell /\ Own \in Cell /\ None # Own /\ ~IsRef(None) /\ ~IsRef(Own)
     BY DEF Cell, None, Own, IsRef
   <1>2. \A x \in Cell : x = None \/ x = Own \/ IsRef(x)
     BY DEF Cell, IsRef, Ref
   <1>3. \A key : IsRef(Ref(key)) /\ KeyOf(Ref(key)) = key /\ Ref(key) # None /\ Ref(key) # Own
     BY DEF IsRef, Ref, KeyOf, None, Own
-  <1>4. \A v \in Nat, c \in Contexts, s \in Seq(Vocab), k \in Nat : Ref(BlockKey(v, c, s, k)) \in Cell
-    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts, NEW s \in Seq(Vocab), NEW k \in Nat
-                 PROVE  Ref(BlockKey(v, c, s, k)) \in Cell
+  <1>4. \A v \in Nat, c \in Contexts, r \in Requests, s \in Seq(Vocab), k \in Nat :
+          Ref(BlockKey(v, c, Salt[r], s, k)) \in Cell
+    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts, NEW r \in Requests, NEW s \in Seq(Vocab),
+                        NEW k \in Nat
+                 PROVE  Ref(BlockKey(v, c, Salt[r], s, k)) \in Cell
       OBVIOUS
-    <2>1. <<v, c, s, k>> \in Nat \X Contexts \X Seq(Vocab) \X Nat
+    <2>1. <<v, c, r, s, k>> \in Nat \X Contexts \X Requests \X Seq(Vocab) \X Nat
       OBVIOUS
-    <2>2. BlockKey(v, c, s, k) \in Keys
+    <2>2. BlockKey(v, c, Salt[r], s, k) \in Keys
       BY <2>1 DEF Keys
     <2> QED
       BY <2>2 DEF Cell
-  <1>5. \A v \in Nat, c \in Contexts, s \in Seq(Vocab), d \in Nat : Ref(SnapKey(v, c, s, d)) \in Cell
-    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts, NEW s \in Seq(Vocab), NEW d \in Nat
-                 PROVE  Ref(SnapKey(v, c, s, d)) \in Cell
+  <1>5. \A v \in Nat, c \in Contexts, r \in Requests, s \in Seq(Vocab), d \in Nat :
+          Ref(SnapKey(v, c, Salt[r], s, d)) \in Cell
+    <2> SUFFICES ASSUME NEW v \in Nat, NEW c \in Contexts, NEW r \in Requests, NEW s \in Seq(Vocab),
+                        NEW d \in Nat
+                 PROVE  Ref(SnapKey(v, c, Salt[r], s, d)) \in Cell
       OBVIOUS
-    <2>1. <<v, c, s, d>> \in Nat \X Contexts \X Seq(Vocab) \X Nat
+    <2>1. <<v, c, r, s, d>> \in Nat \X Contexts \X Requests \X Seq(Vocab) \X Nat
       OBVIOUS
-    <2>2. SnapKey(v, c, s, d) \in Keys
+    <2>2. SnapKey(v, c, Salt[r], s, d) \in Keys
       BY <2>1 DEF Keys
     <2> QED
       BY <2>2 DEF Cell
@@ -1645,13 +1660,13 @@ LEMMA ContentHolds ==
       BY <1>6, <2>1 DEF Content
     <2>3. Found(grp[r], KeyOf(x))
       BY <1>1, <1>3, <1>6 DEF IsoInv
-    <2>4. k * B <= n[r] /\ KeyOf(x) = BlockKey(ver, c, rec[r], k)
+    <2>4. k * B <= n[r] /\ KeyOf(x) = BlockKey(ver, c, Salt[r], rec[r], k)
       BY <1>3, <1>6 DEF RefInv
     <2>5. ValOf(grp[r], KeyOf(x)) = KeyContent(KeyOf(x))
       BY <2>3, ValOfKeyed DEF CatalogInv
     <2>6. k \in Nat /\ k >= 1 /\ k * B + After[c] <= Len(rec[r])
       BY <1>1, <1>3, <2>4 DEF Indices
-    <2>7. KeyContent(BlockKey(ver, c, rec[r], k))[j] = PosContent(ver, c, rec[r], (k - 1) * B + j)
+    <2>7. KeyContent(BlockKey(ver, c, Salt[r], rec[r], k))[j] = PosContent(ver, c, rec[r], (k - 1) * B + j)
       BY <1>1, <1>3, <2>6, BlockKeyContent
     <2>8. PosContent(ver, c, rec[r], i) = PosContent(ver, c, DevRec(r), i)
       <3>1. i + After[c] <= Len(rec[r])
@@ -1712,7 +1727,7 @@ THEOREM InitInv == Init => IndInv
             tab[r][c][k] = None /\ pval[r][c][k] = Blank
       BY EmptyProps DEF Init
     <2> QED
-      BY <2>1, CellProps DEF IsoInv
+      BY <2>1, CellProps DEF IsoInv, SaltIsolated
   <1>5. /\ StepInv /\ Reserved /\ OwnBound /\ RefInv /\ OwnInv /\ LiveInv /\ RetainedInv
         /\ Filled /\ Windowed
     BY <1>0 DEF StepInv, Reserved, OwnBound, RefInv, OwnInv, LiveInv, RetainedInv,
@@ -1844,14 +1859,21 @@ THEOREM InvSafe == IndInv => Safety /\ TypeOK
       BY <1>0 DEF OwnBound, Running
     <2> QED
       BY <2>1, <2>2
+  <1>8. SaltIsolated
+    BY <1>0 DEF IsoInv
   <1> QED
-    BY <1>0, <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Safety
+    BY <1>0, <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Safety
 
 -----------------------------------------------------------------------------
 (* The invariant per request. IndInv is TypeInv, CatalogInv, and RInv of   *)
 (* every request; RInv(r) reads only r's variables, ver, and whether the   *)
 (* catalogue knows the keys r holds. A step that changes one request keeps *)
 (* every other request's RInv by RInvFrame.                                *)
+
+(* Every shared block r holds is named under r's isolation key (C15).      *)
+SaltI(r) ==
+    \A c \in Contexts, k \in Indices :
+        IsRef(tab[r][c][k]) => SaltOf(KeyOf(tab[r][c][k])) = Salt[r]
 
 ReqI(r) ==
     /\ phase[r] # "running" =>
@@ -1873,6 +1895,7 @@ IsoI(r) ==
           tab[r][c][k] # Own => pval[r][c][k] = Blank
     /\ \A c \in Contexts, k \in Indices :
           IsRef(tab[r][c][k]) => Found(grp[r], KeyOf(tab[r][c][k]))
+    /\ SaltI(r)
 
 StepI(r) ==
     /\ \A i, j \in 1 .. Len(steps[r]) :
@@ -1906,7 +1929,7 @@ RefI(r) ==
     \A c \in Appended, k \in Indices :
         IsRef(tab[r][c][k]) =>
             /\ k * B <= n[r]
-            /\ KeyOf(tab[r][c][k]) = BlockKey(ver, c, rec[r], k)
+            /\ KeyOf(tab[r][c][k]) = BlockKey(ver, c, Salt[r], rec[r], k)
 
 OwnI(r) ==
     \A c \in Appended, i \in 1 .. DevN(r) :
@@ -1941,7 +1964,7 @@ LEMMA IndInvRInv ==
   <1>1. ReqI(r)
     BY DEF IndInv, ReqInv, ReqI
   <1>2. IsoI(r)
-    BY DEF IndInv, IsoInv, IsoI
+    BY DEF IndInv, IsoInv, IsoI, SaltIsolated, SaltI
   <1>3. ASSUME phase[r] = "running" PROVE RunI(r)
     <2>0. r \in Running
       BY <1>3 DEF Running
@@ -1974,7 +1997,7 @@ LEMMA RInvIndInvPrime ==
   <1>1. ReqInv'
     BY DEF ReqInv, RInv, ReqI
   <1>2. IsoInv'
-    BY DEF IsoInv, RInv, IsoI
+    BY DEF IsoInv, RInv, IsoI, SaltIsolated, SaltI
   <1>3. \A r \in Running' : RunI(r)'
     BY DEF Running, RInv
   <1>4. StepInv'
@@ -2032,8 +2055,10 @@ LEMMA RInvFrame ==
     <2>2. \A c \in Contexts, k \in Indices :
             IsRef(tab'[x][c][k]) => Known(shared', grp'[x], KeyOf(tab'[x][c][k]))
       OBVIOUS
+    <2>3. SaltI(x)'
+      BY DEF RInv, IsoI, SaltI
     <2> QED
-      BY <2>1, <2>2 DEF IsoI, Found, Lookup, Known
+      BY <2>1, <2>2, <2>3 DEF IsoI, Found, Lookup, Known
   <1>7. ASSUME phase'[x] = "running" PROVE RunI(x)'
     <2>0. RunI(x)
       BY <1>7 DEF RInv

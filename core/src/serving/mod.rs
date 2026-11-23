@@ -150,6 +150,10 @@ pub struct Arrival {
     /// The prompt's inputs, in the order of their positions: each takes rows of the prompt that
     /// no other input takes, at least one.
     pub inputs: Vec<Placeholder>,
+    /// The request's isolation key, opaque to the core: an adapter's identity, a client's cache
+    /// salt, or empty for none. Every key the request's blocks are published and looked up under
+    /// covers it, so requests of different salts never share a cached block.
+    pub salt: Vec<u8>,
 }
 
 /// Why a request's record ended.

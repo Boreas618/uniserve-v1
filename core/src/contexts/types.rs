@@ -214,6 +214,9 @@ pub struct Request {
     /// The prompt's inputs, in the order of their positions; immutable while the request is
     /// registered.
     pub inputs: Vec<Placeholder>,
+    /// The request's isolation key (an adapter's identity, a client's cache salt), fixed at
+    /// `AddRequest`: the root of `chain`, so every key of the request's blocks covers it.
+    pub(crate) salt: Ghost<Seq<u8>>,
     /// Committed position currently held in this request's contexts.
     pub n: usize,
     /// Group currently hosting this request's contexts.
@@ -238,7 +241,11 @@ pub struct Request {
 pub enum Input {
     /// Register a waiting request with its home group and prompt tokens, in the lowest free
     /// slot or a new one.
-    AddRequest { home: usize, prompt: Vec<Token>, inputs: Vec<Placeholder> },
+    ///
+    /// `salt` is the request's opaque isolation key (an adapter's identity, a client's cache
+    /// salt): the root of every key the request's blocks are named under, so requests of
+    /// different salts never share a block (C15 `SaltIsolated`).
+    AddRequest { home: usize, prompt: Vec<Token>, inputs: Vec<Placeholder>, salt: Vec<u8> },
     /// Admit waiting request `request`, mapping the deepest prefix all contexts reach.
     Admit { request: usize },
     /// Reserve `bound` positions for `request`'s next step past `upper(r)`, and each appended
@@ -677,6 +684,7 @@ impl Clone for Request {
             state: self.state,
             rec: self.rec.clone(),
             inputs: self.inputs.clone(),
+            salt: self.salt,
             n: self.n,
             group: self.group,
             chain: self.chain.clone(),
@@ -723,10 +731,11 @@ impl Eq for Request {}
 impl Clone for Input {
     fn clone(&self) -> Self {
         match self {
-            Self::AddRequest { home, prompt, inputs } => Self::AddRequest {
+            Self::AddRequest { home, prompt, inputs, salt } => Self::AddRequest {
                 home: *home,
                 prompt: prompt.clone(),
                 inputs: inputs.clone(),
+                salt: salt.clone(),
             },
             Self::Admit { request } => Self::Admit { request: *request },
             Self::Pick { request, bound } => Self::Pick {

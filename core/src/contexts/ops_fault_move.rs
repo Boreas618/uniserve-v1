@@ -120,6 +120,7 @@ spec fn content_body(decls: Seq<ContextDecl>, ni: usize, b: usize, ver: usize, r
                 c as nat,
                 decls[c].by_content,
                 decls[c].after as nat,
+                req.salt@,
                 req.rec@, req.inputs@,
                 k,
                 b as nat,
@@ -720,6 +721,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
                 c as nat,
                 post.decls@[c].by_content,
                 post.decls@[c].after as nat,
+                q.salt@,
                 q.rec@, q.inputs@,
                 k,
                 post.block_size as nat,
@@ -972,6 +974,7 @@ proof fn lemma_move_spec(pre: Contexts, cur: Contexts, post: Contexts, request: 
             &&& q.n == p.n
             &&& q.rec@ == p.rec@
             &&& q.inputs@ == p.inputs@
+            &&& q.salt@ == p.salt@
             &&& q.chain@ == p.chain@
             &&& q.steps@ == p.steps@
             &&& spec_same_cells(q, p)

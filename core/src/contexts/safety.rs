@@ -68,6 +68,7 @@ pub(crate) proof fn lemma_block_digest_extend(
     c: nat,
     by_content: bool,
     after: nat,
+    salt: Seq<u8>,
     s1: Seq<Token>,
     s2: Seq<Token>,
     x: Seq<Placeholder>,
@@ -81,8 +82,8 @@ pub(crate) proof fn lemma_block_digest_extend(
         s1.len() <= s2.len(),
         s2.subrange(0, s1.len() as int) == s1,
     ensures
-        spec_block_digest(ver, c, by_content, after, s1, x, k, b)
-            == spec_block_digest(ver, c, by_content, after, s2, x, k, b),
+        spec_block_digest(ver, c, by_content, after, salt, s1, x, k, b)
+            == spec_block_digest(ver, c, by_content, after, salt, s2, x, k, b),
 {
     let bi = b as int;
     assert(k * bi >= 0) by (nonlinear_arith)
@@ -102,7 +103,7 @@ pub(crate) proof fn lemma_block_digest_extend(
         assert((kk * b) as int == (k + 1) * bi) by (nonlinear_arith)
             requires kk as int == k + 1, bi == b as int;
         assert(s1.subrange(0, (kk * b) as int) =~= s2.subrange(0, (kk * b) as int));
-        lemma_chain_prefix(s1, s2, x, kk, b);
+        lemma_chain_prefix(salt, s1, s2, x, kk, b);
         assert(s1.subrange((k + 1) * bi, (k + 1) * bi + after as int)
             =~= s2.subrange((k + 1) * bi, (k + 1) * bi + after as int));
     }
@@ -110,14 +111,14 @@ pub(crate) proof fn lemma_block_digest_extend(
 
 /// The digest of a snapshot at depth `d` is the same over any record extending the first `d`
 /// tokens.
-pub(crate) proof fn lemma_snap_digest_extend(ver: nat, c: nat, s1: Seq<Token>, s2: Seq<Token>, x: Seq<Placeholder>, d: int, b: nat)
+pub(crate) proof fn lemma_snap_digest_extend(ver: nat, c: nat, salt: Seq<u8>, s1: Seq<Token>, s2: Seq<Token>, x: Seq<Placeholder>, d: int, b: nat)
     requires
         b >= 1,
         0 <= d <= s1.len(),
         s1.len() <= s2.len(),
         s2.subrange(0, s1.len() as int) == s1,
     ensures
-        spec_snap_digest(ver, c, s1, x, d, b) == spec_snap_digest(ver, c, s2, x, d, b),
+        spec_snap_digest(ver, c, salt, s1, x, d, b) == spec_snap_digest(ver, c, salt, s2, x, d, b),
 {
     let bi = b as int;
     let q = d / bi;
@@ -130,7 +131,7 @@ pub(crate) proof fn lemma_snap_digest_extend(ver: nat, c: nat, s1: Seq<Token>, s
         assert(s2.subrange(0, s1.len() as int)[i] == s1[i]);
     };
     assert(s1.subrange(0, (qn * b) as int) =~= s2.subrange(0, (qn * b) as int));
-    lemma_chain_prefix(s1, s2, x, qn, b);
+    lemma_chain_prefix(salt, s1, s2, x, qn, b);
 }
 
 // ---------------------------------------------------------------------------
@@ -601,7 +602,9 @@ impl Contexts {
             self.reserved(),
             self.published(),
             self.released(),
+            self.salt_isolated(),
     {
+        reveal(Contexts::content_inv);
         self.lemma_wf_implies_coherent();
         self.lemma_wf_implies_retained();
         self.lemma_wf_implies_isolated();
@@ -650,6 +653,7 @@ impl Contexts {
                             c as nat,
                             self.decls@[c].by_content,
                             self.decls@[c].after as nat,
+                            req.salt@,
                             drec,
                             req.inputs@,
                             block_of(i, b),
@@ -693,6 +697,7 @@ impl Contexts {
                             c as nat,
                             self.decls@[c].by_content,
                             self.decls@[c].after as nat,
+                            req.salt@,
                             drec,
                             req.inputs@,
                             block_of(i, b),
@@ -713,6 +718,7 @@ impl Contexts {
                             c as nat,
                             decl.by_content,
                             decl.after as nat,
+                            req.salt@,
                             req.rec@,
                             drec,
                             req.inputs@,

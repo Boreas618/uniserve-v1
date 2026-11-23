@@ -37,7 +37,7 @@ import tool_paths  # noqa: E402  (the verification tools' shared discovery)
 # and the postcondition that the whole run is a behaviour of the model.
 INVARIANTS = (
     "TypeOK Coherent Retained Keyed Snapshotted Isolated Placement Reserved "
-    "Published Released Filled Windowed"
+    "Published Released Filled Windowed SaltIsolated"
 )
 PROPERTIES = "HandoffKeeps FaultKeeps Recorded"
 
@@ -93,13 +93,22 @@ def tokens(raw):
     return tuple(int(t) for t in raw)
 
 
+# The exported runs' requests carry no isolation key: each is the empty salt,
+# whose TLA value is the empty string.
+SALT = ""
+
+
 def model_key(raw, ctx_names):
-    """A key as `Contexts.tla` states it: <<ver, context, form, tokens>>."""
+    """A key as `Contexts.tla` states it.
+
+    `<<ver, context, form, tokens, salt>>`.
+    """
     return (
         int(raw["ver"]),
         ctx_names[int(raw["ctx"])],
         raw["form"],
         tokens(raw["tokens"]),
+        SALT,
     )
 
 
@@ -225,6 +234,7 @@ def build_module(cfg, lines):
         "TAhead": per_context("ahead", int),
         "TAfter": per_context("after", int),
         "TGroups": tla(frozenset(grp_name(g) for g in groups)),
+        "TSalt": Fn((req_name(r), SALT) for r in range(len(reqs))).tla(),
         "THome": Fn(
             (req_name(r), grp_name(q["home"])) for r, q in enumerate(reqs)
         ).tla(),
@@ -259,7 +269,7 @@ def build_module(cfg, lines):
     constants = [
         (c, f"T{c}")
         for c in (
-            "Requests Prompt Vocab B MaxLen MaxBound MaxInFlight Contexts "
+            "Requests Prompt Salt Vocab B MaxLen MaxBound MaxInFlight Contexts "
             "Kind Window ByContent Ahead After Groups Home MaxVersions "
             "MaxFaults MaxMoves MaxPreempts MaxForgets Hazards RunLength"
         ).split()

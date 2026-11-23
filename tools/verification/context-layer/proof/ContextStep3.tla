@@ -23,7 +23,7 @@ LEMMA ReleasedRInv ==
     <2>1. \A c \in Contexts, k \in Indices : tab'[r][c][k] = None /\ pval'[r][c][k] = Blank
       BY EmptyProps
     <2> QED
-      BY <2>1, CellProps DEF IsoI
+      BY <2>1, CellProps DEF IsoI, SaltI
   <1> QED
     BY <1>1, <1>2 DEF RInv
 
@@ -631,8 +631,11 @@ LEMMA TrimStep ==
     <2>2. \A c \in Contexts, k \in Indices :
             IsRef(t[c][k]) => Found(grp[r], KeyOf(t[c][k]))
       BY <1>R, <1>13 DEF RInv, IsoI
+    <2>3. \A c \in Contexts, k \in Indices :
+            IsRef(t[c][k]) => SaltOf(KeyOf(t[c][k])) = Salt[r]
+      BY <1>R, <1>13 DEF RInv, IsoI, SaltI
     <2> QED
-      BY <1>8, <2>1, <2>2 DEF IsoI, Found, Lookup
+      BY <1>8, <2>1, <2>2, <2>3 DEF IsoI, SaltI, Found, Lookup
   <1>17. StepI(r)'
     <2>1. \A i, j \in 1 .. Len(steps'[r]) : (j < i /\ steps'[r][i].fwd) => steps'[r][j].fwd
       BY <1>R, <1>2, <1>3, <1>8 DEF RunI, StepI
@@ -709,7 +712,7 @@ LEMMA TrimStep ==
   <1>20. RefI(r)'
     <2> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, IsRef(t[c][k])
                  PROVE  /\ k * B <= n[r]
-                        /\ KeyOf(t[c][k]) = BlockKey(ver, c, rec[r], k)
+                        /\ KeyOf(t[c][k]) = BlockKey(ver, c, Salt[r], rec[r], k)
       BY <1>8 DEF RefI
     <2>1. c \in Contexts /\ t[c][k] = tab[r][c][k]
       BY <1>13 DEF Appended
@@ -986,8 +989,10 @@ THEOREM StepMove ==
               BY <6>2 DEF Known
           <5> QED
             BY <5>2, <5>3
+        <4>3. SaltI(r)'
+          BY <1>R, <1>1 DEF RInv, IsoI, SaltI
         <4> QED
-          BY <1>1, <1>2, <4>1, <4>2 DEF IsoI, Found, Lookup, Known
+          BY <1>1, <1>2, <4>1, <4>2, <4>3 DEF IsoI, Found, Lookup, Known
       <3>3. RunI(r)'
         <4>1. RunI(r)
           BY <1>R, <1>7 DEF RInv
@@ -1102,8 +1107,10 @@ LEMMA FaultKept ==
     <2>2. \A c \in Contexts, k \in Indices :
             IsRef(tab'[r][c][k]) => Found(grp[r], KeyOf(tab[r][c][k]))
       BY <1>R, <1>7 DEF RInv, IsoI
+    <2>3. SaltI(r)'
+      BY <1>R, <1>7 DEF RInv, IsoI, SaltI
     <2> QED
-      BY <1>7, <2>1, <2>2 DEF IsoI, Found, Lookup
+      BY <1>7, <2>1, <2>2, <2>3 DEF IsoI, Found, Lookup
   <1>10. StepI(r)'
     <2>1. Len(steps'[r]) = 0
       BY EmptySeq
@@ -1139,7 +1146,7 @@ LEMMA FaultKept ==
   <1>13. RefI(r)'
     <2> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, IsRef(tab'[r][c][k])
                  PROVE  /\ k * B <= n[r]
-                        /\ KeyOf(tab'[r][c][k]) = BlockKey(ver, c, rec[r], k)
+                        /\ KeyOf(tab'[r][c][k]) = BlockKey(ver, c, Salt[r], rec[r], k)
       BY DEF RefI
     <2>1. c \in Contexts /\ tab'[r][c][k] = tab[r][c][k]
       BY <1>7 DEF Appended

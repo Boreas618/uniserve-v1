@@ -29,6 +29,7 @@ The model of the context layer: the operations the base performs on the contexts
 | C12 `Released` | A request holds private positions only through its committed ones and the reservation of its steps in flight; one that is not running holds no step and no private position |
 | C13 `Filled` | No private block of a running request is filled by its committed positions: a commit publishes the blocks it fills |
 | C14 `Windowed` | A running request holds no block of an appended context its window passed: a commit drops what leaves the window |
+| C15 `SaltIsolated` | Every shared block a request holds is named under the request's own isolation key (its salt: an adapter's identity, a client's cache salt): requests of different salts share no block |
 
 | Hazard | The rule it breaks | Violates |
 | --- | --- | --- |
@@ -54,6 +55,7 @@ The model of the context layer: the operations the base performs on the contexts
 | `KeyShort` | A key of a context declared `after` covers the token after its block | `Keyed` (also `Coherent`) |
 | `KeepFilled` | A commit publishes the private blocks the kept positions fill | `Filled` |
 | `WindowLate` | A commit drops the blocks the window passed | `Windowed` |
+| `Saltless` | A key carries the isolation key of the request that computes the block | `SaltIsolated` |
 
 | Configuration | What it searches |
 | --- | --- |
@@ -65,6 +67,9 @@ The model of the context layer: the operations the base performs on the contexts
 | `MC_Groups` | The hybrid declaration, two requests whose prompts share a block, each on a group of its own, one change of group: the blocks a request brings meet those the other published there |
 | `MC_Inputs` | A multimodal prompt: two requests whose prompts hold the rows of different inputs at the same positions (a row stands in the record as its identity, as the shipped keys cover the input's digest and the rows of each block), a context keyed by prefix and one keyed by content, a reused slot and a preemption. Hazard `RowsUnkeyed` (the configuration's `BlockKey <- InputBlockKey`) keys blocks by the placeholder tokens alone and violates `Keyed` and `Coherent` |
 | `MC_Mtp` | Qwen3.6's multi-token prediction head: an appended context declared `ahead(1)` and `after(1)`; two requests that share their first block's tokens but not the token after it; drafts and a slot reused by the same prompt, which maps the blocks it published before |
+| `MC_Tenants` | The hybrid declaration, two requests of the same prompt under different isolation keys, a slot reused by the first client, which maps the blocks and the snapshot it published before; neither client maps what the other published |
+
+Every configuration names each request's isolation key (`Salt`); all but `MC_Tenants` give every request the same one.
 
 ## The model's actions in the tree
 
@@ -72,7 +77,7 @@ The model of the context layer: the operations the base performs on the contexts
 | --- | --- |
 | `Admit`, `Pick`, `Placed`, `Short`, `Forward`, `Commit`, `Withdraw`, `Discard`, `Preempt`, `Reclaim`, `Learned`, `Fault`, `Replace`, `Move`, `Forget`, `AddRequest` | The inputs of `evoserve_core::contexts::Contexts` (`core/src/contexts/`), one verified operation each (`ops_*.rs`), with the 1-to-1 `spec fn` of each action in `spec.rs`. The serving machine composes it with the core `Requests` and `Scheduler`; a reservation (`Output::Picked`) is performed as a buffer-pool grow, answered by `Placed` or `Short` |
 
-Keys are SHA-256 chain digests (`core/src/contexts/keys.rs`): a request's record is chained block by block once, each block with the digest and the rows of every input of the prompt that lies in it (`Placeholder`), and a key is the digest of the declaration's version, the context, its form, the chain value of the prefix it covers and the `after` tokens past it. The model's tokens are abstract: an input's row is a token of its own, its identity, which is what the shipped chain covers (`MC_Inputs`). Named backend assumption H1: these digests do not collide. The model's keys are their token preimages; the shipped layer compares digests, and its proof keeps every shared block a request maps the block under the digest of the request's own key for it, which H1 makes the block of the request's own prefix.
+Keys are SHA-256 chain digests (`core/src/contexts/keys.rs`): a request's record is chained block by block once from the root of its isolation key (a `content` block's tokens and rows chained from the same root), each block with the digest and the rows of every input of the prompt that lies in it (`Placeholder`), and a key is the digest of the declaration's version, the context, its form, the chain value of the prefix it covers and the `after` tokens past it. The model's tokens are abstract: an input's row is a token of its own, its identity, which is what the shipped chain covers (`MC_Inputs`). The model's key carries the isolation key as its fifth component, which the shipped chain covers through its root (`MC_Tenants`). Named backend assumption H1: these digests do not collide. The model's keys are their token preimages; the shipped layer compares digests, and its proof keeps every shared block a request maps the block under the digest of the request's own key for it, which H1 makes the block of the request's own prefix.
 
 ## Running the checks
 
@@ -106,7 +111,7 @@ The TLA+ tools are TLC (`tla2tools.jar`) under JDK 21 and TLAPS (`tlapm`) in `TL
 
 Terms. **Proved (TLAPS):** mathematically proved for all parameters satisfying `Assumptions == Design /\ Sizes` (any requests, groups, prompts and vocabulary, any finite set of contexts with any declarations that keep the declaration rules, and any block size, windows, `ahead`, lengths, bounds, versions, and drafts). **Proved (Verus):** statically verified by SMT over the unbounded shipped Rust state machine (`#![forbid(unsafe_code)]`). **Checked (TLC):** no violation in a complete exhaustive search of a stated finite configuration. `log.md` holds each run's commands, counts, and log paths.
 
-- **Proved (TLAPS, 6,479/6,479 obligations, 0 failed).** Under `Assumptions == Design /\ Sizes`, `Spec => []IndInv`, `Spec => []Safety` (C1–C6, C9, C10, C12, C13, C14), `Spec => HandoffKeeps`, `Spec => FaultKeeps`, and `Spec => Recorded` (`log.md` entry 11): `ContextProof` 1,795, `ContextStep1` 1,623, `ContextStep2` 1,255, `ContextStep3` 1,340, `ContextStep` 466.
+- **Proved (TLAPS, 6,548/6,548 obligations, 0 failed).** Under `Assumptions == Design /\ Sizes`, `Spec => []IndInv`, `Spec => []Safety` (C1–C6, C9, C10, C12–C15), `Spec => HandoffKeeps`, `Spec => FaultKeeps`, and `Spec => Recorded` (`log.md` entry 15): `ContextProof` 1,808, `ContextStep1` 1,636, `ContextStep2` 1,286, `ContextStep3` 1,352, `ContextStep` 466.
 - **Proved in place (Verus).** Every module of `core/src/contexts/` verifies with zero `assume`, `admit`, `external_body`, `unsafe` or `serde` (`log.md` entry 12). `Contexts` implements `Machine`: `take` performs, for every input, the 1-to-1 `spec fn` of its `Contexts.tla` action or changes nothing but its output queue, and preserves the inductive invariant `wf()` (`spec.rs`); `lemma_wf_implies_safety` (`safety.rs`) derives C1–C6, C9, C10, C12 from it, `req_inv` states C13 and C14, and each action's preservation lemma (`lemma_*_preserves` in `ops_*.rs`) ensures C7, C8 (where the action keeps it) and C11. C1 holds the private positions to the content of the device's record and the shared blocks a request maps to the digest of its own key (H1). Exec state is linear in the tokens: committed prefixes and contents are ghost, a step keeps only the tokens past the record before it, and a slot whose request ended is reused.
 - **Checked (TLC).** Every invariant and the action properties hold in complete searches of `MC_Content`, `MC_Handoff`, `MC_Window`, `MC_Groups`, `MC_Hybrid` and `MC_Mtp`; the search of `MC_Text` found no violation in 295,776,498 distinct states but did not complete. All 22 hazards violate their stated property and all 25 witnesses are reached (`log.md` entry 12).
 - **Rust → TLC trace alignment (`core/tests/trace_alignment.rs` + `model/ContextsTrace.tla` + `scripts/trace.py`).** Runs of `evoserve-core::Contexts` are exported as JSONL traces of their executable state and checked step by step by TLC against the unmodified `Contexts.tla` actions, which track the ghost contents and check every invariant of the configurations, the action properties and `TraceAccepted`: 5/5 positive traces are accepted and 9/9 tampered traces are rejected at the tampered input (`log.md` entry 12).

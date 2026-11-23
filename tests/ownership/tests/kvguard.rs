@@ -92,6 +92,7 @@ fn b05_positions_past_a_request_s_length_are_refused() {
             home: 0,
             prompt: vec![1, 2, 3],
             inputs: Vec::new(),
+            salt: Vec::new(),
         },
     );
     step(&mut machine, ContextInput::Admit { request: 0 });

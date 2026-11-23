@@ -55,7 +55,7 @@ spec fn block_found(s: Contexts, r: int, g: int, c: int, k: int) -> bool {
     let b = s.block_size as int;
     let decl = s.decls@[c];
     s.found(g, spec_block_digest(
-        s.ver as nat, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].rec@, s.reqs@[r].inputs@, k, b as nat))
+        s.ver as nat, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, s.reqs@[r].rec@, s.reqs@[r].inputs@, k, b as nat))
 }
 
 /// Whether `cell` is a shared cell under the digest `bytes`.
@@ -68,19 +68,19 @@ spec fn shared_under(cell: Cell, bytes: Seq<u8>) -> bool {
 
 /// Whether `cell` is the cell `Admit` gives block `k` of context `c` of a request over the
 /// record `rec` that starts at depth `d` (the cell clause of `spec_admit`).
-spec fn admit_cell(s: Contexts, rec: Seq<Token>, inputs: Seq<Placeholder>, c: int, k: int, d: int, cell: Cell) -> bool {
+spec fn admit_cell(s: Contexts, salt: Seq<u8>, rec: Seq<Token>, inputs: Seq<Placeholder>, c: int, k: int, d: int, cell: Cell) -> bool {
     let b = s.block_size as int;
     let decl = s.decls@[c];
     if decl.kind == Kind::Append {
         if (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > d) {
             exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_block_digest(
-                s.ver as nat, c as nat, decl.by_content, decl.after as nat, rec, inputs, k, b as nat)
+                s.ver as nat, c as nat, decl.by_content, decl.after as nat, salt, rec, inputs, k, b as nat)
         } else {
             cell == Cell::Empty
         }
     } else if d > 0 && (k + 1) * b == d {
         exists|x: Key| cell == Cell::Shared(x)
-            && x.0@ == spec_snap_digest(s.ver as nat, c as nat, rec, inputs, d, b as nat)
+            && x.0@ == spec_snap_digest(s.ver as nat, c as nat, salt, rec, inputs, d, b as nat)
     } else {
         cell == Cell::Empty
     }
@@ -248,7 +248,7 @@ proof fn lemma_reaches_zero(s: Contexts, r: int, g: int, c: int)
         assert forall|k: int|
             0 <= k && (k + 1) * b <= 0 && (decl.window == 0 || (k + 1) * b + (decl.window as int) > 0) implies
             s.found(g, #[trigger] spec_block_digest(
-                s.ver as nat, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].rec@, s.reqs@[r].inputs@, k, b as nat))
+                s.ver as nat, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, s.reqs@[r].rec@, s.reqs@[r].inputs@, k, b as nat))
         by {
             lemma_scale(0, k + 1, b);
         };
@@ -301,6 +301,7 @@ proof fn lemma_appended_reach(s: Contexts, r: int, g: int, c: int, k: int, missi
     let decl = s.decls@[c];
     let w = decl.window as int;
     let rec = s.reqs@[r].rec@;
+    let salt = s.reqs@[r].salt@;
     let inputs = s.reqs@[r].inputs@;
     let d = (k + 1) * b;
     match missing {
@@ -308,7 +309,7 @@ proof fn lemma_appended_reach(s: Contexts, r: int, g: int, c: int, k: int, missi
             assert forall|kk: int|
                 0 <= kk && (kk + 1) * b <= d && (decl.window == 0 || (kk + 1) * b + w > d) implies
                 s.found(g, #[trigger] spec_block_digest(
-                    s.ver as nat, c as nat, decl.by_content, decl.after as nat, rec, inputs, kk, b as nat))
+                    s.ver as nat, c as nat, decl.by_content, decl.after as nat, salt, rec, inputs, kk, b as nat))
             by {
                 lemma_scale(kk + 1, k + 1, b);
                 assert(block_found(s, r, g, c, kk));
@@ -321,7 +322,7 @@ proof fn lemma_appended_reach(s: Contexts, r: int, g: int, c: int, k: int, missi
                 assert forall|kk: int|
                     0 <= kk && (kk + 1) * b <= d && (decl.window == 0 || (kk + 1) * b + w > d) implies
                     s.found(g, #[trigger] spec_block_digest(
-                        s.ver as nat, c as nat, decl.by_content, decl.after as nat, rec, inputs, kk, b as nat))
+                        s.ver as nat, c as nat, decl.by_content, decl.after as nat, salt, rec, inputs, kk, b as nat))
                 by {
                     lemma_scale(kk + 1, k + 1, b);
                     lemma_scale(m + 1, kk + 1, b);
@@ -330,7 +331,7 @@ proof fn lemma_appended_reach(s: Contexts, r: int, g: int, c: int, k: int, missi
             } else {
                 // Block `m` is read at depth `d` and unknown.
                 assert(!s.found(g, spec_block_digest(
-                    s.ver as nat, c as nat, decl.by_content, decl.after as nat, rec, inputs, m, b as nat)));
+                    s.ver as nat, c as nat, decl.by_content, decl.after as nat, salt, rec, inputs, m, b as nat)));
             }
         },
     }
@@ -346,6 +347,7 @@ proof fn lemma_block_known(s: Contexts, r: int, g: int, c: int, k: int, x: Key)
             c as nat,
             s.decls@[c].by_content,
             s.decls@[c].after as nat,
+            s.reqs@[r].salt@,
             s.reqs@[r].rec@, s.reqs@[r].inputs@,
             k,
             s.block_size as nat,
@@ -460,9 +462,9 @@ pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usiz
                 lemma_found_key(pre, g, x);
                 if decl.kind == Kind::Append {
                     assert(pre.found(g, spec_block_digest(
-                        pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.rec@, p.inputs@, k, b as nat)));
+                        pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, p.inputs@, k, b as nat)));
                 } else {
-                    assert(pre.found(g, spec_snap_digest(pre.ver as nat, c as nat, p.rec@, p.inputs@, d, b as nat)));
+                    assert(pre.found(g, spec_snap_digest(pre.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, d, b as nat)));
                 }
             },
             _ => {},
@@ -810,7 +812,7 @@ impl Contexts {
         let req = &self.reqs[r];
         let decl = &self.decls[c];
         let rec = req.rec.as_slice();
-        let x = block_digest(self.ver, c, decl.by_content, decl.after, rec, req.inputs.as_slice(), &req.chain, k, self.block_size);
+        let x = block_digest(self.ver, c, decl.by_content, decl.after, Ghost(req.salt@), rec, req.inputs.as_slice(), &req.chain, k, self.block_size);
         let known = self.shared[req.group].contains_key(&x);
         proof {
             lemma_block_known(*self, r as int, g, c as int, k as int, x);
@@ -890,7 +892,7 @@ impl Contexts {
                 lemma_scale(1, j as int, b as int);
             }
             if ok[j] {
-                let x = snap_digest(ver, c, rec, req.inputs.as_slice(), &req.chain, j * b, b);
+                let x = snap_digest(ver, c, Ghost(req.salt@), rec, req.inputs.as_slice(), &req.chain, j * b, b);
                 let known = self.shared[group].contains_key(&x);
                 proof {
                     lemma_found_key(s, g, x);
@@ -924,6 +926,7 @@ impl Contexts {
             state: RequestState::Free,
             rec: Vec::new(),
             inputs: Vec::new(),
+            salt: Ghost(Seq::empty()),
             n: 0,
             group: 0,
             chain: Vec::new(),
@@ -981,7 +984,7 @@ impl Contexts {
                 self.block_size as nat,
             ),
             forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
-                admit_cell(*self, old(req).rec@, old(req).inputs@, c, k, d as int, #[trigger] final(req).tab@[c]@[k]),
+                admit_cell(*self, old(req).salt@, old(req).rec@, old(req).inputs@, c, k, d as int, #[trigger] final(req).tab@[c]@[k]),
             forall|c: int| 0 <= c < self.decls@.len() ==>
                 (#[trigger] final(req).live@[c]) == (self.decls@[c].kind == Kind::Overwrite),
             forall|c: int| 0 <= c < self.decls@.len() ==> #[trigger] final(req).lval@[c]
@@ -1027,7 +1030,7 @@ impl Contexts {
                 req.pval@ == p.pval@,
                 spec_req_shape(*req, nc as int, ni, b as nat),
                 forall|cc: int, k: int| 0 <= cc < c && 0 <= k < ni ==>
-                    admit_cell(s, p.rec@, p.inputs@, cc, k, d as int, #[trigger] req.tab@[cc]@[k]),
+                    admit_cell(s, p.salt@, p.rec@, p.inputs@, cc, k, d as int, #[trigger] req.tab@[cc]@[k]),
                 forall|cc: int, k: int| c <= cc < nc && 0 <= k < ni
                     ==> #[trigger] req.tab@[cc]@[k] == Cell::Empty,
                 forall|cc: int| 0 <= cc < c
@@ -1056,10 +1059,10 @@ impl Contexts {
                         lemma_div_is_ordered((d - w) as int, d as int, b as int);
                     }
                 }
-                self.map_blocks(req.rec.as_slice(), req.inputs.as_slice(), &req.chain, c, lo, top, &mut row, &mut mapped);
+                self.map_blocks(Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, c, lo, top, &mut row, &mut mapped);
                 proof {
                     assert forall|k: int| 0 <= k < ni implies
-                        admit_cell(s, p.rec@, p.inputs@, c as int, k, d as int, #[trigger] row@[k])
+                        admit_cell(s, p.salt@, p.rec@, p.inputs@, c as int, k, d as int, #[trigger] row@[k])
                     by {
                         lemma_scale(k + 1, top as int, b as int);
                         lemma_scale(0, k + 1, b as int);
@@ -1072,6 +1075,7 @@ impl Contexts {
                                 c as nat,
                                 s.decls@[c as int].by_content,
                                 s.decls@[c as int].after as nat,
+                                p.salt@,
                                 p.rec@, p.inputs@,
                                 k,
                                 (s.block_size as int) as nat,
@@ -1082,7 +1086,7 @@ impl Contexts {
             } else {
                 // The overwritten value is copied from the snapshot at the start (or initial).
                 if d > 0 {
-                    let x = snap_digest(self.ver, c, req.rec.as_slice(), req.inputs.as_slice(), &req.chain, d, b);
+                    let x = snap_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, d, b);
                     row.set(top - 1, Cell::Shared(x));
                     mapped.push((c, top - 1, x));
                 }
@@ -1092,13 +1096,14 @@ impl Contexts {
                 live.push(c);
                 proof {
                     assert forall|k: int| 0 <= k < ni implies
-                        admit_cell(s, p.rec@, p.inputs@, c as int, k, d as int, #[trigger] row@[k])
+                        admit_cell(s, p.salt@, p.rec@, p.inputs@, c as int, k, d as int, #[trigger] row@[k])
                     by {
                         lemma_scale(k + 1, top as int, b as int);
                         if d > 0 && k == top - 1 {
                             lemma_shared_exists(row@[k], spec_snap_digest(
                                 s.ver as nat,
                                 c as nat,
+                                p.salt@,
                                 p.rec@, p.inputs@,
                                 d as int,
                                 (s.block_size as int) as nat,
@@ -1123,6 +1128,7 @@ impl Contexts {
     /// digest, recorded in `mapped` as `(c, k, digest)`.
     fn map_blocks(
         &self,
+        Ghost(salt): Ghost<Seq<u8>>,
         rec: &[Token],
         inputs: &[Placeholder],
         chain: &Vec<Key>,
@@ -1141,7 +1147,7 @@ impl Contexts {
             (top as int) * (self.block_size as int) < rec@.len(),
             chain@.len() == (rec@.len() as int) / (self.block_size as int) + 1,
             forall|j: int| 0 <= j < chain@.len()
-                ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, inputs@, j as nat, self.block_size as nat),
+                ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, rec@, inputs@, j as nat, self.block_size as nat),
         ensures
             final(row)@.len() == old(row)@.len(),
             forall|k: int| 0 <= k < old(row)@.len() ==> if lo <= k < top {
@@ -1150,6 +1156,7 @@ impl Contexts {
                     c as nat,
                     self.decls@[c as int].by_content,
                     self.decls@[c as int].after as nat,
+                    salt,
                     rec@,
                     inputs@,
                     k,
@@ -1179,13 +1186,14 @@ impl Contexts {
                 (top as int) * (b as int) < rec@.len(),
                 chain@.len() == (rec@.len() as int) / (b as int) + 1,
                 forall|j: int| 0 <= j < chain@.len()
-                    ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, inputs@, j as nat, b as nat),
+                    ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, rec@, inputs@, j as nat, b as nat),
                 forall|kk: int| 0 <= kk < row@.len() ==> if lo <= kk < k {
                     shared_under(#[trigger] row@[kk], spec_block_digest(
                         ver as nat,
                         c as nat,
                         by_content,
                         after as nat,
+                        salt,
                         rec@,
                     inputs@,
                         kk,
@@ -1199,7 +1207,7 @@ impl Contexts {
             proof {
                 lemma_scale(k as int + 1, top as int, b as int);
             }
-            let x = block_digest(ver, c, by_content, after, rec, inputs, chain, k, b);
+            let x = block_digest(ver, c, by_content, after, Ghost(salt), rec, inputs, chain, k, b);
             row.set(k, Cell::Shared(x));
             mapped.push((c, k, x));
             k = k + 1;

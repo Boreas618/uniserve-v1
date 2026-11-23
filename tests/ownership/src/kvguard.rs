@@ -18,7 +18,7 @@
 ///
 /// let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
 /// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1);
-/// machine.take(Input::AddRequest { home: 0, prompt: vec![1, 2, 3, 4], inputs: Vec::new() });
+/// machine.take(Input::AddRequest { home: 0, prompt: vec![1, 2, 3, 4], inputs: Vec::new(), salt: Vec::new() });
 /// machine.take(Input::Admit { request: 0 });
 ///
 /// // The next turn starts from an optimistic frontier inside the shared prefix.
@@ -33,7 +33,7 @@
 ///
 /// let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
 /// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1);
-/// machine.take(Input::AddRequest { home: 0, prompt: vec![1, 2, 3, 4], inputs: Vec::new() });
+/// machine.take(Input::AddRequest { home: 0, prompt: vec![1, 2, 3, 4], inputs: Vec::new(), salt: Vec::new() });
 /// machine.take(Input::Admit { request: 0 });
 ///
 /// assert_eq!(machine.requests()[0].n, 0);

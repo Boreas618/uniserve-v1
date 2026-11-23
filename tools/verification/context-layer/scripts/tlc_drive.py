@@ -90,10 +90,11 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Handoff",
     "MC_Groups",
     "MC_Mtp",
+    "MC_Tenants",
 )
 
 # The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
-# (`Prompt`, `Home` and the per-context declarations). The scalar constants
+# (`Prompt`, `Home`, `Salt` and the per-context declarations). The scalar constants
 # (`B`, `MaxLen`, `MaxBound`, `MaxInFlight`, `Groups`, `Requests`) are read
 # from the `.cfg` itself; the driver checks the prompts and homes against the
 # TLA initial state.
@@ -141,6 +142,12 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "contexts": [("mtp", {**_KV, "ahead": 1, "after": 1})],
         "prompts": {"r1": "aba", "r2": "abb"},
         "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_Tenants": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g1"},
+        "salts": {"r1": "s1", "r2": "s2"},
     },
 }
 
@@ -196,6 +203,9 @@ def config_meta(cfg: str) -> dict[str, Any]:
         ],
         "prompts": [[tok[t] for t in decls["prompts"][r]] for r in requests],
         "homes": [groups.index(decls["homes"][r]) for r in requests],
+        # Each request's isolation key (`Salt`): the bytes of its TLA string; one
+        # salt for every request unless the configuration states them.
+        "salts": [decls.get("salts", {}).get(r, "s1") for r in requests],
     }
 
 
@@ -212,7 +222,7 @@ def fn_get(value: Any, key: str) -> Any:
 class Normalizer:
     """Turns TLC's values into the driver's numbered JSON form.
 
-    A key becomes `[ver, context, form, tokens]`; a cell `[]` (`None`),
+    A key becomes `[ver, context, form, tokens, salt]`; a cell `[]` (`None`),
     `["own"]` (`Own`) or the key it refers to (`Ref(key)`).
     """
 
@@ -225,8 +235,8 @@ class Normalizer:
         return [self.tok[t] for t in seq]
 
     def key(self, key: list[Any]) -> list[Any]:
-        ver, ctx, form, toks = key
-        return [ver, self.ctx.index(ctx), form, self.tokens(toks)]
+        ver, ctx, form, toks, salt = key
+        return [ver, self.ctx.index(ctx), form, self.tokens(toks), salt]
 
     def cell(self, cell: list[Any]) -> list[Any]:
         if cell == ["none"]:
@@ -387,9 +397,11 @@ def simulate_config(
 # contexts module's own composition of them. Needs `Digest`, `Key`, `page_key`,
 # `KeyForm` and `Token` in scope.
 KEY_DIGEST_RS = r"""
-/// The chain value of the first `blocks` blocks of `toks` (`spec_chain`).
-fn chain(toks: &[Token], blocks: usize, b: usize) -> Key {
-    let mut key = Digest::new(b"evoserve-context-chain").key();
+/// The chain value of the first `blocks` blocks of `toks` under `salt` (`spec_chain`).
+fn chain(salt: &[u8], toks: &[Token], blocks: usize, b: usize) -> Key {
+    let mut root = Digest::new(b"evoserve-context-chain");
+    root.bytes(salt);
+    let mut key = root.key();
     for j in 0..blocks {
         key = page_key(&key, 0, 0, &toks[j * b..(j + 1) * b]);
     }
@@ -415,17 +427,17 @@ fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, tail: &[Toke
 /// `spec_block_digest`: the digest of block `k` (0-based) of an appended context over the
 /// tokens `s`: with `content` its own tokens alone, else the chain through it and the
 /// `after` tokens past it.
-fn block_digest(ver: usize, c: usize, by_content: bool, after: usize, s: &[Token], k: usize, b: usize) -> Key {
+fn block_digest(ver: usize, c: usize, by_content: bool, after: usize, salt: &[u8], s: &[Token], k: usize, b: usize) -> Key {
     if by_content {
-        final_digest(ver, c, KeyForm::Content, &chain(&s[k * b..(k + 1) * b], 1, b), &[])
+        final_digest(ver, c, KeyForm::Content, &chain(salt, &s[k * b..(k + 1) * b], 1, b), &[])
     } else {
-        final_digest(ver, c, KeyForm::Prefix, &chain(s, k + 1, b), &s[(k + 1) * b..(k + 1) * b + after])
+        final_digest(ver, c, KeyForm::Prefix, &chain(salt, s, k + 1, b), &s[(k + 1) * b..(k + 1) * b + after])
     }
 }
 
 /// `spec_snap_digest`: the digest of the snapshot at block-aligned depth `d` over `s`.
-fn snap_digest(ver: usize, c: usize, s: &[Token], d: usize, b: usize) -> Key {
-    final_digest(ver, c, KeyForm::Snapshot, &chain(s, d / b, b), &[])
+fn snap_digest(ver: usize, c: usize, salt: &[u8], s: &[Token], d: usize, b: usize) -> Key {
+    final_digest(ver, c, KeyForm::Snapshot, &chain(salt, s, d / b, b), &[])
 }
 """
 
@@ -446,13 +458,14 @@ use evoserve_core::machine::{Machine, drain};
 // tokens by index; block indices 0-based: TLA index `k` is Rust index `k - 1`).
 // ---------------------------------------------------------------------------
 
-/// A TLA key `<<ver, context, form, tokens>>`.
+/// A TLA key `<<ver, context, form, tokens, salt>>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TKey {
     ver: usize,
     ctx: usize,
     form: KeyForm,
     toks: Vec<Token>,
+    salt: Vec<u8>,
 }
 
 /// A TLA cell: `None`, `Own` or `Ref(key)`.
@@ -510,12 +523,13 @@ fn parse_form(s: &str) -> KeyForm {
 
 fn parse_key(v: &JVal) -> TKey {
     let a = v.as_arr();
-    assert_eq!(a.len(), 4, "key {v:?}");
+    assert_eq!(a.len(), 5, "key {v:?}");
     TKey {
         ver: a[0].as_usize(),
         ctx: a[1].as_usize(),
         form: parse_form(a[2].as_str()),
         toks: parse_tokens(&a[3]),
+        salt: a[4].as_str().as_bytes().to_vec(),
     }
 }
 
@@ -621,15 +635,15 @@ fn dev_rec(st: &TState, r: usize) -> Vec<Token> {
 fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
     let after = decls[key.ctx].after;
     match key.form {
-        KeyForm::Content => block_digest(key.ver, key.ctx, true, 0, &key.toks, 0, b),
+        KeyForm::Content => block_digest(key.ver, key.ctx, true, 0, &key.salt, &key.toks, 0, b),
         KeyForm::Prefix => {
             let blocks = (key.toks.len() - after) / b;
             assert_eq!(blocks * b + after, key.toks.len(), "prefix key off a block boundary");
-            block_digest(key.ver, key.ctx, false, after, &key.toks, blocks - 1, b)
+            block_digest(key.ver, key.ctx, false, after, &key.salt, &key.toks, blocks - 1, b)
         }
         KeyForm::Snapshot => {
             assert_eq!(key.toks.len() % b, 0, "snapshot key off a block boundary");
-            snap_digest(key.ver, key.ctx, &key.toks, key.toks.len(), b)
+            snap_digest(key.ver, key.ctx, &key.salt, &key.toks, key.toks.len(), b)
         }
     }
 }
@@ -691,6 +705,8 @@ struct Driver {
     groups: usize,
     homes: Vec<usize>,
     prompts: Vec<Vec<Token>>,
+    /// Per TLA request, its isolation key.
+    salts: Vec<Vec<u8>>,
     /// TLA request -> Rust slot.
     slot: Vec<usize>,
     /// Per TLA request, the `top` of the `Picked` output of each step in flight (`asked`).
@@ -719,6 +735,7 @@ impl Driver {
         );
         let homes: Vec<usize> = meta.get("homes").as_arr().iter().map(|x| x.as_usize()).collect();
         let prompts: Vec<Vec<Token>> = meta.get("prompts").as_arr().iter().map(parse_tokens).collect();
+        let salts: Vec<Vec<u8>> = meta.get("salts").as_arr().iter().map(|x| x.as_str().as_bytes().to_vec()).collect();
         let n = homes.len();
         Self {
             m,
@@ -728,6 +745,7 @@ impl Driver {
             groups,
             homes,
             prompts,
+            salts,
             slot: (0..n).collect(),
             asked: vec![Vec::new(); n],
             ids: BTreeMap::new(),
@@ -915,12 +933,20 @@ impl Driver {
         let full = |c: usize, k: usize| {
             append(c) && *cell(c, k) == TCell::Own && (k as i64 + 1) * b <= kept && !passed(c, k)
         };
+        // Every key the request publishes is named under its own salt.
+        let salt = self.salts[r].clone();
         let pub_key = |c: usize, k: usize| -> TKey {
             let bu = self.b;
             if self.decls[c].by_content {
-                TKey { ver, ctx: c, form: KeyForm::Content, toks: r2[k * bu..(k + 1) * bu].to_vec() }
+                TKey { ver, ctx: c, form: KeyForm::Content, toks: r2[k * bu..(k + 1) * bu].to_vec(), salt: salt.clone() }
             } else {
-                TKey { ver, ctx: c, form: KeyForm::Prefix, toks: r2[..(k + 1) * bu + self.decls[c].after].to_vec() }
+                TKey {
+                    ver,
+                    ctx: c,
+                    form: KeyForm::Prefix,
+                    toks: r2[..(k + 1) * bu + self.decls[c].after].to_vec(),
+                    salt: salt.clone(),
+                }
             }
         };
 
@@ -929,7 +955,7 @@ impl Driver {
         let boundary = if crossed > s.base { crossed } else { 0 };
         let snap_key = |c: usize| -> TKey {
             assert_eq!(s.inputs[..boundary], r2[..boundary], "{ctx}: inputs and record differ below the boundary");
-            TKey { ver, ctx: c, form: KeyForm::Snapshot, toks: s.inputs[..boundary].to_vec() }
+            TKey { ver, ctx: c, form: KeyForm::Snapshot, toks: s.inputs[..boundary].to_vec(), salt: salt.clone() }
         };
 
         // The snapshots TLA took: a snapshot cell at the boundary, or (the request ending) a
@@ -1138,12 +1164,13 @@ impl Driver {
                 let r = r.unwrap();
                 let home = self.homes[r];
                 let prompt = self.prompts[r].clone();
+                let salt = self.salts[r].clone();
                 // Rust reuses its lowest free slot: the driver follows TLA request `r` there,
                 // and the forgotten TLA request that held it to `r`'s former slot.
                 let s2 = (0..self.m.requests().len())
                     .find(|&i| self.m.requests()[i].state == RequestState::Free)
                     .unwrap_or_else(|| panic!("{ctx}: no free Rust slot"));
-                self.expect(Input::AddRequest { home, prompt }, vec![Output::Added { request: s2 }], ctx);
+                self.expect(Input::AddRequest { home, prompt, inputs: Vec::new(), salt }, vec![Output::Added { request: s2 }], ctx);
                 let r2 = self.slot.iter().position(|&x| x == s2).expect("slot owner");
                 assert_eq!(pre.phase[r2], RequestState::Free, "{ctx}: the reused slot's TLA request");
                 self.slot.swap(r, r2);
@@ -1267,8 +1294,8 @@ fn main() {
         for r in 0..init.phase.len() {
             assert_eq!(init.rec[r], d.prompts[r], "{ctx0}: prompt of r{r}");
             assert_eq!(init.grp[r], d.homes[r], "{ctx0}: home of r{r}");
-            let (home, prompt) = (d.homes[r], d.prompts[r].clone());
-            d.expect(Input::AddRequest { home, prompt }, vec![Output::Added { request: r }], &ctx0);
+            let (home, prompt, salt) = (d.homes[r], d.prompts[r].clone(), d.salts[r].clone());
+            d.expect(Input::AddRequest { home, prompt, inputs: Vec::new(), salt }, vec![Output::Added { request: r }], &ctx0);
         }
         d.compare(&init, &ctx0);
 

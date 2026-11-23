@@ -3,7 +3,8 @@
 (* The inductive invariant of the context layer's design (no hazard):      *)
 (* IndInv holds initially, is kept by every step of Next, and implies      *)
 (* Safety (Coherent, Retained, Keyed, Snapshotted, Isolated, Placement,    *)
-(* Reserved, Published, Released, Filled, Windowed of ContextSafety).      *)
+(* Reserved, Published, Released, Filled, Windowed, SaltIsolated of        *)
+(* ContextSafety).                                                         *)
 (* Filled and Windowed are inductive as stated: a commit publishes the     *)
 (* private blocks its kept positions fill and drops the blocks its window  *)
 (* passes. HandoffKeeps, FaultKeeps, and Recorded are action properties    *)
@@ -55,8 +56,8 @@ StepRec ==
      out : Seq(Vocab)]
 
 Keys ==
-    {BlockKey(x[1], x[2], x[3], x[4]) : x \in Nat \X Contexts \X Seq(Vocab) \X Nat}
-    \cup {SnapKey(x[1], x[2], x[3], x[4]) : x \in Nat \X Contexts \X Seq(Vocab) \X Nat}
+    {BlockKey(x[1], x[2], Salt[x[3]], x[4], x[5]) : x \in Nat \X Contexts \X Requests \X Seq(Vocab) \X Nat}
+    \cup {SnapKey(x[1], x[2], Salt[x[3]], x[4], x[5]) : x \in Nat \X Contexts \X Requests \X Seq(Vocab) \X Nat}
 
 Cell == {None, Own} \cup {Ref(key) : key \in Keys}
 
@@ -117,13 +118,15 @@ ReqInv ==
               /\ \A c \in Appended : lval[r][c] = Nothing
               /\ \A c \in Overwritten, k \in Indices : tab[r][c][k] # Own
 
-(* Isolation of cells: a position not private holds nothing a step wrote,  *)
-(* and a shared block a request holds is one its group knows.              *)
+(* Isolation of cells: a position not private holds nothing a step wrote, *)
+(* a shared block a request holds is one its group knows, and it is named  *)
+(* under the request's own isolation key (SaltIsolated).                   *)
 IsoInv ==
     /\ \A r \in Requests, c \in Contexts, k \in Indices :
           tab[r][c][k] # Own => pval[r][c][k] = Blank
     /\ \A r \in Requests, c \in Contexts, k \in Indices :
           IsRef(tab[r][c][k]) => Found(grp[r], KeyOf(tab[r][c][k]))
+    /\ SaltIsolated
 
 -----------------------------------------------------------------------------
 (* Steps in flight: the steps that ran are a prefix, each placed, and each *)
@@ -167,7 +170,7 @@ RefInv ==
     \A r \in Running : \A c \in Appended, k \in Indices :
         IsRef(tab[r][c][k]) =>
             /\ k * B <= n[r]
-            /\ KeyOf(tab[r][c][k]) = BlockKey(ver, c, rec[r], k)
+            /\ KeyOf(tab[r][c][k]) = BlockKey(ver, c, Salt[r], rec[r], k)
 
 OwnInv ==
     \A r \in Running : \A c \in Appended, i \in 1 .. DevN(r) :
@@ -212,5 +215,6 @@ Safety ==
     /\ Released
     /\ Filled
     /\ Windowed
+    /\ SaltIsolated
 
 =============================================================================

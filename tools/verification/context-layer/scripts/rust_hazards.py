@@ -406,6 +406,20 @@ HAZARDS: tuple[Hazard, ...] = (
         workload="commit",
     ),
     Hazard(
+        name="Saltless",
+        prop="SaltIsolated",
+        # A key carries the isolation key of the request that computes the block: the chain
+        # starts from the salt's root.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/keys.rs",
+                old="    digest.bytes(salt);\n",
+                new="    let _ = salt;\n",
+            ),
+        ),
+        workload="tenants",
+    ),
+    Hazard(
         name="WindowLate",
         prop="Windowed",
         # A commit drops the blocks its window passed.
@@ -437,7 +451,9 @@ const B: Token = 2;
 /// The properties of `ContextSafety.tla` the executable state of `Contexts` and its outputs
 /// show (contents and `ever` are ghost: Verus proves those). Each violation is named after
 /// the property it breaks.
-fn state_violations(m: &Contexts) -> Vec<(&'static str, String)> {
+/// The properties of the context layer's state a run breaks. `salts` names the isolation key
+/// each slot's request arrived with (empty when it named none).
+fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>) -> Vec<(&'static str, String)> {
     let mut v: Vec<(&'static str, String)> = Vec::new();
     let b = m.block_size();
     let ver = m.version();
@@ -469,6 +485,7 @@ fn state_violations(m: &Contexts) -> Vec<(&'static str, String)> {
 
         let n = q.n;
         let upper = n + q.steps.iter().map(|s| s.bound).sum::<usize>();
+        let salt: &[u8] = salts.get(&r).map(|s| s.as_slice()).unwrap_or(&[]);
 
         // C6 Placement: a step that ran was placed.
         for (j, s) in q.steps.iter().enumerate() {
@@ -492,6 +509,18 @@ fn state_violations(m: &Contexts) -> Vec<(&'static str, String)> {
                     v.push(("Coherent", format!("request {r} context {c} lost its overwritten value")));
                 }
                 continue;
+            }
+
+            // C15 SaltIsolated: a shared block the request holds is named under its own salt:
+            // the digest of its own key for the block over its record.
+            for (k, cell) in q.tab[c].iter().enumerate() {
+                if let Cell::Shared(d) = cell {
+                    let own_key = (k + 1) * b + decl.after <= q.rec.len()
+                        && *d == block_digest(ver, c, decl.by_content, decl.after, salt, &q.rec, k, b);
+                    if !own_key {
+                        v.push(("SaltIsolated", format!("request {r} ({c}, {k}) holds {}, not named under its salt", d.hex())));
+                    }
+                }
             }
 
             let reach = upper + if q.steps.is_empty() { 0 } else { decl.ahead };
@@ -548,7 +577,7 @@ fn state_violations(m: &Contexts) -> Vec<(&'static str, String)> {
                 if let Cell::Shared(d) = cell {
                     let k = i / b;
                     let own_key = (k + 1) * b + decl.after <= dev.len()
-                        && d == block_digest(ver, c, decl.by_content, decl.after, &dev, k, b);
+                        && d == block_digest(ver, c, decl.by_content, decl.after, salt, &dev, k, b);
                     if !known[q.group].contains(&d) || !own_key {
                         v.push(("Coherent", format!("request {r} context {c} position {i} maps {}, not its own key's block", d.hex())));
                     }
@@ -628,13 +657,22 @@ struct Run {
     step: usize,
     seen: BTreeMap<&'static str, String>,
     order: Vec<&'static str>,
+    /// The isolation key of the request in each slot.
+    salts: BTreeMap<usize, Vec<u8>>,
 }
 
 impl Run {
     /// Blocks of 2 positions, records of at most 6 tokens, steps of at most 2 positions, 2
     /// steps in flight.
     fn new(name: &'static str, decls: Vec<ContextDecl>, groups: usize) -> Self {
-        Self { name, m: Contexts::new(2, 6, 2, 2, decls, groups), step: 0, seen: BTreeMap::new(), order: Vec::new() }
+        Self {
+            name,
+            m: Contexts::new(2, 6, 2, 2, decls, groups),
+            step: 0,
+            seen: BTreeMap::new(),
+            order: Vec::new(),
+            salts: BTreeMap::new(),
+        }
     }
 
     fn take(&mut self, input: Input) -> Vec<Output> {
@@ -645,7 +683,7 @@ impl Run {
         self.m.take(input);
         let outs = drain(&mut self.m);
         let mut found = transition_violations(&pre, &self.m, &outs, fault);
-        found.extend(state_violations(&self.m));
+        found.extend(state_violations(&self.m, &self.salts));
         for (prop, msg) in found {
             if !self.seen.contains_key(prop) {
                 self.seen.insert(prop, format!("{} step {} {shown}: {msg}", self.name, self.step));
@@ -656,9 +694,17 @@ impl Run {
     }
 
     fn add(&mut self, home: usize, prompt: &[Token]) -> usize {
-        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec() });
+        self.add_salted(home, prompt, b"")
+    }
+
+    /// Adds a request of isolation key `salt`.
+    fn add_salted(&mut self, home: usize, prompt: &[Token], salt: &[u8]) -> usize {
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec() });
         match outs.first() {
-            Some(Output::Added { request }) => *request,
+            Some(Output::Added { request }) => {
+                self.salts.insert(*request, salt.to_vec());
+                *request
+            }
             other => panic!("{}: adding a request gave {other:?}", self.name),
         }
     }
@@ -872,6 +918,18 @@ fn ahead() -> Run {
     run
 }
 
+/// Two clients send prompts of the same first block under different salts: the first
+/// publishes it, the second is admitted.
+fn tenants() -> Run {
+    let mut run = Run::new("tenants", vec![kv()], 1);
+    let r0 = run.add_salted(0, &[A, B, A], b"tenant-a");
+    let r1 = run.add_salted(0, &[A, B, B], b"tenant-b");
+    run.admit(r0);
+    run.step(r0, 2, &[], &[]);
+    run.admit(r1);
+    run
+}
+
 fn main() {
     let workloads: Vec<(&str, fn() -> Run)> = vec![
         ("commit", commit),
@@ -887,6 +945,7 @@ fn main() {
         ("unplaced", unplaced),
         ("forget", forget),
         ("ahead", ahead),
+        ("tenants", tenants),
     ];
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     for w in &wanted {
