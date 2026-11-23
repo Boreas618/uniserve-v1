@@ -1,11 +1,24 @@
 ---------------------------- MODULE StorageAction ----------------------------
 (***************************************************************************)
-(* The action properties S2 (Scoped), S3 (HandsOver), S5 (Retired) and S6  *)
-(* (PriorityOrder) proved for every step of [Next]_vars from IndInv.       *)
+(* The properties of steps of DeviceStorage, proved for every step of      *)
+(* [Next]_vars case by case: S2 Scoped and SessionScoped, S3 HandsOver,    *)
+(* S5 Retired and S6 PriorityOrder. Each rests on IndInv (StorageStep);    *)
+(* Scoped rests also on SharedInv, inductive beside IndInv: a read-only    *)
+(* tensor has no writer and no standby, so a relocation that carries a     *)
+(* copy to its target, with the copy's writer and standbys, grants no      *)
+(* writer and no standby. Then                                             *)
+(*     Spec => []SharedInv                                                 *)
+(*     Spec => Scoped, SessionScoped, HandsOver, Retired, PriorityOrder    *)
 (***************************************************************************)
-EXTENDS StorageProof
+EXTENDS StorageStep
 
 USE Assumptions DEF Design, WellFormed
+
+(* A read-only tensor is held in shared mode alone: no process writes it or *)
+(* stands by to write it (the shared and exclusive lock modes, Gray, Lorie, *)
+(* Putzolu and Traiger 1976).                                               *)
+SharedInv ==
+    \A id \in Ids : (ten[id].on /\ ten[id].acc = "ro") => ten[id].writer = None /\ ten[id].standby = {}
 
 -----------------------------------------------------------------------------
 (* S3 HandsOver: Handover changes nothing in carried.                       *)
@@ -14,27 +27,40 @@ THEOREM StepHandsOver == [Next]_vars => [Handover => UNCHANGED carried]_vars
 
 -----------------------------------------------------------------------------
 (* S6 PriorityOrder: only StartChunk sets task[t].inflight to TRUE, and it  *)
-(* requires priority at least that of every queued task.                    *)
+(* requires a priority at least that of every queued task.                  *)
 THEOREM StepPriority ==
   ASSUME IndInv, [Next]_vars
   PROVE  [PriorityStep]_vars
   <1>0. TypeInv
     BY DEF IndInv
-  <1>1. CASE UNCHANGED vars
-    BY <1>1
-  <1>2. CASE \E h \in Heads :
+  (* A step that puts no chunk in flight keeps the order. *)
+  <1>1. (\A t \in Tasks : task'[t].inflight => task[t].inflight) => PriorityStep
+    BY DEF PriorityStep
+  <1>2. CASE UNCHANGED vars
+    BY <1>2
+  <1>3. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
                \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. PICK h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
                \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
-      BY <1>2
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+      BY <1>3
     <2>2. CASE HeadDisconnect(h)
       <3>1. \A t \in Tasks : task'[t].inflight = task[t].inflight
         <4> SUFFICES ASSUME NEW t \in Tasks PROVE task'[t].inflight = task[t].inflight
@@ -44,23 +70,41 @@ THEOREM StepPriority ==
         <4> QED
           BY <2>2, <4>1 DEF HeadDisconnect, TaskRec
       <3> QED
-        BY <3>1 DEF PriorityStep
-    <2>3. CASE ~HeadDisconnect(h)
+        BY <1>1, <3>1
+    <2>3. CASE HeadConnect(h) \/ ClaimWait(h)
+               \/ (\E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                     e \notin R /\ Claim(h, cl, S, e, R))
+               \/ (\E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S))
+               \/ (\E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {})))
       <3>1. UNCHANGED task
-        BY <2>1, <2>3 DEF HeadConnect, ClaimWait, Claim, Unclaim, Publish, KeepWeights
+        BY <2>3 DEF HeadConnect, ClaimWait, Claim, Unclaim, Publish, KeepWeights
       <3> QED
-        BY <3>1 DEF PriorityStep
+        BY <1>1, <3>1
+    <2>4. CASE \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+      <3>1. UNCHANGED task
+        BY <2>4 DEF MoveBegin, OpenSession, CloseSession
+      <3> QED
+        BY <1>1, <3>1
     <2> QED
-      BY <2>2, <2>3
-  <1>3. CASE \E p \in Procs :
+      BY <2>1, <2>2, <2>3, <2>4
+  <1>4. CASE \E p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
-               \/ \E k \in Keys, l \in Locs, size \in Sizes :
-                     (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-               \/ \E id \in Ids : PromoteWait(p, id) \/ Promote(p, id)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -69,57 +113,81 @@ THEOREM StepPriority ==
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
-               \/ \E k \in Keys, l \in Locs, size \in Sizes :
-                     (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-               \/ \E id \in Ids : PromoteWait(p, id) \/ Promote(p, id)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-      BY <1>3
+      BY <1>4
     <2>2. CASE Disconnect(p)
-      <3>1. \A t \in Tasks : task'[t].inflight = task[t].inflight
-        <4> SUFFICES ASSUME NEW t \in Tasks PROVE task'[t].inflight = task[t].inflight
-          OBVIOUS
-        <4>1. task[t] \in TaskRec
-          BY <1>0 DEF TypeInv, TaskType
-        <4> QED
-          BY <2>2, <4>1 DEF Disconnect, TaskRec
-      <3> QED
-        BY <3>1 DEF PriorityStep
-    <2>3. CASE \E t \in Tasks :
-                 \/ Cancel(p, t)
-                 \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-      <3>1. PICK t0 \in Tasks :
-                 \/ Cancel(p, t0)
-                 \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t0, {src}, {dst}, prio, dl)
-        BY <2>3
-      <3>2. \A t \in Tasks : task'[t].inflight => task[t].inflight
+               \/ \E t \in Tasks :
+                     \/ Cancel(p, t)
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+      <3>1. \A t \in Tasks : task'[t].inflight => task[t].inflight
         <4> SUFFICES ASSUME NEW t \in Tasks PROVE task'[t].inflight => task[t].inflight
           OBVIOUS
         <4>1. task[t] \in TaskRec
           BY <1>0 DEF TypeInv, TaskType
         <4> QED
-          BY <1>0, <3>1, <4>1 DEF Cancel, Submit, TypeInv, TaskType, TaskRec
+          BY <1>0, <2>2, <4>1 DEF Disconnect, Cancel, Submit, TypeInv, TaskType, TaskRec
       <3> QED
-        BY <3>2 DEF PriorityStep
-    <2>4. CASE ~Disconnect(p) /\ ~(\E t \in Tasks :
-                 \/ Cancel(p, t)
-                 \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl))
+        BY <1>1, <3>1
+    <2>3. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
+               \/ Connect(p) \/ Die(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ ("fail" \in Env /\ ShootFail(p))
+               \/ ("prune" \in Env /\ Prune({p}, {}))
+               \/ (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
       <3>1. UNCHANGED task
-        BY <2>1, <2>4 DEF Launch, Connect, Die, ShootDone, Kill, Retain, GetWait, Get, Put,
-                          PromoteWait, Promote, ReleaseWrite, Reserve
+        BY <2>3 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate
       <3> QED
-        BY <3>1 DEF PriorityStep
+        BY <1>1, <3>1
+    <2>4. CASE (\E K \in SUBSET Ids :
+                  \/ Retain(p, K) \/ GetWait(p, K)
+                  \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode))
+               \/ (\E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I)))
+               \/ (\E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k}))
+               \/ (\E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+                     Reserve(p, g, lim, {<<i, b>>}))
+      <3>1. UNCHANGED task
+        BY <2>4 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve
+      <3> QED
+        BY <1>1, <3>1
+    <2>5. CASE \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+      <3>1. UNCHANGED task
+        BY <2>5 DEF Put
+      <3> QED
+        BY <1>1, <3>1
     <2> QED
-      BY <2>2, <2>3, <2>4
-  <1>4. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
+      BY <2>1, <2>2, <2>3, <2>4, <2>5
+  <1>5. CASE \E s \in Storages :
+               \/ "unallocate" \in Env /\ Unallocate(s)
+               \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+    <2>1. UNCHANGED task
+      BY <1>5 DEF Unallocate, Allocated
+    <2> QED
+      BY <1>1, <2>1
+  <1>6. CASE (\E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)) \/ (\E k \in Sessions : SessionEnd(k))
+    <2>1. UNCHANGED task
+      BY <1>6 DEF Relocate, SessionEnd
+    <2> QED
+      BY <1>1, <2>1
+  <1>7. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
              \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
              \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
     <2>1. CASE TsDie \/ TsClose \/ TsReap \/ TsSettle \/ Handover
@@ -131,17 +199,17 @@ THEOREM StepPriority ==
         <4> QED
           BY <2>1, <4>1 DEF TsDie, TsClose, TsReap, TsSettle, Handover, TaskRec
       <3> QED
-        BY <3>1 DEF PriorityStep
+        BY <1>1, <3>1
     <2>2. CASE ~(TsDie \/ TsClose \/ TsReap \/ TsSettle \/ Handover)
       <3>1. UNCHANGED task
-        BY <1>4, <2>2 DEF TsStart, TsReserve, BeginRestart, Agree, GiveUp
+        BY <1>7, <2>2 DEF TsStart, TsReserve, BeginRestart, Agree, GiveUp
       <3> QED
-        BY <3>1 DEF PriorityStep
+        BY <1>1, <3>1
     <2> QED
       BY <2>1, <2>2
-  <1>5. CASE \E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t)
+  <1>8. CASE \E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t)
     <2>1. PICK t0 \in Tasks : StartChunk(t0) \/ EndChunk(t0) \/ TsReport(t0) \/ Expire(t0)
-      BY <1>5
+      BY <1>8
     <2>2. CASE StartChunk(t0)
       <3>1. /\ \A u \in Tasks : Queued(u) => task[u].prio <= task[t0].prio
             /\ \A t \in Tasks : t # t0 => task'[t].inflight = task[t].inflight
@@ -157,35 +225,48 @@ THEOREM StepPriority ==
         <4> QED
           BY <1>0, <2>3, <4>1 DEF EndChunk, TsReport, Expire, TypeInv, TaskType, TaskRec
       <3> QED
-        BY <3>1 DEF PriorityStep
+        BY <1>1, <3>1
     <2> QED
       BY <2>1, <2>2, <2>3
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF Next
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
 
 -----------------------------------------------------------------------------
-(* S5 Retired: only Claim removes an epoch from dep[d].epochs, and it drops *)
-(* every retainer of every retired epoch.                                   *)
+(* S5 Retired: only Claim takes an epoch out of dep[d].epochs, and it drops *)
+(* every retainer of every epoch it retires.                                *)
 THEOREM StepRetired ==
   ASSUME IndInv, [Next]_vars
   PROVE  [RetiredStep]_vars
   <1>0. TypeInv
     BY DEF IndInv
-  <1>1. CASE UNCHANGED vars
-    BY <1>1
-  <1>2. CASE \E h \in Heads :
+  (* A step that keeps every deployment's epochs retires none. *)
+  <1>1. (\A d \in Deployments : dep'[d].epochs = dep[d].epochs) => RetiredStep
+    BY DEF RetiredStep
+  <1>2. CASE UNCHANGED vars
+    BY <1>2
+  <1>3. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
                \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. PICK h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
                \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
-      BY <1>2
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+      BY <1>3
     <2>2. CASE \E cl \in Claimants, S \in SUBSET Scopes, e0 \in Epochs, R \in SUBSET Epochs :
                  e0 \notin R /\ Claim(h, cl, S, e0, R)
       <3>1. PICK cl \in Claimants, S \in SUBSET Scopes, e0 \in Epochs, R \in SUBSET Epochs :
@@ -251,66 +332,341 @@ THEOREM StepRetired ==
         <4> QED
           BY <1>0, <2>3, <4>1 DEF HeadDisconnect, Unclaim, Publish, TypeInv, DepType, DepRec
       <3> QED
-        BY <3>1 DEF RetiredStep
+        BY <1>1, <3>1
     <2>4. CASE HeadConnect(h) \/ ClaimWait(h) \/ (\E E \in SUBSET Epochs : E # {} /\ KeepWeights(h, E, {}))
       <3>1. UNCHANGED dep
         BY <2>4 DEF HeadConnect, ClaimWait, KeepWeights
       <3> QED
-        BY <3>1 DEF RetiredStep
+        BY <1>1, <3>1
+    <2>5. CASE \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+      <3>1. UNCHANGED dep
+        BY <2>5 DEF MoveBegin, OpenSession, CloseSession
+      <3> QED
+        BY <1>1, <3>1
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4
-  <1>3. CASE \E p \in Procs :
+      BY <2>1, <2>2, <2>3, <2>4, <2>5
+  <1>4. CASE \E p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
-               \/ \E k \in Keys, l \in Locs, size \in Sizes :
-                     (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-               \/ \E id \in Ids : PromoteWait(p, id) \/ Promote(p, id)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-    <2>1. UNCHANGED dep
-      BY <1>3 DEF Launch, Connect, Die, Disconnect, ShootDone, Kill, Retain, GetWait, Get, Put,
-                  PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit
+    <2>1. PICK p \in Procs :
+               \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ \E K \in SUBSET Ids :
+                     \/ Retain(p, K) \/ GetWait(p, K)
+                     \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+               \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
+               \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+                     Reserve(p, g, lim, {<<i, b>>})
+               \/ \E t \in Tasks :
+                     \/ Cancel(p, t)
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+      BY <1>4
+    <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ ("fail" \in Env /\ ShootFail(p))
+               \/ ("prune" \in Env /\ Prune({p}, {}))
+               \/ (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
+      <3>1. UNCHANGED dep
+        BY <2>2 DEF Launch, Connect, Die, Disconnect, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate
+      <3> QED
+        BY <1>1, <3>1
+    <2>3. CASE (\E K \in SUBSET Ids :
+                  \/ Retain(p, K) \/ GetWait(p, K)
+                  \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode))
+               \/ (\E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I)))
+               \/ (\E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k}))
+               \/ (\E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+                     Reserve(p, g, lim, {<<i, b>>}))
+               \/ (\E t \in Tasks :
+                     \/ Cancel(p, t)
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl))
+      <3>1. UNCHANGED dep
+        BY <2>3 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit
+      <3> QED
+        BY <1>1, <3>1
+    <2>4. CASE \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+      <3>1. UNCHANGED dep
+        BY <2>4 DEF Put
+      <3> QED
+        BY <1>1, <3>1
     <2> QED
-      BY <2>1 DEF RetiredStep
-  <1>4. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
+      BY <2>1, <2>2, <2>3, <2>4
+  <1>5. CASE \/ \E s \in Storages :
+                  \/ "unallocate" \in Env /\ Unallocate(s)
+                  \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+             \/ \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
+             \/ \E k \in Sessions : SessionEnd(k)
+    <2>1. UNCHANGED dep
+      BY <1>5 DEF Unallocate, Allocated, Relocate, SessionEnd
+    <2> QED
+      BY <1>1, <2>1
+  <1>6. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
              \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
              \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
              \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
     <2>1. UNCHANGED dep
-      BY <1>4 DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
+      BY <1>6 DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
                   StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, carried
     <2> QED
-      BY <2>1 DEF RetiredStep
+      BY <1>1, <2>1
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4 DEF Next
+    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF Next
 
 -----------------------------------------------------------------------------
-(* S2 Scoped: every tensor grant goes to a process with GrantOK, every      *)
-(* reservation growth and worker task start goes to a process with Current. *)
+(* S2 SessionScoped: only OpenSession opens a session, and the design's     *)
+(* guard opens it for a connected head of its deployment stating the        *)
+(* current claim, of an epoch the deployment holds.                         *)
+THEOREM StepSessionScoped ==
+  ASSUME IndInv, [Next]_vars
+  PROVE  [SessionStep]_vars
+  <1>0. TypeInv
+    BY DEF IndInv
+  (* A step that opens no session keeps the property. *)
+  <1>1. (\A k \in Sessions : sess'[k].on => sess[k].on) => SessionStep
+    BY DEF SessionStep
+  <1>2. CASE UNCHANGED vars
+    BY <1>2
+  <1>3. CASE \E h \in Heads :
+               \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                     e \notin R /\ Claim(h, cl, S, e, R)
+               \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+               \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+    <2>1. PICK h \in Heads :
+               \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                     e \notin R /\ Claim(h, cl, S, e, R)
+               \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+               \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
+      BY <1>3
+    <2>2. CASE \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+      <3>1. PICK e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+        BY <2>2
+      <3> DEFINE k0 == <<HeadOf[h], e, g>>
+      <3>2. k0 \in Sessions
+        BY DEF Sessions
+      <3>3. /\ hconn[h]
+            /\ c > 0 /\ c = dep[HeadOf[h]].claim /\ e \in dep[HeadOf[h]].epochs
+            /\ sess'[k0] = [on |-> TRUE, opener |-> h, closing |-> FALSE, c |-> c]
+            /\ \A k \in Sessions : k # k0 => sess'[k] = sess[k]
+        BY <1>0, <3>1, <3>2, DesignOff DEF OpenSession, TypeInv, SessType
+      <3>4. SUFFICES ASSUME NEW k \in Sessions, ~sess[k].on, sess'[k].on
+                     PROVE  LET o == sess'[k].opener IN
+                            /\ hconn[o] /\ HeadOf[o] = k[1]
+                            /\ sess'[k].c > 0 /\ sess'[k].c = dep[k[1]].claim
+                            /\ k[2] \in dep[k[1]].epochs
+        BY DEF SessionStep
+      <3>5. k = k0
+        BY <3>3, <3>4
+      <3> QED
+        BY <3>3, <3>5
+    <2>3. CASE HeadDisconnect(h)
+      <3>1. \A k \in Sessions : sess'[k].on => sess[k].on
+        <4> SUFFICES ASSUME NEW k \in Sessions, sess'[k].on PROVE sess[k].on
+          OBVIOUS
+        <4>1. sess[k] \in SessRec
+          BY <1>0 DEF TypeInv, SessType
+        <4> QED
+          BY <2>3, <4>1 DEF HeadDisconnect, SessRec
+      <3> QED
+        BY <1>1, <3>1
+    <2>4. CASE \E k \in Sessions : CloseSession(h, k)
+      <3>1. PICK k0 \in Sessions : CloseSession(h, k0)
+        BY <2>4
+      <3>2. \A k \in Sessions : sess'[k].on => sess[k].on
+        <4> SUFFICES ASSUME NEW k \in Sessions, sess'[k].on PROVE sess[k].on
+          OBVIOUS
+        <4>1. sess[k] \in SessRec
+          BY <1>0 DEF TypeInv, SessType
+        <4> QED
+          BY <1>0, <3>1, <4>1 DEF CloseSession, TypeInv, SessType, SessRec
+      <3> QED
+        BY <1>1, <3>2
+    <2>5. CASE HeadConnect(h) \/ ClaimWait(h)
+               \/ (\E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                     e \notin R /\ Claim(h, cl, S, e, R))
+               \/ (\E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S))
+               \/ (\E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {})))
+               \/ (\E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>}))
+      <3>1. UNCHANGED sess
+        BY <2>5 DEF HeadConnect, ClaimWait, Claim, Unclaim, Publish, KeepWeights, MoveBegin
+      <3> QED
+        BY <1>1, <3>1
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4, <2>5
+  <1>4. CASE \E p \in Procs :
+               \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ \E K \in SUBSET Ids :
+                     \/ Retain(p, K) \/ GetWait(p, K)
+                     \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+               \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
+               \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+                     Reserve(p, g, lim, {<<i, b>>})
+               \/ \E t \in Tasks :
+                     \/ Cancel(p, t)
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+    <2>1. PICK p \in Procs :
+               \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
+               \/ \E K \in SUBSET Ids :
+                     \/ Retain(p, K) \/ GetWait(p, K)
+                     \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+               \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
+               \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+                     Reserve(p, g, lim, {<<i, b>>})
+               \/ \E t \in Tasks :
+                     \/ Cancel(p, t)
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+      BY <1>4
+    <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ ("fail" \in Env /\ ShootFail(p))
+               \/ ("prune" \in Env /\ Prune({p}, {}))
+               \/ (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
+      <3>1. UNCHANGED sess
+        BY <2>2 DEF Launch, Connect, Die, Disconnect, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate
+      <3> QED
+        BY <1>1, <3>1
+    <2>3. CASE (\E K \in SUBSET Ids :
+                  \/ Retain(p, K) \/ GetWait(p, K)
+                  \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode))
+               \/ (\E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I)))
+               \/ (\E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k}))
+               \/ (\E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+                     Reserve(p, g, lim, {<<i, b>>}))
+               \/ (\E t \in Tasks :
+                     \/ Cancel(p, t)
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl))
+      <3>1. UNCHANGED sess
+        BY <2>3 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit
+      <3> QED
+        BY <1>1, <3>1
+    <2>4. CASE \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+      <3>1. UNCHANGED sess
+        BY <2>4 DEF Put
+      <3> QED
+        BY <1>1, <3>1
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4
+  <1>5. CASE \/ \E s \in Storages :
+                  \/ "unallocate" \in Env /\ Unallocate(s)
+                  \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+             \/ \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
+    <2>1. UNCHANGED sess
+      BY <1>5 DEF Unallocate, Allocated, Relocate
+    <2> QED
+      BY <1>1, <2>1
+  <1>6. CASE \E k \in Sessions : SessionEnd(k)
+    <2>1. PICK k0 \in Sessions : SessionEnd(k0)
+      BY <1>6
+    <2>2. \A k \in Sessions : sess'[k].on => sess[k].on
+      BY <1>0, <2>1 DEF SessionEnd, NoSession, TypeInv, SessType
+    <2> QED
+      BY <1>1, <2>2
+  <1>7. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
+             \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
+             \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
+             \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
+    <2>1. UNCHANGED sess
+      BY <1>7 DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
+                  StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, carried
+    <2> QED
+      BY <1>1, <2>1
+  <1> QED
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Next
+
+-----------------------------------------------------------------------------
+(* S2 Scoped, with SharedInv: every retainer a tensor gains is borne by a   *)
+(* process with GrantOK or carried from a copy a relocation took away;      *)
+(* every new writer and standby has GrantOK; a reservation grows and a      *)
+(* worker's task starts only under the current claim.                       *)
+
+(* A step that grants nothing: every tensor it keeps keeps its mode and     *)
+(* loses retainers, its writer and standbys at most; no reservation grows   *)
+(* and no task starts.                                                      *)
 LOCAL LEMMA ScopedNoGrants ==
-  ASSUME TypeInv,
+  ASSUME TypeInv, SharedInv,
          \A id \in Ids : ten'[id].on =>
-            ten[id].on /\ ten'[id].ret \subseteq ten[id].ret
+            /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].ret \subseteq ten[id].ret
             /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
             /\ ten'[id].standby \subseteq ten[id].standby,
          \A p \in Procs, x \in Slots : res'[p][x] \in Nat /\ res'[p][x] <= res[p][x],
          \A t \in Tasks : ~(task[t].st = "free" /\ task'[t].st = "run")
-  PROVE  ScopedStep
-  <1>1. \A id \in Ids : ten'[id].on =>
+  PROVE  SharedInv' /\ ScopedStep
+  <1>1. SharedInv'
+    BY DEF SharedInv
+  <1>2. \A id \in Ids : ten'[id].on =>
           LET t == ten'[id]
               before == IF ten[id].on THEN ten[id] ELSE NoTensor
-          IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
+          IN /\ \A r \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)) \/ Carried(id, r)
              /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
              /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
     OBVIOUS
-  <1>2. \A p \in Procs : (\E x \in Slots : res'[p][x] > res[p][x]) => Current(p)
+  <1>3. \A p \in Procs : (\E x \in Slots : res'[p][x] > res[p][x]) => Current(p)
     <2> SUFFICES ASSUME NEW p \in Procs, NEW x \in Slots, res'[p][x] > res[p][x] PROVE Current(p)
       OBVIOUS
     <2>1. res[p][x] \in Nat /\ res'[p][x] \in Nat
@@ -319,92 +675,139 @@ LOCAL LEMMA ScopedNoGrants ==
       OBVIOUS
     <2> QED
       BY <2>1, <2>2
-  <1>3. \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs)
+  <1>4. \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs)
                          => Current(task'[t].owner)
     OBVIOUS
   <1> QED
-    BY <1>1, <1>2, <1>3 DEF ScopedStep
+    BY <1>1, <1>2, <1>3, <1>4 DEF ScopedStep
 
 LOCAL LEMMA ScopedHeadActions ==
-  ASSUME IndInv, NEW h \in Heads,
+  ASSUME IndInv, SharedInv, NEW h \in Heads,
          \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
          \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                e \notin R /\ Claim(h, cl, S, e, R)
          \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
          \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
-  PROVE  ScopedStep
+         \/ \E src \in Storages, l \in Locs :
+               (\E s \in Storages : ~sto[s].on)
+               /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+         \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+         \/ \E k \in Sessions : CloseSession(h, k)
+  PROVE  SharedInv' /\ ScopedStep
   <1>0. TypeInv
     BY DEF IndInv
-  <1>1. \A id \in Ids : ten'[id].on =>
-          ten[id].on /\ ten'[id].ret \subseteq ten[id].ret
-          /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
-          /\ ten'[id].standby \subseteq ten[id].standby
-    <2> SUFFICES ASSUME NEW id \in Ids, ten'[id].on PROVE
-          ten[id].on /\ ten'[id].ret \subseteq ten[id].ret
-          /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
-          /\ ten'[id].standby \subseteq ten[id].standby
-      OBVIOUS
-    <2>1. CASE HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h) \/ (\E E \in SUBSET Epochs : E # {} /\ Publish(h, E))
-      BY <2>1 DEF HeadConnect, HeadDisconnect, ClaimWait, Publish
-    <2>2. CASE (\E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
-                  e \notin R /\ Claim(h, cl, S, e, R))
-               \/ (\E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S))
-               \/ (\E E \in SUBSET Epochs : E # {} /\ KeepWeights(h, E, {}))
-      <3>1. ten[id] \in TenRec
-        BY <1>0 DEF TypeInv, TenType
-      <3> QED
-        BY <2>2, <3>1 DEF Claim, Unclaim, KeepWeights, Settle, Drop, Exists, NoTensor, TenRec
-    <2> QED
-      BY <2>1, <2>2
-  <1>2. \A p \in Procs, x \in Slots : res'[p][x] \in Nat /\ res'[p][x] <= res[p][x]
-    <2>1. UNCHANGED res
-      BY DEF HeadConnect, HeadDisconnect, ClaimWait, Claim, Unclaim, Publish, KeepWeights
-    <2> QED
+  <1>1. CASE \/ HeadConnect(h) \/ ClaimWait(h)
+             \/ \E E \in SUBSET Epochs : E # {} /\ Publish(h, E)
+             \/ \E src \in Storages, l \in Locs :
+                   (\E s \in Storages : ~sto[s].on)
+                   /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+             \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+             \/ \E k \in Sessions : CloseSession(h, k)
+    <2>1. UNCHANGED <<ten, res, task>>
+      BY <1>1 DEF HeadConnect, ClaimWait, Publish, MoveBegin, OpenSession, CloseSession
+    <2>2. \A p \in Procs, x \in Slots : res'[p][x] \in Nat /\ res'[p][x] <= res[p][x]
       BY <1>0, <2>1 DEF TypeInv, ResType
-  <1>3. \A t \in Tasks : ~(task[t].st = "free" /\ task'[t].st = "run")
-    <2> SUFFICES ASSUME NEW t \in Tasks PROVE ~(task[t].st = "free" /\ task'[t].st = "run")
-      OBVIOUS
-    <2>1. CASE HeadDisconnect(h)
+    <2> QED
+      BY <1>0, <2>1, <2>2, ScopedNoGrants
+  <1>2. CASE HeadDisconnect(h)
+    <2>1. UNCHANGED <<ten, res>>
+      BY <1>2 DEF HeadDisconnect
+    <2>2. \A p \in Procs, x \in Slots : res'[p][x] \in Nat /\ res'[p][x] <= res[p][x]
+      BY <1>0, <2>1 DEF TypeInv, ResType
+    <2>3. \A t \in Tasks : ~(task[t].st = "free" /\ task'[t].st = "run")
+      <3> SUFFICES ASSUME NEW t \in Tasks PROVE ~(task[t].st = "free" /\ task'[t].st = "run")
+        OBVIOUS
       <3>1. task[t] \in TaskRec
         BY <1>0 DEF TypeInv, TaskType
       <3> QED
-        BY <2>1, <3>1 DEF HeadDisconnect, TaskRec
-    <2>2. CASE ~HeadDisconnect(h)
-      BY <2>2 DEF HeadConnect, ClaimWait, Claim, Unclaim, Publish, KeepWeights
+        BY <1>2, <3>1 DEF HeadDisconnect, TaskRec
     <2> QED
-      BY <2>1, <2>2
+      BY <1>0, <2>1, <2>2, <2>3, ScopedNoGrants
+  (* Claim, Unclaim and KeepWeights only drop retainers (Drop through Settle). *)
+  <1>3. CASE \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                   e \notin R /\ Claim(h, cl, S, e, R)
+             \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+             \/ \E E \in SUBSET Epochs : E # {} /\ KeepWeights(h, E, {})
+    <2>1. UNCHANGED <<res, task>>
+      BY <1>3 DEF Claim, Unclaim, KeepWeights
+    <2>2. \A p \in Procs, x \in Slots : res'[p][x] \in Nat /\ res'[p][x] <= res[p][x]
+      BY <1>0, <2>1 DEF TypeInv, ResType
+    <2>3. \A id \in Ids : ten'[id].on =>
+            /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].ret \subseteq ten[id].ret
+            /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
+            /\ ten'[id].standby \subseteq ten[id].standby
+      <3> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                   PROVE  /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].ret \subseteq ten[id].ret
+                          /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
+                          /\ ten'[id].standby \subseteq ten[id].standby
+        OBVIOUS
+      <3>0. ten[id] \in TenRec
+        BY <1>0 DEF TypeInv, TenType
+      <3>1. CASE \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                   e \notin R /\ Claim(h, cl, S, e, R)
+        <4>1. PICK cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
+                e \notin R /\ Claim(h, cl, S, e, R)
+          BY <3>1
+        <4> QED
+          BY <3>0, <4>1 DEF Claim, Settle, Drop, Exists, NoTensor, TenRec
+      <3>2. CASE \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+        <4>1. PICK e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
+          BY <3>2
+        <4> QED
+          BY <3>0, <4>1 DEF Unclaim, Settle, Drop, Exists, NoTensor, TenRec
+      <3>3. CASE \E E \in SUBSET Epochs : E # {} /\ KeepWeights(h, E, {})
+        <4>1. PICK E \in SUBSET Epochs : E # {} /\ KeepWeights(h, E, {})
+          BY <3>3
+        <4> QED
+          BY <3>0, <4>1 DEF KeepWeights, Settle, Drop, Exists, NoTensor, TenRec
+      <3> QED
+        BY <1>3, <3>1, <3>2, <3>3
+    <2>4. \A t \in Tasks : ~(task[t].st = "free" /\ task'[t].st = "run")
+      BY <2>1
+    <2> QED
+      BY <1>0, <2>2, <2>3, <2>4, ScopedNoGrants
   <1> QED
-    BY <1>0, <1>1, <1>2, <1>3, ScopedNoGrants
+    BY <1>1, <1>2, <1>3
 
 LOCAL LEMMA ScopedProcNoGrant ==
-  ASSUME IndInv, NEW p \in Procs,
+  ASSUME IndInv, SharedInv, NEW p \in Procs,
          \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-         \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
-         \/ (\E K \in SUBSET Ids : GetWait(p, K))
-         \/ (\E id \in Ids : PromoteWait(p, id))
-         \/ (\E k \in Keys : ReleaseWrite(p, {k}))
-         \/ (\E t \in Tasks : Cancel(p, t))
-  PROVE  ScopedStep
+         \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+         \/ ShootFail(p) \/ Prune({p}, {})
+         \/ \E l \in Locs, b \in Sizes : Allocate(p, FreeStorage, l, b)
+         \/ \E K \in SUBSET Ids : GetWait(p, K)
+         \/ \E I \in SUBSET Ids : PromoteWait(p, I)
+         \/ \E k \in Keys : ReleaseWrite(p, {k})
+         \/ \E t \in Tasks : Cancel(p, t)
+  PROVE  SharedInv' /\ ScopedStep
   <1>0. TypeInv
     BY DEF IndInv
   <1>1. \A id \in Ids : ten'[id].on =>
-          ten[id].on /\ ten'[id].ret \subseteq ten[id].ret
+          /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].ret \subseteq ten[id].ret
           /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
           /\ ten'[id].standby \subseteq ten[id].standby
-    <2> SUFFICES ASSUME NEW id \in Ids, ten'[id].on PROVE
-          ten[id].on /\ ten'[id].ret \subseteq ten[id].ret
-          /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
-          /\ ten'[id].standby \subseteq ten[id].standby
+    <2> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                 PROVE  /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].ret \subseteq ten[id].ret
+                        /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
+                        /\ ten'[id].standby \subseteq ten[id].standby
       OBVIOUS
-    <2>1. CASE ShootDone(p) \/ (\E k \in Keys : ReleaseWrite(p, {k}))
-      <3>1. ten[id] \in TenRec
-        BY <1>0 DEF TypeInv, TenType
+    <2>0. ten[id] \in TenRec
+      BY <1>0 DEF TypeInv, TenType
+    <2>1. CASE ShootDone(p) \/ Fenced(p)
+      <3>1. ten' = Out(p)
+        BY <2>1 DEF ShootDone, Fenced
       <3> QED
-        BY <2>1, <3>1 DEF ShootDone, ReleaseWrite, Exists, NoTensor, TenRec
-    <2>2. CASE ~ShootDone(p) /\ ~(\E k \in Keys : ReleaseWrite(p, {k}))
-      BY <2>2 DEF Launch, Connect, Die, Disconnect, Kill, GetWait, PromoteWait, Cancel
+        BY <2>0, <3>1 DEF Out, Exists, NoTensor, TenRec
+    <2>2. CASE \E k \in Keys : ReleaseWrite(p, {k})
+      BY <2>0, <2>2 DEF ReleaseWrite, Exists, NoTensor, TenRec
+    <2>3. CASE ~ShootDone(p) /\ ~Fenced(p) /\ ~(\E k \in Keys : ReleaseWrite(p, {k}))
+      <3>1. UNCHANGED ten
+        BY <2>3 DEF Launch, Connect, Die, Disconnect, Kill, ShootFail, Prune, Allocate, GetWait,
+                    PromoteWait, Cancel
+      <3> QED
+        BY <3>1
     <2> QED
-      BY <2>1, <2>2
+      BY <2>1, <2>2, <2>3
   <1>2. \A q \in Procs, x \in Slots : res'[q][x] \in Nat /\ res'[q][x] <= res[q][x]
     <2> SUFFICES ASSUME NEW q \in Procs, NEW x \in Slots PROVE res'[q][x] \in Nat /\ res'[q][x] <= res[q][x]
       OBVIOUS
@@ -412,7 +815,8 @@ LOCAL LEMMA ScopedProcNoGrant ==
       BY <1>0, <2>1 DEF Disconnect, TypeInv, ResType
     <2>2. CASE ~Disconnect(p)
       <3>1. UNCHANGED res
-        BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, GetWait, PromoteWait, ReleaseWrite, Cancel
+        BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, GetWait,
+                    PromoteWait, ReleaseWrite, Cancel
       <3> QED
         BY <1>0, <3>1 DEF TypeInv, ResType
     <2> QED
@@ -426,32 +830,31 @@ LOCAL LEMMA ScopedProcNoGrant ==
       <3> QED
         BY <1>0, <2>1, <3>1 DEF Disconnect, Cancel, TypeInv, TaskType, TaskRec
     <2>2. CASE ~Disconnect(p) /\ ~(\E u \in Tasks : Cancel(p, u))
-      BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, GetWait, PromoteWait, ReleaseWrite
+      <3>1. UNCHANGED task
+        BY <2>2 DEF Launch, Connect, Die, ShootDone, Kill, Fenced, ShootFail, Prune, Allocate, GetWait,
+                    PromoteWait, ReleaseWrite
+      <3> QED
+        BY <3>1
     <2> QED
       BY <2>1, <2>2
   <1> QED
     BY <1>0, <1>1, <1>2, <1>3, ScopedNoGrants
 
 LOCAL LEMMA ScopedTsRestart ==
-  ASSUME IndInv,
+  ASSUME IndInv, SharedInv,
          \/ TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
          \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
          \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
          \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
-  PROVE  ScopedStep
+  PROVE  SharedInv' /\ ScopedStep
   <1>0. TypeInv
     BY DEF IndInv
-  <1>1. UNCHANGED <<sess, ten, res>>
+  <1>1. UNCHANGED <<ten, res>>
     BY DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
            StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, carried
-  <1>2. \A id \in Ids : ten'[id].on =>
-          ten[id].on /\ ten'[id].ret \subseteq ten[id].ret
-          /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
-          /\ ten'[id].standby \subseteq ten[id].standby
-    BY <1>1
-  <1>3. \A q \in Procs, x \in Slots : res'[q][x] \in Nat /\ res'[q][x] <= res[q][x]
+  <1>2. \A q \in Procs, x \in Slots : res'[q][x] \in Nat /\ res'[q][x] <= res[q][x]
     BY <1>0, <1>1 DEF TypeInv, ResType
-  <1>4. \A t \in Tasks : ~(task[t].st = "free" /\ task'[t].st = "run")
+  <1>3. \A t \in Tasks : ~(task[t].st = "free" /\ task'[t].st = "run")
     <2> SUFFICES ASSUME NEW t \in Tasks PROVE ~(task[t].st = "free" /\ task'[t].st = "run")
       OBVIOUS
     <2>1. CASE TsStart \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
@@ -470,36 +873,166 @@ LOCAL LEMMA ScopedTsRestart ==
     <2> QED
       BY <2>1, <2>2, <2>3
   <1> QED
-    BY <1>0, <1>2, <1>3, <1>4, ScopedNoGrants
+    BY <1>0, <1>1, <1>2, <1>3, ScopedNoGrants
 
 THEOREM StepScoped ==
-  ASSUME IndInv, [Next]_vars
-  PROVE  [ScopedStep]_vars
-  <1>0. TypeInv
+  ASSUME IndInv, SharedInv, [Next]_vars
+  PROVE  SharedInv' /\ [ScopedStep]_vars
+  <1>0. TypeInv /\ ProcInv /\ TensorInv
     BY DEF IndInv
   <1>1. CASE UNCHANGED vars
-    BY <1>1
+    <2>1. UNCHANGED ten
+      BY <1>1 DEF vars
+    <2> QED
+      BY <1>1, <2>1 DEF SharedInv
   <1>2. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
                \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
+               \/ \E src \in Storages, l \in Locs :
+                     (\E s \in Storages : ~sto[s].on)
+                     /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
+               \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
+               \/ \E k \in Sessions : CloseSession(h, k)
     BY <1>2, ScopedHeadActions
   <1>3. CASE TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
              \/ (\E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>}))
              \/ (\E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t))
              \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
     BY <1>3, ScopedTsRestart
-  <1>4. CASE \E p \in Procs :
+  <1>4. CASE \/ \E s \in Storages :
+                  \/ "unallocate" \in Env /\ Unallocate(s)
+                  \/ \E b \in Sizes : b >= sto[s].size /\ Allocated(s, b)
+             \/ \E k \in Sessions : SessionEnd(k)
+    <2>1. UNCHANGED <<ten, res, task>>
+      BY <1>4 DEF Unallocate, Allocated, SessionEnd
+    <2>2. \A q \in Procs, x \in Slots : res'[q][x] \in Nat /\ res'[q][x] <= res[q][x]
+      BY <1>0, <2>1 DEF TypeInv, ResType
+    <2> QED
+      BY <1>0, <2>1, <2>2, ScopedNoGrants
+  (* A relocation grants no process anything: each retainer a copy gains is *)
+  (* carried from the copy it took away, and a copy it carries to a key      *)
+  (* with no copy there is read-only, so it has no writer and no standby.   *)
+  <1>5. CASE \E src, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
+    <2>1. PICK src \in Storages, tgt \in Storages, b \in Sizes : Relocate(src, tgt, b)
+      BY <1>5
+    <2> DEFINE d == sto[tgt].dep
+               l == sto[tgt].loc
+               from == sto[src].loc
+               moved(id) == Exists(id) /\ ten[id].sto = src
+    <2>2. /\ \A id \in Ids :
+               ten'[id] = IF moved(id) THEN NoTensor
+                          ELSE IF id[2] = l /\ moved(<<id[1], from>>)
+                               THEN IF Exists(id) THEN [ten[id] EXCEPT !.ret = @ \cup ten[<<id[1], from>>].ret]
+                                    ELSE [ten[<<id[1], from>>] EXCEPT !.sto = tgt]
+                          ELSE ten[id]
+          /\ from # l /\ Movable(d, src)
+          /\ UNCHANGED <<res, task>>
+      BY <2>1 DEF Relocate
+    <2>3. from \in Locs /\ \A id \in Ids : moved(id) => ten[id].acc = "ro"
+      BY <1>0, <2>2 DEF Movable, TensorInv
+    <2>4. \A id \in Ids : <<id[1], from>> \in Ids
+      BY <2>3 DEF Ids
+    <2>5. \A id \in Ids : ten'[id].on =>
+            LET t == ten'[id]
+                before == IF ten[id].on THEN ten[id] ELSE NoTensor
+            IN /\ \A r \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)) \/ Carried(id, r)
+               /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+               /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+      <3> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                   PROVE  LET t == ten'[id]
+                              before == IF ten[id].on THEN ten[id] ELSE NoTensor
+                          IN /\ \A r \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)) \/ Carried(id, r)
+                             /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                             /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+        OBVIOUS
+      <3> DEFINE fr == <<id[1], from>>
+      <3>0. fr \in Ids /\ ten[id] \in TenRec /\ ten[fr] \in TenRec
+        BY <1>0, <2>4 DEF TypeInv, TenType
+      <3>1. CASE moved(id)
+        BY <2>2, <3>1 DEF NoTensor
+      <3>2. CASE ~moved(id) /\ ~(id[2] = l /\ moved(fr))
+        BY <2>2, <3>2
+      (* The copy taken away, whose retainers the step carries. *)
+      <3>3. ASSUME ~moved(id), id[2] = l, moved(fr)
+            PROVE  /\ ten[fr].on /\ fr[1] = id[1] /\ fr # id /\ ~ten'[fr].on
+                   /\ \A r \in ten[fr].ret : Carried(id, r)
+        <4>1. ten[fr].on /\ fr[1] = id[1] /\ fr # id
+          BY <2>2, <3>3 DEF Exists
+        <4>2. ~ten'[fr].on
+          BY <2>2, <3>0, <3>3 DEF NoTensor
+        <4> QED
+          BY <3>0, <4>1, <4>2 DEF Carried
+      <3>4. CASE ~moved(id) /\ id[2] = l /\ moved(fr) /\ Exists(id)
+        <4>1. ten'[id] = [ten[id] EXCEPT !.ret = @ \cup ten[fr].ret] /\ ten[id].on
+          BY <2>2, <3>4 DEF Exists
+        <4>2. /\ ten'[id].ret = ten[id].ret \cup ten[fr].ret
+              /\ ten'[id].writer = ten[id].writer /\ ten'[id].standby = ten[id].standby
+          BY <3>0, <4>1 DEF TenRec
+        <4> QED
+          BY <3>3, <3>4, <4>1, <4>2
+      <3>5. CASE ~moved(id) /\ id[2] = l /\ moved(fr) /\ ~Exists(id)
+        <4>1. ten'[id] = [ten[fr] EXCEPT !.sto = tgt] /\ ~ten[id].on
+          BY <2>2, <3>5 DEF Exists
+        <4>2. ten[fr].on /\ ten[fr].acc = "ro"
+          BY <2>3, <3>0, <3>5 DEF Exists
+        <4>3. ten[fr].writer = None /\ ten[fr].standby = {}
+          BY <3>0, <4>2 DEF SharedInv
+        <4>4. /\ ten'[id].ret = ten[fr].ret
+              /\ ten'[id].writer = None /\ ten'[id].standby = {}
+          BY <3>0, <4>1, <4>3 DEF TenRec
+        <4> QED
+          BY <3>3, <3>5, <4>1, <4>4 DEF NoTensor
+      <3> QED
+        BY <3>1, <3>2, <3>4, <3>5
+    <2>6. SharedInv'
+      <3> SUFFICES ASSUME NEW id \in Ids, ten'[id].on, ten'[id].acc = "ro"
+                   PROVE  ten'[id].writer = None /\ ten'[id].standby = {}
+        BY DEF SharedInv
+      <3> DEFINE fr == <<id[1], from>>
+      <3>0. fr \in Ids /\ ten[id] \in TenRec /\ ten[fr] \in TenRec
+        BY <1>0, <2>4 DEF TypeInv, TenType
+      <3>1. CASE moved(id)
+        BY <2>2, <3>1 DEF NoTensor
+      <3>2. CASE ~moved(id) /\ ~(id[2] = l /\ moved(fr))
+        BY <2>2, <3>2 DEF SharedInv
+      <3>3. CASE ~moved(id) /\ id[2] = l /\ moved(fr) /\ Exists(id)
+        <4>1. ten'[id] = [ten[id] EXCEPT !.ret = @ \cup ten[fr].ret] /\ ten[id].on
+          BY <2>2, <3>3 DEF Exists
+        <4> QED
+          BY <3>0, <4>1 DEF SharedInv, TenRec
+      <3>4. CASE ~moved(id) /\ id[2] = l /\ moved(fr) /\ ~Exists(id)
+        <4>1. ten'[id] = [ten[fr] EXCEPT !.sto = tgt]
+          BY <2>2, <3>4
+        <4>2. ten[fr].on /\ ten[fr].acc = "ro"
+          BY <2>3, <3>0, <3>4 DEF Exists
+        <4> QED
+          BY <3>0, <4>1, <4>2 DEF SharedInv, TenRec
+      <3> QED
+        BY <3>1, <3>2, <3>3, <3>4
+    <2>7. \A q \in Procs : (\E x \in Slots : res'[q][x] > res[q][x]) => Current(q)
+      BY <1>0, <2>2 DEF TypeInv, ResType
+    <2>8. \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs)
+                           => Current(task'[t].owner)
+      BY <2>2
+    <2> QED
+      BY <2>5, <2>6, <2>7, <2>8 DEF ScopedStep
+  <1>6. CASE \E p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
-               \/ \E k \in Keys, l \in Locs, size \in Sizes :
-                     (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-               \/ \E id \in Ids : PromoteWait(p, id) \/ Promote(p, id)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
@@ -508,75 +1041,96 @@ THEOREM StepScoped ==
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
-               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ "fail" \in Env /\ ShootFail(p)
+               \/ "prune" \in Env /\ Prune({p}, {})
+               \/ \E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b)
                \/ \E K \in SUBSET Ids :
                      \/ Retain(p, K) \/ GetWait(p, K)
                      \/ \E mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
-               \/ \E k \in Keys, l \in Locs, size \in Sizes :
-                     (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-               \/ \E id \in Ids : PromoteWait(p, id) \/ Promote(p, id)
+               \/ \E I \in SUBSET Ids : I # {} /\ (PromoteWait(p, I) \/ Promote(p, I))
+               \/ \E s \in Storages, C \in SUBSET Keys :
+                     C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+               \/ UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                     ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
                \/ \E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k})
                \/ \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                      Reserve(p, g, lim, {<<i, b>>})
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-      BY <1>4
+      BY <1>6
+    <2> DEFINE r == Retainer(p)
     <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
-               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p)
+               \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
+               \/ ("fail" \in Env /\ ShootFail(p))
+               \/ ("prune" \in Env /\ Prune({p}, {}))
+               \/ (\E l \in Locs, b \in Sizes : (\E s \in Storages : ~sto[s].on) /\ Allocate(p, FreeStorage, l, b))
                \/ (\E K \in SUBSET Ids : GetWait(p, K))
-               \/ (\E id \in Ids : PromoteWait(p, id))
+               \/ (\E I \in SUBSET Ids : I # {} /\ PromoteWait(p, I))
                \/ (\E k \in Keys : (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].writer = p) /\ ReleaseWrite(p, {k}))
                \/ (\E t \in Tasks : Cancel(p, t))
       BY <2>2, ScopedProcNoGrant
     <2>3. CASE \E K \in SUBSET Ids : Retain(p, K)
       <3>1. PICK K \in SUBSET Ids : Retain(p, K)
         BY <2>3
-      <3>2. Holds(p) /\ UNCHANGED <<sess, res, task>>
+      <3>2. Holds(p) /\ UNCHANGED <<res, task>>
         BY <3>1, HeldIffHolds DEF Retain
+      (* Each tensor keeps its fields but its retainers; one p's epoch sees gains r. *)
       <3>3. \A id \in Ids : ten'[id].on =>
-              LET t == ten'[id]
-                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
-                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
-                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
-        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on PROVE
-              LET t == ten'[id]
-                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
-                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
-                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+              /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].pub = ten[id].pub
+              /\ ten'[id].writer = ten[id].writer /\ ten'[id].standby = ten[id].standby
+              /\ \A r0 \in ten'[id].ret \ ten[id].ret : id \in Visible(p, K) /\ r0 = r
+        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                     PROVE  /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].pub = ten[id].pub
+                            /\ ten'[id].writer = ten[id].writer /\ ten'[id].standby = ten[id].standby
+                            /\ \A r0 \in ten'[id].ret \ ten[id].ret : id \in Visible(p, K) /\ r0 = r
           OBVIOUS
         <4>0. ten[id] \in TenRec
           BY <1>0 DEF TypeInv, TenType
-        <4>1. ten[id].on /\ ten'[id].writer = ten[id].writer /\ ten'[id].standby = ten[id].standby
-              /\ ten'[id].pub = ten[id].pub
-          BY <3>1, <4>0 DEF Retain, Settle, Exists, NoTensor, TenRec
-        <4>2. \A r \in ten'[id].ret \ ten[id].ret : id \in Visible(p, K) /\ r = Retainer(p)
-          BY <3>1, <4>0, <4>1 DEF Retain, Settle, Exists, NoTensor, TenRec
-        <4>3. \A r \in ten'[id].ret \ ten[id].ret : GrantOK(p, ten'[id])
-          BY <3>2, <4>1, <4>2, SeesIffReads DEF Visible, GrantOK, Reads
         <4> QED
-          BY <4>1, <4>2, <4>3
+          BY <3>1, <4>0 DEF Retain, Settle, Exists, NoTensor, TenRec
+      <3>4. \A id \in Ids : ten'[id].on =>
+              LET t == ten'[id]
+                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
+              IN /\ \A r0 \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)) \/ Carried(id, r0)
+                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                     PROVE  LET t == ten'[id]
+                                before == IF ten[id].on THEN ten[id] ELSE NoTensor
+                            IN /\ \A r0 \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)) \/ Carried(id, r0)
+                               /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                               /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+          OBVIOUS
+        <4>1. ten[id].on /\ ten'[id].pub = ten[id].pub
+              /\ ten'[id].writer = ten[id].writer /\ ten'[id].standby = ten[id].standby
+          BY <3>3
+        <4>2. \A r0 \in ten'[id].ret \ ten[id].ret : r0 = r /\ GrantOK(p, ten'[id])
+          BY <3>2, <3>3, <4>1, SeesIffReads DEF Visible, GrantOK, Reads
+        <4> QED
+          BY <4>1, <4>2
+      <3>5. SharedInv'
+        BY <3>3 DEF SharedInv
       <3> QED
-        BY <1>0, <3>2, <3>3 DEF ScopedStep, TypeInv, ResType
+        BY <1>0, <3>2, <3>4, <3>5 DEF ScopedStep, TypeInv, ResType
     <2>4. CASE \E K \in SUBSET Ids, mode \in {"read", "write", "standby"} : K # {} /\ Get(p, K, mode)
       <3>1. PICK K \in SUBSET Ids, mode \in {"read", "write", "standby"} : Get(p, K, mode)
         BY <2>4
-      <3>2. Holds(p) /\ UNCHANGED <<sess, res, task>>
+      <3>2. Holds(p) /\ UNCHANGED <<res, task>>
         BY <3>1, HeldIffHolds, TensorAdmittedIff DEF Get
       <3>3. \A id \in Ids : ten'[id].on =>
               LET t == ten'[id]
                   before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
+              IN /\ \A r0 \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)) \/ Carried(id, r0)
                  /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
                  /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
-        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on PROVE
-              LET t == ten'[id]
-                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
-                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
-                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                     PROVE  LET t == ten'[id]
+                                before == IF ten[id].on THEN ten[id] ELSE NoTensor
+                            IN /\ \A r0 \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)) \/ Carried(id, r0)
+                               /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                               /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
           OBVIOUS
         <4>1. CASE id \notin Visible(p, K)
           BY <3>1, <4>1 DEF Get
@@ -585,7 +1139,7 @@ THEOREM StepScoped ==
             BY <1>0 DEF TypeInv, TenType
           <5>1. ten[id].on /\ ten'[id].pub = ten[id].pub /\ Reads(p, ten'[id]) /\ GrantOK(p, ten'[id])
             BY <3>1, <3>2, <4>2, <5>0, SeesIffReads DEF Get, Visible, Exists, GrantOK, Reads, TenRec
-          <5>2. /\ ten'[id].ret \ ten[id].ret \subseteq {Retainer(p)}
+          <5>2. /\ ten'[id].ret \ ten[id].ret \subseteq {r}
                 /\ (ten'[id].writer # ten[id].writer => ten'[id].writer = p)
                 /\ ten'[id].standby \ ten[id].standby \subseteq {p}
             BY <3>1, <4>2, <5>0 DEF Get, TenRec
@@ -593,172 +1147,280 @@ THEOREM StepScoped ==
             BY <5>1, <5>2
         <4> QED
           BY <4>1, <4>2
-      <3> QED
-        BY <1>0, <3>2, <3>3 DEF ScopedStep, TypeInv, ResType
-    <2>5. CASE \E k \in Keys, l \in Locs, size \in Sizes :
-                 (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-      <3>1. PICK k \in Keys, l \in Locs, size \in Sizes :
-              (\E s \in Storages : ~sto[s].on) /\ Put(p, {<<k, FreeStorage>>}, {<<FreeStorage, l, size>>})
-        BY <2>5
-      <3> DEFINE s0 == FreeStorage
-                 id0 == <<k, l>>
-                 r == Retainer(p)
-                 creating == ~Exists(id0)
-                 replacing == Exists(id0) /\ ~Sees(p, ten[id0])
-      <3>2. Holds(p) /\ UNCHANGED <<sess, res, task>>
-        BY <3>1, HeldIffHolds DEF Put
-      <3>3. \A id \in Ids :
-              ten'[id] = IF id = id0 THEN
-                           IF creating
-                           THEN [on |-> TRUE, acc |-> KeyAccess[k], ret |-> {r}, pub |-> <<Dep(p), proc[p].e>>,
-                                 writer |-> IF KeyAccess[k] = "x" THEN p ELSE None, standby |-> {},
-                                 sto |-> s0, wrote |-> IF KeyAccess[k] = "x" THEN {p} ELSE {}]
-                           ELSE IF replacing
-                           THEN [ten[id] EXCEPT !.ret = @ \cup {r}, !.pub = <<Dep(p), proc[p].e>>, !.sto = s0]
-                           ELSE [ten[id] EXCEPT !.ret = @ \cup {r}]
-                         ELSE ten[id]
-        <4> DEFINE puts == {<<k, s0>>}
-                   news == {<<s0, l, size>>}
-                   new(s) == CHOOSE n \in news : n[1] = s
-                   idOf(pt) == <<pt[1], new(pt[2])[2]>>
-        <4>1. new(s0) = <<s0, l, size>> /\ idOf(<<k, s0>>) = id0
-          OBVIOUS
-        <4>2. \A id \in Ids : (\E pt \in puts : idOf(pt) = id) <=> id = id0
-          BY <4>1
-        <4>3. \A id \in Ids : (id = id0) => (CHOOSE q \in puts : idOf(q) = id) = <<k, s0>>
-          BY <4>1
-        <4> QED
-          BY <3>1, <4>1, <4>2, <4>3 DEF Put
-      <3>4. \A id \in Ids : ten'[id].on =>
-              LET t == ten'[id]
-                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r0 \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)
-                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
-                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
-        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on PROVE
-              LET t == ten'[id]
-                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r0 \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)
-                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
-                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
-          OBVIOUS
-        <4>1. CASE id # id0
-          BY <3>3, <4>1
-        <4>2. CASE id = id0 /\ creating
-          <5>1. Reads(p, ten'[id0]) /\ GrantOK(p, ten'[id0])
-            BY <3>2, <3>3, <4>2 DEF Reads, GrantOK
-          <5>2. ten'[id0].ret = {r} /\ ten'[id0].standby = {}
-                /\ (ten'[id0].writer \in Procs => ten'[id0].writer = p)
-            BY <3>3, <4>2
-          <5> QED
-            BY <4>2, <5>1, <5>2 DEF Exists, NoTensor
-        <4>3. CASE id = id0 /\ replacing
-          <5>0. ten[id0] \in TenRec
-            BY <1>0, <4>3 DEF TypeInv, TenType
-          <5>1. ten[id0].on /\ ten'[id0].pub = <<Dep(p), proc[p].e>> /\ Reads(p, ten'[id0]) /\ GrantOK(p, ten'[id0])
-            BY <3>2, <3>3, <4>3, <5>0 DEF Exists, Reads, GrantOK, TenRec
-          <5>2. ten'[id0].ret \ ten[id0].ret \subseteq {r}
-                /\ ten'[id0].writer = ten[id0].writer /\ ten'[id0].standby = ten[id0].standby
-            BY <3>3, <4>3, <5>0 DEF TenRec
-          <5> QED
-            BY <4>3, <5>1, <5>2
-        <4>4. CASE id = id0 /\ Exists(id0) /\ Sees(p, ten[id0])
-          <5>0. ten[id0] \in TenRec
-            BY <1>0, <4>4 DEF TypeInv, TenType
-          <5>1. ten[id0].on /\ ten'[id0].pub = ten[id0].pub /\ Reads(p, ten'[id0]) /\ GrantOK(p, ten'[id0])
-            BY <3>2, <3>3, <4>4, <5>0, SeesIffReads DEF Exists, GrantOK, Reads, TenRec
-          <5>2. ten'[id0].ret \ ten[id0].ret \subseteq {r}
-                /\ ten'[id0].writer = ten[id0].writer /\ ten'[id0].standby = ten[id0].standby
-            BY <3>3, <4>4, <5>0 DEF TenRec
-          <5> QED
-            BY <4>4, <5>1, <5>2
-        <4> QED
-          BY <4>1, <4>2, <4>3, <4>4
-      <3>5. \A q \in Procs : (\E x \in Slots : res'[q][x] > res[q][x]) => Current(q)
-        BY <1>0, <3>2 DEF TypeInv, ResType
-      <3>6. \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs) => Current(task'[t].owner)
-        BY <3>2
-      <3> QED
-        BY <3>4, <3>5, <3>6 DEF ScopedStep
-    <2>6. CASE \E id \in Ids : Promote(p, id)
-      <3>1. PICK id0 \in Ids : Promote(p, id0)
-        BY <2>6
-      <3>2. Holds(p) /\ Exists(id0) /\ Reads(p, ten[id0]) /\ UNCHANGED <<sess, res, task>>
-        BY <3>1, DesignOff, HeldIffHolds, SeesIffReads DEF Promote
-      <3>3. ten' = [ten EXCEPT ![id0].writer = p, ![id0].standby = @ \ {p}, ![id0].wrote = @ \cup {p}]
-        BY <3>1 DEF Promote
-      <3>4. \A id \in Ids : ten'[id].on =>
-              LET t == ten'[id]
-                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
-                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
-                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
-        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on PROVE
-              LET t == ten'[id]
-                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
-                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
-                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
-          OBVIOUS
-        <4>1. CASE id # id0
-          BY <1>0, <3>3, <4>1 DEF TypeInv, TenType
-        <4>2. CASE id = id0
-          <5>0. ten[id0] \in TenRec
+      (* A get changes a read-only tensor's retainers alone. *)
+      <3>4. SharedInv'
+        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on, ten'[id].acc = "ro"
+                     PROVE  ten'[id].writer = None /\ ten'[id].standby = {}
+          BY DEF SharedInv
+        <4>1. CASE id \notin Visible(p, K)
+          BY <3>1, <4>1 DEF Get, SharedInv
+        <4>2. CASE id \in Visible(p, K)
+          <5>0. ten[id] \in TenRec
             BY <1>0 DEF TypeInv, TenType
-          <5>1. ten[id0].on /\ ten'[id0].pub = ten[id0].pub /\ ten'[id0].ret = ten[id0].ret
-                /\ ten'[id0].standby \subseteq ten[id0].standby /\ ten'[id0].writer = p
-            BY <1>0, <3>2, <3>3, <5>0 DEF Exists, TypeInv, TenType, TenRec
-          <5>2. GrantOK(p, ten'[id0])
-            BY <3>2, <5>1 DEF GrantOK, Reads
+          <5>1. ten[id].on /\ ten[id].acc = "ro"
+                /\ ten'[id].writer = ten[id].writer /\ ten'[id].standby = ten[id].standby
+            BY <3>1, <4>2, <5>0 DEF Get, Visible, Exists, TenRec
           <5> QED
-            BY <4>2, <5>1, <5>2
+            BY <5>1 DEF SharedInv
         <4> QED
           BY <4>1, <4>2
       <3> QED
-        BY <1>0, <3>2, <3>4 DEF ScopedStep, TypeInv, ResType
-    <2>7. CASE \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
+        BY <1>0, <3>2, <3>3, <3>4 DEF ScopedStep, TypeInv, ResType
+    <2>5. CASE \E s \in Storages, C \in SUBSET Keys :
+                 C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+      <3>1. PICK s \in Storages, C \in SUBSET Keys :
+              C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
+        BY <2>5
+      <3> DEFINE puts == {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C}
+                 idOf(pt) == <<pt[1], pt[2]>>
+      <3>2. Put(p, puts)
+        BY <3>1
+      <3>3. Holds(p) /\ UNCHANGED <<res, task>>
+        BY <3>2, HeldIffHolds DEF Put
+      <3>4. \A id \in Ids : (~\E pt \in puts : idOf(pt) = id) => ten'[id] = ten[id]
+        BY <3>2 DEF Put
+      (* A copy a put names: a new tensor of p's epoch, retained by r alone, or *)
+      (* the copy there with r added, which p reads or which takes p's epoch.  *)
+      <3>5. ASSUME NEW id \in Ids, \E pt \in puts : idOf(pt) = id
+            PROVE  /\ ~ten[id].on =>
+                        /\ ten'[id].on /\ ten'[id].ret = {r} /\ ten'[id].standby = {}
+                        /\ ten'[id].pub = <<Dep(p), proc[p].e>>
+                        /\ (ten'[id].writer = p \/ ten'[id].writer = None)
+                        /\ (ten'[id].acc = "ro" => ten'[id].writer = None)
+                   /\ ten[id].on =>
+                        /\ ten'[id].on /\ ten'[id].ret = ten[id].ret \cup {r}
+                        /\ ten'[id].acc = ten[id].acc /\ ten'[id].writer = ten[id].writer
+                        /\ ten'[id].standby = ten[id].standby
+                        /\ \/ ten'[id].pub = ten[id].pub /\ Sees(p, ten[id])
+                           \/ ten'[id].pub = <<Dep(p), proc[p].e>>
+        <4> DEFINE pt == CHOOSE q \in puts : idOf(q) = id
+        <4>1. pt \in puts /\ idOf(pt) = id
+          BY <3>5
+        <4>2. ten[id] \in TenRec
+          BY <1>0 DEF TypeInv, TenType
+        <4>3. CASE ~ten[id].on
+          <5>1. ten'[id] = [on |-> TRUE, acc |-> KeyAccess[pt[1]], ret |-> {r}, pub |-> <<Dep(p), proc[p].e>>,
+                            writer |-> IF KeyAccess[pt[1]] = "x" THEN p ELSE None, standby |-> {},
+                            sto |-> pt[3], wrote |-> IF KeyAccess[pt[1]] = "x" THEN {p} ELSE {},
+                            off |-> pt[4], len |-> pt[5]]
+            BY <3>2, <4>1, <4>3 DEF Put, Exists
+          <5> QED
+            BY <4>3, <5>1
+        <4>4. CASE ten[id].on /\ ~Sees(p, ten[id])
+          <5>1. ten'[id] = [ten[id] EXCEPT !.ret = @ \cup {r}, !.pub = <<Dep(p), proc[p].e>>, !.sto = pt[3],
+                                           !.off = pt[4], !.len = pt[5]]
+            BY <3>2, <4>1, <4>4 DEF Put, Exists
+          <5> QED
+            BY <4>2, <4>4, <5>1 DEF TenRec
+        <4>5. CASE ten[id].on /\ Sees(p, ten[id])
+          <5>1. ten'[id] = [ten[id] EXCEPT !.ret = @ \cup {r}]
+            BY <3>2, <4>1, <4>5 DEF Put, Exists
+          <5> QED
+            BY <4>2, <4>5, <5>1 DEF TenRec
+        <4> QED
+          BY <4>3, <4>4, <4>5
+      <3>6. \A id \in Ids : ten'[id].on =>
+              LET t == ten'[id]
+                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
+              IN /\ \A r0 \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)) \/ Carried(id, r0)
+                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                     PROVE  LET t == ten'[id]
+                                before == IF ten[id].on THEN ten[id] ELSE NoTensor
+                            IN /\ \A r0 \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)) \/ Carried(id, r0)
+                               /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                               /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+          OBVIOUS
+        <4>1. CASE ~\E pt \in puts : idOf(pt) = id
+          BY <3>4, <4>1
+        <4>2. CASE (\E pt \in puts : idOf(pt) = id) /\ ~ten[id].on
+          <5>1. /\ ten'[id].ret = {r} /\ ten'[id].standby = {}
+                /\ ten'[id].pub = <<Dep(p), proc[p].e>>
+                /\ (ten'[id].writer = p \/ ten'[id].writer = None)
+            BY <3>5, <4>2
+          <5>2. GrantOK(p, ten'[id])
+            BY <3>3, <5>1 DEF GrantOK, Reads
+          <5> QED
+            BY <4>2, <5>1, <5>2 DEF NoTensor
+        <4>3. CASE (\E pt \in puts : idOf(pt) = id) /\ ten[id].on
+          <5>1. /\ ten'[id].ret = ten[id].ret \cup {r}
+                /\ ten'[id].writer = ten[id].writer /\ ten'[id].standby = ten[id].standby
+                /\ \/ ten'[id].pub = ten[id].pub /\ Sees(p, ten[id])
+                   \/ ten'[id].pub = <<Dep(p), proc[p].e>>
+            BY <3>5, <4>3
+          <5>2. Reads(p, ten'[id])
+            <6>1. CASE ten'[id].pub = ten[id].pub /\ Sees(p, ten[id])
+              <7>1. Reads(p, ten[id])
+                BY <6>1, SeesIffReads
+              <7> QED
+                BY <6>1, <7>1 DEF Reads
+            <6>2. CASE ten'[id].pub = <<Dep(p), proc[p].e>>
+              BY <6>2 DEF Reads
+            <6> QED
+              BY <5>1, <6>1, <6>2
+          <5>3. GrantOK(p, ten'[id])
+            BY <3>3, <5>2 DEF GrantOK
+          <5> QED
+            BY <4>3, <5>1, <5>3
+        <4> QED
+          BY <4>1, <4>2, <4>3
+      <3>7. SharedInv'
+        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on, ten'[id].acc = "ro"
+                     PROVE  ten'[id].writer = None /\ ten'[id].standby = {}
+          BY DEF SharedInv
+        <4>1. CASE ~\E pt \in puts : idOf(pt) = id
+          BY <3>4, <4>1 DEF SharedInv
+        <4>2. CASE (\E pt \in puts : idOf(pt) = id) /\ ~ten[id].on
+          BY <3>5, <4>2
+        <4>3. CASE (\E pt \in puts : idOf(pt) = id) /\ ten[id].on
+          BY <3>5, <4>3 DEF SharedInv
+        <4> QED
+          BY <4>1, <4>2, <4>3
+      <3> QED
+        BY <1>0, <3>3, <3>6, <3>7 DEF ScopedStep, TypeInv, ResType
+    <2>6. CASE UnadmittedReplace /\ \E s \in Storages, k \in Keys, l \in Locs, b \in Sizes :
+                 ~sto[s].on /\ Put(p, {<<k, l, s, 0, b>>})
+      BY <2>6, DesignOff
+    (* A promotion makes p the writer of exclusive tensors it reads. *)
+    <2>7. CASE \E I \in SUBSET Ids : I # {} /\ Promote(p, I)
+      <3>1. PICK I \in SUBSET Ids : I # {} /\ Promote(p, I)
+        BY <2>7
+      <3>2. /\ Holds(p) /\ UNCHANGED <<res, task>>
+            /\ \A id \in I : Exists(id) /\ p \in ten[id].standby /\ Reads(p, ten[id])
+        BY <3>1, DesignOff, HeldIffHolds, SeesIffReads DEF Promote, Promotable
+      <3>3. ten' = [id \in Ids |-> IF id \in I
+                                   THEN [ten[id] EXCEPT !.writer = p, !.standby = @ \ {p}, !.wrote = @ \cup {p}]
+                                   ELSE ten[id]]
+        BY <3>1 DEF Promote
+      <3>4. ASSUME NEW id \in I
+            PROVE  /\ ten[id].on /\ ten'[id].on /\ ten'[id].pub = ten[id].pub /\ ten'[id].ret = ten[id].ret
+                   /\ ten'[id].acc = ten[id].acc /\ ten[id].acc = "x"
+                   /\ ten'[id].standby \subseteq ten[id].standby /\ ten'[id].writer = p
+                   /\ GrantOK(p, ten'[id])
+        <4>0. ten[id] \in TenRec
+          BY <1>0 DEF TypeInv, TenType
+        <4>1. ten[id].on /\ p \in ten[id].standby /\ Reads(p, ten[id])
+          BY <3>2 DEF Exists
+        <4>2. ten[id].acc = "x"
+          BY <4>0, <4>1 DEF SharedInv, TenRec
+        <4>3. /\ ten'[id].on /\ ten'[id].pub = ten[id].pub /\ ten'[id].ret = ten[id].ret
+              /\ ten'[id].acc = ten[id].acc
+              /\ ten'[id].standby \subseteq ten[id].standby /\ ten'[id].writer = p
+          BY <3>3, <4>0, <4>1 DEF TenRec
+        <4>4. GrantOK(p, ten'[id])
+          BY <3>2, <4>1, <4>3 DEF GrantOK, Reads
+        <4> QED
+          BY <4>1, <4>2, <4>3, <4>4
+      <3>5. \A id \in Ids : id \notin I => ten'[id] = ten[id]
+        BY <3>3
+      <3>6. \A id \in Ids : ten'[id].on =>
+              LET t == ten'[id]
+                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
+              IN /\ \A r0 \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)) \/ Carried(id, r0)
+                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on
+                     PROVE  LET t == ten'[id]
+                                before == IF ten[id].on THEN ten[id] ELSE NoTensor
+                            IN /\ \A r0 \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r0 /\ GrantOK(q, t)) \/ Carried(id, r0)
+                               /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                               /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+          OBVIOUS
+        <4>1. CASE id \notin I
+          BY <3>5, <4>1
+        <4>2. CASE id \in I
+          BY <3>4, <4>2
+        <4> QED
+          BY <4>1, <4>2
+      <3>7. SharedInv'
+        <4> SUFFICES ASSUME NEW id \in Ids, ten'[id].on, ten'[id].acc = "ro"
+                     PROVE  ten'[id].writer = None /\ ten'[id].standby = {}
+          BY DEF SharedInv
+        <4>1. CASE id \notin I
+          BY <3>5, <4>1 DEF SharedInv
+        <4>2. CASE id \in I
+          BY <3>4, <4>2
+        <4> QED
+          BY <4>1, <4>2
+      <3> QED
+        BY <1>0, <3>2, <3>6, <3>7 DEF ScopedStep, TypeInv, ResType
+    <2>8. CASE \E g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
                  Reserve(p, g, lim, {<<i, b>>})
       <3>1. PICK g \in Gpus, lim \in Limits \cup {0}, i \in Items, b \in Bytes \cup {0} :
               Reserve(p, g, lim, {<<i, b>>})
-        BY <2>7
-      <3>2. Current(p) /\ UNCHANGED <<sess, ten, task>> /\ \A q \in Procs : q # p => res'[q] = res[q]
+        BY <2>8
+      <3>2. Current(p) /\ UNCHANGED <<ten, task>> /\ \A q \in Procs : q # p => res'[q] = res[q]
         BY <1>0, <3>1, AdmittedIff DEF Reserve, TypeInv, ResType
       <3>3. \A q \in Procs : (\E x \in Slots : res'[q][x] > res[q][x]) => Current(q)
         BY <1>0, <3>2 DEF TypeInv, ResType
       <3> QED
-        BY <3>2, <3>3 DEF ScopedStep
-    <2>8. CASE \E t \in Tasks, src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN :
+        BY <3>2, <3>3 DEF ScopedStep, SharedInv
+    <2>9. CASE \E t \in Tasks, src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN :
                  Submit(p, t, {src}, {dst}, prio, dl)
       <3>1. PICK t0 \in Tasks, src \in Ids, dst \in Ids, prio \in Priorities, dl \in BOOLEAN :
               Submit(p, t0, {src}, {dst}, prio, dl)
-        BY <2>8
-      <3>2. Current(p) /\ UNCHANGED <<sess, ten, res>>
+        BY <2>9
+      <3>2. Current(p) /\ UNCHANGED <<ten, res>>
             /\ task'[t0].owner = p
             /\ (\A t \in Tasks : t # t0 => task'[t] = task[t])
         BY <1>0, <3>1, AdmittedIff DEF Submit, TypeInv, TaskType
-      <3>3. \A id \in Ids : ten'[id].on =>
-              LET t == ten'[id]
-                  before == IF ten[id].on THEN ten[id] ELSE NoTensor
-              IN /\ \A r \in t.ret \ before.ret : \E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)
-                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
-                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
-        BY <3>2
-      <3>4. \A q \in Procs : (\E x \in Slots : res'[q][x] > res[q][x]) => Current(q)
+      <3>3. \A q \in Procs : (\E x \in Slots : res'[q][x] > res[q][x]) => Current(q)
         BY <1>0, <3>2 DEF TypeInv, ResType
-      <3>5. \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs) => Current(task'[t].owner)
+      <3>4. \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs) => Current(task'[t].owner)
         <4> SUFFICES ASSUME NEW t \in Tasks, task[t].st = "free", task'[t].st = "run", task'[t].owner \in Procs
                      PROVE  Current(task'[t].owner)
           OBVIOUS
         <4>1. CASE t = t0
-          BY <3>2, <4>1 DEF Current
+          BY <3>2, <4>1
         <4>2. CASE t # t0
           BY <3>2, <4>2
         <4> QED
           BY <4>1, <4>2
       <3> QED
-        BY <3>3, <3>4, <3>5 DEF ScopedStep
+        BY <3>2, <3>3, <3>4 DEF ScopedStep, SharedInv
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF Next
+
+-----------------------------------------------------------------------------
+(* The step properties of every behaviour of Spec.                          *)
+THEOREM SafeShared == Spec => []SharedInv
+  <1>1. Init => SharedInv
+    BY DEF Init, SharedInv, NoTensor
+  <1>2. IndInv /\ SharedInv /\ [Next]_vars => SharedInv'
+    BY StepScoped
+  <1> QED
+    BY <1>1, <1>2, Invariant, PTL DEF Spec
+
+THEOREM SafeScoped == Spec => Scoped
+  <1>1. IndInv /\ SharedInv /\ [Next]_vars => [ScopedStep]_vars
+    BY StepScoped
+  <1> QED
+    BY <1>1, Invariant, SafeShared, PTL DEF Spec, Scoped
+
+THEOREM SafeSessionScoped == Spec => SessionScoped
+  <1>1. IndInv /\ [Next]_vars => [SessionStep]_vars
+    BY StepSessionScoped
+  <1> QED
+    BY <1>1, Invariant, PTL DEF Spec, SessionScoped
+
+THEOREM SafeHandsOver == Spec => HandsOver
+  <1>1. [Next]_vars => [Handover => UNCHANGED carried]_vars
+    BY StepHandsOver
+  <1> QED
+    BY <1>1, PTL DEF Spec, HandsOver
+
+THEOREM SafeRetired == Spec => Retired
+  <1>1. IndInv /\ [Next]_vars => [RetiredStep]_vars
+    BY StepRetired
+  <1> QED
+    BY <1>1, Invariant, PTL DEF Spec, Retired
+
+THEOREM SafePriority == Spec => PriorityOrder
+  <1>1. IndInv /\ [Next]_vars => [PriorityStep]_vars
+    BY StepPriority
+  <1> QED
+    BY <1>1, Invariant, PTL DEF Spec, PriorityOrder
 =============================================================================

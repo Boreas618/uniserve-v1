@@ -4,7 +4,7 @@
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the hazards that violate it, the neighbours it is a guarantee to,
 # and its status: proved (TLAPS, under the assumptions `assumes` names, the module `proof`
-# names, `log.md` entry 12), checked (TLC on the configurations named, every one searched
+# names, `log.md` entries 12 and 13), checked (TLC on the configurations named, every one searched
 # completely, `log.md` entry 12), or open. `proved_formulas` names the formulas of a property
 # that is proved in part; `not_proved` says what is missing.
 
@@ -40,15 +40,10 @@ current claim, of an epoch the claim holds; one live process writes an exclusive
 formulas = ["Scoped", "SessionScoped", "OneWriter"]
 violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter", "UnclaimedSession"]
 guarantee_to = []
-status = "checked"
-proved_formulas = ["OneWriter"]
+status = "proved"
 assumes = ["Design", "WellFormed"]
-proof = "proof/StorageStep.tla"
+proof = "proof/StorageAction.tla"
 configurations = ["MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Moves", "MC_Sessions"]
-not_proved = """`OneWriter` is proved (`SafeOneWriter`). `Scoped` and `SessionScoped` are \
-properties of steps whose proof (`proof/StorageAction.tla`) takes the cases of `Next` one by one; \
-its cases are not restated for `Allocate`, `Allocated`, `Unallocate`, `Fenced`, `ShootFail`, \
-`MoveBegin`, `Relocate`, the sessions' actions, `Prune` and the restated `Put` and `Promote`."""
 
 [[property]]
 id = "S3"
@@ -62,13 +57,10 @@ process that ended (the Transfer Server's end with it)."""
 formulas = ["HandsOver", "ReservedLive"]
 violated_by = ["KeptChildReservation"]
 guarantee_to = []
-status = "checked"
-proved_formulas = ["ReservedLive"]
+status = "proved"
 assumes = ["Design", "WellFormed"]
-proof = "proof/StorageStep.tla"
+proof = "proof/StorageAction.tla"
 configurations = ["MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Moves", "MC_Sessions"]
-not_proved = """`ReservedLive` is proved (`SafeReservedLive`); `HandsOver`'s proof \
-(`proof/StorageAction.tla`, `StepHandsOver`) is not run against the current model."""
 
 [[property]]
 id = "S4"
@@ -95,10 +87,10 @@ statement = "An epoch's retirement releases its storage: after a claim retires e
 formulas = ["Retired"]
 violated_by = []
 guarantee_to = []
-status = "checked"
+status = "proved"
+assumes = ["Design", "WellFormed"]
+proof = "proof/StorageAction.tla"
 configurations = ["MC_Tasks", "MC_Restart", "MC_Foreign", "MC_Moves", "MC_Sessions"]
-not_proved = """A property of steps; its proof (`proof/StorageAction.tla`, `StepRetired`) is not \
-restated for the current `Next`."""
 
 [[property]]
 id = "S6"
@@ -109,10 +101,10 @@ statement = "The Transfer Server copies a chunk of a task of the highest priorit
 formulas = ["PriorityOrder"]
 violated_by = ["PriorityBlind"]
 guarantee_to = []
-status = "checked"
+status = "proved"
+assumes = ["Design", "WellFormed"]
+proof = "proof/StorageAction.tla"
 configurations = ["MC_Tasks", "MC_Restart"]
-not_proved = """A property of steps; its proof (`proof/StorageAction.tla`, `StepPriority`) is not \
-restated for the current `Next`."""
 
 [[property]]
 id = "S7"

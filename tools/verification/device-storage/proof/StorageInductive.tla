@@ -5,7 +5,7 @@
 (* implies TypeOK and Safety (QuotaBound, OneWriter, ReservedLive,         *)
 (* TaskEnd and Layout of StorageSafety). The step properties Scoped,       *)
 (* SessionScoped, HandsOver, Retired and PriorityOrder hold of every step  *)
-(* from IndInv.                                                             *)
+(* from IndInv, Scoped also from StorageAction's SharedInv.                 *)
 (***************************************************************************)
 EXTENDS StorageSafety
 
