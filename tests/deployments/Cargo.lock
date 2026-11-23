@@ -204,6 +204,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chunk"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
+]
+
+[[package]]
 name = "chunked-gated-delta"
 version = "2.0.0"
 dependencies = [
@@ -394,6 +401,15 @@ version = "2.0.0"
 dependencies = [
  "evoserve",
  "minimax-h3",
+]
+
+[[package]]
+name = "deployment-pd-schedule"
+version = "2.0.0"
+dependencies = [
+ "chunk",
+ "evoserve",
+ "pd-schedule",
 ]
 
 [[package]]
@@ -1161,6 +1177,13 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "pd-schedule"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
 ]
 
 [[package]]

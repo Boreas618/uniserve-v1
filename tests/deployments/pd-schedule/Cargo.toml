@@ -1,0 +1,15 @@
+[package]
+name = "deployment-pd-schedule"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment whose schedule is the package `pd-schedule` and whose controller is `chunk`, both reading the deployment's time series, which the end-to-end cases serve as `package`."
+
+[dependencies]
+chunk = { path = "../../../packages/controllers/chunk" }
+evoserve.workspace = true
+pd-schedule = { path = "../../../packages/schedules/pd-schedule" }
+
+[lints]
+workspace = true
