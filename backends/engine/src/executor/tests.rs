@@ -20,7 +20,7 @@ use storage::Key;
 use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Request};
 use tensor::Tensor;
 
-use super::{Shadow, WorkerExecutor};
+use super::WorkerExecutor;
 use crate::executor::Executor as _;
 use crate::scheduler::Message;
 use testkit::LONG;
@@ -84,21 +84,6 @@ impl Runner for Stub {
 
     fn prepare_inputs(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<Bucket> {
         Ok(Bucket::decode(batch.shape.rows, batch.shape.mode.greedy))
-    }
-
-    fn prepare_shadow_inputs(
-        &mut self,
-        batch: &Batch,
-        tables: &BlockTables,
-    ) -> crate::worker::Result<Bucket> {
-        if self.behaviour.refused_rows == Some(batch.shape.rows) {
-            return Err(crate::worker::Error::Unsupported(format!(
-                "rank {} computes no paired forward of {} rows",
-                self.rank, batch.shape.rows
-            )));
-        }
-        lock(&self.shadowed).push(batch.id.0);
-        self.prepare_inputs(batch, tables)
     }
 
     fn execute(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<BatchOutput> {
@@ -186,20 +171,17 @@ pub(crate) fn behaving(
     (Arc::new(route), workers)
 }
 
-/// The executor of a scheduler of `GROUP` over `route`, with the shadow pass `shadow`,
-/// and the scheduler's channel.
-fn groups(route: &Arc<Route>, shadow: &Arc<Mutex<Shadow>>) -> (WorkerExecutor, Receiver<Message>) {
+/// The executor of a scheduler of `GROUP` over `route`, and the scheduler's channel.
+fn groups(route: &Arc<Route>) -> (WorkerExecutor, Receiver<Message>) {
     let (inbox, messages) = crossbeam_channel::unbounded();
-    let groups =
-        WorkerExecutor::new(Arc::clone(route), &[GROUP], inbox, Arc::clone(shadow)).unwrap();
+    let groups = WorkerExecutor::new(Arc::clone(route), &[GROUP], inbox).unwrap();
     (groups, messages)
 }
 
-/// The executor of a scheduler of `GROUP` over `ranks` new ranks, with no shadow pass
-/// open, and the scheduler's channel.
+/// The executor of a scheduler of `GROUP` over `ranks` new ranks, and the scheduler's channel.
 fn served(ranks: usize) -> (WorkerExecutor, Receiver<Message>) {
     let (route, _) = node(ranks, &Arc::default());
-    groups(&route, &Arc::default())
+    groups(&route)
 }
 
 /// Everything the scheduler is ever sent: the executor is dropped, so its waiters have sent all
@@ -461,117 +443,6 @@ fn a_failed_map_reaches_the_scheduler_as_failed_in_its_place_among_the_groups_jo
     );
 }
 
-#[test]
-fn a_shadow_pass_shadows_each_shape_once_and_responds_once_its_shadow_batches_ended() {
-    let shadowed = Arc::default();
-    let shadow = Arc::default();
-    let (route, ranks) = node(1, &shadowed);
-    let (groups, messages) = groups(&route, &shadow);
-
-    // Generation 2 is prepared beside the serving one.
-    let prepared = ranks[0]
-        .prepare(
-            Arc::new(crate::modules::kernels::generation(2)),
-            crate::worker::Change::Kernels,
-        )
-        .unwrap();
-    assert!(matches!(
-        prepared.wait_timeout(LONG),
-        Some(Status::Success(_))
-    ));
-
-    // The rank is held so that no shadow batch ends before the last batch is passed: the pass
-    // covers all three, and batch 2 has the shape batch 1 has.
-    let (reply, replied) = crossbeam_channel::bounded(1);
-    lock(&shadow).open(2, reply);
-    let release = hold(&ranks[0]);
-    groups.submit(decode(1, 1));
-    groups.submit(decode(2, 1));
-    groups.submit(decode(3, 2));
-    drop(release);
-
-    assert!(matches!(replied.recv_timeout(LONG), Ok(Ok(()))));
-    assert_eq!(*lock(&shadowed), [1, 3]);
-
-    // The pass closed with its response: a batch of a new shape is not shadowed.
-    groups.submit(decode(4, 4));
-
-    // A pass of a generation the rank does not prepare fails with the rank's refusal.
-    let (reply, replied) = crossbeam_channel::bounded(1);
-    lock(&shadow).open(9, reply);
-    groups.submit(decode(5, 1));
-    let failure = replied.recv_timeout(LONG).unwrap().unwrap_err().to_string();
-    assert!(failure.contains("generation 9"), "{failure}");
-
-    // Every batch's output arrived once, shadowed or not.
-    let outputs: Vec<u64> = sent(groups, &messages)
-        .iter()
-        .map(|message| match message {
-            Message::Output(batch, Ok(_)) => batch.id.0,
-            other => panic!("only outputs are sent: {other:?}"),
-        })
-        .collect();
-    assert_eq!(outputs, [1, 2, 3, 4, 5]);
-    assert_eq!(*lock(&shadowed), [1, 3]);
-}
-
-/// The paired forward of a shadow batch that one rank of the group fails, as a comparison of an
-/// update that refuses its candidate does, refuses the update alone: the pass responds with that
-/// rank's failure, and the batch it shadows, and every batch after it, is served on every rank
-/// and reaches the scheduler with its output, as if no update were prepared.
-#[test]
-fn a_paired_forward_a_rank_fails_refuses_the_update_and_its_batch_is_served() {
-    let shadowed = Arc::default();
-    let shadow = Arc::default();
-    let (route, ranks) = behaving(2, &shadowed, |rank| Behaviour {
-        refused_rows: (rank == 1).then_some(2),
-        ..Behaviour::default()
-    });
-    let (groups, messages) = groups(&route, &shadow);
-    for rank in &ranks {
-        let prepared = rank
-            .prepare(
-                Arc::new(crate::modules::kernels::generation(2)),
-                crate::worker::Change::Kernels,
-            )
-            .unwrap();
-        assert!(matches!(
-            prepared.wait_timeout(LONG),
-            Some(Status::Success(_))
-        ));
-    }
-
-    // A decode's shadow batch computes before the batch, on the state the batch finds: rank 1
-    // fails it, rank 0 pairs it.
-    let (reply, replied) = crossbeam_channel::bounded(1);
-    lock(&shadow).open(2, reply);
-    groups.submit(decode(1, 2));
-    let failure = replied.recv_timeout(LONG).unwrap().unwrap_err().to_string();
-    assert!(
-        failure.contains("rank 1 computes no paired forward"),
-        "{failure}"
-    );
-    lock(&shadow).end();
-    groups.submit(decode(2, 2));
-
-    // Every call of both batches was served by both ranks, each sampling its batch's number.
-    let outputs: Vec<(u64, Vec<Vec<u32>>)> = sent(groups, &messages)
-        .into_iter()
-        .map(|message| match message {
-            Message::Output(batch, Ok(output)) => (
-                batch.id.0,
-                output.calls.into_iter().map(|call| call.tokens).collect(),
-            ),
-            other => panic!("only outputs are sent: {other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        outputs,
-        [(1, vec![vec![1], vec![1]]), (2, vec![vec![2], vec![2]])]
-    );
-    assert_eq!(*lock(&shadowed), [1]);
-}
-
 /// A peer's process none of whose ranks serves a video encode round takes the round's number
 /// and passes it: ranks of other processes decoded its units. Host work the scheduler node
 /// passed it to run once is refused, as nothing here runs it.
@@ -580,7 +451,7 @@ fn a_peer_passes_a_video_encode_its_ranks_do_not_serve_and_refuses_host_work_it_
     let (route, _) = node(1, &Arc::default());
 
     let encode = host_batch(1, GROUP, "video_encode", true);
-    let submission = route.run(1, encode, false, false).unwrap();
+    let submission = route.run(1, encode, false).unwrap();
     let Some(Status::Success((output, _))) = submission.wait_timeout(LONG) else {
         panic!("the encode was not passed");
     };
@@ -588,5 +459,5 @@ fn a_peer_passes_a_video_encode_its_ranks_do_not_serve_and_refuses_host_work_it_
     assert_eq!(route.completed(GROUP).unwrap(), 1);
 
     let track = host_batch(2, GROUP, "audio_encode", false);
-    assert!(route.run(2, track, false, false).is_err());
+    assert!(route.run(2, track, false).is_err());
 }

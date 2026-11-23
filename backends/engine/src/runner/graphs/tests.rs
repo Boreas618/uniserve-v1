@@ -704,42 +704,6 @@ fn graphs_with_no_device_replay_nothing() {
     assert!(runner.graphs.enter().is_err());
 }
 
-/// A batch the runner could not pair compares nothing: its paired forward reports no call, and
-/// the update names the bucket uncompared with the runner's reason.
-#[test]
-fn an_unpaired_batch_is_reported_uncompared_and_not_compared() {
-    let (runner, serving) = captured();
-    runner
-        .graphs
-        .prepare(
-            runner.buckets(),
-            replacing(&runner, &serving, 2, "elementwise_binary"),
-        )
-        .unwrap();
-
-    let bucket = runner.buckets()[0].clone();
-    runner
-        .graphs
-        .unpaired(&bucket, "its rows hold no scratch page".to_owned());
-    let changed = ["elementwise_binary".to_owned()];
-    let compared = runner
-        .graphs
-        .compare((&runner, packages()), &bucket, &changed)
-        .unwrap();
-
-    assert_eq!(compared, None);
-    let uncompared = runner.graphs.uncompared();
-    assert_eq!(uncompared.len(), 1, "{uncompared:?}");
-    assert!(
-        uncompared[0].contains(&bucket.to_string()),
-        "{uncompared:?}"
-    );
-    assert!(
-        uncompared[0].contains("its rows hold no scratch page"),
-        "{uncompared:?}"
-    );
-}
-
 #[test]
 fn a_changed_kernel_is_captured_again_beside_the_serving_graph_and_rehearsed_first() {
     let (runner, serving) = captured();

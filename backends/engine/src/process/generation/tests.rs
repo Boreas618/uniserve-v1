@@ -5,11 +5,8 @@ use std::sync::Arc;
 
 use crate::worker::completion::Status;
 
-use super::{
-    commit, reclaim_at_boundary, reclaim_local, rollback, shadow as shadow_pass, switch,
-};
-use crate::executor::Shadow;
-use crate::executor::tests::{Behaviour, GROUP, behaving};
+use super::{commit, reclaim_at_boundary, reclaim_local, rollback, switch};
+use crate::executor::tests::{Behaviour, behaving};
 use crate::process::epoch::ask;
 use crate::process::operations::tests::Node;
 use crate::scheduler::Message;
@@ -202,21 +199,4 @@ fn preparing(ranks: usize) -> Vec<Arc<crate::worker::Worker>> {
         ));
     }
     workers
-}
-
-/// An idle scheduler waits up to `bound` for served traffic to pair, and refuses the update once
-/// the comparison's bound passes without generating synthetic runner batches.
-#[test]
-fn an_idle_scheduler_waits_for_traffic_up_to_the_bound() {
-    let workers = preparing(1);
-    let shadow = Arc::new(std::sync::Mutex::new(Shadow::over(vec![GROUP])));
-    let bound = std::time::Duration::from_millis(200);
-
-    let began = std::time::Instant::now();
-    let refused = shadow_pass(&[shadow], &workers, 2, &["f".to_owned()], bound)
-        .unwrap_err()
-        .to_string();
-
-    assert!(began.elapsed() >= bound);
-    assert!(refused.contains("no running request ran a step"), "{refused}");
 }

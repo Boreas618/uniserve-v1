@@ -420,10 +420,11 @@ impl Supervisor {
         let ended = self.terminate(stopped);
         let host = self.host.clone();
         // A stopped process's end is the stop's, whatever it stated before.
-        self.stopped.extend(ended.into_iter().map(|(key, status)| {
-            let (_, exit) = key.exit(&host, status, String::new());
-            (asker, exit)
-        }));
+        self.stopped
+            .extend(ended.into_iter().map(|(key, status, _)| {
+                let (_, exit) = key.exit(&host, status, String::new());
+                (asker, exit)
+            }));
         // A group's reservations serve every launch of it; they end with the
         // group.
         if generation.is_none() {
@@ -434,6 +435,11 @@ impl Supervisor {
 
     /// Ends what a connection that closed leaves: every process it asked for, and, when it was
     /// `engine`'s process link, every process and reservation that engine owns.
+    ///
+    /// Every reaped process's exit is still enqueued into `self.stopped` (addressed to its
+    /// original `asker`) so that a leader's `Updater` — which listens as `Asker::Local` even when
+    /// an engine's own `Asker::Connection` drops during crash recovery — never loses the `Exit`
+    /// notification and never wedges waiting on an already-reaped engine.
     pub(crate) fn release(&mut self, connection: u64, engine: Option<u64>) {
         let owner = engine.map(Owner::Engine);
         let ended: Vec<Key> = self
@@ -442,8 +448,20 @@ impl Supervisor {
             .filter(|key| key.asker == Asker::Connection(connection) || Some(key.owner) == owner)
             .cloned()
             .collect();
-        // Their asker or their owner is gone, and with it whoever would read their exits.
-        let _ = self.terminate(ended);
+        let reaped = self.terminate(ended);
+        let host = self.host.clone();
+        for (key, status, reason) in reaped {
+            tracing::warn!(
+                owner = ?key.owner,
+                group = %key.group,
+                rank = key.rank,
+                generation = key.generation,
+                %status,
+                %reason,
+                "a process exited while releasing a closed connection"
+            );
+            self.stopped.push(key.exit(&host, status, reason));
+        }
         if let Some(owner) = owner {
             self.reservations.retain(|_, held| held.owner != owner);
         }
@@ -501,7 +519,7 @@ impl Supervisor {
     /// Stops the processes of `keys` gracefully with `SIGTERM` first so each engine can close its
     /// workers and destroy NCCL communicators (releasing `/dev/shm/nccl-*` segments), escalating to
     /// `SIGKILL` only for processes still alive after the grace window, then reaps each one.
-    fn terminate(&mut self, keys: Vec<Key>) -> Vec<(Key, String)> {
+    fn terminate(&mut self, keys: Vec<Key>) -> Vec<(Key, String, String)> {
         const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
         const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
@@ -553,7 +571,8 @@ impl Supervisor {
                     Ok(status) => status.to_string(),
                     Err(error) => format!("exit status unreadable: {error}"),
                 };
-                (key, status)
+                let reason = child.reason();
+                (key, status, reason)
             })
             .collect()
     }
@@ -1048,5 +1067,36 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn releasing_a_connection_reports_exits_for_its_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::new(
+            "host".to_owned(),
+            crate::supervision::gpus::Gpus::open(&dir.path().join("gpus.json"), "test").unwrap(),
+            PathBuf::from("/bin/true"),
+        )
+        .unwrap();
+        let spawned = Command::new("sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let pid = spawned.id();
+        let child = Child::adopt(pid, pidfd_open(pid).unwrap(), None);
+        drop(spawned);
+
+        let key = Key {
+            asker: Asker::Connection(7),
+            owner: Owner::Head,
+            group: "engine".to_owned(),
+            rank: 0,
+            generation: 1,
+        };
+        supervisor.children.insert(key, child);
+
+        supervisor.release(7, None);
+        let exits = supervisor.exits();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].0, Asker::Connection(7));
+        assert_eq!(exits[0].1.group, "engine");
+        assert_eq!(exits[0].1.generation, 1);
     }
 }

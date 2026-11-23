@@ -294,7 +294,7 @@ fn open_rank(
     // Step 18: the cache, whose segments the rank maps or creates at the Storage Server.
     let stream =
         Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
-    let mut cache = KvCacheMemory::open(cache_config, (device, &kv_peers), &*client, &stream)
+    let cache = KvCacheMemory::open(cache_config, (device, &kv_peers), &*client, &stream)
         .context("opening the rank's KV cache")?;
     tracing::info!(
         rank = model_runner.rank(),
@@ -302,11 +302,6 @@ fn open_rank(
         "the rank mapped its KV cache's segments"
     );
 
-    // Step 20: the scratch page set of paired forwards, the pages the rows of a batch share,
-    // from the scratch pool.
-    if config.scratch_pages > 0 {
-        cache.open_scratch(config.scratch_pages, Some((&mut pool, &stream)))?;
-    }
     let cache = Arc::new(Mutex::new(cache));
 
     // On a rank that encodes content, its media memory over its group's region of encoder
@@ -353,7 +348,6 @@ fn open_rank(
         runner.set_content(Arc::clone(memory), class)?;
     }
     let graphs = crate::runner::Forward::graphs(&runner);
-    graphs.set_shadow(pool.shadow(rank.peaks.shadow)?)?;
     graphs.adopt_profiles(&rank.profiles);
     streams.push(("device", stream));
 
@@ -509,9 +503,8 @@ pub(crate) fn bind(
                         return Ok(Vec::new());
                     };
                     let name_refs: Vec<Option<&str>> = names.iter().map(Option::as_deref).collect();
-                    let stream = Stream::new(device).with_context(|| {
-                        format!("creating device {}'s copy stream", device.0)
-                    })?;
+                    let stream = Stream::new(device)
+                        .with_context(|| format!("creating device {}'s copy stream", device.0))?;
                     service::lock(&cache)
                         .map_host_parts(&client, (&name_refs, part), stream)
                         .context("mapping the rank's parts of the host KV regions")?;
@@ -829,9 +822,10 @@ pub(crate) fn spawn(
         let (tables, runners) = {
             let Loaded::Text(text) = &mut rank.loaded;
             let mapped = text_regions(layout, opened, group);
-            let runner = text.runner.take().context(
-                "the rank's runner was spawned already, or the rank was never opened",
-            )?;
+            let runner = text
+                .runner
+                .take()
+                .context("the rank's runner was spawned already, or the rank was never opened")?;
             if let Some(barrier) = barriers.get(id) {
                 crate::runner::Forward::graphs(&runner).set_launch_barrier(Arc::clone(barrier));
             }

@@ -55,15 +55,14 @@
 //! that reached them (`WeightBinding::uncompared_by_peers`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::worker::completion::{Status, Submission};
 use anyhow::{Context as _, Result, anyhow, bail};
-use crossbeam_channel::{RecvTimeoutError, Sender};
-use service::lock;
+use crossbeam_channel::Sender;
 
 use crate::batch::Generations;
 use crate::runner::model::Model;
@@ -73,7 +72,7 @@ use crate::worker::capture::Key;
 use crate::worker::{Change, Measured, Profiled, Recaptured, Replacement, Reshape, Worker};
 
 use super::epoch::{PeerModules, ask, at_boundary, every, stopped};
-use crate::executor::{Route, Shadow};
+use crate::executor::Route;
 use crate::process::binding::{UpdateRoom, WeightBinding};
 use crate::scheduler::Message;
 
@@ -396,7 +395,7 @@ pub(crate) fn kernels(
         .map(|(next, (worker, change))| worker.prepare(next, change))
         .collect();
     if let Err(failure) = ended(submitted, &format!("preparing generation {generation}")) {
-        if let Err(error) = discard(&[], workers, binding, generation) {
+        if let Err(error) = discard(workers, binding, generation) {
             tracing::warn!(%error, generation, "a preparation that failed was not given back");
         }
         return Err(failure);
@@ -1177,139 +1176,6 @@ pub(crate) fn schedule(
 /// process's workers' then every peer's in rank order, without repeats. Nothing is uncompared
 /// when no function changed.
 ///
-/// # Errors
-///
-/// A peer whose preparation failed or did not end within its bound, the shadow pass's failure,
-/// or a peer's failure to respond.
-pub(crate) fn compare(
-    shadows: &[Arc<Mutex<Shadow>>],
-    workers: &[Arc<Worker>],
-    binding: &WeightBinding,
-    generation: u64,
-    changed: &[String],
-    bound: Duration,
-    judge: Option<&dyn Fn(&[f64]) -> Result<()>>,
-) -> Result<Vec<String>> {
-    // No shadow batch of the generation reaches a peer's ranks before they hold it.
-    let mut changed: BTreeSet<String> = changed.iter().cloned().collect();
-    changed.extend(binding.prepared(generation)?);
-    if changed.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let changed: Vec<String> = changed.into_iter().collect();
-    shadow(shadows, workers, generation, &changed, bound)?;
-    if let Some(judge) = judge {
-        let diffs: Vec<f64> = workers
-            .iter()
-            .flat_map(|worker| worker.comparison_diffs())
-            .collect();
-        if !diffs.is_empty() {
-            judge(&diffs)?;
-        }
-    }
-    let mut uncompared = self::uncompared(workers);
-    for entry in binding.uncompared_by_peers()? {
-        if !uncompared.contains(&entry) {
-            uncompared.push(entry);
-        }
-    }
-    Ok(uncompared)
-}
-
-/// What `workers` have no comparison for in the generation update in flight, each with the
-/// reason, in the workers' order and without repeats ([`Worker::uncompared`]).
-pub(crate) fn uncompared(workers: &[Arc<Worker>]) -> Vec<String> {
-    let mut uncompared: Vec<String> = Vec::new();
-    for worker in workers {
-        for entry in worker.uncompared() {
-            if !uncompared.contains(&entry) {
-                uncompared.push(entry);
-            }
-        }
-    }
-    uncompared
-}
-
-/// Compares each changed function of generation `generation`, which every rank has prepared, with
-/// the serving one on the batches the schedulers serve: a pass of every scheduler's [`Shadow`]
-/// runs each batch of a group and shape it has not shadowed as a shadow batch of the generation,
-/// whose paired forward computes every call of a changed function by both sides and records its
-/// largest relative difference for the `trial` controller. What a rank could not compare its
-/// worker states once the pass ended ([`uncompared`]).
-///
-/// Paired forwards follow served batches alone (when no client traffic is active, the controller /
-/// daemon submits a normal probe request through the ordinary request path). A pass responds once
-/// its shadow batches ended. Until this process's `workers` paired a batch (`Worker::paired`), a
-/// further pass is opened over the next batches until `bound` elapses.
-pub(crate) fn shadow(
-    shadows: &[Arc<Mutex<Shadow>>],
-    workers: &[Arc<Worker>],
-    generation: u64,
-    changed: &[String],
-    bound: Duration,
-) -> Result<()> {
-    let deadline = Instant::now() + bound;
-    let paired = || workers.iter().map(|worker| worker.paired()).sum::<u64>();
-    let end = || {
-        for shadow in shadows {
-            lock(shadow).end();
-        }
-    };
-    let nothing = |why: String| {
-        let unpaired = uncompared(workers);
-        anyhow!(
-            "the shadow pass of the changed functions ({}) {why}, so nothing was compared, and \
-             the update is abandoned rather than passed without the comparison{}",
-            changed.join(", "),
-            match unpaired.is_empty() {
-                true => String::new(),
-                false => format!(" ({})", unpaired.join("; ")),
-            }
-        )
-    };
-
-    loop {
-        let mut replies = Vec::with_capacity(shadows.len());
-        for shadow in shadows {
-            let (reply, replied) = crossbeam_channel::bounded(1);
-            lock(shadow).open(generation, reply);
-            replies.push(replied);
-        }
-
-        for (index, replied) in replies.iter().enumerate() {
-            let failed = match replied.recv_deadline(deadline) {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(anyhow!("scheduler {index}: {error}")),
-                Err(RecvTimeoutError::Disconnected) => Some(anyhow!(
-                    "the shadow pass of scheduler {index} was ended without a response"
-                )),
-                Err(RecvTimeoutError::Timeout) => Some(nothing(format!(
-                    "waited {}s: no running request ran a step on scheduler {index} that pairs",
-                    bound.as_secs()
-                ))),
-            };
-            if let Some(failure) = failed {
-                end();
-                return Err(failure);
-            }
-        }
-
-        // A process of no worker of its own (its ranks are its peers') pairs nothing here.
-        if workers.is_empty() || paired() > 0 {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            end();
-            return Err(nothing(format!(
-                "waited {}s: the served batches paired nothing",
-                bound.as_secs()
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
-    }
-}
-
 /// What a generation update that captures `recaptured` again on each of this process's workers
 /// asks of every rank's device until its commit, this process's ranks then every peer's, in rank
 /// order: the device bytes its graphs and rehearsals take beside the serving graphs, the room the
@@ -1960,15 +1826,10 @@ pub(crate) fn reclaim_at_boundary(
 ///
 /// A device that did not release the generation, or a region that was not given back.
 pub(crate) fn discard(
-    shadows: &[Arc<Mutex<Shadow>>],
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
     generation: u64,
 ) -> Result<()> {
-    for shadow in shadows {
-        lock(shadow).end();
-    }
-
     let released = ended(
         workers
             .iter()

@@ -79,7 +79,7 @@ use super::ranks::{
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
-use crate::executor::{Executor, Shadow, WorkerExecutor};
+use crate::executor::{Executor, WorkerExecutor};
 use crate::memory::client::{StorageClient, StorageLaunch};
 use crate::memory::room::RoomAsk;
 use crate::parallel::Rendezvous;
@@ -153,8 +153,6 @@ pub(crate) struct SchedulerThread {
     pub(crate) inbox: Sender<Message>,
     /// The scheduler's one channel out.
     pub(crate) outputs: Receiver<Output>,
-    /// The shadow pass a generation update opens over the scheduler's batches.
-    pub(crate) shadow: Arc<Mutex<Shadow>>,
     /// The thread the scheduler runs on until it stops.
     pub(crate) thread: JoinHandle<()>,
 }
@@ -186,14 +184,6 @@ impl Engine {
         self.schedulers
             .iter()
             .map(|scheduler| scheduler.inbox.clone())
-            .collect()
-    }
-
-    /// Each scheduler's shadow pass, in the order of the session's schedulers.
-    pub(crate) fn shadows(&self) -> Vec<Arc<Mutex<Shadow>>> {
-        self.schedulers
-            .iter()
-            .map(|scheduler| Arc::clone(&scheduler.shadow))
             .collect()
     }
 
@@ -231,11 +221,7 @@ impl Engine {
             (registry::Module, Option<registry::Module>),
             Option<Arc<nn::Checkpoint>>,
         ),
-        mut executor_of: impl FnMut(
-            usize,
-            &[GroupId],
-            Sender<Message>,
-        ) -> Result<(Box<dyn Executor>, Arc<Mutex<Shadow>>)>,
+        mut executor_of: impl FnMut(usize, &[GroupId], Sender<Message>) -> Result<Box<dyn Executor>>,
         session: Box<dyn FnOnce() -> Result<()> + Send>,
     ) -> Result<Self> {
         let config = &launch.engine_config;
@@ -298,7 +284,7 @@ impl Engine {
 
             let (inbox, mailbox) = crossbeam_channel::unbounded();
             let (output, outputs) = crossbeam_channel::unbounded();
-            let (executor, shadow) = executor_of(index, listed, inbox.clone())?;
+            let executor = executor_of(index, listed, inbox.clone())?;
 
             let mut scheduler = Scheduler::new(
                 scheduling.clone(),
@@ -335,7 +321,6 @@ impl Engine {
             schedulers.push(SchedulerThread {
                 inbox,
                 outputs,
-                shadow,
                 thread,
             });
         }
@@ -783,10 +768,8 @@ pub(crate) fn start(
         capacities,
         (schedule, Some(Arc::new(model_runner.checkpoint_read()?))),
         |_, groups, inbox| {
-            let shadow = Arc::new(Mutex::new(Shadow::over(groups.to_vec())));
-            let groups =
-                WorkerExecutor::new(Arc::clone(&route), groups, inbox, Arc::clone(&shadow))?;
-            Ok((Box::new(groups) as Box<dyn Executor>, shadow))
+            let groups = WorkerExecutor::new(Arc::clone(&route), groups, inbox)?;
+            Ok(Box::new(groups) as Box<dyn Executor>)
         },
         session,
     )?;

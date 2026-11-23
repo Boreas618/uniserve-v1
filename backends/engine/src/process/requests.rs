@@ -751,7 +751,6 @@ mod tests {
             schedulers: vec![SchedulerThread {
                 inbox,
                 outputs,
-                shadow: Arc::default(),
                 thread: std::thread::spawn(|| {}),
             }],
             graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), scheduling).scheduling,

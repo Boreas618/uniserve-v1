@@ -67,15 +67,6 @@ pub(crate) enum MainProcessRequest {
         /// The batch.
         batch: Box<Batch>,
     },
-    /// Submits a shadow batch: the paired forwards of the batch's generation
-    /// against the serving one, which a group's ranks run together as they run
-    /// its serving batches. Responds as [`Self::Submit`] is.
-    Shadow {
-        /// The shadow batch's number among the group's jobs, as for a batch.
-        sequence: u64,
-        /// The shadow batch.
-        batch: Box<Batch>,
-    },
     /// Maps a completion of the buffer pool, with the request it responds, into
     /// the device block tables of the process's ranks of `group`, under
     /// `slot`. Responds with an empty [`MainProcessResponse::Result`].
@@ -136,15 +127,6 @@ impl MainProcessRequest {
         Self::Submit {
             sequence,
             pass,
-            batch: Box::new(batch),
-        }
-    }
-
-    /// Constructs a shadow-batch request of the shadow batch numbered
-    /// `sequence`.
-    pub(crate) fn shadow(sequence: u64, batch: Batch) -> Self {
-        Self::Shadow {
-            sequence,
             batch: Box::new(batch),
         }
     }
@@ -280,10 +262,6 @@ pub enum DataOperation {
     /// pass compares, or the preparation's failure: no shadow batch of the generation reaches its
     /// ranks before.
     Prepared { generation: u64 },
-    /// Responds to the operators the process's ranks have no comparison for in the generation update
-    /// in flight, each with the reason: those their preparation added and those the shadow
-    /// batches that reached them could not compare. Asked once the shadow pass ended.
-    Uncompared,
     /// Responds what a generation update that replaces `operators` asks of every rank's device
     /// of the peer (`crate::process::binding::UpdateRoom`), its runners measured under
     /// `options`, the generation's graph options where they differ from the serving ones.
@@ -421,8 +399,6 @@ pub(crate) enum OperatedReply {
     WeightsUpdated(Vec<WeightsUpdated>),
     /// Per-rank served weight load order (`ServingOrder`).
     ServingOrder(Vec<(u8, bool, Vec<String>)>),
-    /// Operators left uncompared by a generation shadow pass (`Uncompared`).
-    Uncompared(Vec<String>),
     /// The functions a prepared generation changes on the peer's ranks (`Prepared`).
     Changed(Vec<String>),
     /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
@@ -444,7 +420,6 @@ impl OperatedReply {
             Self::LoweredLimits(_) => "lowered_limits",
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",
-            Self::Uncompared(_) => "uncompared",
             Self::Changed(_) => "changed",
             Self::Rank(_) => "rank",
         }
@@ -890,7 +865,6 @@ mod link_tests {
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
             DataOperation::Prepared { generation: 4 },
-            DataOperation::Uncompared,
             DataOperation::Rank(RankOperation::LoadAdapter {
                 slot: 1,
                 path: "/adapters/a".into(),
@@ -918,7 +892,6 @@ mod link_tests {
             MainProcessRequest::session(&open, &opened),
             MainProcessRequest::submit(12, false, group_batch()),
             MainProcessRequest::submit(13, true, group_batch()),
-            MainProcessRequest::shadow(14, group_batch()),
             MainProcessRequest::map(
                 GroupId(2),
                 3,
@@ -985,9 +958,6 @@ mod link_tests {
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Count(Some(4)),
-            },
-            MainProcessResponse::Operated {
-                reply: OperatedReply::Uncompared(vec!["softmax".to_owned()]),
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Rank(RankReports::None),

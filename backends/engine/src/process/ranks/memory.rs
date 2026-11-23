@@ -263,22 +263,12 @@ impl ModelRunner {
     pub(crate) fn pools(
         &self,
         device: DeviceId,
-        (config, layout, width): (&StepConfig, &CacheLayout, u32),
+        (_config, _layout, _width): (&StepConfig, &CacheLayout, u32),
         peaks: &[Peaks],
     ) -> Result<(u64, u64)> {
         let granularity = pool_granularity(device)?;
         let regions: Vec<u64> = peaks.iter().map(|peaks| peaks.graph).collect();
-        let mut shadows: Vec<u64> = peaks.iter().map(|peaks| peaks.shadow).collect();
-        if let Some(causal) = shadows.first_mut() {
-            *causal += crate::memory::pool::scratch_bytes(
-                layout,
-                config.scratch_pages,
-                width,
-                granularity,
-            );
-        }
-
-        Ok(division::pool_bytes(granularity, &regions, &shadows))
+        Ok(division::pool_bytes(granularity, &regions, &[]))
     }
 
     /// The device bytes the storages of `slots` request slots take on this rank, serving `model`
@@ -946,8 +936,6 @@ impl ModelRunner {
             .transpose()?;
         let state_frames = layout.state_frames();
         let state_units = layout.state_units();
-        let scratch_pages =
-            StepRunner::scratch_pages(&self.buckets, self.page_tokens(), state_units);
 
         Ok(StepConfig {
             functions: StepRunner::served_functions(&self.buckets, model),
@@ -956,7 +944,6 @@ impl ModelRunner {
             page_size: self.page_tokens(),
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: self.engine_config().max_logprobs,
-            scratch_pages,
             drafts,
             state_class,
             state_frames,

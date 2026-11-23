@@ -164,9 +164,7 @@ impl Node {
         let (output, outputs) = crossbeam_channel::unbounded();
         let served = Arc::new(crate::batch::Generations::new(1, 1));
 
-        let groups =
-            WorkerExecutor::new(Arc::clone(&route), &[GROUP], inbox.clone(), Arc::default())
-                .unwrap();
+        let groups = WorkerExecutor::new(Arc::clone(&route), &[GROUP], inbox.clone()).unwrap();
         let config = WorkerGroupConfig::data_parallel(
             &["localhost".to_owned()],
             proto::config::DeviceKind::Cpu,

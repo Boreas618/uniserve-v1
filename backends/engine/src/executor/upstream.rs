@@ -38,7 +38,6 @@ enum ReplyKind {
     LoweredLimits,
     WeightsUpdated,
     ServingOrder,
-    Uncompared,
     Changed,
     Rank,
 }
@@ -67,7 +66,6 @@ impl ReplyKind {
             DataOperation::AwaitModules { .. } => Self::Bool,
             DataOperation::CommitExperts { .. } => Self::WeightsUpdated,
             DataOperation::ServingOrder => Self::ServingOrder,
-            DataOperation::Uncompared => Self::Uncompared,
             DataOperation::Rank(_) => Self::Rank,
         }
     }
@@ -108,9 +106,6 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::ServingOrder => service::msgpack::decode(bytes)
                 .map(OperatedReply::ServingOrder)
-                .map_err(decode_err),
-            Self::Uncompared => service::msgpack::decode(bytes)
-                .map(OperatedReply::Uncompared)
                 .map_err(decode_err),
             Self::Changed => service::msgpack::decode(bytes)
                 .map(OperatedReply::Changed)
@@ -368,10 +363,7 @@ fn upstream_link(
                     sequence,
                     pass,
                     batch,
-                } => (Some(batch.group), route.run(sequence, *batch, pass, false)),
-                MainProcessRequest::Shadow { sequence, batch } => {
-                    (Some(batch.group), route.run(sequence, *batch, false, true))
-                }
+                } => (Some(batch.group), route.run(sequence, *batch, pass)),
                 MainProcessRequest::Map {
                     group,
                     slot,

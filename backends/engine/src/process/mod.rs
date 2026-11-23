@@ -48,8 +48,11 @@ mod reports;
 mod requests;
 mod room;
 mod router;
+mod shadow;
 mod shapes;
 pub(crate) mod start;
+
+pub(crate) use self::shadow::run_shadow_worker;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -399,7 +402,8 @@ pub fn run(launch: EngineArgs) -> Result<()> {
         }
     };
 
-    let main = MainProcess::new(requests, window, agreed, process, launch)?;
+    let mut main = MainProcess::new(requests, window, agreed, process, launch)?;
+    main.storage = Some(storage.clone());
     let _term_signal = install_term_signal(main.inbox.0.clone());
     let lost = main.link_closed();
     let room = main.room();
@@ -720,6 +724,11 @@ pub(crate) struct MainProcess {
     /// Lazily loaded checkpoint tokenizer, chat template renderer, image processor, and output
     /// parser for `HandleBytes` / `FormatEvents` chat requests.
     chat: Option<Arc<chat::ChatEngine>>,
+    /// Storage Server launch details retained for spawning the warm resident shadow sandbox once
+    /// the serving engine opens admission.
+    storage: Option<crate::memory::client::StorageLaunch>,
+    /// Warm resident shadow sandbox isolating pre-load candidate kernel/model verification.
+    shadow_sandbox: Option<Arc<shadow::ShadowSandbox>>,
     /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
     ending: Option<Result<()>>,
 }
@@ -836,6 +845,8 @@ impl MainProcess {
             controller: Arc::new(std::sync::Mutex::new(None)),
             router: Arc::new(std::sync::Mutex::new(router::Router::default())),
             chat: None,
+            storage: None,
+            shadow_sandbox: None,
             ending: None,
         })
     }
@@ -924,10 +935,8 @@ impl MainProcess {
                             frame
                         }
                         Err(err) => {
-                            if matches!(
-                                err,
-                                registry::Error::Fault(_) | registry::Error::Ended(_)
-                            ) {
+                            if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_))
+                            {
                                 pooled.discard();
                             }
                             return Err(anyhow::anyhow!("{err}"));
@@ -1164,8 +1173,7 @@ impl MainProcess {
     fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
         let handlers = Arc::clone(&self.handlers);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
-        let fallback_modules =
-            crate::package::processor::Modules::of(&builtins, package.as_ref());
+        let fallback_modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
         let chat = self.chat_engine();
 
         self.work_pooled(Box::new(move || {
@@ -1629,6 +1637,7 @@ impl MainProcess {
     /// its orderly close after a failure, handing the engine to the caller as it is, since a
     /// device or a collective may hold every rank ([`Failed`]).
     fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
+        drop(self.shadow_sandbox.take());
         if let Err(error) = ending {
             return Err(Failed {
                 error,
@@ -1754,6 +1763,24 @@ impl MainProcess {
         self.report(lifecycle::serving(self.launch.engine, self.generation));
         self.release();
         self.grow_kept();
+
+        // Spawn the warm resident shadow sandbox asynchronously once serving starts (0 ms delay on
+        // startup readiness) so every future kernel/model hot-update is verified in isolation
+        // before touching the live engine.
+        if self.shadow_sandbox.is_none()
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.upstream.is_none())
+            && shadow::ShadowSandbox::supported(&self.launch)
+            && let Some(storage) = self.storage.clone()
+        {
+            self.shadow_sandbox = Some(shadow::ShadowSandbox::spawn_async(
+                self.launch.clone(),
+                storage,
+                self.options.clone(),
+            ));
+        }
     }
 
     /// One command of the process interface.
@@ -1848,10 +1875,11 @@ impl MainProcess {
         let serving_options = self.options.clone();
         let engine_config = self.launch.engine_config.clone();
 
-        let shadows = engine.shadows();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
+        let shadow_sandbox = self.shadow_sandbox.clone();
+        let controller_slot = Arc::clone(&self.controller);
         let control = self.completed.0.clone();
         // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
         // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
@@ -1937,33 +1965,84 @@ impl MainProcess {
                 };
             }
 
-            let prepared = generation::kernels(
-                &workers,
-                (generation, options.as_ref()),
-                &binding,
-                peer_modules.as_ref(),
-                &boundary,
-                &room,
-            )
-            .and_then(|(changed, sources)| {
-                let schedule = generation::schedule(&builtins, package.as_ref())?;
-                // Judge paired-forward relative differences through the `trial` controller
-                // registered in the serving generation's modules (the kept side judges the
-                // candidate).
-                let judge_builtins = serving_options.builtins.clone();
-                let judge_package = serving_options.package.clone();
-                let judge_config = engine_config.clone();
-                let judge = |diffs: &[f64]| -> Result<()> {
-                    let built = crate::package::module(&judge_builtins)
-                        .map_err(|error| anyhow::anyhow!("building builtins for controller: {error}"))?;
-                    let pkg = judge_package
-                        .as_ref()
-                        .map(crate::package::module)
-                        .transpose()
-                        .map_err(|error| anyhow::anyhow!("building package for controller: {error}"))?;
-                    let mut host = controllers::ControllerHost::open(&built, pkg.as_ref())
-                        .map_err(anyhow::Error::msg)?;
-                    let target_opts = controllers::engine_options(&judge_config, None);
+            // 1. Verify candidate kernels/model in the isolated warm resident shadow sandbox
+            //    BEFORE touching any live-engine CUDA context, KV cache, or CUDA graphs.
+            let shadow_check: Result<()> = (|| {
+                let (Some(opts), Some(sandbox)) = (options.as_ref(), shadow_sandbox.as_ref())
+                else {
+                    return Ok(());
+                };
+                let target_opts = controllers::engine_options(&engine_config, None);
+                let compare_tolerance = target_opts
+                    .extra
+                    .get("worker_config.compare_tolerance")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(1.6e-2);
+                let outcome = sandbox.verify(
+                    generation,
+                    opts.stated.clone(),
+                    opts.serving.clone(),
+                    compare_tolerance,
+                    bound,
+                )?;
+                tracing::info!(
+                    generation,
+                    max_relative_diff = outcome.max_relative_diff,
+                    forward_ms = outcome.forward_ms,
+                    chosen = ?outcome.chosen,
+                    baseline_chosen = ?outcome.baseline_chosen,
+                    diagnostic = ?outcome.diagnostic,
+                    "resident shadow sandbox verified candidate"
+                );
+                // Emit a paired `Model::forward` probe span so the `agreement` probe records
+                // candidate vs baseline token agreement without touching the live serving stream.
+                if crate::probes::attached("Model::forward") {
+                    let now = crate::probes::now();
+                    let start = now.saturating_sub(outcome.forward_ms.saturating_mul(1_000_000));
+                    let mut reference = registry::Closed::new(
+                        uniserve::probe::Function::new("Model::forward", false),
+                        0,
+                        start,
+                        now,
+                    );
+                    reference.tokens = outcome.baseline_chosen.clone();
+                    reference.candidates = outcome.baseline_candidates.clone();
+
+                    let mut candidate = registry::Closed::new(
+                        uniserve::probe::Function::new("Model::forward", false),
+                        0,
+                        start,
+                        now,
+                    );
+                    candidate.tokens = outcome.chosen.clone();
+                    candidate.candidates = outcome.candidates.clone();
+                    candidate.reference = Some(Box::new(reference));
+                    crate::probes::close(candidate);
+                }
+                // Judge `comparison.max_relative_diff` using the cached `ControllerHost` of the
+                // serving generation (the kept side judges the candidate).
+                let judge_res: Result<()> = (|| {
+                    let mut guard = service::lock(&controller_slot);
+                    if guard.is_none() {
+                        let built =
+                            crate::package::module(&serving_options.builtins).map_err(|error| {
+                                anyhow::anyhow!("building builtins for controller: {error}")
+                            })?;
+                        let pkg = serving_options
+                            .package
+                            .as_ref()
+                            .map(crate::package::module)
+                            .transpose()
+                            .map_err(|error| {
+                                anyhow::anyhow!("building package for controller: {error}")
+                            })?;
+                        let host = controllers::ControllerHost::open(&built, pkg.as_ref())
+                            .map_err(anyhow::Error::msg)?;
+                        *guard = Some(host);
+                    }
+                    let host = guard
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))?;
                     let mut kept_opts = target_opts.clone();
                     kept_opts
                         .extra
@@ -1971,7 +2050,7 @@ impl MainProcess {
                     let mut series = BTreeMap::new();
                     series.insert(
                         "comparison.max_relative_diff".to_owned(),
-                        controllers::SeriesReadings::from_samples(diffs),
+                        controllers::SeriesReadings::from_samples(&[outcome.max_relative_diff]),
                     );
                     let ctx = controllers::ControllerContext {
                         trial: Some(uniserve::controller::Trial {
@@ -1982,37 +2061,57 @@ impl MainProcess {
                         now_ns: 1_000_000_000,
                         series,
                     };
-                    if let Some((name, proposed)) = host
-                        .tune(&target_opts, ctx)
-                        .map_err(anyhow::Error::msg)?
+                    if let Some((name, proposed)) =
+                        host.tune(&target_opts, ctx).map_err(anyhow::Error::msg)?
                         && proposed == kept_opts
                     {
-                        let max_diff = diffs
-                            .iter()
-                            .copied()
-                            .fold(f64::NEG_INFINITY, f64::max);
+                        let detail = outcome
+                            .diagnostic
+                            .as_deref()
+                            .map(|d| format!(" ({d})"))
+                            .unwrap_or_default();
                         anyhow::bail!(
-                            "controller `{name}` abandoned preparation: comparison.max_relative_diff={max_diff}"
+                            "controller `{name}` abandoned preparation: \
+                             comparison.max_relative_diff={}{detail}",
+                            outcome.max_relative_diff
                         );
                     }
                     Ok(())
-                };
-                let uncompared = generation::compare(
-                    &shadows,
-                    &workers,
-                    &binding,
+                })();
+                if judge_res.is_err() {
+                    sandbox.discard(generation);
+                }
+                judge_res
+            })();
+            if let Err(error) = shadow_check {
+                if let Some(peer_modules) = peer_modules.as_ref() {
+                    peer_modules.finish_early(generation, Err(format!("{error:#}")));
+                }
+                return Completed::Prepared {
                     generation,
-                    &changed,
-                    bound,
-                    Some(&judge),
-                )?;
+                    result: Box::new(Err(error)),
+                };
+            }
+
+            // 2. Shadow passed: load verified `.cubin`s (already in shared disk cache) and prepare
+            //    live engine graphs & schedule.
+            let prepared = generation::kernels(
+                &workers,
+                (generation, options.as_ref()),
+                &binding,
+                peer_modules.as_ref(),
+                &boundary,
+                &room,
+            )
+            .and_then(|(changed, sources)| {
+                let schedule = generation::schedule(&builtins, package.as_ref())?;
                 let prepared = Prepared {
                     schedule,
                     shaped,
                     changed,
                     sources,
                 };
-                Ok((prepared, uncompared))
+                Ok((prepared, Vec::new()))
             });
             Completed::Prepared {
                 generation,
@@ -2231,13 +2330,12 @@ impl MainProcess {
                 let host = guard
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))?;
-                let decision = host
-                    .tune(&options, ctx)
-                    .map_err(anyhow::Error::msg)?;
+                let decision = host.tune(&options, ctx).map_err(anyhow::Error::msg)?;
                 let (controller, proposed) = match decision {
                     Some((name, next)) => {
-                        let bytes = uniserve::abi::encode(&next)
-                            .map_err(|error| anyhow::anyhow!("encoding controller options: {error}"))?;
+                        let bytes = uniserve::abi::encode(&next).map_err(|error| {
+                            anyhow::anyhow!("encoding controller options: {error}")
+                        })?;
                         (name, Some(bytes))
                     }
                     None => (String::new(), None),
@@ -2295,6 +2393,9 @@ impl MainProcess {
     /// Discards `generation`, prepared or being prepared, on the operations thread.
     fn discard(&mut self, generation: u64) {
         self.prepared = None;
+        if let Some(sandbox) = self.shadow_sandbox.as_ref() {
+            sandbox.discard(generation);
+        }
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
@@ -2302,11 +2403,10 @@ impl MainProcess {
             peer_modules.cancel(generation);
         }
         let schedulers = engine.inboxes();
-        let shadows = engine.shadows();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
         self.serial(Box::new(move || {
-            if let Err(error) = generation::discard(&shadows, &workers, &binding, generation) {
+            if let Err(error) = generation::discard(&workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
             }
             if let Err(error) = generation::reclaim_at_boundary(&schedulers, &workers, &binding) {
@@ -2399,12 +2499,6 @@ impl MainProcess {
         self.switching = switching;
         self.kept = Some(self.generation);
         self.generation = generation;
-        // The trial's batches are paired from here on, while a probe judges them.
-        if let Some(engine) = self.engine.as_ref() {
-            for shadow in engine.shadows() {
-                service::lock(&shadow).trial(generation);
-            }
-        }
         // The engine holds its requests to the generation's graphs from its switch on, and
         // states them to its daemons.
         if let (Some(shaped), Some(engine)) = (shaped, self.engine.as_mut()) {
@@ -2517,13 +2611,18 @@ impl MainProcess {
                 lifecycle::fault(proto::process::FaultKind::Commit, reason, None),
             );
         }
+        let options_changed = self.kept_options.take().is_some();
         self.kept = None;
-        self.kept_options = None;
         // Every generation made from now on keys its packages' kernels by the committed sources.
         if let Some(sources) = self.trial_sources.take() {
             ops::set_sources(sources);
         }
-        self.end_trial();
+        if options_changed {
+            *service::lock(&self.controller) = None;
+        }
+        if let Some(sandbox) = self.shadow_sandbox.as_ref() {
+            sandbox.commit(generation, self.options.clone());
+        }
         self.grow_after_update();
         self.report(lifecycle::committed());
     }
@@ -2584,16 +2683,6 @@ impl MainProcess {
         }));
     }
 
-    /// Ends the pairing of the trial's batches ([`crate::executor::Shadow::trial`]): the trial
-    /// ended in a commit or a rollback.
-    fn end_trial(&self) {
-        if let Some(engine) = self.engine.as_ref() {
-            for shadow in engine.shadows() {
-                service::lock(&shadow).end_trial();
-            }
-        }
-    }
-
     /// Grows the KV cache back into the segments it gave a generation update's graphs, once the
     /// update committed or rolled back and one generation's graphs remain.
     fn grow_after_update(&mut self) {
@@ -2628,11 +2717,14 @@ impl MainProcess {
             );
         }
         // A switch that never took effect kept nothing, and nothing returns.
+        let discarded = self.generation;
         if self.kept.take().is_some() {
             self.generation = kept;
         }
         self.trial_sources = None;
-        self.end_trial();
+        if let Some(sandbox) = self.shadow_sandbox.as_ref() {
+            sandbox.discard(discarded);
+        }
         if let (Some(kept), Some(engine)) = (self.kept_options.take(), self.engine.as_mut()) {
             self.options = kept.options;
             engine.set_bounds(kept.bounds);

@@ -250,6 +250,10 @@ pub struct WeightStore {
     /// concurrent KV-cache regrow consumes free quota mid-load so the first refusal asks for the
     /// remaining load in one round rather than once per tensor.
     planned_remaining: AtomicU64,
+    /// When `Some`, this store operates in strict read-only shadow mode: it maps only existing
+    /// Storage Server keys present in this set (`Protection::ReadOnly`), never mutates Storage
+    /// Server retentions or quotas, and allocates any missing/writable weights locally on device.
+    readonly_allowed: Option<BTreeSet<Key>>,
     state: Mutex<State>,
 }
 
@@ -277,6 +281,35 @@ impl WeightStore {
             stream: Stream::new(device)?,
             room: None,
             planned_remaining: AtomicU64::new(0),
+            readonly_allowed: None,
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    /// A read-only store for the isolated resident shadow sandbox: snapshots the keys already
+    /// retained in Storage Server on `device`, maps them zero-copy `Protection::ReadOnly` without
+    /// mutating retentions or quotas, and places any unretained or writable weights in local
+    /// process-owned device memory.
+    pub(crate) fn new_readonly(client: Arc<StorageClient>, device: DeviceId) -> Result<Self> {
+        let gpu = client.gpu(device)?;
+        let granularity = HandleType::Descriptor.granularity(device)?;
+        if granularity == 0 {
+            return Err(Error::Invariant(format!(
+                "{device} states a zero allocation granularity"
+            )));
+        }
+        let listing = client.call("listing retained weights for shadow sandbox", |c| c.list())?;
+        let allowed: BTreeSet<Key> = listing.tensors.iter().map(|t| t.key).collect();
+
+        Ok(Self {
+            client,
+            device,
+            gpu,
+            granularity,
+            stream: Stream::new(device)?,
+            room: None,
+            planned_remaining: AtomicU64::new(0),
+            readonly_allowed: Some(allowed),
             state: Mutex::new(State::default()),
         })
     }
@@ -800,6 +833,9 @@ impl WeightStore {
                 .retain(|tensor| !released.contains(&tensor.key));
         }
 
+        if self.readonly_allowed.is_some() {
+            return Ok(());
+        }
         self.client
             .end_retention(&released, "releasing an abandoned weight load")
     }
@@ -854,13 +890,20 @@ impl WeightStore {
     /// Maps the weight the Storage Server retains under `key` read-only on the store's device;
     /// `None` when it holds nothing under the key.
     fn fetch(&self, key: Key) -> Result<Option<Mapping>> {
+        if let Some(allowed) = &self.readonly_allowed
+            && !allowed.contains(&key)
+        {
+            return Ok(None);
+        }
         let (got, descriptors) = self.client.call("taking a retained weight", |client| {
             client.get(vec![key], Mode::Read, Vec::new())
         })?;
         let Some(tensor) = got.tensors.iter().find(|tensor| tensor.key == key) else {
             return Ok(None);
         };
-        self.client.record_retained([key]);
+        if self.readonly_allowed.is_none() {
+            self.client.record_retained([key]);
+        }
         let (record, descriptor) = got
             .storages
             .iter()
@@ -965,6 +1008,24 @@ impl WeightStore {
         // holds: the bytes are the same weight.
         if let Some(mapping) = state.mapped.get(&storage_key) {
             return self.tensor(mapping, key, shape);
+        }
+
+        // In read-only shadow mode, never publish to Storage Server: keep unretained weights
+        // strictly in process-local device memory so Storage Server quotas stay untouched.
+        if self.readonly_allowed.is_some() {
+            drop(state);
+            let storage = Storage::retainable(self.device, length)?;
+            write(storage.address(), &self.stream)?;
+            self.stream.synchronize()?;
+            let mapping = Mapping {
+                storage,
+                offset: 0,
+                length: length as u64,
+            };
+            let mut state = lock(&self.state);
+            let tensor = self.tensor(&mapping, key, shape)?;
+            state.mapped.insert(storage_key, mapping);
+            return Ok(tensor);
         }
 
         let mapping = if self.packs(length as u64) {

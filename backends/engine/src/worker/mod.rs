@@ -456,14 +456,6 @@ pub(crate) enum Job {
         sequence: u64,
         wait: Option<PassGate>,
     },
-    /// Run the paired forward of one shadow batch: the generation `batch.kernels` names, which
-    /// is being prepared, computes the batch with every call of a changed function computed by
-    /// both sides on the same inputs.
-    Shadow {
-        batch: Arc<Batch>,
-        /// The shadow batch's number, as a batch's.
-        sequence: u64,
-    },
     /// Map `completion`, the buffer pool's response to `request` numbered `id`, into the rank's
     /// device block tables under `slot` ([`BlockTables::map`]).
     Map {
@@ -512,12 +504,10 @@ pub(crate) enum Job {
 }
 
 impl Job {
-    /// The batch the job executes, ends or shadows.
+    /// The batch the job executes or ends.
     fn batch(&self) -> Option<&Batch> {
         match self {
-            Self::Execute { batch, .. }
-            | Self::Resume { batch, .. }
-            | Self::Shadow { batch, .. } => Some(batch),
+            Self::Execute { batch, .. } | Self::Resume { batch, .. } => Some(batch),
             _ => None,
         }
     }
@@ -527,7 +517,6 @@ impl Job {
     fn runs_forwards(&self) -> bool {
         match self {
             Self::Execute { batch, .. } => forwards(batch),
-            Self::Shadow { .. } => true,
             _ => false,
         }
     }
@@ -547,7 +536,6 @@ impl Job {
             Self::Execute { .. } => c"uniserve.worker.execute",
             Self::Resume { .. } => c"uniserve.worker.resume",
             Self::Pass { .. } => c"uniserve.worker.pass",
-            Self::Shadow { .. } => c"uniserve.worker.shadow",
             Self::Map { .. } => c"uniserve.worker.map",
             Self::Stamp(_) => c"uniserve.worker.stamp",
             Self::Capture => c"uniserve.worker.capture",
@@ -561,10 +549,6 @@ impl Job {
         }
     }
 }
-
-/// The function whose two sides an update's paired forward computes whole when a probe attaches
-/// to it.
-pub(super) const MODEL_FORWARD: &str = "Model::forward";
 
 /// What the job is, as a stall report and a failure name the work in flight.
 impl std::fmt::Display for Job {
@@ -583,11 +567,6 @@ impl std::fmt::Display for Job {
             Self::Pass { sequence, .. } => write!(
                 formatter,
                 "passing job {sequence}, which another rank runs alone"
-            ),
-            Self::Shadow { batch, .. } => write!(
-                formatter,
-                "shadowing generation {} on batch {} of function {:?} ({})",
-                batch.kernels, batch.id.0, batch.function, batch.shape
             ),
             Self::Map { id, .. } => write!(
                 formatter,
@@ -703,13 +682,6 @@ pub struct Worker {
     readiness: Arc<Readiness>,
     queue: Arc<Queue>,
     counters: Arc<Counters>,
-    /// What the generation update in flight has no comparison for; see [`Worker::uncompared`].
-    uncompared: Arc<Mutex<Vec<String>>>,
-    /// Largest relative output differences recorded by paired forwards of the current preparation.
-    comparison_diffs: Arc<Mutex<Vec<f64>>>,
-    /// What the update in flight's paired forwards computed by both sides; see
-    /// [`Worker::paired`].
-    paired: Arc<AtomicU64>,
     /// The device's fault, which the worker thread settles; see [`Worker::on_fault`].
     fault: Arc<Fault>,
     thread: Option<JoinHandle<()>>,
@@ -787,9 +759,6 @@ impl Worker {
         let readiness = Arc::new(Readiness::default());
         let first = kernels.number();
         let counters = Arc::new(Counters::default());
-        let uncompared = Arc::new(Mutex::new(Vec::new()));
-        let comparison_diffs = Arc::new(Mutex::new(Vec::new()));
-        let paired = Arc::new(AtomicU64::new(0));
         let fault = Arc::new(Fault::default());
 
         let state = Thread::new(
@@ -801,9 +770,6 @@ impl Worker {
             capturer,
             Arc::clone(&readiness),
             Arc::clone(&counters),
-            Arc::clone(&uncompared),
-            Arc::clone(&comparison_diffs),
-            Arc::clone(&paired),
             Arc::clone(&fault),
             tables,
             sequences,
@@ -826,9 +792,6 @@ impl Worker {
             readiness,
             queue,
             counters,
-            uncompared,
-            comparison_diffs,
-            paired,
             fault,
             thread: Some(thread),
         })
@@ -923,19 +886,6 @@ impl Worker {
             batch: Arc::new(batch),
             sequence: None,
             guard: None,
-        })
-    }
-
-    /// Submits the paired forwards of the shadow batch `batch`, the group's job number `sequence`
-    /// ([`Job::Shadow`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Queue::submit`].
-    pub(crate) fn shadow(&self, sequence: u64, batch: impl Into<Arc<Batch>>) -> Result<Submission> {
-        self.queue.submit(Job::Shadow {
-            batch: batch.into(),
-            sequence,
         })
     }
 
@@ -1135,14 +1085,7 @@ impl Worker {
                     .saturating_add(peak.max(region))
                     .saturating_add(own)
                     .saturating_add(measure.storage);
-                let mut keys = graphs.keys();
-                if let Some(packages) = packages {
-                    keys.extend(ops::comparison::profile_difference(
-                        graphs.kernels(),
-                        packages,
-                        &graphs.written_layouts(),
-                    ));
-                }
+                let keys = graphs.keys();
                 Ok(Some(Measured {
                     keys,
                     peak,
@@ -1367,27 +1310,6 @@ impl Worker {
     }
 
     /// What the generation update in flight has no comparison for, each with the reason: the
-    /// kernels the generation adds, which nothing serving computes, and the pairs its paired
-    /// forwards could not compare. Empty states that every kernel the update replaced and a
-    /// shadow batch reached was compared. It is cleared when the next preparation begins.
-    pub(crate) fn uncompared(&self) -> Vec<String> {
-        lock(&self.uncompared).clone()
-    }
-
-    /// The paired forwards the generation update in flight computed since its preparation
-    /// began: the shadow batches whose changed functions were compared, and those a probe of
-    /// `Model::forward` judged. A shadow batch the runner cannot pair counts none; it starts at
-    /// zero with each preparation.
-    pub(crate) fn paired(&self) -> u64 {
-        self.paired.load(Ordering::Relaxed)
-    }
-
-    /// Largest relative output differences observed by paired forwards of the generation update
-    /// in flight, cleared when the next preparation begins.
-    pub(crate) fn comparison_diffs(&self) -> Vec<f64> {
-        lock(&self.comparison_diffs).clone()
-    }
-
     /// Closes the queue and joins the thread: the job in flight ends, and the jobs still queued
     /// end as cancelled.
     ///
@@ -1494,13 +1416,6 @@ fn profiled(
         if moved || kept != Some(&launches) {
             changed.push((bucket.clone(), kept.cloned()));
         }
-    }
-    if let Some(packages) = packages {
-        keys.extend(ops::comparison::profile_difference(
-            Arc::clone(kernels),
-            packages,
-            &graphs.written_layouts(),
-        ));
     }
 
     tracing::debug!(

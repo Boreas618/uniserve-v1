@@ -290,19 +290,22 @@ impl Replicas {
                 )
             })
             .collect();
-        for replica in &initial {
-            if replica.client().is_some() {
-                replica.monitor();
-            }
-        }
-        Arc::new(Self {
-            serving: watch::Sender::new(initial),
+        let replicas = Arc::new(Self {
+            serving: watch::Sender::new(initial.clone()),
             replacing: tokio::sync::Mutex::new(()),
             adapters,
             updates,
             epochs,
             held: AtomicUsize::new(0),
-        })
+        });
+        let weak = Arc::downgrade(&replicas);
+        for replica in &initial {
+            let _ = replica.siblings.set(std::sync::Weak::clone(&weak));
+            if replica.client().is_some() {
+                replica.monitor();
+            }
+        }
+        replicas
     }
 
     /// Subscribes to changes in the serving replica list.
@@ -334,14 +337,14 @@ impl Replicas {
 
     /// Creates a new replica wired into this registry's shared epoch table, updater and adapters.
     pub(super) fn create_replica_optional(
-        &self,
+        self: &Arc<Self>,
         options: &Config,
         client: Option<Arc<EngineClient>>,
         observer: Arc<Observer>,
         recorder: Recorder,
         ordinal: usize,
     ) -> Arc<Replica> {
-        Replica::new_optional(
+        let replica = Replica::new_optional(
             options,
             client,
             observer,
@@ -350,11 +353,13 @@ impl Replicas {
             Arc::clone(&self.epochs),
             std::sync::Weak::clone(&self.updates),
             Arc::clone(&self.adapters),
-        )
+        );
+        let _ = replica.siblings.set(Arc::downgrade(self));
+        replica
     }
 
     pub(super) fn create_replica(
-        &self,
+        self: &Arc<Self>,
         options: &Config,
         client: Arc<EngineClient>,
         observer: Arc<Observer>,
@@ -585,6 +590,9 @@ impl Replicas {
 pub(crate) struct Replica {
     epochs: Arc<Epochs>,
     updates: std::sync::Weak<crate::updates::Updater>,
+    /// Weak reference back to the deployment's replica registry so crash recovery can distinguish
+    /// epochs still served by live sibling replicas (e.g., DP>1) before releasing dead KV caches.
+    siblings: std::sync::OnceLock<std::sync::Weak<Replicas>>,
     pub(super) ordinal: usize,
     migrator: Migrator,
     /// The hold every request passes.
@@ -641,6 +649,7 @@ impl Replica {
         let replica = Arc::new(Self {
             epochs,
             updates,
+            siblings: std::sync::OnceLock::new(),
             ordinal,
             migrator: Migrator::new(Arc::clone(&hold), options.migration_config.max_migrations),
             hold: Arc::clone(&hold),
@@ -888,6 +897,125 @@ impl Replica {
             .expect("a constructed replica has its engine");
         tokio::spawn(Arc::clone(self).watch_engine(Arc::downgrade(&client)));
         self.start_standby();
+    }
+
+    /// Stops the lost engine's process group cleanly, frees dead KV/state caches while retaining
+    /// shared weights zero-copy in GPU VRAM via `NodeOp::KeepWeights`, and relaunches the last
+    /// committed serving epoch without reloading weights from disk.
+    async fn recover_after_loss(
+        self: &Arc<Self>,
+        lost_launches: &[u64],
+    ) -> anyhow::Result<Arc<EngineClient>> {
+        self.hold.set_target(HoldTarget::Holding);
+
+        // Terminate and reap the dead launch before touching storage quotas so GPU contexts exit
+        // cleanly and `Updater` receives `Event::Exit` to settle any in-flight generation update.
+        if !lost_launches.is_empty()
+            && let Some(updates) = self.updates.upgrade()
+        {
+            let launches = lost_launches.to_vec();
+            let _ = tokio::task::spawn_blocking(move || {
+                for launch in launches {
+                    updates.stop_launch(crate::engine::control::ENGINE_GROUP, launch);
+                }
+            })
+            .await;
+        }
+
+        self.release_dead_kv_keeping_weights().await;
+        self.recover().await
+    }
+
+    /// Drops private KV/state caches for epochs no live sibling replica serves anymore while
+    /// retaining their immutable shared weights in Storage Server GPU memory (`NodeOp::KeepWeights`).
+    async fn release_dead_kv_keeping_weights(self: &Arc<Self>) {
+        let Some(control) = self.control.get().cloned() else {
+            return;
+        };
+        let Some(served) = service::lock(&self.served).clone() else {
+            return;
+        };
+        let Ok(hosts) = crate::engine::control::world_hosts(&served.engine_config)
+            .map(|placed| placed.into_iter().map(|p| p.host).collect::<Vec<_>>())
+        else {
+            return;
+        };
+        if hosts.is_empty() {
+            return;
+        }
+
+        let mut live_epochs = std::collections::BTreeSet::new();
+        if let Some(siblings) = self.siblings.get().and_then(std::sync::Weak::upgrade) {
+            for sibling in siblings.list() {
+                if Arc::ptr_eq(&sibling, self) {
+                    continue;
+                }
+                if sibling.is_serving()
+                    && let Some(other) = sibling.served()
+                {
+                    live_epochs.insert(other.epoch);
+                }
+            }
+        }
+
+        let mut dead_epochs = std::collections::BTreeSet::new();
+        dead_epochs.insert(served.epoch);
+        for &epoch in self.epochs.records().keys() {
+            if !live_epochs.contains(&epoch) {
+                dead_epochs.insert(epoch);
+            }
+        }
+        {
+            let querying = Arc::clone(&control);
+            if let Ok(Ok(crate::engine::control::NodeReply::StorageReports(reports))) =
+                tokio::task::spawn_blocking(move || querying.node_op(NodeOp::StorageReports)).await
+            {
+                for report in reports {
+                    for quota in report.quotas {
+                        for reservation in quota.reservations {
+                            for epoch in reservation.epochs {
+                                if !live_epochs.contains(&epoch) {
+                                    dead_epochs.insert(epoch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for epoch in &live_epochs {
+            dead_epochs.remove(epoch);
+        }
+        if dead_epochs.is_empty() {
+            return;
+        }
+
+        let dead: Vec<u64> = dead_epochs.into_iter().collect();
+        let keeping = Arc::clone(&control);
+        let dead_log = dead.clone();
+        let keep_result = tokio::task::spawn_blocking(move || {
+            keeping
+                .node_op(NodeOp::KeepWeights {
+                    epochs: &dead,
+                    hosts: &hosts,
+                })
+                .map(drop)
+        })
+        .await;
+        match keep_result {
+            Ok(Ok(())) => info!(
+                epochs = ?dead_log,
+                "retained shared weights and released dead KV caches before replica recovery"
+            ),
+            Ok(Err(error)) => warn!(
+                epochs = ?dead_log,
+                "retaining shared weights before replica recovery failed: {error:#}"
+            ),
+            Err(error) => warn!(
+                epochs = ?dead_log,
+                "retaining shared weights task failed before replica recovery: {error}"
+            ),
+        }
     }
 
     /// Restarts the committed epoch while the caller owns its replacement
@@ -1633,6 +1761,11 @@ impl Replica {
             {
                 return;
             }
+            let lost_launches: Vec<u64> = lost_client
+                .processes()
+                .into_iter()
+                .map(|process| process.engine)
+                .collect();
             drop(lost_client);
             if self.following.load(Ordering::SeqCst) {
                 tracing::info!(%reason, "the engine ended under an epoch update, which owns it");
@@ -1646,7 +1779,7 @@ impl Replica {
                 continue;
             }
             tracing::error!(%reason, "the engine was lost; starting another");
-            match self.recover().await {
+            match self.recover_after_loss(&lost_launches).await {
                 Ok(relaunched) => {
                     client = Arc::downgrade(&relaunched);
                 }
