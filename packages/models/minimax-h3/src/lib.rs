@@ -706,16 +706,87 @@ fn next_call(steps: u32, request: &Request) -> Option<Forward> {
         )
 }
 
+/// The block that encodes prompts: the text encoder, split along its heads.
+const TEXT_ENCODER: &str = "text_encoder";
+/// The block that decodes a video's clips, each rank its own units of the timeline.
+const VIDEO_DECODER: &str = "video_decoder";
+/// The block that decodes the audio track.
+const AUDIO_DECODER: &str = "audio_decoder";
+
+/// The checkpoint components of the video and audio VAEs.
+const VAE: &str = "vae";
+const AUDIO_VAE: &str = "audio_vae";
+
+/// The functions each block computes, in the order [`MinimaxH3::blocks`] declares the blocks.
+const DENOISER_FUNCTIONS: [&str; 8] = [
+    "initialize",
+    "noise",
+    "start",
+    "condition",
+    "condition_noise",
+    "condition_media",
+    "condition_audio",
+    "denoise",
+];
+const VIDEO_DECODER_FUNCTIONS: [&str; 3] = ["gather_video", "decode_video", "splice"];
+
 impl Model for MinimaxH3 {
     type Contexts = H3State;
 
-    /// The pipeline as `mesh` places this rank's network (its sequence, gather, tensor and layer
-    /// splits) and the text encoder's block places its text encoder (a tensor split); the VAEs
-    /// are whole on every rank.
+    /// The pipeline's four blocks: the text encoder (a tensor split of its heads), the denoiser,
+    /// named after the network the checkpoint denoises with (`transformer`, or a reference
+    /// release's `transformer_ref`), with its prompt refiner, its modulation and the condition
+    /// encoders its projections read (Ulysses and all-gather sequence splits, a tensor split and
+    /// a layer split of the network), and the two decoders, whose ranks each hold them whole and
+    /// decode units of their own.
+    fn blocks(checkpoint: &Checkpoint) -> Result<Vec<Block>> {
+        let config = DenoiserConfig::read(checkpoint)?;
+        let names = |functions: &[&str]| functions.iter().map(|name| (*name).to_owned()).collect();
+        let components = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+
+        Ok(vec![
+            Block {
+                name: TEXT_ENCODER.to_owned(),
+                components: components(&[TEXT_ENCODER]),
+                functions: names(&["encode"]),
+                partition: Partition::Mesh(vec![Axis::Tensor]),
+            },
+            Block {
+                name: config.network.to_owned(),
+                components: components(&[config.network, VAE, AUDIO_VAE]),
+                functions: names(&DENOISER_FUNCTIONS),
+                partition: Partition::Mesh(vec![
+                    Axis::Sequence,
+                    Axis::Gather,
+                    Axis::Tensor,
+                    Axis::Pipeline,
+                ]),
+            },
+            Block {
+                name: VIDEO_DECODER.to_owned(),
+                components: components(&[VAE]),
+                functions: names(&VIDEO_DECODER_FUNCTIONS),
+                partition: Partition::Units,
+            },
+            Block {
+                name: AUDIO_DECODER.to_owned(),
+                components: components(&[AUDIO_VAE]),
+                functions: names(&["decode_audio"]),
+                partition: Partition::Units,
+            },
+        ])
+    }
+
+    /// The parts of the pipeline of the blocks that hold this rank ([`Checkpoint::mesh`]): the
+    /// network split as the denoiser's block places the rank (its sequence, gather, tensor and
+    /// layer splits) with the condition encoders beside it, the text encoder as its block places
+    /// it (a tensor split), and each decoder whole. A model of blocks is opened at no place of
+    /// its own: `mesh` is whole.
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        if mesh.experts.parts > 1 {
+        if *mesh != DeviceMesh::WHOLE {
             return Err(Error::new(format!(
-                "MiniMax-H3 routes no experts, and the mesh splits an expert axis: {mesh:?}"
+                "MiniMax-H3 is placed by its blocks, and it was opened at a place of its own: \
+                 {mesh:?}"
             )));
         }
         let config = DenoiserConfig::read(checkpoint)?;
@@ -723,13 +794,14 @@ impl Model for MinimaxH3 {
         let precisions = precision::validate(checkpoint, &[config.network], &policy)?;
         let dense = layers::quantization::Quantization::DENSE;
         let precision_for = |component: &str| precisions.get(component).unwrap_or(&dense);
-        // A component the rank computes with has a place in the deployment's blocks; the rank
-        // reads no weight of any other.
-        let computes = |component: &str| checkpoint.mesh(component).ok();
+        // The rank's place in each block that holds it; it reads no weight of any other.
+        let placed = |block: &str| checkpoint.mesh(block).ok();
+        let denoises = placed(config.network);
+        let mesh = denoises.unwrap_or(DeviceMesh::WHOLE);
 
-        let network = match computes(config.network) {
+        let network = match denoises {
             None => None,
-            Some(_) => {
+            Some(mesh) => {
                 let weights = checkpoint.weights(DType::Bf16).at(config.network);
                 // The released network and the students serve keyframes beside the prompt:
                 // their modulation holds the conditions' levels.
@@ -738,7 +810,7 @@ impl Model for MinimaxH3 {
                     transformer: Transformer::new(
                         &config,
                         weights.clone(),
-                        mesh,
+                        &mesh,
                         precision_for(config.network),
                     )?,
                     refiner: Refiner::new(&config.transformer, &weights)?,
@@ -746,42 +818,37 @@ impl Model for MinimaxH3 {
                 })
             }
         };
-        let text_encoder = computes("text_encoder")
+        let text_encoder = placed(TEXT_ENCODER)
             .map(|placed| {
                 TextEncoder::new(
                     (
                         TextConfig::read(checkpoint)?,
                         VisionConfig::read(checkpoint, "text_encoder/config.json")?,
                     ),
-                    &checkpoint.weights(DType::Bf16).at("text_encoder"),
+                    &checkpoint.weights(DType::Bf16).at(TEXT_ENCODER),
                     placed.tensor,
                     precision_for("text_encoder"),
                 )
             })
             .transpose()?;
-        let vae = checkpoint.weights(DType::F32).at("vae");
-        let (video_decoder, video_encoder) = match computes("vae") {
-            None => (None, None),
-            Some(_) => (
-                Some(VideoDecoder::new(
-                    VideoVaeConfig::read(checkpoint)?,
-                    &vae,
-                    precision_for("vae"),
-                )?),
-                Some(VideoEncoder::new(EncoderConfig::read(checkpoint)?, &vae)?),
-            ),
-        };
-        let audio = checkpoint.weights(DType::F32).at("audio_vae");
-        let (audio_decoder, audio_encoder) = match computes("audio_vae") {
-            None => (None, None),
-            Some(_) => {
-                let audio_vae = AudioVaeConfig::read(checkpoint)?;
-                (
-                    Some(AudioDecoder::new(audio_vae.clone(), &audio)?),
-                    Some(AudioEncoder::new(&audio_vae, &audio)?),
-                )
-            }
-        };
+        // The decoders on the ranks of their blocks; the condition encoders beside the network,
+        // whose condition functions project what they encode.
+        let vae = checkpoint.weights(DType::F32).at(VAE);
+        let video_decoder = placed(VIDEO_DECODER)
+            .map(|_| {
+                VideoDecoder::new(VideoVaeConfig::read(checkpoint)?, &vae, precision_for(VAE))
+            })
+            .transpose()?;
+        let video_encoder = denoises
+            .map(|_| VideoEncoder::new(EncoderConfig::read(checkpoint)?, &vae))
+            .transpose()?;
+        let audio = checkpoint.weights(DType::F32).at(AUDIO_VAE);
+        let audio_decoder = placed(AUDIO_DECODER)
+            .map(|_| AudioDecoder::new(AudioVaeConfig::read(checkpoint)?, &audio))
+            .transpose()?;
+        let audio_encoder = denoises
+            .map(|_| AudioEncoder::new(&AudioVaeConfig::read(checkpoint)?, &audio))
+            .transpose()?;
 
         Ok(Self {
             text_encoder,
@@ -791,7 +858,7 @@ impl Model for MinimaxH3 {
             video_encoder,
             audio_encoder,
             config,
-            mesh: *mesh,
+            mesh,
         })
     }
 

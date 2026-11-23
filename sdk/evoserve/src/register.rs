@@ -14,7 +14,7 @@ use crate::interface::{self, Interface, output, unknown};
 use crate::kernel::{Kernel, Op};
 use crate::kv::KvPolicy;
 use crate::mesh::DeviceMesh;
-use crate::model::{Batch, Contexts, Forward, Model, Outputs};
+use crate::model::{Batch, Block, Contexts, Forward, Model, Outputs};
 use crate::probe::Probe;
 #[cfg(not(evoserve_slice = "device"))]
 use crate::processor::{self, Processing};
@@ -28,6 +28,9 @@ use crate::{Error, Result, abi};
 
 /// A model as the loop calls it: its type's functions without its type.
 pub trait Architecture {
+    /// `Model::blocks` of the architecture's model, of the checkpoint the base lent.
+    fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Block>>;
+
     /// Opens the model on this rank and returns an opaque handle kept for the instance's lifetime.
     fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64>;
 
@@ -53,8 +56,9 @@ pub trait Architecture {
 impl Interface for dyn Architecture {
     const NAME: &'static str = "Model";
     const METHODS: &'static [&'static str] =
-        &["open", "state", "next", "forward", "compute_logits"];
+        &["open", "state", "next", "forward", "compute_logits", "blocks"];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -164,6 +168,13 @@ impl Interface for dyn Architecture {
                 output(&*logits)
             }
 
+            // blocks(checkpoint) -> the blocks of the model the checkpoint holds.
+            5 => {
+                let checkpoint: u32 = abi::decode(input)?;
+
+                output(&architecture.blocks(&Checkpoint { id: checkpoint })?)
+            }
+
             other => Err(unknown(Self::NAME, other)),
         }
     }
@@ -195,6 +206,10 @@ impl<M: Model> Typed<M> {
 }
 
 impl<M: Model> Architecture for Typed<M> {
+    fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Block>> {
+        M::blocks(checkpoint)
+    }
+
     fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64> {
         let opened = Opened {
             name: std::any::type_name::<M>(),
