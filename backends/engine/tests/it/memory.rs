@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use engine::memory::client::StorageClient;
+use engine::memory::offload::Scope as Offloaded;
 use engine::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory, segments};
 use engine::memory::reload::{MetaWeights, Reload, paired};
 use engine::memory::tables::Change;
@@ -290,6 +291,112 @@ fn a_loader_publishes_a_checkpoint_and_a_second_load_maps_what_was_published() {
     );
     assert_eq!(device_bytes(&norm, device), norm_bytes(1.0));
     assert_eq!(device_bytes(&embed, device), embed_bytes(DEVICE_ROWS, 1.0));
+}
+
+/// The layers of the offloaded stack fixture, and the rows of each layer's matrix: 4 MiB of
+/// FP32, so each layer takes two allocation granules of its range.
+const LAYERS: usize = 4;
+const LAYER_ROWS: usize = (4 << 20) / (COLUMNS * 4);
+
+/// Writes a checkpoint of [`LAYERS`] layers under `directory` and opens it: each layer's
+/// `model.layers.<i>.mlp.up_proj.weight`, [`LAYER_ROWS`] rows of [`COLUMNS`] FP32 elements
+/// counting up from the layer's number. Every weight is a matrix of the stack, so a load that
+/// offloads it creates no device storage at the server.
+fn stacked_checkpoint(directory: &Path) -> Checkpoint {
+    use safetensors::tensor::{Dtype, TensorView};
+
+    let names: Vec<String> = (0..LAYERS)
+        .map(|layer| format!("model.layers.{layer}.mlp.up_proj.weight"))
+        .collect();
+    let matrices: Vec<Vec<u8>> = (0..LAYERS)
+        .map(|layer| embed_bytes(LAYER_ROWS, layer as f32))
+        .collect();
+    let mut tensors = Vec::new();
+    for (name, matrix) in names.iter().zip(&matrices) {
+        tensors.push((
+            name.as_str(),
+            TensorView::new(Dtype::F32, vec![LAYER_ROWS, COLUMNS], matrix).unwrap(),
+        ));
+    }
+    safetensors::serialize_to_file(tensors, None, &directory.join("model.safetensors")).unwrap();
+
+    Checkpoint::open(directory).unwrap()
+}
+
+/// Loads the stacked fixture through `store`: each layer's matrix in turn.
+fn load_stack(checkpoint: &Checkpoint, store: &dyn RetainedWeights) -> Vec<Tensor> {
+    let loader = WeightLoader::new(checkpoint, store, None);
+    let root = loader.root();
+
+    let mut tensors = Vec::new();
+    for layer in 0..LAYERS {
+        let up = root.pp("model").pp("layers").pp(layer).pp("mlp").pp("up_proj");
+        tensors.push(up.get((LAYER_ROWS, COLUMNS), "weight").unwrap());
+    }
+    tensors
+}
+
+/// The keys of the tensors the server lists in host storage, and the bytes of its host storage.
+fn host_storage(client: &StorageClient) -> (Vec<storage::Key>, u64) {
+    let listing = client
+        .call("listing the storage server", Client::list)
+        .unwrap();
+    let keys = listing
+        .tensors
+        .iter()
+        .filter(|tensor| matches!(tensor.location, storage::Location::Host { .. }))
+        .map(|tensor| tensor.key)
+        .collect();
+    let bytes = listing.host_bytes.iter().map(|held| held.bytes).sum();
+    (keys, bytes)
+}
+
+/// A store that offloads a checkpoint's layer stack puts the stack's matrices in host storage
+/// and publishes none on the device: each matrix's tensor lies in the address range of its own
+/// layer, one range a layer apart from the next. A second store of the same weights maps the
+/// host copy the server retains and writes none: the server lists the matrices once, in host
+/// storage of the same bytes.
+#[test]
+#[ignore = "requires a GPU"]
+fn an_offloaded_stack_lies_in_host_storage_once_for_every_store_of_it() {
+    let device = DeviceId(0);
+    let server = StorageServer::start();
+    let (_head, client) = rank(&server);
+    let directory = tempfile::tempdir().unwrap();
+    let checkpoint = stacked_checkpoint(directory.path());
+
+    let meta = MetaWeights::new();
+    load_stack(&checkpoint, &meta);
+    let loads = meta.into_loads();
+
+    let first = WeightStore::new(Arc::clone(&client), device).unwrap();
+    first.offload(&loads, &Offloaded::Whole).unwrap();
+    let tensors = load_stack(&checkpoint, &first);
+    let order = first.finish().unwrap();
+
+    // The load's order states every weight, and the device holds none of them.
+    assert_eq!(names(&order).len(), LAYERS);
+    assert_eq!(first.published(), 0);
+    let addresses: Vec<u64> = tensors
+        .iter()
+        .map(|tensor| ops::operand(tensor).unwrap().ptr.address())
+        .collect();
+    let extent = addresses[1] - addresses[0];
+    assert!(extent >= (LAYER_ROWS * COLUMNS * 4) as u64, "{extent}");
+    for pair in addresses.windows(2) {
+        assert_eq!(pair[1] - pair[0], extent);
+    }
+    let held = host_storage(&client);
+    assert_eq!(held.0.len(), LAYERS, "{held:?}");
+    assert!(held.1 >= (LAYERS * LAYER_ROWS * COLUMNS * 4) as u64, "{held:?}");
+
+    let second = WeightStore::new(Arc::clone(&client), device).unwrap();
+    second.offload(&loads, &Offloaded::Whole).unwrap();
+    load_stack(&checkpoint, &second);
+    second.finish().unwrap();
+
+    assert_eq!(second.published(), 0);
+    assert_eq!(host_storage(&client), held);
 }
 
 /// A table the model writes after its load lies on the rank's device, all zero until the model
