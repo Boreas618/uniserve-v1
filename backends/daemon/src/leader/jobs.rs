@@ -15,18 +15,60 @@
 //! completed records together. The bounds are read at each operation, so a step revision of
 //! them applies from the next operation on; a record already kept is never removed for a
 //! lowered bound before its retention ends.
+//!
+//! A hot restart of the daemon (its `exec`) hands the records to the next image: each record,
+//! the media it holds (by the descriptor of its shared memory, which the exec keeps open), and
+//! for a job still running the position its driver stopped its request's event stream at
+//! ([`Jobs::pause`]). The next image restores them ([`Jobs::restore`]) and takes each running
+//! request's stream over where it stopped ([`resume`]), as it takes over a response in flight;
+//! an exec that does not happen resumes them in this image the same way.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, SystemTime};
 
 use proto::config::VideoJobs;
 use proto::request::wire::{JobFailure, JobRecord, JobStatus};
 use proto::request::{ArtifactMedia, Event, FinishReason, RejectionKind};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use super::Leader;
 use super::migration::RequestEvents;
+
+// NAME-PENDING: `JobStream`, `Kept`, `Jobs::pause`, `Jobs::restore`, `resume`.
+/// Where a running job's driver stopped its request's event stream for an exec: the engine
+/// request on its replica, the events the driver consumed, and the request's record (the
+/// request interface's message), from which the next image takes the stream over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct JobStream {
+    pub(crate) replica: usize,
+    pub(crate) engine_request: u64,
+    pub(crate) consumed: u64,
+    pub(crate) record: Option<Vec<u8>>,
+}
+
+/// A job as an exec hands it to the next image ([`Jobs::pause`], [`Jobs::restore`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Kept {
+    pub(crate) record: JobRecord,
+    /// A completed job's media, or the media a running job's request generated before it
+    /// finished.
+    pub(crate) media: Option<Media>,
+    /// When its request first reported, in nanoseconds since the Unix epoch.
+    pub(crate) started_ns: Option<u64>,
+    /// Where a running job's stream stopped; `None` for a finished job.
+    pub(crate) stream: Option<JobStream>,
+}
+
+/// What a driver answers an exec's pause with: where it stopped its stream.
+type Pause = oneshot::Sender<oneshot::Sender<JobStream>>;
+
+/// How long an exec's pause waits for a driver to stop at an event boundary: a driver waits on
+/// nothing but its request's next event, so it answers at once.
+const PAUSE_GRACE: Duration = Duration::from_secs(5);
 
 /// The media a completed job generated, held with its record until the record is removed.
 #[derive(Clone, Debug)]
@@ -47,11 +89,28 @@ struct Entry {
     record: JobRecord,
     /// The media of a completed job; `None` before it completed and for a failed one.
     media: Option<Media>,
+    /// The media a running job's request generated, kept until it finishes.
+    generated: Option<Media>,
     /// Cancelled when the record is removed before the job finished: its driver ends the
     /// request.
     cancel: CancellationToken,
     /// When its request first reported, which its inference time counts from.
-    started: Option<Instant>,
+    started: Option<SystemTime>,
+    /// Stops the job's driver at an event boundary for an exec; `None` when no driver runs.
+    pause: Option<Pause>,
+}
+
+impl Entry {
+    fn new(record: JobRecord) -> Self {
+        Self {
+            record,
+            media: None,
+            generated: None,
+            cancel: CancellationToken::new(),
+            started: None,
+            pause: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -64,6 +123,8 @@ struct State {
     next: u64,
     /// Bytes of media the completed records hold together.
     retained: usize,
+    /// The streams of running jobs an exec's pause stopped, which [`resume`] takes over.
+    handed: Vec<(String, JobStream)>,
 }
 
 impl State {
@@ -162,20 +223,138 @@ impl Jobs {
         record.inference_time_s = None;
         record.error = None;
 
-        let cancel = CancellationToken::new();
+        let entry = Entry::new(record.clone());
+        let cancel = entry.cancel.clone();
         let order = state.next;
         state.next += 1;
         state.order.insert(record.id.clone(), order);
-        state.entries.insert(
-            order,
-            Entry {
-                record: record.clone(),
-                media: None,
-                cancel: cancel.clone(),
-                started: None,
-            },
-        );
+        state.entries.insert(order, entry);
         Ok((record, cancel))
+    }
+
+    /// Registers the driver of job `id`: the receiver an exec's pause reaches it on, `None` when
+    /// no record `id` is kept.
+    fn attach(&self, id: &str) -> Option<oneshot::Receiver<oneshot::Sender<JobStream>>> {
+        let mut state = service::lock(&self.state);
+        let entry = state.entry(id)?;
+        let (pause, paused) = oneshot::channel();
+        entry.pause = Some(pause);
+        Some(paused)
+    }
+
+    /// Stops every running job's driver at an event boundary for an exec and returns every
+    /// record, in creation order, with its media and, for a running job, where its stream
+    /// stopped. The stopped streams are also kept for [`resume`], which an exec that does not
+    /// happen runs in this image.
+    pub(crate) async fn pause(&self) -> Vec<Kept> {
+        let pauses: Vec<(String, Pause)> = {
+            let mut state = service::lock(&self.state);
+            state
+                .entries
+                .values_mut()
+                .filter_map(|entry| Some((entry.record.id.clone(), entry.pause.take()?)))
+                .collect()
+        };
+        let stopped = pauses.into_iter().map(|(id, pause)| async move {
+            let (reply, stopped) = oneshot::channel();
+            pause.send(reply).ok()?;
+            let stream = tokio::time::timeout(PAUSE_GRACE, stopped)
+                .await
+                .ok()?
+                .ok()?;
+            Some((id, stream))
+        });
+        let handed: BTreeMap<String, JobStream> = futures::future::join_all(stopped)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let mut state = service::lock(&self.state);
+        state.handed = handed.clone().into_iter().collect();
+        state
+            .entries
+            .values()
+            .map(|entry| Kept {
+                record: entry.record.clone(),
+                media: entry.media.clone().or_else(|| entry.generated.clone()),
+                started_ns: entry.started.and_then(|started| {
+                    let since = started.duration_since(std::time::UNIX_EPOCH).ok()?;
+                    u64::try_from(since.as_nanos()).ok()
+                }),
+                stream: handed.get(&entry.record.id).cloned(),
+            })
+            .collect()
+    }
+
+    /// Replaces the records with `kept`, as an exec handed them over, at `now` (Unix seconds).
+    /// A running job comes back with its stream for [`resume`]; one whose driver did not stop
+    /// at a boundary has no stream to go on with and fails.
+    pub(crate) fn restore(&self, kept: Vec<Kept>, limits: &VideoJobs, now: u64) {
+        let mut state = State::default();
+        for job in kept {
+            let finished = matches!(
+                JobStatus::try_from(job.record.status),
+                Ok(JobStatus::Completed | JobStatus::Failed)
+            );
+            let id = job.record.id.clone();
+            let mut entry = Entry::new(job.record);
+            entry.started = job
+                .started_ns
+                .map(|ns| std::time::UNIX_EPOCH + Duration::from_nanos(ns));
+            if entry.record.status == JobStatus::Completed as i32 {
+                state.retained += job.media.as_ref().map_or(0, Media::len);
+                entry.media = job.media;
+            } else if !finished {
+                entry.generated = job.media;
+                match job.stream {
+                    Some(stream) => state.handed.push((id.clone(), stream)),
+                    None => finish(
+                        &mut entry,
+                        Err(refusal(
+                            500,
+                            "server_error",
+                            "the job's request was not handed over at the daemon's restart",
+                        )),
+                        limits,
+                        now,
+                    ),
+                }
+            }
+            let order = state.next;
+            state.next += 1;
+            state.order.insert(id, order);
+            state.entries.insert(order, entry);
+        }
+        *service::lock(&self.state) = state;
+    }
+
+    /// The streams [`resume`] takes over, with each job's cancellation; the streams of records
+    /// cancelled meanwhile are left out.
+    fn take_handed(&self) -> Vec<(String, JobStream, CancellationToken)> {
+        let mut state = service::lock(&self.state);
+        let handed = std::mem::take(&mut state.handed);
+        handed
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let cancel = state.entry(&id)?.cancel.clone();
+                Some((id, stream, cancel))
+            })
+            .collect()
+    }
+
+    /// Keeps the media job `id`'s request generated until it finishes.
+    fn generated(&self, id: &str, media: Media) {
+        let mut state = service::lock(&self.state);
+        if let Some(entry) = state.entry(id) {
+            entry.generated = Some(media);
+        }
+    }
+
+    /// The media job `id`'s request generated, taken at its finish.
+    fn take_generated(&self, id: &str) -> Option<Media> {
+        let mut state = service::lock(&self.state);
+        state.entry(id)?.generated.take()
     }
 
     /// The record `id`, as kept at `now`.
@@ -247,7 +426,7 @@ impl Jobs {
         let Some(entry) = state.entry(id) else {
             return;
         };
-        entry.started.get_or_insert_with(Instant::now);
+        entry.started.get_or_insert_with(SystemTime::now);
         if entry.record.status == JobStatus::Queued as i32 {
             entry.record.status = JobStatus::InProgress as i32;
         }
@@ -312,7 +491,10 @@ fn finish(entry: &mut Entry, outcome: Result<Media, JobFailure>, limits: &VideoJ
     record.phase = None;
     record.completed_at = Some(now);
     record.expires_at = Some(now.saturating_add(limits.retention.as_secs()));
-    record.inference_time_s = entry.started.map(|started| started.elapsed().as_secs_f64());
+    record.inference_time_s = entry
+        .started
+        .and_then(|started| started.elapsed().ok())
+        .map(|elapsed| elapsed.as_secs_f64());
 }
 
 /// The status a record states, as the job API names it.
@@ -338,22 +520,57 @@ pub(crate) fn unix_now() -> u64 {
 /// reads the deployment's bounds as they stand when the job ends.
 ///
 /// A request that finishes without media, ends otherwise than completed, is refused or loses
-/// its stream fails its job. A cancelled record ends the request (its stream is cancelled).
+/// its stream fails its job. A cancelled record ends the request (its stream is cancelled). An
+/// exec's pause ([`Jobs::pause`]) stops the driver at an event boundary, handing its stream over
+/// as it stands on `replica`.
 pub(crate) async fn drive(
     jobs: Arc<Jobs>,
     id: String,
-    mut events: RequestEvents,
+    (mut events, replica): (RequestEvents, usize),
     cancel: CancellationToken,
     limits: impl Fn() -> VideoJobs,
 ) {
-    let mut media: Option<Media> = None;
+    let mut pause = jobs.attach(&id);
     let outcome = loop {
+        let pausable = pause.is_some();
+        let paused = async {
+            match pause.as_mut() {
+                Some(paused) => paused.await.ok(),
+                None => None,
+            }
+        };
         let event = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 events.cancel();
                 info!(job = %id, "a cancelled job's request ended");
                 return;
+            }
+            reply = paused, if pausable => {
+                let Some(reply) = reply else {
+                    // The pause's sender went with a replaced record: nothing pauses this one.
+                    pause = None;
+                    continue;
+                };
+                let stream = events.engine_request_id().map(|engine_request| JobStream {
+                    replica,
+                    engine_request: engine_request.0,
+                    consumed: events.progress().0,
+                    record: events.record(),
+                });
+                match stream {
+                    Some(stream) => {
+                        events.hand_over();
+                        let _ = reply.send(stream);
+                        info!(job = %id, "a job's request is handed over at the daemon's restart");
+                        return;
+                    }
+                    // A request that ended has nothing to hand over: its end is the next event.
+                    None => {
+                        pause = None;
+                        continue;
+                    }
+                }
             }
             event = events.recv() => event,
         };
@@ -371,13 +588,14 @@ pub(crate) async fn drive(
             } => jobs.progress(&id, Some((phase, completed_steps))),
             Event::Artifact(artifact) => {
                 jobs.progress(&id, None);
-                media = Some(Media {
+                let media = Media {
                     content_type: artifact.content_type,
                     bytes: artifact.media,
-                });
+                };
+                jobs.generated(&id, media);
             }
             Event::Finished { reason, .. } => {
-                break match (reason, media.take()) {
+                break match (reason, jobs.take_generated(&id)) {
                     (
                         FinishReason::Completed
                         | FinishReason::Stop
@@ -432,6 +650,43 @@ pub(crate) async fn drive(
         Err(failure) => {
             warn!(job = %id, code = %failure.code, message = %failure.message, "a job failed");
             jobs.fail(&id, failure, &limits(), now);
+        }
+    }
+}
+
+/// Takes over the streams of the running jobs an exec's pause stopped ([`Jobs::pause`],
+/// [`Jobs::restore`]) on `leader`'s replicas and drives each again; a stream that cannot be
+/// taken over fails its job.
+pub(crate) fn resume(leader: &Arc<Leader>) {
+    let jobs = Arc::clone(leader.jobs());
+    for (id, stream, cancel) in jobs.take_handed() {
+        let record = stream.record.as_deref().and_then(|bytes| {
+            let wire: proto::request::wire::Request = prost::Message::decode(bytes).ok()?;
+            proto::request::Request::from_wire(wire).ok()
+        });
+        let taken = leader.take_over(
+            stream.replica,
+            proto::request::RequestId(stream.engine_request),
+            stream.consumed,
+            record,
+        );
+        let limits = leader.server_config().video_jobs;
+        match taken {
+            Ok(events) => {
+                let bounds = Arc::clone(leader);
+                tokio::spawn(drive(
+                    Arc::clone(&jobs),
+                    id,
+                    (events, stream.replica),
+                    cancel,
+                    move || bounds.server_config().video_jobs,
+                ));
+            }
+            Err(error) => {
+                warn!(job = %id, %error, "a job's request could not be taken over");
+                let failure = refusal(500, "server_error", error.to_string());
+                jobs.fail(&id, failure, &limits, unix_now());
+            }
         }
     }
 }
