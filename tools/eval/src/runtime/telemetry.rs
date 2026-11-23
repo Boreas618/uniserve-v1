@@ -1,17 +1,22 @@
 //! What the servers and the GPUs report while a point runs.
 //!
-//! A server's observations are its deployment's observation store, read
-//! through its admin socket with `/admin/query` ([`crate::admin`]). Every
+//! A server's observations are its deployment's observation store. Every
 //! counter's total (series ending in `_total`, and a histogram's observation
 //! count and sum as `_count` and `_sum`) is read just before the measured window
 //! opens and after it closes; the window's summary is how far each advanced (a
-//! gauge's difference between two instants means nothing). The store sums a
-//! counter's increases over its whole retained timeline once each, so a total
-//! read twice differs by what was recorded between the reads. A timeline load
-//! also keeps every counter and gauge row the store bucketed from its start on.
-//! Each read waits at most as long as the point waits for any response of the
-//! server, and a server with an admin socket whose read fails or does not
-//! respond within it fails the point.
+//! gauge's difference between two instants means nothing). The totals are read
+//! from the deployment's Prometheus exposition at its origin's `/metrics`
+//! (`docs/admin.md`), which the store renders from each series' running total
+//! in time proportional to its series: the same totals summed with SQL over the
+//! `stats` table (`/admin/query`) make the deployment's query package read every
+//! retained bucket of every series, which for a mixture-of-experts model (one
+//! routed-token series per layer and expert, tens of thousands of rows a second)
+//! exceeds the package's budget within a minute of load. A timeline load also
+//! keeps every counter and gauge row the store bucketed from its start on, read
+//! through the admin socket with `/admin/query` ([`crate::admin`]). Each read
+//! waits at most as long as the point waits for any response of the server, and
+//! a server with an admin socket whose read fails or does not respond within it
+//! fails the point.
 //! The GPUs are sampled through `nvidia-smi`, which reports every GPU it sees and
 //! device-wide memory, so its readings include processes other than the server
 //! under test: memory in MiB, utilization in percent.
@@ -23,18 +28,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
-
-/// The sum of every series' rows that hold no histogram, by series
-/// ([`series`]): a counter's total. [`totals`] keeps the series named
-/// `_total`, since the store's statements (`packages/protocols/sql-query`)
-/// have no function that tests a suffix.
-const COUNTER_TOTALS: &str = "SELECT name, labels, sum(value) AS total FROM stats \
-     WHERE histogram IS NULL GROUP BY name, labels";
-
-/// Every histogram's observation count and sum, by series ([`series`]).
-const HISTOGRAM_TOTALS: &str = "SELECT name, labels, sum(histogram['count']) AS count, \
-     sum(histogram['sum']) AS sum FROM stats WHERE histogram IS NOT NULL \
-     GROUP BY name, labels";
 
 /// The rows of `sql` over the store at `socket`, within `within`.
 ///
@@ -83,34 +76,101 @@ pub fn metric(series: &str) -> &str {
     series.split('{').next().unwrap_or_default()
 }
 
-/// The totals the store at `socket` holds now, by series: each counter's
-/// (`name`, of the series named `_total`), each histogram's observation count
-/// (`name_count`) and sum (`name_sum`); each read within `within`.
+/// The totals the deployment at `origin` exposes now, by series: each
+/// counter's (`name`, of the series named `_total`), each histogram's
+/// observation count (`name_count`) and sum (`name_sum`), read from its
+/// Prometheus exposition (`GET <origin>/metrics`) within `within`.
 ///
 /// # Errors
 ///
-/// When a query fails or the store does not respond within `within`.
-pub async fn totals(socket: &Path, within: Duration) -> Result<Map<String, Value>> {
+/// When the exposition is refused or does not arrive within `within`.
+pub async fn totals(
+    client: &reqwest::Client,
+    origin: &str,
+    within: Duration,
+) -> Result<Map<String, Value>> {
+    let url = format!("{}/metrics", origin.trim_end_matches('/'));
+    let text = async {
+        let response = client.get(&url).send().await?.error_for_status()?;
+        response.text().await
+    };
+    let text = tokio::time::timeout(within, text)
+        .await
+        .with_context(|| format!("{url} did not respond within {within:?}"))?
+        .with_context(|| format!("reading {url}"))?;
+    Ok(exposition_totals(&text))
+}
+
+/// The totals of a Prometheus text exposition, by series ([`series`]): the
+/// samples whose metric name ends in `_total`, `_count` or `_sum`. Comments,
+/// a histogram's buckets, gauges and a line that does not parse are left out.
+pub fn exposition_totals(text: &str) -> Map<String, Value> {
     let mut totals = Map::new();
-    for row in read(socket, COUNTER_TOTALS, within).await? {
-        let name = row["name"].as_str().unwrap_or_default();
-        if !name.ends_with("_total") {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let labels = row["labels"].as_object().cloned().unwrap_or_default();
-        if let Some(total) = row["total"].as_f64() {
-            totals.insert(series(name, &labels), total.into());
+        let Some((name, labels, value)) = sample(line) else {
+            continue;
+        };
+        if !["_total", "_count", "_sum"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        {
+            continue;
         }
+        totals.insert(series(name, &labels), value.into());
     }
-    for row in read(socket, HISTOGRAM_TOTALS, within).await? {
-        let name = row["name"].as_str().unwrap_or_default();
-        let labels = row["labels"].as_object().cloned().unwrap_or_default();
-        if let (Some(count), Some(sum)) = (row["count"].as_f64(), row["sum"].as_f64()) {
-            totals.insert(series(&format!("{name}_count"), &labels), count.into());
-            totals.insert(series(&format!("{name}_sum"), &labels), sum.into());
+    totals
+}
+
+/// One exposition sample line, `name{key="value",...} value [timestamp]`: its
+/// metric name, its labels (escapes `\\`, `\"` and `\n` read back) and its
+/// value.
+fn sample(line: &str) -> Option<(&str, Map<String, Value>, f64)> {
+    let end = line.find(|c: char| c == '{' || c.is_whitespace())?;
+    let name = &line[..end];
+    let mut rest = &line[end..];
+    let mut labels = Map::new();
+    if let Some(inner) = rest.strip_prefix('{') {
+        let mut chars = inner.char_indices().peekable();
+        let mut closed = None;
+        while let Some((start, c)) = chars.next() {
+            match c {
+                '}' => {
+                    closed = Some(start + 1);
+                    break;
+                }
+                ',' | ' ' => continue,
+                _ => {}
+            }
+            // A label: its name up to `=`, then a quoted value.
+            let equals = inner[start..].find('=')? + start;
+            let key = inner[start..equals].trim();
+            while chars.peek().is_some_and(|(at, _)| *at <= equals) {
+                chars.next();
+            }
+            if chars.next()?.1 != '"' {
+                return None;
+            }
+            let mut value = String::new();
+            loop {
+                match chars.next()?.1 {
+                    '"' => break,
+                    '\\' => match chars.next()?.1 {
+                        'n' => value.push('\n'),
+                        other => value.push(other),
+                    },
+                    other => value.push(other),
+                }
+            }
+            labels.insert(key.to_owned(), Value::String(value));
         }
+        rest = &inner[closed?..];
     }
-    Ok(totals)
+    let value = rest.split_whitespace().next()?.parse().ok()?;
+    Some((name, labels, value))
 }
 
 /// How far each total advanced between two readings; a series absent from the
@@ -359,5 +419,24 @@ impl GpuSampler {
 impl Drop for GpuSampler {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A quoted label value keeps the commas, braces and escaped quotes it
+    /// holds, and the labels key the series in name order whatever order they
+    /// came in; a histogram's buckets are no total.
+    #[test]
+    fn an_exposition_reads_quoted_labels_back() {
+        let text = "# HELP evoserve_kernel_launches_total launches\n\
+                    evoserve_kernel_launches_total{op=\"a,b\",kernel=\"k{\\\"x\\\"}\"} 7 1700000000\n\
+                    evoserve_ttft_seconds_bucket{le=\"0.5\"} 3\n";
+        assert_eq!(
+            Value::Object(exposition_totals(text)),
+            json!({r#"evoserve_kernel_launches_total{kernel="k{\"x\"}",op="a,b"}"#: 7.0})
+        );
     }
 }

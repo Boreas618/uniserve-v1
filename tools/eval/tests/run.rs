@@ -1,6 +1,7 @@
 //! `evoserve-eval run` over its public command line, against a stand-in of the
-//! OpenAI chat completions API served in this process, and a stand-in of a
-//! deployment's admin socket (`/admin/policy`, `/admin/query`).
+//! OpenAI chat completions API and a deployment's Prometheus exposition
+//! (`/metrics`) served in this process, and a stand-in of a deployment's admin
+//! socket (`/admin/policy`, `/admin/query`).
 //!
 //! The evaluator starts each server a profile names and waits for its address to
 //! response `ready_path`, or for the readiness record a `ready_fd` server writes;
@@ -13,7 +14,8 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -81,27 +83,59 @@ async fn chat(axum::Json(request): axum::Json<Value>) -> Response {
         .unwrap_or_default()
 }
 
-/// Serves the stand-in on a free local port from a thread of its own, and
-/// returns its address.
-fn serve() -> SocketAddr {
+/// `GET /metrics`: the deployment's totals as a Prometheus exposition, which
+/// advance by three requests and two observations after the first reading. A
+/// gauge and a histogram's buckets are exposed beside them.
+async fn metrics(State(reads): State<Arc<AtomicU32>>) -> Response {
+    let read = reads.fetch_add(1, Ordering::SeqCst) + 1;
+    let (requests, count, sum) = if read == 1 {
+        (5.0, 2, 0.25)
+    } else {
+        (8.0, 4, 0.75)
+    };
+    format!(
+        "# TYPE evoserve_requests_total counter\n\
+         evoserve_requests_total{{replica=\"0\",finish_reason=\"length\"}} {requests}\n\
+         # TYPE evoserve_requests_running gauge\n\
+         evoserve_requests_running {requests}\n\
+         # TYPE evoserve_ttft_seconds histogram\n\
+         evoserve_ttft_seconds_bucket{{le=\"+Inf\"}} {count}\n\
+         evoserve_ttft_seconds_sum {sum}\n\
+         evoserve_ttft_seconds_count {count}\n"
+    )
+    .into_response()
+}
+
+/// Serves `app` on a free local port from a thread of its own, and returns its
+/// address.
+fn serve_app(app: Router) -> SocketAddr {
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .expect("a free port");
     let address = listener.local_addr().expect("the listener's address");
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/v1/chat/completions", post(chat));
     std::thread::spawn(move || runtime.block_on(async move { axum::serve(listener, app).await }));
     address
 }
 
-/// What the admin stand-in responses: how many counter totals were read, and the
-/// file the stand-in executable records an applied package in.
+/// The stand-in's chat completions and readiness routes.
+fn chat_routes() -> Router {
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/v1/chat/completions", post(chat))
+}
+
+/// Serves the stand-in, its exposition counting its own reads, and returns its
+/// address.
+fn serve() -> SocketAddr {
+    let reads = Arc::new(AtomicU32::new(0));
+    serve_app(chat_routes().route("/metrics", get(metrics).with_state(reads)))
+}
+
+/// What the admin stand-in responds from: the file the stand-in executable
+/// records an applied package in.
 #[derive(Default)]
 struct Admin {
-    /// How many times the counters' totals and the histograms' totals were read.
-    totals_read: Mutex<[u32; 2]>,
     applied: PathBuf,
 }
 
@@ -113,41 +147,10 @@ fn now_ns() -> i64 {
         .unwrap_or_default()
 }
 
-/// `POST /admin/query`: the store's totals by series, which advance by three
-/// requests and two observations after the first reading, or its buckets. The
-/// series without a histogram (a counter and a gauge) sum their values, and the
-/// histogram's series its observations' count and sum.
-async fn query(State(admin): State<Arc<Admin>>, body: Bytes) -> Response {
+/// `POST /admin/query`: the store's buckets.
+async fn query(body: Bytes) -> Response {
     let form: Vec<(String, String)> = serde_urlencoded::from_bytes(&body).expect("a form");
-    let sql = &form
-        .iter()
-        .find(|(key, _)| key == "q")
-        .expect("a statement")
-        .1;
-    if sql.contains("GROUP BY") {
-        let histograms = sql.contains("histogram IS NOT NULL");
-        let read = {
-            let mut read = admin.totals_read.lock().expect("the stand-in's lock");
-            let read = &mut read[usize::from(histograms)];
-            *read += 1;
-            *read
-        };
-        let (requests, count, sum) = if read == 1 {
-            (5.0, 2, 0.25)
-        } else {
-            (8.0, 4, 0.75)
-        };
-        let rows = if histograms {
-            json!([{"name": "evoserve_ttft_seconds", "labels": {}, "count": count, "sum": sum}])
-        } else {
-            json!([
-                {"name": "evoserve_requests_total",
-                 "labels": {"finish_reason": "length", "replica": "0"}, "total": requests},
-                {"name": "evoserve_requests_running", "labels": {}, "total": requests},
-            ])
-        };
-        return axum::Json(rows).into_response();
-    }
+    assert!(form.iter().any(|(key, _)| key == "q"), "a statement");
     axum::Json(json!([
         {"time": now_ns(), "name": "evoserve_requests_total",
          "labels": {"finish_reason": "length", "replica": "0"}, "value": 3.0, "revision": 2},
@@ -184,7 +187,6 @@ async fn subscribe(State(admin): State<Arc<Admin>>, headers: HeaderMap) -> Respo
 fn serve_admin(socket: &Path, applied: &Path) -> Arc<Admin> {
     let admin = Arc::new(Admin {
         applied: applied.to_owned(),
-        ..Admin::default()
     });
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     let listener = runtime
@@ -431,7 +433,7 @@ command = ["true"]
     assert_eq!(buckets[0]["name"], "evoserve_requests_total");
 }
 
-/// A server whose admin socket takes the store's reading and never responds
+/// A deployment whose store's exposition takes the reading and never responds
 /// fails the point once the point's response bound (`request_timeout_s`) has
 /// passed, its run state naming the store that did not respond: the point
 /// neither waits for the reading without end nor completes without it.
@@ -444,15 +446,17 @@ fn a_point_whose_store_does_not_respond_fails_within_its_response_bound() {
         json!({"id": "row-0", "prompt": "question"}).to_string() + "\n",
     )
     .expect("the rows are written");
-    // The admin socket accepts every connection and holds it unanswered.
+    // The deployment states an admin socket, and its exposition holds every
+    // reading unanswered.
     let socket = directory.path().join("admin.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the admin socket");
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for connection in listener.incoming() {
-            held.push(connection);
-        }
-    });
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("the admin socket");
+    let address = serve_app(chat_routes().route(
+        "/metrics",
+        get(|| async {
+            std::future::pending::<()>().await;
+            "never"
+        }),
+    ));
     let executable = directory.path().join("standin");
     std::fs::write(
         &executable,
@@ -487,7 +491,7 @@ load = {{ num_prompts = 1, request_rate = inf, max_concurrency = 1, warmup_reque
 sampling = {{ temperature = 0.0, max_tokens = 4, ignore_eos = true, stream = true }}
 metrics = {{ output_throughput = "higher" }}
 "#,
-        port = serve().port(),
+        port = address.port(),
         rows = rows.display(),
         executable = executable.display(),
     );
@@ -525,7 +529,8 @@ metrics = {{ output_throughput = "higher" }}
     assert_eq!(state["status"], "failed", "{state}");
     let message = state["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains(&socket.display().to_string()) && message.contains("did not respond"),
+        message.contains(&format!("127.0.0.1:{}/metrics", address.port()))
+            && message.contains("did not respond"),
         "{state}"
     );
 }
