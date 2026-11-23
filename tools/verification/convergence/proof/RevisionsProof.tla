@@ -56,6 +56,7 @@ LEMMA SetRevShape ==
   ASSUME NEW x, DaemonShape(x), NEW n, NEW r
   PROVE  /\ DaemonShape(SetRev(x, n, r))
          /\ SetRev(x, n, r).active = x.active
+         /\ SetRev(x, n, r).u = x.u
          /\ SetRev(x, n, r).cur = x.cur
          /\ SetRev(x, n, r).ended = x.ended
          /\ DOMAIN SetRev(x, n, r).revs = DOMAIN x.revs \cup {n}
@@ -70,6 +71,7 @@ LEMMA ShapeRevs ==
   PROVE  /\ DaemonShape([x EXCEPT !.revs = v])
          /\ [x EXCEPT !.revs = v].revs = v
          /\ [x EXCEPT !.revs = v].active = x.active
+         /\ [x EXCEPT !.revs = v].u = x.u
          /\ [x EXCEPT !.revs = v].cur = x.cur
          /\ [x EXCEPT !.revs = v].ended = x.ended
   <1>1. [x EXCEPT !.revs = v] =
@@ -87,6 +89,7 @@ LEMMA ShapeCur ==
          /\ [x EXCEPT !.cur = v].cur = v
          /\ [x EXCEPT !.cur = v].revs = x.revs
          /\ [x EXCEPT !.cur = v].active = x.active
+         /\ [x EXCEPT !.cur = v].u = x.u
          /\ [x EXCEPT !.cur = v].ended = x.ended
   <1>1. [x EXCEPT !.cur = v] =
           [active |-> x.active, u |-> x.u, ended |-> x.ended, unavailable |-> x.unavailable,
@@ -97,10 +100,40 @@ LEMMA ShapeCur ==
   <1> QED
     BY <1>1 DEF DaemonShape
 
+LEMMA ShapeFlight ==
+  ASSUME NEW x, DaemonShape(x), NEW a, NEW v, NEW e
+  PROVE  /\ DaemonShape([x EXCEPT !.active = a, !.u = v])
+         /\ [x EXCEPT !.active = a, !.u = v].active = a
+         /\ [x EXCEPT !.active = a, !.u = v].u = v
+         /\ [x EXCEPT !.active = a, !.u = v].cur = x.cur
+         /\ [x EXCEPT !.active = a, !.u = v].revs = x.revs
+         /\ [x EXCEPT !.active = a, !.u = v].ended = x.ended
+         /\ DaemonShape([x EXCEPT !.ended = e, !.active = a, !.u = v])
+         /\ [x EXCEPT !.ended = e, !.active = a, !.u = v].active = a
+         /\ [x EXCEPT !.ended = e, !.active = a, !.u = v].u = v
+         /\ [x EXCEPT !.ended = e, !.active = a, !.u = v].cur = x.cur
+         /\ [x EXCEPT !.ended = e, !.active = a, !.u = v].revs = x.revs
+         /\ [x EXCEPT !.ended = e, !.active = a, !.u = v].ended = e
+  <1>1. [x EXCEPT !.active = a, !.u = v] =
+          [active |-> a, u |-> v, ended |-> x.ended, unavailable |-> x.unavailable,
+           retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> x.revs,
+           asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
+           refusals |-> x.refusals]
+    BY DEF DaemonShape
+  <1>2. [x EXCEPT !.ended = e, !.active = a, !.u = v] =
+          [active |-> a, u |-> v, ended |-> e, unavailable |-> x.unavailable,
+           retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> x.revs,
+           asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
+           refusals |-> x.refusals]
+    BY DEF DaemonShape
+  <1> QED
+    BY <1>1, <1>2 DEF DaemonShape
+
 LEMMA PruneProps ==
   ASSUME NEW x, DaemonShape(x)
   PROVE  /\ DaemonShape(Prune(x))
          /\ Prune(x).active = x.active
+         /\ Prune(x).u = x.u
          /\ Prune(x).cur = x.cur
          /\ Prune(x).ended = x.ended
          /\ DOMAIN Prune(x).revs \subseteq DOMAIN x.revs
@@ -132,8 +165,8 @@ THEOREM InitInv == Init => IndInv
       BY <2>2, EmptySeq
     <2> QED
       BY <1>1, <2>1, <2>2, <2>3 DEF TypeInv
-  <1>3. CurrentConverged /\ CurrentCommitted /\ ServesCurrent
-    BY DEF Init, InitDaemon, CurrentConverged, CurrentCommitted, ServesCurrent
+  <1>3. CurrentConverged /\ CurrentCommitted /\ ServesCurrent /\ FlightInv
+    BY DEF Init, InitDaemon, CurrentConverged, CurrentCommitted, ServesCurrent, FlightInv
   <1> QED
     BY <1>2, <1>3 DEF IndInv
 
@@ -176,7 +209,7 @@ LEMMA StepBegin ==
       BY <2>1, StepRevision
     <2> QED
       BY <1>1, <2>2 DEF RevisionStep
-  <1>4. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = d.cur /\ d'.ended = d.ended
+  <1>4. /\ DaemonShape(d') /\ d'.active = d.active /\ d'.u = d.u /\ d'.cur = d.cur /\ d'.ended = d.ended
         /\ DOMAIN d'.revs = DOMAIN d.revs \cup {nxt}
         /\ \A m \in DOMAIN d'.revs : d'.revs[m] = IF m = nxt THEN [result |-> "converging"] ELSE d.revs[m]
     BY <1>3, SetRevShape
@@ -188,24 +221,70 @@ LEMMA StepBegin ==
     BY <1>4 DEF CurrentCommitted, UpdateFailed, UpdateEnded
   <1>8. ServesCurrent'
     BY <1>1, <1>4 DEF ServesCurrent
+  <1>9. FlightInv'
+    BY <1>4 DEF FlightInv
   <1> QED
-    BY <1>5, <1>6, <1>7, <1>8
+    BY <1>5, <1>6, <1>7, <1>8, <1>9
+
+LEMMA StepMoves ==
+  ASSUME IndInv, NEW phase \in {"trial", "committed"}, Moves(phase)
+  PROVE  IndInv'
+  <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
+  <1> DEFINE n == CHOOSE x \in Converging : TRUE
+  <1>1. /\ leader /\ Converging # {}
+        /\ d' = [d EXCEPT !.active = TRUE, !.u = [NoUpdate EXCEPT !.n = n, !.phase = phase]]
+        /\ serves' = serves /\ leader' = leader
+    BY DEF Moves
+  <1>2. n \in DOMAIN d.revs /\ n \in 1..MaxRevision /\ d.revs[n].result = "converging"
+    BY <1>1 DEF Converging
+  <1>3. n # d.cur
+    BY <1>2 DEF CurrentConverged
+  <1>4. [NoUpdate EXCEPT !.n = n, !.phase = phase].n = n
+        /\ [NoUpdate EXCEPT !.n = n, !.phase = phase].phase = phase
+    BY DEF NoUpdate
+  <1>5. /\ DaemonShape(d') /\ d'.active = TRUE /\ d'.u.n = n /\ d'.u.phase = phase
+        /\ d'.cur = d.cur /\ d'.revs = d.revs /\ d'.ended = d.ended
+    BY <1>1, <1>4, ShapeFlight
+  <1>6. TypeInv'
+    BY <1>1, <1>5
+  <1>7. FlightInv'
+    BY <1>2, <1>3, <1>5 DEF FlightInv
+  <1>8. CurrentConverged' /\ CurrentCommitted' /\ ServesCurrent'
+    BY <1>1, <1>5 DEF CurrentConverged, CurrentCommitted, UpdateFailed, UpdateEnded, ServesCurrent
+  <1> QED
+    BY <1>6, <1>7, <1>8
 
 LEMMA StepEnds ==
   ASSUME IndInv, NEW phase \in EndPhases, Ends(phase)
   PROVE  IndInv'
   <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
-  <1> DEFINE n == CHOOSE x \in Converging : TRUE
-  <1>1. leader /\ Converging # {} /\ d' = [d EXCEPT !.ended = Append(@, <<n, phase>>)]
+  <1> DEFINE n == IF d.active THEN d.u.n ELSE CHOOSE x \in Converging : TRUE
+  <1>1. /\ leader /\ (d.active \/ Converging # {})
+        /\ (d.active /\ d.u.phase = "committed" => phase = "committed")
+        /\ d' = [d EXCEPT !.ended = Append(@, <<n, phase>>), !.active = FALSE, !.u = NoUpdate]
         /\ serves' = serves /\ leader' = leader
     BY DEF Ends
-  <1>2. n \in Converging /\ n \in DOMAIN d.revs /\ n \in 1..MaxRevision /\ d.revs[n].result = "converging"
-    BY <1>1 DEF Converging
-  <1>3. n # d.cur
-    BY <1>2 DEF CurrentConverged
+  <1>2. n \in 1..MaxRevision
+    <2>1. CASE d.active
+      BY <2>1 DEF FlightInv
+    <2>2. CASE ~d.active
+      BY <2>2, <1>1 DEF Converging
+    <2> QED
+      BY <2>1, <2>2
+  \* The update of `current` that ends commits.
+  <1>3. n = d.cur /\ d.cur # 0 => phase = "committed"
+    <2>1. CASE d.active
+      BY <2>1, <1>1 DEF FlightInv
+    <2>2. CASE ~d.active
+      <3>1. n \in DOMAIN d.revs /\ d.revs[n].result = "converging"
+        BY <2>2, <1>1 DEF Converging
+      <3> QED
+        BY <3>1 DEF CurrentConverged
+    <2> QED
+      BY <2>1, <2>2
   <1>4. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = d.cur /\ d'.revs = d.revs
         /\ d'.ended = Append(d.ended, <<n, phase>>)
-    BY <1>1 DEF DaemonShape
+    BY <1>1, ShapeFlight
   <1>5. <<n, phase>> \in (1..MaxRevision) \X EndPhases
     BY <1>2
   <1>6. /\ d'.ended \in Seq((1..MaxRevision) \X EndPhases)
@@ -223,8 +302,8 @@ LEMMA StepEnds ==
       BY <1>4, <2>1, <2>2
   <1>7. TypeInv'
     BY <1>1, <1>4, <1>6
-  <1>8. CurrentConverged' /\ ServesCurrent'
-    BY <1>1, <1>4 DEF CurrentConverged, ServesCurrent
+  <1>8. CurrentConverged' /\ ServesCurrent' /\ FlightInv'
+    BY <1>1, <1>4 DEF CurrentConverged, ServesCurrent, FlightInv
   <1>9. CurrentCommitted'
     <2> SUFFICES ASSUME d'.cur # 0, UpdateFailed(d', d'.cur) PROVE FALSE
       BY DEF CurrentCommitted
@@ -235,7 +314,10 @@ LEMMA StepEnds ==
     <2>3. Len(d.ended) \in Nat /\ DOMAIN d.ended = 1..Len(d.ended)
       BY LenProperties
     <2>4. CASE k = Len(d.ended) + 1
-      BY <2>2, <2>4, <1>6, <1>3
+      <3>1. n = d.cur /\ (phase = "rolled_back" \/ phase = "abandoned")
+        BY <2>2, <2>4, <1>6
+      <3> QED
+        BY <3>1, <1>3, <1>4
     <2>5. CASE k \in 1..Len(d.ended)
       <3>1. d.ended[k] = <<d.cur, "rolled_back">> \/ d.ended[k] = <<d.cur, "abandoned">>
         BY <2>2, <2>5, <1>6
@@ -257,7 +339,8 @@ LEMMA StepConverge ==
   <1>1. leader /\ Converging # {} /\ Allowed(d, inp) /\ d' = Step(d, inp)
         /\ serves' = n /\ leader' = leader
     BY DEF Converge
-  <1>2. n \in DOMAIN d.revs /\ n \in 1..MaxRevision /\ ~UpdateFailed(d, n)
+  <1>2. /\ n \in DOMAIN d.revs /\ n \in 1..MaxRevision /\ ~UpdateFailed(d, n)
+        /\ (~InFlight(d, n) \/ d.u.phase = "committed")
     BY <1>1 DEF Converging, Allowed, ConvergeAllowed
   <1> DEFINE d0 == SetRev(d, n, [d.revs[n] EXCEPT !.result = "converged"])
              d1 == [d0 EXCEPT !.cur = n]
@@ -268,14 +351,15 @@ LEMMA StepConverge ==
       BY <2>1, StepRevision
     <2> QED
       BY <1>1, <2>2 DEF RevisionStep
-  <1>4. /\ DaemonShape(d0) /\ d0.active = FALSE /\ d0.ended = d.ended
+  <1>4. /\ DaemonShape(d0) /\ d0.active = d.active /\ d0.u = d.u /\ d0.ended = d.ended
         /\ DOMAIN d0.revs = DOMAIN d.revs
         /\ \A m \in DOMAIN d.revs :
              d0.revs[m] = IF m = n THEN [d.revs[n] EXCEPT !.result = "converged"] ELSE d.revs[m]
     BY <1>2, SetRevShape
-  <1>5. /\ DaemonShape(d1) /\ d1.active = FALSE /\ d1.cur = n /\ d1.ended = d.ended /\ d1.revs = d0.revs
+  <1>5. /\ DaemonShape(d1) /\ d1.active = d.active /\ d1.u = d.u /\ d1.cur = n /\ d1.ended = d.ended
+        /\ d1.revs = d0.revs
     BY <1>4, ShapeCur
-  <1>6. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = n /\ d'.ended = d.ended
+  <1>6. /\ DaemonShape(d') /\ d'.active = d.active /\ d'.u = d.u /\ d'.cur = n /\ d'.ended = d.ended
         /\ DOMAIN d'.revs \subseteq DOMAIN d.revs
         /\ \A m \in DOMAIN d'.revs : d'.revs[m] = d0.revs[m]
         /\ n \in DOMAIN d'.revs
@@ -291,8 +375,10 @@ LEMMA StepConverge ==
     BY <1>2, <1>6 DEF CurrentCommitted, UpdateFailed, UpdateEnded
   <1>11. ServesCurrent'
     BY <1>1, <1>6 DEF ServesCurrent
+  <1>12. FlightInv'
+    BY <1>2, <1>6 DEF FlightInv, InFlight
   <1> QED
-    BY <1>8, <1>9, <1>10, <1>11
+    BY <1>8, <1>9, <1>10, <1>11, <1>12
 
 LEMMA StepEnd ==
   ASSUME IndInv, End
@@ -311,7 +397,7 @@ LEMMA StepEnd ==
       BY <2>1, StepRevision
     <2> QED
       BY <1>1, <2>2 DEF RevisionStep
-  <1>4. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = d.cur /\ d'.ended = d.ended
+  <1>4. /\ DaemonShape(d') /\ d'.active = d.active /\ d'.u = d.u /\ d'.cur = d.cur /\ d'.ended = d.ended
         /\ DOMAIN d'.revs = DOMAIN d.revs
         /\ \A m \in DOMAIN d.revs :
              d'.revs[m] = IF m = n THEN [d.revs[n] EXCEPT !.result = "rolled_back"] ELSE d.revs[m]
@@ -322,8 +408,10 @@ LEMMA StepEnd ==
     BY <1>1, <1>4, <1>5
   <1>7. CurrentConverged' /\ CurrentCommitted' /\ ServesCurrent'
     BY <1>1, <1>2, <1>4 DEF CurrentConverged, CurrentCommitted, UpdateFailed, UpdateEnded, ServesCurrent
+  <1>8. FlightInv'
+    BY <1>4 DEF FlightInv
   <1> QED
-    BY <1>6, <1>7
+    BY <1>6, <1>7, <1>8
 
 LEMMA StepDiscard ==
   ASSUME IndInv, NEW n \in 1..MaxRevision, Discard(n)
@@ -333,7 +421,7 @@ LEMMA StepDiscard ==
         /\ d' = [d EXCEPT !.revs = [x \in DOMAIN @ \ {n} |-> @[x]]]
         /\ serves' = serves /\ leader' = leader
     BY DEF Discard
-  <1>2. /\ DaemonShape(d') /\ d'.active = FALSE /\ d'.cur = d.cur /\ d'.ended = d.ended
+  <1>2. /\ DaemonShape(d') /\ d'.active = d.active /\ d'.u = d.u /\ d'.cur = d.cur /\ d'.ended = d.ended
         /\ DOMAIN d'.revs = DOMAIN d.revs \ {n}
         /\ \A m \in DOMAIN d'.revs : d'.revs[m] = d.revs[m]
     BY <1>1 DEF DaemonShape
@@ -341,27 +429,30 @@ LEMMA StepDiscard ==
     BY <1>1, <1>2
   <1>4. CurrentConverged' /\ CurrentCommitted' /\ ServesCurrent'
     BY <1>1, <1>2 DEF CurrentConverged, CurrentCommitted, UpdateFailed, UpdateEnded, ServesCurrent
+  <1>5. FlightInv'
+    BY <1>2 DEF FlightInv
   <1> QED
-    BY <1>3, <1>4
+    BY <1>3, <1>4, <1>5
 
 LEMMA StepCrash ==
   ASSUME IndInv, Crash
   PROVE  IndInv'
-  BY DEF Crash, IndInv, TypeInv, TypeOK, CurrentConverged, CurrentCommitted, ServesCurrent
+  BY DEF Crash, IndInv, TypeInv, TypeOK, FlightInv, CurrentConverged, CurrentCommitted, ServesCurrent
 
 LEMMA StepRestart ==
   ASSUME IndInv, Restart
   PROVE  IndInv'
   <1> USE Assumptions DEF Design, Sizes, IndInv, TypeInv, TypeOK
   <1> DEFINE abInp == [k |-> "abandon"]
-             d1 == Step(d, abInp)
+             d1a == Step(d, abInp)
+             d1 == [d1a EXCEPT !.active = FALSE, !.u = NoUpdate]
   <1>1. ~leader /\ leader' = TRUE
         /\ IF d.cur = 0 THEN d' = d1 /\ serves' = 0
            ELSE LET n == d1.cur
                     inp == [k |-> "start", rev |-> n]
                 IN Allowed(d1, inp) /\ d' = Step(d1, inp) /\ serves' = n
     BY DEF Restart
-  <1>2. d1 = [d EXCEPT !.revs = [m \in DOMAIN d.revs |->
+  <1>2. d1a = [d EXCEPT !.revs = [m \in DOMAIN d.revs |->
                                    IF d.revs[m].result = "converging"
                                    THEN [d.revs[m] EXCEPT !.result = "abandoned"]
                                    ELSE d.revs[m]]]
@@ -371,13 +462,20 @@ LEMMA StepRestart ==
       BY <2>1, StepRevision
     <2> QED
       BY <2>2 DEF RevisionStep
+  <1>3a. /\ DaemonShape(d1a) /\ d1a.cur = d.cur /\ d1a.ended = d.ended
+         /\ DOMAIN d1a.revs = DOMAIN d.revs
+         /\ \A m \in DOMAIN d.revs :
+              d1a.revs[m] = IF d.revs[m].result = "converging"
+                            THEN [d.revs[m] EXCEPT !.result = "abandoned"]
+                            ELSE d.revs[m]
+    BY <1>2, ShapeRevs
   <1>3. /\ DaemonShape(d1) /\ d1.active = FALSE /\ d1.cur = d.cur /\ d1.ended = d.ended
         /\ DOMAIN d1.revs = DOMAIN d.revs
         /\ \A m \in DOMAIN d.revs :
              d1.revs[m] = IF d.revs[m].result = "converging"
                           THEN [d.revs[m] EXCEPT !.result = "abandoned"]
                           ELSE d.revs[m]
-    BY <1>2, ShapeRevs
+    BY <1>3a, ShapeFlight
   <1>4. d' = d1 /\ serves' = d.cur
     <2>1. CASE d.cur = 0
       BY <2>1, <1>1
@@ -403,13 +501,15 @@ LEMMA StepRestart ==
     BY <1>3, <1>4 DEF CurrentCommitted, UpdateFailed, UpdateEnded
   <1>9. ServesCurrent'
     BY <1>1, <1>3, <1>4 DEF ServesCurrent
+  <1>10. FlightInv'
+    BY <1>3, <1>4 DEF FlightInv
   <1> QED
-    BY <1>6, <1>7, <1>8, <1>9
+    BY <1>6, <1>7, <1>8, <1>9, <1>10
 
 LEMMA Stutter ==
   ASSUME IndInv, UNCHANGED vars
   PROVE  IndInv'
-  BY DEF vars, IndInv, TypeInv, TypeOK, DaemonShape, CurrentConverged, CurrentCommitted,
+  BY DEF vars, IndInv, TypeInv, TypeOK, FlightInv, DaemonShape, CurrentConverged, CurrentCommitted,
          UpdateFailed, UpdateEnded, ServesCurrent
 
 THEOREM IndStep == IndInv /\ [Next]_vars => IndInv'
@@ -431,8 +531,10 @@ THEOREM IndStep == IndInv /\ [Next]_vars => IndInv'
     BY <1>7, StepDiscard
   <1>8. CASE UNCHANGED vars
     BY <1>8, Stutter
+  <1>9. CASE \E phase \in {"trial", "committed"} : Moves(phase)
+    BY <1>9, StepMoves
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF Next
 
 THEOREM Invariant == Spec => []IndInv
   <1>1. Init => IndInv

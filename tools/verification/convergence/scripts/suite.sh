@@ -43,6 +43,7 @@ MC_Recovery ServeUnstarted RoutedStarted
 MC_Revisions EarlyCurrent CurrentConverged
 MC_Revisions PruneCurrent CurrentConverged
 MC_Revisions UncheckedConverge CurrentCommitted
+MC_Revisions ConvergeInFlight CurrentCommitted
 MC_Revisions StartNewest ServesCurrent
 "
 
@@ -66,7 +67,7 @@ MC_Replicas NoCommit NoRoleSwitch NoBystanderAfterCommit
 MC_Program NoCommit NoRollback NoAbandon NoDeclinedCommit
 MC_Recovery NoCommit NoAbandon NoPartialRecovery NoRecoveredRequest NoRetained NoHeldStorage
 MC_Unproven NoCommit NoHeldStorage
-MC_Revisions NoCurrent NoAbandoned NoCurrentAfterEnded
+MC_Revisions NoCurrent NoAbandoned NoCurrentAfterEnded NoCurrentInFlight
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for a complete

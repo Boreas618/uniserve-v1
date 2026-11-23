@@ -5,8 +5,9 @@
 (* `crates/daemon/src/http/node.rs` drives it).                            *)
 (*                                                                         *)
 (* A change writes its revision (its package in `source/`), and its update *)
-(* (`Updater.tla`, abstracted here to how it ended) commits or does not; a *)
-(* change whose update committed, or that took effect without one,         *)
+(* (`Updater.tla`, abstracted here to the phase it is in and how it ended) *)
+(* commits or does not; a change whose update committed, while the update  *)
+(* is still in flight or once it ended, or that took effect without one,   *)
 (* converges, which makes it `current`, and the deployment serves its      *)
 (* package; one that did not ends, and `current` stays. A leader that      *)
 (* starts again abandons the revision that converged and starts the        *)
@@ -44,12 +45,24 @@ Begin ==
        /\ d' = Step(d, [k |-> "begin", rev |-> next])
        /\ UNCHANGED <<serves, leader>>
 
-\* The change's update ends (abstracted: `Updater.tla` states how).
-Ends(phase) ==
+\* The change's update is in flight, on trial or committed (abstracted: `Updater.tla` states
+\* how it gets there); a committed update stays committed.
+Moves(phase) ==
     /\ leader /\ Converging # {}
     /\ LET n == CHOOSE x \in Converging : TRUE
        IN /\ ~\E k \in DOMAIN d.ended : d.ended[k][1] = n
-          /\ d' = [d EXCEPT !.ended = Append(@, <<n, phase>>)]
+          /\ ~d.active \/ (d.u.n = n /\ d.u.phase # "committed")
+          /\ d' = [d EXCEPT !.active = TRUE, !.u = [NoUpdate EXCEPT !.n = n, !.phase = phase]]
+    /\ UNCHANGED <<serves, leader>>
+
+\* The change's update ends, the one in flight if any (abstracted: `Updater.tla` states how):
+\* a committed one commits.
+Ends(phase) ==
+    /\ leader /\ (d.active \/ Converging # {})
+    /\ LET n == IF d.active THEN d.u.n ELSE CHOOSE x \in Converging : TRUE
+       IN /\ ~\E k \in DOMAIN d.ended : d.ended[k][1] = n
+          /\ d.active /\ d.u.phase = "committed" => phase = "committed"
+          /\ d' = [d EXCEPT !.ended = Append(@, <<n, phase>>), !.active = FALSE, !.u = NoUpdate]
     /\ UNCHANGED <<serves, leader>>
 
 \* A change that took effect without an update, or whose update committed, converges: the
@@ -85,11 +98,12 @@ Crash ==
 
 \* A leader that starts again abandons the revision that converged and starts the stored
 \* package of `current`; with no revision current, nothing serves until a change converges.
-\* `StartNewest` starts the newest stored revision instead.
+\* The update in flight went with the leader. `StartNewest` starts the newest stored revision
+\* instead.
 Restart ==
     /\ ~leader
     /\ leader' = TRUE
-    /\ LET d1 == Step(d, [k |-> "abandon"])
+    /\ LET d1 == [Step(d, [k |-> "abandon"]) EXCEPT !.active = FALSE, !.u = NoUpdate]
        IN IF d.cur = 0 THEN /\ d' = d1 /\ serves' = 0
           ELSE LET n == IF "StartNewest" \in Hazards THEN Newest(DOMAIN d1.revs) ELSE d1.cur
                    input == [k |-> "start", rev |-> n]
@@ -99,6 +113,7 @@ Restart ==
 
 Next ==
     \/ Begin \/ Converge \/ End \/ Crash \/ Restart
+    \/ \E phase \in {"trial", "committed"} : Moves(phase)
     \/ \E phase \in {"committed", "rolled_back", "abandoned"} : Ends(phase)
     \/ \E n \in 1..MaxRevision : Discard(n)
 
