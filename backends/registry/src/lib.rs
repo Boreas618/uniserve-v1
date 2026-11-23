@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub use build::{built_kernel_directories, tree_builtins};
+pub use build::{BUILD_TIMEOUT, built_kernel_directories, tree_builtins};
 pub use evoserve::abi::{Argument, Level};
 pub use evoserve_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
 pub use instance::{Budget, Entry, Instance, Module, Origin, PROBE, Span, rearm_budget, take_crossings};

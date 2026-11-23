@@ -30,8 +30,9 @@ use crate::{Error, Result};
 
 /// The wall-clock limit of one build of a root crate (J1): a build of the built-in packages from
 /// nothing takes well under a minute on a host of many cores, and a deployment's crate with
-/// dependencies of its own some minutes on one of few.
-const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// dependencies of its own some minutes on one of few. A build that runs past it fails, and so
+/// does the engine start it is part of.
+pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The host memory a build leaves free for serving.
 const BUILD_RESERVE: u64 = 8 << 30;
