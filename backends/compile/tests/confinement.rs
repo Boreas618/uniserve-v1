@@ -526,45 +526,86 @@ fn a_child_past_its_deadline_ends_with_every_process_it_started() {
     assert!(!marker.exists(), "a process of the child outlived it");
 }
 
-/// The variable that makes this test binary the process whose child the test below orphans.
+/// The variable that makes this test binary the process whose child the tests below orphan.
 const ORPHANING: &str = "COMPILE_CONFINEMENT_ORPHANING";
+
+/// In the process [`ORPHANING`] names a directory to: starts a child whose program leaves a
+/// process in a session of its own, which marks `outlived` two seconds later unless it is ended,
+/// and runs until the test kills this process.
+fn start_a_child_and_wait(directory: &Path) {
+    let _ = Child::new("sh", Duration::from_secs(60), 0)
+        .current_dir(directory)
+        .args([
+            "-c",
+            "touch started; setsid sh -c 'sleep 2; touch outlived' & sleep 60",
+        ])
+        .writable(directory)
+        .run();
+}
+
+/// Runs the test `name` of this binary as the process that starts a child in `directory`, the
+/// leader of a process group of its own, killed once its child started: by its process id alone,
+/// or by its process group, as the daemon ends an engine's session and the Storage Server shoots
+/// down an engine's group. Returns whether a process of the child outlived it.
+fn outlived_the_process_that_started_it(name: &str, directory: &Path, group: bool) -> bool {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(ORPHANING, directory)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    assert!(eventually(|| directory.join("started").exists()));
+    match group {
+        // SAFETY: signals the process group the test's own child leads.
+        true => unsafe {
+            libc::kill(-(parent.id() as libc::pid_t), libc::SIGKILL);
+        },
+        false => parent.kill().unwrap(),
+    }
+    parent.wait().unwrap();
+
+    std::thread::sleep(Duration::from_millis(3000));
+    directory.join("outlived").exists()
+}
 
 /// A child's processes end when the process that started it dies, however it dies.
 #[test]
 fn a_childs_processes_end_when_the_process_that_started_it_dies() {
     if let Some(directory) = std::env::var_os(ORPHANING) {
-        // The process that starts the child: it runs until the test kills it.
-        let directory = PathBuf::from(directory);
-        let _ = Child::new("sh", Duration::from_secs(60), 0)
-            .current_dir(&directory)
-            .args([
-                "-c",
-                "touch started; setsid sh -c 'sleep 2; touch outlived' & sleep 60",
-            ])
-            .writable(&directory)
-            .run();
+        start_a_child_and_wait(Path::new(&directory));
         return;
     }
-
     let root = tempfile::tempdir().unwrap();
-    let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_childs_processes_end_when_the_process_that_started_it_dies",
-            "--test-threads=1",
-        ])
-        .env(ORPHANING, root.path())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    assert!(eventually(|| root.path().join("started").exists()));
-    parent.kill().unwrap();
-    parent.wait().unwrap();
-
-    std::thread::sleep(Duration::from_millis(3000));
     assert!(
-        !root.path().join("outlived").exists(),
+        !outlived_the_process_that_started_it(
+            "a_childs_processes_end_when_the_process_that_started_it_dies",
+            root.path(),
+            false,
+        ),
         "a process of the child outlived the process that started it"
+    );
+}
+
+/// A child's processes end when the process group of the process that started it is killed
+/// (every process of that group at once): a process of the child that left the child's session
+/// is never left running without its limits.
+#[test]
+fn a_childs_processes_end_when_the_group_of_the_process_that_started_it_is_killed() {
+    if let Some(directory) = std::env::var_os(ORPHANING) {
+        start_a_child_and_wait(Path::new(&directory));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    assert!(
+        !outlived_the_process_that_started_it(
+            "a_childs_processes_end_when_the_group_of_the_process_that_started_it_is_killed",
+            root.path(),
+            true,
+        ),
+        "a process of the child outlived the group of the process that started it"
     );
 }

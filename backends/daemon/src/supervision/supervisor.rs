@@ -5,9 +5,12 @@
 //! inherited and its lifeline, so every engine a daemon starts is of the daemon's build. Each
 //! becomes a child of the daemon's service thread and leads a session (and so a process group) of
 //! its own: the Storage Server's shoot-down of a previous writer ends the processes it started and
-//! never the daemon, and every process the engine starts, a compile job leading a group of its own
-//! among them, stays in the engine's session. The daemon reports each exit to the asker of its
-//! launch. A process writes its own log, to the standard error it inherits from the daemon; how it
+//! never the daemon, and every process the engine starts stays in the engine's session, but for
+//! the toolchain children it runs (compile jobs, cargo): each of those is held by a reaper that
+//! leads a session of its own and ends every process of the child once the engine ends
+//! (`compile::child`), so ending the engine's session never ends the reaper before the processes
+//! it holds. The daemon reports each exit to the asker of its launch. A process writes its own
+//! log, to the standard error it inherits from the daemon; how it
 //! ended travels as its exit status, a failure it observed as its report on the process interface,
 //! and the error it ended with as its exit reason: every process inherits an exit reason file of
 //! its own (`service::exit_reason`), which the daemon reads when it reaps the process and carries
@@ -442,7 +445,8 @@ impl Supervisor {
         // A worker leads a session, and so a process group, of its own, with every process it
         // starts: the Storage Server shoots down a previous writer by its group, which ends the
         // children that may have inherited its device descriptors, and never the daemon; and the
-        // daemon ends the worker as its session, which holds the groups its compile jobs lead.
+        // daemon ends the worker as its session, and the toolchain children the worker runs end
+        // with it through their reapers' lifelines (`compile::child`).
         lead_session(&mut command);
         for reservation in &spawn.inherit {
             if let Some(held) = self.reservations.remove(reservation) {
@@ -1629,8 +1633,8 @@ mod tests {
         );
     }
 
-    /// A stop ends the engine's whole session: a process the engine started in its own group, as
-    /// a compile job leads one, ends with it, and the engine is reported only once it did.
+    /// A stop ends the engine's whole session: a process the engine started in a process group
+    /// of its own ends with it, and the engine is reported only once it did.
     #[test]
     fn a_stop_ends_every_process_of_the_engines_session() {
         let dir = tempfile::tempdir().unwrap();
