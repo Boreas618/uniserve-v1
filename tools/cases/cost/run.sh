@@ -52,6 +52,15 @@ main() {
     echo "run.sh: $out exists; move it out of the canonical path first" >&2
     exit 1
   fi
+  # The inputs the run reads, checked before it waits for the host: the rows the profile names
+  # under EVOSERVE_ARTIFACTS_DIR and the binaries.
+  for input in "$EVOSERVE_ARTIFACTS_DIR/ownership/e2/prompts/fixed-1024-1024.jsonl" \
+    "$REPO/target/release/evoserve" "$REPO/target/release/evoserve-eval"; do
+    if [ ! -s "$input" ]; then
+      echo "run.sh: $input is missing" >&2
+      exit 1
+    fi
+  done
 
   # The host's measurement lock, held until the script ends: other measurement points of the host
   # wait for it, and this run waits for theirs.

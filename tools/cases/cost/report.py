@@ -77,7 +77,9 @@ COSTS = (
     ("derived_unchecked", "step_ms"),
     ("derived_unchecked", "output_tok_s_upper"),
     ("device", "busy_share"),
-    ("device", "queue_wait_ms_per_batch"),
+    ("device", "formation_ms_per_batch"),
+    ("device", "worker_wait_ms_per_batch"),
+    ("device", "device_ms_per_batch"),
     ("buffer_pool", "us_per_step"),
     ("buffer_pool", "inputs_per_step"),
 )
@@ -310,6 +312,9 @@ def costs(bundle: Path, edges: tuple, rate: float, pool) -> dict | None:
         counters, "evoserve_scheduler_domain_seconds_total", "phase"
     )
     batches = total(counters, "evoserve_batches_total")
+    launched = total(
+        counters, "evoserve_scheduler_domain_calls_total", status="launched"
+    )
 
     step_s = length / steps
     ledger = sum(ledger_s.values()) / steps
@@ -362,10 +367,22 @@ def costs(bundle: Path, edges: tuple, rate: float, pool) -> dict | None:
             if unchecked > 0
             else None,
         },
+        # Whether the checks overlapped the device: the scheduler's time from a
+        # step's start to its batch's submission (`queue`, charged to every
+        # call of the batch), the batch's wait in its worker's queue before it
+        # ran (`launch`), and its device time, each per batch.
         "device": {
             "busy_share": stream.get("busy", 0.0) / device if device else None,
             "gap_share": stream.get("gap", 0.0) / device if device else None,
-            "queue_wait_ms_per_batch": phases.get("queue", 0.0) / batches * 1e3
+            "formation_ms_per_batch": phases.get("queue", 0.0) / launched * 1e3
+            if launched
+            else None,
+            "worker_wait_ms_per_batch": phases.get("launch", 0.0)
+            / batches
+            * 1e3
+            if batches
+            else None,
+            "device_ms_per_batch": phases.get("device", 0.0) / batches * 1e3
             if batches
             else None,
         },
@@ -564,14 +581,17 @@ def summary_md(results: dict) -> str:
                 cell(a.get("checks_share_of_step"), 2, 100.0) + " %",
                 cell(a.get("clock_bias_us_per_step")),
                 cell(a.get("device.busy_share"), 1, 100.0) + " %",
-                cell(a.get("device.queue_wait_ms_per_batch"), 2),
+                cell(a.get("device.formation_ms_per_batch"), 2),
+                cell(a.get("device.worker_wait_ms_per_batch"), 2),
+                cell(a.get("device.device_ms_per_batch"), 2),
             ]
         )
     header = ["c", "step ms", "ledger ops/step", "inputs/step"]
     header += ["ledger µs/step", "answers µs/step", "checks µs/step"]
     header += ["batch ms", "checks µs/batch"]
     header += ["checks share", "bias µs/step", "device busy"]
-    header += ["batch wait ms"]
+    header += ["formation ms/batch", "worker wait ms/batch"]
+    header += ["device ms/batch"]
     lines += ["", "## EvoServe: the checks per step", "", COST_NOTE, ""]
     lines += table(header, rows)
 
