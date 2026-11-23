@@ -2349,16 +2349,46 @@ mod tests {
         })
     }
 
-    /// The positions the engine was told, in order.
-    fn positions(engine: &ScriptedEngine) -> Vec<u64> {
-        engine
+    /// The commands the engine received, in order, up to and including the first one `last`
+    /// accepts.
+    ///
+    /// The client's writer delivers commands to the scripted engine's thread asynchronously, so
+    /// a command sent before the stream ended may still be in flight when the test reads; the
+    /// read waits for the command the test expects last instead of taking what has arrived.
+    /// It stops early when the engine's thread ends or nothing arrives for ten seconds, and the
+    /// caller's assertion then reports what did arrive.
+    fn commands_until(
+        engine: &ScriptedEngine,
+        last: impl Fn(&wire::command::Kind) -> bool,
+    ) -> Vec<wire::command::Kind> {
+        let mut commands = Vec::new();
+        while let Ok(command) = engine
             .commands
-            .try_iter()
-            .filter_map(|command| match command.kind {
-                Some(wire::command::Kind::Consumed(consumed)) => Some(consumed.events),
-                _ => None,
-            })
-            .collect()
+            .recv_timeout(std::time::Duration::from_secs(10))
+        {
+            let Some(kind) = command.kind else {
+                continue;
+            };
+            let done = last(&kind);
+            commands.push(kind);
+            if done {
+                break;
+            }
+        }
+        commands
+    }
+
+    /// The positions the engine was told, in order, up to the report of position `last`.
+    fn positions(engine: &ScriptedEngine, last: u64) -> Vec<u64> {
+        commands_until(engine, |kind| {
+            matches!(kind, wire::command::Kind::Consumed(consumed) if consumed.events == last)
+        })
+        .into_iter()
+        .filter_map(|kind| match kind {
+            wire::command::Kind::Consumed(consumed) => Some(consumed.events),
+            _ => None,
+        })
+        .collect()
     }
 
     /// A stream reports the position its consumer reached every half window and at its end,
@@ -2375,7 +2405,7 @@ mod tests {
         drop(client);
         // The window's two halves, then the terminal event.
         assert_eq!(
-            positions(&engine),
+            positions(&engine, tokens as u64 + 1),
             [REPORT_EVERY, 2 * REPORT_EVERY, tokens as u64 + 1]
         );
     }
@@ -2443,7 +2473,9 @@ mod tests {
         while stream.recv().await.is_some() {}
         drop(stream);
         drop(client);
-        let commands: Vec<_> = engine.commands.try_iter().filter_map(|c| c.kind).collect();
+        let commands = commands_until(&engine, |kind| {
+            matches!(kind, wire::command::Kind::Consumed(consumed) if consumed.events == tokens as u64 + 1)
+        });
         let cancelled = commands
             .iter()
             .position(|kind| matches!(kind, wire::command::Kind::Cancel(_)))
