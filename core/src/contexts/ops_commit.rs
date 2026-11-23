@@ -132,6 +132,7 @@ pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, sna
     &&& commit_map_at(pre, p, snaps, post.shared@[p.group as int].map_view(), nc, 0)
     &&& post.ever@ == add_prefixes(pre.ever@, r2, (m + 1) as nat)
     &&& q.rec@ == r2
+    &&& q.inputs@ == p.inputs@
     &&& q.group == p.group
     &&& spec_chain_ok(q, b)
     &&& spec_req_shape(q, nc, ni, b)
@@ -331,6 +332,7 @@ pub(crate) proof fn lemma_block_digest_prefix(
     after: nat,
     s1: Seq<Token>,
     s2: Seq<Token>,
+    x: Seq<Placeholder>,
     k: int,
     b: nat,
 )
@@ -341,7 +343,7 @@ pub(crate) proof fn lemma_block_digest_prefix(
         s1.len() <= s2.len(),
         s2.subrange(0, s1.len() as int) =~= s1,
     ensures
-        spec_block_digest(ver, c, by_content, after, s1, k, b) == spec_block_digest(ver, c, by_content, after, s2, k, b),
+        spec_block_digest(ver, c, by_content, after, s1, x, k, b) == spec_block_digest(ver, c, by_content, after, s2, x, k, b),
 {
     let bi = b as int;
     let e = (k + 1) * bi;
@@ -351,12 +353,16 @@ pub(crate) proof fn lemma_block_digest_prefix(
         assert(s2.subrange(0, s1.len() as int)[i] == s2[i]);
     };
     if by_content {
+        let kk = (k + 1) as nat;
+        assert(((kk - 1) * b) as int == k * bi && (kk * b) as int == e) by (nonlinear_arith)
+            requires kk as int == k + 1, bi == b as int, k >= 0, e == (k + 1) * bi;
         assert(s1.subrange(k * bi, e) =~= s2.subrange(k * bi, e));
+        assert(spec_block_words(s1, x, kk, b) == spec_block_words(s2, x, kk, b));
     } else {
         assert(((k + 1) as nat * b) as int == e) by (nonlinear_arith)
             requires k >= 0, e == (k + 1) * bi, bi == b as int;
         assert(s1.subrange(0, e) =~= s2.subrange(0, e));
-        lemma_chain_prefix(s1, s2, (k + 1) as nat, b);
+        lemma_chain_prefix(s1, s2, x, (k + 1) as nat, b);
         assert(s1.subrange(e, e + after as int) =~= s2.subrange(e, e + after as int));
     }
 }
@@ -992,6 +998,7 @@ impl Contexts {
         let mut req = Request {
             state: RequestState::Free,
             rec: Vec::new(),
+            inputs: Vec::new(),
             n: 0,
             group: 0,
             chain: Vec::new(),
@@ -1020,16 +1027,16 @@ impl Contexts {
             lemma_div_is_ordered(p.rec@.len() as int, r2.len() as int, bi);
             lemma_div_floor(p.rec@.len() as int, bi);
             assert forall|k: int| 0 <= k < req.chain@.len() implies
-                (#[trigger] req.chain@[k]).0@ == spec_chain(req.rec@, k as nat, b as nat)
+                (#[trigger] req.chain@[k]).0@ == spec_chain(req.rec@, req.inputs@, k as nat, b as nat)
             by {
                 assert(k * bi <= p.rec@.len()) by (nonlinear_arith)
                     requires 0 <= k, k <= lq, lq * bi <= p.rec@.len(), bi >= 1;
                 assert(((k as nat) * (b as nat)) as int == k * bi);
                 assert(req.rec@.subrange(0, k * bi) =~= p.rec@.subrange(0, k * bi));
-                lemma_chain_prefix(p.rec@, req.rec@, k as nat, b as nat);
+                lemma_chain_prefix(p.rec@, req.rec@, p.inputs@, k as nat, b as nat);
             };
         }
-        keys::extend_chain(&mut req.chain, req.rec.as_slice(), b);
+        keys::extend_chain(&mut req.chain, req.rec.as_slice(), req.inputs.as_slice(), b);
 
         // The positions the steps still in flight reserve past the landing one.
         let rest_bound = Self::sum_bounds(&req.steps, Ghost(pre.max_len as nat));
@@ -1072,8 +1079,9 @@ impl Contexts {
                 forall|cc: int| 0 <= cc < mask@.len() ==> (#[trigger] mask@[cc] == commit_snap(pre, p, snaps@, cc)),
                 r2 == p.steps@[0].record@,
                 req.rec@ == r2,
+                req.inputs@ == p.inputs@,
                 req.chain@.len() == (r2.len() as int) / (b as int) + 1,
-                forall|j: int| 0 <= j < req.chain@.len() ==> (#[trigger] req.chain@[j]).0@ == spec_chain(r2, j as nat, b as nat),
+                forall|j: int| 0 <= j < req.chain@.len() ==> (#[trigger] req.chain@[j]).0@ == spec_chain(r2, req.inputs@, j as nat, b as nat),
                 req.tab@.len() == nc,
                 forall|cc: int| 0 <= cc < nc ==> (#[trigger] req.tab@[cc])@.len() == ni,
                 forall|cc: int, k: int| 0 <= cc < c && 0 <= k < ni ==>
@@ -1101,6 +1109,7 @@ impl Contexts {
                     &mut row,
                     &mut map,
                     &req.rec,
+                    &req.inputs,
                     &req.chain,
                     ver,
                     b,
@@ -1125,6 +1134,7 @@ impl Contexts {
                     &mut row,
                     &mut map,
                     &req.rec,
+                    &req.inputs,
                     &req.chain,
                     ver,
                     b,
@@ -1245,6 +1255,7 @@ impl Contexts {
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
         rec: &Vec<Token>,
+        inputs: &Vec<Placeholder>,
         chain: &Vec<Key>,
         ver: usize,
         b: usize,
@@ -1275,8 +1286,9 @@ impl Contexts {
             rest_len as int == commit_rest(pre.reqs@[r]).len(),
             old(row)@ == pre.reqs@[r].tab@[c as int]@,
             rec@ == pre.reqs@[r].steps@[0].record@,
+            inputs@ == pre.reqs@[r].inputs@,
             chain@.len() == (rec@.len() as int) / (b as int) + 1,
-            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, j as nat, b as nat),
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, inputs@, j as nat, b as nat),
             old(map).wf(),
             commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, 0),
         ensures
@@ -1353,8 +1365,9 @@ impl Contexts {
                 decl.after <= 1,
                 decl.by_content ==> decl.after == 0,
                 rec@ == p.steps@[0].record@,
+                inputs@ == p.inputs@,
                 chain@.len() == (rec@.len() as int) / (b as int) + 1,
-                forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, j as nat, b as nat),
+                forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, inputs@, j as nat, b as nat),
                 row@.len() == ni,
                 forall|k2: int| 0 <= k2 < ni ==> if lo as int <= k2 < k as int {
                     commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
@@ -1394,7 +1407,7 @@ impl Contexts {
                             assert(commit_full(pre, p, c as int, k as int));
                             assert((k + 1) * b + decl.after <= rec@.len());
                         }
-                        let d = keys::block_digest(ver, c, decl.by_content, decl.after, rec.as_slice(), chain, k, b);
+                        let d = keys::block_digest(ver, c, decl.by_content, decl.after, rec.as_slice(), inputs.as_slice(), chain, k, b);
                         if map.contains_key(&d) {
                             mapped.push((c, k, d));
                             proof {
@@ -1496,6 +1509,7 @@ impl Contexts {
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
         rec: &Vec<Token>,
+        inputs: &Vec<Placeholder>,
         chain: &Vec<Key>,
         ver: usize,
         b: usize,
@@ -1516,8 +1530,9 @@ impl Contexts {
             boundary as int == commit_boundary(pre, pre.reqs@[r]),
             old(row)@ == pre.reqs@[r].tab@[c as int]@,
             rec@ == pre.reqs@[r].steps@[0].record@,
+            inputs@ == pre.reqs@[r].inputs@,
             chain@.len() == (rec@.len() as int) / (b as int) + 1,
-            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, j as nat, b as nat),
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec@, inputs@, j as nat, b as nat),
             old(map).wf(),
             commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, 0),
         ensures
@@ -1552,7 +1567,7 @@ impl Contexts {
             assert(((idx + 1) as int) * bi == boundary as int);
         }
 
-        let d = keys::snap_digest(ver, c, rec.as_slice(), chain, boundary, b);
+        let d = keys::snap_digest(ver, c, rec.as_slice(), inputs.as_slice(), chain, boundary, b);
         let ghost m0 = map.map_view();
         if map.contains_key(&d) {
             mapped.push((c, idx, d));
@@ -2198,7 +2213,7 @@ proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: int, snaps: 
                     c as nat,
                     post.decls@[c].by_content,
                     post.decls@[c].after as nat,
-                    req.rec@,
+                    req.rec@, req.inputs@,
                     k,
                     post.block_size as nat,
                 ),
@@ -2259,6 +2274,7 @@ proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: int, snaps: 
                         pre.decls@[c].by_content,
                         pre.decls@[c].after as nat,
                         r2,
+                        p.inputs@,
                         k,
                         pre.block_size as nat,
                     ),
@@ -2274,7 +2290,7 @@ proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: int, snaps: 
                         assert((k + 1) * b <= p.n as int);
                         assert(k >= 0);
                         lemma_block_digest_prefix(
-                            pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.rec@, r2, k, b as nat);
+                            pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.rec@, r2, p.inputs@, k, b as nat);
                         assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
                     }
                 }

@@ -17,6 +17,15 @@
 //!   record, which reaches the cached prefix with no step. The backend's execution cache takes
 //!   the request's immutable parameters ([`Admit`]), and the model is asked what the request
 //!   computes next ([`Next`]).
+//! - **Inputs** ([`Arrival::inputs`]): an input of the prompt (an image) takes rows of the
+//!   record, one position each ([`Placeholder`]); the record's tokens there are the placeholder
+//!   its text stands at them. The keys of the blocks holding its rows cover its digest and the
+//!   rows they hold, so a prefix is shared only with requests whose inputs there are the same.
+//!   A step whose positions reach rows of an input computes the input with its function before
+//!   the step's forward, on the same stream, and writes those rows into the model's context
+//!   keyed by content ([`LaunchRow::encodes`]), as vLLM schedules an input's encoder with the
+//!   step that reaches its placeholder; the model's `next` reads the inputs ([`Next::inputs`])
+//!   to place its steps.
 //! - **The model's answer** ([`Next::answer`]) states the positions of the request's next step,
 //!   clamped to the step bound and the request's length (a resource limit), as the scheduler's
 //!   `Demand`. Every model reads the same facts: the prompt, the positions computed and in
@@ -106,6 +115,7 @@ use std::collections::BTreeMap;
 use vstd::prelude::*;
 
 use crate::collections::{DenseMap, FifoQueue};
+pub use crate::contexts::Placeholder;
 use crate::contexts::{
     BlockKey, ContextDecl, Contexts, Input as CtxInput, Output as CtxOutput, RequestState,
 };
@@ -137,6 +147,9 @@ pub struct Arrival {
     /// The request's immutable execution parameters (sampling, bias, bad words, extras), opaque
     /// to the core: they reach the backend's execution cache through [`Admit`].
     pub params: Vec<u8>,
+    /// The prompt's inputs, in the order of their positions: each takes rows of the prompt that
+    /// no other input takes, at least one.
+    pub inputs: Vec<Placeholder>,
 }
 
 /// Why a request's record ended.
@@ -151,8 +164,8 @@ pub enum End {
     /// A step of the request failed, or its result was one no machine takes.
     Failed,
     /// The arrival was refused: a request of that number is served already, its prompt is empty
-    /// or no shorter than the length limit, its group does not exist, or the scheduler is
-    /// draining.
+    /// or no shorter than the length limit, its inputs are not rows of its prompt in order, its
+    /// group does not exist, or the scheduler is draining.
     Refused,
     /// The scheduler was drained: the request leaves it unfinished, its committed tokens told,
     /// and may continue elsewhere from them.
@@ -195,6 +208,11 @@ pub struct LaunchRow {
     pub staged: Option<(usize, usize)>,
     /// Whether the row samples a token after its last position.
     pub samples: bool,
+    /// The inputs some row of which lies in the step's positions `[base, base + bound)`, in the
+    /// order of their positions: before the row's forward, on its stream, the worker computes
+    /// each with its function and writes the rows of it in those positions into the model's
+    /// context keyed by content, which the forward reads there.
+    pub encodes: Vec<Placeholder>,
 }
 
 /// A request's facts, as the model's `next` reads them.
@@ -298,6 +316,7 @@ pub struct Next {
     asked: u64,
     request: RequestId,
     view: RequestView,
+    inputs: Vec<Placeholder>,
 }
 
 /// A step's reservation, asked of the buffer pool: place every page of the request's appended
@@ -409,6 +428,13 @@ impl Next {
     /// The request's facts the model reads.
     pub fn view(&self) -> RequestView {
         self.view
+    }
+
+    /// The prompt's inputs, in the order of their positions. An input's rows are held by the
+    /// request's contexts once they are computed (`offset + length <= computed`); a step that
+    /// reaches rows of an input computes it ([`LaunchRow::encodes`]).
+    pub fn inputs(&self) -> &Vec<Placeholder> {
+        &self.inputs
     }
 
     /// The model's answer: the function and the positions of the request's next step, or none.
@@ -907,6 +933,71 @@ fn copy_indices(indices: &Vec<usize>) -> (res: Vec<usize>)
     }
     proof {
         assert(out@ =~= indices@);
+    }
+    out
+}
+
+/// A copy of `inputs`.
+fn copy_inputs(inputs: &Vec<Placeholder>) -> (res: Vec<Placeholder>)
+    ensures
+        res@ == inputs@,
+{
+    let mut out: Vec<Placeholder> = Vec::with_capacity(inputs.len());
+    let mut i: usize = 0;
+    while i < inputs.len()
+        invariant
+            i <= inputs@.len(),
+            out@ == inputs@.subrange(0, i as int),
+        decreases inputs@.len() - i,
+    {
+        out.push(inputs[i]);
+        i += 1;
+        proof {
+            assert(out@ =~= inputs@.subrange(0, i as int));
+        }
+    }
+    proof {
+        assert(out@ =~= inputs@);
+    }
+    out
+}
+
+/// Whether `inputs` are rows of a prompt of `len` positions, in order: each takes at least one
+/// row, and starts at or past the end of the one before it.
+fn inputs_within(inputs: &Vec<Placeholder>, len: usize) -> bool {
+    let mut end: usize = 0;
+    let mut i: usize = 0;
+    while i < inputs.len()
+        invariant
+            i <= inputs@.len(),
+        decreases inputs@.len() - i,
+    {
+        let p = &inputs[i];
+        if p.length == 0 || p.offset < end || p.offset > len || p.length > len - p.offset {
+            return false;
+        }
+        end = p.offset + p.length;
+        i += 1;
+    }
+    true
+}
+
+/// The inputs of `inputs` some row of which lies in the positions `[base, top)`, in order.
+fn encodes_of(inputs: &Vec<Placeholder>, base: usize, top: usize) -> Vec<Placeholder> {
+    let mut out: Vec<Placeholder> = Vec::new();
+    let mut i: usize = 0;
+    while i < inputs.len()
+        invariant
+            i <= inputs@.len(),
+        decreases inputs@.len() - i,
+    {
+        let p = inputs[i];
+        // The end of the input's rows, saturated (an arrival's inputs end within its prompt).
+        let end = if p.length > usize::MAX - p.offset { usize::MAX } else { p.offset + p.length };
+        if p.offset < top && base < end {
+            out.push(p);
+        }
+        i += 1;
     }
     out
 }

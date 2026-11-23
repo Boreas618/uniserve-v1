@@ -188,11 +188,32 @@ pub struct Step {
     pub(crate) record: Ghost<Seq<Token>>,
 }
 
+/// An input of a prompt (vLLM `PlaceholderRange` with the input's `mm_hash`): positions
+/// `[offset, offset + length)` of the record are the rows the model's function `function`
+/// computes for the input whose content digest is `digest`. The record's tokens there are the
+/// placeholder the prompt's text stands at them; the keys of the blocks holding them cover the
+/// digest and the rows (`keys::spec_rows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placeholder {
+    /// The model function that computes the input's rows (an index into the deployment's
+    /// function table).
+    pub function: u32,
+    /// The first position of the input's rows.
+    pub offset: usize,
+    /// The rows the input takes, one position each.
+    pub length: usize,
+    /// The digest of the input's content.
+    pub digest: Key,
+}
+
 /// Request context record held inside [`Contexts`].
 pub struct Request {
     pub state: RequestState,
     /// Committed token record (prompt followed by committed generated tokens).
     pub rec: Vec<Token>,
+    /// The prompt's inputs, in the order of their positions; immutable while the request is
+    /// registered.
+    pub inputs: Vec<Placeholder>,
     /// Committed position currently held in this request's contexts.
     pub n: usize,
     /// Group currently hosting this request's contexts.
@@ -217,7 +238,7 @@ pub struct Request {
 pub enum Input {
     /// Register a waiting request with its home group and prompt tokens, in the lowest free
     /// slot or a new one.
-    AddRequest { home: usize, prompt: Vec<Token> },
+    AddRequest { home: usize, prompt: Vec<Token>, inputs: Vec<Placeholder> },
     /// Admit waiting request `request`, mapping the deepest prefix all contexts reach.
     Admit { request: usize },
     /// Reserve `bound` positions for `request`'s next step past `upper(r)`, and each appended
@@ -655,6 +676,7 @@ impl Clone for Request {
         Self {
             state: self.state,
             rec: self.rec.clone(),
+            inputs: self.inputs.clone(),
             n: self.n,
             group: self.group,
             chain: self.chain.clone(),
@@ -672,6 +694,7 @@ impl core::fmt::Debug for Request {
         f.debug_struct("Request")
             .field("state", &self.state)
             .field("rec", &self.rec)
+            .field("inputs", &self.inputs)
             .field("n", &self.n)
             .field("group", &self.group)
             .field("tab", &self.tab)
@@ -685,6 +708,7 @@ impl PartialEq for Request {
     fn eq(&self, other: &Self) -> bool {
         self.state == other.state
             && self.rec == other.rec
+            && self.inputs == other.inputs
             && self.n == other.n
             && self.group == other.group
             && self.chain == other.chain
@@ -699,9 +723,10 @@ impl Eq for Request {}
 impl Clone for Input {
     fn clone(&self) -> Self {
         match self {
-            Self::AddRequest { home, prompt } => Self::AddRequest {
+            Self::AddRequest { home, prompt, inputs } => Self::AddRequest {
                 home: *home,
                 prompt: prompt.clone(),
+                inputs: inputs.clone(),
             },
             Self::Admit { request } => Self::Admit { request: *request },
             Self::Pick { request, bound } => Self::Pick {

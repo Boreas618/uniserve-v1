@@ -222,7 +222,12 @@ pub fn step(machine: &mut Contexts, input: ContextInput) -> Vec<ContextOutput> {
 pub fn landed(machine: &mut Contexts, prompt: Vec<u32>) -> usize {
     let request = machine.requests().len();
     let length = prompt.len();
-    step(machine, ContextInput::AddRequest { home: 0, prompt });
+    let input = ContextInput::AddRequest {
+        home: 0,
+        prompt,
+        inputs: Vec::new(),
+    };
+    step(machine, input);
     step(machine, ContextInput::Admit { request });
     let picked = step(
         machine,
@@ -309,6 +314,7 @@ pub fn arrive(
         },
         home: 0,
         params: Vec::new(),
+        inputs: Vec::new(),
     }));
     settled(machine)
 }

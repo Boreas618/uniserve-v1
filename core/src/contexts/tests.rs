@@ -41,7 +41,12 @@ fn mtp() -> ContextDecl {
 }
 
 fn add(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
-    match take(m, Input::AddRequest { home, prompt }).as_slice() {
+    let input = Input::AddRequest {
+        home,
+        prompt,
+        inputs: Vec::new(),
+    };
+    match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
         other => panic!("expected Added, got {other:?}"),
     }

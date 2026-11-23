@@ -162,3 +162,13 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - Rust -> TLC: 5/5 positive traces accepted (144 inputs), 9/9 tampered traces rejected.
   - TLC -> Rust: 2,000 behaviours per configuration, 0 mismatches. Behaviours are shorter than in entry 12 (`MC_Text` 12,893 steps, `MC_Hybrid` 10,226, `MC_Window` 9,839, `MC_Content` 9,410, `MC_Handoff` 6,428, `MC_Groups` 12,810, `MC_Mtp` 19,310), because a request now ends by `Discard` in most states.
   - The complete design searches (`suite.sh design`) were not rerun.
+
+## 14. Inputs of a prompt keyed into the chain, 2026-11-30
+
+- **Model and code:** the model is unchanged: its tokens are abstract, so a prompt whose input rows stand in the record as their identities is a record like any other, and the TLAPS proof of entry 13 covers it. `MC_Inputs` searches such prompts (two requests whose texts are the same and whose inputs differ, a context keyed by prefix and one keyed by content, `MaxForgets = 1`, `MaxPreempts = 1`). Hazard `RowsUnkeyed` is a definition override of `BlockKey` in that configuration (`InputBlockKey`): a key over the prompt's placeholder tokens instead of the rows' identities. The shipped layer chains each block with the words of every `Placeholder` that lies in it (where its rows start in the block, the first of them, how many, the input's digest: `keys::spec_rows`); a block with no input row chains its tokens alone, so the digests of text-only records are unchanged.
+- **Prediction:** `MC_Inputs` holds every invariant; `RowsUnkeyed` violates `Keyed` (the first published block's content is not that of its key) and, searched against `Coherent` alone, a request with the other input maps the first request's block.
+- **Outcome:**
+  - `MC_Inputs`: 19,819,053 states generated, 2,256,245 distinct, depth 49, no violation (2 min, 8 workers).
+  - `HAZARDS=RowsUnkeyed`: `Keyed` violated after `Admit`, `Pick`, `Placed`, `Forward`, `Commit` of `r1`; with `ONLY=Coherent`: `Coherent` violated at `Admit("r2")`, which maps `r1`'s block of input `x` under the masked key.
+  - Witnesses `NoHit` (a reused slot maps the block of its input's rows it published) and `NoReused` are reached.
+  - Logs: `artifacts/ownership/core-serving-rows/tlc/`.

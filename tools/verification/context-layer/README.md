@@ -63,6 +63,7 @@ The model of the context layer: the operations the base performs on the contexts
 | `MC_Content` | One context declared `content` alone; two requests of different prefixes whose blocks share inputs |
 | `MC_Handoff` | The hybrid declaration, one request, two groups, up to two changes of group, a lost step |
 | `MC_Groups` | The hybrid declaration, two requests whose prompts share a block, each on a group of its own, one change of group: the blocks a request brings meet those the other published there |
+| `MC_Inputs` | A multimodal prompt: two requests whose prompts hold the rows of different inputs at the same positions (a row stands in the record as its identity, as the shipped keys cover the input's digest and the rows of each block), a context keyed by prefix and one keyed by content, a reused slot and a preemption. Hazard `RowsUnkeyed` (the configuration's `BlockKey <- InputBlockKey`) keys blocks by the placeholder tokens alone and violates `Keyed` and `Coherent` |
 | `MC_Mtp` | Qwen3.6's multi-token prediction head: an appended context declared `ahead(1)` and `after(1)`; two requests that share their first block's tokens but not the token after it; drafts and a slot reused by the same prompt, which maps the blocks it published before |
 
 ## The model's actions in the tree
@@ -71,7 +72,7 @@ The model of the context layer: the operations the base performs on the contexts
 | --- | --- |
 | `Admit`, `Pick`, `Placed`, `Short`, `Forward`, `Commit`, `Withdraw`, `Discard`, `Preempt`, `Reclaim`, `Learned`, `Fault`, `Replace`, `Move`, `Forget`, `AddRequest` | The inputs of `evoserve_core::contexts::Contexts` (`core/src/contexts/`), one verified operation each (`ops_*.rs`), with the 1-to-1 `spec fn` of each action in `spec.rs`. The serving machine composes it with the core `Requests` and `Scheduler`; a reservation (`Output::Picked`) is performed as a buffer-pool grow, answered by `Placed` or `Short` |
 
-Keys are SHA-256 chain digests (`core/src/contexts/keys.rs`): a request's record is chained block by block once, and a key is the digest of the declaration's version, the context, its form, the chain value of the prefix it covers and the `after` tokens past it. Named backend assumption H1: these digests do not collide. The model's keys are their token preimages; the shipped layer compares digests, and its proof keeps every shared block a request maps the block under the digest of the request's own key for it, which H1 makes the block of the request's own prefix.
+Keys are SHA-256 chain digests (`core/src/contexts/keys.rs`): a request's record is chained block by block once, each block with the digest and the rows of every input of the prompt that lies in it (`Placeholder`), and a key is the digest of the declaration's version, the context, its form, the chain value of the prefix it covers and the `after` tokens past it. The model's tokens are abstract: an input's row is a token of its own, its identity, which is what the shipped chain covers (`MC_Inputs`). Named backend assumption H1: these digests do not collide. The model's keys are their token preimages; the shipped layer compares digests, and its proof keeps every shared block a request maps the block under the digest of the request's own key for it, which H1 makes the block of the request's own prefix.
 
 ## Running the checks
 
