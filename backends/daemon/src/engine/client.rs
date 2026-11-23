@@ -128,11 +128,6 @@ pub enum EngineOp {
         media: Option<wire::JobMedia>,
         failure: Option<wire::JobFailure>,
     },
-    /// Replaces the serving generation's packages with the program's at the next step boundary
-    /// (`Effect::Program`) when their modules differ in host code alone, or reports that a
-    /// module's device slice or the device probes differ (`swapped = false`), a generation's
-    /// change.
-    ApplyProgram(Program),
     /// Evaluates registered wasm `Controller` packages with current options, optional active
     /// update trial context, time-series snapshot and lifecycle events: with a trial or events
     /// every controller (an update's judgment, an event every controller observes), otherwise
@@ -157,7 +152,7 @@ pub enum EngineOp {
     },
 }
 
-/// A generation's packages as a program replaces them ([`EngineOp::ApplyProgram`]): the
+/// A generation's packages as a program replaces them ([`EngineClient::take_program`]): the
 /// built-in packages and the deployment's package.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -1169,7 +1164,6 @@ impl EngineClient {
                 media,
                 failure,
             } => self.format_job(session, jobs, media, failure).await,
-            EngineOp::ApplyProgram(program) => self.apply_program(program).await,
             EngineOp::Series(metrics) => self.series(metrics).await,
             EngineOp::TuneControllers {
                 options,
@@ -1393,6 +1387,48 @@ impl EngineClient {
             None => Ok(EngineReply::Empty),
             other => Err(unexpected("tune", other)),
         }
+    }
+
+    /// Has the engine replace the serving generation's packages with `taken`'s at its next step
+    /// boundary when their modules differ in host code alone, or report that a module's device
+    /// slice or the device probes differ (`swapped = false`), a generation's change; as the
+    /// updater's `program` asks of this engine. An engine takes a program only for one the
+    /// updater asked for: the effect is handed back with the engine's reply, or with why none
+    /// came within `bound`, and its end is made by consuming it.
+    ///
+    /// A program the updater did not ask for cannot be sent:
+    ///
+    /// ```compile_fail,E0061
+    /// use daemon::engine::client::{EngineClient, Program};
+    ///
+    /// async fn swap(client: &EngineClient, taken: Program) {
+    ///     let _ = client.take_program(taken, std::time::Duration::from_secs(1)).await;
+    /// }
+    /// ```
+    ///
+    /// Nor is there an operation of the daemon's own that carries one:
+    ///
+    /// ```compile_fail,E0599
+    /// use daemon::engine::client::{EngineOp, Program};
+    ///
+    /// fn swap(taken: Program) -> EngineOp {
+    ///     EngineOp::ApplyProgram(taken)
+    /// }
+    /// ```
+    pub async fn take_program(
+        &self,
+        program: evoserve_core::updater::Program,
+        taken: Program,
+        bound: std::time::Duration,
+    ) -> (evoserve_core::updater::Program, Result<EngineReply, String>) {
+        let reply = match tokio::time::timeout(bound, self.apply_program(taken)).await {
+            Ok(reply) => reply,
+            Err(_) => Err(format!(
+                "the engine did not answer within {}s",
+                bound.as_secs()
+            )),
+        };
+        (program, reply)
     }
 
     async fn apply_program(&self, program: Program) -> Result<EngineReply, String> {
