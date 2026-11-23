@@ -29,4 +29,12 @@ host_tier = false
 [package.metadata.evoserve.scheduler_config]
 chunked_prefill_size = 8192
 
+# Kernel compilation only: a CUDA compile job runs `max_jobs` (4) compiler processes at once, and
+# the built-in kernel package's largest translation units take more than the default 4 GiB
+# reservation together; the job's reservation covers its four processes.
+[package.metadata.evoserve.compile_config.peak_memory]
+triton = "8GiB"
+cute_dsl = "10GiB"
+cuda = "16GiB"
+
 [workspace]

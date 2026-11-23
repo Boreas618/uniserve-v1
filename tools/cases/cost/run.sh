@@ -7,8 +7,8 @@
 #
 # Writes artifacts/ownership/e2/<system>/<run>/: the harness bundle of each point (`<point>/`),
 # the server's log (`server-logs/`), harness.log, the resolved plan (plan.json), the build it
-# measures (build.txt), and the host's state before and after (host-start.txt, host-end.txt: load,
-# memory, GPU processes). The directory must not exist yet: earlier evidence is moved out of the
+# measures (build.txt), the host's state before and after (host-start.txt, host-end.txt: load,
+# memory, GPU processes), and for EvoServe its cost counters once a second (metrics.jsonl). The directory must not exist yet: earlier evidence is moved out of the
 # canonical path by hand, never overwritten. Whatever the outcome, the run's server processes are
 # stopped before the lock is released.
 set -uo pipefail
@@ -112,11 +112,22 @@ main() {
   cd "$REPO"
   profile=tools/cases/cost/profiles.toml
   target/release/evoserve-eval plan --config "$profile" "$selection" > "$out/plan.json"
+  # EvoServe's cost counters, scraped once a second over the server's life (metrics.jsonl): the
+  # harness's own read of the deployment's store is a statement the store's SQL does not serve.
+  sampler=
+  if [ "$system" = evoserve ]; then
+    python3 "$HERE/sample_metrics.py" http://127.0.0.1:18831/metrics "$out/metrics.jsonl" &
+    sampler=$!
+  fi
   timeout --signal=TERM --kill-after=120 "$limit" \
     target/release/evoserve-eval run --config "$profile" "$selection" \
     --output-root "$out" --launch-timeout-s 1800 "${reuse[@]}" > "$out/harness.log" 2>&1
   status=$?
   echo "exit status $status" >> "$out/harness.log"
+  if [ -n "$sampler" ]; then
+    kill "$sampler" 2>/dev/null
+    wait "$sampler" 2>/dev/null
+  fi
 
   # The harness stops its deployment; one stopped at the limit may leave the server behind, so
   # every process of this system's server ends here: SIGTERM, then SIGKILL after a grace. A server

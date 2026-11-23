@@ -23,7 +23,7 @@ import json
 import re
 import statistics
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 SYSTEMS = ("evoserve", "vllm", "sglang")
@@ -55,6 +55,8 @@ METRICS = (
 COSTS = (
     ("step_ms",),
     ("steps_per_batch",),
+    ("batch_ms",),
+    ("checks_us_per_batch",),
     ("ledger", "operations_per_step"),
     ("ledger", "inputs_per_step"),
     ("ledger", "us_per_step"),
@@ -82,7 +84,8 @@ COSTS = (
 
 SERIES = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(?:\{(.*)\})?$")
 LABEL = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\.)*")')
-STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?")
+STAMP = re.compile(r"(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})")
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def series(key: str) -> tuple[str, dict[str, str]]:
@@ -94,26 +97,47 @@ def series(key: str) -> tuple[str, dict[str, str]]:
     return match.group(1), {name: json.loads(text) for name, text in pairs}
 
 
-def increases(bundle: Path) -> dict:
-    """Read each counter's increase over a point's window.
+def grouped(before: dict, after: dict) -> dict:
+    """Group the increases of the series `after` holds by metric name.
 
-    The result maps a metric name to one `(labels, increase)` per series:
-    what the store held after the window less what it held before it.
+    The result maps a metric name to one `(labels, increase)` per series.
+    """
+    out: dict = {}
+    for key, value in after.items():
+        if value is None:
+            continue
+        name, labels = series(key)
+        increase = value - (before.get(key) or 0.0)
+        out.setdefault(name, []).append((labels, increase))
+    return out
+
+
+def increases(bundle: Path, start: float, end: float) -> tuple[dict, float]:
+    """Read each counter's increase over a point's window, and its span.
+
+    The harness's reads of the store just before and after the window
+    (`server_metrics.json`) are used when it holds them, spanning the window
+    itself; otherwise the run's once-a-second scrapes (`metrics.jsonl` beside
+    the bundle), the scrape nearest each edge, spanning the time between the
+    two scrapes. A counter the scheduler reports once a second lags its
+    activity by up to a report period at both edges alike.
     """
     path = bundle / "server_metrics.json"
-    if not path.exists():
-        return {}
-    read = json.loads(path.read_text())
-    out: dict = {}
-    for origin, after in (read.get("after") or {}).items():
-        before = (read.get("before") or {}).get(origin) or {}
-        for key, value in (after or {}).items():
-            if value is None:
-                continue
-            name, labels = series(key)
-            increase = value - (before.get(key) or 0.0)
-            out.setdefault(name, []).append((labels, increase))
-    return out
+    if path.exists():
+        read = json.loads(path.read_text())
+        for origin, after in (read.get("after") or {}).items():
+            before = (read.get("before") or {}).get(origin)
+            if after is not None and before is not None:
+                return grouped(before, after), end - start
+    scrapes = bundle.parent / "metrics.jsonl"
+    if not scrapes.exists():
+        return {}, 0.0
+    samples = [json.loads(line) for line in scrapes.read_text().splitlines()]
+    if not samples:
+        return {}, 0.0
+    first = min(samples, key=lambda sample: abs(sample["t"] - start))
+    last = min(samples, key=lambda sample: abs(sample["t"] - end))
+    return grouped(first["m"], last["m"]), last["t"] - first["t"]
 
 
 def total(counters: dict, name: str, **match: str) -> float:
@@ -186,22 +210,28 @@ def window(bundle: Path, summary: dict) -> tuple[float, float, float]:
     return length, started + min(sends), started + max(ends)
 
 
-def pool_lines(run_dir: Path) -> list[tuple[float, dict[str, float]]]:
+def pool_lines(run_dir: Path, year: int) -> list[tuple[float, dict]]:
     """Read the buffer pool's ledger lines of a run's server logs.
 
     Each line gives its timestamp on the wall clock (the end of its period)
-    and its numeric fields.
+    and its numeric fields. The log writes `MM-DD HH:MM:SS` in the host's
+    time zone, UTC on the measurement host, with terminal colour codes; the
+    year is the run's.
     """
     logs = run_dir / "server-logs"
     out = []
     for log in sorted(logs.glob("*.log")) if logs.exists() else []:
-        for line in log.read_text(errors="replace").splitlines():
-            if "the buffer pool's ledger" not in line:
+        for raw in log.read_text(errors="replace").splitlines():
+            if "the buffer pool's ledger" not in raw:
                 continue
+            line = COLOUR.sub("", raw)
             stamp = STAMP.search(line)
             if not stamp:
                 continue
-            at = datetime.fromisoformat(stamp.group(0) + "+00:00").timestamp()
+            month, day, hour, minute, second = map(int, stamp.groups())
+            at = datetime(
+                year, month, day, hour, minute, second, tzinfo=UTC
+            ).timestamp()
             fields = re.findall(r"(\w+)=(\d+(?:\.\d+)?)\b", line)
             out.append((at, {key: float(value) for key, value in fields}))
     return out
@@ -249,16 +279,19 @@ def ratio(numerators: dict, denominators: dict, scale: float = 1.0) -> dict:
     }
 
 
-def costs(bundle: Path, length: float, rate: float, pool) -> dict | None:
+def costs(bundle: Path, edges: tuple, rate: float, pool) -> dict | None:
     """Compute EvoServe's check costs over one point's window.
 
     Protocol sections 6 and 7: per step of the window, the ledger's
     operations, machine inputs and host time, the boundary's calls, time and
     fuel, the checks' share of the step, the device's busy share and the
     batches' wait for their worker, and the derived step without the checks.
-    `length` is the window in seconds and `rate` the output throughput.
+    `edges` are the window's start and end on the wall clock, and `rate` the
+    output throughput.
     """
-    counters = increases(bundle)
+    counters, length = increases(bundle, *edges)
+    if length <= 0:
+        return None
     steps = total(
         counters, "evoserve_ledger_operations_total", operation="step"
     )
@@ -289,10 +322,17 @@ def costs(bundle: Path, length: float, rate: float, pool) -> dict | None:
     unchecked = step_s - checks
     device = stream.get("busy", 0.0) + stream.get("gap", 0.0)
     out = {
+        "counted_s": length,
         "steps": steps,
         "batches": batches,
         "steps_per_batch": steps / batches if batches else None,
         "step_ms": step_s * 1e3,
+        # A step is one decision; a step that formed nothing (every request's
+        # call in flight) is one too. Per batch the device ran instead:
+        "batch_ms": length / batches * 1e3 if batches else None,
+        "checks_us_per_batch": checks * steps / batches * 1e6
+        if batches
+        else None,
         "ledger": {
             "operations_per_step": sum(operations.values()) / steps,
             "by_operation_per_step": {
@@ -361,9 +401,10 @@ def point(system: str, run_dir: Path, name: str) -> dict:
     length, start, end = window(bundle, summary)
     record["window_s"] = length
     if system == "evoserve":
-        pool = pool_over(pool_lines(run_dir), start, end)
+        year = datetime.fromtimestamp(start, UTC).year
+        pool = pool_over(pool_lines(run_dir, year), start, end)
         rate = record["metrics"]["output_tok_s"] or 0.0
-        record["costs"] = costs(bundle, length, rate, pool)
+        record["costs"] = costs(bundle, (start, end), rate, pool)
     return record
 
 
@@ -518,6 +559,8 @@ def summary_md(results: dict) -> str:
                 cell(a.get("ledger.us_per_step")),
                 cell(a.get("boundary.us_per_step.answers")),
                 cell(a.get("checks_us_per_step")),
+                cell(a.get("batch_ms"), 2),
+                cell(a.get("checks_us_per_batch")),
                 cell(a.get("checks_share_of_step"), 2, 100.0) + " %",
                 cell(a.get("clock_bias_us_per_step")),
                 cell(a.get("device.busy_share"), 1, 100.0) + " %",
@@ -526,6 +569,7 @@ def summary_md(results: dict) -> str:
         )
     header = ["c", "step ms", "ledger ops/step", "inputs/step"]
     header += ["ledger µs/step", "answers µs/step", "checks µs/step"]
+    header += ["batch ms", "checks µs/batch"]
     header += ["checks share", "bias µs/step", "device busy"]
     header += ["batch wait ms"]
     lines += ["", "## EvoServe: the checks per step", "", COST_NOTE, ""]
