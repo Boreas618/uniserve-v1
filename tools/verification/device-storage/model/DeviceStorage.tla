@@ -298,12 +298,15 @@ Claimable(h) ==
     /\ hconn[h]
     /\ IF dep[d].head \in {h, None} THEN TRUE ELSE ~hconn[dep[d].head]
 
-(* A claim waits while victims are out of reach: each is shot down.        *)
+(* A claim waits while victims are out of reach: each is shot down. A      *)
+(* claim one of whose victims' fence failed is refused and shoots no one     *)
+(* down: it could not succeed.                                              *)
 ClaimWait(h) ==
     LET d == HeadOf[h] IN
     /\ Claimable(h)
     /\ dep[d].head # h
     /\ ClaimVictims(d) # {}
+    /\ \A q \in ClaimVictims(d) : shot[q] # "failed"
     /\ shot' = [p \in Procs |-> IF p \in ClaimVictims(d) /\ shot[p] = "none" THEN "killing" ELSE shot[p]]
     /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
@@ -520,13 +523,14 @@ WriteVictims(p, found) ==
 WriteBlocked(p, found) == \E w \in WriteVictims(p, found) : ~Superseded(w, p)
 
 (* A get of K to write that must wait: its writers are shot down. Only a    *)
-(* write waits.                                                             *)
+(* write waits; one that waits on a writer whose fence failed is refused.   *)
 GetWait(p, K) ==
     LET found == Visible(p, K) IN
     /\ Connected(p) /\ Held(p)
     /\ ~UnfencedWriter
     /\ ~WriteBlocked(p, found)
     /\ WriteVictims(p, found) # {}
+    /\ \A q \in WriteVictims(p, found) : shot[q] # "failed"
     /\ shot' = [q \in Procs |-> IF q \in WriteVictims(p, found) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
     /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
@@ -621,12 +625,15 @@ PromoteVictims(p, I) ==
 PromoteBlocked(p, I) ==
     \E w \in PromoteVictims(p, I) : Held(w) /\ Connected(w) /\ Scope(w) # Scope(p)
 
+(* A promotion that must wait: its writers are shot down; one that waits on  *)
+(* a writer whose fence failed is refused.                                  *)
 PromoteWait(p, I) ==
     /\ Connected(p) /\ Held(p)
     /\ Promotable(p, I)
     /\ ~UnfencedWriter
     /\ ~PromoteBlocked(p, I)
     /\ PromoteVictims(p, I) # {}
+    /\ \A q \in PromoteVictims(p, I) : shot[q] # "failed"
     /\ shot' = [q \in Procs |-> IF q \in PromoteVictims(p, I) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
     /\ UNCHANGED <<dep, hconn, proc, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
