@@ -368,7 +368,11 @@ fn a_generation_rollback_that_does_not_reach_a_node_ends_at_its_exit() {
     });
     let _ = drain(&mut u);
     assert!(u.check().is_ok());
-    assert_eq!(u.stage_of(1), Some(Stage::Switching), "its stop is not its end");
+    assert_eq!(
+        u.stage_of(1),
+        Some(Stage::Switching),
+        "its stop is not its end"
+    );
 
     u.take(Input::Events {
         events: vec![EngineEvent::Exit {
@@ -758,7 +762,10 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
         generation: None,
         build: None,
     }));
-    assert!(others.contains(&Output::Route { epoch: 2, share: WHOLE }));
+    assert!(others.contains(&Output::Route {
+        epoch: 2,
+        share: WHOLE
+    }));
     assert_eq!(publications.len(), 2);
     assert_eq!(u.stage_of(3), Some(Stage::Committed));
     assert_eq!(u.epochs()[&2].status, EpochStatus::Serving);
@@ -829,7 +836,10 @@ fn a_failed_start_is_the_recoverys_failure() {
         generation: None,
         build: None,
     }));
-    assert!(!others.contains(&Output::Route { epoch: 2, share: WHOLE }));
+    assert!(!others.contains(&Output::Route {
+        epoch: 2,
+        share: WHOLE
+    }));
     assert_eq!(
         ended_of(&others).map(|(stage, _, unavailable)| (stage, unavailable)),
         Some((Stage::Abandoned, false))
