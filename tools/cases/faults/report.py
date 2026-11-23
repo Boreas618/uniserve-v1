@@ -35,7 +35,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 
-# The hot-update experiment's helpers: quantiles, the near-tie rule, client gaps.
+# The hot-update experiment's helpers: quantiles, near ties, client gaps.
 _SPEC = importlib.util.spec_from_file_location(
     "updates_report", HERE.parent / "updates" / "report.py"
 )
@@ -279,6 +279,60 @@ def remote_faults(
     return rows
 
 
+def remote_ends(
+    records: list[dict[str, Any]],
+    offset: float,
+    kill: int,
+    samples: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """What a remote kill at `kill` (ns) did to the requests (protocol.md
+    section 6, Remote): each replica's requests in flight in the last sample
+    before it, how the requests in flight at it ended (completed, or failed
+    with their errors), and how long after it the first request completed.
+    """  # noqa: D205
+    before = [s for s in samples if "m" in s and s["t"] * 1e9 <= kill]
+    in_flight = (
+        {
+            key: value
+            for key, value in before[-1]["m"].items()
+            if key.startswith("evoserve_requests_in_flight")
+        }
+        if before
+        else {}
+    )
+
+    def ns(time: float | None) -> int | None:
+        return None if time is None else int((time + offset) * 1e9)
+
+    spanning = [
+        record
+        for record in records
+        if (ns(record.get("client_send_time")) or kill + 1) <= kill
+        and (ns(record.get("final_event_time")) or kill + 1) >= kill
+    ]
+    errors = Counter(
+        (record.get("error") or "")[:200]
+        for record in spanning
+        if not record.get("success")
+    )
+    completions = sorted(
+        end
+        for record in records
+        if record.get("success")
+        and (end := ns(record.get("final_event_time"))) is not None
+        and end > kill
+    )
+    return {
+        "in_flight": in_flight,
+        "spanning": len(spanning),
+        "completed": sum(bool(r.get("success")) for r in spanning),
+        "failed": dict(errors),
+        "first_completion_ms": updates.ms(completions[0] - kill)
+        if completions
+        else None,
+    }
+
+
 def rest_readings(
     samples: list[dict[str, Any]],
     interval: dict[str, float],
@@ -479,7 +533,7 @@ def measure(run: Path, point: str, control: Path | None) -> dict[str, Any]:
         faults = plugin_faults(changes_of(timeline, CYCLE), lines, arrivals)
         result["faults"] = faults
         result["kinds"] = per_kind(faults)
-        # The steady state leaves out each cycle whole: its update and its fault.
+        # The steady state leaves out each cycle whole: update and fault.
         windows = [tuple(row["span"]) for row in faults if row.get("span")]
     result["steady_ms"] = steady(arrivals, windows)
 
@@ -494,6 +548,13 @@ def measure(run: Path, point: str, control: Path | None) -> dict[str, Any]:
     samples_path = run / f"samples-{point}.jsonl"
     quiet = timeline.get("quiet") or []
     devices = gpus_of(run / f"host-start-{point}.txt", "GPUs ")
+    if point.startswith("remote-") and samples_path.exists():
+        samples = updates.read_jsonl(samples_path)
+        for row in result["faults"]:
+            if row.get("asked"):
+                row["ends"] = remote_ends(
+                    records, offset, row["asked"], samples
+                )
     if samples_path.exists() and len(quiet) == 2:
         samples = updates.read_jsonl(samples_path)
         before = rest_readings(samples, quiet[0], devices)
@@ -540,15 +601,19 @@ def markdown(result: dict[str, Any]) -> str:
     ]
     if "kinds" in result:
         lines += [
-            "| Kind | cycles | converged | faulted | recovery ms median / p90 / max "
-            "| reference ms median / max | fault after convergence ms | fallback lines |",
+            "| Kind | cycles | converged | faulted "
+            "| recovery ms median / p90 / max "
+            "| reference ms median / max "
+            "| fault after convergence ms | fallback lines |",
             "| --- | ---: | ---: | ---: | --- | --- | ---: | --- |",
         ]
         for kind, row in result["kinds"].items():
             rec, ref = row["recovery_ms"], row["reference_ms"]
             lines.append(
-                f"| {kind} | {row['cycles']} | {row['converged']} | {row['faulted']} | "
-                f"{fmt(rec['median'])} / {fmt(rec['p90'])} / {fmt(rec['max'])} | "
+                f"| {kind} | {row['cycles']} | {row['converged']} | "
+                f"{row['faulted']} | "
+                f"{fmt(rec['median'])} / {fmt(rec['p90'])} / "
+                f"{fmt(rec['max'])} | "
                 f"{fmt(ref['median'])} / {fmt(ref['max'])} | "
                 f"{fmt(row['since_converged_ms']['median'])} | "
                 f"{json.dumps(row['fallback'])} |"
@@ -561,6 +626,16 @@ def markdown(result: dict[str, Any]) -> str:
                 f"{fmt(row.get('recovery_ms'))} ms (reference "
                 f"{fmt(row.get('reference_ms'))} ms)"
             )
+            ends = row.get("ends")
+            if ends:
+                lines.append(
+                    f"  - in flight before the kill: "
+                    f"{json.dumps(ends['in_flight'])}; of the "
+                    f"{ends['spanning']} requests in flight at it, "
+                    f"{ends['completed']} completed, failed: "
+                    f"{json.dumps(ends['failed'])}; first completion "
+                    f"{fmt(ends['first_completion_ms'])} ms after it"
+                )
         lines.append("")
     steady_ms = result["steady_ms"]
     lines += [
@@ -578,7 +653,8 @@ def markdown(result: dict[str, Any]) -> str:
         compared = rest["compared"]
         lines += [
             f"{name}: samples {rest['before'].get('samples')} / "
-            f"{rest['after'].get('samples')}; returned: {compared['returned']}; "
+            f"{rest['after'].get('samples')}; "
+            f"returned: {compared['returned']}; "
             f"differs: {json.dumps(compared['readings'])}; GPUs: "
             f"{json.dumps(compared['gpus'])}; processes differ: "
             f"{compared['processes'] is not None}",
@@ -587,7 +663,8 @@ def markdown(result: dict[str, Any]) -> str:
     check = result.get("integrity")
     if check:
         lines += [
-            f"Integrity: {check['requests']} requests, {len(check['incomplete'])} "
+            f"Integrity: {check['requests']} requests, "
+            f"{len(check['incomplete'])} "
             f"incomplete, {len(check['miscounted'])} miscounted, "
             f"{check['exact']}/{check['compared']} exactly the control's, "
             f"{len(check['departed'])} departing beyond a near tie.",

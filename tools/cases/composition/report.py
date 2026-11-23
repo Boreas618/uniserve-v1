@@ -5,8 +5,13 @@
 bundles `<package>-<level>/` (`requests.jsonl`, `summary.json`), the samples
 of its suite (`samples-<package>-rates.jsonl`) and its server log
 (`server-logs/`), and writes `ROOT/results.json` and `ROOT/summary.md`
-(protocol.md sections 6 and 7). With `--run DIR` it measures the points of
+(protocol.md sections 6 to 8). With `--run DIR` it measures the points of
 one run directory alone (a slice) and prints them.
+
+A suite's points share one deployment start, whose log is named after the
+suite's first point: conflict is measured over the whole start (its log and
+the refusal counters between its first and last sample), per package and
+run, beside each point's own window.
 """
 
 from __future__ import annotations
@@ -120,6 +125,21 @@ def counters(samples: list[dict[str, Any]], low: float, high: float) -> dict:
     }
 
 
+def held_max(samples: list[dict[str, Any]], low: float, high: float) -> float:
+    """The most requests the leader held unrouted at once between `low` and
+    `high` (wall seconds): a request the schedule places nowhere waits there,
+    and only such a request is subject to the request path's starvation bound.
+    """  # noqa: D205
+    return max(
+        (
+            s["m"].get("evoserve_requests_held", 0.0)
+            for s in samples
+            if "m" in s and low <= s["t"] <= high
+        ),
+        default=0.0,
+    )
+
+
 def conflicts(log: Path) -> dict[str, int]:
     text = (
         ESCAPES.sub("", log.read_text(errors="replace")) if log.exists() else ""
@@ -194,7 +214,27 @@ def measure_point(
             len(values) * sum(v * v for v in values)
         )
     result["replicas"] = counters(samples, start + offset, end + offset)
+    result["held_max"] = held_max(samples, start + offset, end + offset)
     return result
+
+
+def division_holds(package: str, point: dict[str, Any]) -> bool | None:
+    """Validity 4 (protocol.md section 8): `role` hands every completed
+    request to replica 1, `tenant` admits each tenant's requests on its own
+    replica alone; `single` divides nothing (None).
+    """  # noqa: D205
+    replicas = point["replicas"]
+    if not replicas:
+        return False
+    if package == "role":
+        return replicas["1"]["imported"] == point["succeeded"]
+    if package == "tenant":
+        tenants = point["tenants"]
+        return (
+            replicas["0"]["admitted"] == tenants["interactive"]["requests"]
+            and replicas["1"]["admitted"] == tenants["batch"]["requests"]
+        )
+    return None
 
 
 def clock_offset(bundle: Path) -> float:
@@ -208,7 +248,12 @@ def clock_offset(bundle: Path) -> float:
 
 
 def measure_run(run: Path, alone: dict[str, float] | None) -> dict[str, Any]:
+    """The run's points and, per suite (one deployment start), its conflict
+    evidence over the start: the log's lines, the refused answers between the
+    start's first and last samples, and the most requests held unrouted.
+    """  # noqa: D205
     points = {}
+    suites = {}
     for bundle in sorted(
         p for p in run.iterdir() if (p / "requests.jsonl").exists()
     ):
@@ -227,10 +272,28 @@ def measure_run(run: Path, alone: dict[str, float] | None) -> dict[str, Any]:
         )
         samples = read_jsonl(samples_path) if samples_path else []
         point = measure_point(bundle, samples, alone, clock_offset(bundle))
-        log = run / "server-logs" / f"{name}.log"
-        point["conflict_log"] = conflicts(log)
+        package = name.rsplit("-", 1)[0]
+        point["division_holds"] = division_holds(package, point)
         points[name] = point
-    return points
+        if package not in suites:
+            logs = sorted((run / "server-logs").glob(f"{package}-*.log"))
+            scraped = [s for s in samples if "m" in s]
+            whole = (
+                counters(scraped, scraped[0]["t"], scraped[-1]["t"])
+                if scraped
+                else {}
+            )
+            suites[package] = {
+                "log": [path.name for path in logs],
+                "conflict_log": conflicts(logs[0])
+                if logs
+                else dict.fromkeys(CONFLICT, 0),
+                "refusals": sum(
+                    counts["refusals"] for counts in whole.values()
+                ),
+                "held_max": held_max(samples, float("-inf"), float("inf")),
+            }
+    return {"points": points, "suites": suites}
 
 
 def spread(values: list[float | None]) -> dict[str, Any]:
@@ -244,9 +307,18 @@ def spread(values: list[float | None]) -> dict[str, Any]:
 
 
 def cell(stats: dict[str, Any], digits: int = 1) -> str:
+    """A median with its minimum and maximum in brackets, `—` when none."""
     if not stats["n"]:
         return "—"
-    return f"{stats['median']:.{digits}f} [{stats['min']:.{digits}f}–{stats['max']:.{digits}f}]"
+    median, low, high = (
+        f"{stats[key]:.{digits}f}" for key in ("median", "min", "max")
+    )
+    return f"{median} [{low}–{high}]"
+
+
+def row(*cells: object) -> str:
+    """One Markdown table row of `cells`."""
+    return "| " + " | ".join(str(value) for value in cells) + " |"
 
 
 def main() -> None:
@@ -271,7 +343,9 @@ def main() -> None:
         for level in LEVELS:
             name = f"{package}-{level}"
             measured = [
-                points[name] for points in runs.values() if name in points
+                run["points"][name]
+                for run in runs.values()
+                if name in run["points"]
             ]
 
             def pick(path, rows=measured):
@@ -311,14 +385,14 @@ def main() -> None:
                     entry[f"replica{replica}_{counter}"] = pick(
                         ["replicas", replica, counter]
                     )
-            entry["conflict"] = {
-                key: sum(row["conflict_log"][key] for row in measured)
-                for key in CONFLICT
-            }
-            entry["refusals"] = sum(
-                row["replicas"].get(r, {}).get("refusals", 0)
-                for row in measured
-                for r in REPLICAS
+            entry["complete"] = sum(
+                row["complete"] == row["requests"] for row in measured
+            )
+            entry["division_holds"] = [
+                row["division_holds"] for row in measured
+            ]
+            entry["held_max"] = max(
+                (row["held_max"] for row in measured), default=0.0
             )
             table[package][level] = entry
 
@@ -330,74 +404,156 @@ def main() -> None:
     lines = [
         "# Composed schedules (E4)",
         "",
-        "Protocol: `tools/cases/composition/protocol.md`. Qwen3.6-35B-A3B on two GB200 "
-        "(rank-2, one replica each), two tenants under Poisson arrivals. A cell is the "
-        "median of the valid repetitions, their minimum and maximum in brackets. Written "
-        "by `tools/cases/composition/report.py` from `results.json`.",
+        "Protocol: `tools/cases/composition/protocol.md`. Qwen3.6-35B-A3B on "
+        "two GB200 (rank-2, one replica each), two tenants under Poisson "
+        "arrivals. A cell is the median of the valid repetitions, their "
+        "minimum and maximum in brackets. Written by "
+        "`tools/cases/composition/report.py` from `results.json`.",
         "",
         f"Alone (median end-to-end ms): {json.dumps(alone)}",
         "",
         "## Throughput, goodput and fairness",
         "",
-        "| Package | rate | valid | output tok/s | req/s | goodput req/s | Jain fairness "
-        "| interactive SLO | batch SLO |",
-        "| --- | --- | ---: | --- | --- | --- | --- | --- | --- |",
+        row(
+            "Package",
+            "rate",
+            "valid",
+            "output tok/s",
+            "req/s",
+            "goodput req/s",
+            "Jain fairness",
+            "interactive SLO",
+            "batch SLO",
+        ),
+        row("---", "---", "---:", *["---"] * 6),
     ]
     for package in PACKAGES:
         for level in LEVELS:
             e = table[package][level]
             lines.append(
-                f"| {package} | {level} | {e['valid']} | {cell(e['output_throughput'])} | "
-                f"{cell(e['request_throughput'], 2)} | {cell(e['goodput'], 2)} | "
-                f"{cell(e['fairness'], 3)} | {cell(e['interactive_slo'], 3)} | "
-                f"{cell(e['batch_slo'], 3)} |"
+                row(
+                    package,
+                    level,
+                    e["valid"],
+                    cell(e["output_throughput"]),
+                    cell(e["request_throughput"], 2),
+                    cell(e["goodput"], 2),
+                    cell(e["fairness"], 3),
+                    cell(e["interactive_slo"], 3),
+                    cell(e["batch_slo"], 3),
+                )
             )
     lines += [
         "",
         "## Latency per tenant (ms)",
         "",
-        "| Package | rate | tenant | TTFT p50 | TTFT p99 | TPOT p50 | TPOT p99 | mean slowdown |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        row(
+            "Package",
+            "rate",
+            "tenant",
+            "TTFT p50",
+            "TTFT p99",
+            "TPOT p50",
+            "TPOT p99",
+            "mean slowdown",
+        ),
+        row(*["---"] * 8),
     ]
     for package in PACKAGES:
         for level in LEVELS:
             e = table[package][level]
             for tenant in TENANTS:
                 lines.append(
-                    f"| {package} | {level} | {tenant} | {cell(e[f'{tenant}_ttft_ms_p50'])} | "
-                    f"{cell(e[f'{tenant}_ttft_ms_p99'])} | {cell(e[f'{tenant}_tpot_ms_p50'], 2)} | "
-                    f"{cell(e[f'{tenant}_tpot_ms_p99'], 2)} | {cell(e[f'{tenant}_slowdown'], 2)} |"
+                    row(
+                        package,
+                        level,
+                        tenant,
+                        cell(e[f"{tenant}_ttft_ms_p50"]),
+                        cell(e[f"{tenant}_ttft_ms_p99"]),
+                        cell(e[f"{tenant}_tpot_ms_p50"], 2),
+                        cell(e[f"{tenant}_tpot_ms_p99"], 2),
+                        cell(e[f"{tenant}_slowdown"], 2),
+                    )
                 )
     lines += [
         "",
         "## Per replica (increase over the window)",
         "",
-        "| Package | rate | replica | admitted | tokens computed | imported | batches |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        row(
+            "Package",
+            "rate",
+            "replica",
+            "admitted",
+            "tokens computed",
+            "imported",
+            "batches",
+        ),
+        row(*["---"] * 7),
     ]
     for package in PACKAGES:
         for level in LEVELS:
             e = table[package][level]
             for replica in REPLICAS:
                 lines.append(
-                    f"| {package} | {level} | {replica} | "
-                    f"{cell(e[f'replica{replica}_admitted'], 0)} | "
-                    f"{cell(e[f'replica{replica}_tokens'], 0)} | "
-                    f"{cell(e[f'replica{replica}_imported'], 0)} | "
-                    f"{cell(e[f'replica{replica}_batches'], 0)} |"
+                    row(
+                        package,
+                        level,
+                        replica,
+                        *(
+                            cell(e[f"replica{replica}_{counter}"], 0)
+                            for counter in (
+                                "admitted",
+                                "tokens",
+                                "imported",
+                                "batches",
+                            )
+                        ),
+                    )
                 )
     lines += [
         "",
-        "## Conflict (pass: all zero)",
+        "## Validity (protocol.md section 8)",
         "",
-        "| Package | rate | refused answers | log lines |",
-        "| --- | --- | ---: | --- |",
+        row(
+            "Package",
+            "rate",
+            "runs complete",
+            "division holds per run",
+            "most requests held unrouted",
+        ),
+        row("---", "---", "---:", "---", "---:"),
     ]
     for package in PACKAGES:
         for level in LEVELS:
             e = table[package][level]
             lines.append(
-                f"| {package} | {level} | {e['refusals']:.0f} | {json.dumps(e['conflict'])} |"
+                row(
+                    package,
+                    level,
+                    f"{e['complete']} of {e['valid']}",
+                    json.dumps(e["division_holds"]),
+                    f"{e['held_max']:.0f}",
+                )
+            )
+    lines += [
+        "",
+        "## Conflict over each deployment start (pass: all zero)",
+        "",
+        row("Run", "package", "refused answers", "log lines"),
+        row("---", "---", "---:", "---"),
+    ]
+    for run_name, run in runs.items():
+        for package in PACKAGES:
+            suite = run["suites"].get(package)
+            if suite is None:
+                continue
+            lines.append(
+                row(
+                    run_name,
+                    package,
+                    f"{suite['refusals']:.0f}",
+                    json.dumps(suite["conflict_log"]),
+                )
             )
     (args.root / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
