@@ -347,17 +347,19 @@ pub fn text(package: &Package) -> anyhow::Result<String> {
     crate::config::printed(&config)
 }
 
-/// Writes `package`'s files into the empty or missing directory `directory`, every file
-/// synced to its storage before this returns.
+/// Writes `package`'s files into the empty or missing directory `directory`, every file and
+/// directory synced to its storage before this returns ([`revision::write_tree`]).
 ///
 /// # Errors
 ///
 /// Fails when a file or directory cannot be written or synced.
 pub fn write(package: &Package, directory: &Path) -> anyhow::Result<()> {
-    for (path, contents) in &package.files {
-        revision::write_synced(&directory.join(path), contents)?;
-    }
-    Ok(())
+    let files: Vec<(PathBuf, &[u8])> = package
+        .files
+        .iter()
+        .map(|(path, contents)| (directory.join(path), contents.as_slice()))
+        .collect();
+    revision::write_tree(&files)
 }
 
 /// The manifest of a package named `name` that states `config`'s options and nothing else.
