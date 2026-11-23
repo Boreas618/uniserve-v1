@@ -19,13 +19,12 @@ use layers::prelude::*;
 use crate::kernels::{
     HcExpand, HcExpandArgs, HcPost, HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs,
     HcReduce, HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs, HcSpread, HcSpreadArgs,
-    HcSpreadBf16, HcSpreadBf16Args,
 };
 use crate::linear::quantize;
 
 /// The weights of one hyper-connection: its mixing projection, scales and biases.
 pub struct Connection {
-    /// `[mixes, hc · hidden]` BF16 (pre-cast once at load to halve HBM reads).
+    /// `[mixes, hc · hidden]` FP32.
     weight: Tensor,
     /// `[3]`.
     scale: Tensor,
@@ -47,7 +46,7 @@ impl Connection {
         };
 
         Ok(Self {
-            weight: tensor("fn", &[mixes, layout.width()])?.to_dtype(DType::Bf16)?,
+            weight: tensor("fn", &[mixes, layout.width()])?,
             scale: tensor("scale", &[3])?,
             base: tensor("base", &[mixes])?,
         })
@@ -89,29 +88,16 @@ impl Streams {
     /// The weights `connection` computes from the streams `h` `[tokens, hc, hidden]`.
     pub fn spread(&self, connection: &Connection, h: &Tensor) -> Result<Spread> {
         let mut weights = Tensor::temporary(&[h.len(), connection.weight.len()], DType::F32);
-        if connection.weight.dtype() == DType::Bf16 {
-            call::<HcSpreadBf16>(HcSpreadBf16Args {
-                x: h,
-                weight: &connection.weight,
-                scale: &connection.scale,
-                base: &connection.base,
-                iterations: self.config.iterations,
-                norm_eps: self.config.norm_eps,
-                eps: self.config.eps,
-                out: &mut weights,
-            })?;
-        } else {
-            call::<HcSpread>(HcSpreadArgs {
-                x: h,
-                weight: &connection.weight,
-                scale: &connection.scale,
-                base: &connection.base,
-                iterations: self.config.iterations,
-                norm_eps: self.config.norm_eps,
-                eps: self.config.eps,
-                out: &mut weights,
-            })?;
-        }
+        call::<HcSpread>(HcSpreadArgs {
+            x: h,
+            weight: &connection.weight,
+            scale: &connection.scale,
+            base: &connection.base,
+            iterations: self.config.iterations,
+            norm_eps: self.config.norm_eps,
+            eps: self.config.eps,
+            out: &mut weights,
+        })?;
         Ok(Spread { weights })
     }
 
