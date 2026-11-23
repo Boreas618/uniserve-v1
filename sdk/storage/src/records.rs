@@ -21,8 +21,9 @@ pub enum Location {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageRecord {
     pub location: Location,
-    /// The allocation's size, a multiple of the device's allocation
-    /// granularity for device storage.
+    /// The allocation's size as its creator observed it (the server's memfd, the Transfer
+    /// Server's device allocation): a multiple of the device's allocation granularity for
+    /// device storage.
     pub bytes: u64,
     /// The KV cache segment the storage is part of, which its GPU's quota
     /// reserves as that segment ([`Item::CacheSegment`]); `None` for any other
@@ -93,6 +94,9 @@ pub struct TensorRecord {
     pub storage: u32,
     /// Byte offset of the first element in the storage.
     pub offset: u64,
+    /// The tensor's length in bytes from its offset: its range of the storage, which lies
+    /// within the storage.
+    pub bytes: u64,
     /// DLPack data type name, such as `bfloat16` or `float8_e4m3fn`.
     pub dtype: String,
     pub shape: Vec<u64>,
@@ -135,11 +139,6 @@ pub enum Mode {
     /// Map exclusive tensors without becoming their writer, to be promoted
     /// later.
     Standby,
-    /// Map exclusive tensors writable without becoming their writer: the
-    /// storage of a buffer pool region, which every session that names the
-    /// region maps writable at once, and whose blocks the buffer pool, not
-    /// a writer, keeps apart. No writer is recorded and none is shot down.
-    Region,
 }
 
 /// What a host's Storage Server admits of new host storage (host regions,

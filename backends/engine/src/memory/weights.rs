@@ -41,10 +41,10 @@
 //!
 //! ## Room for a publication
 //!
-//! The server refuses a publication that would take its GPU's quota past the limit. A store of
-//! a starting rank beside a serving epoch holds that start's [`RoomAsk`]: a refused publication asks
-//! for room for its allocation, which the serving epoch gives back from its KV cache, and is
-//! published again ([`WeightStore::with_room`]).
+//! The server creates every allocation a weight is published in, and refuses one that would take
+//! its GPU's quota past the limit. A store of a starting rank beside a serving epoch holds that
+//! start's [`RoomAsk`]: a refused allocation asks for room, which the serving epoch gives back
+//! from its KV cache, and is asked for again ([`WeightStore::with_room`]).
 //!
 //! ## A replacement in place
 //!
@@ -59,7 +59,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -170,12 +170,14 @@ impl Mapping {
     }
 }
 
-/// An allocation small weights are packed into, until its one storage record and their tensor
-/// records are published.
+/// An allocation small weights are packed into, until their tensor records are published in it.
 struct Pack {
+    /// The number the Storage Server gave the allocation it created, which the put names.
+    storage: u64,
     /// The allocation's writable mapping, which the weights are copied in through.
     written: Arc<Storage>,
-    /// The descriptor the allocation is published with, and each weight's mapping imports.
+    /// The descriptor the server granted the allocation with, which each weight's mapping
+    /// imports.
     descriptor: OwnedFd,
     /// The byte ranges its weights take.
     taken: Vec<Range<usize>>,
@@ -246,7 +248,7 @@ pub struct WeightStore {
     /// the epoch serving beside it responds. `None` for a store whose refused publication fails.
     room: Option<Arc<dyn RoomAsk>>,
     /// Upper bound on device bytes still to be published by the active load, initialized in
-    /// [`Self::ask_room`] and decremented on each successful [`Self::put`]. Used when a
+    /// [`Self::ask_room`] and decremented on each successful [`Self::allocate`]. Used when a
     /// concurrent KV-cache regrow consumes free quota mid-load so the first refusal asks for the
     /// remaining load in one round rather than once per tensor.
     planned_remaining: AtomicU64,
@@ -288,21 +290,21 @@ impl WeightStore {
         self
     }
 
-    /// Publishes a storage of `bytes` device bytes by `put`, the server's request doing `what`.
-    /// A refusal for want of quota asks the store's [`RoomAsk`] for room for the remaining
-    /// planned load (falling back to `bytes` if the bulk upper bound cannot be met), and the
-    /// storage is published again once it is made.
+    /// Has the Storage Server create device storage of at least `bytes` on the store's GPU, the
+    /// server's request doing `what`: the GPU's quota counts the storage from this request on, at
+    /// the size the server's Transfer Server made it. A refusal for want of quota asks the
+    /// store's [`RoomAsk`] for room for the remaining planned load (falling back to `bytes` if
+    /// the bulk upper bound cannot be met), and the storage is asked for again once it is made.
+    ///
+    /// Returns the storage's number, which a put names, its record and its descriptor.
     ///
     /// # Errors
     ///
     /// The server's refusal, including the quota's when the store asks no one for room, the room
     /// was not made, or the quota refuses again.
-    fn put(
-        &self,
-        what: &str,
-        bytes: u64,
-        put: impl Fn(&mut storage::Client) -> storage::Result<()>,
-    ) -> Result<()> {
+    fn allocate(&self, what: &str, bytes: u64) -> Result<(u64, StorageRecord, OwnedFd)> {
+        let location = Location::Device { gpu: self.gpu };
+        let allocate = |client: &mut storage::Client| client.allocate(location, bytes, None);
         let consume = || {
             let _ =
                 self.planned_remaining
@@ -311,13 +313,16 @@ impl WeightStore {
                     });
         };
         let Some(room) = &self.room else {
-            self.client.call(what, &put)?;
+            let granted = self.client.call(what, allocate)?;
             consume();
-            return Ok(());
+            return Ok(granted);
         };
-        let Err(refused) = self.client.call_within_quota(what, &put)? else {
-            consume();
-            return Ok(());
+        let refused = match self.client.call_within_quota(what, allocate)? {
+            Ok(granted) => {
+                consume();
+                return Ok(granted);
+            }
+            Err(refused) => refused,
         };
 
         let ask = bytes.max(self.planned_remaining.load(Ordering::Relaxed));
@@ -336,8 +341,9 @@ impl WeightStore {
                 )));
             }
         }
-        self.client
-            .call_within_quota(what, &put)?
+        let granted = self
+            .client
+            .call_within_quota(what, allocate)?
             .map_err(|refused| {
                 Error::Unsupported(format!(
                     "{what}: the GPU's quota refused {bytes} bytes again once room was made for \
@@ -345,7 +351,7 @@ impl WeightStore {
                 ))
             })?;
         consume();
-        Ok(())
+        Ok(granted)
     }
 
     /// The device this store's weights are mapped on.
@@ -377,29 +383,19 @@ impl WeightStore {
     ///
     /// # Errors
     ///
-    /// When the Storage Server refuses an allocation: its weights are not retained, and the
-    /// load fails.
+    /// When the Storage Server refuses a put: its weights are not retained, and the load fails.
     pub fn finish(&self) -> Result<Vec<(WeightKey, bool)>> {
         let mut state = lock(&self.state);
 
+        // Each pack's storage was created, and counted by the GPU's quota, when the pack began
+        // ([`Self::pack`]); the put names it, and one that holds no weight is given back by it.
         for pack in std::mem::take(&mut state.packs) {
-            if pack.tensors.is_empty() {
-                continue;
-            }
-
-            let record = StorageRecord {
-                location: Location::Device { gpu: self.gpu },
-                segment: None,
-                bytes: pack.written.bytes() as u64,
-                fabric: None,
-            };
-            self.put(
-                "publishing an allocation of packed weights",
-                record.bytes,
-                |client| client.put(pack.tensors.clone(), &[(record, pack.descriptor.as_fd())]),
-            )?;
+            let keys: Vec<Key> = pack.tensors.iter().map(|tensor| tensor.key).collect();
             self.client
-                .record_retained(pack.tensors.iter().map(|tensor| tensor.key));
+                .call("publishing an allocation of packed weights", |client| {
+                    client.put(vec![pack.storage], pack.tensors)
+                })?;
+            self.client.record_retained(keys);
         }
 
         let loaded_tables = std::mem::take(&mut state.loading_tables);
@@ -717,7 +713,7 @@ impl WeightStore {
     /// GPU yet, each key counted once. Returns the bytes asked for, 0 when none were.
     ///
     /// A start beside a serving epoch whose load is not asked for at once asks for each
-    /// publication the quota refuses (`Self::put`), and each ask waits for the serving engines'
+    /// allocation the quota refuses (`Self::allocate`), and each ask waits for the serving engines'
     /// KV caches to give back their tail: a load of tens of gigabytes takes as many rounds as it
     /// publishes allocations. A publication the estimate misses still asks for its own room.
     ///
@@ -995,9 +991,10 @@ impl WeightStore {
 
     /// Publishes a weight of `length` bytes in an allocation of its own and maps it read-only.
     ///
-    /// The allocation is the weight's length rounded up to the granularity, which is what the
-    /// record states and the server imports. The tensor states the weight's own length, and
-    /// the bytes past it are read by nothing.
+    /// The allocation is the weight's length rounded up to the granularity, which the server
+    /// creates ([`Self::allocate`]) and this rank writes through a mapping of the granted
+    /// descriptor. The tensor states the weight's own length, and the bytes past it are read by
+    /// nothing.
     fn publish_own(
         &self,
         key: Key,
@@ -1011,19 +1008,21 @@ impl WeightStore {
             ))
         })?;
 
-        let (written, descriptor) = Storage::retained(self.device, allocation, &[])?;
+        let (storage, record, descriptor) =
+            self.allocate("creating a retained weight's storage", allocation as u64)?;
+        let written = Storage::map_device(
+            &descriptor,
+            record.bytes as usize,
+            self.device,
+            &[],
+            Protection::ReadWrite,
+        )?;
         write(written.address(), &self.stream)?;
         self.stream.synchronize()?;
 
-        let record = StorageRecord {
-            location: Location::Device { gpu: self.gpu },
-            segment: None,
-            bytes: written.bytes() as u64,
-            fabric: None,
-        };
         let tensor = byte_tensor(key, weight_name(&key), 0, length as u64, Sharing::Shared);
-        self.put("publishing a retained weight", record.bytes, |client| {
-            client.put(vec![tensor.clone()], &[(record, descriptor.as_fd())])
+        self.client.call("publishing a retained weight", |client| {
+            client.put(vec![storage], vec![tensor])
         })?;
         self.client.record_retained([key]);
         drop(written);
@@ -1060,9 +1059,23 @@ impl WeightStore {
                          of {allocation} bytes"
                     ))
                 })?;
-                let (written, descriptor) = Storage::retained(self.device, allocation, &[])?;
+                // The server creates the shared allocation now and the GPU's quota counts it
+                // from here on; the put of its weights names it at the load's end
+                // ([`Self::finish`]).
+                let (storage, record, descriptor) = self.allocate(
+                    "creating an allocation of packed weights",
+                    allocation as u64,
+                )?;
+                let written = Storage::map_device(
+                    &descriptor,
+                    record.bytes as usize,
+                    self.device,
+                    &[],
+                    Protection::ReadWrite,
+                )?;
 
                 state.packs.push(Pack {
+                    storage,
                     written,
                     descriptor,
                     taken: Vec::new(),

@@ -1351,19 +1351,9 @@ impl Server {
         match region {
             Region::Tensor { key, at } => {
                 // The copy at `at`, or the key's only copy.
-                let copies: Vec<_> = self
-                    .copies_of(key, at.as_slice())
-                    .into_iter()
-                    .filter_map(|id| self.tensors.get(&id))
-                    .filter(|tensor| {
-                        tensor
-                            .retainers
-                            .iter()
-                            .any(|retainer| retainer.scope.deployment == deployment)
-                    })
-                    .collect();
+                let copies = self.retained_copies(deployment, key, at.as_slice());
                 let tensor = match copies.as_slice() {
-                    [tensor] => *tensor,
+                    [tensor] => tensor,
                     [] => {
                         return Err(invalid(&format!(
                             "{key:?} is no retained tensor of {deployment}"
@@ -1385,16 +1375,11 @@ impl Server {
                     .storages
                     .get(&tensor.storage)
                     .ok_or_else(|| invalid(&format!("{} has no storage", tensor.name)))?;
-                let extent = tensor_bytes(&tensor.dtype, &tensor.shape, &tensor.strides)
-                    .ok_or_else(|| {
-                        invalid(&format!(
-                            "{} states no extent of its bytes ({} of shape {:?} and strides {:?})",
-                            tensor.name, tensor.dtype, tensor.shape, tensor.strides
-                        ))
-                    })?;
+                // The tensor's own bytes are the range its put stated, which the ledger keeps
+                // within its storage.
                 let end = tensor
                     .offset
-                    .checked_add(extent)
+                    .checked_add(tensor.bytes)
                     .filter(|end| *end <= storage.record.bytes)
                     .ok_or_else(|| {
                         invalid(&format!(
@@ -1462,9 +1447,7 @@ impl Server {
     /// exclusive tensor. Read-only tensors are immutable, so a storage of
     /// read-only tensors alone is mapped read-only.
     fn writable(&self, storage: StorageId) -> bool {
-        self.storages
-            .get(&storage)
-            .is_some_and(|entry| entry.exclusive_tensors > 0)
+        self.holds_exclusive(storage)
     }
 
     /// Cancel every task `selected` picks that is not cancelled yet;
@@ -1836,36 +1819,6 @@ impl Server {
     }
 }
 
-/// The bytes a tensor's elements take, from its first: one element past the farthest an index
-/// of its shape reaches along its strides, at its element type's width; `None` for an element
-/// type the server does not know the width of, or an extent that overflows. A tensor with an
-/// axis of no element takes none.
-fn tensor_bytes(dtype: &str, shape: &[u64], strides: &[u64]) -> Option<u64> {
-    let width: u64 = match dtype {
-        "bool" | "uint8" | "int8" | "float8_e4m3fn" | "float8_e5m2" | "float8_e4m3fnuz"
-        | "float8_e5m2fnuz" | "float8_e8m0fnu" | "float4_e2m1fn_x2" => 1,
-        "uint16" | "int16" | "float16" | "bfloat16" => 2,
-        "uint32" | "int32" | "float32" => 4,
-        "uint64" | "int64" | "float64" => 8,
-        _ => return None,
-    };
-    if shape.len() != strides.len() {
-        return None;
-    }
-    if shape.contains(&0) {
-        return Some(0);
-    }
-    let farthest = shape
-        .iter()
-        .zip(strides)
-        .try_fold(0_u64, |reach, (&size, &stride)| {
-            (size - 1)
-                .checked_mul(stride)
-                .and_then(|along| reach.checked_add(along))
-        })?;
-    farthest.checked_add(1)?.checked_mul(width)
-}
-
 /// The offset in `mapping`'s allocation of a span's `offset` in a region whose first byte lies
 /// at `base` there and whose own bytes end at `limit`, once the span's `bytes` from there lie
 /// within the region.
@@ -1935,21 +1888,4 @@ pub(super) fn unavailable() -> (ErrorKind, String) {
         ErrorKind::Unavailable,
         "no Transfer Server is connected".into(),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::tensor_bytes;
-
-    /// A tensor's bytes are its elements' extent along its strides: a byte tensor's length, a
-    /// row-major matrix's elements, a column of one alone, and nothing for an unknown type.
-    #[test]
-    fn a_tensor_takes_the_bytes_its_strides_reach() {
-        assert_eq!(tensor_bytes("uint8", &[4096], &[1]), Some(4096));
-        assert_eq!(tensor_bytes("bfloat16", &[3, 4], &[4, 1]), Some(24));
-        assert_eq!(tensor_bytes("float32", &[3], &[4]), Some(36));
-        assert_eq!(tensor_bytes("float32", &[0, 4], &[4, 1]), Some(0));
-        assert_eq!(tensor_bytes("complex32", &[1], &[1]), None);
-        assert_eq!(tensor_bytes("uint8", &[u64::MAX, 2], &[2, 1]), None);
-    }
 }

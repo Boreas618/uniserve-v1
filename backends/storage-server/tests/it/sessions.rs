@@ -28,7 +28,8 @@ use ::storage::{
 
 use crate::server::PutWhole as _;
 use crate::server::{
-    Running, claimed, engine_head, head, host, key, memfd, scope, server_error, tensor, worker,
+    Running, claimed, engine_head, head, host, key, memfd, publish, scope, server_error, tensor,
+    worker,
 };
 use crate::transfer::{Gpus, read, serving};
 
@@ -723,8 +724,10 @@ pub(crate) fn handoff_ranks(socket: &Path, claim: Claim) -> [(Client, OwnedFd); 
             let storage = memfd(&vec![0; kv_bytes(heads) as usize]);
             let name = 20 + number as u8 + if group == "decode" { 10 } else { 0 };
             let values = tensor(key(name), "kv", 0, 0, Sharing::Private);
-            rank.put_whole(vec![values], &[(host(kv_bytes(heads)), storage.as_fd())])
-                .unwrap();
+            let storage = rank
+                .put_whole(vec![values], &[(host(kv_bytes(heads)), storage.as_fd())])
+                .unwrap()
+                .remove(0);
             let layout = Some(kv_layout(offset, heads));
             rank.place(
                 "units".into(),
@@ -935,8 +938,10 @@ fn an_import_copies_a_lent_recurrent_state_block_unit_by_unit() {
         let storage = memfd(&vec![0; kv_bytes(1) as usize]);
         let name = 20 + number as u8 + if group == "decode" { 10 } else { 0 };
         let values = tensor(key(name), "kv", 0, 0, Sharing::Private);
-        rank.put_whole(vec![values], &[(host(kv_bytes(1)), storage.as_fd())])
-            .unwrap();
+        let storage = rank
+            .put_whole(vec![values], &[(host(kv_bytes(1)), storage.as_fd())])
+            .unwrap()
+            .remove(0);
         rank.place(
             "units".into(),
             memory.into(),
@@ -1076,7 +1081,7 @@ fn an_expired_lend_publishes_reclaimed_slot_capacity_without_further_requests() 
 }
 
 #[test]
-fn a_region_s_storage_is_mapped_writable_by_another_epoch_without_taking_its_writer() {
+fn a_region_s_storage_is_mapped_in_standby_by_another_epoch_without_taking_its_writer() {
     let server = Running::with_children(None);
     let mut daemon = head(&server.socket);
     let claim = daemon
@@ -1086,12 +1091,15 @@ fn a_region_s_storage_is_mapped_writable_by_another_epoch_without_taking_its_wri
     let mut serving = rank(&server.socket, "prefill", 0, claim);
     let storage = memfd(&[1; 16]);
     let values_tensor = tensor(key(10), "values", 0, 0, Sharing::Private);
-    serving
-        .put(vec![values_tensor], &[(host(16), storage.as_fd())])
-        .unwrap();
+    publish(
+        &mut serving,
+        vec![values_tensor],
+        &[(host(16), storage.as_fd())],
+    )
+    .unwrap();
 
-    // A rank of the next epoch, of the same scope and a later launch, maps
-    // it: no writer passes on, so the serving rank is not shot down.
+    // A rank of the next epoch, of the same scope and a later launch, maps it in standby: no
+    // writer passes on, so the serving rank is not shot down.
     daemon
         .claim(Claimant::Head, 1, vec![scope("prefill", 0)], Vec::new())
         .unwrap();
@@ -1105,7 +1113,9 @@ fn a_region_s_storage_is_mapped_writable_by_another_epoch_without_taking_its_wri
         },
     )
     .unwrap();
-    let (got, descriptors) = target.get(vec![key(10)], Mode::Region, Vec::new()).unwrap();
+    let (got, descriptors) = target
+        .get(vec![key(10)], Mode::Standby, Vec::new())
+        .unwrap();
     assert!(got.missing.is_empty());
     assert_eq!(descriptors.len(), 1);
     let listing = target.list().unwrap();

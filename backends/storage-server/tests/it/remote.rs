@@ -83,12 +83,13 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
         .unwrap();
     let mut worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
     let destination = memfd(&[0; 64]);
-    worker
+    let destination = worker
         .put_whole(
             vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
             &[(host(64), destination.as_fd())],
         )
-        .unwrap();
+        .unwrap()
+        .remove(0);
 
     // A host nothing listens on: the test holds the endpoint's socket bound, not listening, so
     // no other process takes the port and every connection to it is refused.
@@ -164,19 +165,15 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
 
 /// READs between two hosts' GPUs and from host storage: the GPU tests.
 mod device {
-    use std::os::fd::AsFd;
     use std::time::Instant;
 
-    use ::storage::protocol::{
-        Extent, FabricExport, FabricHandle, Link, LinkEnd, Priority, Span, TaskStatus,
-    };
-    use ::storage::{Claimant, Client, Sharing};
-    use platform::{DeviceAllocation, DeviceId, HandleType, ShareableHandle};
+    use ::storage::protocol::{Link, LinkEnd, Priority, Span, TaskStatus};
+    use ::storage::{Claimant, Sharing};
+    use platform::{DeviceAllocation, DeviceId};
 
     use super::{endpoint, first_difference, rdma_host};
-    use crate::server::PutWhole as _;
-    use crate::server::{PEER_SECRET, host, key, memfd, peer_head, scope, tensor, worker};
-    use crate::transfer::device::{device_bytes, device_storage, gpus, record};
+    use crate::server::{host, key, peer_head, scope, tensor, worker};
+    use crate::transfer::device::{device_bytes, gpus, publish_device_whole, record};
     use crate::transfer::{end_of, pattern, remote_region, span, tensor_region, transfer_pid};
 
     /// The bytes each span of the READ test moves: many chunks of a READ.
@@ -202,22 +199,19 @@ mod device {
         let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
         let device_len = BYTES + granularity;
         let device_source = pattern(device_len, 5);
-        let (_device_source, device_fd) = device_storage(first, &device_source);
         let host_len = BYTES + 4096;
         let host_source = pattern(host_len, 9);
-        let host_fd = memfd(&host_source);
-        source_worker
-            .put_whole(
-                vec![
-                    tensor(key(1), "weights", 0, 4096, Sharing::Shared),
-                    tensor(key(2), "offloaded", 1, 0, Sharing::Private),
-                ],
-                &[
-                    (record(first, device_len), device_fd.as_fd()),
-                    (host(host_len as u64), host_fd.as_fd()),
-                ],
-            )
-            .unwrap();
+        let _sources = publish_device_whole(
+            &mut source_worker,
+            vec![
+                tensor(key(1), "weights", 0, 4096, Sharing::Shared),
+                tensor(key(2), "offloaded", 1, 0, Sharing::Private),
+            ],
+            &[
+                (record(first, device_len), &device_source),
+                (host(host_len as u64), &host_source),
+            ],
+        );
 
         // The destination host: one exclusive tensor on the last GPU.
         let mut destination_head = peer_head(&destination_host.socket);
@@ -226,13 +220,12 @@ mod device {
             .unwrap();
         let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
         let destination_len = 2 * BYTES + granularity;
-        let (destination, destination_fd) = device_storage(last, &vec![0; destination_len]);
-        destination_worker
-            .put_whole(
-                vec![tensor(key(3), "cache", 0, 0, Sharing::Private)],
-                &[(record(last, destination_len), destination_fd.as_fd())],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut destination_worker,
+            vec![tensor(key(3), "cache", 0, 0, Sharing::Private)],
+            &[(record(last, destination_len), &vec![0; destination_len])],
+        );
+        let destination = created[0].device();
 
         // Offsets are unaligned, and count from each tensor's first byte.
         let source = endpoint(&source_host.socket);
@@ -274,7 +267,7 @@ mod device {
             expected[device_at..device_at + BYTES].copy_from_slice(device_bytes_read);
             expected[host_at..host_at + BYTES].copy_from_slice(host_bytes_read);
             assert_eq!(
-                first_difference(&device_bytes(&destination), &expected),
+                first_difference(&device_bytes(destination), &expected),
                 None,
                 "the destination differs from the expected bytes"
             );
@@ -363,13 +356,12 @@ mod device {
             .unwrap();
         let mut written_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
         let before = pattern(len, 21);
-        let (written, written_fd) = device_storage(first, &before);
-        written_worker
-            .put_whole(
-                vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
-                &[(record(first, len), written_fd.as_fd())],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut written_worker,
+            vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
+            &[(record(first, len), &before)],
+        );
+        let written = created[0].device();
 
         // The writing host: an exclusive tensor of another pattern.
         let mut writing_head = peer_head(&source_host.socket);
@@ -378,13 +370,11 @@ mod device {
             .unwrap();
         let mut writing_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
         let source_bytes = pattern(len, 23);
-        let (_source, source_fd) = device_storage(first, &source_bytes);
-        writing_worker
-            .put_whole(
-                vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
-                &[(record(first, len), source_fd.as_fd())],
-            )
-            .unwrap();
+        let _source = publish_device_whole(
+            &mut writing_worker,
+            vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
+            &[(record(first, len), &source_bytes)],
+        );
 
         let destination = endpoint(&destination_host.socket);
         let mut expected = before.clone();
@@ -408,7 +398,7 @@ mod device {
             );
             expected[to..to + bytes].copy_from_slice(&source_bytes[from..from + bytes]);
             assert_eq!(
-                first_difference(&device_bytes(&written), &expected),
+                first_difference(&device_bytes(written), &expected),
                 None,
                 "the written tensor differs from the expected bytes as the task ended"
             );
@@ -432,26 +422,23 @@ mod device {
             .unwrap();
         let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
         let source_bytes = pattern(granularity, 3);
-        let (_source, source_fd) = device_storage(first, &source_bytes);
-        source_worker
-            .put_whole(
-                vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
-                &[(record(first, granularity), source_fd.as_fd())],
-            )
-            .unwrap();
+        let _source = publish_device_whole(
+            &mut source_worker,
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+            &[(record(first, granularity), &source_bytes)],
+        );
 
         let mut destination_head = peer_head(&destination_host.socket);
         let claim = destination_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
         let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
-        let (destination, destination_fd) = device_storage(last, &vec![0; 2 * granularity]);
-        destination_worker
-            .put_whole(
-                vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
-                &[(record(last, 2 * granularity), destination_fd.as_fd())],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut destination_worker,
+            vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
+            &[(record(last, 2 * granularity), &[])],
+        );
+        let destination = created[0].device();
 
         let source = endpoint(&source_host.socket);
         let read_into = |worker: &mut ::storage::Client, offset: usize| {
@@ -484,7 +471,7 @@ mod device {
         }
         assert_eq!(read_into(&mut destination_worker, granularity), complete);
 
-        let copied = device_bytes(&destination);
+        let copied = device_bytes(destination);
         assert_eq!(
             first_difference(&copied[..granularity], &source_bytes),
             None
@@ -495,175 +482,14 @@ mod device {
         );
     }
 
-    /// The source host's exposure names each source's recorded fabric
-    /// handle, with the allocation's length and the exposed range's offset
-    /// in it. A source whose handle imports on the destination's GPU is
-    /// copied over the NVLink fabric, so no link from the source host is
-    /// reported; a source whose handle does not import (here one that names
-    /// no allocation) is READ through NIXL, which reports that link. Both
-    /// arrive whole.
-    #[test]
-    #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
-    fn a_source_is_copied_over_the_fabric_when_its_recorded_handle_imports_and_read_otherwise() {
-        let source_host = rdma_host(true);
-        let destination_host = rdma_host(true);
-        // One GPU holds both hosts' storage: the source's on `first`, the destination's on
-        // `last`.
-        let [first] = gpus::<1>();
-        let last = first;
-        assert_eq!(HandleType::probe(first).unwrap(), HandleType::Fabric);
-        let granularity = DeviceAllocation::granularity(first).unwrap();
-        // Each source is as long as the two 64 MiB chunks a network copy thread
-        // times before it reports a link from another host, so a READ of
-        // one source is listed.
-        let bytes = (128 << 20) / granularity * granularity;
-        // The fabric source's tensor starts this far into its allocation,
-        // so its copy reads from the exposed range's offset.
-        let at = granularity;
-        let read_bytes = bytes - at;
-
-        // The sources: storage this process created and holds, one published
-        // with the fabric handle it exports, the other with a handle that
-        // names no allocation.
-        let mut source_head = peer_head(&source_host.socket);
-        let claim = source_head
-            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
-            .unwrap();
-        let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
-        let fabric_bytes = pattern(bytes, 11);
-        let (fabric_source, fabric_fd) = device_storage(first, &fabric_bytes);
-        let Some(ShareableHandle::Fabric(exported)) = fabric_source.export().unwrap() else {
-            panic!("the allocation exports no fabric handle");
-        };
-        let handle = FabricHandle(exported);
-        let unknown = FabricHandle([0; 64]);
-        let mut fabric_record = record(first, bytes);
-        fabric_record.fabric = Some(handle);
-        let nixl_bytes = pattern(bytes, 13);
-        let (_nixl_source, nixl_fd) = device_storage(first, &nixl_bytes);
-        let mut nixl_record = record(first, bytes);
-        nixl_record.fabric = Some(unknown);
-        source_worker
-            .put_whole(
-                vec![
-                    tensor(key(1), "weights", 0, at as u64, Sharing::Shared),
-                    tensor(key(3), "weights", 1, 0, Sharing::Shared),
-                ],
-                &[
-                    (fabric_record, fabric_fd.as_fd()),
-                    (nixl_record, nixl_fd.as_fd()),
-                ],
-            )
-            .unwrap();
-
-        let endpoint = endpoint(&source_host.socket);
-        let mut peer = Client::connect_peer(&endpoint, "model", &PEER_SECRET).unwrap();
-        let (exposure, _, registered) = peer
-            .expose(
-                "model".into(),
-                vec![
-                    Extent {
-                        region: tensor_region(1),
-                        offset: 0,
-                        bytes: read_bytes as u64,
-                    },
-                    Extent {
-                        region: tensor_region(3),
-                        offset: 0,
-                        bytes: bytes as u64,
-                    },
-                ],
-                evoserve::kv::Transport::Nixl,
-                false,
-            )
-            .unwrap();
-        let exported = |handle, offset| FabricExport {
-            handle,
-            bytes: bytes as u64,
-            offset,
-        };
-        assert_eq!(
-            registered
-                .iter()
-                .map(|range| range.fabric)
-                .collect::<Vec<_>>(),
-            [
-                Some(exported(handle, at as u64)),
-                Some(exported(unknown, 0))
-            ]
-        );
-        peer.unexpose(exposure, false).unwrap();
-
-        let mut destination_head = peer_head(&destination_host.socket);
-        let claim = destination_head
-            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
-            .unwrap();
-        let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
-        let (destination, destination_fd) = device_storage(last, &vec![0; 2 * bytes]);
-        destination_worker
-            .put_whole(
-                vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
-                &[(record(last, 2 * bytes), destination_fd.as_fd())],
-            )
-            .unwrap();
-
-        let read_into = |worker: &mut Client, source: u8, offset: usize, length: usize| {
-            let task = worker
-                .copy(
-                    vec![span(
-                        remote_region(&endpoint, tensor_region(source)),
-                        0,
-                        tensor_region(2),
-                        offset as u64,
-                        length as u64,
-                    )],
-                    Priority::Background,
-                    1,
-                )
-                .unwrap();
-            end_of(worker, task)
-        };
-        // The links from the source host the destination reported, which
-        // only a READ reports.
-        let remote_links = |head: &mut Client| {
-            head.list()
-                .unwrap()
-                .transfer
-                .unwrap()
-                .links
-                .iter()
-                .filter(|measured| matches!(measured.link.source, LinkEnd::Remote { .. }))
-                .count()
-        };
-
-        assert_eq!(
-            read_into(&mut destination_worker, 1, 0, read_bytes),
-            (read_bytes as u64, TaskStatus::Complete)
-        );
-        assert_eq!(remote_links(&mut destination_head), 0);
-        assert_eq!(
-            read_into(&mut destination_worker, 3, bytes, bytes),
-            (bytes as u64, TaskStatus::Complete)
-        );
-        assert!(remote_links(&mut destination_head) > 0);
-
-        let copied = device_bytes(&destination);
-        assert_eq!(
-            first_difference(&copied[..read_bytes], &fabric_bytes[at..]),
-            None
-        );
-        assert_eq!(first_difference(&copied[bytes..], &nixl_bytes), None);
-    }
-
     /// A span of rows at a pitch from another host copies each row from
     /// its source pitch to its destination pitch, and nothing between: from
-    /// host storage and from device storage READ through NIXL, and from
-    /// device storage copied over the NVLink fabric.
+    /// host storage and from device storage READ through NIXL.
     #[test]
-    #[ignore = "requires a CUDA device whose allocations export fabric handles (IMEX), a usable RDMA port and NIXL"]
+    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_strided_span_from_another_host_copies_each_row_to_its_pitch() {
-        let source_host = rdma_host(true);
-        let destination_host = rdma_host(true);
+        let source_host = rdma_host(false);
+        let destination_host = rdma_host(false);
         // One GPU holds both hosts' storage: the source's on `first`, the destination's on
         // `last`.
         let [first] = gpus::<1>();
@@ -678,41 +504,25 @@ mod device {
         const DESTINATION_PITCH: usize = 3500;
         const SOURCE_AT: usize = 100;
 
-        // The sources: host storage, device storage with its fabric
-        // handle recorded, and device storage recorded with a handle that
-        // names no allocation, which is READ.
+        // The sources: host storage, and device storage, which is READ.
         let mut source_head = peer_head(&source_host.socket);
         let claim = source_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
         let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
         let host_source = pattern(granularity, 17);
-        let host_fd = memfd(&host_source);
-        let fabric_source = pattern(granularity, 19);
-        let (fabric_storage, fabric_fd) = device_storage(first, &fabric_source);
-        let Some(ShareableHandle::Fabric(exported)) = fabric_storage.export().unwrap() else {
-            panic!("the allocation exports no fabric handle");
-        };
-        let mut fabric_record = record(first, granularity);
-        fabric_record.fabric = Some(FabricHandle(exported));
         let nixl_source = pattern(granularity, 23);
-        let (_nixl_storage, nixl_fd) = device_storage(first, &nixl_source);
-        let mut nixl_record = record(first, granularity);
-        nixl_record.fabric = Some(FabricHandle([0; 64]));
-        source_worker
-            .put_whole(
-                vec![
-                    tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
-                    tensor(key(3), "weights", 1, 0, Sharing::Shared),
-                    tensor(key(4), "weights", 2, 0, Sharing::Shared),
-                ],
-                &[
-                    (host(granularity as u64), host_fd.as_fd()),
-                    (fabric_record, fabric_fd.as_fd()),
-                    (nixl_record, nixl_fd.as_fd()),
-                ],
-            )
-            .unwrap();
+        let _sources = publish_device_whole(
+            &mut source_worker,
+            vec![
+                tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
+                tensor(key(4), "weights", 1, 0, Sharing::Shared),
+            ],
+            &[
+                (host(granularity as u64), &host_source),
+                (record(first, granularity), &nixl_source),
+            ],
+        );
 
         // The destination: one tensor on the last GPU, a third of it for
         // each source.
@@ -721,17 +531,16 @@ mod device {
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
         let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
-        let (destination, destination_fd) = device_storage(last, &vec![0; granularity]);
-        destination_worker
-            .put_whole(
-                vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
-                &[(record(last, granularity), destination_fd.as_fd())],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut destination_worker,
+            vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
+            &[(record(last, granularity), &vec![0; granularity])],
+        );
+        let destination = created[0].device();
 
         let endpoint = endpoint(&source_host.socket);
         let third = granularity / 3;
-        let cases = [(1, &host_source), (3, &fabric_source), (4, &nixl_source)];
+        let cases = [(1, &host_source), (4, &nixl_source)];
         let spans = cases
             .iter()
             .enumerate()
@@ -765,7 +574,7 @@ mod device {
             }
         }
         assert_eq!(
-            first_difference(&device_bytes(&destination), &expected),
+            first_difference(&device_bytes(destination), &expected),
             None
         );
     }
@@ -820,26 +629,24 @@ mod device {
             .unwrap();
         let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
         let source_bytes = pattern(len, 3);
-        let (source, source_fd) = device_storage(first, &source_bytes);
-        source_worker
-            .put_whole(
-                vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
-                &[(record(first, len), source_fd.as_fd())],
-            )
-            .unwrap();
+        let sources = publish_device_whole(
+            &mut source_worker,
+            vec![tensor(key(1), "lent", 0, 0, Sharing::Private)],
+            &[(record(first, len), &source_bytes)],
+        );
+        let source = sources[0].device();
 
         let mut destination_head = peer_head(&destination_host.socket);
         let claim = destination_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
         let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
-        let (destination, destination_fd) = device_storage(last, &vec![0; len]);
-        destination_worker
-            .put_whole(
-                vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
-                &[(record(last, len), destination_fd.as_fd())],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut destination_worker,
+            vec![tensor(key(3), "imported", 0, 0, Sharing::Private)],
+            &[(record(last, len), &vec![0; len])],
+        );
+        let destination = created[0].device();
         let source_endpoint = endpoint(&source_host.socket);
 
         // A READ of the whole source, and of rows at a pitch into the destination's tail.
@@ -883,7 +690,7 @@ mod device {
             let to = BYTES / 2 + row * ROW;
             expected[to..to + ROW].copy_from_slice(&source_bytes[from..from + ROW]);
         }
-        let read = device_bytes(&destination);
+        let read = device_bytes(destination);
         assert_eq!(first_difference(&read, &expected), None);
 
         // A WRITE of the destination's first half into the source's second half.
@@ -906,7 +713,7 @@ mod device {
         );
         let mut written = source_bytes.clone();
         written[BYTES / 2..BYTES].copy_from_slice(&read[..BYTES / 2]);
-        assert_eq!(first_difference(&device_bytes(&source), &written), None);
+        assert_eq!(first_difference(&device_bytes(source), &written), None);
 
         let transfer = destination_head.list().unwrap().transfer.unwrap();
         let link = Link {

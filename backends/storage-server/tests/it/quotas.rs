@@ -4,11 +4,11 @@
 use std::os::fd::AsFd;
 
 use ::storage::protocol::{ErrorKind, Item};
-use ::storage::{Sharing, Claimant, Client, Error, Mode, Role, Scope};
+use ::storage::{Claimant, Client, Error, Mode, Role, Scope, Sharing};
 
 use crate::server::{
-    GPU, Running, contents, device, epoch_worker, head, host, key, memfd, quota_of, reserved,
-    scope, server_error, tensor, worker,
+    GPU, Running, contents, device, epoch_worker, head, host, key, memfd, publish, quota_of,
+    reserved, scope, server_error, tensor, with_stand_in, worker,
 };
 
 /// Segment `ordinal` of `epoch`.
@@ -23,7 +23,7 @@ fn segment(epoch: u64, ordinal: u32) -> Option<::storage::Segment> {
 /// the quota, as a transfer rather than a release and an allocation.
 #[test]
 fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
-    let server = Running::start();
+    let server = with_stand_in();
     let mut head = head(&server.socket);
     let claim = head
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
@@ -43,20 +43,20 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
         )
         .unwrap();
     let storages = [memfd(&[1; 4]), memfd(&[2; 4]), memfd(&[3; 4])];
-    first
-        .put(
-            vec![
-                tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
-                tensor(key(3), "buffer", 2, 0, Sharing::Private),
-            ],
-            &[
-                (device(200, None), storages[0].as_fd()),
-                (device(50, segment(1, 0)), storages[1].as_fd()),
-                (device(20, None), storages[2].as_fd()),
-            ],
-        )
-        .unwrap();
+    publish(
+        &mut first,
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
+            tensor(key(3), "buffer", 2, 0, Sharing::Private),
+        ],
+        &[
+            (device(200, None), storages[0].as_fd()),
+            (device(50, segment(1, 0)), storages[1].as_fd()),
+            (device(20, None), storages[2].as_fd()),
+        ],
+    )
+    .unwrap();
     let quota = quota_of(&mut head);
     assert_eq!(
         (quota.limit, quota.total, quota.usage()),
@@ -88,14 +88,15 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
     // The successor's own segment takes the quota to its quota; one byte
     // more is refused, naming every entry of the quota.
     let own = memfd(&[4; 4]);
-    second
-        .put(
-            vec![tensor(key(4), "values#0/0", 0, 0, Sharing::Private)],
-            &[(device(30, segment(2, 0)), own.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut second,
+        vec![tensor(key(4), "values#0/0", 0, 0, Sharing::Private)],
+        &[(device(30, segment(2, 0)), own.as_fd())],
+    )
+    .unwrap();
     let more = memfd(&[5; 4]);
-    let refused = second.put(
+    let refused = publish(
+        &mut second,
         vec![tensor(key(5), "values#0/1", 0, 0, Sharing::Private)],
         &[(device(1, segment(2, 1)), more.as_fd())],
     );
@@ -149,7 +150,7 @@ fn two_epochs_share_a_gpus_quota_and_a_commit_transfers_the_segments() {
 /// grows by all of it.
 #[test]
 fn a_epoch_kept_as_its_weights_leaves_its_successor_the_rest() {
-    let server = Running::start();
+    let server = with_stand_in();
     let mut head = head(&server.socket);
     let claim = head
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
@@ -160,20 +161,20 @@ fn a_epoch_kept_as_its_weights_leaves_its_successor_the_rest() {
         .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
         .unwrap();
     let storages = [memfd(&[1; 4]), memfd(&[2; 4]), memfd(&[3; 4])];
-    first
-        .put(
-            vec![
-                tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
-                tensor(key(3), "buffer", 2, 0, Sharing::Private),
-            ],
-            &[
-                (device(200, None), storages[0].as_fd()),
-                (device(50, segment(1, 0)), storages[1].as_fd()),
-                (device(20, None), storages[2].as_fd()),
-            ],
-        )
-        .unwrap();
+    publish(
+        &mut first,
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
+            tensor(key(3), "buffer", 2, 0, Sharing::Private),
+        ],
+        &[
+            (device(200, None), storages[0].as_fd()),
+            (device(50, segment(1, 0)), storages[1].as_fd()),
+            (device(20, None), storages[2].as_fd()),
+        ],
+    )
+    .unwrap();
     head.claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
     let mut second = epoch_worker(&server.socket, scope("text", 0), 2, claim);
@@ -305,13 +306,12 @@ fn a_retired_epoch_s_process_keeps_nothing_reserved_when_it_ends() {
     assert_eq!(usage_on_gpu(&mut head), 0);
 }
 
-/// A head moves an epoch's weights between its GPUs and host storage only
-/// through the Transfer Server: without one, an offload of weights is
-/// refused and moves nothing, while an epoch with no weights to move (none
-/// that it alone retains on a GPU, none in host storage) gets its response at once.
-/// Only the head moves weights.
+/// Device storage is created by the Transfer Server alone: without one, a worker's allocation
+/// of device storage is refused and leaves nothing behind, and a head's weight move of an epoch
+/// with no weights to move (none that it alone retains on a GPU, none in host storage) gets its
+/// response at once. Only the head moves weights.
 #[test]
-fn a_weight_move_without_a_transfer_server_is_refused_and_moves_nothing() {
+fn device_storage_without_a_transfer_server_is_refused_and_leaves_nothing() {
     let server = Running::start();
     let mut head = head(&server.socket);
     let claim = head
@@ -319,22 +319,14 @@ fn a_weight_move_without_a_transfer_server_is_refused_and_moves_nothing() {
         .unwrap();
     head.publish(vec![1]).unwrap();
     let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-    let storages = [memfd(&[1; 4]), memfd(&[2; 4])];
     first
-        .put(
-            vec![
-                tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                tensor(key(2), "values#0/0", 1, 0, Sharing::Private),
-            ],
-            &[
-                (device(200, None), storages[0].as_fd()),
-                (device(50, segment(1, 0)), storages[1].as_fd()),
-            ],
-        )
+        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
         .unwrap();
+    let refused = first.allocate(device(200, None).location, 200, None);
+    assert_eq!(server_error(refused), ErrorKind::Unavailable);
+    // The refused allocation is in no quota.
+    assert_eq!(quota_of(&mut head).usage(), 100);
 
-    assert_eq!(server_error(head.offload(1)), ErrorKind::Unavailable);
-    assert_eq!(reserved(&quota_of(&mut head), Item::Weights, &[1]), 200);
     // Epoch 2 retains nothing; epoch 1 has nothing in host storage.
     assert_eq!(head.offload(2).unwrap(), (0, 0));
     assert_eq!(head.restore(1).unwrap(), (0, 0));
@@ -549,7 +541,7 @@ fn a_limit_below_what_its_quota_holds_is_refused() {
 /// storage of its own, which the quota admits like any new one.
 #[test]
 fn a_put_in_place_of_a_tensor_its_caller_does_not_see_is_admitted_against_the_quota() {
-    let server = Running::start();
+    let server = with_stand_in();
     let mut head = head(&server.socket);
     let claim = head
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
@@ -563,17 +555,18 @@ fn a_put_in_place_of_a_tensor_its_caller_does_not_see_is_admitted_against_the_qu
         .reserve(GPU, 1000, Some(300), vec![(Item::Process, 100)])
         .unwrap();
     let weights = memfd(&[1; 4]);
-    trial
-        .put(
-            vec![tensor(key(3), "weights", 0, 0, Sharing::Shared)],
-            &[(device(100, None), weights.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut trial,
+        vec![tensor(key(3), "weights", 0, 0, Sharing::Shared)],
+        &[(device(100, None), weights.as_fd())],
+    )
+    .unwrap();
 
     // The serving epoch does not see what the epoch on trial put: its bytes would take the
     // place of the trial's, in a storage of their own past the quota.
     let larger = memfd(&[2; 4]);
-    let result = serving.put(
+    let result = publish(
+        &mut serving,
         vec![tensor(key(3), "weights", 0, 0, Sharing::Shared)],
         &[(device(150, None), larger.as_fd())],
     );
@@ -594,12 +587,12 @@ fn a_process_of_a_previous_claim_reads_reserves_and_copies_nothing() {
     first.publish(vec![1]).unwrap();
     let mut serving = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     let weights = memfd(&[1; 4]);
-    serving
-        .put(
-            vec![tensor(key(4), "weights", 0, 0, Sharing::Shared)],
-            &[(host(4), weights.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut serving,
+        vec![tensor(key(4), "weights", 0, 0, Sharing::Shared)],
+        &[(host(4), weights.as_fd())],
+    )
+    .unwrap();
     serving.close().unwrap();
     first.close().unwrap();
     let mut second = head(&server.socket);
@@ -641,12 +634,12 @@ fn a_deployment_s_tensors_are_not_seen_by_another_deployment() {
     head.publish(vec![1]).unwrap();
     let mut owner = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     let weights = memfd(&[1; 4]);
-    owner
-        .put(
-            vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
-            &[(host(4), weights.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut owner,
+        vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
+        &[(host(4), weights.as_fd())],
+    )
+    .unwrap();
 
     let other_scope = Scope {
         deployment: "other".into(),
@@ -673,7 +666,8 @@ fn a_deployment_s_tensors_are_not_seen_by_another_deployment() {
     assert_eq!(got.missing, vec![key(6)]);
     assert_eq!(other.retain(vec![key(6)], Vec::new()).unwrap(), 0);
     let copy = memfd(&[2; 4]);
-    let result = other.put(
+    let result = publish(
+        &mut other,
         vec![tensor(key(6), "weights", 0, 0, Sharing::Shared)],
         &[(host(4), copy.as_fd())],
     );
@@ -698,12 +692,12 @@ fn a_standby_promotes_only_a_copy_it_still_reads() {
     daemon.publish(vec![1]).unwrap();
     let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
     let planes = memfd(&[1; 4]);
-    first
-        .put(
-            vec![tensor(key(12), "planes", 0, 0, Sharing::Private)],
-            &[(host(4), planes.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut first,
+        vec![tensor(key(12), "planes", 0, 0, Sharing::Private)],
+        &[(host(4), planes.as_fd())],
+    )
+    .unwrap();
     first.release(vec![key(12)]).unwrap();
     daemon
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
@@ -743,12 +737,12 @@ fn a_standby_of_the_scope_adopts_its_storage_by_promotion() {
 
     let mut writer = worker(&server.socket, scope("flow", 0), 1, claim);
     let storage = memfd(&[7; 4]);
-    writer
-        .put(
-            vec![tensor(key(9), "planes", 0, 0, Sharing::Private)],
-            &[(host(4), storage.as_fd())],
-        )
-        .unwrap();
+    publish(
+        &mut writer,
+        vec![tensor(key(9), "planes", 0, 0, Sharing::Private)],
+        &[(host(4), storage.as_fd())],
+    )
+    .unwrap();
 
     // The standby maps the very storage, and a key it does not hold in
     // standby is not promoted.
@@ -775,4 +769,138 @@ fn a_standby_of_the_scope_adopts_its_storage_by_promotion() {
         server_error(other.get(vec![key(9)], Mode::Write, Vec::new())),
         ErrorKind::Held
     );
+}
+
+/// A GPU's quota counts each storage at the size its creator made it, never at a size a client
+/// states: a worker that asks for fewer bytes than the Transfer Server allocates (the stand-in
+/// allocates whole multiples of 10 bytes) is counted the bytes it was given, and one whose
+/// allocation the quota cannot hold at that size is refused, its storage freed, though the size
+/// it asked for would have fit.
+#[test]
+fn a_quota_counts_the_size_the_creator_made_not_the_size_asked_for() {
+    let server = with_stand_in();
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    worker
+        .reserve(GPU, 1000, Some(100), vec![(Item::Process, 85)])
+        .unwrap();
+
+    // One byte asked for is ten bytes made: the quota and the storage's record state ten.
+    let (_, record, _) = worker.allocate(device(1, None).location, 1, None).unwrap();
+    assert_eq!(record.bytes, 10);
+    assert_eq!(quota_of(&mut head).usage(), 95);
+
+    // One byte more fits the quota as asked for, but not as made: refused, and nothing of it
+    // stays in the quota.
+    let refused = worker.allocate(device(1, None).location, 1, None);
+    assert_eq!(server_error(refused), ErrorKind::Quota);
+    assert_eq!(quota_of(&mut head).usage(), 95);
+}
+
+/// A request the server refuses changes nothing it holds: a put that names a storage the caller
+/// was not granted, beside one it was, publishes neither tensor, leaves the granted storage the
+/// caller's to put, and leaves the quota as it was.
+#[test]
+fn a_refused_request_changes_nothing() {
+    let server = with_stand_in();
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(
+            Claimant::Head,
+            1,
+            vec![scope("text", 0), scope("text", 1)],
+            Vec::new(),
+        )
+        .unwrap();
+    let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let mut second = epoch_worker(&server.socket, scope("text", 1), 1, claim);
+    let (own, _, _) = first.allocate(device(20, None).location, 20, None).unwrap();
+    let (other, _, _) = second
+        .allocate(device(30, None).location, 30, None)
+        .unwrap();
+    let usage = quota_of(&mut head).usage();
+    assert_eq!(usage, 50);
+
+    let refused = first.put(
+        vec![own, other],
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "weights", 1, 0, Sharing::Shared),
+        ],
+    );
+    assert_eq!(server_error(refused), ErrorKind::Invalid);
+    assert!(head.list().unwrap().tensors.is_empty());
+    assert_eq!(quota_of(&mut head).usage(), usage);
+
+    // Each storage is still its caller's to put.
+    first
+        .put(
+            vec![own],
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+        )
+        .unwrap();
+    second
+        .put(
+            vec![other],
+            vec![tensor(key(2), "weights", 0, 0, Sharing::Shared)],
+        )
+        .unwrap();
+    assert_eq!(head.list().unwrap().tensors.len(), 2);
+    assert_eq!(quota_of(&mut head).usage(), usage);
+}
+
+/// Device storage outlives the head that claimed its deployment and an exec of the
+/// state-holding process: a new head of the deployment that names the storage's scope finds it
+/// retained at the size its creator made it, its quota counting it once, and after an exec the
+/// next image maps the same bytes.
+#[test]
+fn device_storage_survives_a_head_handover_and_an_exec() {
+    use crate::server::stand_in_program;
+
+    let mut server = with_stand_in();
+    let mut first = head(&server.socket);
+    let claim = first
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    first.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let weights = memfd(&[7; 4]);
+    publish(
+        &mut worker,
+        vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+        &[(device(25, None), weights.as_fd())],
+    )
+    .unwrap();
+    // The worker of the first head closes, acknowledged, before the next head's claim, which
+    // shoots down every process of the previous claim still connected.
+    worker.close().unwrap();
+    first.close().unwrap();
+
+    // The handover: a new head claims the deployment and names the scope.
+    let mut second = head(&server.socket);
+    let claim = second
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    second.publish(vec![1]).unwrap();
+    let mut reader = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    let (got, _) = reader.get(vec![key(1)], Mode::Read, Vec::new()).unwrap();
+    assert_eq!(got.storages.len(), 1);
+    assert_eq!(got.storages[0].bytes, 30);
+    reader
+        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+        .unwrap();
+    assert_eq!(quota_of(&mut second).usage(), 130);
+
+    // The exec: the next image holds the same storage, its quota and the claim.
+    server.exec(Some(stand_in_program()));
+    let (got, descriptors) = reader.get(vec![key(1)], Mode::Read, Vec::new()).unwrap();
+    assert_eq!(got.storages[0].bytes, 30);
+    let bytes = contents(descriptors.into_iter().next().unwrap());
+    assert_eq!(&bytes[..4], &[7; 4]);
+    let quota = quota_of(&mut second);
+    assert_eq!((quota.limit, quota.usage()), (Some(700), 130));
+    assert_eq!(reserved(&quota, Item::Weights, &[1]), 30);
 }

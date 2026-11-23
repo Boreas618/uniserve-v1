@@ -3,6 +3,7 @@
 
 mod exec;
 mod kv_storage;
+mod ledger;
 mod moves;
 mod peers;
 mod quota;
@@ -13,7 +14,7 @@ mod tensors;
 mod trace;
 mod transfers;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -25,10 +26,11 @@ use std::sync::{Arc, Mutex};
 use rustix::event::{PollFd, PollFlags, poll};
 
 use ::storage::protocol::{
-    Child, Claim, Claimant, ClientMessage, ErrorKind, Event, Hello, Key, Location, Priority,
-    Refusal, Request, Response, Retainer, Role, Scope, ServerMessage, Sharing, StorageRecord,
-    TaskStatus, Usage, VERSIONS, Welcome,
+    Child, Claim, ClientMessage, ErrorKind, Event, Hello, Key, Location, Priority, Refusal,
+    Request, Response, Role, Scope, ServerMessage, StorageRecord, TaskStatus, Usage, VERSIONS,
+    Welcome,
 };
+use evoserve_core::device_storage::{ProcIdentity, Refusal as LedgerRefusal};
 use service::{Connection, Endpoint, Endpoints, State};
 
 use crate::ClientId;
@@ -36,13 +38,12 @@ use crate::child::{Children, Program};
 use crate::{child, directory, host_name, memory};
 pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
+use ledger::{Answer, Backing, DeviceStorage, GPUS, Input, Names, PARTS, refused};
 pub(crate) use peers::Secrets;
 pub use serve::{Rendering, Storage, list};
 use shoot::ShootDowns;
 
 type StorageId = u64;
-/// One copy of a tensor: its key and where its storage lies.
-type TensorId = (Key, Location);
 
 /// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
 /// read the ask: to stop, or to pass the server on across an exec.
@@ -107,30 +108,6 @@ impl Control {
     }
 }
 
-/// A process that holds or may hold access to a tensor.
-#[derive(Clone)]
-struct Holder {
-    /// The client while it is connected.
-    client: Option<ClientId>,
-    pid: i32,
-    pidfd: Arc<OwnedFd>,
-    scope: Scope,
-    generation: u64,
-    claim: Claim,
-    /// The epoch the process belongs to.
-    epoch: u64,
-}
-
-impl Holder {
-    /// The retention the holder's requests act under.
-    fn retainer(&self) -> Retainer {
-        Retainer {
-            scope: self.scope.clone(),
-            epoch: self.epoch,
-        }
-    }
-}
-
 struct Client {
     connection: Connection,
     /// The peer process of a connection on the host; 0 for a connection
@@ -155,82 +132,15 @@ struct Client {
     challenge: Option<peers::Challenge>,
 }
 
-struct StorageEntry {
-    record: StorageRecord,
-    /// Keeps the physical storage alive.
-    _descriptor: OwnedFd,
-    /// Tensors over the storage; the storage is released with its last.
-    tensors: usize,
-    /// Exclusive tensors over the storage: positive iff the Transfer Server maps it writable.
-    exclusive_tensors: usize,
-    /// For the host copy of an epoch's weights ([`moves`]): the GPU the
-    /// storage left, which a restore returns it to.
-    moved_from: Option<[u8; 16]>,
-    /// Whether a move is filling the storage, which holds no tensor until
-    /// the move ends.
-    moving: bool,
-    /// Whether the storage is a rank's part of a buffer pool's host region
-    /// ([`sessions`]), which holds no tensor and lives with its deployment.
-    part: bool,
-}
-
-struct TensorEntry {
-    name: String,
-    storage: StorageId,
-    offset: u64,
-    dtype: String,
-    shape: Vec<u64>,
-    strides: Vec<u64>,
-    access: Sharing,
-    /// The scopes of the epochs that retain the tensor. An epoch retains what
-    /// its workers use until they release it or the head retires the
-    /// epoch, so an epoch's storage outlives its processes and is released
-    /// with the epoch.
-    retainers: BTreeSet<Retainer>,
-    /// The deployment and epoch whose worker put the tensor: an epoch on
-    /// trial keeps what it publishes to itself until its commit.
-    publisher: (String, u64),
-    /// The process that may write an exclusive tensor.
-    writer: Option<Holder>,
-    /// Processes that map an exclusive tensor in standby.
-    standby: Vec<Holder>,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct Deployment {
-    claim: Claim,
-    head: Option<ClientId>,
-    /// The epochs claimed and not retired.
-    epochs: BTreeSet<u64>,
-    /// Per epoch claimed and not retired, the scopes each of its claimants
-    /// named last ([`Request::Claim`]): the epoch retains its storage of
-    /// every scope one of them names.
-    claimed: BTreeMap<u64, BTreeMap<Claimant, BTreeSet<Scope>>>,
-    /// Committed epochs whose tensors every replica may read.
-    published: BTreeSet<u64>,
-    /// The epochs a rollback retired while on trial: what they publish
-    /// while their processes leave stays theirs.
-    discarded: BTreeSet<u64>,
-}
-
-impl Deployment {
-    /// Uncommitted and discarded epochs keep their outputs private. An epoch that has since been
-    /// committed and published is never private even if an earlier rolled-back attempt reused the
-    /// same epoch number.
-    fn private(&self) -> BTreeSet<u64> {
-        let trial = self.epochs.difference(&self.published);
-        trial
-            .chain(self.discarded.difference(&self.published))
-            .copied()
-            .collect()
-    }
-}
-
 /// What handling a request came to.
 enum Handling {
     Response(Response, Vec<Attachment>),
-    /// The request waits for these processes to be shot down.
-    Wait(Vec<Holder>),
+    /// The request waits for the fences the ledger started, or that run already, to end: it is
+    /// taken again once one ends.
+    Wait,
+    /// The request is responded later, once what it started ends (a device allocation, a weight
+    /// move): its client's queue is held meanwhile.
+    Held,
     /// A peer's exposure, checked and resolved, responded once the Transfer
     /// Server placed its ranges.
     Exposing(transfers::Exposing),
@@ -240,13 +150,6 @@ enum Handling {
     /// A response whose descriptors travel with it and are not the
     /// server's to keep: the queue pairs of a session.
     Descriptors(Response, Vec<OwnedFd>),
-    /// A head's weight move, checked, responded once its copies ended: its
-    /// deployment, its direction and its storages.
-    Moving {
-        deployment: String,
-        to_host: bool,
-        items: Vec<moves::Item>,
-    },
 }
 
 /// A descriptor that travels with a reply or an event.
@@ -263,22 +166,28 @@ pub struct Server {
     tcp: Option<(TcpListener, std::net::SocketAddr)>,
     clients: BTreeMap<ClientId, Client>,
     next_client: ClientId,
-    storages: HashMap<StorageId, StorageEntry>,
-    next_storage: StorageId,
-    /// Every retained tensor by its key and where its storage lies: a key
-    /// names what the bytes are, its storage where they lie, and a key
-    /// has at most one copy at each location.
-    tensors: HashMap<TensorId, TensorEntry>,
-    /// Where each key's copies lie.
-    copies: HashMap<Key, Vec<Location>>,
-    deployments: HashMap<String, Deployment>,
+    /// The descriptor of every storage the server holds, with its record: the ledger's
+    /// storages by the ledger's numbers, and the parts of host regions from [`PARTS`] on.
+    storages: HashMap<StorageId, Backing>,
+    /// The number the next part of a host region takes.
+    next_part: StorageId,
+    /// The only record of the storage the server retains, its claims, epochs, writers, quotas,
+    /// weight moves and session authority ([`ledger`]).
+    ledger: DeviceStorage,
+    /// What the ledger's numbers of deployments, scopes, locations and claimants stand for.
+    names: Names,
+    /// The process behind each worker and local head the ledger may name, by its connection's
+    /// number: kept while its connection is open or the ledger knows it, so that a fence or a
+    /// follow reaches it after its connection closed.
+    peers: HashMap<ClientId, (i32, Arc<OwnedFd>)>,
+    /// The allocations the Transfer Server makes for the ledger, by the ledger's storage number.
+    allocating: BTreeMap<StorageId, tensors::Pending>,
+    /// Each GPU's total storage, as the last process that reserved on it stated it.
+    totals: BTreeMap<[u8; 16], u64>,
     shootdowns: ShootDowns,
     /// What the server serves with, which it goes on serving with across an exec unless the
     /// exec names other settings.
     settings: ::storage::Settings,
-    /// The GPUs' quotas: what the processes reserve and the quotas
-    /// the epochs state ([`quota`]).
-    quotas: quota::Quotas,
     kv_storage: KvStorage,
     transfers: transfers::Transfers,
     /// The epochs' weights moving between GPUs and host storage.
@@ -325,12 +234,15 @@ impl Server {
             clients: BTreeMap::new(),
             next_client: 1,
             storages: HashMap::new(),
-            next_storage: 1,
-            tensors: HashMap::new(),
-            copies: HashMap::new(),
-            deployments: HashMap::new(),
+            next_part: PARTS,
+            // The location numbers below `GPUS` are the GPUs the quotas hold on, each given to
+            // a GPU's UUID as the server first sees it.
+            ledger: DeviceStorage::new((0..GPUS).collect()),
+            names: Names::default(),
+            peers: HashMap::new(),
+            allocating: BTreeMap::new(),
+            totals: BTreeMap::new(),
             shootdowns: ShootDowns::new(settings.server.shoot_down())?,
-            quotas: quota::Quotas::default(),
             kv_storage: KvStorage::new(connector),
             transfers: transfers::Transfers::new(transfer),
             program,
@@ -537,13 +449,10 @@ impl Server {
         for id in ready {
             self.read(id);
         }
-        let running: Vec<Arc<OwnedFd>> = self.shootdowns.running_pidfds();
-        if self.shootdowns.advance() {
-            self.settle_shootdowns();
-            let shootdowns = &self.shootdowns;
-            self.sessions
-                .settle_gone(|pidfd| shootdowns.finished(pidfd));
-            self.trace_shot(&running);
+        let ended = self.shootdowns.advance();
+        if !ended.is_empty() {
+            self.settle_shootdowns(ended);
+            self.prune();
         }
         self.kv_storage.reap();
         // The Transfer Server's tasks its lost connection left end once its process exited.
@@ -833,9 +742,10 @@ impl Server {
             return refused(Refusal::Child { child });
         }
         let pid = client.pid;
+        let pidfd = client.pidfd.clone();
         let welcome = Welcome::of_version(&hello, version);
         client.version = version;
-        client.role = Some(hello.role);
+        client.role = Some(hello.role.clone());
         match stated {
             Some(Child::Connector) => {
                 self.kv_storage.connect(id);
@@ -851,7 +761,47 @@ impl Server {
             None => {}
         }
         self.trace_hello(id);
+        if let Some(pidfd) = pidfd {
+            self.enter_ledger(id, &hello.role, (pid, pidfd));
+        }
         welcome
+    }
+
+    /// A local client's hello as the ledger states it: a worker is launched under the claim
+    /// token it states and connects; a head connects as a head of its deployment. Either is
+    /// followed by its pidfd from then on, which a fence or a session's follow reaches.
+    fn enter_ledger(&mut self, id: ClientId, role: &Role, (pid, pidfd): (i32, Arc<OwnedFd>)) {
+        match role {
+            Role::Worker {
+                scope,
+                generation,
+                claim,
+                epoch,
+            } => {
+                self.peers.insert(id, (pid, pidfd));
+                let identity = ProcIdentity {
+                    deployment: self.names.deployment_id(&scope.deployment),
+                    scope: self.names.scope_id(scope),
+                    generation: *generation,
+                };
+                self.report(Input::LaunchProc {
+                    proc_id: id,
+                    identity,
+                    epoch: *epoch,
+                    token: Some(ledger::token(*claim)),
+                });
+                self.report(Input::ConnectProc { proc_id: id });
+            }
+            Role::Head { deployment, .. } => {
+                self.peers.insert(id, (pid, pidfd));
+                let deployment = self.names.deployment_id(deployment);
+                self.report(Input::HeadConnect {
+                    head: id,
+                    deployment,
+                });
+            }
+            Role::Connector | Role::Transfer | Role::Peer { .. } | Role::Operator => {}
+        }
     }
 
     /// Respond to every client's waiting requests that can be responded now.
@@ -875,12 +825,11 @@ impl Server {
                 return;
             };
             let started = std::time::Instant::now();
-            let first = self.next_storage;
-            let result = self.handle(id, &request, descriptors);
+            let result = self.handle((id, request_id), &request, descriptors);
             let handled = started.elapsed();
-            if !matches!(result, Ok(Handling::Wait(_))) && self.trace.on() {
+            if self.trace.on() {
                 let status = self.trace.status(&result);
-                self.trace_request(id, &request, first, status);
+                self.trace_request(id, &request, status);
             }
             match result {
                 Ok(Handling::Response(reply, storages)) => {
@@ -908,27 +857,16 @@ impl Server {
                     self.begin_landing(id, request_id, exposure);
                     self.send_events();
                 }
-                Ok(Handling::Moving {
-                    deployment,
-                    to_host,
-                    items,
-                }) => {
-                    self.begin_move(id, request_id, deployment, to_host, items);
+                Ok(Handling::Held) => {
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        client.held = true;
+                    }
                     self.send_events();
+                    return;
                 }
-                Ok(Handling::Wait(victims)) => {
-                    let status = self
-                        .trace
-                        .on()
-                        .then(|| self.trace.status(&Ok(Handling::Wait(victims.clone()))));
-                    for victim in victims {
-                        let gpus = self.gpus_held_by(&victim.pidfd);
-                        self.shootdowns
-                            .start(victim.pid, Arc::clone(&victim.pidfd), gpus);
-                    }
-                    if let Some(status) = status {
-                        self.trace_request(id, &request, first, status);
-                    }
+                Ok(Handling::Wait) => {
+                    // The fences the ledger started run: the request is taken again, as it
+                    // came, once one ends.
                     if let Some(client) = self.clients.get_mut(&id) {
                         client.queue.push_front((request_id, request, Vec::new()));
                     }
@@ -949,7 +887,7 @@ impl Server {
                 Attachment::Storage(storage) => self
                     .storages
                     .get(storage)
-                    .map(|entry| entry._descriptor.as_fd()),
+                    .map(|entry| entry.descriptor.as_fd()),
             })
             .collect();
         send_reply(&mut self.clients, id, request, reply, &descriptors);
@@ -966,16 +904,17 @@ impl Server {
         send_reply(&mut self.clients, id, request, reply, descriptors);
     }
 
-    /// Handle one request. A request that needs previous writers shot down
+    /// Handle request `request` of client `id`. A request the ledger has wait for fences
     /// changes nothing and returns [`Handling::Wait`].
     fn handle(
         &mut self,
-        id: ClientId,
+        (id, request_id): (ClientId, u64),
         request: &Request,
         descriptors: Vec<OwnedFd>,
     ) -> Result<Handling, (ErrorKind, String)> {
         let client = &self.clients[&id];
         let local = client.pidfd.is_some();
+        let pid = client.pid;
         let role = client
             .role
             .clone()
@@ -1044,9 +983,7 @@ impl Server {
                         "a session is opened on the host: its queue pairs travel as descriptors",
                     ));
                 }
-                self.session_claim(&deployment, epoch, claim)?;
-                self.sessions
-                    .open_pool(id, (&deployment, epoch, generation), open)
+                self.open_session(id, (&deployment, epoch, generation), claim, open)
             }
             (
                 Request::Close,
@@ -1060,8 +997,17 @@ impl Server {
                 if !local {
                     return Err(invalid("a session is closed on the host that opened it"));
                 }
-                self.sessions
-                    .close_pool(id, (&deployment, epoch, generation))
+                let what = format!(
+                    "closing the session of engine {generation} of epoch {epoch} of {deployment}"
+                );
+                match self.take(Input::CloseSession {
+                    head: id,
+                    epoch,
+                    generation,
+                }) {
+                    Answer::Refused(reason) => Err(refused(reason, &what)),
+                    _ => Ok(Handling::Response(Response::Closed, Vec::new())),
+                }
             }
             (
                 Request::PlaceRemote {
@@ -1191,10 +1137,10 @@ impl Server {
                 self.keep_weights(id, &deployment, epochs, cache_keys)
             }
             (Request::Offload { epoch }, Role::Head { deployment, .. }) => {
-                self.check_move(id, &deployment, *epoch, true)
+                self.begin_move((id, request_id), &deployment, *epoch, true)
             }
             (Request::Restore { epoch }, Role::Head { deployment, .. }) => {
-                self.check_move(id, &deployment, *epoch, false)
+                self.begin_move((id, request_id), &deployment, *epoch, false)
             }
             (
                 Request::Allocated {
@@ -1228,11 +1174,6 @@ impl Server {
                     Vec::new(),
                 ))
             }
-            (Request::Quota { .. }, Role::Worker { scope, claim, .. })
-                if !self.claimed_by(&scope.deployment, claim) =>
-            {
-                Err(stale_claim(client.pid, &scope))
-            }
             (
                 Request::Quota {
                     gpu,
@@ -1240,13 +1181,14 @@ impl Server {
                     limit,
                     reservations,
                 },
-                Role::Worker { scope, epoch, .. },
+                Role::Worker { scope, .. },
             ) => self.reserve(
                 id,
-                quota::Reserver::Worker { scope, epoch },
+                tensors::Reserver::Worker {
+                    deployment: scope.deployment,
+                },
                 *gpu,
-                *total,
-                *limit,
+                (*total, *limit),
                 reservations,
             ),
             (
@@ -1259,10 +1201,9 @@ impl Server {
                 Role::Transfer,
             ) => self.reserve(
                 id,
-                quota::Reserver::Transfer,
+                tensors::Reserver::Transfer,
                 *gpu,
-                *total,
-                None,
+                (*total, None),
                 reservations,
             ),
             (Request::Program { program }, Role::Head { .. }) => match program {
@@ -1311,39 +1252,21 @@ impl Server {
                 let hits = self.directory.hits(&deployment, chains, &shapes);
                 Ok(Handling::Response(Response::Hits { hits }, Vec::new()))
             }
-            (
-                request,
-                Role::Worker {
-                    scope,
-                    generation,
-                    claim,
-                    epoch,
-                },
-            ) => {
-                let pidfd = client
-                    .pidfd
-                    .clone()
-                    .ok_or_else(|| invalid("a worker connects on its host"))?;
-                let holder = Holder {
-                    client: Some(id),
-                    pid: client.pid,
-                    pidfd,
-                    scope,
-                    generation,
-                    claim,
-                    epoch,
-                };
+            (request, Role::Worker { scope, epoch, .. }) => {
+                if !local {
+                    return Err(invalid("a worker connects on its host"));
+                }
                 match request {
-                    Request::Retain { keys, at } => self.retain(&holder, keys, at),
-                    Request::Get { keys, mode, at } => self.get(&holder, keys, *mode, at),
-                    Request::Put { tensors, storages } => {
-                        self.put(&holder, tensors, storages, descriptors)
-                    }
-                    Request::AllocateHost { key, name, bytes } => {
-                        self.allocate_host(&holder, *key, name, *bytes)
-                    }
-                    Request::Promote { keys } => self.promote(&holder, keys),
-                    Request::Release { keys } => self.release(&holder, keys),
+                    Request::Retain { keys, at } => self.retain(id, keys, at),
+                    Request::Get { keys, mode, at } => self.get(id, keys, *mode, at),
+                    Request::Allocate {
+                        location,
+                        bytes,
+                        segment,
+                    } => self.allocate((id, request_id), *location, *bytes, *segment),
+                    Request::Put { storages, tensors } => self.put(id, storages, tensors),
+                    Request::Promote { keys } => self.promote(id, keys),
+                    Request::Release { keys } => self.release(id, keys),
                     Request::Place {
                         region,
                         memory,
@@ -1351,11 +1274,11 @@ impl Server {
                         runs,
                         layout,
                     } => {
-                        if !self.current(&holder) {
-                            return Err(tensors::stale(&holder));
+                        if !self.current(id) {
+                            return Err(tensors::stale(pid, &scope, epoch));
                         }
                         self.sessions.place(
-                            &holder.scope.deployment,
+                            &scope.deployment,
                             (region, memory, *part),
                             runs,
                             layout.clone(),
@@ -1366,7 +1289,12 @@ impl Server {
                         part,
                         bytes,
                         numa_node,
-                    } => self.host_part(&holder, (region, *part), *bytes, *numa_node),
+                    } => {
+                        if !self.current(id) {
+                            return Err(tensors::stale(pid, &scope, epoch));
+                        }
+                        self.host_part(&scope.deployment, (region, *part), *bytes, *numa_node)
+                    }
                     _ => Err(invalid(&format!(
                         "{} is not a worker request",
                         <&str>::from(request)
@@ -1380,12 +1308,69 @@ impl Server {
         }
     }
 
+    /// See [`Request::Open`], from the local head `id` of `epoch` of `deployment`, the main
+    /// process of the engine of launch `generation`, stating `claim`. The ledger opens the
+    /// session only under the deployment's current claim, for an epoch the claim holds, while no
+    /// session of the engine is open or closing; the buffer pool then takes the layout, and a
+    /// pool that refuses it leaves no session open. The connection that opens the session owns
+    /// it from then on ([`sessions::Sessions::open_pool`]).
+    fn open_session(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch, generation): (&str, u64, u64),
+        claim: Option<Claim>,
+        layout: &::storage::runtime::Open,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let open = match self.take(Input::OpenSession {
+            head: id,
+            epoch,
+            generation,
+            token: tensors::stated(claim),
+        }) {
+            Answer::Open(open) => open,
+            Answer::Refused(LedgerRefusal::StaleClaim) if claim.is_none() => {
+                return Err(invalid(&format!(
+                    "a head of {deployment} that states no claim reaches no session: a session \
+                     opens only under the deployment's current claim"
+                )));
+            }
+            Answer::Refused(LedgerRefusal::StaleClaim | LedgerRefusal::UnheldEpoch) => {
+                return Err(invalid(&format!(
+                    "a head of epoch {epoch} of {deployment} states no current claim of the \
+                     deployment that holds the epoch"
+                )));
+            }
+            Answer::Refused(LedgerRefusal::SessionOpen) => {
+                return Err((
+                    ErrorKind::Held,
+                    format!(
+                        "the session of engine {generation} of epoch {epoch} of {deployment} is \
+                         open, or its engine's processes have not left yet"
+                    ),
+                ));
+            }
+            Answer::Refused(reason) => {
+                return Err(refused(reason, &format!("opening a session of {deployment}")));
+            }
+            _ => return Err(invalid("opening a session: the server's ledger gave no answer")),
+        };
+        match self
+            .sessions
+            .open_pool(id, (deployment, epoch, generation), layout)
+        {
+            Ok(handling) => Ok(handling),
+            Err(refusal) => {
+                self.report(open.refused());
+                Err(refusal)
+            }
+        }
+    }
+
     /// Refuses a head's session request unless the head states `deployment`'s current claim and
     /// `epoch` is an epoch the claim holds. The token is the server's own, issued to the claim's
     /// holder, which passes it only to the processes it launches: a process that names the
-    /// deployment in its hello without it opens, grows and places nothing of the deployment's
-    /// buffer pool. The connection that passes this check at [`Request::Open`] owns the session
-    /// from then on ([`sessions::Sessions::open_pool`]).
+    /// deployment in its hello without it grows and places nothing of the deployment's buffer
+    /// pool.
     fn session_claim(
         &self,
         deployment: &str,
@@ -1398,36 +1383,13 @@ impl Server {
                  opens only under the deployment's current claim"
             )));
         };
-        let held = self
-            .deployments
-            .get(deployment)
-            .is_some_and(|entry| entry.claim == claim && entry.epochs.contains(&epoch));
-        if !held {
+        if !self.holds(deployment, epoch, claim) {
             return Err(invalid(&format!(
                 "a head of epoch {epoch} of {deployment} states no current claim of the \
                  deployment that holds the epoch"
             )));
         }
         Ok(())
-    }
-
-    /// Whether `claim` is `deployment`'s current claim: a worker's request reaches the
-    /// deployment's storage, its quota and its Transfer Server only under it.
-    fn claimed_by(&self, deployment: &str, claim: Claim) -> bool {
-        self.deployments
-            .get(deployment)
-            .is_some_and(|entry| entry.claim == claim)
-    }
-
-    /// The copies of `key` at the locations `at` selects.
-    fn copies_of(&self, key: &Key, at: &[Location]) -> Vec<TensorId> {
-        self.copies
-            .get(key)
-            .into_iter()
-            .flatten()
-            .filter(|location| selected(at, location))
-            .map(|location| (*key, *location))
-            .collect()
     }
 
     /// Resolves rank `rank`'s part of the host region `region` of `deployment` to its storage id
@@ -1508,18 +1470,17 @@ impl Server {
         }
     }
 
-    /// See [`Request::HostPart`], from the worker `holder`.
+    /// See [`Request::HostPart`], from a current worker of `deployment`. A rank's part of a
+    /// host region lives with its deployment's buffer pool, outside the ledger: its number is
+    /// one of the range the ledger never reaches ([`PARTS`]).
     fn host_part(
         &mut self,
-        holder: &Holder,
+        deployment: &str,
         (region, part): (&str, u32),
         bytes: u64,
         numa_node: Option<u32>,
     ) -> Result<Handling, (ErrorKind, String)> {
-        if !self.current(holder) {
-            return Err(tensors::stale(holder));
-        }
-        let deployment = holder.scope.deployment.clone();
+        let deployment = deployment.to_owned();
         let limit = match self
             .sessions
             .check_host_part(&deployment, (region, part), bytes)?
@@ -1534,25 +1495,21 @@ impl Server {
         };
         let total = u64::from(limit) * bytes;
         self.admit_host(total)?;
-        let descriptor = memory::shared_memory("evoserve-host-region", total, numa_node, false)
-            .map_err(resource)?;
-        let storage = self.next_storage;
-        self.next_storage += 1;
+        let (descriptor, _) =
+            memory::shared_memory("evoserve-host-region", total, numa_node, false)
+                .map_err(resource)?;
+        let storage = self.next_part;
+        self.next_part += 1;
         self.storages.insert(
             storage,
-            StorageEntry {
+            Backing {
                 record: StorageRecord {
                     location: Location::Host { numa_node },
                     bytes: total,
                     segment: None,
                     fabric: None,
                 },
-                _descriptor: descriptor,
-                tensors: 0,
-                exclusive_tensors: 0,
-                moved_from: None,
-                moving: false,
-                part: true,
+                descriptor,
             },
         );
         self.sessions
@@ -1620,105 +1577,6 @@ impl Server {
             upload,
         });
         Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
-    }
-
-    /// Handles a closed connection's effect on open buffer pool sessions and peer borrows.
-    fn sessions_client_gone(&mut self, id: ClientId, client: &Client) {
-        match &client.role {
-            Some(Role::Peer { .. }) => {
-                // Its borrows are released only once what may still read their blocks is
-                // revoked (`transfers`), never on the close alone.
-                let asked = self.sessions.peer_gone(id);
-                self.revoke(asked);
-            }
-            Some(Role::Head {
-                deployment,
-                epoch,
-                generation,
-                ..
-            }) => {
-                let engine = (deployment.clone(), *epoch, *generation);
-                if let Some(pool) = self.sessions.opened_by(&engine, id) {
-                    self.follow_engine(engine, pool, client);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Follows the processes of `engine`, whose main process's connection closed, until all exit
-    /// and leave every GPU used by the epoch.
-    fn follow_engine(
-        &mut self,
-        engine: sessions::Engine,
-        pool: crate::buffer_pool::ClientId,
-        opener: &Client,
-    ) {
-        let (deployment, epoch, generation) = &engine;
-        let mut processes: Vec<(i32, Arc<OwnedFd>)> = Vec::new();
-        if let Some(pidfd) = &opener.pidfd {
-            processes.push((opener.pid, Arc::clone(pidfd)));
-        }
-        for client in self.clients.values() {
-            if let (
-                Some(Role::Worker {
-                    scope,
-                    epoch: of,
-                    generation: launched,
-                    ..
-                }),
-                Some(pidfd),
-            ) = (&client.role, &client.pidfd)
-                && scope.deployment == *deployment
-                && of == epoch
-                && launched == generation
-            {
-                processes.push((client.pid, Arc::clone(pidfd)));
-            }
-        }
-        let mut gpus = BTreeSet::new();
-        for tensor in self.tensors.values() {
-            let of_engine = |holder: &Holder| {
-                holder.scope.deployment == *deployment
-                    && holder.epoch == *epoch
-                    && holder.generation == *generation
-            };
-            let holders = tensor.writer.iter().chain(&tensor.standby);
-            processes.extend(
-                holders
-                    .filter(|holder| of_engine(holder))
-                    .map(|holder| (holder.pid, Arc::clone(&holder.pidfd))),
-            );
-            let retained = tensor.retainers.iter().any(|retainer| {
-                retainer.scope.deployment == *deployment && retainer.epoch == *epoch
-            });
-            if retained
-                && let Some(storage) = self.storages.get(&tensor.storage)
-                && let Location::Device { gpu } = storage.record.location
-            {
-                gpus.insert(gpu);
-            }
-        }
-        let mut followed: Vec<(i32, Arc<OwnedFd>)> = Vec::new();
-        for (pid, pidfd) in processes {
-            if !followed.iter().any(|(_, known)| Arc::ptr_eq(known, &pidfd)) {
-                gpus.extend(self.gpus_held_by(&pidfd));
-                followed.push((pid, pidfd));
-            }
-        }
-        for (pid, pidfd) in &followed {
-            let gpus = gpus.iter().copied().collect();
-            self.shootdowns.follow(*pid, Arc::clone(pidfd), gpus);
-        }
-        let followed: Vec<Arc<OwnedFd>> = followed.into_iter().map(|(_, pidfd)| pidfd).collect();
-        tracing::info!(
-            deployment,
-            epoch,
-            generation,
-            processes = followed.len(),
-            "an engine's main process left; its session closes once its processes are out"
-        );
-        self.sessions.mark_engine_gone(engine, pool, followed);
     }
 
     /// Runs the notices of the buffer pool's thread and its remote helpers.
@@ -1793,36 +1651,40 @@ impl Server {
             return;
         };
         self.directory.gone(id);
-        let deployments = &self.deployments;
-        self.quotas.disconnect(id, |deployment, epoch| {
-            deployments
-                .get(deployment)
-                .is_some_and(|entry| entry.epochs.contains(&epoch))
-        });
         match &client.role {
             Some(Role::Connector) if self.kv_storage.client() == Some(id) => self.connector_gone(),
             Some(Role::Transfer) if self.transfers.client == Some(id) => {
                 self.transfer_server_gone();
-                self.moves_lost_allocations();
+                self.transfer_allocations_lost();
+                // The Transfer Server's reservations end with its connection.
+                self.report(Input::TransferServerReset);
             }
             _ => {}
         }
-        self.sessions_client_gone(id, &client);
+        if let Some(Role::Peer { .. }) = &client.role {
+            // Its borrows are released only once what may still read their blocks is revoked
+            // (`transfers`), never on the close alone.
+            let asked = self.sessions.peer_gone(id);
+            self.revoke(asked);
+        }
         self.transfer_client_gone(id);
-        if let Some(Role::Head { deployment, .. }) = &client.role
-            && let Some(entry) = self.deployments.get_mut(deployment)
-            && entry.head == Some(id)
-        {
-            entry.head = None;
-            tracing::info!(deployment, "the deployment's head disconnected");
-        }
-        for tensor in self.tensors.values_mut() {
-            for holder in tensor.writer.iter_mut().chain(tensor.standby.iter_mut()) {
-                if holder.client == Some(id) {
-                    holder.client = None;
-                }
+        match &client.role {
+            // The worker's reservations stay for its relaunch where its epoch serves, and the
+            // allocations it was granted and did not put are freed; its access stays recorded
+            // until it is released or its process fenced, since the process may still map the
+            // storage.
+            Some(Role::Worker { .. }) if client.pidfd.is_some() => {
+                self.report(Input::DisconnectProc { proc_id: id });
             }
+            // The deployment's head is gone, and every session the connection opened closes
+            // once the engine's processes are out.
+            Some(Role::Head { deployment, .. }) if client.pidfd.is_some() => {
+                tracing::info!(deployment, "a head of the deployment disconnected");
+                self.report(Input::HeadDisconnect { head: id });
+            }
+            _ => {}
         }
+        self.prune();
         let role = match &client.role {
             Some(Role::Head { .. }) if client.pidfd.is_some() => "head",
             Some(Role::Worker { .. }) => "worker",
@@ -1860,7 +1722,7 @@ impl Server {
                     Attachment::Storage(storage) => self
                         .storages
                         .get(storage)
-                        .map(|entry| entry._descriptor.as_fd()),
+                        .map(|entry| entry.descriptor.as_fd()),
                 })
                 .collect();
             let Some(client) = self.clients.get_mut(&id) else {
@@ -2003,12 +1865,6 @@ fn send_reply(
     if let Err(error) = client.connection.send_with(&message, descriptors) {
         tracing::warn!(pid = client.pid, %error, "a reply to a storage client failed");
     }
-}
-
-/// Whether a request's locations `at` select `location`: every location
-/// when it lists none.
-fn selected(at: &[Location], location: &Location) -> bool {
-    at.is_empty() || at.contains(location)
 }
 
 fn invalid(message: &str) -> (ErrorKind, String) {

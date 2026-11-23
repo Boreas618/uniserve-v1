@@ -526,33 +526,42 @@ impl Client {
         tensors(response)
     }
 
-    /// See [`Request::AllocateHost`]: retained host storage the server
-    /// admitted whole, as the tensor over it and its writable descriptor.
-    pub fn allocate_host(
+    /// See [`Request::Allocate`]: storage of at least `bytes` at `location` the server created
+    /// for the caller, admitted against its deployment's quota at the size its creator observed.
+    /// Returns the storage's number, which a [`Client::put`] names, its record and its
+    /// writable descriptor; a refusal for want of quota is [`ErrorKind::Quota`].
+    ///
+    /// [`ErrorKind::Quota`]: crate::protocol::ErrorKind::Quota
+    pub fn allocate(
         &mut self,
-        key: Key,
-        name: String,
+        location: Location,
         bytes: u64,
-    ) -> Result<(Tensors, Vec<OwnedFd>)> {
-        let response = self.request(&Request::AllocateHost { key, name, bytes }, &[])?;
-        tensors(response)
+        segment: Option<Segment>,
+    ) -> Result<(u64, StorageRecord, OwnedFd)> {
+        let request = Request::Allocate {
+            location,
+            bytes,
+            segment,
+        };
+        match self.request(&request, &[])? {
+            (Response::Allocated { storage, record }, descriptors) => {
+                let mut descriptors = descriptors.into_iter();
+                match (descriptors.next(), descriptors.next()) {
+                    (Some(descriptor), None) => Ok((storage, record, descriptor)),
+                    _ => Err(Error::Protocol(
+                        "an allocation arrived without its one descriptor".to_owned(),
+                    )),
+                }
+            }
+            (other, _) => Err(unexpected("allocate", &other)),
+        }
     }
 
-    /// See [`Request::Put`]: publish `tensors` over `storages`, whose
-    /// descriptors the server keeps.
-    pub fn put(
-        &mut self,
-        tensors: Vec<TensorRecord>,
-        storages: &[(StorageRecord, BorrowedFd<'_>)],
-    ) -> Result<()> {
-        let records = storages.iter().map(|(record, _)| *record).collect();
-        let descriptors: Vec<BorrowedFd<'_>> =
-            storages.iter().map(|(_, descriptor)| *descriptor).collect();
-        let request = Request::Put {
-            tensors,
-            storages: records,
-        };
-        match self.request(&request, &descriptors)?.0 {
+    /// See [`Request::Put`]: publish `tensors` in the storages `storages`, each a storage the
+    /// server created for the caller ([`Client::allocate`]), which each tensor's
+    /// [`TensorRecord::storage`] indexes.
+    pub fn put(&mut self, storages: Vec<u64>, tensors: Vec<TensorRecord>) -> Result<()> {
+        match self.request(&Request::Put { storages, tensors }, &[])?.0 {
             Response::Put => Ok(()),
             other => Err(unexpected("put", &other)),
         }

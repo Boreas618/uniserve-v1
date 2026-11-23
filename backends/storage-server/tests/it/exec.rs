@@ -15,7 +15,7 @@ use storage_server::Children;
 
 use crate::server::PutWhole as _;
 use crate::server::{
-    GPU, Running, device, epoch_worker, head, helper, host, key, memfd, scope, tensor,
+    GPU, Running, device, epoch_worker, head, host, key, memfd, scope, stand_in_program, tensor,
 };
 use crate::transfer::{Paths, calibration, end_of, span, tensor_region, transfer_pid};
 
@@ -25,8 +25,8 @@ use crate::transfer::{Paths, calibration, end_of, span, tensor_region, transfer_
 /// passes itself on between two of their requests with every connection, tensor, storage,
 /// reservation and the claim; the next image starts a Transfer Server of its own and serves the
 /// same requests on; a copy submitted while it has none is refused as unavailable and submitted
-/// again. The run's trace, the two images' files, is a behaviour of the device storage model
-/// (`tools/verification/device-storage`).
+/// again. The Transfer Server is the stand-in of the tests' helper, which creates the storage on
+/// the GPU as host memory.
 #[test]
 fn an_exec_under_load_hands_everything_over() {
     // The calibration the next image reads from the settings it is passed, as the server does.
@@ -45,7 +45,7 @@ fn an_exec_under_load_hands_everything_over() {
         },
         connector: None,
     };
-    let children = Children::of(helper(), &settings).unwrap();
+    let children = Children::of(stand_in_program(), &settings).unwrap();
     let mut server = Running::with_settings_and_children(settings, Some(children));
     let first = transfer_pid(&server.socket, None);
 
@@ -118,7 +118,7 @@ fn an_exec_under_load_hands_everything_over() {
 
     // The exec, while the workers' requests run.
     std::thread::sleep(Duration::from_millis(200));
-    server.exec(Some(helper()));
+    server.exec(Some(stand_in_program()));
     let deadline = Instant::now() + Duration::from_secs(60);
     passed.store(true, Ordering::Release);
     let second = transfer_pid(&server.socket, Some(first));

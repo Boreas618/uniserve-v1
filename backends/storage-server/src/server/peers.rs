@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use ::storage::protocol::{
-    ErrorKind, Event, Hello, PROVEN, PeerSecret, Proof, Refusal, Response, Role,
+    ErrorKind, Event, Hello, PeerSecret, Proof, Refusal, Response, Role,
 };
 
 use super::{Handling, Server, invalid};
@@ -98,18 +98,14 @@ impl Challenge {
     ///
     /// # Errors
     ///
-    /// Refuses a role other than a head's or a peer's, a version before proofs, a deployment
-    /// whose secret the server does not hold, and a nonce the kernel does not give.
+    /// Refuses a role other than a head's or a peer's, a deployment whose secret the server does
+    /// not hold, and a nonce the kernel does not give. Every version the server speaks proves
+    /// the secret, so the hello's agreement already refused a version before proofs.
     pub(super) fn new(hello: Hello, version: u32, secrets: &Secrets) -> Result<Self, Refusal> {
         let unproven = |reason: String| Refusal::Unproven { reason };
         let Some(deployment) = hello.role.deployment_proven() else {
             return Err(Refusal::Remote);
         };
-        if version < PROVEN {
-            return Err(unproven(format!(
-                "it speaks version {version} of the storage protocol, which proves no secret"
-            )));
-        }
         if secrets.get(deployment).is_none() {
             return Err(unproven(format!(
                 "no head of this host stated the peer secret of {deployment}"
@@ -178,10 +174,7 @@ impl Server {
             .clients
             .get(&id)
             .is_some_and(|client| client.pidfd.is_some())
-            && self
-                .deployments
-                .get(deployment)
-                .is_some_and(|entry| entry.head == Some(id));
+            && self.claim_held_by(deployment, id);
         if !holds {
             return Err(invalid(&format!(
                 "only the holder of {deployment}'s claim on this host states its peer secret"

@@ -70,8 +70,9 @@
 //!
 //! **Tensor.** Shared retained storage with a key
 //! ([`TensorRecord`] with [`Sharing::Shared`] over a [`StorageRecord`]):
-//! weights, shared by every process that maps them. Published with
-//! [`Request::Put`], mapped with [`Request::Get`] ([`Mode::Read`]), kept with
+//! weights, shared by every process that maps them. Its storage is created by the server
+//! ([`Request::Allocate`]), written by the worker that asked for it and published with
+//! [`Request::Put`]; mapped with [`Request::Get`] ([`Mode::Read`]), kept with
 //! [`Request::Retain`].
 //!
 //! **Storage.** Private storage with one writer
@@ -200,13 +201,12 @@ use crate::runtime::{Open, Opened};
 /// connection from another host of an earlier version. In version 38 a peer's
 /// operations reach its staging rather than the exposed ranges
 /// ([`Request::Expose`]), and a peer that ends a written exposure says whether
-/// its places are copied into the ranges ([`Request::Unexpose`]): no
-/// connection from another host of an earlier version is served.
-pub const VERSIONS: service::Versions = service::Versions::new(33, 38);
-
-/// The first version a connection from another host speaks: the version whose exposures reach
-/// the peer's staging alone; a connection of it proves the deployment's peer secret at the hello.
-pub const PROVEN: u32 = 38;
+/// its places are copied into the ranges ([`Request::Unexpose`]). In version 39
+/// the server creates every storage it retains ([`Request::Allocate`]) and a
+/// quota counts each at the size its creator observed: a put names the storages
+/// the server created and states no size, and a tensor states its length
+/// ([`TensorRecord::bytes`]). No earlier version is spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 39);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -312,24 +312,33 @@ pub enum Request {
         mode: Mode,
         at: Vec<Location>,
     },
-    /// Allocate an exclusive byte tensor in host storage after host
-    /// admission. Returns its retained storage through `Got`, with write
-    /// ownership belonging to this worker and lifetime to its epoch.
-    AllocateHost {
-        key: Key,
-        name: String,
+    /// Create storage of at least `bytes` at `location` for the caller to write tensors in and
+    /// put ([`Request::Put`]): host storage is a memfd the server creates, device storage an
+    /// allocation its Transfer Server creates ([`Event::Allocate`]). The deployment's quota of
+    /// the location counts the storage at the size its creator observed, from the request on,
+    /// and refuses it ([`ErrorKind::Quota`]) when that would take the quota's usage past its
+    /// limit; the host refuses host storage it cannot hold ([`ErrorKind::Resource`]). `segment`
+    /// names the KV cache segment the storage is part of, which the quota reserves as that
+    /// segment ([`Item::CacheSegment`]). Responded with [`Response::Allocated`], whose
+    /// descriptor travels with it. The storage is the caller's until it puts a tensor in it, and
+    /// is freed when the caller's connection closes before it does.
+    Allocate {
+        location: Location,
         bytes: u64,
+        segment: Option<Segment>,
     },
-    /// Publish tensors whose bytes are written, over the storages this
-    /// message carries. Read-only tensors become readable; exclusive ones
-    /// keep the caller as their writer. A key names what a tensor's bytes
-    /// are, and its storage's record where they lie: a key has at most
-    /// one copy at each location. A read-only tensor already retained under
-    /// the same key at the same location holds the same bytes: the put
-    /// adds the caller's scope to it and the server keeps the retained one.
+    /// Publish tensors whose bytes are written, in the storages `storages` names: storages the
+    /// server created for the caller ([`Request::Allocate`]) that it has not put yet, which each
+    /// [`TensorRecord::storage`] indexes, the tensor lying at its offset, its bytes long.
+    /// Read-only tensors become readable; exclusive ones keep the caller as their writer, and
+    /// lie alone in their storage. A key names what a tensor's bytes are, and its storage where
+    /// they lie: a key has at most one copy at each location. A read-only tensor already
+    /// retained under the same key at the same location holds the same bytes: the put adds the
+    /// caller's scope to it and the server keeps the retained one. A named storage no tensor
+    /// lies in once the put is taken is freed.
     Put {
+        storages: Vec<u64>,
         tensors: Vec<TensorRecord>,
-        storages: Vec<StorageRecord>,
     },
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
@@ -503,8 +512,8 @@ pub enum Request {
     /// stated before. Responded with [`Response::Noted`].
     Peers { secret: PeerSecret },
     /// From the Transfer Server: the device storage of the server's
-    /// [`Event::Allocate`] `request`, `bytes` long, whose POSIX descriptor
-    /// travels with the request; or `failure` says why there is none.
+    /// [`Event::Allocate`] `request`, `bytes` long as the Transfer Server made it, whose POSIX
+    /// descriptor travels with the request; or `failure` says why there is none.
     Allocated {
         request: u64,
         bytes: u64,
@@ -825,9 +834,16 @@ pub enum Response {
     Retained {
         released: u64,
     },
-    /// What a [`Request::Get`] or a [`Request::AllocateHost`] found; the
-    /// storages' descriptors travel with the response, in order.
+    /// What a [`Request::Get`] found; the storages' descriptors travel with the response, in
+    /// order.
     Tensors(Tensors),
+    /// The storage a [`Request::Allocate`] created, numbered `storage` for the caller's
+    /// [`Request::Put`], as its creator made it: `record` states its size as the creator
+    /// observed it. Its descriptor travels with the response.
+    Allocated {
+        storage: u64,
+        record: StorageRecord,
+    },
     Put,
     Promoted,
     Released,
@@ -986,8 +1002,9 @@ pub enum Event {
     /// To the Transfer Server: create device storage of at least `bytes` on
     /// GPU `gpu`, retainable through a POSIX descriptor and addressed by
     /// every GPU that can, send its descriptor with
-    /// [`Request::Allocated`], and keep no handle of it: the server holds
-    /// the storage from then on, which an epoch's restored weights take.
+    /// [`Request::Allocated`] with the size it made it, and keep no handle of it: the server
+    /// holds the storage from then on, for a worker's [`Request::Allocate`] or a weight move's
+    /// copy. The quota counts the size reported.
     Allocate {
         request: u64,
         gpu: [u8; 16],

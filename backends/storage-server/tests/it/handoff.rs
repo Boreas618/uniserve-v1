@@ -7,23 +7,21 @@
 
 #[cfg(test)]
 mod device {
-    use std::os::fd::{AsFd, OwnedFd};
     use std::path::Path;
 
     use ::storage::protocol::{Location, UnitLayout};
     use ::storage::runtime::{Completion, Lender, OwnerId, Request};
     use ::storage::{Claim, Claimant, Sharing};
-    use platform::{CopyBatch, DeviceAllocation, DeviceId, PinnedBuffer, SourceOrder, Stream};
+    use platform::{DeviceAllocation, DeviceId};
 
-    use crate::server::PutWhole as _;
     use crate::server::{
-        Running, engine_head, key, memfd, peer_head, scope, tensor, transfer_child,
+        Running, engine_head, key, memfd, peer_head, scope, tensor, transfer_child, whole,
     };
     use crate::sessions::{
         HEADS, KV, Scheduler, attach_decode, imported_units, kv_bytes, kv_layout, kv_runs, layout,
         lend_pages, lend_two_pages, rank, write_pages,
     };
-    use crate::transfer::device::{device_bytes, device_storage, gpus, record};
+    use crate::transfer::device::{Created, device_bytes, gpus, publish_device, record, upload};
     use crate::transfer::{Paths, calibration, read, transfer_pid};
     use evoserve::kv::Transport;
 
@@ -53,11 +51,11 @@ mod device {
     }
 
     /// A rank of `group` whose units lie in GPU storage on `gpu`, holding `heads` heads from
-    /// `offset`, placed in its group's `memory` as part `part`; with its allocation.
+    /// `offset`, placed in its group's `memory` as part `part`; with its mapping of the storage
+    /// the server created for it.
     struct DeviceRank {
         _client: ::storage::Client,
-        allocation: DeviceAllocation,
-        _descriptor: OwnedFd,
+        storage: Created,
     }
 
     /// Places rank `number` of `group` on `gpu` at the server on `socket`.
@@ -69,18 +67,17 @@ mod device {
         (offset, heads): (u32, u32),
     ) -> DeviceRank {
         let mut client = rank(socket, group, number, claim);
-        // A retained allocation is a whole number of the device's multiples of the allocation granularity; the units lie at its
-        // start.
+        // A retained allocation is a whole number of the device's multiples of the allocation
+        // granularity; the units lie at its start.
         let granularity = DeviceAllocation::granularity(gpu).unwrap();
         let bytes = (kv_bytes(heads) as usize).div_ceil(granularity) * granularity;
-        let (allocation, descriptor) = device_storage(gpu, &vec![0; bytes]);
         let name = 40 + number as u8 + if group == "decode" { 10 } else { 0 };
-        client
-            .put_whole(
-                vec![tensor(key(name), "kv", 0, 0, Sharing::Private)],
-                &[(record(gpu, bytes), descriptor.as_fd())],
-            )
-            .unwrap();
+        let storage = publish_device(
+            &mut client,
+            vec![whole(tensor(key(name), "kv", 0, 0, Sharing::Private), bytes as u64)],
+            &[(record(gpu, bytes), &vec![0; bytes])],
+        )
+        .remove(0);
         let location = Location::Device {
             gpu: gpu.uuid().unwrap().0,
         };
@@ -96,8 +93,7 @@ mod device {
             .unwrap();
         DeviceRank {
             _client: client,
-            allocation,
-            _descriptor: descriptor,
+            storage,
         }
     }
 
@@ -109,25 +105,11 @@ mod device {
         read(&file, 0, kv_bytes(heads) as usize)
     }
 
-    /// Writes `contents` at the start of `allocation`.
-    fn upload(allocation: &DeviceAllocation, contents: &[u8]) {
-        let mut staging = PinnedBuffer::new(allocation.device(), contents.len()).unwrap();
-        // SAFETY: a pinned buffer this test owns, written before any copy.
-        let host = unsafe { staging.as_mut_slice() };
-        host[..contents.len()].copy_from_slice(contents);
-        let stream = Stream::new(allocation.device()).unwrap();
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
-        batch.push(allocation.address(), staging.address(), contents.len());
-        // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
-        unsafe { batch.submit(&stream) }.unwrap();
-        stream.synchronize().unwrap();
-    }
-
     /// Whether the decode ranks' GPU storage holds the two pages in `units`, each rank its own
     /// head, with the planes' flags set.
     fn assert_imported(decode: &[&DeviceRank], units: &[u32]) {
         for (head, rank) in decode.iter().enumerate() {
-            let held = device_bytes(&rank.allocation);
+            let held = device_bytes(rank.storage.device());
             assert_eq!(
                 held[..kv_bytes(1) as usize],
                 pages(units, (head as u32, 1)),
@@ -196,7 +178,7 @@ mod device {
         let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
         let mut schedulers = Scheduler::all(&opened, descriptors);
         let lender = lend_two_pages(&mut schedulers, &opened, |units| {
-            upload(&prefill.allocation, &pages(units, (0, HEADS)));
+            upload(prefill.storage.device(), &pages(units, (0, HEADS)));
         });
         let units = imported_units(schedulers[1].ask(import(lender, push, Transport::Nixl)));
         assert_imported(&[&decode[0], &decode[1]], &units);
@@ -266,7 +248,7 @@ mod device {
 
         let mut both = [lending_schedulers.remove(0), importing_schedulers.remove(1)];
         let mut lender = lend_two_pages(&mut both, &lending_opened, |units| {
-            upload(&prefill.allocation, &pages(units, (0, HEADS)));
+            upload(prefill.storage.device(), &pages(units, (0, HEADS)));
         });
         lender.endpoint = Some(lending.tcp.clone());
         let [_lending_scheduler, mut decode_scheduler] = both;
@@ -339,7 +321,7 @@ mod device {
         let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
         let mut schedulers = Scheduler::all(&opened, descriptors);
         let lender = lend_pages(&mut schedulers[0], &opened, |units| {
-            upload(&prefill.allocation, &pages(units, (0, HEADS)));
+            upload(prefill.storage.device(), &pages(units, (0, HEADS)));
         });
 
         let mut out = std::io::stdout().lock();

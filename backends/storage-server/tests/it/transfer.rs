@@ -27,9 +27,9 @@ use ::storage::protocol::{
 use ::storage::{Claimant, Client, Role, Sharing};
 use storage_server::transfer::Calibration;
 
-use crate::server::PutWhole as _;
 use crate::server::{
-    Running, head, host, key, memfd, scope, server_error, tensor, transfer_child, worker,
+    Running, head, host, key, memfd, publish_whole, scope, server_error, tensor, transfer_child,
+    worker,
 };
 
 /// Which GPUs the Transfer Server copies on.
@@ -257,24 +257,26 @@ fn a_transfer_copies_host_regions_and_ends_complete() {
     let source = memfd(&source_bytes);
     let destination = memfd(&[0; 64]);
     let scratch = memfd(&[0; 64]);
-    worker
-        .put_whole(
-            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
-            &[(host(64), source.as_fd())],
-        )
-        .unwrap();
-    worker
-        .put_whole(
-            vec![tensor(key(2), "cache", 0, 16, Sharing::Private)],
-            &[(host(64), destination.as_fd())],
-        )
-        .unwrap();
-    worker
-        .put_whole(
-            vec![tensor(key(3), "scratch", 0, 0, Sharing::Private)],
-            &[(host(64), scratch.as_fd())],
-        )
-        .unwrap();
+    let source = publish_whole(
+        &mut worker,
+        vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+        &[(host(64), source.as_fd())],
+    )
+    .unwrap()
+    .remove(0);
+    let destination = publish_whole(
+        &mut worker,
+        vec![tensor(key(2), "cache", 0, 16, Sharing::Private)],
+        &[(host(64), destination.as_fd())],
+    )
+    .unwrap()
+    .remove(0);
+    publish_whole(
+        &mut worker,
+        vec![tensor(key(3), "scratch", 0, 0, Sharing::Private)],
+        &[(host(64), scratch.as_fd())],
+    )
+    .unwrap();
 
     // Offsets count from the tensor's first byte: the destination tensor
     // starts at byte 16 of its storage. The scratch's bytes 32..48 then go
@@ -404,15 +406,17 @@ fn concurrent_transfers_can_be_collected_in_reverse_order() {
     let source_bytes = pattern(64, 13);
     let source = memfd(&source_bytes);
     let destination = memfd(&[0; 64]);
-    worker
-        .put_whole(
-            vec![
-                tensor(key(1), "source", 0, 0, Sharing::Shared),
-                tensor(key(2), "destination", 1, 0, Sharing::Private),
-            ],
-            &[(host(64), source.as_fd()), (host(64), destination.as_fd())],
-        )
-        .unwrap();
+    let destination = publish_whole(
+        &mut worker,
+        vec![
+            tensor(key(1), "source", 0, 0, Sharing::Shared),
+            tensor(key(2), "destination", 1, 0, Sharing::Private),
+        ],
+        &[(host(64), source.as_fd()), (host(64), destination.as_fd())],
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
     let tasks: Vec<_> = [0, 32]
         .into_iter()
         .map(|offset| {
@@ -448,15 +452,17 @@ fn a_span_of_rows_copies_each_row_at_its_pitches() {
     let source_bytes = pattern(64, 3);
     let source = memfd(&source_bytes);
     let destination = memfd(&[0; 64]);
-    worker
-        .put_whole(
-            vec![
-                tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                tensor(key(2), "weights receiving", 1, 0, Sharing::Private),
-            ],
-            &[(host(64), source.as_fd()), (host(64), destination.as_fd())],
-        )
-        .unwrap();
+    let destination = publish_whole(
+        &mut worker,
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "weights receiving", 1, 0, Sharing::Private),
+        ],
+        &[(host(64), source.as_fd()), (host(64), destination.as_fd())],
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
 
     // Four rows of four bytes, 16 bytes apart in the source from byte 2,
     // 8 bytes apart in the destination from byte 0: a column of a matrix
@@ -497,15 +503,17 @@ fn a_transfer_is_refused_whole_unless_every_span_fits_storage_of_its_deployment(
     let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
     let source = memfd(&pattern(32, 1));
     let destination = memfd(&[0; 32]);
-    worker
-        .put_whole(
-            vec![
-                tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                tensor(key(2), "latents", 1, 0, Sharing::Private),
-            ],
-            &[(host(32), source.as_fd()), (host(32), destination.as_fd())],
-        )
-        .unwrap();
+    let destination = publish_whole(
+        &mut worker,
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "latents", 1, 0, Sharing::Private),
+        ],
+        &[(host(32), source.as_fd()), (host(32), destination.as_fd())],
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
     let mut other_head = Client::connect(
         &server.socket,
         Role::Head {
@@ -588,12 +596,12 @@ fn a_transfer_is_refused_whole_unless_every_span_fits_storage_of_its_deployment(
         .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
         .unwrap();
     let mut worker = crate::server::worker(&bare.socket, scope("text", 0), 1, claim);
-    worker
-        .put_whole(
-            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
-            &[(host(32), source.as_fd())],
-        )
-        .unwrap();
+    publish_whole(
+        &mut worker,
+        vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+        &[(host(32), source.as_fd())],
+    )
+    .unwrap();
     let result = worker.copy(
         vec![span(tensor_region(1), 0, tensor_region(1), 0, 8)],
         Priority::Background,
@@ -621,18 +629,20 @@ pub(crate) fn slow(server: &Running, bytes: u64) -> Slow {
     let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
     let source = memfd(&pattern(bytes as usize, 3));
     let destination = memfd(&vec![0; bytes as usize]);
-    worker
-        .put_whole(
-            vec![
-                tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                tensor(key(2), "cache", 1, 0, Sharing::Private),
-            ],
-            &[
-                (host(bytes), source.as_fd()),
-                (host(bytes), destination.as_fd()),
-            ],
-        )
-        .unwrap();
+    let mut created = publish_whole(
+        &mut worker,
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "cache", 1, 0, Sharing::Private),
+        ],
+        &[
+            (host(bytes), source.as_fd()),
+            (host(bytes), destination.as_fd()),
+        ],
+    )
+    .unwrap();
+    let destination = created.pop().unwrap();
+    let source = created.pop().unwrap();
     let link = Link {
         source: LinkEnd::Host,
         destination: LinkEnd::Host,
@@ -723,18 +733,20 @@ fn a_throttle_without_links_takes_the_deployments_tasks_links() {
     let bytes = (host_bandwidth(&mut head) * Throttle::FLOOR) as u64;
     let source = memfd(&pattern(bytes as usize, 3));
     let destination = memfd(&vec![0; bytes as usize]);
-    worker
-        .put_whole(
-            vec![
-                tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                tensor(key(2), "cache", 1, 0, Sharing::Private),
-            ],
-            &[
-                (host(bytes), source.as_fd()),
-                (host(bytes), destination.as_fd()),
-            ],
-        )
-        .unwrap();
+    let mut created = publish_whole(
+        &mut worker,
+        vec![
+            tensor(key(1), "weights", 0, 0, Sharing::Shared),
+            tensor(key(2), "cache", 1, 0, Sharing::Private),
+        ],
+        &[
+            (host(bytes), source.as_fd()),
+            (host(bytes), destination.as_fd()),
+        ],
+    )
+    .unwrap();
+    let destination = created.pop().unwrap();
+    let source = created.pop().unwrap();
     let copy = |worker: &mut Client, update: u64| {
         worker
             .copy(
@@ -899,24 +911,34 @@ fn a_crashed_transfer_server_fails_its_tasks_once_it_exited_and_the_server_start
 /// reserves the weights.
 #[test]
 fn an_offload_the_host_cannot_hold_is_refused_and_moves_nothing() {
-    use crate::server::PutWhole as _;
-    use crate::server::{device, epoch_worker, quota_of, reserved};
+    use crate::server::{
+        device, epoch_worker, publish_whole, quota_of, reserved, stand_in_transfer,
+    };
 
-    let server = serving(Gpus::Hidden);
+    // A server that leaves the host's whole storage to other processes, so the host holds no
+    // host copy, and whose Transfer Server is the stand-in that creates device storage.
+    let settings = ::storage::Settings {
+        server: ::storage::ServerSettings {
+            host_reserve_gib: u64::MAX,
+            ..::storage::ServerSettings::default()
+        },
+        connector: None,
+    };
+    let server = Running::with_settings_and_children(settings, Some(stand_in_transfer()));
+    transfer_pid(&server.socket, None);
     let mut head = head(&server.socket);
     let claim = head
         .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
         .unwrap();
     let mut first = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-    // A storage's record states its size; no host holds an exbibyte.
-    let bytes = 1 << 60;
+    let bytes = 200;
     let storage = memfd(&[1; 4]);
-    first
-        .put_whole(
-            vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
-            &[(device(bytes, None), storage.as_fd())],
-        )
-        .unwrap();
+    publish_whole(
+        &mut first,
+        vec![tensor(key(1), "weights", 0, 0, Sharing::Shared)],
+        &[(device(bytes, None), storage.as_fd())],
+    )
+    .unwrap();
 
     match head.offload(1) {
         Err(::storage::Error::Server {
@@ -934,23 +956,23 @@ fn an_offload_the_host_cannot_hold_is_refused_and_moves_nothing() {
 /// GPU tests: device storage the test process allocates and retains at the
 /// server, as a worker does.
 pub(crate) mod device {
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::fd::AsFd;
     use std::time::{Duration, Instant};
 
     use ::storage::protocol::{
         Event, Link, LinkEnd, Location, Priority, Region, StorageRecord, TaskFailure, TaskStatus,
         Throttle,
     };
-    use ::storage::{Sharing, Claimant};
+    use ::storage::{Claimant, Sharing};
     use platform::{
-        CopyBatch, DeviceAllocation, DeviceId, HandleType, Nvml, PinnedBuffer, ShareableHandle,
-        SourceOrder, Stream,
+        CopyBatch, DeviceAllocation, DeviceId, HandleType, Nvml, PeerMapping, PinnedBuffer,
+        Protection, ShareableHandle, SourceOrder, Stream,
     };
 
     use super::{Gpus, Paths, calibration, end_of, pattern, read, serving, span, tensor_region};
-    use crate::server::PutWhole as _;
     use crate::server::{
-        Running, epoch_worker, head, host, key, memfd, scope, tensor, transfer_child, worker,
+        Running, epoch_worker, head, host, key, memfd, publish_whole, scope, tensor,
+        transfer_child, worker,
     };
 
     /// The first `N` GPUs the driver shows, which the case states it requires.
@@ -963,9 +985,114 @@ pub(crate) mod device {
         std::array::from_fn(|index| DeviceId(i32::try_from(index).unwrap()))
     }
 
-    /// A retained device allocation of `bytes` on `device` holding
-    /// `contents`, with its descriptor.
-    pub(crate) fn device_storage(device: DeviceId, contents: &[u8]) -> (DeviceAllocation, OwnedFd) {
+    /// A storage the server created for a test's put ([`publish_device`]), as the test reads and
+    /// writes it: the memfd of host storage, or this process's mapping of device storage.
+    pub(crate) enum Created {
+        Host(std::fs::File),
+        Device(PeerMapping),
+    }
+
+    impl Created {
+        /// The memfd of host storage.
+        pub(crate) fn host(&self) -> &std::fs::File {
+            match self {
+                Self::Host(file) => file,
+                Self::Device(_) => panic!("the storage is device storage"),
+            }
+        }
+
+        /// The mapping of device storage.
+        pub(crate) fn device(&self) -> &PeerMapping {
+            match self {
+                Self::Device(mapping) => mapping,
+                Self::Host(_) => panic!("the storage is host storage"),
+            }
+        }
+    }
+
+    /// The CUDA device of the GPU `gpu`.
+    fn device_of(gpu: [u8; 16]) -> DeviceId {
+        (0..DeviceId::count().unwrap())
+            .map(DeviceId)
+            .find(|device| device.uuid().unwrap().0 == gpu)
+            .expect("the driver shows the GPU")
+    }
+
+    /// Has `client` put `tensors` in storages the server creates for it, one for each of
+    /// `storages`: at the location its record states, of at least its bytes, for its segment,
+    /// holding the contents beside it. Device storage is the server's Transfer Server's; this
+    /// process maps the descriptor the server grants, as a worker does, and writes the contents
+    /// through it. Each tensor's storage indexes `storages`. Returns the storages the server
+    /// created, in order.
+    pub(crate) fn publish_device(
+        client: &mut ::storage::Client,
+        tensors: Vec<::storage::TensorRecord>,
+        storages: &[(StorageRecord, &[u8])],
+    ) -> Vec<Created> {
+        let devices: Vec<DeviceId> = (0..DeviceId::count().unwrap()).map(DeviceId).collect();
+        let mut numbers = Vec::with_capacity(storages.len());
+        let mut created = Vec::with_capacity(storages.len());
+        for (record, contents) in storages {
+            let (number, granted, descriptor) = client
+                .allocate(record.location, record.bytes, record.segment)
+                .unwrap();
+            numbers.push(number);
+            match record.location {
+                Location::Host { .. } => {
+                    rustix::io::pwrite(&descriptor, contents, 0).unwrap();
+                    created.push(Created::Host(std::fs::File::from(descriptor)));
+                }
+                Location::Device { gpu } => {
+                    let device = device_of(gpu);
+                    let bytes = usize::try_from(granted.bytes).unwrap();
+                    let mapping = PeerMapping::import_retained(
+                        device,
+                        &descriptor,
+                        bytes,
+                        &devices,
+                        Protection::ReadWrite,
+                    )
+                    .unwrap();
+                    upload(&mapping, contents);
+                    created.push(Created::Device(mapping));
+                }
+            }
+        }
+        client.put(numbers, tensors).unwrap();
+        created
+    }
+
+    /// [`publish_device`] of tensors that each take the rest of their storage from their offset:
+    /// a copy reaches its tensor's own bytes alone.
+    pub(crate) fn publish_device_whole(
+        client: &mut ::storage::Client,
+        tensors: Vec<::storage::TensorRecord>,
+        storages: &[(StorageRecord, &[u8])],
+    ) -> Vec<Created> {
+        let tensors = crate::server::wholes(tensors, |storage| storages[storage].0.bytes);
+        publish_device(client, tensors, storages)
+    }
+
+    /// Writes `contents` at the start of `mapping`.
+    pub(crate) fn upload(mapping: &PeerMapping, contents: &[u8]) {
+        if contents.is_empty() {
+            return;
+        }
+        let mut staging = PinnedBuffer::new(mapping.device(), contents.len()).unwrap();
+        // SAFETY: a pinned buffer this test owns, written before any copy.
+        let host = unsafe { staging.as_mut_slice() };
+        host[..contents.len()].copy_from_slice(contents);
+        let stream = Stream::new(mapping.device()).unwrap();
+        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        batch.push(mapping.address(), staging.address(), contents.len());
+        // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
+        unsafe { batch.submit(&stream) }.unwrap();
+        stream.synchronize().unwrap();
+    }
+
+    /// A device allocation this process creates and holds, of `contents.len()` bytes on
+    /// `device`, holding `contents`: storage of another host's worker, which no server holds.
+    pub(crate) fn own_storage(device: DeviceId, contents: &[u8]) -> DeviceAllocation {
         let devices: Vec<DeviceId> = (0..DeviceId::count().unwrap()).map(DeviceId).collect();
         let allocation = DeviceAllocation::retainable(device, contents.len(), &devices).unwrap();
         let mut staging = PinnedBuffer::new(device, contents.len()).unwrap();
@@ -978,24 +1105,24 @@ pub(crate) mod device {
         // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
         unsafe { batch.submit(&stream) }.unwrap();
         stream.synchronize().unwrap();
-        let descriptor = allocation.export_descriptor().unwrap().unwrap();
-        (allocation, descriptor)
+        allocation
     }
 
-    /// The bytes of `allocation`.
-    pub(crate) fn device_bytes(allocation: &DeviceAllocation) -> Vec<u8> {
-        let staging = PinnedBuffer::new(allocation.device(), allocation.len()).unwrap();
-        let stream = Stream::new(allocation.device()).unwrap();
+    /// The bytes of the device storage `mapping` maps.
+    pub(crate) fn device_bytes(mapping: &PeerMapping) -> Vec<u8> {
+        let staging = PinnedBuffer::new(mapping.device(), mapping.len()).unwrap();
+        let stream = Stream::new(mapping.device()).unwrap();
         let mut batch = CopyBatch::new(SourceOrder::Stream);
-        batch.push(staging.address(), allocation.address(), allocation.len());
-        // SAFETY: both ranges hold the allocation's bytes; the stream drains.
+        batch.push(staging.address(), mapping.address(), mapping.len());
+        // SAFETY: both ranges hold the mapping's bytes; the stream drains.
         unsafe { batch.submit(&stream) }.unwrap();
         stream.synchronize().unwrap();
         // SAFETY: the copy into the buffer completed.
         let host = unsafe { staging.as_slice() };
-        host[..allocation.len()].to_vec()
+        host[..mapping.len()].to_vec()
     }
 
+    /// The request of device storage of `bytes` on `device`, as a put's storage states it.
     pub(crate) fn record(device: DeviceId, bytes: usize) -> StorageRecord {
         StorageRecord {
             location: Location::Device {
@@ -1021,28 +1148,27 @@ pub(crate) mod device {
         let gpu = device.uuid().unwrap().0;
         let granularity = DeviceAllocation::granularity(device).unwrap();
         let contents = pattern(granularity, 7);
-        let (source, source_fd) = device_storage(device, &contents);
-        let (destination, destination_fd) = device_storage(device, &vec![0; granularity]);
-        let staging = memfd(&vec![0; granularity]);
+        let zeros = vec![0; granularity];
         let mut head = head(&server.socket);
         let claim = head
             .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
             .unwrap();
-        let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
-        worker
-            .put_whole(
-                vec![
-                    tensor(key(1), "source", 0, 0, Sharing::Shared),
-                    tensor(key(2), "staging", 1, 0, Sharing::Private),
-                    tensor(key(3), "destination", 2, 0, Sharing::Private),
-                ],
-                &[
-                    (record(device, granularity), source_fd.as_fd()),
-                    (host(granularity as u64), staging.as_fd()),
-                    (record(device, granularity), destination_fd.as_fd()),
-                ],
-            )
-            .unwrap();
+        let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+        let created = publish_device_whole(
+            &mut worker,
+            vec![
+                tensor(key(1), "source", 0, 0, Sharing::Shared),
+                tensor(key(2), "staging", 1, 0, Sharing::Private),
+                tensor(key(3), "destination", 2, 0, Sharing::Private),
+            ],
+            &[
+                (record(device, granularity), &contents),
+                (host(granularity as u64), &zeros),
+                (record(device, granularity), &zeros),
+            ],
+        );
+        let (source, staging, destination) =
+            (created[0].device(), created[1].host(), created[2].device());
         let layout = StorageLayout {
             bytes: 256,
             fields: vec![Field {
@@ -1116,9 +1242,9 @@ pub(crate) mod device {
                 .unwrap();
             let task = worker.copy(spans, Priority::Background, 1).unwrap();
             assert_eq!(end_of(&mut worker, task), (256, TaskStatus::Complete));
-            assert_eq!(read(&staging, 512, 256), contents[64..320]);
+            assert_eq!(read(staging, 512, 256), contents[64..320]);
         }
-        let received = device_bytes(&destination);
+        let received = device_bytes(destination);
         assert_eq!(received[1024..1280], contents[64..320]);
         assert!(
             received[..1024]
@@ -1126,7 +1252,7 @@ pub(crate) mod device {
                 .chain(&received[1280..])
                 .all(|byte| *byte == 0)
         );
-        assert_eq!(device_bytes(&source), contents);
+        assert_eq!(device_bytes(source), contents);
     }
 
     /// The context bytes the Transfer Server of the server on `socket`
@@ -1205,20 +1331,21 @@ pub(crate) mod device {
         let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
         let bytes = 1 << 30;
         let source_bytes = pattern(bytes, 17);
-        let source = memfd(&source_bytes);
-        let (destination, destination_fd) = device_storage(first, &vec![0; bytes]);
-        worker
-            .put_whole(
-                vec![
-                    tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
-                    tensor(key(2), "cache", 1, 0, Sharing::Private),
-                ],
-                &[
-                    (host(bytes as u64), source.as_fd()),
-                    (record(first, bytes), destination_fd.as_fd()),
-                ],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut worker,
+            vec![
+                tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
+                tensor(key(2), "cache", 1, 0, Sharing::Private),
+            ],
+            &[
+                (host(bytes as u64), &source_bytes),
+                (record(first, bytes), &[]),
+            ],
+        );
+        let destination = created[1].device();
+        // The Transfer Server held the GPU's context to create the device storage: it lets the
+        // context go, and its reservation, once the creation ended.
+        await_release(&nvml, &mut head, first, pid);
         assert_eq!(reserved_context(&mut head, gpu), None);
         // The quota states the bandwidth from host storage to the GPU the
         // Transfer Server reported.
@@ -1261,7 +1388,7 @@ pub(crate) mod device {
             (bytes as u64, TaskStatus::Complete)
         );
         await_release(&nvml, &mut head, first, pid);
-        assert_eq!(device_bytes(&destination), source_bytes);
+        assert_eq!(device_bytes(destination), source_bytes);
 
         // Two independent operations share the context, without creating
         // or reservation it until a task actually uses the GPU.
@@ -1319,20 +1446,22 @@ pub(crate) mod device {
             .unwrap();
         let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
         let granularity = DeviceAllocation::granularity(first).unwrap();
-        let source = memfd(&pattern(granularity, 5));
-        let (destination, destination_fd) = device_storage(first, &vec![0; granularity]);
-        worker
-            .put_whole(
-                vec![
-                    tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
-                    tensor(key(2), "cache", 1, 0, Sharing::Private),
-                ],
-                &[
-                    (host(granularity as u64), source.as_fd()),
-                    (record(first, granularity), destination_fd.as_fd()),
-                ],
-            )
-            .unwrap();
+        let zeros = vec![0; granularity];
+        let created = publish_device_whole(
+            &mut worker,
+            vec![
+                tensor(key(1), "offloaded", 0, 0, Sharing::Shared),
+                tensor(key(2), "cache", 1, 0, Sharing::Private),
+            ],
+            &[
+                (host(granularity as u64), &pattern(granularity, 5)),
+                (record(first, granularity), &zeros),
+            ],
+        );
+        let destination = created[1].device();
+        // The Transfer Server held the GPU's context to create the device storage: it lets the
+        // context go, and its reservation, once the creation ended.
+        await_release(&nvml, &mut head, first, pid);
         // The deployment's quota leaves room for half the context.
         let quota = granularity as u64 + 4096 + context / 2;
         let total = 1 << 40;
@@ -1375,7 +1504,7 @@ pub(crate) mod device {
         );
         assert!(stated.usage() <= quota);
         assert!(!holds_context(&nvml, first, pid));
-        assert_eq!(device_bytes(&destination), vec![0; granularity]);
+        assert_eq!(device_bytes(destination), zeros);
     }
 
     /// The weights reserved on `gpu` in `head`'s quota of it: each entry's
@@ -1414,20 +1543,17 @@ pub(crate) mod device {
             .unwrap();
         head.publish(vec![1]).unwrap();
         let mut previous = epoch_worker(&server.socket, scope("text", 0), 1, claim);
-        let (own, own_fd) = device_storage(first, &own_bytes);
-        let (shared, shared_fd) = device_storage(first, &shared_bytes);
-        previous
-            .put_whole(
-                vec![
-                    tensor(key(1), "own", 0, 0, Sharing::Shared),
-                    tensor(key(2), "shared", 1, 0, Sharing::Shared),
-                ],
-                &[
-                    (record(first, granularity), own_fd.as_fd()),
-                    (record(first, granularity), shared_fd.as_fd()),
-                ],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut previous,
+            vec![
+                tensor(key(1), "own", 0, 0, Sharing::Shared),
+                tensor(key(2), "shared", 1, 0, Sharing::Shared),
+            ],
+            &[
+                (record(first, granularity), &own_bytes),
+                (record(first, granularity), &shared_bytes),
+            ],
+        );
         head.claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
             .unwrap();
         let mut successor = epoch_worker(&server.socket, scope("text", 0), 2, claim);
@@ -1437,7 +1563,7 @@ pub(crate) mod device {
         // The previous epoch's processes exited: the server alone holds its
         // storage.
         drop(previous);
-        drop((own, own_fd, shared, shared_fd));
+        drop(created);
         assert_eq!(
             weights_on(&mut head, gpu),
             [(vec![1], size), (vec![1, 2], size)]
@@ -1446,12 +1572,13 @@ pub(crate) mod device {
         // The bytes of epoch 1's own weights wherever they lie, copied into
         // host storage of the successor's: a copy retains nothing.
         let copy = memfd(&vec![0; granularity]);
-        successor
-            .put_whole(
-                vec![tensor(key(3), "copy", 0, 0, Sharing::Private)],
-                &[(host(size), copy.as_fd())],
-            )
-            .unwrap();
+        let copy = publish_whole(
+            &mut successor,
+            vec![tensor(key(3), "copy", 0, 0, Sharing::Private)],
+            &[(host(size), copy.as_fd())],
+        )
+        .unwrap()
+        .remove(0);
         let mut update = 0;
         let mut own_weights = |successor: &mut ::storage::Client| {
             update += 1;
@@ -1507,27 +1634,23 @@ pub(crate) mod device {
         let granularity = DeviceAllocation::granularity(first).unwrap();
         let half = granularity / 2;
         let source_bytes = pattern(granularity, 11);
-        let (_source, source_fd) = device_storage(first, &source_bytes);
-        let (local, local_fd) = device_storage(first, &vec![0; granularity]);
         let host_source_bytes = pattern(half, 29);
-        let host_source = memfd(&host_source_bytes);
-        let host_destination = memfd(&vec![0; half]);
-        worker
-            .put_whole(
-                vec![
-                    tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                    tensor(key(2), "cache", 1, 0, Sharing::Private),
-                    tensor(key(3), "staged", 2, 0, Sharing::Shared),
-                    tensor(key(4), "offloaded", 3, 0, Sharing::Private),
-                ],
-                &[
-                    (record(first, granularity), source_fd.as_fd()),
-                    (record(first, granularity), local_fd.as_fd()),
-                    (host(half as u64), host_source.as_fd()),
-                    (host(half as u64), host_destination.as_fd()),
-                ],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut worker,
+            vec![
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(2), "cache", 1, 0, Sharing::Private),
+                tensor(key(3), "staged", 2, 0, Sharing::Shared),
+                tensor(key(4), "offloaded", 3, 0, Sharing::Private),
+            ],
+            &[
+                (record(first, granularity), &source_bytes),
+                (record(first, granularity), &vec![0; granularity]),
+                (host(half as u64), &host_source_bytes),
+                (host(half as u64), &vec![0; half]),
+            ],
+        );
+        let (local, host_destination) = (created[1].device(), created[3].host());
         let spans = vec![
             // Within the GPU, host to GPU, and GPU to host.
             span(
@@ -1550,10 +1673,10 @@ pub(crate) mod device {
         let task = worker.copy(spans, Priority::Promotion, 1).unwrap();
         assert_eq!(end_of(&mut worker, task), (bytes, TaskStatus::Complete));
 
-        let copied = device_bytes(&local);
+        let copied = device_bytes(local);
         assert_eq!(&copied[..half], &host_source_bytes[..]);
         assert_eq!(&copied[half..], &source_bytes[..half]);
-        assert_eq!(read(&host_destination, 0, half), &source_bytes[half..]);
+        assert_eq!(read(host_destination, 0, half), &source_bytes[half..]);
 
         // The listing names the GPU's calibrated links and the device storage
         // of the Transfer Server's context on each GPU.
@@ -1590,20 +1713,18 @@ pub(crate) mod device {
         let [first, second] = gpus::<2>();
         let granularity = DeviceAllocation::granularity(first).unwrap();
         let source_bytes = pattern(granularity, 11);
-        let (_source, source_fd) = device_storage(first, &source_bytes);
-        let (peer, peer_fd) = device_storage(second, &vec![0; granularity]);
-        worker
-            .put_whole(
-                vec![
-                    tensor(key(1), "weights", 0, 0, Sharing::Shared),
-                    tensor(key(5), "peer", 1, 0, Sharing::Private),
-                ],
-                &[
-                    (record(first, granularity), source_fd.as_fd()),
-                    (record(second, granularity), peer_fd.as_fd()),
-                ],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut worker,
+            vec![
+                tensor(key(1), "weights", 0, 0, Sharing::Shared),
+                tensor(key(5), "peer", 1, 0, Sharing::Private),
+            ],
+            &[
+                (record(first, granularity), &source_bytes),
+                (record(second, granularity), &[]),
+            ],
+        );
+        let peer = created[1].device();
         let task = worker
             .copy(
                 vec![span(
@@ -1621,7 +1742,7 @@ pub(crate) mod device {
             end_of(&mut worker, task),
             (granularity as u64, TaskStatus::Complete)
         );
-        assert_eq!(device_bytes(&peer), source_bytes);
+        assert_eq!(device_bytes(peer), source_bytes);
 
         let transfer = head.list().unwrap().transfer.unwrap();
         let link = Link {
@@ -1656,19 +1777,18 @@ pub(crate) mod device {
         // The destination lies on a GPU other than the source's, which
         // imports the handle, as a GPU of another host of the fabric would.
         let granularity = DeviceAllocation::granularity(first).unwrap();
-        let (destination, destination_fd) = device_storage(last, &vec![0; granularity]);
-        worker
-            .put_whole(
-                vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
-                &[(record(last, granularity), destination_fd.as_fd())],
-            )
-            .unwrap();
+        let created = publish_device_whole(
+            &mut worker,
+            vec![tensor(key(2), "cache", 0, 0, Sharing::Private)],
+            &[(record(last, granularity), &[])],
+        );
+        let destination = created[0].device();
 
         // The source is storage this process created and holds, as the
         // creating worker of another host does; it names it by the fabric
         // handle it exports, which the server never holds.
         let source_bytes = pattern(granularity, 41);
-        let (source, _) = device_storage(first, &source_bytes);
+        let source = own_storage(first, &source_bytes);
         let Some(ShareableHandle::Fabric(handle)) = source.export().unwrap() else {
             panic!("the allocation exports no fabric handle");
         };
@@ -1693,7 +1813,7 @@ pub(crate) mod device {
             end_of(&mut worker, task),
             (granularity as u64, TaskStatus::Complete)
         );
-        let copied = device_bytes(&destination);
+        let copied = device_bytes(destination);
         assert_eq!(&copied[..granularity / 2], &source_bytes[granularity / 2..]);
         assert_eq!(&copied[granularity / 2..], &source_bytes[..granularity / 2]);
     }

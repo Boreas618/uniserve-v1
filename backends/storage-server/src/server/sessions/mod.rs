@@ -96,7 +96,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -184,10 +184,10 @@ pub(crate) struct Sessions {
     /// main process that opened it, while it is connected, and its number in
     /// the pool.
     open: BTreeMap<Engine, (ClientId, PoolSession)>,
-    /// The sessions whose opener's connection closed, each with its number
-    /// in the pool and the engine's processes the server waits for: each
-    /// closes once all of them have exited and no GPU lists them.
-    gone: BTreeMap<Engine, (PoolSession, Vec<Arc<OwnedFd>>)>,
+    /// The sessions whose opener's connection closed, each with its number in the pool: each
+    /// closes once the server's follow of the engine's processes ends, when all of them have
+    /// exited and no GPU lists them ([`Self::close_engine`]).
+    gone: BTreeMap<Engine, PoolSession>,
     /// The host regions the sessions stated, by deployment and name.
     hosts: BTreeMap<(String, String), HostRegion>,
     /// The parts of the host regions, by deployment, region and part (the
@@ -310,10 +310,10 @@ pub(crate) struct SessionsHandoff {
     /// The queue pairs, whose descriptors travel apart,
     /// [`storage::QueueDescriptors::COUNT`] per queue pair.
     pub(crate) queues: usize,
+    /// The open sessions. A session whose opener's connection closed is not among them: an
+    /// exec waits until every such session closed, since the server's follow of its engine's
+    /// processes does not cross it.
     open: Vec<(Engine, (ClientId, PoolSession))>,
-    /// The sessions waiting for their engine's processes, each process by
-    /// the index of its pidfd in the handoff.
-    gone: Vec<(Engine, (PoolSession, Vec<usize>))>,
     hosts: Vec<((String, String), HostRegion)>,
     parts: Vec<((String, String, u32), Part)>,
     places: Vec<(Place, handoff::Rank)>,
@@ -549,12 +549,9 @@ impl Sessions {
         self.thread.call(move |pools| pools.quiet(&disregarded))
     }
 
-    /// The sessions for a successor, with the queue pairs' descriptors; the
-    /// waiting sessions' pidfds are named by `pidfd`.
-    pub(crate) fn hand_over(
-        &mut self,
-        mut pidfd: impl FnMut(&Arc<OwnedFd>) -> usize,
-    ) -> io::Result<(SessionsHandoff, Vec<OwnedFd>)> {
+    /// The sessions for a successor, with the queue pairs' descriptors. The server hands over
+    /// only once no session waits for its engine's processes.
+    pub(crate) fn hand_over(&mut self) -> io::Result<(SessionsHandoff, Vec<OwnedFd>)> {
         // A task that waits only for parts no end of which this process heard (its Transfer
         // Server did not exit when the restart stopped it) is quarantined in the successor.
         for (_, running) in std::mem::take(&mut self.running) {
@@ -566,12 +563,6 @@ impl Sessions {
             image,
             queues: descriptors.len(),
             open: std::mem::take(&mut self.open).into_iter().collect(),
-            gone: std::mem::take(&mut self.gone)
-                .into_iter()
-                .map(|(engine, (pool, pidfds))| {
-                    (engine, (pool, pidfds.iter().map(&mut pidfd).collect()))
-                })
-                .collect(),
             hosts: std::mem::take(&mut self.hosts).into_iter().collect(),
             parts: std::mem::take(&mut self.parts).into_iter().collect(),
             places: std::mem::take(&mut self.places).into_iter().collect(),
@@ -595,12 +586,10 @@ impl Sessions {
     }
 
     /// The sessions a predecessor passed on, the buffer pool's thread
-    /// going on with its pools and queue pairs; `pidfd` gives the pidfd of
-    /// an index.
+    /// going on with its pools and queue pairs.
     pub(crate) fn resume(
         handoff: SessionsHandoff,
         queues: Vec<OwnedFd>,
-        pidfd: impl Fn(usize) -> io::Result<Arc<OwnedFd>>,
         settings: &ServerSettings,
     ) -> io::Result<Self> {
         let image = Some((handoff.image, queues));
@@ -608,10 +597,6 @@ impl Sessions {
         let thread = polling::Thread::start(limits, image)?;
         let mut sessions = Self::with(thread, settings)?;
         sessions.open = handoff.open.into_iter().collect();
-        for (engine, (pool, indices)) in handoff.gone {
-            let pidfds = indices.into_iter().map(&pidfd).collect::<io::Result<_>>()?;
-            sessions.gone.insert(engine, (pool, pidfds));
-        }
         sessions.hosts = handoff.hosts.into_iter().collect();
         sessions.parts = handoff.parts.into_iter().collect();
         sessions.next_pool = sessions
@@ -782,43 +767,32 @@ impl Sessions {
         Ok(Handling::Response(Response::Withdrawn, Vec::new()))
     }
 
-    /// See [`Request::Close`], from the local head `id` of `epoch` of `deployment`: the session of
-    /// its engine of launch `generation` closes only when `id` is the connection that opened it.
-    /// A session whose opener's connection closed waits for its engine's processes to be out
-    /// ([`Self::settle_gone`]), so no request closes it while a worker of the engine may still
-    /// write its blocks.
-    pub(super) fn close_pool(
-        &mut self,
-        id: ClientId,
-        (deployment, epoch, generation): (&str, u64, u64),
-    ) -> Result<Handling, (ErrorKind, String)> {
-        let engine = (deployment.to_owned(), epoch, generation);
-        if self.gone.contains_key(&engine) {
-            return Err(invalid(&format!(
-                "the session of engine {generation} of epoch {epoch} of {deployment} lost its \
-                 opener and closes once the engine's processes are out"
-            )));
-        }
-        let Some(pool) = self.opened_by(&engine, id) else {
-            return Err(invalid(&format!(
-                "this connection opened no session of engine {generation} of epoch {epoch} of \
-                 {deployment}"
-            )));
+    /// Closes the session of `engine` in its buffer pool, open or waiting for its engine's
+    /// processes: the server's ledger closed it, at its opener's [`Request::Close`] or once the
+    /// processes of an engine whose opener's connection closed are out, so no worker of the
+    /// engine still writes its blocks. Returns once the pool closed it.
+    pub(super) fn close_engine(&mut self, engine: &Engine) {
+        let Some(pool) = self
+            .open
+            .remove(engine)
+            .map(|(_, pool)| pool)
+            .or_else(|| self.gone.remove(engine))
+        else {
+            return;
         };
-        self.open.remove(&engine);
         self.versions.remove(&pool);
-        self.remote.remove(&engine);
-        let rolled = self.epoch_ends(&engine);
-        let named = deployment.to_owned();
-        self.thread
-            .call(move |pools| {
-                pools.close(&named, pool);
-                if rolled {
-                    pools.roll_back(&named, epoch);
-                }
-            })
-            .map_err(resource)?;
-        Ok(Handling::Response(Response::Closed, Vec::new()))
+        self.remote.remove(engine);
+        let rolled = self.epoch_ends(engine);
+        let (named, epoch, _) = engine.clone();
+        let closed = self.thread.call(move |pools| {
+            pools.close(&named, pool);
+            if rolled {
+                pools.roll_back(&named, epoch);
+            }
+        });
+        if let Err(error) = closed {
+            tracing::error!(%error, "the buffer pools' thread did not close a session");
+        }
     }
 
     /// See [`Request::Place`], after verifying the worker holds a current claim.
@@ -1036,53 +1010,11 @@ impl Sessions {
         Ok(pool)
     }
 
-    /// Returns the pool session id if `engine` is open and was opened by client `id`.
-    pub(super) fn opened_by(&self, engine: &Engine, id: ClientId) -> Option<PoolSession> {
-        self.open
-            .get(engine)
-            .filter(|(head, _)| *head == id)
-            .map(|(_, pool)| *pool)
-    }
-
-    /// Moves `engine`'s open session into the closing set waiting for `followed` processes to exit.
-    pub(super) fn mark_engine_gone(
-        &mut self,
-        engine: Engine,
-        pool: PoolSession,
-        followed: Vec<Arc<OwnedFd>>,
-    ) {
-        self.open.remove(&engine);
-        self.gone.insert(engine, (pool, followed));
-    }
-
-    /// Closes every session whose engine's processes are all reported finished by `is_finished`.
-    pub(super) fn settle_gone(&mut self, is_finished: impl Fn(&Arc<OwnedFd>) -> bool) {
-        let out: Vec<Engine> = self
-            .gone
-            .iter()
-            .filter(|(_, (_, processes))| processes.iter().all(&is_finished))
-            .map(|(engine, _)| engine.clone())
-            .collect();
-        for engine in out {
-            let Some((pool, _)) = self.gone.remove(&engine) else {
-                continue;
-            };
-            self.versions.remove(&pool);
-            self.remote.remove(&engine);
-            let rolled = self.epoch_ends(&engine);
-            let (deployment, epoch, generation) = engine;
-            tracing::info!(
-                deployment,
-                epoch,
-                generation,
-                "an engine's processes are out; its session closes"
-            );
-            self.thread.send(move |pools| {
-                pools.close(&deployment, pool);
-                if rolled {
-                    pools.roll_back(&deployment, epoch);
-                }
-            });
+    /// Moves `engine`'s open session, whose opener's connection closed, into the sessions that
+    /// wait for their engine's processes to be out ([`Self::close_engine`]).
+    pub(super) fn mark_engine_gone(&mut self, engine: &Engine) {
+        if let Some((_, pool)) = self.open.remove(engine) {
+            self.gone.insert(engine.clone(), pool);
         }
     }
 
@@ -1456,7 +1388,7 @@ impl Sessions {
             .open
             .iter()
             .map(|(engine, (_, pool))| (engine, *pool))
-            .chain(self.gone.iter().map(|(engine, (pool, _))| (engine, *pool)))
+            .chain(self.gone.iter().map(|(engine, pool)| (engine, *pool)))
             .filter(|((of, ..), pool)| of == deployment && session.is_none_or(|of| of == *pool))
             .map(|(engine, _)| engine)
             .collect();
