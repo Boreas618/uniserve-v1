@@ -733,27 +733,27 @@ const VIDEO_DECODER_FUNCTIONS: [&str; 3] = ["gather_video", "decode_video", "spl
 impl Model for MinimaxH3 {
     type Contexts = H3State;
 
-    /// The pipeline's four blocks: the text encoder (a tensor split of its heads), the denoiser,
-    /// named after the network the checkpoint denoises with (`transformer`, or a reference
-    /// release's `transformer_ref`), with its prompt refiner, its modulation and the condition
+    /// The pipeline's blocks: the text encoder (a tensor split of its heads), a denoiser for each
+    /// network the checkpoint presents, named after it (`transformer`, and a release's reference
+    /// network `transformer_ref`), with its prompt refiner, its modulation and the condition
     /// encoders its projections read (Ulysses and all-gather sequence splits, a tensor split and
     /// a layer split of the network), and the two decoders, whose ranks each hold them whole and
     /// decode units of their own.
     fn blocks(checkpoint: &Checkpoint) -> Result<Vec<Block>> {
-        let config = DenoiserConfig::read(checkpoint)?;
         let names = |functions: &[&str]| functions.iter().map(|name| (*name).to_owned()).collect();
         let components = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
 
-        Ok(vec![
-            Block {
-                name: TEXT_ENCODER.to_owned(),
-                components: components(&[TEXT_ENCODER]),
-                functions: names(&["encode"]),
-                partition: Partition::Mesh(vec![Axis::Tensor]),
-            },
-            Block {
-                name: config.network.to_owned(),
-                components: components(&[config.network, VAE, AUDIO_VAE]),
+        let mut blocks = vec![Block {
+            name: TEXT_ENCODER.to_owned(),
+            components: components(&[TEXT_ENCODER]),
+            functions: names(&["encode"]),
+            partition: Partition::Mesh(vec![Axis::Tensor]),
+        }];
+        // A release holds two networks, each a denoiser block a deployment may place.
+        for network in config::networks(checkpoint)? {
+            blocks.push(Block {
+                name: network.to_owned(),
+                components: components(&[network, VAE, AUDIO_VAE]),
                 functions: names(&DENOISER_FUNCTIONS),
                 partition: Partition::Mesh(vec![
                     Axis::Sequence,
@@ -761,7 +761,9 @@ impl Model for MinimaxH3 {
                     Axis::Tensor,
                     Axis::Pipeline,
                 ]),
-            },
+            });
+        }
+        blocks.extend([
             Block {
                 name: VIDEO_DECODER.to_owned(),
                 components: components(&[VAE]),
@@ -774,7 +776,8 @@ impl Model for MinimaxH3 {
                 functions: names(&["decode_audio"]),
                 partition: Partition::Units,
             },
-        ])
+        ]);
+        Ok(blocks)
     }
 
     /// The parts of the pipeline of the blocks that hold this rank ([`Checkpoint::mesh`]): the

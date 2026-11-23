@@ -466,9 +466,12 @@ impl ModelRunner {
         // A model placed by its blocks opens at no place of its own and reads its place in each
         // block that holds the rank; a whole model opens at the rank's place along its group's
         // axis.
-        let mesh = match self.declared {
-            Some(_) => evoserve::mesh::DeviceMesh::WHOLE,
-            None => crate::package::mesh(&split, self.union.is_some()),
+        let (mesh, unread) = match &self.declared {
+            Some(declared) => (
+                evoserve::mesh::DeviceMesh::WHOLE,
+                super::blocks::unread(declared, &self.engine_config().parallel.worker_groups)?,
+            ),
+            None => (crate::package::mesh(&split, self.union.is_some()), Vec::new()),
         };
         // The deployment's module and the built-in packages' module of the configuration's
         // generation, which the model's registries layer one over the other.
@@ -496,7 +499,7 @@ impl ModelRunner {
         Ok(crate::package::load_with_format(
             (&built, module.as_ref()),
             &architecture,
-            (&opened, mesh, &self.member.blocks, experts),
+            (&opened, mesh, (&self.member.blocks, &unread), experts),
             &loader,
             &crate::probes::module_functions(builtins, package),
             load_format,

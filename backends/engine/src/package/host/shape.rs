@@ -352,6 +352,9 @@ pub(crate) struct ShapeHost {
     /// The rank's place in each block of the model that holds it (`Checkpoint::mesh`), for a
     /// model placed by its blocks; `None` for a whole model, which reads no block's place.
     blocks: Option<BTreeMap<String, DeviceMesh>>,
+    /// The checkpoint components no block of the deployment reads, whose files the model is
+    /// shown none of (`Files::without`).
+    unread: Vec<String>,
 }
 
 impl ShapeHost {
@@ -377,12 +380,19 @@ impl ShapeHost {
             contexts: Vec::new(),
             record: None,
             blocks: None,
+            unread: Vec::new(),
         }
     }
 
-    /// Binds the rank's place in each block of the model that holds it.
-    pub(crate) fn placed_in(mut self, blocks: BTreeMap<String, DeviceMesh>) -> Self {
+    /// Binds the rank's place in each block of the model that holds it, and the components no
+    /// block of the deployment reads.
+    pub(crate) fn placed_in(
+        mut self,
+        blocks: BTreeMap<String, DeviceMesh>,
+        unread: Vec<String>,
+    ) -> Self {
         self.blocks = Some(blocks);
+        self.unread = unread;
         self
     }
 
@@ -700,7 +710,7 @@ impl ShapeHost {
     }
 
     fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
-        Files::of(&self.checkpoint).read(name)
+        Files::of(&self.checkpoint).without(&self.unread).read(name)
     }
 
     fn checkpoint_holds(&self, name: &str) -> Result<bool, String> {
