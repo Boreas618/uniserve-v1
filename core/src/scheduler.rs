@@ -4271,6 +4271,52 @@ proof fn lemma_prefix_work_set_card(batches: Seq<Batch>, bi: int, wi: int)
     vstd::set_lib::lemma_set_disjoint_lens(s1, s2);
 }
 
+/// Replacing the request at index `idx` under its own key keeps the table sorted and replaces
+/// that key's entry in the map view.
+proof fn lemma_reqs_set_map(
+    old_e: Seq<(RequestId, Request)>,
+    new_e: Seq<(RequestId, Request)>,
+    idx: int,
+    id: RequestId,
+    req: Request,
+)
+    requires
+        reqs_sorted(old_e),
+        0 <= idx < old_e.len(),
+        old_e[idx].0 == id,
+        new_e =~= old_e.update(idx, (id, req)),
+    ensures
+        reqs_sorted(new_e),
+        reqs_to_map(new_e) =~= reqs_to_map(old_e).insert(id, req),
+{
+    assert(reqs_sorted(new_e));
+    let target = reqs_to_map(old_e).insert(id, req);
+    assert forall|k: RequestId| reqs_to_map(new_e).dom().contains(k) <==> target.dom().contains(k) by {
+        if target.dom().contains(k) {
+            if k == id {
+                lemma_reqs_map_at(new_e, idx);
+            } else {
+                lemma_reqs_dom_index(old_e, k);
+                let j = choose|j: int| 0 <= j < old_e.len() && old_e[j].0 == k;
+                lemma_reqs_map_at(new_e, j);
+            }
+        }
+        if reqs_to_map(new_e).dom().contains(k) {
+            lemma_reqs_dom_index(new_e, k);
+            let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+            lemma_reqs_map_at(old_e, j);
+        }
+    };
+    assert forall|k: RequestId| reqs_to_map(new_e).dom().contains(k) implies
+        reqs_to_map(new_e)[k] == target[k]
+    by {
+        lemma_reqs_dom_index(new_e, k);
+        let j = choose|j: int| 0 <= j < new_e.len() && new_e[j].0 == k;
+        lemma_reqs_map_at(new_e, j);
+        lemma_reqs_map_at(old_e, j);
+    };
+}
+
 proof fn lemma_reqs_insert_map(
     old_e: Seq<(RequestId, Request)>,
     new_e: Seq<(RequestId, Request)>,
@@ -4391,6 +4437,12 @@ impl Scheduler {
                 old(self).spec_requests_map().insert(request, (pending, None, 0u32, 0u32))
             },
     {
+        // The table's order and map view change only through `lemma_reqs_set_map` and
+        // `lemma_reqs_insert_map`, so both pass through as facts. Unfolded, the quadratic order
+        // quantifier and the `choose` of the map view instantiate against every table term of
+        // the query.
+        hide(reqs_sorted);
+        hide(reqs_to_map);
         match self.search_request(request) {
             Ok(idx) => {
                 let group = self.requests[idx].1.group;
@@ -4409,40 +4461,17 @@ impl Scheduler {
                     ),
                 );
                 proof {
-                    assert(reqs_sorted(self.requests@));
+                    lemma_reqs_map_at(old(self).requests@, idx as int);
+                    lemma_reqs_set_map(
+                        old(self).requests@,
+                        self.requests@,
+                        idx as int,
+                        request,
+                        Request { pending, group, in_flight, idle },
+                    );
                     let old_r = old(self).spec_requests_map()[request];
-                    assert(self.spec_req_map().dom() =~= old(self).spec_req_map().dom()) by {
-                        assert forall|k: RequestId|
-                            self.spec_req_map().dom().contains(k) <==> old(self).spec_req_map().dom().contains(k)
-                        by {
-                            if old(self).spec_req_map().dom().contains(k) {
-                                lemma_reqs_dom_index(old(self).requests@, k);
-                                let j = choose|j: int| 0 <= j < old(self).requests@.len()
-                                    && old(self).requests@[j].0 == k;
-                                lemma_reqs_map_at(self.requests@, j);
-                            }
-                            if self.spec_req_map().dom().contains(k) {
-                                lemma_reqs_dom_index(self.requests@, k);
-                                let j = choose|j: int| 0 <= j < self.requests@.len()
-                                    && self.requests@[j].0 == k;
-                                lemma_reqs_map_at(old(self).requests@, j);
-                            }
-                        };
-                    };
                     assert(self.spec_requests_map()
-                        =~= old(self).spec_requests_map().insert(request, (pending, old_r.1, old_r.2, old_r.3)))
-                    by {
-                        assert forall|k: RequestId| self.spec_requests_map().dom().contains(k) implies
-                            self.spec_requests_map()[k]
-                                == old(self).spec_requests_map().insert(request, (pending, old_r.1, old_r.2, old_r.3))[k]
-                        by {
-                            lemma_reqs_dom_index(self.requests@, k);
-                            let j = choose|j: int| 0 <= j < self.requests@.len()
-                                && self.requests@[j].0 == k;
-                            lemma_reqs_map_at(old(self).requests@, j);
-                            lemma_reqs_map_at(self.requests@, j);
-                        };
-                    };
+                        =~= old(self).spec_requests_map().insert(request, (pending, old_r.1, old_r.2, old_r.3)));
                 }
             }
             Err(pos) => {
