@@ -37,6 +37,15 @@
 //!   [`Release`]), and `Requests` commits the same positions and records the tokens. The tokens
 //!   that reach the client are the ones `Requests` committed ([`Emit`]); a token that meets one
 //!   of the request's stop facts ends its record.
+//! - **Preemption** ([`Input::Preempt`]): a running request with no step in flight, no
+//!   reservation and no row on the device gives up every position it holds ([`Release`]): it
+//!   waits in `Contexts` with its record, its `Requests` record is unmounted and reaches no
+//!   position, and the scheduler no longer holds it. Its client is told nothing.
+//! - **Resumption** ([`Input::Resume`]): a preempted request is admitted again in `Contexts`,
+//!   mapping the deepest cached prefix of its record ([`Map`]), and its record is mounted and
+//!   reaches that prefix. The positions past it are computed again: the request's steps stage its
+//!   whole record from the host (its [`RequestView::prompt`] is the record's length from then
+//!   on), and a step that ends before the record does commits no token.
 //! - **The end of a request**: a stop fact met, the record reaching the length limit, a
 //!   cancellation ([`Input::Cancelled`]), or a failed row ends it in all three machines. The
 //!   positions it held are released once no launched step of it still runs on the device, and
@@ -176,7 +185,8 @@ pub struct LaunchRow {
 /// A request's facts, as the model's `next` reads them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestView {
-    /// The prompt's positions.
+    /// The positions whose tokens the host stages: the prompt's, or, once a preempted request
+    /// resumed, its whole record's at the resumption.
     pub prompt: usize,
     /// The positions whose results reached the host.
     pub computed: usize,
@@ -225,6 +235,11 @@ pub enum Input {
     Arrived(Arrival),
     /// The client cancelled the request.
     Cancelled { request: RequestId },
+    /// The engine takes back every position of a running request with no step in flight, no
+    /// reservation and no row on the device; it waits until [`Input::Resume`].
+    Preempt { request: RequestId },
+    /// A preempted request is admitted again at the deepest cached prefix of its record.
+    Resume { request: RequestId },
     /// The time.
     Tick { now: u64 },
     /// The buffer pool would reclaim unheld shared block `block`: it is granted ([`Reclaim`])
@@ -554,7 +569,8 @@ impl Forget {
 pub(crate) struct Entry {
     pub(crate) id: RequestId,
     pub(crate) group: GroupId,
-    /// The prompt's positions: the ones a step stages from the host.
+    /// The positions a step stages from the host: the prompt's, or the record's when the request
+    /// was last resumed.
     pub(crate) prompt: usize,
     /// Why the record ended, once it did.
     pub(crate) ended: Option<End>,

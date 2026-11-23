@@ -26,11 +26,13 @@ MC_Loss KeepStepOnLoss Q4_ResumableAfterLoss
 MC_Loss TruncateTokensOnLoss Q2_TokensAppendOnly|Q4_ResumableAfterLoss
 MC_Decode IgnoreStop Q5_RunningMeetsNoStop
 MC_Decode ForgetRunning Q5_EndsOnce
+MC_Preempt PreemptKeepsPos Q3_PositionCommitted|Q4_ResumableAfterLoss
 "
 
 witnesses="
 MC_Decode NoAdmitted NoMounted NoLaunched NoRankDone NoCtxCommitted NoPosCommitted NoTokenCommitted NoRequestDone NoStopped NoMapped NoDiscarded NoForgotten
 MC_Loss NoEngineLost NoEngineRestarted NoResumedAfterLoss NoTokenAfterLoss NoDoneAfterLoss
+MC_Preempt NoPreempted NoRemounted NoTokenAfterPreempt
 "
 
 run() {
@@ -53,7 +55,7 @@ run() {
 for part in $parts; do
     case $part in
         design)
-            for cfg in MC_Decode MC_Loss MC_MultiReq; do
+            for cfg in MC_Decode MC_Loss MC_MultiReq MC_Preempt; do
                 TLC_WORKERS=16 TLC_HEAP=16g run "$cfg" "$cfg" none &
             done
             wait ;;
@@ -72,7 +74,7 @@ for part in $parts; do
             done <<< "$witnesses"
             wait ;;
         liveness)
-            for cfg in MC_Decode MC_Loss MC_MultiReq; do
+            for cfg in MC_Decode MC_Loss MC_MultiReq MC_Preempt; do
                 TLC_WORKERS=16 TLC_HEAP=32g LIVE=1 run "$cfg FairSpec" "$cfg" none &
             done
             wait ;;

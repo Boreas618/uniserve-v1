@@ -293,6 +293,22 @@ LEMMA StepForget ==
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
 
+LEMMA StepPreempt ==
+  ASSUME IndInv, NEW q \in Requests, Preempt(q)
+  PROVE  IndInv'
+  <1>1. TypeOK'
+    BY DEF IndInv, TypeOK, Preempt
+  <1>2. Q1_TokenFromCompletedStep' /\ RecordInv' /\ Q5_RunningMeetsNoStop'
+    BY DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop, Preempt
+  <1>3. Q3_PositionCommitted'
+    BY DEF IndInv, TypeOK, Q3_PositionCommitted, Preempt, TotalLen
+  <1>4. Q4_ResumableAfterLoss'
+    BY DEF IndInv, TypeOK, Q4_ResumableAfterLoss, Preempt, TotalLen
+  <1>5. StepInv'
+    BY DEF IndInv, TypeOK, StepInv, Preempt, TotalLen
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
+
 LEMMA StepLoseEngine ==
   ASSUME IndInv, LoseEngine
   PROVE  IndInv'
@@ -365,8 +381,11 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>13, StepDiscard
   <1>14. CASE \E q \in Requests : Forget(q)
     BY <1>14, StepForget
+  <1>15. CASE \E q \in Requests : Preempt(q)
+    BY <1>15, StepPreempt
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14,
+       <1>15
     DEF Next
 
 THEOREM Invariant == Spec => []IndInv
@@ -402,9 +421,10 @@ LEMMA NextAppendOnly ==
              \/ (\E q \in Requests : RecordFinish(q))
              \/ (\E q \in Requests : Discard(q))
              \/ (\E q \in Requests : Forget(q))
+             \/ (\E q \in Requests : Preempt(q))
              \/ LoseEngine \/ RestartEngine
     BY <1>2 DEF IndInv, TypeOK, Admit, Mount, Mapped, Launch, RankFinish, ContextCommit,
-                RecordCommitPosOnly, RecordFinish, Discard, Forget, LoseEngine, RestartEngine,
+                RecordCommitPosOnly, RecordFinish, Discard, Forget, Preempt, LoseEngine, RestartEngine,
                 daemonVars, AppendOnlyAction
   <1>3. CASE (\E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok))
              \/ (\E q, q2 \in Requests, tok \in Tokens : HazardWrongRequestToken(q, q2, tok))
@@ -444,9 +464,10 @@ LEMMA NextEndsOnce ==
              \/ (\E q \in Requests : RecordFinish(q))
              \/ (\E q \in Requests : Discard(q))
              \/ (\E q \in Requests : Forget(q))
+             \/ (\E q \in Requests : Preempt(q))
              \/ LoseEngine \/ RestartEngine
     BY <1>1 DEF IndInv, TypeOK, Admit, Mount, Mapped, Launch, RankFinish, ContextCommit,
-                RecordCommitPosOnly, RecordCommitToken, RecordFinish, Discard, Forget,
+                RecordCommitPosOnly, RecordCommitToken, RecordFinish, Discard, Forget, Preempt,
                 LoseEngine, RestartEngine, daemonVars, EndsOnceAction
   <1>2. CASE (\E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok))
              \/ (\E q, q2 \in Requests, tok \in Tokens : HazardWrongRequestToken(q, q2, tok))

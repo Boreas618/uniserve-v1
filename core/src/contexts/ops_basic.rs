@@ -1350,13 +1350,15 @@ impl Contexts {
         }
     }
 
-    /// `Input::Preempt`.
+    /// `Input::Preempt`: idle running request `request` gives up every position it holds and
+    /// waits with its record. Accepted whenever it is enabled.
     pub(crate) fn preempt(&mut self, request: usize)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             spec_preempt(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+            spec_preempt_enabled(*old(self), request) ==> spec_preempt(*old(self), *final(self), request),
     {
         if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running)
             || self.reqs[request].steps.len() > 0

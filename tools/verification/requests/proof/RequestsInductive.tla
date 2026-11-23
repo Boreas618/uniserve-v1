@@ -14,6 +14,7 @@ Sizes ==
     /\ \A q \in Requests : PromptLen[q] >= 1
     /\ MaxGen \in Nat /\ MaxGen >= 1
     /\ MaxLosses \in Nat
+    /\ MaxPreempts \in Nat
     /\ StopChoices \subseteq StopRecs
     /\ NONE \notin Requests
     /\ NONE \notin Seeds
