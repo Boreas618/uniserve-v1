@@ -120,6 +120,10 @@ message Metrics {
   // The devices' allocators, for the invariant design §4.1 and §8 state:
   // a device never maps more physical memory than its budget allows.
   repeated DeviceMemory memory = 9;
+  // The answers of the deployment's schedule to the main process's routing
+  // decisions that the interface refused since the previous `Metrics` (an
+  // interval's count, as a scheduler's `schedule_refusals`).
+  uint64 schedule_refusals = 10;
 }
 
 message QueueDepth {

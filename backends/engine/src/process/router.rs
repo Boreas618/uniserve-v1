@@ -13,11 +13,21 @@
 //!    of the batch it appears in then is the replica that generates its tokens. A different group
 //!    triggers prefill/decode KV handoff (`MigrationCause::Handoff`).
 //!
-//! A step that places the request nowhere routes nothing: the request waits and is routed again.
+//! A routing decision is held to the rules of a scheduler's step (`crate::scheduler`): an answer
+//! the interface refuses (more tokens than the request has pending, or beyond the step's budget)
+//! is counted ([`Router::take_refusals`]) and has no effect, as an answer that places the request
+//! nowhere has none: the request routes nowhere, waits at the leader and is routed again. As the
+//! scheduler's starvation bound counts a waiting request's wait only while it could be admitted,
+//! a request's wait counts only while some slot has room for its prompt; a request left unrouted
+//! with no room waits for room, and its wait starts over. A request that keeps waiting with room
+//! past `starvation_timeout` is the schedule's fault: the deployment's registration is taken down
+//! in the router's registry, and the schedule it covered (the built-in one) routes the request
+//! and every request after it, until the generation changes.
 //!
 //! Maintains an approximate per-scheduler prefix page table (`Prefixes`) so `cache-aware` routes
 //! repeated prompts to the replica whose prefix cache holds them.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
@@ -29,6 +39,8 @@ use proto::request::{GenerationRequest, wire};
 use registry::{Budget as Fuel, Module, Registry};
 use service::lock;
 use tracing::warn;
+
+use crate::scheduler::Fault;
 use evoserve::decision::Brand;
 use evoserve::interface::Stub;
 use evoserve::options::Options;
@@ -273,19 +285,42 @@ impl Served {
     }
 }
 
+/// How long a request the router has not routed has waited with room, on the router's clock
+/// ([`now`]).
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    /// The instant of the first answer that left it unrouted while a slot had room for it, since
+    /// which every answer has left it so with room.
+    since: u64,
+    /// The instant it was last asked about: the leader asks again while it holds the request.
+    asked: u64,
+}
+
 /// Engine-hosted replica router running the deployment's `Schedule::pick` over serving slots.
 #[derive(Default)]
 pub(super) struct Router {
     served: Option<Served>,
     host: Host,
     prefixes: HashMap<(u32, u32), Prefixes>,
+    /// By request id, the requests whose routing answers routed nothing so far.
+    waits: HashMap<u64, Wait>,
+    /// The routing answers the interface refused since [`Self::take_refusals`] last took them.
+    refusals: u64,
 }
 
 impl Router {
     /// Drops the loaded schedule registry so the next request reloads the active deployment module
-    /// (called on generation `Switch` / `Rollback`). Keeps approximate prefix records intact.
+    /// (called on generation `Switch` / `Rollback`). Keeps approximate prefix records intact; the
+    /// waits start over, each schedule being at fault only for the waits it caused.
     pub(super) fn clear(&mut self) {
         self.served = None;
+        self.waits.clear();
+    }
+
+    /// The routing answers the interface refused since the last call: the process states them
+    /// in its metrics as the scheduler states the refusals of its steps.
+    pub(super) fn take_refusals(&mut self) -> u64 {
+        std::mem::take(&mut self.refusals)
     }
 
     /// What a registry of this router is instantiated over: its host, which a program update
@@ -296,9 +331,11 @@ impl Router {
 
     /// Routes with `served` from the next request on, prepared beside serving
     /// ([`Served::prepare`]), and returns the registry it replaces, which the caller drops
-    /// outside the router's lock (`crate::reaper`).
+    /// outside the router's lock (`crate::reaper`). The waits start over, each schedule being at
+    /// fault only for the waits it caused.
     #[must_use]
     pub(super) fn install(&mut self, served: Served) -> Option<Served> {
+        self.waits.clear();
         self.served.replace(served)
     }
 
@@ -329,8 +366,15 @@ impl Router {
 
     /// Routes `request` over `slots` with the schedule of the serving generation's `packages` (its
     /// built-in packages and its deployment's package), returning `(prefill_slot_index,
-    /// decode_slot_index)` into `slots`, or `None` if `slots` is empty or the schedule faults /
-    /// declines.
+    /// decode_slot_index)` into `slots`.
+    ///
+    /// `None` routes nothing, and the caller holds the request and asks again: `slots` is empty,
+    /// the schedule does not load, or its answer places the request nowhere, is refused (counted,
+    /// with no effect) or faults. Past `starvation_timeout` since the first answer that left the
+    /// request unrouted, each one leaving it so while a slot had room for its prompt, the
+    /// deployment's registration is taken down and the schedule it covered routes the request in
+    /// this call. A refused or faulting decision of the generating replica
+    /// generates the request where its prompt is computed.
     pub(super) fn route(
         &mut self,
         config: &EngineConfig,
@@ -369,14 +413,20 @@ impl Router {
             isolation_key: request.cache.isolation_key,
         };
 
-        let first = match self.decided(config, slots, &hits, id, fields, None) {
-            Ok(group) => group?,
-            Err(fault) => {
-                warn!(%fault, "the deployment's schedule faulted on the request path");
-                self.served = None;
+        let first = loop {
+            match self.decided(config, slots, &hits, id, fields, None) {
+                Ok(Some(group)) => break group,
+                Ok(None) => {}
+                Err(fault) => self.faulted(&fault),
+            }
+            // The request waits at the leader, routed nowhere; once it has waited with room past
+            // the starvation bound, the schedule it covered decides in its place.
+            let bound = config.scheduler.starvation_timeout;
+            if !self.starved(id, bound, room(slots, page, prompt)) || !self.take_down(id) {
                 return None;
             }
         };
+        self.waits.remove(&id);
 
         let decode = if continues {
             first
@@ -389,8 +439,7 @@ impl Router {
             match self.decided(config, slots, &hits, id, running, Some(first)) {
                 Ok(group) => group.unwrap_or(first),
                 Err(fault) => {
-                    warn!(%fault, "the deployment's schedule faulted on the request path");
-                    self.served = None;
+                    self.faulted(&fault);
                     first
                 }
             }
@@ -405,6 +454,73 @@ impl Router {
         Some((first, decode))
     }
 
+    /// A decision ended in `fault`, which routes nothing. A refused answer is counted and leaves
+    /// the serving instance whole, as a scheduler's step leaves it; any other fault drops the
+    /// registry, so the next decision loads the module again.
+    fn faulted(&mut self, fault: &Fault) {
+        warn!(%fault, "the deployment's schedule faulted on the request path");
+        if matches!(fault, Fault::Illegal(_)) {
+            self.refusals = self.refusals.saturating_add(1);
+        } else {
+            self.served = None;
+        }
+    }
+
+    /// Whether request `id`, which a decision just left unrouted while a slot had `room` for it or
+    /// not, has waited with room past `bound` since the first answer that left it so. The first
+    /// such answer starts its wait; an answer while no slot has room ends it, as the request then
+    /// waits for room, which no schedule can give it. A wait the leader has not asked about for
+    /// longer than `bound` is forgotten: its request no longer waits for a route (it was answered
+    /// or ended), as the leader asks about a request it holds every few milliseconds.
+    fn starved(&mut self, id: u64, bound: std::time::Duration, room: bool) -> bool {
+        let now = now();
+        let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
+        self.waits
+            .retain(|&waiting, wait| waiting == id || now.saturating_sub(wait.asked) <= bound);
+        if !room {
+            self.waits.remove(&id);
+            return false;
+        }
+
+        match self.waits.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Wait {
+                    since: now,
+                    asked: now,
+                });
+                false
+            }
+            Entry::Occupied(mut entry) => {
+                let wait = entry.get_mut();
+                wait.asked = now;
+                now.saturating_sub(wait.since) > bound
+            }
+        }
+    }
+
+    /// The starvation bound's fault of the deployment's schedule, which left request `id`
+    /// unrouted past it: its registration is taken down in the router's registry, so the schedule
+    /// it covered decides from now on, and every wait starts over under it. `false` when no
+    /// registration of the deployment's serves, which leaves the request waiting.
+    fn take_down(&mut self, id: u64) -> bool {
+        let Some(served) = self.served.as_mut() else {
+            return false;
+        };
+        let registry = &mut served.registry;
+        if !(registry.resolves_in_deployment(INTERFACE, KEY) && registry.unregister(INTERFACE, KEY))
+        {
+            return false;
+        }
+
+        warn!(
+            request = id,
+            "the deployment's schedule faulted on the request path: it left request {id} \
+             unrouted past starvation_timeout; the schedule it covered routes"
+        );
+        self.waits.clear();
+        true
+    }
+
     /// [`Self::ask`], and again after each call that ended without an answer: the call's lease
     /// expired and the mount point fell back, so the implementation it covered decides, as long
     /// as one is mounted. Each fault unmounts one registration, so the asking ends.
@@ -416,7 +532,7 @@ impl Router {
         id: u64,
         fields: Fields,
         held: Option<usize>,
-    ) -> Result<Option<usize>, String> {
+    ) -> Result<Option<usize>, Fault> {
         loop {
             let unmounted = |served: Option<&Served>| {
                 served.map_or(0, |served| served.registry.taken_down().len())
@@ -446,10 +562,13 @@ impl Router {
         id: u64,
         fields: Fields,
         held: Option<usize>,
-    ) -> Result<Option<usize>, String> {
+    ) -> Result<Option<usize>, Fault> {
+        // What the base could not prepare is no answer of the schedule's: it routes nothing, and
+        // the next decision loads the registry again.
+        let unprepared = |reason: String| Fault::Package(registry::Error::Load(reason));
         let mut inputs = Inputs {
             options: evoserve::abi::encode(&options(config))
-                .map_err(|error| format!("encoding schedule options: {error}"))?,
+                .map_err(|error| unprepared(format!("encoding schedule options: {error}")))?,
             hits: hits.to_vec(),
             request: id,
             ..Inputs::default()
@@ -478,20 +597,21 @@ impl Router {
         let served = self
             .served
             .as_mut()
-            .ok_or_else(|| "router registry unavailable".to_owned())?;
+            .ok_or_else(|| unprepared("router registry unavailable".to_owned()))?;
         // The decision's host time and fuel, from its lend to its checked answer, go to the
         // process's routing account (`scheduler::cost::ROUTES`); what the registry ran before
         // (its `main`s) is not this decision's fuel.
         let started = Instant::now();
         served.registry.take_fuel();
+        // Each call's failure is a `Fault::Package`, and each value outside the interface that
+        // the stub refuses a `Fault::Illegal`, as on a scheduler's step.
         let mut call = |method: u32, input: &[u8]| {
             served
                 .registry
                 .lease(INTERFACE, KEY, method, input)
-                .map_err(|error| evoserve::Error::new(error.to_string()))
+                .map_err(Fault::Package)
         };
-        let mut schedule =
-            Stub::<dyn evoserve::schedule::Schedule, evoserve::Error>::new(&mut call);
+        let mut schedule = Stub::<dyn evoserve::schedule::Schedule, Fault>::new(&mut call);
         let answer = Brand::new(|brand| {
             let batches = schedule.pick(
                 brand.lend(vec![request]),
@@ -513,8 +633,8 @@ impl Router {
         let failure = schedule.failure();
         let fuel = served.registry.take_fuel();
         let routed = match failure {
-            Some(failure) => Err(failure.to_string()),
-            None => checked(answer, fields.pending, &budget),
+            Some(fault) => Err(fault),
+            None => checked(answer, id, fields.pending, &budget),
         };
         crate::scheduler::cost::ROUTES.add(fuel, started);
         routed
@@ -524,24 +644,30 @@ impl Router {
 /// The group a routing answer places the request in, the groups by the slots' positions: the
 /// one request (lent alone, so picked at most once) computes no more than its `pending` tokens,
 /// within `budget`. `None` when the answer places it nowhere.
+///
+/// # Errors
+///
+/// [`Fault::Illegal`] naming the first value the interface does not allow, stated as a
+/// scheduler's step states it of request `id`.
 fn checked(
     answer: Vec<(usize, Vec<(usize, NonZeroU32)>)>,
+    id: u64,
     pending: u32,
     budget: &Budget,
-) -> Result<Option<usize>, String> {
+) -> Result<Option<usize>, Fault> {
     let mut found = None;
     for (group, work) in answer {
         for (_, tokens) in work {
             if tokens.get() > pending {
-                return Err(format!(
-                    "{tokens} tokens of a request which has {pending} pending"
-                ));
+                return Err(Fault::Illegal(format!(
+                    "{tokens} tokens of request {id}, which has {pending} pending"
+                )));
             }
             if tokens.get() > budget.tokens || budget.requests == 0 {
-                return Err(format!(
-                    "{tokens} tokens of one request in a step whose budget is {} of {}",
+                return Err(Fault::Illegal(format!(
+                    "{tokens} tokens of request {id} in a step whose budget is {} of {}",
                     budget.tokens, budget.requests
-                ));
+                )));
             }
             found.get_or_insert(group);
         }
@@ -576,6 +702,15 @@ fn budget(config: &EngineConfig) -> Budget {
         requests: u32::MAX,
         buckets: Vec::new(),
     }
+}
+
+/// Whether some slot has room for a request's `prompt` tokens, `page` tokens a page: its free
+/// pages hold them, or it states no free pages (a slot that does not report them has room).
+fn room(slots: &[Slot], page: u32, prompt: u32) -> bool {
+    let needed = u64::from(prompt).div_ceil(u64::from(page.max(1)));
+    slots
+        .iter()
+        .any(|slot| slot.free.is_none_or(|free| free >= needed))
 }
 
 fn now() -> u64 {
@@ -687,5 +822,123 @@ mod tests {
         assert_eq!(held.hit(&chain(&shared, 16)), 2);
         let other: Vec<u32> = (1..65).collect();
         assert_eq!(held.hit(&chain(&other, 16)), 0);
+    }
+
+    /// The testkit's deployment, whose schedule (`Ranked`) asks one token more than a request of
+    /// priority -2 has pending, and starts every other waiting request on the first group.
+    fn ranked() -> Package {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/crates/testkit/tests/deployment");
+        Package {
+            directory: directory.to_string_lossy().into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        }
+    }
+
+    /// A routing answer the interface refuses is counted and routes nothing, and the request
+    /// waits; once it has waited past `starvation_timeout`, the deployment's schedule is at fault
+    /// and the built-in one it covered routes the request and every request after it.
+    #[test]
+    fn a_refused_route_is_counted_and_a_starved_request_is_routed_by_the_builtin_schedule() {
+        let mut config = testkit::serving::launch().engine_config;
+        let (builtins, deployment) = (config.builtins.clone(), ranked());
+        let packages = (&builtins, Some(&deployment));
+        let mut router = Router::default();
+        // The built-in schedule routes to the least loaded slot, 1; `Ranked` starts on slot 0.
+        let loaded = slots(&[3, 1]);
+        // A prompt within the step's budget of 32 tokens even with the token `Ranked` adds.
+        let mut excess = request(2, 16);
+        excess.priority = -2;
+
+        config.scheduler.starvation_timeout = std::time::Duration::from_secs(3600);
+        let routed = router.route(&config, packages, &request(1, 40), &loaded);
+        assert_eq!(routed, Some((0, 0)), "the deployment's schedule routes");
+        assert_eq!(router.take_refusals(), 0);
+
+        // Within the bound, every answer naming the request is refused and counted.
+        for _ in 0..2 {
+            assert_eq!(router.route(&config, packages, &excess, &loaded), None);
+        }
+        assert_eq!(router.take_refusals(), 2);
+
+        // Past the bound, the built-in schedule routes the request, and the requests after it.
+        config.scheduler.starvation_timeout = std::time::Duration::ZERO;
+        let starved = router.route(&config, packages, &excess, &loaded);
+        assert_eq!(starved, Some((1, 1)), "the built-in schedule routes");
+        assert_eq!(router.take_refusals(), 1);
+        let next = router.route(&config, packages, &request(3, 40), &loaded);
+        assert_eq!(next, Some((1, 1)));
+        assert_eq!(router.take_refusals(), 0);
+    }
+
+    /// The deployment `tests/deployments/starvation`, whose schedule places every request
+    /// nowhere.
+    fn starvation() -> Package {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/deployments/starvation");
+        Package {
+            directory: directory.to_string_lossy().into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        }
+    }
+
+    /// A deployment's schedule that places a request nowhere leaves it waiting while the
+    /// starvation bound has not passed; once it has, with a slot that has room, the schedule is
+    /// at fault: the one it covered (the built-in one) routes that request and every later one.
+    #[test]
+    fn a_schedule_that_starves_a_request_gives_way_to_the_one_it_covered() {
+        let mut router = Router::default();
+        let mut config = testkit::serving::launch().engine_config;
+        config.scheduler.starvation_timeout = std::time::Duration::from_millis(200);
+        let deployment = starvation();
+        let packages = (&config.builtins, Some(&deployment));
+
+        // Within the bound the request is placed nowhere, asked again and again.
+        for _ in 0..2 {
+            let routed = router.route(&config, packages, &request(1, 40), &slots(&[0, 0]));
+            assert_eq!(routed, None);
+        }
+
+        // Past it, the request is routed, and so is the next one at once.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let starved = router.route(&config, packages, &request(1, 40), &slots(&[0, 0]));
+        assert!(starved.is_some());
+        let next = router.route(&config, packages, &request(2, 40), &slots(&[0, 0]));
+        assert!(next.is_some());
+    }
+
+    /// A request placed nowhere while no slot has room for its prompt waits for room: the
+    /// schedule is not starving it, however long it waits.
+    #[test]
+    fn a_request_without_room_is_not_starved() {
+        let mut router = Router::default();
+        let mut config = testkit::serving::launch().engine_config;
+        config.scheduler.starvation_timeout = std::time::Duration::from_millis(100);
+        let deployment = starvation();
+        let packages = (&config.builtins, Some(&deployment));
+        let full = [Slot {
+            key: (0, 0),
+            running: 4,
+            free: Some(0),
+        }];
+
+        assert_eq!(
+            router.route(&config, packages, &request(7, 40), &full),
+            None
+        );
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(
+            router.route(&config, packages, &request(7, 40), &full),
+            None
+        );
+
+        // Once a slot has room, the request's wait counts from then on.
+        let roomy = slots(&[0]);
+        assert_eq!(
+            router.route(&config, packages, &request(7, 40), &roomy),
+            None
+        );
     }
 }
