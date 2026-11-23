@@ -1680,6 +1680,80 @@ impl Scheduler {
         g < self.group_steps.len() && self.group_steps[g].len() > 0 && self.group_steps[g][0] == step
     }
 
+    /// The requests of the oldest batch in flight on `group` that still run (`Input::Dropped`
+    /// takes a request out of every batch in flight); empty when nothing runs there.
+    pub(crate) fn oldest_batch(&self, group: GroupId) -> (res: Vec<RequestId>)
+        requires
+            self.inv(),
+        ensures
+            (group as int) < self.spec_group_steps().len()
+                && self.spec_group_steps()[group as int]@.len() > 0
+                ==> (group as int) < self.spec_group_batches().len()
+                    && self.spec_group_batches()[group as int]@.len() > 0,
+            (group as int) < self.spec_group_batches().len()
+                && self.spec_group_batches()[group as int]@.len() > 0
+                ==> res@ == self.spec_group_batches()[group as int]@[0]@,
+    {
+        proof {
+            // A group's batches and their steps are counted alike (`running`).
+            if (group as int) < self.group_steps@.len() {
+                assert(self.group_batches@[group as int]@.len() == self.running@[group as int] as nat);
+                assert(self.group_steps@[group as int]@.len() == self.running@[group as int] as nat);
+            }
+        }
+        let g = group as usize;
+        if g < self.group_batches.len() && self.group_batches[g].len() > 0 {
+            let batch = &self.group_batches[g][0];
+            let mut out: Vec<RequestId> = Vec::with_capacity(batch.len());
+            let mut i: usize = 0;
+            while i < batch.len()
+                invariant
+                    i <= batch@.len(),
+                    out@ == batch@.subrange(0, i as int),
+                decreases batch@.len() - i,
+            {
+                out.push(batch[i]);
+                i += 1;
+                proof {
+                    assert(out@ =~= batch@.subrange(0, i as int));
+                }
+            }
+            proof {
+                assert(out@ =~= batch@);
+            }
+            out
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The group the steps in flight of `request` run on, if the scheduler holds it; a request
+    /// with steps in flight on a group has at least one.
+    pub(crate) fn scheduled_group(&self, request: RequestId) -> (res: Option<Option<GroupId>>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(g) => {
+                    &&& self.spec_requests_map().dom().contains(request)
+                    &&& self.spec_requests_map()[request].1 == g
+                    &&& g is Some ==> self.spec_requests_map()[request].2 >= 1
+                },
+                None => !self.spec_requests_map().dom().contains(request),
+            },
+    {
+        match self.search_request(request) {
+            Ok(idx) => {
+                proof {
+                    // The invariant at the request's row: a group of steps in flight has one.
+                    assert(self.requests@[idx as int].0 == request);
+                }
+                Some(self.requests[idx].1.group)
+            },
+            Err(_) => None,
+        }
+    }
+
     /// Whether `batches` has the form an answer of the step's decision has
     /// ([`Self::spec_batches_formed`]): what the decision's brand gives a schedule's answer, checked
     /// for an answer held across inputs, whose candidates may since have changed.
@@ -4972,6 +5046,16 @@ impl Machine for Scheduler {
     fn next(&mut self) -> Option<Output> {
         self.take_output()
     }
+}
+
+/// A step of the machine is a step of `Scheduler.tla` (`Machine::spec_step` is closed outside
+/// this module).
+pub(crate) proof fn lemma_sched_step(pre: Scheduler, post: Scheduler, input: Input)
+    requires
+        <Scheduler as Machine>::spec_step(pre, post, input),
+    ensures
+        Scheduler::spec_sched_next(pre, post, input),
+{
 }
 
 impl Scheduler {

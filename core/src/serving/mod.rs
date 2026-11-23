@@ -45,7 +45,11 @@
 //! # What the composition keeps
 //!
 //! Each machine's invariant holds after every input: `Serving` changes a machine only through
-//! its own transitions. The questions and answers between `Serving` and its backend are tokens
+//! its own transitions. So do the agreements between them (`links.rs`), which are the machine's
+//! invariant ([`Machine::inv`]) and which Verus proves every input keeps: one FIFO of steps per
+//! request in `Requests`, `Contexts` and the scheduler (L1), `Requests`' computed positions are
+//! `Contexts`' committed ones (L2), `Contexts`' record is `Requests`' prompt and generated tokens
+//! (L3), and a request that ended has ended in all three. The questions and answers between `Serving` and its backend are tokens
 //! (`Next`, `Grow`, `Launch`, `Publish`): each has private fields, no public constructor and no
 //! `Clone`, so an answer is made only by consuming the question it answers, once.
 //!
@@ -70,6 +74,8 @@
 //! the step's `Launch` runs), and E2 (`Launch::finished` is reported only after every rank of
 //! the group ended the batch).
 
+mod frames;
+mod links;
 mod ops;
 pub use ops::Answer;
 #[cfg(test)]
@@ -664,6 +670,16 @@ impl Serving {
         asked
     }
 
+    /// `post` is `pre` with nothing but its slots' entries, counters and queued outputs changed.
+    pub open(crate) spec fn spec_same_machines(pre: Serving, post: Serving) -> bool {
+        &&& post.requests == pre.requests
+        &&& post.contexts == pre.contexts
+        &&& post.scheduler == pre.scheduler
+        &&& post.ids == pre.ids
+        &&& post.pending == pre.pending
+        &&& post.snapshots@ == pre.snapshots@
+    }
+
     /// The slot of `request`, if `Serving` holds it.
     fn slot_of(&self, request: RequestId) -> (res: Option<usize>)
         requires
@@ -671,8 +687,10 @@ impl Serving {
         ensures
             match res {
                 Some(slot) => slot < self.entries@.len() && self.entries@[slot as int].is_some()
-                    && slot < self.contexts.reqs@.len(),
-                None => true,
+                    && slot < self.contexts.reqs@.len()
+                    && self.ids.map_view().dom().contains(request)
+                    && self.ids.map_view()[request] == slot,
+                None => !self.spec_tables() || !self.ids.map_view().dom().contains(request),
             },
     {
         match self.ids.get(&request) {
@@ -697,6 +715,9 @@ impl Serving {
             final(self).wf(),
             final(self).entries@.len() == old(self).entries@.len(),
             final(self).contexts == old(self).contexts,
+            res == old(self).entries@[slot as int],
+            final(self).entries@ == old(self).entries@.update(slot as int, None),
+            Self::spec_same_machines(*old(self), *final(self)),
     {
         let mut entry: Option<Entry> = None;
         self.entries.set_and_swap(slot, &mut entry);
@@ -712,6 +733,8 @@ impl Serving {
             final(self).wf(),
             final(self).entries@.len() == old(self).entries@.len(),
             final(self).contexts == old(self).contexts,
+            final(self).entries@ == old(self).entries@.update(slot as int, entry),
+            Self::spec_same_machines(*old(self), *final(self)),
     {
         let mut entry = entry;
         self.entries.set_and_swap(slot, &mut entry);
