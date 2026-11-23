@@ -54,31 +54,6 @@ def compile(request):
         )
         return
 
-    if kernel == "hc_mix_tcgen05_bf16w_sm100":
-        if not request.target.tensor_memory:
-            raise SystemExit(
-                f"hc_mix_tcgen05_bf16w_sm100 requires a Blackwell target with "
-                f"tcgen05 tensor memory, not {request.target.name}"
-            )
-        unit = cuda.Unit(
-            source=source,
-            standard="c++20",
-            definitions={"UNISERVE_KERNEL_HC_MIX_TCGEN05_BF16W": 1},
-        )
-        signature = {
-            "x_ptr": "*bf16",
-            "fn_ptr": "*bf16",
-            "partial_ptr": "*fp32",
-            "tokens": "i64",
-            "width": "i64",
-            "chunk": "i64",
-        }
-        shared = 2 * 2 * (64 * 128 + 32 * 128) + 64
-        cuda.cubin(
-            request, unit, cuda.Kernel(kernel, 8, signature, shared=shared)
-        )
-        return
-
     if kernel == "hc_mix_weights_sm100":
         unit = cuda.Unit(
             source=source,
