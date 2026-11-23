@@ -228,7 +228,10 @@ async fn apply_program(
     client: &EngineClient,
     program: core::Program,
     taken: Program,
-) -> (core::Program, Result<Option<crate::engine::client::Built>, String>) {
+) -> (
+    core::Program,
+    Result<Option<crate::engine::client::Built>, String>,
+) {
     let asked = std::time::Instant::now();
     let (program, reply) = client.take_program(program, taken, PROGRAM_BOUND).await;
     service::logging::phase("program", asked);
@@ -2124,7 +2127,11 @@ impl Replicas {
                     if let Some(client) = revoked {
                         let _ = tokio::task::spawn_blocking(move || client.detach()).await;
                     }
-                    warn!(epoch, launch = revoke.launch(), "a target whose end was not proven is revoked");
+                    warn!(
+                        epoch,
+                        launch = revoke.launch(),
+                        "a target whose end was not proven is revoked"
+                    );
                     updater.done(|now_ns| revoke.revoked(now_ns));
                 }
             }

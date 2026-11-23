@@ -3085,7 +3085,9 @@ impl Room {
 // =============================================================================
 /// Why a relaunch stated started at the launch it replaces is no start.
 fn fmt_restated_launch(launch: u64) -> String {
-    format!("the start was stated at launch generation {launch}, the one it replaces: no engine started")
+    format!(
+        "the start was stated at launch generation {launch}, the one it replaces: no engine started"
+    )
 }
 
 // Public projection helpers & daemon adapter types (outside `verus!`)
