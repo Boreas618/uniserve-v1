@@ -114,12 +114,23 @@ LEMMA ShapeFlight ==
          /\ [x EXCEPT !.ended = e, !.active = a, !.u = v].cur = x.cur
          /\ [x EXCEPT !.ended = e, !.active = a, !.u = v].revs = x.revs
          /\ [x EXCEPT !.ended = e, !.active = a, !.u = v].ended = e
+  (* The two replacements one at a time: the record after the first is written out, so the     *)
+  (* second replaces a field of a record the prover already holds field by field.              *)
+  <1> DEFINE y == [x EXCEPT !.active = a]
+  <1>0. y = [active |-> a, u |-> x.u, ended |-> x.ended, unavailable |-> x.unavailable,
+             retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur,
+             revs |-> x.revs, asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont,
+             retention |-> x.retention, refusals |-> x.refusals]
+    BY DEF DaemonShape
   <1>1. [x EXCEPT !.active = a, !.u = v] =
           [active |-> a, u |-> v, ended |-> x.ended, unavailable |-> x.unavailable,
            retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> x.revs,
            asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
            refusals |-> x.refusals]
-    BY DEF DaemonShape
+    <2>1. [x EXCEPT !.active = a, !.u = v] = [y EXCEPT !.u = v]
+      OBVIOUS
+    <2> QED
+      BY <1>0, <2>1
   <1>2. [x EXCEPT !.ended = e, !.active = a, !.u = v] =
           [active |-> a, u |-> v, ended |-> e, unavailable |-> x.unavailable,
            retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> x.revs,

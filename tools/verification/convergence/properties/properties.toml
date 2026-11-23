@@ -4,7 +4,7 @@
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the configurations it is checked in, the hazards that violate it,
 # and its status: proved (TLAPS, under the assumptions `assumes` names, `proof/RevisionsProof.tla`
-# for C1 and `proof/ActionProperties.tla` for E1, E2 and E4, `log.md` entry 20) or checked (TLC on the configurations named, every one searched
+# for C1 and `proof/ActionProperties.tla` for E1, E2 and E4, `log.md` entries 20 and 22) or checked (TLC on the configurations named, every one searched
 # completely, `log.md` entry 19).
 
 [[property]]
@@ -17,7 +17,7 @@ nor was abandoned; the deployment executes the stored package of `current`, a st
 leader's crash included."""
 formulas = ["CurrentConverged", "CurrentCommitted", "ServesCurrent"]
 configurations = ["MC_Revisions"]
-violated_by = ["EarlyCurrent", "PruneCurrent", "UncheckedConverge", "StartNewest"]
+violated_by = ["EarlyCurrent", "PruneCurrent", "UncheckedConverge", "ConvergeInFlight", "StartNewest"]
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RevisionsProof.tla"
