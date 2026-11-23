@@ -1,0 +1,347 @@
+//! The staging of each peer: bounce buffers through which another host's Transfer Server reads
+//! and writes the ranges this host exposes to it, so that its operations reach its own staging
+//! alone, never live storage, and so that no exposure registers anything with an agent.
+//!
+//! A bounce buffer stands between a device's operations and the memory they may not reach
+//! directly, as Linux's swiotlb does for devices that cannot address all of memory, and as
+//! NCCL's and UCX's staging buffers do for transfers between memory a transport does not
+//! register. Here the device is the peer's network adapter: registering each exposed range with
+//! the agent for one exposure, and deregistering it at the exposure's end, costs a GPU memory
+//! registration per range on every RDMA port (about 1.7 ms per range on four ports), and
+//! registering the live storage once for every exposure would let a peer reach storage after its
+//! exposure ended. A peer's staging instead is storage this process creates for that peer
+//! alone, registered with the agent once, when the peer's first exposure reaches its end:
+//!
+//! - **Placing.** An exposure's ranges each take a place of their bytes in the staging of the
+//!   peer on the range's end (a GPU, or host storage): a READ's ranges are copied into their
+//!   places before the exposure is reported, so the peer reads a copy of them as they were then.
+//! - **Landing.** A written exposure whose peer ended it after its task completed has its places
+//!   copied into its ranges before its end is reported, so the bytes reach live storage only
+//!   through this process's own copy, within the ranges the server checked, and never after the
+//!   exposure ended.
+//! - **Release.** A place returns to its staging when its exposure ends. A peer's staging grows
+//!   by whole chunks as its live exposures need, which the server bounds to
+//!   [`STAGING_BYTES`](::storage::protocol::STAGING_BYTES) unless one exposure needs more, and
+//!   ends when its connection ends and no exposure holds it: its registrations are undone, then
+//!   its storage released.
+//!
+//! The bytes a place holds before a copy into it are whatever the staging held: a peer reads
+//! only the places of its own exposures, so it reads nothing of another peer.
+
+use std::sync::{Arc, Mutex};
+
+use ::storage::protocol::LinkEnd;
+use evoserve::kv::Transport;
+use platform::{DeviceId, Stream, memcpy_async};
+
+use super::contexts::Hold;
+use super::network::Network;
+use super::storage::Mapping;
+use super::transport::LocalRegion;
+
+/// The least bytes of one chunk of a staging: a quarter of the bytes a peer's live exposures
+/// take at most on one host, so that a staging of a peer at that bound holds four chunks and a
+/// handoff of tens of megabytes fits a chunk.
+const CHUNK_BYTES: u64 = ::storage::protocol::STAGING_BYTES / 4;
+
+/// The alignment of a place in its chunk: a page, so that no two places share one.
+const ALIGNMENT: u64 = 4096;
+
+/// What a staging's new chunk is made of: the end it lies at, the GPU of device storage with
+/// every GPU that can address it and the hold on it, and how this process makes storage there.
+pub(super) struct Origin {
+    pub(super) end: LinkEnd,
+    pub(super) device: Option<(DeviceId, Vec<DeviceId>, Hold)>,
+    pub(super) on_drop: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+/// The staging of one peer connection on one end, for one transport.
+pub(super) struct Staging {
+    transport: Transport,
+    origin: Origin,
+    state: Mutex<Vec<Chunk>>,
+}
+
+/// One chunk of a staging: storage this process created, registered with the agent of the
+/// staging's transport, and the free byte ranges of it, in the order of their offsets.
+struct Chunk {
+    storage: Arc<Storage>,
+    free: Vec<(u64, u64)>,
+}
+
+/// A chunk's storage. Fields drop in order: the mapping first, whose last reference undoes its
+/// registration and unmaps it, then the hold on its GPU, which keeps the GPU's session, in which
+/// the device storage is mapped and registered, open until then.
+struct Storage {
+    mapping: Arc<Mapping>,
+    _hold: Option<Hold>,
+    /// The address of the storage's first byte in this process, which copies take.
+    address: u64,
+    /// The registration, which a peer's operations name.
+    region: LocalRegion,
+}
+
+/// A place of an exposure in its peer's staging. Dropping it returns its bytes to the staging.
+pub(super) struct Place {
+    staging: Arc<Staging>,
+    storage: Arc<Storage>,
+    offset: u64,
+    bytes: u64,
+}
+
+impl Place {
+    /// The registration a peer's operations name the place by: its storage's, from the place's
+    /// first byte, as many bytes as the place.
+    pub(super) fn region(&self) -> LocalRegion {
+        match self.storage.region {
+            LocalRegion::Nixl(region) => LocalRegion::Nixl(super::nixl::Region {
+                address: region.address + self.offset,
+                len: self.bytes as usize,
+                ..region
+            }),
+            LocalRegion::Mooncake(address) => LocalRegion::Mooncake(address + self.offset),
+        }
+    }
+
+    /// The place's first byte in this process.
+    fn address(&self) -> u64 {
+        self.storage.address + self.offset
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.staging
+            .give_back(&self.storage, self.offset, self.bytes);
+    }
+}
+
+impl Staging {
+    pub(super) fn new(transport: Transport, origin: Origin) -> Self {
+        Self {
+            transport,
+            origin,
+            state: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A place of `bytes` in this staging, in a chunk with room for it, or in a new chunk of at
+    /// least [`CHUNK_BYTES`] this process creates and registers with `network`'s agent.
+    pub(super) fn place(self: &Arc<Self>, network: &Network, bytes: u64) -> Result<Place, String> {
+        let wanted = bytes.next_multiple_of(ALIGNMENT);
+        let mut chunks = ::service::lock(&self.state);
+        for chunk in chunks.iter_mut() {
+            if let Some(offset) = take(&mut chunk.free, wanted) {
+                return Ok(self.made(&chunk.storage, offset, bytes));
+            }
+        }
+        // Made under the lock: placing in this staging waits for the chunk, which the next
+        // places of the peer's exposures take too.
+        let storage = Arc::new(self.create(network, wanted.max(CHUNK_BYTES))?);
+        let mut free = vec![(0, storage.mapping.bytes())];
+        let offset = take(&mut free, wanted).ok_or("a new staging chunk holds no place")?;
+        chunks.push(Chunk {
+            storage: Arc::clone(&storage),
+            free,
+        });
+        Ok(self.made(&storage, offset, bytes))
+    }
+
+    fn made(self: &Arc<Self>, storage: &Arc<Storage>, offset: u64, bytes: u64) -> Place {
+        Place {
+            staging: Arc::clone(self),
+            storage: Arc::clone(storage),
+            offset,
+            bytes,
+        }
+    }
+
+    /// Returns a place's bytes to its chunk, merged with the free ranges beside them.
+    fn give_back(&self, storage: &Arc<Storage>, offset: u64, bytes: u64) {
+        let wanted = bytes.next_multiple_of(ALIGNMENT);
+        let mut chunks = ::service::lock(&self.state);
+        if let Some(chunk) = chunks
+            .iter_mut()
+            .find(|chunk| Arc::ptr_eq(&chunk.storage, storage))
+        {
+            give(&mut chunk.free, offset, wanted);
+        }
+    }
+
+    /// Creates `bytes` of writable storage at the staging's end and registers it with the
+    /// agent of its transport.
+    fn create(&self, network: &Network, bytes: u64) -> Result<Storage, String> {
+        let Origin {
+            end,
+            device,
+            on_drop,
+        } = &self.origin;
+        let (mapping, hold) = match device {
+            Some((device, readers, hold)) => {
+                let (descriptor, bytes) = super::device_storage(*device, bytes, readers)?;
+                let mapping = Mapping::created(
+                    end.clone(),
+                    bytes,
+                    descriptor,
+                    Some((*device, readers.clone())),
+                    Arc::clone(on_drop),
+                );
+                (mapping, Some(hold.clone()))
+            }
+            None => {
+                let descriptor =
+                    crate::memory::shared_memory("evoserve-staging", bytes, None, false)
+                        .map_err(|error| format!("creating host storage for a staging: {error}"))?;
+                let mapping =
+                    Mapping::created(end.clone(), bytes, descriptor, None, Arc::clone(on_drop));
+                (mapping, None)
+            }
+        };
+        let region = network.register_local(self.transport, &mapping, hold.as_ref())?;
+        let address = match &hold {
+            Some(hold) => hold.session()?.device_address(&mapping)?,
+            None => mapping.host_address()?,
+        };
+        tracing::info!(
+            ?end,
+            bytes = mapping.bytes(),
+            transport = ?self.transport,
+            "registered a peer's staging"
+        );
+        Ok(Storage {
+            mapping: Arc::new(mapping),
+            _hold: hold,
+            address,
+            region,
+        })
+    }
+}
+
+/// Takes `bytes` from the first free range that holds them, returning their offset.
+fn take(free: &mut Vec<(u64, u64)>, bytes: u64) -> Option<u64> {
+    let index = free.iter().position(|&(_, len)| len >= bytes)?;
+    let (offset, len) = free[index];
+    if len == bytes {
+        free.remove(index);
+    } else {
+        free[index] = (offset + bytes, len - bytes);
+    }
+    Some(offset)
+}
+
+/// Returns `bytes` at `offset` to the free ranges, merged with those that touch them.
+fn give(free: &mut Vec<(u64, u64)>, offset: u64, bytes: u64) {
+    let index = free.partition_point(|&(start, _)| start < offset);
+    free.insert(index, (offset, bytes));
+    if index + 1 < free.len() && free[index].0 + free[index].1 == free[index + 1].0 {
+        free[index].1 += free[index + 1].1;
+        free.remove(index + 1);
+    }
+    if index > 0 && free[index - 1].0 + free[index - 1].1 == free[index].0 {
+        free[index - 1].1 += free[index].1;
+        free.remove(index);
+    }
+}
+
+/// Which way a copy between ranges and their places goes.
+#[derive(Clone, Copy)]
+pub(super) enum Way {
+    /// From each range into its place: a READ's exposure, before it is reported.
+    Place,
+    /// From each place into its range: a written exposure's landing.
+    Land,
+}
+
+/// One range of an allocation an exposure names: the allocation, the hold on its GPU for
+/// device storage, and the range's first byte in it.
+pub(super) struct Range<'a> {
+    pub(super) mapped: &'a Mapping,
+    pub(super) hold: Option<&'a Hold>,
+    pub(super) offset: u64,
+}
+
+/// Copies each range of `ranges` into its place of `places` or out of it, as `way` says, and
+/// returns once every copy completed: device ranges on a stream of their GPU, host ranges by the
+/// CPU. Each range and its place lie at the same end, and the place holds the range's bytes.
+pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(), String> {
+    let mut streams: Vec<(DeviceId, Stream)> = Vec::new();
+    for (range, place) in ranges.iter().zip(places) {
+        let bytes =
+            usize::try_from(place.bytes).map_err(|_| "a range exceeds the address space")?;
+        match range.hold {
+            Some(hold) => {
+                let device = range.mapped.device()?;
+                let first = hold.session()?.device_address(range.mapped)? + range.offset;
+                let (destination, source) = match way {
+                    Way::Place => (place.address(), first),
+                    Way::Land => (first, place.address()),
+                };
+                let stream = match streams.iter().position(|(of, _)| *of == device) {
+                    Some(index) => &streams[index].1,
+                    None => {
+                        let stream = Stream::new(device).map_err(|error| {
+                            format!("creating a stream for a staging copy on {device}: {error}")
+                        })?;
+                        streams.push((device, stream));
+                        &streams[streams.len() - 1].1
+                    }
+                };
+                // SAFETY: the range lies within its allocation's mapping (the server checked it,
+                // and `network::register` against the allocation's bytes) and the place within
+                // its chunk, both mapped in the GPU's session, which `hold` and the place's
+                // storage keep open until the stream is synchronized below. No peer operation
+                // reaches the place meanwhile: a READ's place is reported only after this copy,
+                // and a landing follows the peer's end of its operations.
+                unsafe { memcpy_async(destination, source, bytes, stream) }
+                    .map_err(|error| format!("submitting a staging copy: {error}"))?;
+            }
+            None => {
+                let first = range.mapped.host_address()? + range.offset;
+                let (destination, source) = match way {
+                    Way::Place => (place.address(), first),
+                    Way::Land => (first, place.address()),
+                };
+                // SAFETY: both ranges lie within host mappings of this process that outlive the
+                // copy (the range's allocation, and the place's storage), they do not overlap
+                // (distinct allocations), and no other access to either runs meanwhile, as above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source as *const u8,
+                        destination as *mut u8,
+                        bytes,
+                    );
+                }
+            }
+        }
+    }
+    for (device, stream) in &streams {
+        stream
+            .synchronize()
+            .map_err(|error| format!("waiting for a staging copy on {device}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{give, take};
+
+    /// Places are taken first-fit, and bytes given back merge with the free ranges they touch,
+    /// so a staging whose places all returned holds one free range again.
+    #[test]
+    fn places_return_whole_to_their_chunk() {
+        let mut free = vec![(0, 100)];
+        assert_eq!(take(&mut free, 30), Some(0));
+        assert_eq!(take(&mut free, 30), Some(30));
+        assert_eq!(take(&mut free, 30), Some(60));
+        assert_eq!(take(&mut free, 30), None, "10 bytes are left");
+        give(&mut free, 30, 30);
+        assert_eq!(take(&mut free, 40), None, "no free range holds 40 bytes");
+        give(&mut free, 0, 30);
+        assert_eq!(free, vec![(0, 60), (90, 10)]);
+        assert_eq!(take(&mut free, 40), Some(0));
+        give(&mut free, 0, 40);
+        give(&mut free, 60, 30);
+        assert_eq!(free, vec![(0, 100)]);
+    }
+}

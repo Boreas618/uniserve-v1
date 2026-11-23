@@ -142,18 +142,22 @@
 //! push does. Either way it asks the other host's server, over that server's
 //! TCP endpoint as a [`Role::Peer`], to expose the regions
 //! ([`Request::Expose`]); that server
-//! has its own Transfer Server register their allocations with its NIXL
-//! agent ([`Event::Register`], [`Request::Registered`]) and responds with the
-//! agent's metadata and each region's address ([`Response::Exposed`]). The
+//! has its own Transfer Server place the ranges in the peer's staging
+//! ([`Event::Register`], [`Request::Registered`]) and responds with the
+//! agent's metadata and each range's place there ([`Response::Exposed`]). The
 //! exposure names the byte ranges the peer's task copies, and whether it
 //! writes them: the server checks each against its region (a read-only
-//! tensor is never written) and has its Transfer Server register exactly
-//! those ranges, for reads alone unless the exposure is written. It lasts
-//! until the reading Transfer Server ends it, once its task ended
-//! ([`Request::Unexpose`]), or its connection closes, or the server revokes
-//! it: the source's Transfer Server then deregisters its ranges
-//! ([`Event::Deregister`]), after which no RDMA operation reaches them, and
-//! reports so ([`Request::Deregistered`]).
+//! tensor is never written). The peer's operations reach the peer's staging
+//! alone, never the ranges themselves: bounce buffers in the storage of each
+//! range's end, made and registered once for the peer's connection, which a
+//! READ's ranges are copied into before the response and a WRITE's ranges are
+//! copied out of when the peer ends the exposure. It lasts until the peer's
+//! Transfer Server ends it, once its task ended ([`Request::Unexpose`]), or
+//! its connection closes, or the server revokes it: the source's Transfer
+//! Server then lets its places go ([`Event::Deregister`]), copying a written
+//! exposure's places into its ranges first when the peer asked for it, and
+//! reports so ([`Request::Deregistered`]). A peer's staging is deregistered
+//! when its connection ends ([`Event::PeerEnded`]).
 //!
 //! **Lend.** A handoff's blocks, which a prefill replica's owner lends
 //! (`runtime::Request::Lend`) and a decode replica's owner imports
@@ -193,12 +197,23 @@ use crate::runtime::{Open, Opened};
 /// connection from another host proves that it holds its deployment's peer
 /// secret at its hello ([`ServerMessage::Challenge`], [`ClientMessage::Proof`])
 /// and a peer states its deployment ([`Role::Peer`]): the server serves no
-/// connection from another host of an earlier version.
-pub const VERSIONS: service::Versions = service::Versions::new(33, 37);
+/// connection from another host of an earlier version. In version 38 a peer's
+/// operations reach its staging rather than the exposed ranges
+/// ([`Request::Expose`]), and a peer that ends a written exposure says whether
+/// its places are copied into the ranges ([`Request::Unexpose`]): no
+/// connection from another host of an earlier version is served.
+pub const VERSIONS: service::Versions = service::Versions::new(33, 38);
 
-/// The first version a connection from another host speaks: the version that proves the
-/// deployment's peer secret at the hello.
-pub const PROVEN: u32 = 37;
+/// The first version a connection from another host speaks: the version whose exposures reach
+/// the peer's staging alone; a connection of it proves the deployment's peer secret at the hello.
+pub const PROVEN: u32 = 38;
+
+/// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
+/// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
+/// staging a host keeps for one peer on each end. 512 MiB holds nine handoffs of a 512-token
+/// prompt of Qwen3.6-35B-A3B (53.7 MB each), whose WRITE between two GB200 hosts takes about
+/// 41 ms, so a link at the rate of such handoffs keeps several in flight.
+pub const STAGING_BYTES: u64 = 512 << 20;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -207,10 +222,12 @@ pub const PROVEN: u32 = 37;
 /// bounded alike. A server of this host has no such bound: its end closes the connection.
 pub const RESPONSE: Duration = Duration::from_secs(10);
 
-/// How long a server of another host may take to respond to an exposure ([`Request::Expose`]),
-/// which it responds once its Transfer Server registered the regions with its NIXL agent: pinning
-/// a host region's part of tens of GiB takes seconds there, and the bound lies far above it, so
-/// that only a host that stopped responding reaches it.
+/// How long a server of another host may take to respond to an exposure ([`Request::Expose`])
+/// or its end ([`Request::Unexpose`]), which it responds once its Transfer Server placed the
+/// ranges or copied them out of their places: the first exposure on an end makes and registers
+/// the peer's staging there, and a range of a host region's part of tens of GiB is copied in
+/// seconds; the bound lies far above both, so that only a host that stopped responding reaches
+/// it.
 pub const EXPOSURE: Duration = Duration::from_secs(120);
 
 pub use crate::handshake::*;
@@ -427,47 +444,58 @@ pub enum Request {
         bytes: u64,
         status: Option<TaskStatus>,
     },
-    /// From another host's Transfer Server ([`Role::Peer`] of `deployment`): have this
-    /// host's Transfer Server register `ranges`, byte ranges of retained tensors or host
-    /// regions' parts of the deployment on this host, with its agent of `transport` (its NIXL
-    /// agent, or its Mooncake Transfer Engine), for that Transfer Server's READs, and for its
-    /// WRITEs too when `write`. Responded with [`Response::Exposed`] once they are registered,
-    /// each range exactly; refused when a range does not lie within its region, when a region
-    /// is not storage of the deployment, when `write` names a read-only tensor, when a range
-    /// holds blocks of a lend whose borrow is being revoked, when no Transfer Server is
-    /// connected, or when it cannot register them. The ranges stay registered for the exposure
-    /// until the peer ends it ([`Request::Unexpose`]) or its connection closes, the server
-    /// revokes it (a borrow of the blocks it holds ended with its connection, or the server
-    /// takes an allocation back), or its Transfer Server ends. Whoever reads them keeps them
-    /// retained and unchanged until the read ends: the submitter of the task that reads them.
+    /// From another host's Transfer Server ([`Role::Peer`] of `deployment`): expose `ranges`,
+    /// byte ranges of retained tensors or host regions' parts of the deployment on this host,
+    /// to that Transfer Server's READs over `transport` (this host's NIXL agent, or its Mooncake
+    /// Transfer Engine), and to its WRITEs too when `write`. This host's Transfer Server places
+    /// each range in the staging it keeps for the peer's connection on the range's end (bounce
+    /// buffers of device storage on the range's GPU, or of host storage, registered with the
+    /// agent once), copying each range into its place first unless `write`. Responded with
+    /// [`Response::Exposed`] once they are placed; refused when a range does not lie within its
+    /// region, when a region is not storage of the deployment, when `write` names a read-only
+    /// tensor, when a range holds blocks of a lend whose borrow is being revoked, when no
+    /// Transfer Server is connected, when the peer's live exposures and these would take more
+    /// than [`STAGING_BYTES`] of its staging on an end that already holds some, or when it
+    /// cannot place them. The peer's operations reach the places alone, never the ranges or
+    /// another peer's staging. The places stay the exposure's until the peer ends it
+    /// ([`Request::Unexpose`]) or its connection closes, the server revokes it (a borrow of
+    /// the blocks it holds ended with its connection, or the server takes an allocation back),
+    /// or its Transfer Server ends. Whoever reads them keeps the ranges retained and unchanged
+    /// until the read ends: the submitter of the task that reads them.
     Expose {
         deployment: String,
         ranges: Vec<Extent>,
         transport: evoserve::kv::Transport,
         write: bool,
     },
-    /// From another host's Transfer Server: the reads of the peer's exposure
-    /// `exposure` ended. This host's Transfer Server lets its registrations
-    /// go once no other exposure holds them. An exposure the server does
-    /// not hold for the caller (it ended with its Transfer Server, or the
-    /// caller's previous connection) gets its response alike.
-    Unexpose { exposure: u64 },
+    /// From another host's Transfer Server: the operations of the peer's exposure `exposure`
+    /// ended. A written exposure's places are copied into its ranges first when `land`, and
+    /// the response follows that copy, refused when it failed; this host's Transfer Server
+    /// then lets the places go. An exposure the server does not hold for the caller (it ended
+    /// with its Transfer Server, the caller's previous connection or a revocation) gets its
+    /// response alike, without a copy.
+    Unexpose { exposure: u64, land: bool },
     /// From the Transfer Server: the ranges of the server's [`Event::Register`] `request` are
-    /// registered with its agent of the event's transport (its NIXL agent, or its Transfer
-    /// Engine, whose `metadata` is its segment name): each range's registration, in the order
-    /// the event listed them, and the agent's `metadata` taken after the registrations; or
-    /// `failure` says why they are not, and nothing of them stays registered.
+    /// placed in the peer's staging, registered with its agent of the event's transport (its
+    /// NIXL agent, or its Transfer Engine, whose `metadata` is its segment name): each range's
+    /// place, in the order the event listed them, and the agent's `metadata` taken after the
+    /// staging's registrations; or `failure` says why they are not, and nothing of them stays
+    /// placed.
     Registered {
         request: u64,
         metadata: Vec<u8>,
         ranges: Vec<Registration>,
         failure: Option<String>,
     },
-    /// From the Transfer Server: the registrations of the server's [`Event::Register`]
-    /// `request` are undone ([`Event::Deregister`]): no RDMA operation of another host reaches
-    /// their ranges any more, and what the exposure held (its mappings, its GPUs' contexts) is
-    /// let go.
-    Deregistered { request: u64 },
+    /// From the Transfer Server: the places of the server's [`Event::Register`] `request` are
+    /// let go ([`Event::Deregister`]), after their copy into the ranges when the event asked
+    /// for it, which `failure` says failed: no operation of the peer reaches the ranges
+    /// through them any more, and what the exposure held (its mappings, its GPUs' contexts)
+    /// is let go.
+    Deregistered {
+        request: u64,
+        failure: Option<String>,
+    },
     /// From the claim's holder (a head of this host whose connection holds the deployment's
     /// claim): the deployment's peer secret, which every connection from another host of the
     /// deployment proves it holds from now on ([`ServerMessage::Challenge`]), and which this
@@ -772,10 +800,11 @@ pub enum ProgramEvent {
 
 impl Request {
     /// How long a server of another host may take to respond to this request: [`EXPOSURE`] for an
-    /// exposure, [`RESPONSE`] for every other request a client of another host makes.
+    /// exposure and its end, which wait for its Transfer Server's copies, [`RESPONSE`] for every
+    /// other request a client of another host makes.
     pub fn remote_deadline(&self) -> Duration {
         match self {
-            Self::Expose { .. } | Self::Cancel { .. } => EXPOSURE,
+            Self::Expose { .. } | Self::Unexpose { .. } | Self::Cancel { .. } => EXPOSURE,
             _ => RESPONSE,
         }
     }
@@ -831,12 +860,12 @@ pub enum Response {
         storages: u64,
         bytes: u64,
     },
-    /// The ranges of a [`Request::Expose`], registered with the agent of its
-    /// transport in this host's Transfer Server for the exposure `exposure`:
-    /// the agent's `metadata`, which the other side's agent loads to reach
-    /// them (a NIXL agent's metadata; a Transfer Engine's segment name,
-    /// `host:port`, which the other side's engine opens), and each range's
-    /// registration, in order: the range alone, from its first byte.
+    /// The ranges of a [`Request::Expose`], placed in the peer's staging, which the agent of
+    /// its transport in this host's Transfer Server registered, for the exposure `exposure`:
+    /// the agent's `metadata`, which the other side's agent loads to reach them (a NIXL
+    /// agent's metadata; a Transfer Engine's segment name, `host:port`, which the other side's
+    /// engine opens), and each range's place, in order: as many bytes as the range, from its
+    /// first byte's place, laid out as the range is.
     Exposed {
         exposure: u64,
         metadata: Vec<u8>,
@@ -943,12 +972,13 @@ pub enum Event {
     /// link's bandwidth, and report a running task's progress at most every `progress_ms`
     /// milliseconds (`storage_config.transfer_chunk_us`, `transfer_progress_ms`).
     Pace { chunk_us: u64, progress_ms: u64 },
-    /// To the Transfer Server: register `ranges`, each a byte range of an allocation given
-    /// before, with its agent of `transport` for another host's READs, and for its WRITEs too
-    /// when `write` (device storage is registered writable only then), each range on its own,
-    /// for the exposure `request` alone, and report with [`Request::Registered`].
+    /// To the Transfer Server: place `ranges`, each a byte range of an allocation given
+    /// before, in the staging of the peer connection `peer` on the range's end, registered
+    /// with its agent of `transport`, for the exposure `request` alone, copying each range
+    /// into its place unless `write`, and report with [`Request::Registered`].
     Register {
         request: u64,
+        peer: u64,
         ranges: Vec<Exposed>,
         transport: evoserve::kv::Transport,
         write: bool,
@@ -963,10 +993,13 @@ pub enum Event {
         gpu: [u8; 16],
         bytes: u64,
     },
-    /// To the Transfer Server: the exposure `request` ended or is revoked: undo its
-    /// registrations, after which no RDMA operation of another host reaches their ranges, let
-    /// go of what it held, and report with [`Request::Deregistered`].
-    Deregister { request: u64 },
+    /// To the Transfer Server: the exposure `request` ended or is revoked: copy its places into
+    /// its ranges when `land`, then let them and what it held go, and report with
+    /// [`Request::Deregistered`].
+    Deregister { request: u64, land: bool },
+    /// To the Transfer Server: the connection of the peer `peer` ended, and with it every
+    /// exposure it held: its staging is deregistered and released once no exposure holds it.
+    PeerEnded { peer: u64 },
     /// To the Transfer Server: the peer secret of `deployment`, which its connections to other
     /// hosts' servers for the deployment's tasks prove ([`Request::Peers`]).
     Peers {

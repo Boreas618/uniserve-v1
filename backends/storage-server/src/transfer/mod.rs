@@ -74,6 +74,7 @@ pub(crate) mod mooncake;
 mod network;
 pub(crate) mod nixl;
 mod ports;
+mod staging;
 mod storage;
 mod threads;
 mod transport;
@@ -98,6 +99,7 @@ pub use calibration::Calibration;
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
 use network::{Direction, Exposure, Inbound, Lease, Network};
+use staging::Staging;
 use storage::{Fabric, Mapping};
 use threads::{CopyThreads, End, Piece, Policy, Runner, Sources, ThreadKey};
 
@@ -230,6 +232,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         responses: HashMap::new(),
         exposing: HashMap::new(),
         exposures: HashMap::new(),
+        stagings: HashMap::new(),
         sessions: HashMap::new(),
         leases: HashMap::new(),
         replies: Vec::new(),
@@ -289,6 +292,12 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             server.send(&mut client, &measured)?;
         }
         for (task, bytes, status) in reports {
+            // A task that WROTE into another host ends once its exposures there landed.
+            if let Some(status) = status.clone()
+                && server.land(task, bytes, status)
+            {
+                continue;
+            }
             if status.is_some() {
                 server.ended(task);
             }
@@ -349,9 +358,20 @@ enum Done {
         request: u64,
         registered: Result<(Vec<u8>, Vec<Registration>, Exposure), String>,
     },
-    /// The registrations of the server's exposure `request` are undone, and what it held let
-    /// go: no RDMA operation of another host reaches its ranges any more.
-    Deregistered { request: u64 },
+    /// The places of the server's exposure `request` are let go, after their landing, which
+    /// `failure` says failed, and what it held let go.
+    Deregistered {
+        request: u64,
+        failure: Option<String>,
+    },
+    /// Task `task`, which WROTE into other hosts, ended with `status` after `bytes`, and its
+    /// exposures there ended, landed when it completed: its end, a failure when a landing
+    /// failed.
+    Landed {
+        task: u64,
+        bytes: u64,
+        status: TaskStatus,
+    },
     /// The device storage of the server's allocation `request`: its POSIX
     /// descriptor and its size, rounded up to the GPU's granularity; or
     /// why it could not be created.
@@ -451,9 +471,12 @@ struct TransferServer {
     /// The tasks whose sources other hosts are exposing, with an atomic flag flipped on
     /// cancellation so helpers queued behind `Host` bail immediately without issuing remote RPCs.
     exposing: HashMap<u64, Arc<AtomicBool>>,
-    /// Exposures to other hosts, by the server's register request: each one's registrations,
-    /// the allocations they lie in and the holds on the GPUs of the device ones.
+    /// Exposures to other hosts, by the server's register request: each one's places, the
+    /// allocations its ranges lie in and the holds on the GPUs of the device ones.
     exposures: HashMap<u64, Exposure>,
+    /// The staging of each peer connection the server named, on each end, for each transport,
+    /// until its connection ends ([`Event::PeerEnded`]); its exposures hold it until they end.
+    stagings: HashMap<(u64, LinkEnd, evoserve::kv::Transport), Arc<Staging>>,
     /// Explicit operation scopes keep contexts between successive tasks.
     sessions: HashMap<u64, Vec<Hold>>,
     /// The exposures of other hosts each running task READs, which end
@@ -640,16 +663,21 @@ impl TransferServer {
             }
             Event::Register {
                 request,
+                peer,
                 ranges,
                 transport,
                 write,
-            } => self.register(request, &ranges, transport, write),
+            } => self.register(request, peer, &ranges, transport, write),
             Event::Allocate {
                 request,
                 gpu,
                 bytes,
             } => self.allocate(request, gpu, bytes),
-            Event::Deregister { request } => self.deregister(request),
+            Event::Deregister { request, land } => self.deregister(request, land),
+            Event::PeerEnded { peer } => {
+                // Each staging of the peer goes once the last of its exposures ended.
+                self.stagings.retain(|(of, ..), _| *of != peer);
+            }
             Event::Peers { deployment, secret } => self.network.admit(deployment, secret),
             Event::TaskProgress { .. }
             | Event::TaskEnded { .. }
@@ -778,19 +806,59 @@ impl TransferServer {
         if let Some(leases) = self.leases.remove(&task) {
             let network = Arc::clone(&self.network);
             self.helpers.spawn(move || {
-                network.unexpose(leases);
+                // Nothing of a task that is not landed reaches the ranges: its end is reported.
+                let _ = network.unexpose(leases, false);
                 None
             });
         }
     }
 
-    /// Register `ranges` for the exposure `request` with the agent of `transport`, for another
-    /// host's READs and, when `write`, its WRITEs, on a helper: registering device storage
-    /// retains its GPU's context and pins the storage, which takes a while for a large host
-    /// region's part.
+    /// Task `task`, which ended with `status` after `bytes`: when it WROTE into other hosts,
+    /// its exposures there end on a helper, landed if it completed, and its end is reported
+    /// once they did ([`Done::Landed`]), so its submitter finds the written ranges filled.
+    /// Returns whether it took the task's end so.
+    fn land(&mut self, task: u64, bytes: u64, status: TaskStatus) -> bool {
+        if !self
+            .leases
+            .get(&task)
+            .is_some_and(|leases| network::lands(leases))
+        {
+            return false;
+        }
+        let Some(leases) = self.leases.remove(&task) else {
+            return false;
+        };
+        let network = Arc::clone(&self.network);
+        self.helpers.spawn(move || {
+            let completed = status == TaskStatus::Complete;
+            let status = match network.unexpose(leases, completed) {
+                Err(message) if completed => {
+                    tracing::warn!(task, message, "a task's written ranges did not land");
+                    TaskStatus::Failed {
+                        failure: TaskFailure::Copy,
+                        message,
+                    }
+                }
+                _ => status,
+            };
+            Some(Done::Landed {
+                task,
+                bytes,
+                status,
+            })
+        });
+        true
+    }
+
+    /// Place `ranges` for the exposure `request` in the staging of the peer connection `peer`
+    /// on each range's end, registered with the agent of `transport`, for another host's READs
+    /// and, when `write`, its WRITEs, on a helper: a READ's ranges are copied into their
+    /// places, and a staging's first chunk on an end retains its GPU's context, creates its
+    /// storage and registers it, which take a while.
     fn register(
         &mut self,
         request: u64,
+        peer: u64,
         ranges: &[::storage::protocol::Exposed],
         transport: evoserve::kv::Transport,
         write: bool,
@@ -805,11 +873,13 @@ impl TransferServer {
                 } else {
                     None
                 };
+                let staging = self.staging(peer, &mapped, hold.as_ref(), transport)?;
                 Ok(network::Exposing {
                     mapped,
                     hold,
                     offset: range.offset,
                     bytes: range.bytes,
+                    staging,
                 })
             })
             .collect::<Result<Vec<_>, String>>();
@@ -826,15 +896,50 @@ impl TransferServer {
         });
     }
 
-    /// End the exposure `request`, on a helper: its registrations are undone first (each a
-    /// driver call), then its allocations and holds go, and the server is told that no RDMA
-    /// operation reaches its ranges any more. An exposure this process does not hold (its
-    /// registration failed) is reported at once.
-    fn deregister(&mut self, request: u64) {
+    /// The staging of the peer connection `peer` at the end of `mapped`, for `transport`: the
+    /// one it has, or a new one without storage yet, made on the GPU of device storage with
+    /// every GPU that can address it, which `hold` holds while the staging lives.
+    fn staging(
+        &mut self,
+        peer: u64,
+        mapped: &Mapping,
+        hold: Option<&Hold>,
+        transport: evoserve::kv::Transport,
+    ) -> Result<Arc<Staging>, String> {
+        let end = mapped.link_end();
+        if let Some(staging) = self.stagings.get(&(peer, end.clone(), transport)) {
+            return Ok(Arc::clone(staging));
+        }
+        let device = match hold {
+            Some(hold) => Some((mapped.device()?, mapped.readers().to_vec(), hold.clone())),
+            None => None,
+        };
+        let origin = staging::Origin {
+            end: end.clone(),
+            device,
+            on_drop: self.contexts.forget_hook(),
+        };
+        let staging = Arc::new(Staging::new(transport, origin));
+        self.stagings
+            .insert((peer, end, transport), Arc::clone(&staging));
+        Ok(staging)
+    }
+
+    /// End the exposure `request`, on a helper: its places are copied into its ranges first
+    /// when `land`, then they return to their staging and its allocations and holds go, and the
+    /// server is told, with the landing's failure. An exposure this process does not hold (its
+    /// placement failed) is reported at once.
+    fn deregister(&mut self, request: u64, land: bool) {
         let exposure = self.exposures.remove(&request);
         self.helpers.spawn(move || {
+            let failure = match &exposure {
+                Some(exposure) if land => exposure.land().err(),
+                Some(_) => None,
+                None if land => Some("the exposure holds no places to land".to_owned()),
+                None => None,
+            };
             drop(exposure);
-            Some(Done::Deregistered { request })
+            Some(Done::Deregistered { request, failure })
         });
     }
 
@@ -918,7 +1023,21 @@ impl TransferServer {
                     )
                 }
             }),
-            Done::Deregistered { request } => Some((Request::Deregistered { request }, None)),
+            Done::Deregistered { request, failure } => {
+                Some((Request::Deregistered { request, failure }, None))
+            }
+            Done::Landed {
+                task,
+                bytes,
+                status,
+            } => Some((
+                Request::Copied {
+                    task,
+                    bytes,
+                    status: Some(status),
+                },
+                None,
+            )),
             Done::Registered {
                 request,
                 registered,

@@ -1269,7 +1269,7 @@ pub(super) fn pieces(
     match build_pieces(network, task, moves, &sources, cancelled) {
         Ok(pieces) => Ok(Sources { pieces, leases }),
         Err(failed) => {
-            network.unexpose(leases);
+            let _ = network.unexpose(leases, false);
             Err(failed)
         }
     }

@@ -243,6 +243,7 @@ pub fn run(channel: service::Connection, settings: &Settings) -> Result<(), Erro
                 | Event::Pace { .. }
                 | Event::Register { .. }
                 | Event::Deregister { .. }
+                | Event::PeerEnded { .. }
                 | Event::Peers { .. }
                 | Event::Allocate { .. }
                 | Event::Session { .. } => {}
