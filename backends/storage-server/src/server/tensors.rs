@@ -451,14 +451,14 @@ impl Server {
                         descriptor,
                     )),
                     Err(refusal) => {
-                        self.report(allocate.failed());
+                        self.allocation_failed(allocate);
                         Err(refusal)
                     }
                 }
             }
             Location::Device { gpu } => {
                 let Some(transfer_server) = self.transfers.client else {
-                    self.report(allocate.failed());
+                    self.allocation_failed(allocate);
                     return Err(super::transfers::unavailable());
                 };
                 self.events.push((
@@ -569,7 +569,7 @@ impl Server {
                         descriptor,
                     ),
                     (failure, _) => {
-                        self.report(allocate.failed());
+                        self.allocation_failed(allocate);
                         let reason =
                             failure.unwrap_or("the device storage came without its descriptor");
                         Handling::Response(
