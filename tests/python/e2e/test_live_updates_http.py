@@ -20,8 +20,9 @@ directory it serves under (the ``runtime`` fixture).
   hands the deployment and its responses in flight to the daemon's next
   image in the same process, and a storage setting the daemon takes at its
   exec keeps it serving.
-- A target that finds no storage, a lost main process and a fault on trial
-  leave the requests in flight whole.
+- A target beside a full GPU, which takes its room from the serving
+  epoch's KV cache, a lost main process and a fault on trial leave the
+  requests in flight whole.
 
 Every change is a package ``evoserve serve`` run again applies
 (:mod:`evoserve_testing.admin`): the options a case changes over the
@@ -947,58 +948,43 @@ def test_a_storage_setting_of_the_daemons_exec_keeps_the_deployment_serving(
 
 
 #: The bytes the ballast of a full GPU leaves free: room for a target's CUDA
-#: context, so its start reaches its storage, and not for its graph pool.
+#: context, so its start reaches its storage, and not for its division of its
+#: share of the GPU (its pools, request slots and first cache segment).
 TARGET_ROOM = 2 * GIB
 
 
-def test_a_target_that_finds_no_storage_leaves_the_serving_epoch_serving(
+def test_a_target_beside_a_full_gpu_takes_its_room_from_the_serving_cache(
     deployments: Deployments, lease: Lease
 ):
-    """A target beside a full GPU ends the update and changes nothing that serves.
+    """A target beside a full GPU starts in room the serving epoch gives it.
 
-    A target prepares beside the serving epoch, which keeps its regions until
-    it drains: the target starts with what the GPU has free. With another
-    process holding all of it but ``TARGET_ROOM``, room for the target's CUDA
-    context and no more, the target's division of its share of the GPU finds
-    no room beside its weights, graph and scratch pools and cache, so its
-    start fails, the update is abandoned before any
-    switch (the ``PUT`` responds ``409`` with the reason, the update's last
-    ``update`` log states it abandoned and the revision stays the current
-    one, ``docs/admin.md``), and the stream goes on with the serving epoch's
-    regions as they were.
-    """  # noqa: E501
+    The serving epoch's KV cache takes what its share of the GPU leaves, and
+    another process holds all of the GPU's free storage but ``TARGET_ROOM``,
+    room for the target's CUDA context and no more. Where the target's start
+    lacks quota, its division and its warm process, it asks the daemon for
+    room, and the serving engine gives back the tail of its KV cache until
+    the GPU's quota holds what was asked (``docs/admin.md``, the epoch
+    update's room): the target starts, the stream migrates to it, the update
+    commits, and the count is whole.
+
+    A serving epoch that cannot give the room back abandons the update with
+    the reason, changing nothing of its cache. The daemon's unit tests of the
+    update cover that refusal (``backends/daemon/src/updates/tests``): on a
+    GPU it needs a quota sized to the model's weights, since a serving cache
+    that takes the share's rest gives any target's room.
+    """
     name = "qwen3-live-pressure"
     prompt = "Describe the sea in one sentence."
     with _serve(deployments, name, options=SIZED_OPTIONS) as server:
         before = _ask(server.base_url, name, prompt, 32)
         serving = admin.replica(server).epoch
-        current = admin.current(server).revision
-        cache = _bytes_of(server, "cache_segment", serving)
-        stream = _streaming(server, name)
+        stream = _start_count(server, name)
         with updates.ballast(lease, leave=TARGET_ROOM) as held:
             print(f"ballast holds {held / GIB:.1f} GiB")
-            # The change responds once the update ended: abandoned, with 409
-            # and its reason.
-            response = admin.change(server, CHANGE)
-            assert response.code != 0, response.output
-            update = admin.logs(server, "update")[-1].fields
-            print("epoch switch under pressure:", json.dumps(update))
-            # The target's start failed before it joined: a failed
-            # preparation, whose reason names the rank's share of its GPU and
-            # the bytes it lacks.
-            assert update["phase"] == "abandoned", update
-            assert update["failure"]["kind"] == "prepare_failed", update
-            reason = update["failure"]["reason"]
-            assert "share of its GPU" in reason and "short" in reason, update
-        _assert_counts_from_one(stream, 200)
-        # The serving epoch's quota reserves at least the KV cache it held,
-        # and its revision is still the current one.
-        ended = admin.now(server)
-        assert admin.replica(server).epoch == serving
-        assert admin.current(server).revision == current
-        assert _bytes_of(server, "cache_segment", serving, ended) >= cache, (
-            "the abandoned update shrank the serving epoch's KV regions"
-        )
+            update = _change_epoch(server, CHANGE)
+            print("epoch switch beside a full GPU:", json.dumps(update))
+        assert admin.replica(server).epoch == update["epoch"] != serving
+        _assert_whole(stream)
         assert _ask(server.base_url, name, prompt, 32) == before
 
 
