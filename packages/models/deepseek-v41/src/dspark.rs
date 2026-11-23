@@ -374,6 +374,53 @@ impl DraftBlock {
     }
 }
 
+/// The target layers whose attention inputs the drafter reads.
+pub const TARGET_LAYERS: usize = 3;
+
+/// The checkpoint's `dspark_target_layer_ids`, validated against the target and bound to the
+/// drafter's capture slots.
+///
+/// `main_proj` reads the captures concatenated in the order the target's forward reaches their
+/// layers: the reference `Transformer.forward` appends a layer's stream mean as it passes the
+/// layer. Slot `k` therefore holds the `k`-th lowest target layer, whatever order the checkpoint
+/// lists the layers in. Each layer is captured once, so the layers are distinct, and each is a
+/// layer of the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetLayers([usize; TARGET_LAYERS]);
+
+impl TargetLayers {
+    /// Binds `ids` (`dspark_target_layer_ids`) to capture slots for a target of `layers` layers.
+    ///
+    /// Errors when `ids` does not name exactly [`TARGET_LAYERS`] layers, names a layer twice, or
+    /// names a layer at or past `layers`.
+    pub fn new(ids: &[usize], layers: usize) -> Result<Self> {
+        let Ok(mut slots) = <[usize; TARGET_LAYERS]>::try_from(ids) else {
+            return Err(Error::new(format!(
+                "DSpark expects {TARGET_LAYERS} target layers, got {ids:?}"
+            )));
+        };
+
+        // Ascending: the order the target's forward captures them in.
+        slots.sort_unstable();
+        if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(Error::new(format!(
+                "DSpark target layers {ids:?} name a layer twice"
+            )));
+        }
+        if slots[TARGET_LAYERS - 1] >= layers {
+            return Err(Error::new(format!(
+                "DSpark target layers {ids:?} name a layer past the target's {layers}"
+            )));
+        }
+        Ok(Self(slots))
+    }
+
+    /// The capture slot of target layer `layer`, `None` for a layer the drafter does not read.
+    pub fn slot(&self, layer: usize) -> Option<usize> {
+        self.0.iter().position(|target| *target == layer)
+    }
+}
+
 /// Complete 3-layer DSpark speculative drafter loaded from `mtp.{0,1,2}`.
 pub struct Dspark {
     main_proj: BlockScaled,
@@ -384,7 +431,8 @@ pub struct Dspark {
     /// `Embedding` remains the sole model embedding table observed by `ShapeHost`.
     markov_embed: Tensor,
     markov_head: Head,
-    pub target_layers: Vec<usize>,
+    /// The target layers whose attention inputs `combine_hidden` reads, by capture slot.
+    pub target_layers: TargetLayers,
     noise_token_id: usize,
     hidden_size: usize,
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
@@ -412,12 +460,8 @@ impl Dspark {
                 "DSpark drafter expects 3 MTP layers, got {n_layers}"
             )));
         }
-        if config.dspark_target_layer_ids.len() != 3 {
-            return Err(Error::new(format!(
-                "DSpark expects 3 target layers, got {:?}",
-                config.dspark_target_layer_ids
-            )));
-        }
+        let target_layers =
+            TargetLayers::new(&config.dspark_target_layer_ids, config.num_hidden_layers)?;
 
         let mtp = weights.at("mtp");
         let mtp0 = mtp.at(0);
@@ -466,7 +510,7 @@ impl Dspark {
             norm: RmsNorm::new(mtp2.at("norm"), hidden, eps)?,
             markov_embed,
             markov_head: Head::new(markov_proj, config.vocab_size, ranks, split.index as usize),
-            target_layers: config.dspark_target_layer_ids.clone(),
+            target_layers,
             noise_token_id: config.dspark_noise_token_id.unwrap_or(128799) as usize,
             hidden_size: hidden,
             rates,
@@ -485,9 +529,18 @@ impl Dspark {
         &self.rates
     }
 
-    /// Combines the three captured target layer hyper-connection stream tensors into `main_x`
-    /// `[tokens, hidden_size]` BF16 (`main_norm(main_proj(cat([h0.mean, h1.mean, h2.mean])))`).
-    pub fn combine_hidden(&self, h0: &Tensor, h1: &Tensor, h2: &Tensor) -> Result<Tensor> {
+    /// Combines the hyper-connection streams captured at the target layers into `main_x`
+    /// `[tokens, hidden_size]` BF16 (`main_norm(main_proj(cat([h0.mean, h1.mean, h2.mean])))`),
+    /// `captured[k]` the input of the layer in capture slot `k` ([`TargetLayers::slot`]).
+    ///
+    /// Errors when a slot holds no capture.
+    pub fn combine_hidden(&self, captured: &[Option<Tensor>; TARGET_LAYERS]) -> Result<Tensor> {
+        let [Some(h0), Some(h1), Some(h2)] = captured else {
+            return Err(Error::new(format!(
+                "DSpark captured {} of its target layers' inputs",
+                captured.iter().flatten().count()
+            )));
+        };
         let tokens = h0.len();
         let mut joined = Tensor::temporary(&[tokens, 3 * self.hidden_size], DType::Bf16);
         call::<StreamMeanCat>(StreamMeanCatArgs {
@@ -753,5 +806,43 @@ impl Dspark {
             tokens: prop_tokens,
             parents: prop_parents,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checkpoint's own target layers: the last three of its 40.
+    const LAYERS: usize = 40;
+
+    #[test]
+    fn target_layers_take_capture_slots_in_the_order_the_forward_reaches_them() {
+        // The checkpoint's order does not change the slots: the forward reaches 37 first.
+        for ids in [[37, 38, 39], [39, 37, 38]] {
+            let targets = TargetLayers::new(&ids, LAYERS).unwrap();
+
+            assert_eq!(
+                [37, 38, 39].map(|layer| targets.slot(layer)),
+                [Some(0), Some(1), Some(2)]
+            );
+            assert_eq!(targets.slot(36), None);
+        }
+    }
+
+    #[test]
+    fn target_layers_are_three_distinct_layers_of_the_target() {
+        for ids in [
+            &[37, 38][..],
+            &[36, 37, 38, 39][..],
+            &[37, 37, 39][..],
+            &[38, 39, 40][..],
+        ] {
+            assert!(
+                TargetLayers::new(ids, LAYERS).is_err(),
+                "{ids:?} was accepted"
+            );
+        }
+        assert!(TargetLayers::new(&[0, 1, 39], LAYERS).is_ok());
     }
 }
