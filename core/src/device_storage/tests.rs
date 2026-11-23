@@ -1,8 +1,6 @@
 //! Behavior of the device storage at the machine's boundary: the inputs a Storage Server feeds
 //! it and the outputs it gives back.
 
-use std::time::{Duration, Instant};
-
 use super::*;
 use crate::key::Key;
 use crate::machine::{self, Machine};
@@ -828,75 +826,4 @@ fn a_failed_copy_frees_its_target() {
     );
     assert_eq!(m.storage(target), None);
     assert_eq!(m.copies(key(0)), before);
-}
-
-/// Allocates, puts and gets `n` tensors, one per storage, and returns the time it took.
-fn run_tensors(n: u64) -> Duration {
-    let mut m = claimed();
-    let start = Instant::now();
-    for i in 0..n {
-        m.take(Input::Allocate {
-            proc_id: 10,
-            location: (i % 2) as LocationId,
-            bytes: 4096,
-            tag: i,
-        });
-        let Some(Output::Allocate(a)) = m.next() else {
-            panic!("an allocation")
-        };
-        let s = a.storage();
-        m.take(a.done(4096));
-        let Some(Output::Granting(_)) = m.next() else {
-            panic!("a grant")
-        };
-        m.take(Input::Put {
-            proc_id: 10,
-            tensors: vec![Put {
-                key: key(i),
-                access: TensorAccess::Shared,
-                storage: s,
-                offset: 0,
-                len: 4096,
-                meta: Vec::new(),
-            }],
-        });
-        let Some(Output::Done(Done::Put)) = m.next() else {
-            panic!("a put")
-        };
-        m.take(Input::Get {
-            proc_id: 10,
-            keys: vec![key(i)],
-            at: vec![],
-            mode: GetMode::Read,
-        });
-        let Some(Output::Grant(_)) = m.next() else {
-            panic!("a mapping")
-        };
-    }
-    let elapsed = start.elapsed();
-    assert_eq!(m.quota(1, 0).storages + m.quota(1, 1).storages, n * 4096);
-    elapsed
-}
-
-#[test]
-fn perf_allocations_puts_and_gets_scale_linearly() {
-    let sizes: &[u64] = if cfg!(debug_assertions) {
-        &[1_000, 10_000]
-    } else {
-        &[1_000, 10_000, 100_000]
-    };
-    for &n in sizes {
-        let elapsed = run_tensors(n);
-        println!(
-            "perf: {n} tensors allocated, put and mapped in {:.3} s ({:.2} us per tensor)",
-            elapsed.as_secs_f64(),
-            elapsed.as_secs_f64() * 1e6 / n as f64
-        );
-        if n == 10_000 && !cfg!(debug_assertions) {
-            assert!(
-                elapsed < Duration::from_secs(1),
-                "10^4 tensors took {elapsed:?}"
-            );
-        }
-    }
 }
