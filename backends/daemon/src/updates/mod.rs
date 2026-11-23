@@ -953,6 +953,28 @@ impl Updater {
         *self.phase.borrow()
     }
 
+    /// Resolves once no committed update is in flight: a committed update awaits the ends of the
+    /// effects that release what it kept (the previous epoch's stops, its storage's claims), each
+    /// bounded by its own deadline, and a change waits for it to end before it begins (`Updater.tla`
+    /// `EndAllowed`).
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::InProgress`] at once while an update that has not committed is in flight.
+    pub(crate) async fn committed_ended(&self) -> Result<(), UpdateError> {
+        let mut phase = self.phase.subscribe();
+        loop {
+            match *phase.borrow_and_update() {
+                None => return Ok(()),
+                Some((_, Phase::Committed)) => {}
+                Some(_) => return Err(UpdateError::InProgress),
+            }
+            if phase.changed().await.is_err() {
+                return Err(UpdateError::InProgress);
+            }
+        }
+    }
+
     /// The phase of update `number`: where it is while it is in flight, and how it ended
     /// afterwards; `None` for an update the updater never ran or no longer remembers.
     pub(crate) fn phase_of(&self, number: u64) -> Option<Phase> {

@@ -76,11 +76,14 @@ Converge ==
           /\ serves' = n
     /\ UNCHANGED leader
 
-\* A change whose update did not commit, or that was refused, ends; `current` stays.
+\* A change whose update did not commit, or that was refused, ends; `current` stays. A change is
+\* refused only while an update that has not committed is in flight (`EndAllowed`).
 End ==
     /\ leader /\ Converging # {}
     /\ LET n == CHOOSE x \in Converging : TRUE
-       IN d' = Step(d, [k |-> "ended", rev |-> n, outcome |-> "rolled_back"])
+           input == [k |-> "ended", rev |-> n, outcome |-> "rolled_back"]
+       IN /\ Allowed(d, input)
+          /\ d' = Step(d, input)
     /\ UNCHANGED <<serves, leader>>
 
 \* The directory prunes a revision that is neither `current` nor converging.

@@ -1632,6 +1632,11 @@ pub open spec fn spec_rev_end(pre: SpecState, post: SpecState) -> bool {
         &&& (outcome == RevResult::RolledBack || outcome == RevResult::Abandoned)
         &&& pre.revs.contains_key(n)
         &&& pre.revs[n] == RevResult::Converging
+        // A change waits while another committed update is in flight (`EndAllowed`).
+        &&& match pre.daemon.active {
+            Some(u) => !(u.number as nat != n && u.stage == Stage::Committed),
+            None => true,
+        }
         &&& post.revs == pre.revs.insert(n, outcome)
         &&& post.cur == pre.cur
         &&& post.serves == pre.serves

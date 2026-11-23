@@ -1237,11 +1237,21 @@ ConvergeAllowed(d, n) ==
     /\ ~InFlight(d, n) \/ d.u.phase = "committed" \/ "ConvergeInFlight" \in Hazards
     /\ ~UpdateFailed(d, n) \/ "UncheckedConverge" \in Hazards
 
+\* A change ends without converging when its update did not commit, or when the leader refuses
+\* it: only while another update that has not committed is in flight. While another update that
+\* committed is in flight, awaiting the ends of the effects that release what it kept, the change
+\* waits for it to end and then begins.
+\* Hazard `RefuseCommitted`: a change is refused while a committed update is in flight.
+EndAllowed(d, n) ==
+    /\ n \in DOMAIN d.revs
+    /\ d.revs[n].result = "converging"
+    /\ ~(d.active /\ d.u.n # n /\ d.u.phase = "committed") \/ "RefuseCommitted" \in Hazards
+
 Allowed(d, input) ==
     CASE input.k = "begin" -> /\ input.rev \notin DOMAIN d.revs
                               /\ \A m \in DOMAIN d.revs : m < input.rev
       [] input.k = "converged" -> ConvergeAllowed(d, input.rev)
-      [] input.k = "ended" -> input.rev \in DOMAIN d.revs /\ d.revs[input.rev].result = "converging"
+      [] input.k = "ended" -> EndAllowed(d, input.rev)
       [] input.k = "start" -> /\ input.rev = d.cur \/ "StartNewest" \in Hazards
                               /\ input.rev \in DOMAIN d.revs
       [] OTHER -> TRUE

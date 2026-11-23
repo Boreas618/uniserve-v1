@@ -426,6 +426,9 @@ impl Leader {
         number: u64,
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
+        // A change waits for a committed update still in flight to end, and is refused while one
+        // that has not committed is.
+        self.updates.committed_ended().await?;
         let _replacing = self
             .replicas
             .try_lock_replacing()
