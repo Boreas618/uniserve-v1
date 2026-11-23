@@ -1,0 +1,517 @@
+# The serving-cost comparison's points for `evoserve-eval` (protocol: tools/cases/cost/protocol.md).
+# Every point serves Qwen3.6-35B-A3B in BF16 on one GB200 and drives a closed loop of
+# `max_concurrency` streams over the first `num_prompts` rows of the fixed-length rows
+# (1024 prompt tokens rendered, 1024 generated, greedy, `ignore_eos`), after eight warm-up
+# requests of the first row. The systems differ only in their server; a system's points differ
+# only in the loop's concurrency and request count. `run.sh` runs a system's sweep
+# (`<system>-sweep`) on one server start with `--reuse-deployment`.
+root = "../../.."
+
+# EvoServe at the build of this tree (`cargo build --release -p evoserve-cli -p eval`), serving
+# packages/evoserve: the base's built-in packages and the comparison's shared options.
+[servers.evoserve]
+host = "127.0.0.1"
+port = 18831
+ready_fd = true
+command = ["target/release/evoserve", "serve", "tools/cases/cost/packages/evoserve"]
+
+[servers.evoserve.environment]
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
+HF_HUB_CACHE = "${HF_HUB_CACHE:-/workspace/dev/uniserve-v1/target/agents/u8/hf-cache-ac981e}"
+HF_HUB_OFFLINE = "1"
+MAX_JOBS = "8"
+CARGO_BUILD_JOBS = "16"
+PATH = "${PATH}"
+XDG_STATE_HOME = "${EVOSERVE_COST_WORK}/evoserve/state"
+XDG_CACHE_HOME = "${EVOSERVE_COST_WORK}/cache"
+TMPDIR = "${EVOSERVE_COST_WORK}/evoserve/tmp"
+
+# vLLM 0.34.0 (envs/vllm-0.34.0) through vllm-serve.sh, which adds the served name, the context
+# length (MAX_MODEL_LEN), --gpu-memory-utilization 0.85, --max-logprobs 20, vision inputs off
+# and Qwen3.6's reasoning and tool-call parsers.
+[servers.vllm]
+host = "127.0.0.1"
+port = 18832
+ready_path = "/health"
+command = [
+    "tools/cases/scripts/vllm-serve.sh", "18832",
+    "--max-num-seqs", "256",
+    "--max-num-batched-tokens", "8192",
+    "--disable-prefix-caching",
+    "--mamba-ssm-cache-dtype", "float32",
+]
+
+[servers.vllm.environment]
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
+EVOSERVE_CASES_ENV = "tools/cases/cost/env.sh"
+EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK:-/workspace/dev/uniserve-v1/target/agents/cases}"
+MAX_MODEL_LEN = "8192"
+
+# SGLang at refs/sglang 505120f0c3 (envs/sglang-ref) through sglang-serve.sh, which adds the
+# served name, the context length (MAX_MODEL_LEN), --mem-fraction-static 0.85 and Qwen3.6's
+# reasoning and tool-call parsers.
+[servers.sglang]
+host = "127.0.0.1"
+port = 18833
+ready_path = "/health"
+command = [
+    "tools/cases/scripts/sglang-serve.sh", "18833",
+    "--max-running-requests", "256",
+    "--chunked-prefill-size", "8192",
+    "--disable-radix-cache",
+    "--cuda-graph-max-bs-decode", "256",
+    "--mamba-ssm-dtype", "float32",
+]
+
+[servers.sglang.environment]
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
+EVOSERVE_CASES_ENV = "tools/cases/cost/env.sh"
+EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK:-/workspace/dev/uniserve-v1/target/agents/cases}"
+MAX_MODEL_LEN = "8192"
+
+# EvoServe.
+[benchmarks.evoserve-slice]
+server = "evoserve"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.evoserve-slice.load]
+num_prompts = 64
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.evoserve-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.evoserve-slice.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.evoserve-slice.provenance]
+system = "EvoServe"
+concurrency = "64"
+
+[benchmarks.evoserve-c1]
+server = "evoserve"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.evoserve-c1.load]
+num_prompts = 16
+request_rate = inf
+max_concurrency = 1
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.evoserve-c1.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.evoserve-c1.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.evoserve-c1.provenance]
+system = "EvoServe"
+concurrency = "1"
+
+[benchmarks.evoserve-c16]
+server = "evoserve"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.evoserve-c16.load]
+num_prompts = 64
+request_rate = inf
+max_concurrency = 16
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.evoserve-c16.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.evoserve-c16.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.evoserve-c16.provenance]
+system = "EvoServe"
+concurrency = "16"
+
+[benchmarks.evoserve-c64]
+server = "evoserve"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.evoserve-c64.load]
+num_prompts = 256
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.evoserve-c64.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.evoserve-c64.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.evoserve-c64.provenance]
+system = "EvoServe"
+concurrency = "64"
+
+[benchmarks.evoserve-c256]
+server = "evoserve"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.evoserve-c256.load]
+num_prompts = 1024
+request_rate = inf
+max_concurrency = 256
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.evoserve-c256.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.evoserve-c256.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.evoserve-c256.provenance]
+system = "EvoServe"
+concurrency = "256"
+
+# vLLM 0.34.0.
+[benchmarks.vllm-slice]
+server = "vllm"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.vllm-slice.load]
+num_prompts = 64
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.vllm-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.vllm-slice.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.vllm-slice.provenance]
+system = "vLLM 0.34.0"
+concurrency = "64"
+
+[benchmarks.vllm-c1]
+server = "vllm"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.vllm-c1.load]
+num_prompts = 16
+request_rate = inf
+max_concurrency = 1
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.vllm-c1.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.vllm-c1.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.vllm-c1.provenance]
+system = "vLLM 0.34.0"
+concurrency = "1"
+
+[benchmarks.vllm-c16]
+server = "vllm"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.vllm-c16.load]
+num_prompts = 64
+request_rate = inf
+max_concurrency = 16
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.vllm-c16.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.vllm-c16.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.vllm-c16.provenance]
+system = "vLLM 0.34.0"
+concurrency = "16"
+
+[benchmarks.vllm-c64]
+server = "vllm"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.vllm-c64.load]
+num_prompts = 256
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.vllm-c64.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.vllm-c64.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.vllm-c64.provenance]
+system = "vLLM 0.34.0"
+concurrency = "64"
+
+[benchmarks.vllm-c256]
+server = "vllm"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.vllm-c256.load]
+num_prompts = 1024
+request_rate = inf
+max_concurrency = 256
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.vllm-c256.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.vllm-c256.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.vllm-c256.provenance]
+system = "vLLM 0.34.0"
+concurrency = "256"
+
+# SGLang 505120f0c3.
+[benchmarks.sglang-slice]
+server = "sglang"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.sglang-slice.load]
+num_prompts = 64
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.sglang-slice.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.sglang-slice.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.sglang-slice.provenance]
+system = "SGLang 505120f0c3"
+concurrency = "64"
+
+[benchmarks.sglang-c1]
+server = "sglang"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.sglang-c1.load]
+num_prompts = 16
+request_rate = inf
+max_concurrency = 1
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.sglang-c1.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.sglang-c1.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.sglang-c1.provenance]
+system = "SGLang 505120f0c3"
+concurrency = "1"
+
+[benchmarks.sglang-c16]
+server = "sglang"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.sglang-c16.load]
+num_prompts = 64
+request_rate = inf
+max_concurrency = 16
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.sglang-c16.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.sglang-c16.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.sglang-c16.provenance]
+system = "SGLang 505120f0c3"
+concurrency = "16"
+
+[benchmarks.sglang-c64]
+server = "sglang"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.sglang-c64.load]
+num_prompts = 256
+request_rate = inf
+max_concurrency = 64
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.sglang-c64.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.sglang-c64.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.sglang-c64.provenance]
+system = "SGLang 505120f0c3"
+concurrency = "64"
+
+[benchmarks.sglang-c256]
+server = "sglang"
+task = "text"
+model = "Qwen3.6-35B-A3B"
+dataset = "jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+
+[benchmarks.sglang-c256.load]
+num_prompts = 1024
+request_rate = inf
+max_concurrency = 256
+warmup_requests = 8
+seed = 42
+request_timeout_s = 1800.0
+
+[benchmarks.sglang-c256.sampling]
+temperature = 0.0
+top_p = 1.0
+ignore_eos = true
+stream = true
+
+[benchmarks.sglang-c256.metrics]
+output_throughput = "higher"
+"tpot_ms.p50" = "lower"
+
+[benchmarks.sglang-c256.provenance]
+system = "SGLang 505120f0c3"
+concurrency = "256"
+
+# Each system's sweep: its points in order of concurrency, on one server start.
+[suites]
+evoserve-sweep = { points = ["evoserve-c1", "evoserve-c16", "evoserve-c64", "evoserve-c256"] }
+vllm-sweep = { points = ["vllm-c1", "vllm-c16", "vllm-c64", "vllm-c256"] }
+sglang-sweep = { points = ["sglang-c1", "sglang-c16", "sglang-c64", "sglang-c256"] }
