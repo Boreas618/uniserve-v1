@@ -198,6 +198,9 @@ impl<'a> Task<'a> {
         if let Some(tools) = example.tools.as_ref().filter(|tools| !tools.is_empty()) {
             payload.insert("tools".into(), Value::Array(tools.clone()));
         }
+        if let Some(salt) = &example.cache_salt {
+            payload.insert("cache_salt".into(), salt.clone().into());
+        }
         payload.insert("stream".into(), stream.into());
         payload.insert("stream_options".into(), json!({"include_usage": true}));
         payload

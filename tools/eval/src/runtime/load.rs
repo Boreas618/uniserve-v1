@@ -299,7 +299,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// ended (`failure_delay_s` after it, when it failed); at a finite rate, arrivals are Poisson within the concurrency limit.
 /// `cancelled` makes the record of a request a cancel change disconnected, from
 /// its row and its submission time. `before_measure` runs between the warm-up
-/// and t = 0.
+/// and t = 0. With `quiet_s`, the deployment is left without a request for
+/// that long after the warm-up, before `before_measure`, and again once the
+/// last stream ended; the timeline records each interval's wall-clock bounds
+/// as `quiet` (`[{"start", "end"}]`, seconds since the UNIX epoch).
 ///
 /// # Errors
 ///
@@ -328,6 +331,7 @@ pub async fn timeline(
         &*context.inspect,
     )
     .await?;
+    quiet(&record, load.quiet_s).await;
     before_measure.await?;
 
     // Before t = 0, so that the search is no part of the measured load.
@@ -531,6 +535,7 @@ pub async fn timeline(
         let _ = task.await;
     }
     result?;
+    quiet(&record, load.quiet_s).await;
     let last_end = *lock(&state.last_end);
     lock(&record).insert(
         "issue_end_s".into(),
@@ -538,6 +543,25 @@ pub async fn timeline(
     );
     let measured: Vec<Record> = std::mem::take(&mut *lock(&outputs)).into_values().collect();
     window(warmup, measured, offset)
+}
+
+/// Leaves the deployment without a request for `seconds` and appends the
+/// interval's wall-clock bounds to the timeline's `quiet` intervals; nothing
+/// for no time.
+async fn quiet(record: &Timeline, seconds: f64) {
+    if seconds <= 0.0 {
+        return;
+    }
+    let start = wall();
+    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+    let interval = json!({"start": start, "end": wall()});
+    let mut timeline = lock(record);
+    match timeline.get_mut("quiet").and_then(Value::as_array_mut) {
+        Some(intervals) => intervals.push(interval),
+        None => {
+            timeline.insert("quiet".into(), Value::Array(vec![interval]));
+        }
+    }
 }
 
 /// The arrivals of a timeline load at a finite rate over time: one mix of

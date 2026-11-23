@@ -146,6 +146,7 @@ const JSONL_OPTIONAL: &[&str] = &[
     "num_frames",
     "input_references",
     "metadata",
+    "cache_salt",
 ];
 
 /// Rows in file order up to `count`; later lines are neither parsed nor

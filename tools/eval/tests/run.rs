@@ -26,7 +26,8 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 /// The stand-in's response to one streamed chat completion: one token of content
-/// per event, as many as the request's `max_completion_tokens`, then the usage the request
+/// per event, as many as the request's `max_completion_tokens`, the first one
+/// naming the request's `cache_salt` when it states one, then the usage the request
 /// asked for with `stream_options.include_usage`, then `[DONE]`. A request that
 /// offers `tools` is responded to with a call of its first function alone, its
 /// arguments in two deltas, ending at `tool_calls`.
@@ -61,12 +62,17 @@ async fn chat(axum::Json(request): axum::Json<Value>) -> Response {
             .unwrap_or_default();
     }
     let tokens = request["max_completion_tokens"].as_u64().unwrap_or(1);
+    let salt = request["cache_salt"].as_str().map(str::to_owned);
     let mut events = String::new();
     for index in 0..tokens {
+        let content = match (&salt, index) {
+            (Some(salt), 0) => format!("salt:{salt} "),
+            _ => format!("t{index} "),
+        };
         let chunk = json!({
             "id": "chat-1",
             "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": format!("t{index} ")}, "finish_reason": null}],
+            "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}],
         });
         events.push_str(&format!("data: {chunk}\n\n"));
     }
@@ -653,6 +659,103 @@ request_rate = 20.0
             );
             assert_eq!(record["token_ids"], json!([0, 1]), "{record}");
         }
+    }
+}
+
+/// A timeline load with `quiet_s` leaves the deployment without a request for
+/// that long after its warm-up and again after its last stream ended, recording
+/// both intervals, and a row's `cache_salt` reaches its request.
+#[test]
+fn a_quiet_load_records_its_rests_and_sends_each_rows_salt() {
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let rows = directory.path().join("rows.jsonl");
+    let lines = [
+        json!({"id": "a-0", "prompt": "a tenant's prompt", "cache_salt": "tenant-a"}),
+        json!({"id": "b-0", "prompt": "another tenant's prompt"}),
+    ];
+    let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+    std::fs::write(&rows, text.join("\n") + "\n").expect("the rows are written");
+    let address = serve();
+    let config = directory.path().join("profile.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"[servers.standin]
+host = "127.0.0.1"
+port = {port}
+ready_path = "/health"
+command = ["sleep", "600"]
+
+[benchmarks.quiet]
+server = "standin"
+task = "text"
+model = "standin"
+dataset = "jsonl"
+dataset_path = "{rows}"
+sampling = {{ temperature = 0.0, max_tokens = 2, ignore_eos = false, stream = true }}
+metrics = {{ output_throughput = "higher" }}
+load = {{ num_prompts = 2, request_rate = inf, max_concurrency = 2, warmup_requests = 1, seed = 42, duration_s = 0.5, quiet_s = 0.4 }}
+"#,
+            port = address.port(),
+            rows = rows.display(),
+        ),
+    )
+    .expect("the profile is written");
+    let output = directory.path().join("results");
+    let status = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+        .args(["run", "--config"])
+        .arg(&config)
+        .arg("quiet")
+        .arg("--output-root")
+        .arg(&output)
+        .env("TMPDIR", directory.path())
+        .status()
+        .expect("the evaluator runs");
+    let bundle = output.join("quiet");
+    let summary = std::fs::read_to_string(bundle.join("summary.json")).unwrap_or_default();
+    assert!(
+        status.success(),
+        "evoserve-eval run exited with {status}: {summary}"
+    );
+
+    let timeline: Value = serde_json::from_str(
+        &std::fs::read_to_string(bundle.join("timeline.json")).expect("a timeline"),
+    )
+    .expect("JSON");
+    let quiet: Vec<(f64, f64)> = timeline["quiet"]
+        .as_array()
+        .expect("the quiet intervals")
+        .iter()
+        .map(|interval| {
+            (
+                interval["start"].as_f64().expect("a start"),
+                interval["end"].as_f64().expect("an end"),
+            )
+        })
+        .collect();
+    assert_eq!(quiet.len(), 2, "{timeline}");
+    for (start, end) in &quiet {
+        assert!(end - start >= 0.4, "{start}..{end}");
+    }
+
+    let records: Vec<Value> = std::fs::read_to_string(bundle.join("requests.jsonl"))
+        .expect("the requests are recorded")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON record"))
+        .collect();
+    assert!(!records.is_empty());
+    let offset = timeline["clock_offset"]
+        .as_f64()
+        .expect("the clock's offset");
+    for record in &records {
+        // Every measured request ran between the two rests.
+        let sent = record["client_send_time"].as_f64().expect("a send time") + offset;
+        let ended = record["final_event_time"].as_f64().expect("an end") + offset;
+        assert!(quiet[0].1 <= sent && ended <= quiet[1].0, "{record}");
+        let salted = record["generated_text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("salt:tenant-a "));
+        assert_eq!(salted, record["example"]["id"] == "a-0", "{record}");
     }
 }
 
