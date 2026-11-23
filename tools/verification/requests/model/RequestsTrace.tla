@@ -77,6 +77,9 @@ Act(m) ==
       [] m.act = "RecordFinish" -> RecordFinish(m.q)
       [] m.act = "RecordFinishRefused" ->
             (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED RecordFinish(m.q)) /\ Same
+      [] m.act = "Preempt" -> Preempt(m.q)
+      [] m.act = "PreemptRefused" ->
+            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Preempt(m.q)) /\ Same
       [] m.act = "LoseEngine" -> LoseEngine
       [] m.act = "LoseEngineRefused" -> ~ENABLED LoseEngine /\ Same
       [] m.act = "RestartEngine" -> RestartEngine

@@ -1777,6 +1777,13 @@ pub open(crate) spec fn spec_discard(pre: Contexts, post: Contexts, r: usize) ->
     })
 }
 
+/// Whether `Preempt(r)` is enabled: `r` runs with no step in flight.
+pub open(crate) spec fn spec_preempt_enabled(pre: Contexts, r: usize) -> bool {
+    &&& (r as int) < pre.reqs@.len()
+    &&& pre.reqs@[r as int].state == RequestState::Running
+    &&& pre.reqs@[r as int].steps@.len() == 0
+}
+
 /// `Contexts.tla` `Preempt(r)`: an idle running request gives up its positions and waits.
 #[verifier::opaque]
 pub open(crate) spec fn spec_preempt(pre: Contexts, post: Contexts, r: usize) -> bool {

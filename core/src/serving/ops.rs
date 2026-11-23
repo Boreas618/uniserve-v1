@@ -27,6 +27,7 @@ use crate::contexts::{
     spec_add_request, spec_admit, spec_commit, spec_discard, spec_discard_enabled, spec_forget,
     spec_forget_enabled, spec_forward, spec_learned, spec_pick, spec_pick_enabled, spec_placed,
     spec_reclaim, spec_short, spec_stutter, spec_upper, spec_withdraw, spec_withdraw_enabled,
+    spec_preempt,
     spec_dev_n, spec_dev_rec, spec_ran_count, spec_placed_count, spec_trim, commit_rest,
 };
 #[cfg(verus_keep_ghost)]
@@ -119,8 +120,15 @@ proof fn lemma_same_marks(pre: Serving, post: Serving, l: Set<int>)
                 assert(post.spec_scheduled(e.id) == sched);
                 assert(e2.id == e.id && e2.ended == e.ended && e2.reserved == e.reserved && e2.rows == e.rows);
                 if e.ended is None {
-                    assert(spec_runs(r, c, e, sched, spec_lag(l, s)));
-                    assert(spec_runs(r, c, e2, sched, spec_lag(l, s)));
+                    assert(spec_live(r, c, e, sched, spec_lag(l, s)));
+                    if c.state == RequestState::Waiting {
+                        assert(spec_waits(r, c, e, sched));
+                        assert(spec_waits(r, c, e2, sched));
+                    } else {
+                        assert(spec_runs(r, c, e, sched, spec_lag(l, s)));
+                        assert(spec_runs(r, c, e2, sched, spec_lag(l, s)));
+                    }
+                    assert(spec_live(r, c, e2, sched, spec_lag(l, s)));
                 }
             },
         }
@@ -314,6 +322,12 @@ impl Serving {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
                     }
                 },
+                Some(CtxOutput::Preempted { released, .. }) => {
+                    // A preempted request has no row on the device: its cells are released now.
+                    if released.len() > 0 {
+                        self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
+                    }
+                },
                 Some(CtxOutput::Reclaimed { block, .. }) => {
                     drained.reclaimed = true;
                     self.emit(Output::Reclaim(Reclaim { block, granted: true }));
@@ -491,6 +505,10 @@ impl Serving {
                 return;
             },
         };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
         let (answers, ended, asked_at) = match &self.entries[slot] {
             Some(e) => {
                 let answers = match e.question {
@@ -505,7 +523,7 @@ impl Serving {
             },
             None => (false, true, (0, 0)),
         };
-        if !answers {
+        if !answers || (!ended && !runs) {
             self.refuse();
             proof {
                 lemma_same_links(pre, *self, Set::empty());
@@ -518,6 +536,9 @@ impl Serving {
         }
         if ended {
             return;
+        }
+        proof {
+            assert(self.contexts.reqs@[slot as int].state == RequestState::Running);
         }
 
         // The positions the model stated, within the step bound, the request's length and, for a
@@ -567,6 +588,8 @@ impl Serving {
             let e = self.entries@[slot as int].unwrap();
             let r = self.requests.records_spec()[request];
             let c = self.contexts.reqs@[slot as int];
+            assert(c.state == RequestState::Running);
+            assert(spec_live(r, c, e, before.spec_scheduled(request), 0));
             assert(spec_runs(r, c, e, before.spec_scheduled(request), 0));
             assert(self.spec_scheduled(request) is Some);
             assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
@@ -922,6 +945,267 @@ impl Serving {
     }
 }
 
+impl Serving {
+    // -----------------------------------------------------------------------
+    // Preemption and resumption
+    // -----------------------------------------------------------------------
+
+    /// The engine takes back every position of the running request `request`, which has no step
+    /// in flight, no reservation of the pending answer and no row on the device: `Contexts`
+    /// preempts it (its cells are released, [`Release`]) and it waits there with its record;
+    /// `Requests` unmounts its record, which reaches no position; the scheduler drops it, and an
+    /// open question about it is answered by nothing. Any other request is refused.
+    fn preempt(&mut self, request: RequestId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let slot = match self.slot_of(request) {
+            Some(slot) => slot,
+            None => {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            },
+        };
+        let idle = match &self.entries[slot] {
+            Some(e) => e.id == request && !e.reserved && e.rows == 0 && match e.ended {
+                Some(_) => false,
+                None => true,
+            },
+            None => false,
+        };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        if !idle || !runs || self.contexts.reqs[slot].steps.len() > 0 {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+        }
+        let mut e = match self.take_entry(slot) {
+            Some(e) => e,
+            None => return,
+        };
+        let ghost taken = *self;
+        proof {
+            lemma_same_frame(pre, taken, slot as int, request);
+        }
+
+        // `Contexts`: the request gives up its positions and waits with its record.
+        let group = e.group;
+        let ghost before = *self;
+        self.contexts.preempt(slot);
+        let ghost preempted = self.contexts;
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let _ = self.drain_contexts(request, slot, group, 0, &mut none);
+        proof {
+            lemma_preempted(before.contexts, preempted, slot);
+            lemma_ctx_frame(before, *self, slot as int, request);
+            lemma_frame_trans(pre, before, *self, slot as int, request);
+        }
+
+        // `Requests`: the record is unmounted and reaches no position.
+        let ghost before = *self;
+        self.requests.take(ReqInput::Preempt { request });
+        self.drain_requests(End::Failed);
+        proof {
+            lemma_req_frame(before, *self, slot as int, request);
+            lemma_frame_trans(pre, before, *self, slot as int, request);
+        }
+
+        // The scheduler: the request leaves it.
+        if self.scheduler.pending(request).is_some() {
+            let ghost before = *self;
+            self.scheduler.take(SchedInput::Dropped { request });
+            let ghost dropped = self.scheduler;
+            let _ = self.drain_scheduler();
+            proof {
+                crate::scheduler::lemma_sched_step(before.scheduler, dropped, SchedInput::Dropped { request });
+                assert forall|x: RequestId| x != request implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
+                lemma_sched_frame(before, *self, slot as int, request);
+                lemma_frame_trans(pre, before, *self, slot as int, request);
+            }
+        }
+
+        // The model is asked again once the request resumes.
+        e.question = None;
+        e.asked_at = (usize::MAX, usize::MAX);
+        let ghost before = *self;
+        self.put_entry(slot, Some(e));
+        proof {
+            lemma_same_frame(before, *self, slot as int, request);
+            lemma_frame_trans(pre, before, *self, slot as int, request);
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(c.rec@ == pre.contexts.reqs@[slot as int].rec@);
+            assert(spec_waits(r, c, self.entries@[slot as int].unwrap(), self.spec_scheduled(request)));
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(pre, *self, slot as int, request, Set::empty());
+        }
+    }
+
+    /// The preempted request `request` is admitted again: `Contexts` maps the deepest cached
+    /// prefix of its record ([`Map`]), `Requests` mounts its record, which reaches that prefix,
+    /// and the model is asked for its next step. Its steps stage its record from the host through
+    /// its last token (the record's length is its [`RequestView::prompt`] from now on). Any other
+    /// request is refused.
+    fn resume(&mut self, request: RequestId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let slot = match self.slot_of(request) {
+            Some(slot) => slot,
+            None => {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            },
+        };
+        let live = match &self.entries[slot] {
+            Some(e) => e.id == request && match e.ended {
+                Some(_) => false,
+                None => true,
+            },
+            None => false,
+        };
+        let waits = match self.contexts.reqs[slot].state {
+            RequestState::Waiting => true,
+            _ => false,
+        };
+        if !live || !waits {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+        }
+        let mut e = match self.take_entry(slot) {
+            Some(e) => e,
+            None => return,
+        };
+        let ghost taken = *self;
+        proof {
+            lemma_same_frame(pre, taken, slot as int, request);
+        }
+
+        // `Contexts` admits it again, mapping the deepest prefix every context reaches.
+        let group = e.group;
+        let ghost waiting = self.contexts;
+        self.contexts.admit(slot);
+        let ghost admitted = self.contexts;
+        proof {
+            if !spec_stutter(waiting, admitted) {
+                lemma_admitted(waiting, admitted, slot);
+            }
+        }
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let _ = self.drain_contexts(request, slot, group, 0, &mut none);
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        if !runs {
+            // `Contexts` changed nothing: the request still waits.
+            proof {
+                assert(spec_stutter(waiting, admitted)) by {
+                    if !spec_stutter(waiting, admitted) {
+                        lemma_admitted(waiting, admitted, slot);
+                    }
+                };
+            }
+            let ghost before = *self;
+            self.put_entry(slot, Some(e));
+            self.refuse();
+            proof {
+                assert(self.contexts.reqs@ == pre.contexts.reqs@);
+                assert(self.entries@ =~= pre.entries@);
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        proof {
+            assert(!spec_stutter(waiting, admitted));
+            lemma_admitted(waiting, admitted, slot);
+            lemma_ctx_frame(taken, *self, slot as int, request);
+            lemma_frame_trans(pre, taken, *self, slot as int, request);
+        }
+
+        // `Requests` mounts the record, which reaches the mapped prefix with no step.
+        let prefix = self.contexts.reqs[slot].n;
+        let staged = self.contexts.reqs[slot].rec.len();
+        let ghost before = *self;
+        self.requests.take(ReqInput::Mount { request });
+        self.drain_requests(End::Failed);
+        let ghost mounted = *self;
+        proof {
+            lemma_req_frame(before, mounted, slot as int, request);
+            lemma_frame_trans(pre, before, mounted, slot as int, request);
+        }
+        if prefix > 0 {
+            self.requests.take(ReqInput::Mapped { request, prefix });
+            self.drain_requests(End::Failed);
+            proof {
+                lemma_req_frame(mounted, *self, slot as int, request);
+                lemma_frame_trans(pre, mounted, *self, slot as int, request);
+            }
+        }
+
+        // The record is staged from the host through its last token.
+        e.prompt = staged;
+        let ghost before = *self;
+        self.put_entry(slot, Some(e));
+        proof {
+            lemma_same_frame(before, *self, slot as int, request);
+            lemma_frame_trans(pre, before, *self, slot as int, request);
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(c.rec@ == pre.contexts.reqs@[slot as int].rec@);
+            assert(r.rec_pos == c.n);
+            assert(spec_runs(r, c, self.entries@[slot as int].unwrap(), self.spec_scheduled(request), 0));
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(pre, *self, slot as int, request, Set::empty());
+        }
+        self.ask_next(slot);
+    }
+}
+
+/// `Preempt` of an idle running request: it waits with no position and no step, its record
+/// kept, and no other request changed.
+proof fn lemma_preempted(pre: Contexts, post: Contexts, slot: usize)
+    requires
+        spec_preempt(pre, post, slot),
+    ensures
+        post.reqs@.len() == pre.reqs@.len(),
+        forall|s: int| 0 <= s < pre.reqs@.len() && s != slot ==> #[trigger] post.reqs@[s] == pre.reqs@[s],
+        post.reqs@[slot as int].state == RequestState::Waiting,
+        post.reqs@[slot as int].rec@ == pre.reqs@[slot as int].rec@,
+        post.reqs@[slot as int].n == 0,
+        post.reqs@[slot as int].steps@.len() == 0,
+{
+    reveal(spec_preempt);
+}
+
 /// After `forget`, the slot is free, no request is held there, and the tables hold.
 proof fn lemma_forgotten(pre: Serving, post: Serving, slot: int, id: RequestId, l: Set<int>)
     requires
@@ -1259,6 +1543,29 @@ proof fn lemma_runs_recounted(
     }
 }
 
+/// The agreements of a request whose record has not ended read of the scheduler only the steps
+/// it counts, less the ones it counted out, and whether it holds the request.
+proof fn lemma_live_recounted(
+    r: RequestRecord,
+    c: CtxRequest,
+    e: Entry,
+    a: Option<(u32, Option<GroupId>, u32, u32)>,
+    la: int,
+    b: Option<(u32, Option<GroupId>, u32, u32)>,
+    lb: int,
+)
+    requires
+        spec_live(r, c, e, a, la),
+        spec_count(b) + lb == spec_count(a) + la,
+        a.is_none() ==> b.is_none(),
+    ensures
+        spec_live(r, c, e, b, lb),
+{
+    if c.state != RequestState::Waiting {
+        lemma_runs_recounted(r, c, e, a, la, b, lb);
+    }
+}
+
 /// Steps of equal bounds reserve as many positions.
 proof fn lemma_in_flight_eq(a: Seq<crate::requests::ActiveStep>, b: Seq<crate::requests::ActiveStep>)
     requires
@@ -1331,7 +1638,7 @@ proof fn lemma_launched(
                     assert(post.spec_scheduled(id) == Some(m1[id]));
                     assert(pre.spec_scheduled(id) == Some(m0[id]));
                     if e.ended is None {
-                        lemma_runs_recounted(
+                        lemma_live_recounted(
                             pre.requests.records_spec()[id],
                             pre.contexts.reqs@[s],
                             e,
@@ -1357,7 +1664,7 @@ proof fn lemma_launched(
                         assert(post.spec_scheduled(id) is None);
                     }
                     if e.ended is None {
-                        lemma_runs_recounted(
+                        lemma_live_recounted(
                             pre.requests.records_spec()[id],
                             pre.contexts.reqs@[s],
                             e,
@@ -1513,6 +1820,9 @@ impl Serving {
                     let r = self.requests.records_spec()[request];
                     let c0 = before.contexts.reqs@[slot as int];
                     let c = self.contexts.reqs@[slot as int];
+                    assert(c0.state == RequestState::Running);
+                    assert(r == before.requests.records_spec()[request]);
+                    assert(spec_runs(r, c0, before.entries@[slot as int].unwrap(), before.spec_scheduled(request), 0));
                     assert forall|i: int| 0 <= i < r.steps@.len() implies {
                         &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
                         &&& c.steps@[i].placed
@@ -3425,6 +3735,8 @@ impl Machine for Serving {
         match input {
             Input::Arrived(arrival) => self.arrive(arrival),
             Input::Cancelled { request } => self.cancelled(request),
+            Input::Preempt { request } => self.preempt(request),
+            Input::Resume { request } => self.resume(request),
             Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),
             Input::Nexted(nexted) => self.nexted(nexted),
@@ -3529,6 +3841,35 @@ impl Serving {
             .collect()
     }
 
+    /// The requests that can be preempted ([`Input::Preempt`]): running, with no step in flight,
+    /// no reservation of the pending answer and no row on the device.
+    pub fn preemptible(&self) -> Vec<RequestId> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                let e = entry.as_ref()?;
+                let c = self.contexts.reqs.get(slot)?;
+                let idle = e.ended.is_none() && !e.reserved && e.rows == 0;
+                (idle && matches!(c.state, RequestState::Running) && c.steps.is_empty())
+                    .then_some(e.id)
+            })
+            .collect()
+    }
+
+    /// The preempted requests, waiting to be resumed ([`Input::Resume`]).
+    pub fn preempted(&self) -> Vec<RequestId> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                let e = entry.as_ref()?;
+                let c = self.contexts.reqs.get(slot)?;
+                (e.ended.is_none() && matches!(c.state, RequestState::Waiting)).then_some(e.id)
+            })
+            .collect()
+    }
+
     /// The core's request records.
     pub fn requests(&self) -> &Requests {
         &self.requests
@@ -3585,6 +3926,33 @@ impl Serving {
                 }
                 if self.scheduler.pending(e.id).is_some() {
                     return Err(format!("ended request {} is still scheduled", e.id));
+                }
+                continue;
+            }
+            if context.state == RequestState::Waiting {
+                // Preempted: it holds nothing anywhere and reaches no position.
+                let idle = record.state == RecordState::Running
+                    && !record.mounted
+                    && record.steps.is_empty()
+                    && record.computed() == 0
+                    && context.n == 0
+                    && context.steps.is_empty()
+                    && !e.reserved
+                    && e.rows == 0
+                    && self.scheduler.pending(e.id).is_none();
+                if !idle {
+                    return Err(format!(
+                        "preempted request {} still holds a step or a position",
+                        e.id
+                    ));
+                }
+                let mut expected = record.prompt.clone();
+                expected.extend_from_slice(&record.generated);
+                if context.rec != expected {
+                    return Err(format!(
+                        "L3: preempted request {}'s context record is not its prompt and generated tokens",
+                        e.id
+                    ));
                 }
                 continue;
             }

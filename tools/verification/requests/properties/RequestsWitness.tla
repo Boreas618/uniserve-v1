@@ -21,4 +21,7 @@ NoStopped == lastEvent # "Stopped"
 NoMapped == lastEvent # "Mapped"
 NoDiscarded == lastEvent # "Discarded"
 NoForgotten == lastEvent # "Forgotten"
+NoPreempted == lastEvent # "Preempted"
+NoRemounted == lastEvent # "Remounted"
+NoTokenAfterPreempt == lastEvent # "TokenAfterPreempt"
 =============================================================================

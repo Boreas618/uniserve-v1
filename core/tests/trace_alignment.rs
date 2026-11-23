@@ -2299,6 +2299,10 @@ impl RequestsDriver {
                 "Discard",
                 Json::obj(vec![("q", Json::Uint(*request))]),
             ),
+            ReqInput::Preempt { request } => (
+                "Preempt",
+                Json::obj(vec![("q", Json::Uint(*request))]),
+            ),
             ReqInput::Mapped { request, prefix } => (
                 "Mapped",
                 Json::obj(vec![

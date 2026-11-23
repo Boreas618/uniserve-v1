@@ -490,7 +490,9 @@ fn a_request_at_the_length_limit_ends_after_its_last_tokens() {
         let chunk = (62 - computed).min(16);
         let decided = decide(&mut s, &[(1, chunk)]);
         let mut placed = place(&mut s, decided);
-        let launch = launches(&mut placed).pop_front().expect("a prompt chunk launches");
+        let launch = launches(&mut placed)
+            .pop_front()
+            .expect("a prompt chunk launches");
         computed += chunk;
         let _ = answer_next(&mut s, placed, 16);
         let tokens: &[Token] = if computed == 62 { &[70] } else { &[] };
@@ -505,7 +507,9 @@ fn a_request_at_the_length_limit_ends_after_its_last_tokens() {
     // One decode step reaches the limit.
     let out = decide(&mut s, &[(1, 1)]);
     let mut out = place(&mut s, out);
-    let launch = launches(&mut out).pop_front().expect("a decode step launches");
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("a decode step launches");
     let _ = answer_next(&mut s, out, 1);
     let out = finish(&mut s, launch, &[&[71]]);
     assert_eq!(
@@ -516,4 +520,85 @@ fn a_request_at_the_length_limit_ends_after_its_last_tokens() {
         &out,
         |o| matches!(o, Output::Forget(f) if f.request() == 1)
     ));
+}
+
+/// A preempted request releases its positions and waits; resumed, it maps the prefix its
+/// published block holds, computes the rest of its record again from the host, and its client
+/// is told only the tokens committed past the record.
+#[test]
+fn a_preempted_request_resumes_from_its_cached_prefix() {
+    let mut s = serving(2);
+
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
+    // The model's question while the step is in flight stays open.
+    let stale = out;
+    assert!(contains(&stale, |o| matches!(o, Output::Next(_))));
+
+    // A request with a step on the device cannot be preempted.
+    assert_eq!(s.preemptible(), Vec::<RequestId>::new());
+    s.take(Input::Preempt { request: 7 });
+    assert!(settled(&mut s).is_empty());
+    assert_eq!(s.refused, 1);
+
+    let out = finish(&mut s, launch, &[&[10]]);
+    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![10]))]);
+
+    // Idle: it is preempted, releasing its private cells; its client is told nothing.
+    assert_eq!(s.preemptible(), vec![7]);
+    s.take(Input::Preempt { request: 7 });
+    let out = settled(&mut s);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Release(r) if r.request() == 7)
+    ));
+    assert!(told(&out).is_empty());
+    assert_eq!(s.preempted(), vec![7]);
+    // The question asked before the preemption is answered by nothing.
+    let refused = s.refused;
+    let _ = answer_next(&mut s, stale, 1);
+    assert_eq!(s.refused, refused + 1);
+
+    // Resumed: the published block maps positions [0, 4); the model is asked with the record
+    // staged through its last token.
+    s.take(Input::Resume { request: 7 });
+    let out = settled(&mut s);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Map(m) if m.request() == 7 && m.prefix() == 4)
+    ));
+    let view = out.iter().find_map(|o| match o {
+        Output::Next(next) => Some(next.view()),
+        _ => None,
+    });
+    assert_eq!(
+        view,
+        Some(RequestView {
+            prompt: 6,
+            computed: 4,
+            in_flight: 0,
+            generated: 1
+        })
+    );
+    let _ = answer_next(&mut s, out, 8);
+    let out = decide(&mut s, &[(7, 2)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the recomputing step launches");
+    assert_eq!(launch.rows()[0].staged, Some((4, 6)));
+    assert!(launch.rows()[0].samples);
+    let _ = answer_next(&mut s, out, 1);
+    let out = finish(&mut s, launch, &[&[11]]);
+    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
+    assert_eq!(s.view(7).map(|v| v.computed), Some(6));
+
+    // A request that runs is not resumed.
+    s.take(Input::Resume { request: 7 });
+    assert!(settled(&mut s).is_empty());
 }

@@ -142,7 +142,7 @@ def step_action(rec, view):
             }
         )
         return base
-    if act in ("Mount", "ContextCommit", "RecordCommitPosOnly", "RecordFinish"):
+    if act in ("Mount", "ContextCommit", "RecordCommitPosOnly", "RecordFinish", "Preempt"):
         base.update(
             {"act": f"{act}Refused" if refused else act, "q": req_id(args["q"])}
         )
@@ -229,6 +229,7 @@ def build_module(cfg, lines):
         "TPromptLen": prompt_len.tla(),
         "TMaxGen": str(max_gen),
         "TMaxLosses": str(max_losses + 1),
+        "TMaxPreempts": str(sum(1 for rec in lines[1:] if rec.get("action") == "Preempt")),
         "THazards": "{}",
         "TStart": tla(start),
         "TRunLength": str(len(steps)),
@@ -255,6 +256,7 @@ def build_module(cfg, lines):
         ("PromptLen", "TPromptLen"),
         ("MaxGen", "TMaxGen"),
         ("MaxLosses", "TMaxLosses"),
+        ("MaxPreempts", "TMaxPreempts"),
         ("Hazards", "THazards"),
         ("RunAt", "TRunAt"),
         ("RunLength", "TRunLength"),

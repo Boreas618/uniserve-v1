@@ -30,6 +30,7 @@ CONSTANTS
     PromptLen,  \* [Requests -> Nat]: prompt length per request (>= 1)
     MaxGen,     \* bound on generated tokens per request (>= 1)
     MaxLosses,  \* bound on engine losses (Nat in TLAPS)
+    MaxPreempts,\* bound on preemptions (Nat in TLAPS)
     StopChoices,\* the stop facts a request may be admitted with: a set of StopRecs
     Hazards     \* active hazard names ({} for the design)
 
@@ -84,12 +85,13 @@ VARIABLES
     mounted,      \* [Requests -> BOOLEAN]: whether current engine mounted request q
     ctxCommitted, \* [Requests -> Nat]: committed position in current engine's context
     step,         \* [Requests -> StepRecs]: in-flight step launched by scheduler
+    preempts,     \* Nat: preemptions so far (bounded by MaxPreempts)
     lastEvent     \* STRING: witness tag
 
 daemonVars == <<rstate, prompt, seed, stopOf, recTokens, recPos, durablePos, tokenOrigin>>
-engineVars == <<engineAlive, engineGen, lossCount, mounted, ctxCommitted, step>>
+engineVars == <<engineAlive, engineGen, lossCount, mounted, ctxCommitted, step, preempts>>
 vars == <<rstate, prompt, seed, stopOf, recTokens, recPos, durablePos, tokenOrigin,
-          engineAlive, engineGen, lossCount, mounted, ctxCommitted, step, lastEvent>>
+          engineAlive, engineGen, lossCount, mounted, ctxCommitted, step, preempts, lastEvent>>
 
 \* Total tokens currently in request q's record (prompt + committed generated tokens).
 TotalLen(q) == Len(prompt[q]) + Len(recTokens[q])
@@ -112,6 +114,7 @@ Init ==
     /\ mounted = [q \in Requests |-> FALSE]
     /\ ctxCommitted = [q \in Requests |-> 0]
     /\ step = [q \in Requests |-> NoStep]
+    /\ preempts = 0
     /\ lastEvent = NONE
 
 (***************************************************************************)
@@ -140,8 +143,9 @@ Mount(q) ==
     /\ ~step[q].active
     /\ mounted' = [mounted EXCEPT ![q] = TRUE]
     /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = recPos[q]]
-    /\ lastEvent' = IF lossCount > 0 THEN "ResumedAfterLoss" ELSE "Mounted"
-    /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, step>>
+    /\ lastEvent' = IF lossCount > 0 THEN "ResumedAfterLoss"
+                     ELSE IF preempts > 0 THEN "Remounted" ELSE "Mounted"
+    /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, step, preempts>>
 
 \* The contexts found the record's first n positions cached: the record reaches them with no
 \* step, leaving a position for a step to compute.
@@ -157,7 +161,7 @@ Mapped(q, n) ==
     /\ durablePos' = [durablePos EXCEPT ![q] = Max2(@, n)]
     /\ lastEvent' = "Mapped"
     /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, tokenOrigin,
-                   engineAlive, engineGen, lossCount, mounted, step>>
+                   engineAlive, engineGen, lossCount, mounted, step, preempts>>
 
 (***************************************************************************)
 (* Step launch, per-rank completion, context commit, and record commit.    *)
@@ -173,7 +177,7 @@ Launch(q, k) ==
     /\ recPos[q] + k <= TotalLen(q)
     /\ step' = [step EXCEPT ![q] = MakeStep(engineGen, q, k, {}, FALSE)]
     /\ lastEvent' = "Launched"
-    /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, mounted, ctxCommitted>>
+    /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, mounted, ctxCommitted, preempts>>
 
 \* Rank r completes its work on request q's in-flight step.
 RankFinish(q, r) ==
@@ -184,7 +188,7 @@ RankFinish(q, r) ==
     /\ r \in Ranks \ step[q].ranks
     /\ step' = [step EXCEPT ![q].ranks = @ \cup {r}]
     /\ lastEvent' = "RankDone"
-    /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, mounted, ctxCommitted>>
+    /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, mounted, ctxCommitted, preempts>>
 
 \* Engine commits the step's positions to q's context and daemon's durable blocks
 \* once every rank has finished (unless hazard `PartialRankCommit`).
@@ -201,7 +205,7 @@ ContextCommit(q) ==
        /\ step' = [step EXCEPT ![q].ctxDone = TRUE]
        /\ lastEvent' = "CtxCommitted"
        /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, recPos, tokenOrigin,
-                      engineAlive, engineGen, lossCount, mounted>>
+                      engineAlive, engineGen, lossCount, mounted, preempts>>
 
 \* Daemon records the committed step's position (prefill chunk without token emission).
 RecordCommitPosOnly(q) ==
@@ -216,7 +220,7 @@ RecordCommitPosOnly(q) ==
        /\ step' = [step EXCEPT ![q] = NoStep]
        /\ lastEvent' = "PosCommitted"
        /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, durablePos, tokenOrigin,
-                      engineAlive, engineGen, lossCount, mounted, ctxCommitted>>
+                      engineAlive, engineGen, lossCount, mounted, ctxCommitted, preempts>>
 
 \* Daemon records the committed step's position and appends one newly sampled token; a token
 \* that meets a stop fact ends the record (unless hazard `IgnoreStop`).
@@ -242,8 +246,9 @@ RecordCommitToken(q, tok) ==
        /\ mounted' = IF stops THEN [mounted EXCEPT ![q] = FALSE] ELSE mounted
        /\ ctxCommitted' = IF stops THEN [ctxCommitted EXCEPT ![q] = 0] ELSE ctxCommitted
        /\ lastEvent' = IF stops THEN "Stopped"
-                       ELSE IF lossCount > 0 THEN "TokenAfterLoss" ELSE "TokenCommitted"
-       /\ UNCHANGED <<prompt, seed, stopOf, durablePos, engineAlive, engineGen, lossCount>>
+                       ELSE IF lossCount > 0 THEN "TokenAfterLoss"
+                       ELSE IF preempts > 0 THEN "TokenAfterPreempt" ELSE "TokenCommitted"
+       /\ UNCHANGED <<prompt, seed, stopOf, durablePos, engineAlive, engineGen, lossCount, preempts>>
 
 \* Daemon records the final committed step and marks request q done.
 RecordFinish(q) ==
@@ -261,7 +266,7 @@ RecordFinish(q) ==
        /\ mounted' = [mounted EXCEPT ![q] = FALSE]
        /\ lastEvent' = IF lossCount > 0 THEN "DoneAfterLoss" ELSE "RequestDone"
        /\ UNCHANGED <<prompt, seed, stopOf, recTokens, durablePos, tokenOrigin,
-                      engineAlive, engineGen, lossCount, ctxCommitted>>
+                      engineAlive, engineGen, lossCount, ctxCommitted, preempts>>
 
 \* A running request is discarded: its record ends where it reached, its volatile mount and
 \* steps in flight dropped.
@@ -273,7 +278,7 @@ Discard(q) ==
     /\ step' = [step EXCEPT ![q] = NoStep]
     /\ lastEvent' = "Discarded"
     /\ UNCHANGED <<prompt, seed, stopOf, recTokens, recPos, durablePos, tokenOrigin,
-                   engineAlive, engineGen, lossCount>>
+                   engineAlive, engineGen, lossCount, preempts>>
 
 \* An ended record leaves, so its id may be admitted again. Hazard `ForgetRunning` forgets a
 \* running record too.
@@ -291,7 +296,32 @@ Forget(q) ==
     /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = 0]
     /\ step' = [step EXCEPT ![q] = NoStep]
     /\ lastEvent' = "Forgotten"
-    /\ UNCHANGED <<engineAlive, engineGen, lossCount>>
+    /\ UNCHANGED <<engineAlive, engineGen, lossCount, preempts>>
+
+(***************************************************************************)
+(* Preemption: the engine gives up a request's contexts and mounts it      *)
+(* again later.                                                            *)
+(***************************************************************************)
+
+\* A mounted request with no step in flight is preempted: the engine releases the positions its
+\* contexts held, so its record reaches no position and its durable blocks hold none it can
+\* name; it keeps its prompt, seed, stop facts and committed tokens, and is mounted again later
+\* (`Mount`, then `Mapped` to the prefix its contexts find cached). Hazard `PreemptKeepsPos`
+\* leaves the record claiming the positions the engine released.
+Preempt(q) ==
+    /\ engineAlive
+    /\ rstate[q] = "running"
+    /\ mounted[q]
+    /\ ~step[q].active
+    /\ preempts < MaxPreempts
+    /\ mounted' = [mounted EXCEPT ![q] = FALSE]
+    /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = 0]
+    /\ durablePos' = [durablePos EXCEPT ![q] = 0]
+    /\ recPos' = IF "PreemptKeepsPos" \in Hazards THEN recPos ELSE [recPos EXCEPT ![q] = 0]
+    /\ preempts' = preempts + 1
+    /\ lastEvent' = "Preempted"
+    /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, tokenOrigin,
+                   engineAlive, engineGen, lossCount, step>>
 
 (***************************************************************************)
 (* Engine loss and recovery (Q4).                                          *)
@@ -325,14 +355,14 @@ LoseEngine ==
               /\ UNCHANGED <<rstate, prompt, seed, stopOf, recPos, durablePos>>
        ELSE UNCHANGED daemonVars
     /\ lastEvent' = "EngineLost"
-    /\ UNCHANGED engineGen
+    /\ UNCHANGED <<engineGen, preempts>>
 
 RestartEngine ==
     /\ ~engineAlive
     /\ engineAlive' = TRUE
     /\ engineGen' = engineGen + 1
     /\ lastEvent' = "EngineRestarted"
-    /\ UNCHANGED <<daemonVars, lossCount, mounted, ctxCommitted, step>>
+    /\ UNCHANGED <<daemonVars, lossCount, mounted, ctxCommitted, step, preempts>>
 
 (***************************************************************************)
 (* Faulty hazard actions (disabled when Hazards = {}).                     *)
@@ -386,6 +416,7 @@ Next ==
     \/ \E q \in Requests : RecordFinish(q)
     \/ \E q \in Requests : Discard(q)
     \/ \E q \in Requests : Forget(q)
+    \/ \E q \in Requests : Preempt(q)
     \/ LoseEngine
     \/ RestartEngine
     \/ \E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok)

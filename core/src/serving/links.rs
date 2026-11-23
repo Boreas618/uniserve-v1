@@ -12,6 +12,10 @@
 //! - **L3**: `Contexts`' record is `Requests`' prompt followed by its generated tokens.
 //! - **Ended everywhere**: a request whose record ended has ended in `Contexts` too, and the
 //!   scheduler no longer holds it.
+//! - **Preempted everywhere**: a request that waits in `Contexts` (it was preempted) holds no
+//!   position and no step there, its record is unmounted with no step and reaches no position
+//!   (L2 at `0`), its record is still `Contexts`' (L3), no row of it runs, it has no reservation,
+//!   and the scheduler does not hold it.
 //!
 //! A slot no request holds is free in `Contexts`, and `Serving`'s table of request ids, the
 //! records `Requests` holds and the requests the scheduler holds name the same requests.
@@ -65,6 +69,47 @@ pub(crate) open spec fn spec_runs(
     }
 }
 
+/// The agreements of a preempted request: it waits in `Contexts` with no position and no step,
+/// its record is unmounted with no step and reaches no position, its record is `Contexts`'
+/// (L3), no row of it runs, it has no reservation, and the scheduler does not hold it.
+pub(crate) open spec fn spec_waits(
+    r: RequestRecord,
+    c: CtxRequest,
+    e: Entry,
+    scheduled: Option<(u32, Option<GroupId>, u32, u32)>,
+) -> bool {
+    &&& r.state == RecordState::Running
+    &&& !r.mounted
+    &&& r.steps@.len() == 0
+    &&& c.state == RequestState::Waiting
+    &&& c.steps@.len() == 0
+    // L2
+    &&& r.rec_pos == c.n
+    &&& c.n == 0
+    // L3
+    &&& c.rec@ == r.prompt@ + r.generated@
+    &&& !e.reserved
+    &&& e.rows == 0
+    &&& scheduled.is_none()
+}
+
+/// The agreements of a request whose record has not ended: those of a preempted request while
+/// it waits in `Contexts`, those of a running request otherwise.
+pub(crate) open spec fn spec_live(
+    r: RequestRecord,
+    c: CtxRequest,
+    e: Entry,
+    scheduled: Option<(u32, Option<GroupId>, u32, u32)>,
+    lag: int,
+) -> bool {
+    if c.state == RequestState::Waiting {
+        // The scheduler holds no step of it to count out.
+        spec_waits(r, c, e, scheduled) && lag == 0
+    } else {
+        spec_runs(r, c, e, scheduled, lag)
+    }
+}
+
 /// The agreements of a request whose record ended: it ended in `Contexts`, and the scheduler
 /// no longer holds it.
 pub(crate) open spec fn spec_ended(
@@ -90,6 +135,8 @@ pub(crate) proof fn lemma_runs_tla_eq(
         rec_tla_eq(a, b),
     ensures
         spec_runs(a, c, e, scheduled, lag) == spec_runs(b, c, e, scheduled, lag),
+        spec_waits(a, c, e, scheduled) == spec_waits(b, c, e, scheduled),
+        spec_live(a, c, e, scheduled, lag) == spec_live(b, c, e, scheduled, lag),
         spec_ended(a, c, scheduled) == spec_ended(b, c, scheduled),
 {
     if spec_runs(a, c, e, scheduled, lag) {
@@ -155,7 +202,7 @@ impl Serving {
                 &&& records.dom().contains(e.id)
                 &&& match e.ended {
                     Some(_) => spec_ended(records[e.id], c, self.spec_scheduled(e.id)),
-                    None => spec_runs(records[e.id], c, e, self.spec_scheduled(e.id), lag),
+                    None => spec_live(records[e.id], c, e, self.spec_scheduled(e.id), lag),
                 }
             },
         }

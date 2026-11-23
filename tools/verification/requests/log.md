@@ -68,3 +68,14 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - TLAPS (`prove.sh`): `RequestsProof` 17/17, `RequestsStep` 379/379 obligations proved, 0 failed.
   - Verus (`verus.sh`): 114 verified, 0 errors.
   - Not run: `suite.sh trace bidirectional rust-hazards`. On `main` (`667bd8cc9`) they already fail to compile against `core/src/requests.rs` (`rust_hazards.py requests`: 19 errors, `tlc_drive.py requests`: 9 errors, e.g. `Input::Launch` has no field `count`, no variant `RecordCommitToken`), and the model they align with keeps one step in flight and one token per commit.
+
+## 6. Preemption (`Preempt`), 2026-11-30
+
+- **Model:** `Requests.tla` gains `Preempt(q)` (a mounted running record with no step in flight is unmounted, and its record and durable positions return to `0`: its contexts gave up every position), bounded by `MaxPreempts` through the counter `preempts`; `Mount` after a preemption tags `Remounted` and a token after it `TokenAfterPreempt`. Hazard `PreemptKeepsPos` leaves `recPos` where it was; witnesses `NoPreempted`, `NoRemounted`, `NoTokenAfterPreempt`; configuration `MC_Preempt` (`MC_Decode` with `MaxPreempts = 2`); the other configurations set `MaxPreempts = 0`. `core/src/requests.rs` gains `Input::Preempt`, `Output::Preempted`, `spec_preempt` and its guard.
+- **Prediction:** TLC: the three configurations keep their state counts (no preemption), `MC_Preempt` completes with Q1–Q5; `PreemptKeepsPos` violates Q3 (the record claims more than its durable blocks hold); the three new witnesses are reached; liveness holds in all four. TLAPS proves every obligation with one new step lemma. Verus verifies `requests` with 0 errors.
+- **Commands:** each TLC run of `suite.sh design hazards witnesses liveness`, run one at a time (at most 16 workers), logs in `artifacts/ownership/core-serving-ext/tlc-requests/`; `prove.sh`; `verus.sh`.
+- **Outcome:**
+  - TLC: `MC_Decode` 212, `MC_Loss` 890, `MC_MultiReq` 14,441, `MC_Preempt` 1,174 distinct states, no violation; under `FairSpec` 474, 1,954, 69,522 and 2,660, no violation; all 12 hazards violate their stated property (`PreemptKeepsPos` → `Q3_PositionCommitted`); all 20 witnesses violated.
+  - TLAPS: `RequestsProof` 17/17, `RequestsStep` 394/394 obligations proved, 0 failed.
+  - Verus (`--verify-only-module requests`): 120 verified, 0 errors.
+  - Not run: `suite.sh trace bidirectional rust-hazards` (they do not compile against the multi-step `core/src/requests.rs`, entry 5).
