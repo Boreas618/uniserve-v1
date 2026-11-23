@@ -601,17 +601,62 @@ def markdown(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+#: The formal points, in the summary's order (protocol.md section 9).
+FORMAL = (
+    "plugin-run",
+    "deadline-run",
+    "remote-transfer-run",
+    "remote-engine-run",
+    "remote-daemon-run",
+)
+
+
+def summarize(root: Path) -> str:
+    """Every formal point under `root/runs` against `root/control/control`,
+    and the control against itself, into `root/results.json` and the
+    Markdown it returns (written to `root/summary.md`).
+    """  # noqa: D205
+    control = root / "control" / "control"
+    results = {"control": measure(root / "control", "control", control)}
+    for point in FORMAL:
+        if (root / "runs" / point / "timeline.json").exists():
+            results[point] = measure(root / "runs", point, control)
+    (root / "results.json").write_text(json.dumps(results, indent=1) + "\n")
+    parts = [
+        "# Faults (E5)",
+        "",
+        "Protocol: `tools/cases/faults/protocol.md`. Qwen3.6-35B-A3B on GB200; "
+        "written by `tools/cases/faults/report.py --summary` from "
+        "`results.json`.",
+        "",
+    ]
+    parts += [markdown(result) for result in results.values()]
+    text = "\n".join(parts) + "\n"
+    (root / "summary.md").write_text(text)
+    return text
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("run", type=Path)
-    parser.add_argument("point")
+    parser.add_argument("point", nargs="?")
     parser.add_argument("--control", type=Path)
-    parser.add_argument("--json", type=Path, required=True)
-    parser.add_argument("--markdown", type=Path, required=True)
+    parser.add_argument("--json", type=Path)
+    parser.add_argument("--markdown", type=Path)
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="RUN is the experiment's root: summarize every formal point",
+    )
     args = parser.parse_args()
+    if args.summary:
+        print(summarize(args.run))
+        return
     result = measure(args.run, args.point, args.control)
-    args.json.write_text(json.dumps(result, indent=1) + "\n")
-    args.markdown.write_text(markdown(result) + "\n")
+    if args.json:
+        args.json.write_text(json.dumps(result, indent=1) + "\n")
+    if args.markdown:
+        args.markdown.write_text(markdown(result) + "\n")
     print(markdown(result))
 
 
