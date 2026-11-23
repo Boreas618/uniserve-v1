@@ -245,6 +245,11 @@ impl Engine {
                 let serving = self.serving_report();
                 self.acknowledge(serving)
             }
+            // The answers to outbound connection asks this engine never makes.
+            command::Kind::Dialed(_)
+            | command::Kind::Sent(_)
+            | command::Kind::Received(_)
+            | command::Kind::HungUp(_) => Vec::new(),
             command::Kind::Room(room) => {
                 let asked = self.wanting.as_ref().is_some_and(|(id, _)| *id == room.id);
                 if !asked {

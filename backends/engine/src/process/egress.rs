@@ -1,0 +1,380 @@
+//! The process's outbound connections: what its packages dial, send, receive and hang up
+//! (`registry::Egress`, lent to every host through the base's object table,
+//! `crate::stats::objects`), carried to the leader daemon on the process interface.
+//!
+//! Each call of a package is one ask (`Report::dial`, `send`, `receive`, `hangup`) numbered by
+//! this process, which the daemon carries out over its `Connections` machine and answers with the
+//! command of the same number (`Command::dialed`, `sent`, `received`, `hung_up`). The asking
+//! thread (a scheduler's, the probes', a handler's) writes its ask on the interface's write half
+//! itself and waits for its answer, which the interface's reader hands it directly: neither
+//! passes through the control thread, so a package the control thread runs may dial too. A wait
+//! is bounded by what the calling instance's deadline leaves, which the base charges the call
+//! with (`registry::Egress`).
+//!
+//! A link that agreed on a version before `proto::CONNECTIONS` carries no ask: every dial then
+//! fails, stating so.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use crossbeam_channel::Sender;
+use proto::process::{Dial, Hangup, Receive, Report, Send, command, report};
+use service::{Connection, lock};
+
+/// The write half of the process interface, shared by the control thread's reports and the
+/// packages' asks; `None` once the daemon closed the interface. One frame is written whole under
+/// the lock, so asks and reports never interleave on the socket.
+pub(crate) type ProcessLink = Arc<Mutex<Option<Connection>>>;
+
+/// The process's egress, once its control thread started ([`install`]).
+static EGRESS: OnceLock<Arc<dyn registry::Egress>> = OnceLock::new();
+
+/// What the hosts of this process dial through: the relay of its process interface, or, in a
+/// process no daemon link serves (a worker, a test), the egress that dials nothing.
+pub(crate) fn egress() -> Arc<dyn registry::Egress> {
+    EGRESS
+        .get()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(registry::Unreachable))
+}
+
+/// Makes `relay` the egress of every host this process builds from now on.
+pub(crate) fn install(relay: Arc<Relay>) {
+    let _ = EGRESS.set(relay);
+}
+
+/// The asks waiting for their answers, by number, and the number the next ask takes.
+#[derive(Default)]
+struct Waiting {
+    next: u64,
+    answers: BTreeMap<u64, Sender<command::Kind>>,
+}
+
+/// The process interface's carrier of its packages' outbound connection asks.
+pub(crate) struct Relay {
+    link: ProcessLink,
+    /// Whether the interface agreed on `proto::CONNECTIONS` or later.
+    speaks: bool,
+    waiting: Mutex<Waiting>,
+}
+
+impl Relay {
+    /// The relay of the interface whose write half is `link` and which agreed on `agreed`.
+    pub(crate) fn new(link: ProcessLink, agreed: proto::Version) -> Self {
+        Self {
+            link,
+            speaks: agreed.0 >= proto::CONNECTIONS,
+            waiting: Mutex::new(Waiting::default()),
+        }
+    }
+
+    /// Hands `kind`, a command the interface's reader read, to the ask it answers. Returns it
+    /// back when it answers no ask (it is the control thread's, or its ask stopped waiting).
+    pub(crate) fn answer(&self, kind: command::Kind) -> Option<command::Kind> {
+        let id = match &kind {
+            command::Kind::Dialed(dialed) => dialed.id,
+            command::Kind::Sent(sent) => sent.id,
+            command::Kind::Received(received) => received.id,
+            command::Kind::HungUp(hung_up) => hung_up.id,
+            _ => return Some(kind),
+        };
+        let Some(waiter) = lock(&self.waiting).answers.remove(&id) else {
+            tracing::debug!(id, "an outbound connection answer no ask waits for");
+            return None;
+        };
+        let _ = waiter.send(kind);
+        None
+    }
+
+    /// Writes the ask `ask` makes of its number and waits at most `timeout` for its answer; a
+    /// zero `timeout` writes it and waits for nothing.
+    fn ask(
+        &self,
+        ask: impl FnOnce(u64) -> report::Kind,
+        timeout: Duration,
+    ) -> Result<command::Kind, String> {
+        if !self.speaks {
+            return Err(format!(
+                "the daemon's process interface agreed on a version before {}, which carries no \
+                 outbound connection",
+                proto::CONNECTIONS
+            ));
+        }
+        let (answer, answered) = crossbeam_channel::bounded(1);
+        let id = {
+            let mut waiting = lock(&self.waiting);
+            let id = waiting.next;
+            waiting.next += 1;
+            if !timeout.is_zero() {
+                waiting.answers.insert(id, answer);
+            }
+            id
+        };
+
+        let written = match lock(&self.link).as_mut() {
+            Some(process) => super::daemon::report(
+                process,
+                Report {
+                    kind: Some(ask(id)),
+                },
+            )
+            .map_err(|error| format!("asking the daemon: {error}")),
+            None => Err("the daemon closed this engine's process interface".to_owned()),
+        };
+        if let Err(error) = written {
+            lock(&self.waiting).answers.remove(&id);
+            return Err(error);
+        }
+        if timeout.is_zero() {
+            return Err("the ask waits for no answer".to_owned());
+        }
+
+        answered.recv_timeout(timeout).map_err(|_| {
+            lock(&self.waiting).answers.remove(&id);
+            format!(
+                "the daemon did not answer within {} ms",
+                timeout.as_millis()
+            )
+        })
+    }
+}
+
+/// The error of an answer: empty when the daemon carried the ask out.
+fn outcome(error: String) -> Result<(), String> {
+    if error.is_empty() { Ok(()) } else { Err(error) }
+}
+
+impl registry::Egress for Relay {
+    fn dial(&self, address: &str, timeout: Duration) -> Result<u64, String> {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let address = address.to_owned();
+        match self.ask(
+            |id| {
+                report::Kind::Dial(Dial {
+                    id,
+                    address,
+                    timeout_ms,
+                })
+            },
+            timeout,
+        )? {
+            command::Kind::Dialed(dialed) => outcome(dialed.error).map(|()| dialed.connection),
+            other => Err(format!("the daemon answered a dial with {other:?}")),
+        }
+    }
+
+    fn send(&self, connection: u64, bytes: &[u8], timeout: Duration) -> Result<(), String> {
+        let bytes = bytes.to_vec();
+        match self.ask(
+            |id| {
+                report::Kind::Send(Send {
+                    id,
+                    connection,
+                    bytes,
+                })
+            },
+            timeout,
+        )? {
+            command::Kind::Sent(sent) => outcome(sent.error),
+            other => Err(format!("the daemon answered a send with {other:?}")),
+        }
+    }
+
+    fn receive(
+        &self,
+        connection: u64,
+        max_bytes: u32,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        match self.ask(
+            |id| {
+                report::Kind::Receive(Receive {
+                    id,
+                    connection,
+                    max_bytes: u64::from(max_bytes),
+                })
+            },
+            timeout,
+        )? {
+            command::Kind::Received(received) => outcome(received.error).map(|()| received.bytes),
+            other => Err(format!("the daemon answered a receive with {other:?}")),
+        }
+    }
+
+    fn hangup(&self, connection: u64, timeout: Duration) -> Result<(), String> {
+        match self.ask(
+            |id| report::Kind::Hangup(Hangup { id, connection }),
+            timeout,
+        ) {
+            Ok(command::Kind::HungUp(hung_up)) => outcome(hung_up.error),
+            Ok(other) => Err(format!("the daemon answered a hangup with {other:?}")),
+            // A hangup the instance's end asks waits for nothing: its ask is written.
+            Err(_) if timeout.is_zero() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use proto::process::{Dialed, Downstream, Event, Upstream, downstream, event, upstream};
+    use registry::Egress as _;
+
+    use super::*;
+    use crate::process::Input;
+
+    /// A relay over one end of a process interface that agreed on `version`, with its reader
+    /// handing the control thread's commands to the returned inbox, and the daemon's end.
+    fn relay(version: u32) -> (Arc<Relay>, crossbeam_channel::Receiver<Input>, Connection) {
+        let (engine, daemon) = UnixStream::pair().unwrap();
+        let engine = Connection::new(engine).unwrap();
+        let link: ProcessLink = Arc::new(Mutex::new(Some(engine.writer().unwrap())));
+        let relay = Arc::new(Relay::new(link, proto::Version(version)));
+        let (inbox, commands) = crossbeam_channel::unbounded();
+        super::super::daemon::read_commands(engine, inbox, Arc::clone(&relay)).unwrap();
+        (relay, commands, Connection::new(daemon).unwrap())
+    }
+
+    /// The next ask the daemon's end read.
+    fn asked(daemon: &mut Connection) -> report::Kind {
+        let upstream = daemon
+            .recv::<Upstream>(Duration::from_secs(5))
+            .unwrap()
+            .expect("an ask arrives");
+        match upstream.kind {
+            Some(upstream::Kind::Report(Report { kind: Some(kind) })) => kind,
+            other => panic!("expected a report, got {other:?}"),
+        }
+    }
+
+    /// Answers on the daemon's end with `kind`.
+    fn answer(daemon: &mut Connection, kind: command::Kind) {
+        daemon
+            .deliver(&Downstream {
+                kind: Some(downstream::Kind::Event(Event {
+                    kind: Some(event::Kind::Command(proto::process::Command {
+                        kind: Some(kind),
+                    })),
+                })),
+            })
+            .unwrap();
+    }
+
+    /// A package's dial, send, receive and hangup each reach the daemon as an ask of its own
+    /// number and return the daemon's answer of that number; a refusal is the call's error, and
+    /// a command that answers no ask reaches the control thread.
+    #[test]
+    fn each_call_returns_the_answer_of_its_ask() {
+        let (relay, commands, mut daemon) = relay(proto::CONNECTIONS);
+
+        let dialing = std::thread::spawn({
+            let relay = Arc::clone(&relay);
+            move || relay.dial("127.0.0.1:5557", Duration::from_secs(5))
+        });
+        let report::Kind::Dial(dial) = asked(&mut daemon) else {
+            panic!("a dial is asked");
+        };
+        assert_eq!(dial.address, "127.0.0.1:5557");
+        assert!(dial.timeout_ms > 0 && dial.timeout_ms <= 5_000);
+        // A command of the control thread's goes on to it, past the waiting ask.
+        answer(
+            &mut daemon,
+            command::Kind::Pause(proto::process::Pause { paused: true }),
+        );
+        answer(
+            &mut daemon,
+            command::Kind::Dialed(Dialed {
+                id: dial.id,
+                connection: 7,
+                error: String::new(),
+            }),
+        );
+        assert_eq!(dialing.join().unwrap(), Ok(7));
+        assert!(matches!(
+            commands.recv_timeout(Duration::from_secs(5)),
+            Ok(Input::Command(Some(command))) if matches!(command.kind, Some(command::Kind::Pause(_)))
+        ));
+
+        let receiving = std::thread::spawn({
+            let relay = Arc::clone(&relay);
+            move || relay.receive(7, 64, Duration::from_secs(5))
+        });
+        let report::Kind::Receive(receive) = asked(&mut daemon) else {
+            panic!("a receive is asked");
+        };
+        assert_eq!((receive.connection, receive.max_bytes), (7, 64));
+        answer(
+            &mut daemon,
+            command::Kind::Received(proto::process::Received {
+                id: receive.id,
+                bytes: b"pong".to_vec(),
+                error: String::new(),
+            }),
+        );
+        assert_eq!(receiving.join().unwrap(), Ok(b"pong".to_vec()));
+
+        let sending = std::thread::spawn({
+            let relay = Arc::clone(&relay);
+            move || relay.send(7, b"ping", Duration::from_secs(5))
+        });
+        let report::Kind::Send(send) = asked(&mut daemon) else {
+            panic!("a send is asked");
+        };
+        assert_eq!(send.bytes, b"ping");
+        answer(
+            &mut daemon,
+            command::Kind::Sent(proto::process::Sent {
+                id: send.id,
+                error: "connection 7 is closed".to_owned(),
+            }),
+        );
+        assert_eq!(
+            sending.join().unwrap(),
+            Err("connection 7 is closed".to_owned())
+        );
+
+        // The instance's end hangs up without waiting.
+        assert_eq!(relay.hangup(7, Duration::ZERO), Ok(()));
+        assert!(matches!(
+            asked(&mut daemon),
+            report::Kind::Hangup(Hangup { connection: 7, .. })
+        ));
+    }
+
+    /// A call whose answer does not come within its bound fails; the answer that comes later
+    /// answers nothing. A link of a version before `CONNECTIONS` asks nothing.
+    #[test]
+    fn an_unanswered_ask_fails_at_its_bound_and_an_old_link_asks_nothing() {
+        let (asker, _commands, mut daemon) = relay(proto::CONNECTIONS);
+        let refused = asker.dial("127.0.0.1:5557", Duration::from_millis(50));
+        assert!(refused.unwrap_err().contains("did not answer"));
+        let report::Kind::Dial(dial) = asked(&mut daemon) else {
+            panic!("a dial is asked");
+        };
+        answer(
+            &mut daemon,
+            command::Kind::Dialed(Dialed {
+                id: dial.id,
+                connection: 9,
+                error: String::new(),
+            }),
+        );
+        assert!(lock(&asker.waiting).answers.is_empty());
+
+        let (old, _commands, mut daemon) = relay(proto::SERIES);
+        assert!(
+            old.dial("127.0.0.1:5557", Duration::from_secs(1))
+                .unwrap_err()
+                .contains("version")
+        );
+        assert!(
+            daemon
+                .recv::<Upstream>(Duration::from_millis(100))
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -526,6 +526,27 @@ mod tests {
         assert_eq!(engine.max_num_batched_tokens, None);
     }
 
+    /// Every egress entry is one dialable address: `<host>:<port>` with a port from 1 to 65535,
+    /// or `unix:` and an absolute path; the allowlist is empty unless stated.
+    #[test]
+    fn egress_entries_are_dialable_addresses() {
+        let (config, _) = lowered(&package(
+            "[server_config]\negress = [\"127.0.0.1:5557\", \"collector:4318\", \"unix:/run/otel.sock\"]\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            config.server_config.egress,
+            ["127.0.0.1:5557", "collector:4318", "unix:/run/otel.sock"]
+        );
+        assert!(lowered(&package("")).unwrap().0.server_config.egress.is_empty());
+        for refused in ["127.0.0.1", ":80", "host:0", "host:65536", "tcp://host:80", "unix:run.sock"] {
+            assert!(
+                lowered(&package(&format!("[server_config]\negress = [{refused:?}]\n"))).is_err(),
+                "{refused} is refused"
+            );
+        }
+    }
+
     /// The server listens on a non-blank host or Unix socket path, port 0 asks for an
     /// ephemeral port, a deployment of several nodes names its join port, and a video capacity
     /// is a positive duration.

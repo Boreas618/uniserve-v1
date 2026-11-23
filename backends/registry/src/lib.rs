@@ -8,6 +8,7 @@
 
 mod build;
 pub mod clock;
+mod egress;
 mod instance;
 pub mod mount_table;
 pub mod objects;
@@ -20,6 +21,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub use egress::{Egress, Unreachable};
 pub use build::{BUILD_TIMEOUT, built_kernel_directories, tree_builtins};
 pub use evoserve::abi::{Argument, Level};
 pub use evoserve_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};

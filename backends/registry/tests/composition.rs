@@ -102,6 +102,7 @@ fn registry() -> Registry {
     let mut objects = Objects::new(
         std::sync::Arc::new(registry::Unread),
         std::sync::Arc::new(registry::Discard),
+        std::sync::Arc::new(registry::Unreachable),
     );
     objects.register_service::<dyn QueueObject>(Box::new(Records), Access::Read);
     objects.register_service::<dyn RequestStoreObject>(Box::new(Records), Access::Read);

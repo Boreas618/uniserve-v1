@@ -264,7 +264,11 @@ impl Module {
         let result = self.registrations.get_or_init(|| {
             // Reading the registrations runs `main` alone: it is lent the services of every
             // host, and what it writes or reads of the deployment's series is none.
-            let objects = Objects::new(Arc::new(crate::Unread), Arc::new(crate::Discard));
+            let objects = Objects::new(
+                Arc::new(crate::Unread),
+                Arc::new(crate::Discard),
+                Arc::new(crate::Unreachable),
+            );
             let instance = Instance::new(self, objects, budget)?;
             let mut keys = CoreRegistry::new();
             let table = instance.table();
@@ -1578,6 +1582,16 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
                 let (data, state) = memory.data_and_store_mut(&mut caller);
                 let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
                 let input = memory_slice(data, input_ptr, input_len)?;
+                // A charged backend bounds its wait by what the call's deadline leaves.
+                crate::egress::set_remaining(
+                    state
+                        .wasm_remaining_ticks
+                        .map(|ticks| {
+                            std::time::Duration::from_millis(
+                                ticks.saturating_mul(crate::EPOCH_TICK_MS),
+                            )
+                        }),
+                );
                 let outcome = state
                     .objects
                     .dispatch_object(handle, interface, method, input);
@@ -2037,7 +2051,11 @@ mod tests {
 
         let instance = Instance::new(
             builtins,
-            crate::Objects::new(Arc::new(crate::Unread), Arc::new(crate::Discard)),
+            crate::Objects::new(
+                Arc::new(crate::Unread),
+                Arc::new(crate::Discard),
+                Arc::new(crate::Unreachable),
+            ),
             Budget::MODEL,
         )
         .expect("builtins instantiate");

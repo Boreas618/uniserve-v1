@@ -295,6 +295,16 @@ impl ProcessCommands {
     }
 }
 
+/// The ends of the engines' outbound connection asks on the leader's service: every ask an
+/// engine sends on its process link (`Report::dial`, `send`, `receive`, `hangup`), with the engine
+/// that sent it, and where each answer goes (`Command::dialed`, `sent`, `received`, `hung_up`),
+/// carried to that engine's process link. The leader's node carries the asks out over its
+/// connections (`crate::node::egress`).
+pub(crate) struct EgressLink {
+    pub(crate) asks: std::sync::mpsc::Receiver<(u64, proto::process::Report)>,
+    pub(crate) answers: ToService<(u64, proto::process::Command)>,
+}
+
 /// A running daemon. Dropping it stops its service and ends every process
 /// it supervises.
 pub struct Daemon {
@@ -304,6 +314,9 @@ pub struct Daemon {
     /// shared between the HTTP threads and the channel ends are not
     /// themselves `Sync`.
     link: std::sync::Mutex<Option<processes::ProcessLink>>,
+    /// The ends of the engines' outbound connection asks on the leader ([`EgressLink`]); `None`
+    /// on a member, and once taken.
+    egress: std::sync::Mutex<Option<EgressLink>>,
     /// The processes this node supervises, which the service keeps current:
     /// the updater and the deployment's status rows read them.
     table: Option<service::ProcessTable>,
@@ -339,6 +352,7 @@ type Served = (anyhow::Result<service::Ended>, Stop);
 struct LeaderEnds {
     service: service::Updater,
     link: processes::ProcessLink,
+    egress: EgressLink,
     awake: std::sync::mpsc::Receiver<()>,
     table: service::ProcessTable,
     spoken: service::SpokenTable,
@@ -349,6 +363,7 @@ impl LeaderEnds {
     fn new(wake: &Wake) -> Self {
         let (commands, commands_rx) = std::sync::mpsc::channel();
         let (reports, reports_rx) = std::sync::mpsc::channel();
+        let (asks, asks_rx) = std::sync::mpsc::channel();
         let (requests, requests_rx) = std::sync::mpsc::channel();
         let (greetings, greetings_rx) = std::sync::mpsc::channel();
         let spoken: service::SpokenTable = Default::default();
@@ -360,6 +375,7 @@ impl LeaderEnds {
             service: service::Updater {
                 commands: commands_rx,
                 reports,
+                egress: asks,
                 requests: requests_rx,
                 greetings,
                 exits,
@@ -367,6 +383,10 @@ impl LeaderEnds {
                 wake: activity,
                 processes: Arc::clone(&table),
                 spoken: Arc::clone(&spoken),
+            },
+            egress: EgressLink {
+                asks: asks_rx,
+                answers: ToService::new(commands.clone(), wake.clone()),
             },
             link: processes::ProcessLink {
                 requests: ToService::new(requests, wake.clone()),
@@ -483,6 +503,7 @@ impl Starting {
             let LeaderEnds {
                 service,
                 link,
+                egress,
                 awake,
                 table,
                 spoken,
@@ -496,7 +517,11 @@ impl Starting {
                     (served, stop)
                 })
                 .context("starting the daemon's service")?;
-            (Some(address), thread, Some((link, awake, table, spoken)))
+            (
+                Some(address),
+                thread,
+                Some((link, egress, awake, table, spoken)),
+            )
         } else {
             let Some((leader, version)) = join_leader(&options, &mut stop)? else {
                 return Ok(None);
@@ -572,21 +597,27 @@ impl Daemon {
         thread: JoinHandle<Served>,
         ends: Option<(
             processes::ProcessLink,
+            EgressLink,
             std::sync::mpsc::Receiver<()>,
             service::ProcessTable,
             service::SpokenTable,
         )>,
     ) -> Self {
-        let (link, awake, table, spoken) = match ends {
-            Some((link, awake, table, spoken)) => {
-                (Some(link), Some(awake), Some(table), Some(spoken))
-            }
-            None => (None, None, None, None),
+        let (link, egress, awake, table, spoken) = match ends {
+            Some((link, egress, awake, table, spoken)) => (
+                Some(link),
+                Some(egress),
+                Some(awake),
+                Some(table),
+                Some(spoken),
+            ),
+            None => (None, None, None, None, None),
         };
         Self {
             table,
             spoken,
             link: std::sync::Mutex::new(link),
+            egress: std::sync::Mutex::new(egress),
             awake: std::sync::Mutex::new(awake),
             address,
             requested,
@@ -623,6 +654,7 @@ impl Daemon {
         let LeaderEnds {
             service: ends,
             link,
+            egress,
             awake,
             table,
             spoken,
@@ -640,7 +672,7 @@ impl Daemon {
             handoff,
             wake,
             thread,
-            leader.then_some((link, awake, table, spoken)),
+            leader.then_some((link, egress, awake, table, spoken)),
         ))
     }
 
@@ -730,6 +762,12 @@ impl Daemon {
             .as_ref()
             .map(|spoken| ::service::lock(spoken).clone())
             .unwrap_or_default()
+    }
+
+    /// The ends of the engines' outbound connection asks: `None` on a member daemon, and once
+    /// taken, `None` again: one owner carries them out.
+    pub(crate) fn egress_link(&self) -> Option<EgressLink> {
+        ::service::lock(&self.egress).take()
     }
 
     /// The updater's ends of this node's service: `None` on a member daemon,

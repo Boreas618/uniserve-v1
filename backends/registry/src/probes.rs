@@ -259,7 +259,7 @@ pub fn close_probe(probe: &mut dyn evoserve::probe::Probe, closed: Closed) -> Ve
     }
 
     let observer = Observer::new();
-    let mut objects = observer.objects(Arc::new(Unread));
+    let mut objects = observer.objects(Arc::new(Unread), Arc::new(crate::Unreachable));
     // The probe runs as an instance of its own, lent the observer's services.
     if let Ok(instance) = objects.instantiate() {
         objects.enter(instance);
@@ -329,10 +329,11 @@ impl Observer {
     }
 
     /// The object table of a probe's instance: the services every host lends, reading the
-    /// deployment's `series` and writing its metrics to this observer, with the span closing
+    /// deployment's `series`, dialing through `egress` and writing its metrics to this observer,
+    /// with the span closing
     /// and its requests (`SpanStore`, `RequestStore`).
-    fn objects(&self, series: Arc<dyn Series>) -> Objects {
-        let mut objects = Objects::new(series, Arc::new(self.clone()));
+    fn objects(&self, series: Arc<dyn Series>, egress: Arc<dyn crate::Egress>) -> Objects {
+        let mut objects = Objects::new(series, Arc::new(self.clone()), egress);
         objects.register_service::<dyn SpanStoreObject>(Box::new(self.clone()), Access::Read);
         objects.register_service::<dyn RequestStoreObject>(Box::new(self.clone()), Access::Read);
         objects
@@ -431,10 +432,11 @@ impl Runtime {
         module: Option<&crate::Module>,
         functions: &[Function],
         series: Arc<dyn Series>,
+        egress: Arc<dyn crate::Egress>,
         budget: crate::Budget,
     ) -> Result<Self> {
         let observer = Observer::new();
-        let objects = observer.objects(series);
+        let objects = observer.objects(series, egress);
         let mut registry = Registry::with_builtins(builtins, module, objects, budget)?;
         let probes = Probes::attach(&mut registry, functions);
 

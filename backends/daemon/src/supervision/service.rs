@@ -648,6 +648,15 @@ fn same_process(
         && row.generation == process.generation
 }
 
+/// Whether `report` is an engine's outbound connection ask rather than a report the updater reads.
+fn asks_egress(report: &process::Report) -> bool {
+    use process::report::Kind;
+    matches!(
+        report.kind,
+        Some(Kind::Dial(_) | Kind::Send(_) | Kind::Receive(_) | Kind::Hangup(_))
+    )
+}
+
 /// The updater's ends of the leader's service, which the service thread holds: the commands and
 /// requests the updater sends, and where the service sends what it sees.
 pub(crate) struct Updater {
@@ -657,6 +666,9 @@ pub(crate) struct Updater {
     /// Where each `Upstream::Report` an engine sends on its process link goes, with the engine
     /// that sent it.
     pub(crate) reports: Sender<(u64, process::Report)>,
+    /// Where each outbound connection ask an engine sends on its process link goes, with the
+    /// engine that sent it (`supervision::EgressLink`): the node carries it out, not the updater.
+    pub(crate) egress: Sender<(u64, process::Report)>,
     /// The updater's requests, each with where its reply goes: a request for this node gets its
     /// reply at once, one for another node when that node's daemon's reply arrives.
     pub(crate) requests: Receiver<(Request, Sender<Reply>)>,
@@ -960,7 +972,12 @@ impl LeaderService {
                 Ok(Some(Upstream {
                     kind: Some(upstream::Kind::Report(report)),
                 })) => match role {
-                    // An engine reports on its process link; the updater reads every report.
+                    // An engine asks for its packages' outbound connections on its process link,
+                    // which the node carries out.
+                    Role::Process(engine) if asks_egress(&report) => {
+                        let _ = self.updater.egress.send((engine, report));
+                    }
+                    // An engine reports on its process link; the updater reads every other report.
                     Role::Process(engine) => {
                         let _ = self.updater.reports.send((engine, report));
                         let _ = self.updater.wake.send(());

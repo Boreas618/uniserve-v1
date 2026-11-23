@@ -23,6 +23,7 @@ fn builtins(functions: &[Function]) -> Runtime {
         None,
         functions,
         std::sync::Arc::new(Unread),
+        std::sync::Arc::new(registry::Unreachable),
         Budget::MODEL,
     )
     .expect("the probes attach")

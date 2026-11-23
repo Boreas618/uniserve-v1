@@ -18,6 +18,7 @@
 //! not replace the image gives the machine back to this one ([`Held`]).
 
 pub mod command;
+mod egress;
 pub(crate) mod listener;
 pub(crate) mod ready;
 pub(crate) mod shm;
@@ -146,6 +147,10 @@ pub(crate) struct ConnectionRecord {
     pub(crate) id: ConnId,
     #[serde(default)]
     pub(crate) listener: ListenerId,
+    /// The address a package dialed, for an outbound connection, whose bytes the next image
+    /// keeps for the package's reads as this one did.
+    #[serde(default)]
+    pub(crate) dialed: Option<String>,
     pub(crate) unix: bool,
     pub(crate) rx_read_pos: usize,
     pub(crate) rx_write_pos: usize,
@@ -221,7 +226,15 @@ impl Socket {
 
 /// Per-connection OS state paired with its entry in [`Connections`].
 struct LiveConnection {
+    /// The listener that accepted it; [`CLIENT_LISTENER`] for a dialed connection, which
+    /// `dialed` names.
     listener: ListenerId,
+    /// The address a package dialed, for an outbound connection: its received bytes are read by
+    /// the package ([`ConnectionManager::receive`]), never handed to a handler.
+    dialed: Option<String>,
+    /// The peer of a dialed connection closed its side: the connection stays open until the
+    /// package read every byte received before the close.
+    eof: bool,
     unix: bool,
     /// A duplicate of the socket's descriptor: what the handover passes on, and what this
     /// image's reader and writer start again from when an exec does not happen.
@@ -246,9 +259,10 @@ enum Outbound {
 pub(crate) struct ConnectionManager {
     state: Mutex<ManagerState>,
     max_buffer_bytes: AtomicUsize,
-    /// The listeners' intake as the machine states it after its last step, `(open, taking)`
-    /// (`Connections::intake_open`, `Connections::taking`): what wakes the accept loops when an
-    /// exec stops or resumes the intake, and an exec's stop once every granted take settled.
+    /// The intake as the machine states it after its last step, `(open, outstanding)`
+    /// (`Connections::intake_open`, and `Connections::taking` plus `Connections::dialing`): what
+    /// wakes the accept loops when an exec stops or resumes the intake, and an exec's stop once
+    /// every granted take and dial settled.
     intake: watch::Sender<(bool, u64)>,
     /// Tracks whether `drive_accept` may initiate new `AcceptStart` cycles and how many
     /// `drive_accept` iterations are currently in flight (`(accept_open, accept_inflight)`).
@@ -415,6 +429,15 @@ impl ManagerState {
     }
 }
 
+/// The intake as an exec waits on it: whether the machine grants takes and dials, and how many
+/// takes and dials it granted that are not settled yet (C4: the handover starts at none).
+fn intake_of(machine: &Connections) -> (bool, u64) {
+    (
+        machine.intake_open(),
+        machine.taking().saturating_add(machine.dialing()),
+    )
+}
+
 /// The refusal among `outputs`, if the machine refused the input that gave them.
 fn refusal(outputs: &[Output]) -> Option<&ConnectionFault> {
     outputs.iter().find_map(|output| match output {
@@ -500,7 +523,7 @@ impl ConnectionManager {
         }
 
         let (machine, adopted) = Connections::restore(handoff.machine);
-        let intake = (machine.intake_open(), machine.taking());
+        let intake = intake_of(&machine);
         let engine = machine.engine_alive().then(|| machine.engine_gen());
         let default_limit =
             proto::config::REQUEST_BODY_BYTES.saturating_add(proto::config::REQUEST_HEAD_BYTES);
@@ -528,6 +551,7 @@ impl ConnectionManager {
                     &mut state,
                     record.id,
                     record.listener,
+                    record.dialed,
                     record.unix,
                     socket_fd,
                     stream,
@@ -540,7 +564,7 @@ impl ConnectionManager {
             }
             manager
                 .intake
-                .send_replace((state.machine.intake_open(), state.machine.taking()));
+                .send_replace(intake_of(&state.machine));
         }
         Ok(manager)
     }
@@ -576,9 +600,13 @@ impl ConnectionManager {
         self.drive_pending();
     }
 
-    /// Returns which listener accepted `id`, if `id` is currently live.
+    /// Returns which listener accepted `id`, if `id` is currently live and was accepted.
     pub(crate) fn listener_of(&self, id: ConnId) -> Option<ListenerId> {
-        service::lock(&self.state).live.get(&id).map(|c| c.listener)
+        service::lock(&self.state)
+            .live
+            .get(&id)
+            .filter(|c| c.dialed.is_none())
+            .map(|c| c.listener)
     }
 
     /// Runs the accept loop on `listener` under [`CLIENT_LISTENER`] until `accepting` is cancelled.
@@ -643,7 +671,7 @@ impl ConnectionManager {
     pub(crate) fn take(self: &Arc<Self>, listener: ListenerId) -> Option<Take> {
         let mut state = service::lock(&self.state);
         let outputs = state.step(Input::Take { listener });
-        let intake = (state.machine.intake_open(), state.machine.taking());
+        let intake = intake_of(&state.machine);
         drop(state);
         self.intake.send_replace(intake);
         let grant = outputs.into_iter().find_map(|output| match output {
@@ -660,7 +688,7 @@ impl ConnectionManager {
     fn step_intake(&self, input: Input) {
         let mut state = service::lock(&self.state);
         let _ = state.step(input);
-        let intake = (state.machine.intake_open(), state.machine.taking());
+        let intake = intake_of(&state.machine);
         drop(state);
         self.intake.send_replace(intake);
     }
@@ -718,7 +746,7 @@ impl ConnectionManager {
         state.next_id = state.next_id.saturating_add(1);
         let outputs = state.step(grant.accepted(id));
         self.intake
-            .send_replace((state.machine.intake_open(), state.machine.taking()));
+            .send_replace(intake_of(&state.machine));
         let accepted = outputs.iter().any(
             |output| matches!(output, Output::Accepted(accepted) if accepted.connection() == id),
         );
@@ -731,7 +759,7 @@ impl ConnectionManager {
                 "the connections machine refused connection {id}: {fault}"
             )));
         }
-        self.attach(&mut state, id, listener_id, unix, fd, stream, shutdown);
+        self.attach(&mut state, id, listener_id, None, unix, fd, stream, shutdown);
         Ok(id)
     }
 
@@ -852,7 +880,7 @@ impl ConnectionManager {
         let stop = AcceptStop {
             manager: Arc::clone(self),
         };
-        let _ = intake.wait_for(|(_, taking)| *taking == 0).await;
+        let _ = intake.wait_for(|(_, outstanding)| *outstanding == 0).await;
         stop
     }
 
@@ -966,6 +994,7 @@ impl ConnectionManager {
             records.push(ConnectionRecord {
                 id,
                 listener: conn.listener,
+                dialed: conn.dialed.clone(),
                 unix: conn.unix,
                 rx_read_pos: 0,
                 rx_write_pos: unread.len(),
@@ -1041,8 +1070,9 @@ impl ConnectionManager {
             let state = service::lock(&self.state);
             state
                 .live
-                .keys()
-                .copied()
+                .iter()
+                .filter(|(_, conn)| conn.dialed.is_none())
+                .map(|(&id, _)| id)
                 .filter(|&id| !state.machine.unread(id).is_empty())
                 .collect()
         };
@@ -1059,7 +1089,8 @@ impl ConnectionManager {
     pub(crate) fn drive_if_pending(self: &Arc<Self>, id: ConnId) {
         let has_unread = {
             let state = service::lock(&self.state);
-            state.live.contains_key(&id) && !state.machine.unread(id).is_empty()
+            state.live.get(&id).is_some_and(|conn| conn.dialed.is_none())
+                && !state.machine.unread(id).is_empty()
         };
         if has_unread {
             let mgr = Arc::clone(self);
@@ -1081,17 +1112,18 @@ impl ConnectionManager {
         service::lock(&self.state).machine.engine_gen()
     }
 
-    /// Serves connection `id`'s socket, which the machine accepted: records it and spawns its
-    /// reader and writer.
+    /// Serves connection `id`'s socket, which the machine accepted or established: records it
+    /// and spawns its reader and writer. `dialed` is the address of an outbound connection.
     #[expect(
         clippy::too_many_arguments,
-        reason = "binds the manager's state, connection id, listener id, socket kind, fd, stream, and shutdown token"
+        reason = "binds the manager's state, connection id, listener id, dialed address, socket kind, fd, stream, and shutdown token"
     )]
     fn attach(
         self: &Arc<Self>,
         state: &mut ManagerState,
         id: ConnId,
         listener: ListenerId,
+        dialed: Option<String>,
         unix: bool,
         fd: OwnedFd,
         stream: Either<TcpStream, UnixStream>,
@@ -1110,6 +1142,8 @@ impl ConnectionManager {
             id,
             LiveConnection {
                 listener,
+                dialed,
+                eof: false,
                 unix,
                 fd,
                 outbound,
@@ -1182,6 +1216,11 @@ impl ConnectionManager {
                 Vec::new()
             }
             Ended::Closed => {
+                // The peer of a dialed connection is gone: the connection stays open with its
+                // unread bytes until the package read them ([`Self::receive`]), which closes it.
+                if self.peer_closed(id) {
+                    return writer.await.unwrap_or_default();
+                }
                 // The peer is gone: the machine closes the connection, whose writer ends once
                 // it wrote what it was handed before the close.
                 self.on_close(id);
@@ -1262,10 +1301,30 @@ impl ConnectionManager {
         let max_buf = self.max_buffer_bytes.load(Ordering::Relaxed);
         let oversized = {
             let mut state = service::lock(&self.state);
-            if !state.live.contains_key(&id) {
+            let Some(conn) = state.live.get(&id) else {
+                return;
+            };
+            let dialed = conn.dialed.is_some();
+            let buffered = state.machine.unread(id).len();
+            if dialed {
+                // A package reads a dialed connection's bytes when it asks: they wait in the
+                // machine, bounded as a request is, and a peer that sends more than a package
+                // reads loses the connection rather than the daemon its memory.
+                let input = if max_buf > 0 && buffered.saturating_add(bytes.len()) > max_buf {
+                    warn!(conn = id, "a dialed connection's unread bytes exceed the buffer; it closes");
+                    Input::Close { connection: id }
+                } else {
+                    Input::Read {
+                        connection: id,
+                        bytes: bytes.to_vec(),
+                    }
+                };
+                let outputs = state.step(input);
+                if let Some(fault) = refusal(&outputs) {
+                    warn!(conn = id, %fault, "the connections machine refused received bytes");
+                }
                 return;
             }
-            let buffered = state.machine.unread(id).len();
             if max_buf > 0 && buffered.saturating_add(bytes.len()) > max_buf {
                 // The daemon's own answer to a request beyond the buffer, under the live engine's
                 // generation; with no engine alive the connection closes without one.
@@ -1303,7 +1362,10 @@ impl ConnectionManager {
         loop {
             let (call, consumer, abandon, _flight) = {
                 let mut state = service::lock(&self.state);
-                if !state.accept_open || !state.live.contains_key(&id) {
+                // A dialed connection's bytes are the package's to read, never a handler's.
+                if !state.accept_open
+                    || !state.live.get(&id).is_some_and(|conn| conn.dialed.is_none())
+                {
                     return;
                 }
                 let len = state.machine.unread(id).len();

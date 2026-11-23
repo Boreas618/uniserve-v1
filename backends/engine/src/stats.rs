@@ -4,7 +4,7 @@
 //! scheduler ([`take`]) for the daemon's observation store.
 //!
 //! Every host of the process lends a package the same services through one object table
-//! ([`objects`]): the base's clock, the log, and these.
+//! ([`objects`]): the base's clock, the log, outbound connections, and these.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -187,11 +187,13 @@ impl registry::Sink for Written {
 }
 
 /// The object table every host of the process builds on ([`registry::Objects::new`]): its
-/// packages read the series of [`store`] and write their metrics for the next report.
+/// packages read the series of [`store`], write their metrics for the next report, and dial
+/// through the process's link to its daemon ([`crate::process::egress::egress`]).
 pub(crate) fn objects() -> Objects {
     Objects::new(
         Arc::clone(store()) as Arc<dyn registry::Series>,
         Arc::new(Written),
+        crate::process::egress::egress(),
     )
 }
 

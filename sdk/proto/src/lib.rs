@@ -84,7 +84,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, JOBS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, CONNECTIONS);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -152,6 +152,13 @@ pub const SERIES: u32 = 24;
 /// agreed on an earlier version answers a background request and every operation on a record
 /// `501`.
 pub const JOBS: u32 = 25;
+
+/// The version of the engine interface in which an engine's packages dial outbound connections
+/// through the leader daemon (`process::Report::dial`, `send`, `receive`, `hangup`, answered by
+/// `process::Command::dialed`, `sent`, `received`, `hung_up`), which carries them over its
+/// `Connections` machine to the addresses of `server_config.egress`. An engine whose process link
+/// agreed on an earlier version asks for none, and its packages' dials fail.
+pub const CONNECTIONS: u32 = 26;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

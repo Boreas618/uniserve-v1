@@ -78,6 +78,7 @@ fn the_built_in_allocator_answers_every_call_within_a_schedules_fuel() {
     let mut objects = registry::Objects::new(
         std::sync::Arc::new(registry::Unread),
         std::sync::Arc::new(registry::Discard),
+        std::sync::Arc::new(registry::Unreachable),
     );
     objects.register_service::<dyn AllocatorHostObject>(Box::new(Host), registry::Access::Read);
     let builtins = registry::tree_builtins().expect("the built-in packages build");

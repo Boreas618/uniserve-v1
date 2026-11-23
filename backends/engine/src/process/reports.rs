@@ -314,7 +314,8 @@ impl MainProcess {
     /// read costs its record and not the engine's service.
     pub(super) fn report(&mut self, report: proto::process::Report) {
         tracing::info!(report = ?report.kind, "reporting to the daemon");
-        let Some(process) = self.process.as_mut() else {
+        let mut link = service::lock(&self.process);
+        let Some(process) = link.as_mut() else {
             tracing::debug!("the process interface closed; a report goes nowhere");
             return;
         };

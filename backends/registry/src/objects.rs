@@ -155,6 +155,13 @@ pub trait InterfaceBackend: Send + 'static {
         Ok(Vec::new())
     }
 
+    /// Whether the backend's calls do work on the calling instance's behalf, so the wall-clock
+    /// time each takes is charged to the deadline of the base's call into the instance, as a
+    /// charged service's is ([`Objects::register_charged_service`]).
+    fn charged(&self) -> bool {
+        false
+    }
+
     /// Executes `method` on `handle` after every handle and access check has passed.
     fn call(
         &mut self,
@@ -495,15 +502,21 @@ pub struct Objects {
 impl Objects {
     /// The object table every host builds on: the services every module instance is lent
     /// whatever interface it implements — the base's clock (`Clock`, [`crate::clock`]), the log
-    /// (`Log`), the metrics it writes, which go to `sink`, and the time series it reads, read
-    /// from `series` (`Stats`, and the `Series` handles `Stats` lends). A host adds the services
-    /// of its interface to it ([`Self::register_service`]).
-    pub fn new(series: Arc<dyn crate::Series>, sink: Arc<dyn crate::Sink>) -> Self {
+    /// (`Log`), the metrics it writes, which go to `sink`, the time series it reads, read
+    /// from `series` (`Stats`, and the `Series` handles `Stats` lends), and the outbound
+    /// connections it dials, carried by `egress` (`Connection`, [`crate::egress`]). A host adds
+    /// the services of its interface to it ([`Self::register_service`]).
+    pub fn new(
+        series: Arc<dyn crate::Series>,
+        sink: Arc<dyn crate::Sink>,
+        egress: Arc<dyn crate::Egress>,
+    ) -> Self {
         let mut objects = Self::empty();
         objects.register_service::<dyn ClockObject>(Box::new(BaseClock), Access::Read);
         objects.register_service::<dyn LogObject>(Box::new(PackageLog), Access::Write);
         objects.register_backend_service(crate::stats::StatsBackend(sink), Access::Write);
         objects.register_backend(crate::stats::SeriesBackend(series));
+        objects.register_backend_service(crate::egress::ConnectionBackend(egress), Access::Write);
         objects
     }
 
@@ -926,6 +939,12 @@ impl Objects {
         {
             let required = backend.access(method);
             handles.check(resolved, found_interface, required)?;
+            if backend.charged() {
+                let entered = crate::current_epoch_acquire();
+                let reply = backend.dispatch(handles, resolved, method, input);
+                self.charged += crate::current_epoch_acquire().saturating_sub(entered);
+                return reply;
+            }
             return backend.dispatch(handles, resolved, method, input);
         }
 
@@ -1238,7 +1257,11 @@ mod tests {
     #[test]
     fn no_handle_is_0_and_services_are_lent_when_an_instance_starts() {
         const CLOCK: &str = <dyn ClockObject as Interface>::NAME;
-        let mut objects = Objects::new(Arc::new(crate::Unread), Arc::new(crate::Discard));
+        let mut objects = Objects::new(
+                Arc::new(crate::Unread),
+                Arc::new(crate::Discard),
+                Arc::new(crate::Unreachable),
+            );
         objects.register_backend(CounterBackend { calls: 0 });
         let first = objects.instantiate().unwrap();
         let second = objects.instantiate().unwrap();
