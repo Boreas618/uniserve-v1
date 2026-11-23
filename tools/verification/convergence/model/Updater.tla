@@ -126,8 +126,10 @@ SetCont(w, c) == [w EXCEPT !.d.cont = c]
 Ticket(w) == w.d.ticket
 Ask(w, m) == Send([w EXCEPT !.d.ticket = @ + 1, !.d.asked = @ \cup {w.d.ticket}], m)
 
-Cmd(w, node, kind) == Send(w, [k |-> kind, to |-> node.launch])
-SwitchCmd(w, node, g) == Send(w, [k |-> "switch", to |-> node.launch, g |-> g])
+\* A generation command names the update that sends it, and the engine echoes that number in the
+\* reports the command causes.
+Cmd(w, node, kind) == Send(w, [k |-> kind, to |-> node.launch, n |-> U(w).n])
+SwitchCmd(w, node, g) == Send(w, [k |-> "switch", to |-> node.launch, g |-> g, n |-> U(w).n])
 PromoteCmd(w, node, recompute, grow) ==
     Send(w, [k |-> "promote", to |-> node.launch, recompute |-> recompute, grow |-> grow])
 DrainCmd(w, node, epoch, shrink) ==
@@ -700,14 +702,21 @@ NodeOf(u, host, launch) ==
 
 IsFailure(r) == r.k \in {"fault"}
 
+\* The reports of a generation's preparation, switch and rollback, which name the update whose
+\* command caused them.
+UpdateReports == {"prepared", "prepare_failed", "switched", "rolled_back"}
+
 \* An ask for room no update makes room for is refused.
 RefuseRoom(w, launch, r) ==
     IF r.k = "room_wanted" THEN Send(w, [k |-> "room", to |-> launch, id |-> r.id, refused |-> TRUE]) ELSE w
 
+\* Hazard `UntaggedReports`: a report of another update is taken as this update's.
 GenerationReport(w, i, r) ==
     LET u == U(w)
-    \* A program update commands its engines nothing: no report answers what it awaits.
+    \* A program update commands its engines nothing: no report answers what it awaits. A report
+    \* that another update's command caused answers nothing this update awaits.
     IN IF u.program.on THEN w
+       ELSE IF r.k \in UpdateReports /\ r.n # u.n /\ "UntaggedReports" \notin Hazards THEN w
        ELSE IF u.phase = "preparing" THEN
           IF r.k = "prepared"
           THEN SetU(SetU(w, "nodes", [u.nodes EXCEPT ![i].gen = r.g]), "acked", u.acked \cup {i})

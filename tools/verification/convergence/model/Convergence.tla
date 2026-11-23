@@ -85,7 +85,7 @@ VARIABLES
     hellos,     \* events not yet taken by the daemon: hellos, reports and exits, each in order
     reports,
     exits,
-    eng,        \* each launch: [life, gst, gen, next, numbered, whole, shrink, helloed]
+    eng,        \* each launch: [life, gst, gen, next, numbered, whole, shrink, helloed, update]
     faults,     \* faults, losses and failed captures still possible
     asks,       \* each executor's effects to carry out, in the order asked
     replies,    \* the ends of effects not yet taken by the daemon, in the order they ended
@@ -139,7 +139,7 @@ Init ==
                             [] Info[l].kind = "standby" -> "parked"
                             [] OTHER -> "absent",
                  gst |-> "steady", gen |-> 1, next |-> 0, numbered |-> 1, whole |-> FALSE,
-                 shrink |-> FALSE, helloed |-> FALSE]]
+                 shrink |-> FALSE, helloed |-> FALSE, update |-> 0]]
     /\ faults = Faults
     /\ asks = [x \in Executors |-> << >>]
     /\ replies = << >>
@@ -449,8 +449,10 @@ Receive(l) ==
           /\ IF ~Alive(l) THEN
                 UNCHANGED <<eng, reports, stream, graph, released, switching, pages>>
              ELSE CASE m.k = "prepare" /\ e.life = "serving" /\ e.gst = "steady" ->
+                    \* The engine keeps the number of the update it prepares for, which every
+                    \* report of the generation's preparation, switch and rollback echoes.
                     /\ eng' = [eng EXCEPT ![l].gst = "preparing", ![l].next = e.numbered + 1,
-                                          ![l].numbered = e.numbered + 1]
+                                          ![l].numbered = e.numbered + 1, ![l].update = m.n]
                     /\ UNCHANGED <<reports, stream, graph, released, switching, pages>>
                [] m.k = "switch" /\ e.gst = "prepared" /\ e.next = m.g ->
                     IF IsHead(l)
@@ -459,7 +461,7 @@ Receive(l) ==
                          /\ switching' = [switching EXCEPT ![l] = {}]
                          /\ UNCHANGED <<reports, graph, released, pages>>
                     ELSE /\ eng' = [eng EXCEPT ![l].gst = "trial"]
-                         /\ Report(l, [k |-> "switched", g |-> m.g])
+                         /\ Report(l, [k |-> "switched", g |-> m.g, n |-> m.n])
                          /\ UNCHANGED <<stream, graph, released, switching, pages>>
                [] m.k = "commit" /\ e.gst = "trial" ->
                     /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].gen = e.next, ![l].next = 0]
@@ -469,11 +471,11 @@ Receive(l) ==
                [] m.k = "rollback" /\ e.gst \in {"preparing", "prepared"} ->
                     \* What the preparation built is given back; nothing served it.
                     /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].next = 0]
-                    /\ Report(l, [k |-> "rolled_back"])
+                    /\ Report(l, [k |-> "rolled_back", n |-> m.n])
                     /\ UNCHANGED <<stream, graph, released, switching, pages>>
                [] m.k = "rollback" /\ e.gst \in {"switching", "trial"} ->
                     /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].next = 0]
-                    /\ Report(l, [k |-> "rolled_back"])
+                    /\ Report(l, [k |-> "rolled_back", n |-> m.n])
                     /\ IF IsHead(l) /\ "RollbackPerRank" \notin Hazards
                        THEN Job(l, [k |-> "rollback", g |-> e.next, kept |-> e.gen]) ELSE UNCHANGED stream
                     /\ graph' = IF IsHead(l) /\ "RollbackPerRank" \in Hazards
@@ -506,11 +508,11 @@ Receive(l) ==
 PrepareEnds(l) ==
     /\ eng[l].gst = "preparing" /\ Alive(l)
     /\ \/ /\ eng' = [eng EXCEPT ![l].gst = "prepared"]
-          /\ Report(l, [k |-> "prepared", g |-> eng[l].next])
+          /\ Report(l, [k |-> "prepared", g |-> eng[l].next, n |-> eng[l].update])
           /\ UNCHANGED faults
        \/ /\ faults > 0 /\ faults' = faults - 1
           /\ eng' = [eng EXCEPT ![l].gst = "steady", ![l].next = 0]
-          /\ Report(l, [k |-> "prepare_failed"])
+          /\ Report(l, [k |-> "prepare_failed", n |-> eng[l].update])
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, effectVars, batchVars, blockVars>>
 
 \* A rank's capture thread captures one bucket of the prepared generation.
@@ -551,7 +553,7 @@ SwitchEnds(w) ==
     /\ eng[w].gst = "switching" /\ eng[w].whole /\ Alive(w)
     /\ \A r \in RanksOf(w) : Alive(r) => pos[r] > WholeIndex(w)
     /\ eng' = [eng EXCEPT ![w].gst = "trial"]
-    /\ Report(w, [k |-> "switched", g |-> eng[w].next])
+    /\ Report(w, [k |-> "switched", g |-> eng[w].next, n |-> eng[w].update])
     /\ IF "ReleaseAtSwitch" \in Hazards THEN Job(w, [k |-> "release", g |-> eng[w].gen]) ELSE UNCHANGED stream
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, effectVars, pos, graph, installed, released,
                    switching, ran, misrun, rolledAt, rolledGens, blockVars>>
@@ -563,7 +565,7 @@ GoesBack(w) ==
     /\ faults' = faults - 1
     /\ eng' = [eng EXCEPT ![w].gst = "steady", ![w].next = 0]
     /\ Job(w, [k |-> "rollback", g |-> eng[w].next, kept |-> eng[w].gen])
-    /\ Report(w, [k |-> "rolled_back"])
+    /\ Report(w, [k |-> "rolled_back", n |-> eng[w].update])
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, effectVars, pos, graph, installed, released, switching,
                    ran, misrun, rolledAt, rolledGens, blockVars>>
 
