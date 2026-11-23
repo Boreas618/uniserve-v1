@@ -56,15 +56,15 @@ impl Checkpoint {
         base::checkpoint_file(self.id, name)
     }
 
-    /// This rank's place in the group of the block that computes the pipeline component
-    /// `component` (its directory, such as `text_encoder`): the mesh its weights are read and
-    /// its collectives run under.
+    /// This rank's place in the block `block` of the model ([`crate::model::Model::blocks`]),
+    /// as the deployment places it: the mesh the block's weights are read and its collectives
+    /// run under. A model reads the parts of the blocks that hold the rank and no other.
     ///
     /// # Errors
     ///
-    /// No block of the deployment computes the component.
-    pub fn mesh(&self, component: &str) -> Result<crate::mesh::DeviceMesh> {
-        base::checkpoint_mesh(self.id, component)
+    /// The deployment places this rank in no block `block`.
+    pub fn mesh(&self, block: &str) -> Result<crate::mesh::DeviceMesh> {
+        base::checkpoint_mesh(self.id, block)
     }
 
     /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).

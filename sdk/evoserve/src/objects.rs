@@ -31,7 +31,8 @@ pub trait CheckpointObject: Send {
     /// The entries `parts` names, concatenated along their first axis and viewed with the
     /// extents `shape`, read in element type `dtype` and laid out as `layout` states.
     fn select(&self, parts: &[Part], shape: &[u64], dtype: u32, layout: Layout) -> Result<u32>;
-    fn mesh(&self, component: &str) -> Result<DeviceMesh>;
+    /// This rank's place in the model's block `block`, as the deployment places it.
+    fn mesh(&self, block: &str) -> Result<DeviceMesh>;
     /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
     fn format(&self) -> String;
     /// The deployment's quantization policy (`model_config.quantization`).

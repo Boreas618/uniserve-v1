@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 use crate::checkpoint::Checkpoint;
 use crate::context::Context;
-use crate::mesh::DeviceMesh;
+use crate::mesh::{Axis, DeviceMesh};
 pub use crate::request::Forward;
 use crate::request::Request;
 use crate::tensor::Tensor;
@@ -43,7 +43,24 @@ pub trait Model: Sized + 'static {
     /// The contexts of one request.
     type Contexts: Contexts;
 
-    /// Opens the model on one rank, from the checkpoint and the rank's place in the mesh.
+    /// The blocks of the model the checkpoint holds: the parts a deployment's worker groups
+    /// place by name (`[worker_groups.blocks.<name>]`), each with the checkpoint components its
+    /// functions read, the functions it computes and the partitions it admits. The base places
+    /// a block's ranks from the deployment's statement of it, refuses a statement the block does
+    /// not admit, and lends each rank its place in every block that holds it
+    /// ([`Checkpoint::mesh`]).
+    ///
+    /// The default is the one block [`Block::MODEL`]: every function over the whole checkpoint,
+    /// split along the tensor, pipeline, sequence and expert axes, the rank's place in it being
+    /// the `mesh` [`Model::open`] takes.
+    fn blocks(checkpoint: &Checkpoint) -> Result<Vec<Block>> {
+        let _ = checkpoint;
+        Ok(vec![Block::model()])
+    }
+
+    /// Opens the model on one rank, from the checkpoint and the rank's place in the mesh: its
+    /// place in the [`Block::MODEL`] block, or [`DeviceMesh::WHOLE`] for a model whose blocks
+    /// are others, which reads its place in each of them from [`Checkpoint::mesh`].
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self>;
 
     /// Declares the contexts of a request. The base does every memory operation from this.
@@ -72,6 +89,64 @@ pub trait Model: Sized + 'static {
             "the model computes no logits of hidden states, so it scores no prompt",
         ))
     }
+}
+
+/// A part of a model that a deployment places on ranks by name, as [`Model::blocks`] declares
+/// it: the checkpoint components its functions read, the functions it computes, and how its
+/// ranks may divide it. A function belongs to one block, and a request's call of it runs on the
+/// ranks of that block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    /// The block's name in the deployment's layout (`[worker_groups.blocks.<name>]`).
+    pub name: String,
+    /// The checkpoint components (a pipeline's directories, such as `text_encoder`) the block's
+    /// functions read; empty for a flat checkpoint's own shards. A rank reads the components of
+    /// the blocks that hold it and no other.
+    pub components: Vec<String>,
+    /// The functions of the model the block computes; empty for every function.
+    pub functions: Vec<String>,
+    /// How the block's ranks may divide it.
+    pub partition: Partition,
+}
+
+impl Block {
+    /// The name of the block of a model that is one part: the whole model.
+    pub const MODEL: &'static str = "model";
+
+    /// The whole model as one block: every function over the checkpoint's own shards, its ranks
+    /// one model-parallel group along the tensor, pipeline, sequence and expert axes.
+    pub fn model() -> Self {
+        Self {
+            name: Self::MODEL.to_owned(),
+            components: Vec::new(),
+            functions: Vec::new(),
+            partition: Partition::Mesh(vec![
+                Axis::Tensor,
+                Axis::Pipeline,
+                Axis::Sequence,
+                Axis::Experts,
+            ]),
+        }
+    }
+
+    /// Whether the block computes `function`.
+    pub fn computes(&self, function: &str) -> bool {
+        self.functions.is_empty() || self.functions.iter().any(|named| named == function)
+    }
+}
+
+/// How the ranks of a block may divide it: the partitions the model's numerics admit, of which
+/// the deployment states one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Partition {
+    /// The block's ranks form one model-parallel group whose degrees lie along these axes of
+    /// the mesh: a deployment may state a degree above one on these axes alone, and the block's
+    /// ranks number the product of its degrees. A block of one rank holds it whole.
+    Mesh(Vec<Axis>),
+    /// Every rank of the block holds it whole and computes independent units of a request's
+    /// work (a video's decode rounds), which the base deals over the block's ranks
+    /// (`distribution = "temporal_units"`); a block of one rank needs no distribution.
+    Units,
 }
 
 /// One step's batch on one rank: the requests a schedule put together, their tokens, and their

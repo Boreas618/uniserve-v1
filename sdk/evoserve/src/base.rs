@@ -440,9 +440,9 @@ pub fn checkpoint_holds(checkpoint: u32, name: &str) -> Result<bool> {
     Proxy::<dyn CheckpointObject>::new(checkpoint).holds(name)
 }
 
-/// This rank's place in the group of the block that computes pipeline component `component`.
-pub fn checkpoint_mesh(checkpoint: u32, component: &str) -> Result<DeviceMesh> {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).mesh(component)
+/// This rank's place in the model's block `block`.
+pub fn checkpoint_mesh(checkpoint: u32, block: &str) -> Result<DeviceMesh> {
+    Proxy::<dyn CheckpointObject>::new(checkpoint).mesh(block)
 }
 
 /// The tensor `name` of the checkpoint, whole or sharded along `axis` by `split`, in element type
