@@ -447,14 +447,8 @@ impl Serving {
         }
         let (id, prompt, eligible, asked_at) = match &self.entries[slot] {
             Some(e) => {
-                let open = match e.question {
-                    Some(_) => true,
-                    None => false,
-                };
-                let ended = match e.ended {
-                    Some(_) => true,
-                    None => false,
-                };
+                let open = e.question.is_some();
+                let ended = e.ended.is_some();
                 (e.id, e.prompt, !ended && !e.reserved && !open, e.asked_at)
             },
             None => return,
@@ -518,10 +512,7 @@ impl Serving {
                     Some(q) => q == asked,
                     None => false,
                 };
-                let ended = match e.ended {
-                    Some(_) => true,
-                    None => false,
-                };
+                let ended = e.ended.is_some();
                 (answers && e.id == request, ended, e.asked_at)
             },
             None => (false, true, (0, 0)),
@@ -932,10 +923,7 @@ impl Serving {
             },
         };
         let running = match &self.entries[slot] {
-            Some(e) => match e.ended {
-                Some(_) => false,
-                None => true,
-            },
+            Some(e) => e.ended.is_none(),
             None => false,
         };
         if !running {
@@ -982,10 +970,7 @@ impl Serving {
             },
         };
         let idle = match &self.entries[slot] {
-            Some(e) => e.id == request && !e.reserved && e.rows == 0 && match e.ended {
-                Some(_) => false,
-                None => true,
-            },
+            Some(e) => e.id == request && !e.reserved && e.rows == 0 && e.ended.is_none(),
             None => false,
         };
         let runs = match self.contexts.reqs[slot].state {
@@ -1088,10 +1073,7 @@ impl Serving {
             },
         };
         let live = match &self.entries[slot] {
-            Some(e) => e.id == request && match e.ended {
-                Some(_) => false,
-                None => true,
-            },
+            Some(e) => e.id == request && e.ended.is_none(),
             None => false,
         };
         let waits = match self.contexts.reqs[slot].state {
@@ -1345,10 +1327,7 @@ impl Serving {
             },
         };
         let (idle, from) = match &self.entries[slot] {
-            Some(e) => (e.id == request && !e.reserved && e.rows == 0 && match e.ended {
-                Some(_) => false,
-                None => true,
-            }, e.group),
+            Some(e) => (e.id == request && !e.reserved && e.rows == 0 && e.ended.is_none(), e.group),
             None => (false, 0),
         };
         let held = match self.contexts.reqs[slot].state {
@@ -1455,10 +1434,7 @@ impl Serving {
                 }
                 match self.contexts.shared[group as usize].get(&digest) {
                     Some(entry) => {
-                        let unbound = match entry.id {
-                            Some(_) => false,
-                            None => true,
-                        };
+                        let unbound = entry.id.is_none();
                         if unbound {
                             keys.push((block, BlockKey {
                                 ver: entry.ver,
@@ -1713,10 +1689,7 @@ impl Serving {
             return false;
         }
         let ours = match &self.entries[slot] {
-            Some(e) => e.id == request && e.reserved && match e.ended {
-                Some(_) => false,
-                None => true,
-            },
+            Some(e) => e.id == request && e.reserved && e.ended.is_none(),
             None => false,
         };
         if !ours {
@@ -1767,10 +1740,7 @@ impl Serving {
             return;
         }
         let (ours, group, rows) = match &self.entries[slot] {
-            Some(e) => (e.id == request && e.reserved && match e.ended {
-                Some(_) => false,
-                None => true,
-            }, e.group, e.rows),
+            Some(e) => (e.id == request && e.reserved && e.ended.is_none(), e.group, e.rows),
             None => (false, 0, 0),
         };
         if !ours {
@@ -2084,10 +2054,7 @@ impl Serving {
                 };
                 let (function, prompt, rows, free) = match &self.entries[slot] {
                     Some(e) => (e.function, e.prompt, e.rows, e.id == request && !e.reserved && e.group == group
-                        && match e.ended {
-                        Some(_) => false,
-                        None => true,
-                    }),
+                        && e.ended.is_none()),
                     None => (0, 0, 0, false),
                 };
                 let runs = match self.contexts.reqs[slot].state {
@@ -2212,10 +2179,7 @@ impl Serving {
             return;
         }
         let (reserved, group, rows) = match &self.entries[slot] {
-            Some(e) => (e.id == request && e.reserved && match e.ended {
-                Some(_) => false,
-                None => true,
-            }, e.group, e.rows),
+            Some(e) => (e.id == request && e.reserved && e.ended.is_none(), e.group, e.rows),
             None => (false, 0, 0),
         };
         if !reserved {
@@ -2957,10 +2921,7 @@ fn take_outcome(results: &mut Vec<(RequestId, usize, RowOutcome)>, request: Requ
     {
         match rest.pop() {
             Some((r, slot, outcome)) => {
-                let first = r == request && match found {
-                    Some(_) => false,
-                    None => true,
-                };
+                let first = r == request && found.is_none();
                 if first {
                     found = Some(outcome);
                 } else {
@@ -3623,10 +3584,7 @@ impl Serving {
             return;
         }
         let (ours, reserved, rows) = match &self.entries[slot] {
-            Some(e) => (e.id == request && e.rows > 0 && match e.ended {
-                Some(_) => true,
-                None => false,
-            }, e.reserved, e.rows),
+            Some(e) => (e.id == request && e.rows > 0 && e.ended.is_some(), e.reserved, e.rows),
             None => (false, false, 0),
         };
         if !ours {
