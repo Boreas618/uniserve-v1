@@ -22,10 +22,9 @@ use uniserve::checkpoint::Selection;
 
 use crate::config::Config;
 use crate::kernels::{
-    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownArgs, ExpertDownPacked,
-    ExpertDownPackedArgs, ExpertUp, ExpertUpArgs, ExpertUpPacked, ExpertUpPackedArgs, Grouping,
-    PackScales, PackScalesArgs, Route, RouteArgs, SharedDownCombine, SharedDownCombineArgs,
-    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, supports_sm100_moe,
+    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownArgs, ExpertUp, ExpertUpArgs,
+    Grouping, Route, RouteArgs, SharedDownCombine, SharedDownCombineArgs, SharedUpSwigluQuant,
+    SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
 };
 use crate::linear::BlockScaled;
 
@@ -40,9 +39,6 @@ pub struct Experts {
     up_gate: (Tensor, Tensor),
     /// `[held, hidden, inter_local / 2]` U8 and `[held, hidden, inter_local / 32]`.
     down: (Tensor, Tensor),
-    /// Read-only 1D-TMA-packed `tcgen05` `32x128b` UE8M0 scale tables
-    /// `(up_gate_packed, down_packed)` packed once during `Model::open`.
-    packed_scales: Option<(Tensor, Tensor)>,
     /// The shared expert's `[w1 | w3]` and `w2`, sharded identically to the routed experts.
     shared_up_gate: BlockScaled,
     shared_down: BlockScaled,
@@ -268,34 +264,11 @@ impl Experts {
             _ => Parallel::Row(split),
         };
 
-        // Read-only 1D-TMA-packed UE8M0 scale tables packed once during `Model::open`:
-        //   - up_pack: `[held, 2*(inter/128) + has_half, hidden/128, 512]`
-        //   - dn_pack: `[held, hidden/128, ceil(inter/128), 512]`
-        let packed_scales = if supports_sm100_moe(count, hidden, inter_local, 16) {
-            let up_pack_tiles = 2 * (inter_local / 128) + usize::from(inter_local % 128 != 0);
-            let dn_pack_slabs = (inter_local / 32).div_ceil(4);
-            let mut up_packed =
-                Tensor::temporary(&[count, up_pack_tiles, hidden / 128, 512], DType::U8);
-            let mut down_packed =
-                Tensor::temporary(&[count, hidden / 128, dn_pack_slabs, 512], DType::U8);
-            call::<PackScales>(PackScalesArgs {
-                held: count,
-                up_scale: &up_gate.1,
-                down_scale: &down.1,
-                up_packed: &mut up_packed,
-                down_packed: &mut down_packed,
-            })?;
-            Some((up_packed, down_packed))
-        } else {
-            None
-        };
-
         Ok(Self {
             gate: BlockScaled::new(gate, hidden, experts, Parallel::None)?,
             bias,
             up_gate,
             down,
-            packed_scales,
             shared_up_gate: BlockScaled::from_parts(shared_up_weight, Some(shared_up_scale))?,
             shared_down: BlockScaled::new(shared_fp8.at("w2"), intermediate, hidden, row)?,
             held,
@@ -341,47 +314,25 @@ impl Experts {
             held,
             out: &mut aligned,
         })?;
-        if let Some((up_packed, down_packed)) = &self.packed_scales {
-            call::<ExpertUpPacked>(ExpertUpPackedArgs {
-                codes: x_codes,
-                scales: x_scales,
-                aligned: &aligned,
-                routes: &routes,
-                up_gate: &self.up_gate.0,
-                scale: up_packed,
-                limit: self.limit,
-                h_codes: &mut h_codes,
-                h_scales: &mut h_scales,
-            })?;
-            call::<ExpertDownPacked>(ExpertDownPackedArgs {
-                h_codes: &h_codes,
-                h_scales: &h_scales,
-                aligned: &aligned,
-                down: &self.down.0,
-                scale: down_packed,
-                out: &mut products,
-            })?;
-        } else {
-            call::<ExpertUp>(ExpertUpArgs {
-                codes: x_codes,
-                scales: x_scales,
-                aligned: &aligned,
-                routes: &routes,
-                up_gate: &self.up_gate.0,
-                scale: &self.up_gate.1,
-                limit: self.limit,
-                h_codes: &mut h_codes,
-                h_scales: &mut h_scales,
-            })?;
-            call::<ExpertDown>(ExpertDownArgs {
-                h_codes: &h_codes,
-                h_scales: &h_scales,
-                aligned: &aligned,
-                down: &self.down.0,
-                scale: &self.down.1,
-                out: &mut products,
-            })?;
-        }
+        call::<ExpertUp>(ExpertUpArgs {
+            codes: x_codes,
+            scales: x_scales,
+            aligned: &aligned,
+            routes: &routes,
+            up_gate: &self.up_gate.0,
+            scale: &self.up_gate.1,
+            limit: self.limit,
+            h_codes: &mut h_codes,
+            h_scales: &mut h_scales,
+        })?;
+        call::<ExpertDown>(ExpertDownArgs {
+            h_codes: &h_codes,
+            h_scales: &h_scales,
+            aligned: &aligned,
+            down: &self.down.0,
+            scale: &self.down.1,
+            out: &mut products,
+        })?;
         drop((h_codes, h_scales, aligned));
 
         let mut out = x.like();

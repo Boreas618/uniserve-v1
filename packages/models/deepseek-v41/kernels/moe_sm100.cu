@@ -5,23 +5,20 @@
 // standalone zero-scratch, zero-spill cubins via `uniserve_compile.cuda.cubin`).
 //
 // Architecture (TP4 Intermediate-Sharded MoE, `E=384/128, I=576, H=5120`):
-//   - `pack_scales_sm100`: one-time load-time UE8M0 scale packer invoked during
-//     `Model::open` before model weights are sealed read-only. Packs `up_gate`
-//     into `[held, 2*(I/128) + has_half, H/128, 512]` (stacking the trailing
-//     64-row gate + 64-row up slices into one 128-row tile) and `down` into
-//     `[held, H/128, ceil(I/128), 512]` (padding K-tail scales with 0x7F).
+//   - `align_sm100`: warp-parallel 256-thread route aligner.
 //   - `expert_up_direct_sm100` / `expert_up_direct_sk_sm100` /
 //     `expert_up_sk_reduce_sm100`: 7-warp direct-A-load persistent `tcgen05`
 //     UP + SwiGLU + per-32 E4M3 quantization (zero `gather_a`, SPLIT_K=2 at
-//     BS=1, SPLIT_K=1 at BS=8..32), supporting `I % 64 == 0` via stacked
-//     `BOX1=64` 2D-TMA for the trailing half tile.
-//   - `gather_a_sm100` + `expert_up_sm100`: 6-warp ALL-TMA persistent `tcgen05`
-//     UP + SwiGLU + quant for BS >= 64 and prefill (`BLOCK_M=16/32`).
-//   - `expert_dn_sm100`: 6-warp ALL-TMA `N=256` persistent `tcgen05` DOWN
-//     consuming `I=576` (`K=512+64`) natively with hardware `16U4_ALIGN16B`
-//     2D-TMA (`global_dim[0] = ceil(K/128)*128`, `global_dim[1] = rows - tail`)
-//     plus a race-free dedicated-mbarrier boundary guard on the single final
-//     row of the weight tensor (zero OOB reads, zero software unpack).
+//     BS=1, SPLIT_K=1 at BS=8..32), packing `32x128b` UE8M0 scales on the fly
+//     in Warp 4 directly from Storage Server raw scales (zero `Model::open`
+//     scale buffers).
+//   - `gather_a_sm100` + `expert_up_sm100`: 6-warp persistent `tcgen05`
+//     UP + SwiGLU + quant for BS >= 64 and prefill (`BLOCK_M=16/32`) with
+//     on-the-fly Warp 4 scale packing.
+//   - `expert_dn_sm100`: 6-warp `N=256` persistent `tcgen05` DOWN
+//     consuming `I=576` (`K=512+64`) natively with on-the-fly Warp 4 scale
+//     packing and hardware `16U4_ALIGN16B` 2D-TMA plus a race-free
+//     dedicated-mbarrier boundary guard on the single final row.
 //   - `shared_up_sk_sm100` / `shared_swiglu_quant_reduce_sm100` /
 //     `shared_up_swiglu_quant_sm100`: fused MXFP8 shared-expert up/gate GEMM +
 //     bounded SwiGLU + per-32 E4M3 quantization (Split-K for M <= 512).
@@ -367,179 +364,6 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
 #endif
 
 // ============================================================================
-// 1b. `pack_scales_sm100`: 1-CTA load-time UE8M0 scale packer invoked during
-//     `Model::open` so the packed scale tables remain immutable during forward.
-// ============================================================================
-#ifdef UNISERVE_KERNEL_PACK_SCALES
-extern "C" __global__ void __launch_bounds__(256) pack_scales_sm100(
-    const uint8_t* __restrict__ up_raw,
-    uint8_t* __restrict__ up_pack,
-    const uint8_t* __restrict__ dn_raw,
-    uint8_t* __restrict__ dn_pack,
-    int64_t held,
-    int64_t inter,
-    int64_t up_ks,
-    int64_t dn_rows,
-    int64_t dn_ks) {
-  __shared__ __align__(128) uint8_t s_buf[128 * 160];
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-
-  {
-    // 1. Pack `up_raw [held, 2*inter, up_ks]` -> `[held, 2*full_n + has_half, up_ks/4, 512]`.
-    //    When `inter % 128 == 64` (e.g., TP4 `inter = 576`), the trailing 64 rows of gate (`w1`)
-    //    and 64 rows of up (`w3`) are stacked into rows `[0..64)` and `[64..128)` of the final
-    //    128-row scale tile so one 512 B 1D-TMA feeds both halves of the stacked `BOX1=64` MMA.
-    const int full_n = static_cast<int>(inter >> 7);
-    const int has_half = static_cast<int>((inter >> 6) & 1);
-    const int pack_tiles = 2 * full_n + has_half;
-    const int up_slabs = static_cast<int>(up_ks >> 2);
-    const int64_t full_w = 2 * inter;
-    const int uks = static_cast<int>(up_ks);
-
-    for (int e = 0; e < static_cast<int>(held); ++e) {
-      const uint8_t* e_src = up_raw + static_cast<int64_t>(e) * full_w * up_ks;
-      uint8_t* e_dst =
-          up_pack + static_cast<int64_t>(e) * pack_tiles * static_cast<int64_t>(up_slabs) * 512;
-
-      for (int p = 0; p < 2 * full_n; ++p) {
-        int r0 = (p < full_n) ? (p * 128) : (static_cast<int>(inter) + (p - full_n) * 128);
-        const uint8_t* src = e_src + static_cast<int64_t>(r0) * up_ks;
-        uint8_t* dst = e_dst + static_cast<int64_t>(p) * static_cast<int64_t>(up_slabs) * 512;
-        for (int k0 = 0; k0 < uks; k0 += 160) {
-          int kc = (uks - k0 < 160) ? (uks - k0) : 160;
-          if (k0 == 0 && kc == uks && ((128 * kc) & 15) == 0 &&
-              (reinterpret_cast<uintptr_t>(src) & 15) == 0) {
-            for (int i = tid * 16; i < 128 * kc; i += 256 * 16) {
-              *reinterpret_cast<uint4*>(s_buf + i) = __ldg(reinterpret_cast<const uint4*>(src + i));
-            }
-          } else {
-            for (int idx = tid * 4; idx < 128 * kc; idx += 256 * 4) {
-              int r = idx / kc;
-              int c = idx - r * kc;
-              *reinterpret_cast<uint32_t*>(s_buf + idx) =
-                  __ldg(reinterpret_cast<const uint32_t*>(src + static_cast<int64_t>(r) * uks + k0 + c));
-            }
-          }
-          __syncthreads();
-          int slabs_c = kc >> 2;
-          int ks_base = k0 >> 2;
-          for (int ks = warp; ks < slabs_c; ks += 8) {
-            uint4 v;
-            v.x = *reinterpret_cast<const uint32_t*>(s_buf + (0 + lane) * kc + ks * 4);
-            v.y = *reinterpret_cast<const uint32_t*>(s_buf + (32 + lane) * kc + ks * 4);
-            v.z = *reinterpret_cast<const uint32_t*>(s_buf + (64 + lane) * kc + ks * 4);
-            v.w = *reinterpret_cast<const uint32_t*>(s_buf + (96 + lane) * kc + ks * 4);
-            reinterpret_cast<uint4*>(dst + static_cast<int64_t>(ks_base + ks) * 512)[lane] = v;
-          }
-          __syncthreads();
-        }
-      }
-
-      if (has_half) {
-        const uint8_t* sg = e_src + static_cast<int64_t>(full_n * 128) * up_ks;
-        const uint8_t* su = e_src + static_cast<int64_t>(inter + full_n * 128) * up_ks;
-        uint8_t* dst =
-            e_dst + static_cast<int64_t>(2 * full_n) * static_cast<int64_t>(up_slabs) * 512;
-        for (int k0 = 0; k0 < uks; k0 += 160) {
-          int kc = (uks - k0 < 160) ? (uks - k0) : 160;
-          int half_b = 64 * kc;
-          if (k0 == 0 && kc == uks && (half_b & 15) == 0 &&
-              (reinterpret_cast<uintptr_t>(sg) & 15) == 0 &&
-              (reinterpret_cast<uintptr_t>(su) & 15) == 0) {
-            for (int i = tid * 16; i < half_b; i += 256 * 16) {
-              *reinterpret_cast<uint4*>(s_buf + i) = __ldg(reinterpret_cast<const uint4*>(sg + i));
-              *reinterpret_cast<uint4*>(s_buf + half_b + i) =
-                  __ldg(reinterpret_cast<const uint4*>(su + i));
-            }
-          } else {
-            for (int idx = tid * 4; idx < half_b; idx += 256 * 4) {
-              int r = idx / kc;
-              int c = idx - r * kc;
-              *reinterpret_cast<uint32_t*>(s_buf + idx) =
-                  __ldg(reinterpret_cast<const uint32_t*>(sg + static_cast<int64_t>(r) * uks + k0 + c));
-              *reinterpret_cast<uint32_t*>(s_buf + half_b + idx) =
-                  __ldg(reinterpret_cast<const uint32_t*>(su + static_cast<int64_t>(r) * uks + k0 + c));
-            }
-          }
-          __syncthreads();
-          int slabs_c = kc >> 2;
-          int ks_base = k0 >> 2;
-          for (int ks = warp; ks < slabs_c; ks += 8) {
-            uint4 v;
-            v.x = *reinterpret_cast<const uint32_t*>(s_buf + (0 + lane) * kc + ks * 4);
-            v.y = *reinterpret_cast<const uint32_t*>(s_buf + (32 + lane) * kc + ks * 4);
-            v.z = *reinterpret_cast<const uint32_t*>(s_buf + (64 + lane) * kc + ks * 4);
-            v.w = *reinterpret_cast<const uint32_t*>(s_buf + (96 + lane) * kc + ks * 4);
-            reinterpret_cast<uint4*>(dst + static_cast<int64_t>(ks_base + ks) * 512)[lane] = v;
-          }
-          __syncthreads();
-        }
-      }
-    }
-
-    // 2. Pack `dn_raw [held, dn_rows, dn_ks]` -> `[held, dn_rows/128, (dn_ks+3)/4, 512]`.
-    //    For `inter % 128 == 64` (`dn_ks % 4 == 2`, e.g., `dn_ks = 18`), the trailing 2-byte slab
-    //    is padded with neutral `0x7F, 0x7F` UE8M0 scales.
-    const int dn_tiles = static_cast<int>(dn_rows >> 7);
-    const int dn_slabs = static_cast<int>((dn_ks + 3) >> 2);
-    const int dks = static_cast<int>(dn_ks);
-    for (int e = 0; e < static_cast<int>(held); ++e) {
-      for (int nt = 0; nt < dn_tiles; ++nt) {
-        const uint8_t* src =
-            dn_raw + (static_cast<int64_t>(e) * dn_rows + static_cast<int64_t>(nt) * 128) * dn_ks;
-        uint8_t* dst =
-            dn_pack + (static_cast<int64_t>(e) * dn_tiles + nt) * static_cast<int64_t>(dn_slabs) * 512;
-        for (int k0 = 0; k0 < dks; k0 += 160) {
-          int kc = (dks - k0 < 160) ? (dks - k0) : 160;
-          int tot = 128 * kc;
-          if (k0 == 0 && kc == dks && (tot & 15) == 0 &&
-              (reinterpret_cast<uintptr_t>(src) & 15) == 0) {
-            for (int i = tid * 16; i < tot; i += 256 * 16) {
-              *reinterpret_cast<uint4*>(s_buf + i) = __ldg(reinterpret_cast<const uint4*>(src + i));
-            }
-          } else if (k0 == 0 && kc == dks && (tot & 1) == 0 &&
-                     (reinterpret_cast<uintptr_t>(src) & 1) == 0) {
-            for (int i = tid * 2; i < tot; i += 256 * 2) {
-              *reinterpret_cast<uint16_t*>(s_buf + i) =
-                  __ldg(reinterpret_cast<const uint16_t*>(src + i));
-            }
-          } else {
-            for (int idx = tid; idx < tot; idx += 256) {
-              int r = idx / kc;
-              int c = idx - r * kc;
-              s_buf[idx] = __ldg(src + static_cast<int64_t>(r) * dks + k0 + c);
-            }
-          }
-          __syncthreads();
-          int slabs_c = (kc + 3) >> 2;
-          int ks_base = k0 >> 2;
-          for (int ks = warp; ks < slabs_c; ks += 8) {
-            int off = ks * 4;
-            auto rd4 = [&](int row) -> uint32_t {
-              const uint8_t* p = s_buf + row * kc + off;
-              if (off + 4 <= kc) {
-                return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
-                       (uint32_t(p[3]) << 24);
-              }
-              return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | 0x7F7F0000u;
-            };
-            reinterpret_cast<uint4*>(dst + static_cast<int64_t>(ks_base + ks) * 512)[lane] =
-                make_uint4(rd4(lane), rd4(32 + lane), rd4(64 + lane), rd4(96 + lane));
-          }
-          __syncthreads();
-        }
-      }
-    }
-
-    __threadfence();
-    __syncthreads();
-  }
-}
-#endif
-
-// ============================================================================
 // 2. Coalesced live-tile E4M3 activation gather (`gather_a_sm100`)
 // ============================================================================
 #ifdef UNISERVE_KERNEL_GATHER_A
@@ -608,7 +432,7 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_up_s
     const int32_t* __restrict__ aligned_ptr,
     const int32_t* __restrict__ routes_ptr,
     const uint8_t* __restrict__ w_ptr,
-    const uint8_t* __restrict__ ws_pack_ptr,
+    const uint8_t* __restrict__ ws_raw_ptr,
     uint8_t* __restrict__ h_codes_ptr,
     uint8_t* __restrict__ h_scales_ptr,
     uint8_t* __restrict__ tmap_ws_ptr,
@@ -670,7 +494,6 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_up_s
   const int full_n = static_cast<int>(inter >> 7);
   const int has_half = static_cast<int>((inter >> 6) & 1);
   const int n_tiles = full_n + has_half;
-  const int pack_tiles = 2 * full_n + has_half;
 
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -744,13 +567,8 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_up_s
       bool is_half = (has_half != 0) && (pid_n == full_n);
       int gate_row = expert * static_cast<int>(full_width) + pid_n * 128;
       int up_row = gate_row + static_cast<int>(inter);
-      const uint8_t* ws_gate =
-          ws_pack_ptr +
-          (static_cast<int64_t>(expert) * pack_tiles + (is_half ? (2 * full_n) : pid_n)) *
-              static_cast<int64_t>(k_slabs) * 512;
-      const uint8_t* ws_up =
-          ws_pack_ptr + (static_cast<int64_t>(expert) * pack_tiles + full_n + pid_n) *
-                            static_cast<int64_t>(k_slabs) * 512;
+      const uint8_t* sg_base = ws_raw_ptr + static_cast<int64_t>(gate_row) * depth_s;
+      const uint8_t* su_base = ws_raw_ptr + static_cast<int64_t>(up_row) * depth_s;
 
       for (int ks = 0; ks < k_slabs; ++ks) {
         if (issued >= STAGES) {
@@ -764,29 +582,41 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_up_s
           sfb_dst[lane * 4] = *reinterpret_cast<const uint32_t*>(
               g_scales_ptr + static_cast<int64_t>(slot_base + lane) * depth_s + ks * 4);
         }
+        // Pack `32x128b` UE8M0 scales directly from raw `[held, 2*inter, depth_s]` into SMEM.
+        {
+          const uint8_t* sg = sg_base + ks * 4;
+          const uint8_t* su = su_base + ks * 4;
+          auto rd4 = [&](const uint8_t* base, int row) -> uint32_t {
+            return __ldg(reinterpret_cast<const uint32_t*>(
+                base + static_cast<int64_t>(row) * depth_s));
+          };
+          uint4* sfa = reinterpret_cast<uint4*>(s_sfa_base + stage * SFA_STAGE_BYTES);
+          if (!is_half) {
+            sfa[lane] = make_uint4(
+                rd4(sg, lane), rd4(sg, 32 + lane), rd4(sg, 64 + lane), rd4(sg, 96 + lane));
+            sfa[32 + lane] = make_uint4(
+                rd4(su, lane), rd4(su, 32 + lane), rd4(su, 64 + lane), rd4(su, 96 + lane));
+          } else {
+            sfa[lane] = make_uint4(
+                rd4(sg, lane), rd4(sg, 32 + lane), rd4(su, lane), rd4(su, 32 + lane));
+          }
+        }
         asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
         __syncwarp();
         if (lane == 0) {
           uint32_t w_dst = smem_u32(s_w_base + stage * W_STAGE_BYTES);
           uint32_t a_dst = smem_u32(s_a_base + stage * A_STAGE_BYTES);
-          uint32_t sfa_dst = smem_u32(s_sfa_base + stage * SFA_STAGE_BYTES);
           uint32_t fb = mb_full + static_cast<uint32_t>(stage) * 8u;
           if (!is_half) {
-            mbar_expect_tx(fb, 2u * (8192u + 512u) + static_cast<uint32_t>(A_STAGE_BYTES));
+            mbar_expect_tx(fb, 2u * 8192u + static_cast<uint32_t>(A_STAGE_BYTES));
             tma_load_2d_hint(w_dst + 0, w128_tm, ks * 128, gate_row, fb, L2_EVICT_FIRST);
             tma_load_2d_hint(w_dst + 16384, w128_tm, ks * 128, up_row, fb, L2_EVICT_FIRST);
             tma_load_2d_hint(a_dst, a_tm, ks * 128, slot_base, fb, L2_EVICT_LAST);
-            tma_load_1d_hint(
-                sfa_dst + 0, ws_gate + static_cast<int64_t>(ks) * 512, 512, fb, L2_EVICT_FIRST);
-            tma_load_1d_hint(
-                sfa_dst + 512, ws_up + static_cast<int64_t>(ks) * 512, 512, fb, L2_EVICT_FIRST);
           } else {
-            mbar_expect_tx(fb, 8192u + 512u + static_cast<uint32_t>(A_STAGE_BYTES));
+            mbar_expect_tx(fb, 8192u + static_cast<uint32_t>(A_STAGE_BYTES));
             tma_load_2d_hint(w_dst + 0, w64_tm, ks * 128, gate_row, fb, L2_EVICT_FIRST);
             tma_load_2d_hint(w_dst + 8192, w64_tm, ks * 128, up_row, fb, L2_EVICT_FIRST);
             tma_load_2d_hint(a_dst, a_tm, ks * 128, slot_base, fb, L2_EVICT_LAST);
-            tma_load_1d_hint(
-                sfa_dst + 0, ws_gate + static_cast<int64_t>(ks) * 512, 512, fb, L2_EVICT_FIRST);
           }
         }
         ++issued;
@@ -1010,7 +840,7 @@ extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_d
     const int32_t* __restrict__ aligned_ptr,
     const int32_t* __restrict__ routes_ptr,
     const uint8_t* __restrict__ w_ptr,
-    const uint8_t* __restrict__ ws_pack_ptr,
+    const uint8_t* __restrict__ ws_raw_ptr,
     uint8_t* __restrict__ h_codes_ptr,
     uint8_t* __restrict__ h_scales_ptr,
     uint8_t* __restrict__ tmap_ws_ptr,
@@ -1028,7 +858,7 @@ extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_d
     const uint8_t* __restrict__ x_scales_ptr,
     const int32_t* __restrict__ aligned_ptr,
     const uint8_t* __restrict__ w_ptr,
-    const uint8_t* __restrict__ ws_pack_ptr,
+    const uint8_t* __restrict__ ws_raw_ptr,
     float* __restrict__ part_ptr,
     uint8_t* __restrict__ tmap_ws_ptr,
     int64_t inter,
@@ -1093,7 +923,6 @@ extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_d
   const int full_n = static_cast<int>(inter >> 7);
   const int has_half = static_cast<int>((inter >> 6) & 1);
   const int n_tiles = full_n + has_half;
-  const int pack_tiles = 2 * full_n + has_half;
 
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -1146,60 +975,72 @@ extern "C" __global__ void __launch_bounds__(224, UNISERVE_MIN_CTAS) expert_up_d
   const uint32_t mb_ae = smem_u32(&s_mbars[2 * STAGES + 2]);
 
   if (warp == 4) {
-    if (elect_one()) {
-      int stage = 0;
-      uint32_t empty_phase = 1;
-      int issued = 0;
+    int stage = 0;
+    uint32_t empty_phase = 1;
+    int issued = 0;
 
-      for (int work = blockIdx.x; work < total_work; work += gridDim.x) {
-        int block = work / work_per_block;
-        int rem = work % work_per_block;
-        int pid_n = rem / SPLIT_K;
-        int sp = (SPLIT_K > 1) ? (rem % SPLIT_K) : 0;
-        int expert = blocks_ptr[block];
-        if (expert < 0) {
-          break;
-        }
-        int ks0 = (SPLIT_K > 1) ? (sp * slabs_per_split) : 0;
-        int ks1 = (SPLIT_K > 1) ? min(ks0 + slabs_per_split, k_slabs) : k_slabs;
-        bool is_half = (has_half != 0) && (pid_n == full_n);
-        int gate_row = expert * static_cast<int>(full_width) + pid_n * 128;
-        int up_row = gate_row + static_cast<int>(inter);
-        const uint8_t* ws_gate =
-            ws_pack_ptr +
-            (static_cast<int64_t>(expert) * pack_tiles + (is_half ? (2 * full_n) : pid_n)) *
-                static_cast<int64_t>(k_slabs) * 512;
-        const uint8_t* ws_up =
-            ws_pack_ptr + (static_cast<int64_t>(expert) * pack_tiles + full_n + pid_n) *
-                              static_cast<int64_t>(k_slabs) * 512;
+    for (int work = blockIdx.x; work < total_work; work += gridDim.x) {
+      int block = work / work_per_block;
+      int rem = work % work_per_block;
+      int pid_n = rem / SPLIT_K;
+      int sp = (SPLIT_K > 1) ? (rem % SPLIT_K) : 0;
+      int expert = blocks_ptr[block];
+      if (expert < 0) {
+        break;
+      }
+      int ks0 = (SPLIT_K > 1) ? (sp * slabs_per_split) : 0;
+      int ks1 = (SPLIT_K > 1) ? min(ks0 + slabs_per_split, k_slabs) : k_slabs;
+      bool is_half = (has_half != 0) && (pid_n == full_n);
+      int gate_row = expert * static_cast<int>(full_width) + pid_n * 128;
+      int up_row = gate_row + static_cast<int>(inter);
+      const uint8_t* sg_base = ws_raw_ptr + static_cast<int64_t>(gate_row) * depth_s;
+      const uint8_t* su_base = ws_raw_ptr + static_cast<int64_t>(up_row) * depth_s;
 
-        for (int ks = ks0; ks < ks1; ++ks) {
-          if (issued >= STAGES) {
+      for (int ks = ks0; ks < ks1; ++ks) {
+        if (issued >= STAGES) {
+          if (lane == 0) {
             mbar_wait(mb_emp + static_cast<uint32_t>(stage) * 8u, empty_phase);
           }
+          __syncwarp();
+        }
+        // Pack `32x128b` UE8M0 scales directly from raw `[held, 2*inter, depth_s]` into SMEM.
+        {
+          const uint8_t* sg = sg_base + ks * 4;
+          const uint8_t* su = su_base + ks * 4;
+          auto rd4 = [&](const uint8_t* base, int row) -> uint32_t {
+            return __ldg(reinterpret_cast<const uint32_t*>(
+                base + static_cast<int64_t>(row) * depth_s));
+          };
+          uint4* sfa = reinterpret_cast<uint4*>(s_sfa_base + stage * SFA_STAGE_BYTES);
+          if (!is_half) {
+            sfa[lane] = make_uint4(
+                rd4(sg, lane), rd4(sg, 32 + lane), rd4(sg, 64 + lane), rd4(sg, 96 + lane));
+            sfa[32 + lane] = make_uint4(
+                rd4(su, lane), rd4(su, 32 + lane), rd4(su, 64 + lane), rd4(su, 96 + lane));
+          } else {
+            sfa[lane] = make_uint4(
+                rd4(sg, lane), rd4(sg, 32 + lane), rd4(su, lane), rd4(su, 32 + lane));
+          }
+        }
+        asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+        __syncwarp();
+        if (lane == 0) {
           uint32_t w_dst = smem_u32(s_w_base + stage * W_STAGE_BYTES);
-          uint32_t sfa_dst = smem_u32(s_sfa_base + stage * SFA_STAGE_BYTES);
           uint32_t fb = mb_full + static_cast<uint32_t>(stage) * 8u;
           if (!is_half) {
-            mbar_expect_tx(fb, 2u * (8192u + 512u));
+            mbar_expect_tx(fb, 2u * 8192u);
             tma_load_2d_hint(w_dst + 0, w128_tm, ks * 128, gate_row, fb, L2_EVICT_FIRST);
             tma_load_2d_hint(w_dst + 16384, w128_tm, ks * 128, up_row, fb, L2_EVICT_FIRST);
-            tma_load_1d_hint(
-                sfa_dst + 0, ws_gate + static_cast<int64_t>(ks) * 512, 512, fb, L2_EVICT_FIRST);
-            tma_load_1d_hint(
-                sfa_dst + 512, ws_up + static_cast<int64_t>(ks) * 512, 512, fb, L2_EVICT_FIRST);
           } else {
-            mbar_expect_tx(fb, 8192u + 512u);
+            mbar_expect_tx(fb, 8192u);
             tma_load_2d_hint(w_dst + 0, w64_tm, ks * 128, gate_row, fb, L2_EVICT_FIRST);
             tma_load_2d_hint(w_dst + 8192, w64_tm, ks * 128, up_row, fb, L2_EVICT_FIRST);
-            tma_load_1d_hint(
-                sfa_dst + 0, ws_gate + static_cast<int64_t>(ks) * 512, 512, fb, L2_EVICT_FIRST);
           }
-          ++issued;
-          if (++stage == STAGES) {
-            stage = 0;
-            empty_phase ^= 1u;
-          }
+        }
+        ++issued;
+        if (++stage == STAGES) {
+          stage = 0;
+          empty_phase ^= 1u;
         }
       }
     }
@@ -1574,7 +1415,7 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_dn_s
     const uint8_t* __restrict__ h_scales_ptr,
     const int32_t* __restrict__ aligned_ptr,
     const uint8_t* __restrict__ w_ptr,
-    const uint8_t* __restrict__ ws_pack_ptr,
+    const uint8_t* __restrict__ ws_raw_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
     uint8_t* __restrict__ tmap_ws_ptr,
     int64_t width,
@@ -1598,7 +1439,7 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_dn_s
   static constexpr int A_STAGE_BYTES = BLOCK_M * 128;
   static constexpr int SFA_STAGE_BYTES = 1024;
   static constexpr int SFB_STAGE_BYTES = 512;
-  static constexpr int TX_BYTES = 2 * (8192 + 512) + A_STAGE_BYTES;
+  static constexpr int TX_BYTES = 2 * 8192 + A_STAGE_BYTES;
 
   static constexpr uint32_t NS_COL_OFF = static_cast<uint32_t>(BLOCK_M);
   static constexpr uint32_t ACC_STRIDE = static_cast<uint32_t>(2 * BLOCK_M);
@@ -1702,10 +1543,8 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_dn_s
       int w_row1 = w_row0 + 128;
       bool last_row_tile =
           (has_tail_k != 0) && (static_cast<uint32_t>(w_row1 + 128) == total_w_rows);
-      const uint8_t* ws0 =
-          ws_pack_ptr + (static_cast<int64_t>(expert) * n_tiles_128 + pid_n0) *
-                            static_cast<int64_t>(k_slabs) * 512;
-      const uint8_t* ws1 = ws0 + static_cast<int64_t>(k_slabs) * 512;
+      const uint8_t* ws0_base = ws_raw_ptr + static_cast<int64_t>(w_row0) * depth_s;
+      const uint8_t* ws1_base = ws_raw_ptr + static_cast<int64_t>(w_row1) * depth_s;
 
       // Fast register preload for TP4 `depth = 576` (`k_slabs = 5`, 18-byte rows).
       uint32_t hs0 = 0x7F7F7F7Fu, hs1 = 0x7F7F7F7Fu, hs2 = 0x7F7F7F7Fu, hs3 = 0x7F7F7F7Fu,
@@ -1753,6 +1592,28 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_dn_s
           }
           reinterpret_cast<uint32_t*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane * 4] = sv;
         }
+        // Pack `32x128b` UE8M0 scales directly from raw `[held, width, depth_s]` into SMEM,
+        // padding the 2-byte K-tail (`depth % 128 == 64`) with neutral `0x7F, 0x7F` scales.
+        {
+          const uint8_t* ws0 = ws0_base + ks * 4;
+          const uint8_t* ws1 = ws1_base + ks * 4;
+          auto rd4 = [&](const uint8_t* base, int row) -> uint32_t {
+            const uint8_t* p = base + static_cast<int64_t>(row) * depth_s;
+            if (is_tail) {
+              return uint32_t(__ldg(reinterpret_cast<const uint16_t*>(p))) | 0x7F7F0000u;
+            }
+            if ((depth_s & 3) == 0) {
+              return __ldg(reinterpret_cast<const uint32_t*>(p));
+            }
+            const uint16_t* p2 = reinterpret_cast<const uint16_t*>(p);
+            return uint32_t(__ldg(p2 + 0)) | (uint32_t(__ldg(p2 + 1)) << 16);
+          };
+          uint4* sfa = reinterpret_cast<uint4*>(s_sfa_base + stage * SFA_STAGE_BYTES);
+          sfa[lane] = make_uint4(
+              rd4(ws0, lane), rd4(ws0, 32 + lane), rd4(ws0, 64 + lane), rd4(ws0, 96 + lane));
+          sfa[32 + lane] = make_uint4(
+              rd4(ws1, lane), rd4(ws1, 32 + lane), rd4(ws1, 64 + lane), rd4(ws1, 96 + lane));
+        }
         asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
         __syncwarp();
 
@@ -1761,15 +1622,10 @@ extern "C" __global__ void __launch_bounds__(192, UNISERVE_MIN_CTAS) expert_dn_s
         if (lane == 0) {
           uint32_t w_dst = smem_u32(s_w_base + stage * W_STAGE_BYTES);
           uint32_t a_dst = smem_u32(s_a_base + stage * A_STAGE_BYTES);
-          uint32_t sfa_dst = smem_u32(s_sfa_base + stage * SFA_STAGE_BYTES);
           mbar_expect_tx(tma_bar, static_cast<uint32_t>(TX_BYTES));
           tma_load_2d_hint(w_dst + 0, w_tm, ks * 128, w_row0, tma_bar, L2_EVICT_FIRST);
           tma_load_2d_hint(w_dst + 16384, w_tm, ks * 128, w_row1, tma_bar, L2_EVICT_FIRST);
           tma_load_2d_hint(a_dst, a_tm, ks * 128, slot_base, tma_bar, L2_EVICT_LAST);
-          tma_load_1d_hint(
-              sfa_dst + 0, ws0 + static_cast<int64_t>(ks) * 512, 512, tma_bar, L2_EVICT_FIRST);
-          tma_load_1d_hint(
-              sfa_dst + 512, ws1 + static_cast<int64_t>(ks) * 512, 512, tma_bar, L2_EVICT_FIRST);
         }
 
         // Race-free boundary guard for the single final row (`total_w_rows - 1`), which TMA

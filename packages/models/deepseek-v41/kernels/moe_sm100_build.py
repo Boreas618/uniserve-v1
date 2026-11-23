@@ -3,7 +3,7 @@
 Each kernel in `moe_sm100.cu` is compiled into its own standalone cubin with
 zero global scratch (`cuda.cubin`) and zero local stack/spills, parameterized
 by the compile constants stated in `kernels.rs`. UE8M0 expert scales are packed
-once into read-only model tables during `Model::open` via `pack_scales_sm100`.
+on the fly in Warp 4 directly from Storage Server raw scales.
 """
 
 from uniserve_compile import cuda
@@ -64,28 +64,6 @@ def compile(request):
         cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature))
         return
 
-    if kernel == "pack_scales_sm100":
-        unit = cuda.Unit(
-            source=source,
-            standard="c++17",
-            definitions={
-                "UNISERVE_KERNEL_PACK_SCALES": 1,
-            },
-        )
-        signature = {
-            "up_raw": "*u8",
-            "up_pack": "*u8",
-            "dn_raw": "*u8",
-            "dn_pack": "*u8",
-            "held": "i64",
-            "inter": "i64",
-            "up_ks": "i64",
-            "dn_rows": "i64",
-            "dn_ks": "i64",
-        }
-        cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature))
-        return
-
     if kernel == "gather_a_sm100":
         top = request.field("top")
         block_m = request.field("block_m")
@@ -133,7 +111,7 @@ def compile(request):
             "aligned_ptr": "*i32",
             "routes_ptr": "*i32",
             "w_ptr": "*u8",
-            "ws_pack_ptr": "*u8",
+            "ws_raw_ptr": "*u8",
             "h_codes_ptr": "*fp8e4nv",
             "h_scales_ptr": "*u8",
             "tmap_ws_ptr": "*u8",
@@ -172,7 +150,7 @@ def compile(request):
             "aligned_ptr": "*i32",
             "routes_ptr": "*i32",
             "w_ptr": "*u8",
-            "ws_pack_ptr": "*u8",
+            "ws_raw_ptr": "*u8",
             "h_codes_ptr": "*fp8e4nv",
             "h_scales_ptr": "*u8",
             "tmap_ws_ptr": "*u8",
@@ -212,7 +190,7 @@ def compile(request):
             "x_scales_ptr": "*u8",
             "aligned_ptr": "*i32",
             "w_ptr": "*u8",
-            "ws_pack_ptr": "*u8",
+            "ws_raw_ptr": "*u8",
             "part_ptr": "*fp32",
             "tmap_ws_ptr": "*u8",
             "inter": "i64",
@@ -274,7 +252,7 @@ def compile(request):
             "h_scales_ptr": "*u8",
             "aligned_ptr": "*i32",
             "w_ptr": "*u8",
-            "ws_pack_ptr": "*u8",
+            "ws_raw_ptr": "*u8",
             "out_ptr": "*bf16",
             "tmap_ws_ptr": "*u8",
             "width": "i64",
