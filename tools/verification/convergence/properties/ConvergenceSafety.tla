@@ -51,7 +51,7 @@ NoNewAfterRollback ==
               i == x[2]
               g == x[4]
           IN /\ \A j \in 1..(i - 1) : stream[w][j].k = "rollback" => stream[w][j].g # g
-             /\ rolledAt[w] # 0 /\ i > rolledAt[w] => g \notin rolledGens
+             /\ rolledAt[w] # 0 /\ i > rolledAt[w] => g \notin rolledGens[w]
     /\ ~late
 
 \* A commit decided: the daemon's update entered `committed`.

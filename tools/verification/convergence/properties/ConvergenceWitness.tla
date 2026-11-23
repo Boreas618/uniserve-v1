@@ -14,6 +14,10 @@ NoRollback == ~Ends("rolled_back")
 NoNewBatch == ~\E x \in ran : x[4] = 2
 \* A batch runs after a rollback ended.
 NoRunAfterRollback == ~\E x \in ran : rolledAt[x[1]] # 0 /\ x[2] > rolledAt[x[1]]
+\* After a rollback ended, a batch runs a generation another world's engines rolled back: a later
+\* update's own generation, numbered by its engines.
+NoRunRolledElsewhere ==
+    ~\E x \in ran : \E w \in Worlds : rolledAt[x[1]] # 0 /\ x[2] > rolledAt[x[1]] /\ x[4] \in rolledGens[w]
 \* The target grows into memory the serving epoch gave back on host 1.
 NoGrow == ~\E k \in DOMAIN pages[1] : 2 \in pages[1][k].owners
 \* A request the drain migrated continues on the target with the state it reached.

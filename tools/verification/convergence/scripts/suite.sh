@@ -22,7 +22,7 @@ mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, cheapest first.
-design="MC_Program MC_Revisions MC_Unproven MC_UnprovenTarget MC_Steer MC_GenerationWake MC_Recovery MC_Shared MC_Generation MC_GenerationUndeliver MC_Epoch MC_Replicas MC_EpochFaults"
+design="MC_Program MC_Revisions MC_Unproven MC_UnprovenTarget MC_Steer MC_GenerationWake MC_Recovery MC_Shared MC_Generation MC_GenerationUndeliver MC_GenerationTwice MC_Epoch MC_Replicas MC_EpochFaults"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
@@ -74,6 +74,7 @@ MC_Recovery NoCommit NoAbandon NoPartialRecovery NoRecoveredRequest NoRetained N
 MC_Unproven NoCommit NoHeldStorage
 MC_Steer NoCommit NoRollback NoPartTrial NoRelaunchedTarget NoCommitAfterLoss
 MC_UnprovenTarget NoRollback NoRevokedRollback
+MC_GenerationTwice NoRollback NoRunRolledElsewhere
 MC_Revisions NoCurrent NoAbandoned NoCurrentAfterEnded NoCurrentInFlight
 "
 
