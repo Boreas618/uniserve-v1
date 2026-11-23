@@ -560,10 +560,14 @@ pub(crate) fn kernels(package: Option<&proto::config::Package>) -> nn::Result<BT
 /// digest for no package, which computes nothing on the devices. Built on demand and persisted
 /// beside the cached `.wasm` artifact when not already recorded in memory or on disk.
 ///
+/// It loads the module first ([`module`]), so for a package named by its source digest one call
+/// leaves the host holding both under that digest, as an engine's start loads them: any later
+/// process's load of the package, an engine's start among them, builds nothing.
+///
 /// # Errors
 ///
 /// A crate that does not build, or a module that does not compile.
-pub(crate) fn slice(package: Option<&proto::config::Package>) -> nn::Result<Option<String>> {
+pub fn slice(package: Option<&proto::config::Package>) -> nn::Result<Option<String>> {
     let Some(package) = package else {
         return Ok(Some(String::new()));
     };

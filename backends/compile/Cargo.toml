@@ -1,6 +1,6 @@
 [package]
 name = "compile"
-description = "The compile cache: kernel sources and their constants, the key a module is stored under, the cache's roots and compile jobs; the toolchain children every package-code process of the base runs as, and the seals of the artifacts the base writes"
+description = "The compile cache: kernel sources and their constants, the key a module is stored under, the cache's roots and compile jobs; the toolchain children every package-code process of the base runs as, and the seals of the artifacts the base writes; and the source a package's module is built from, the digest it is kept under and this host's copy of it"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,14 @@ publish = false
 # is a process of the compile environment (`python/`), and what the cache reads of a device (its
 # target and model) its caller hands it, as it hands the deployment's options of the cache.
 [dependencies]
+# The errors of reading a package's source (`package`), each with the file it concerns.
+anyhow.workspace = true
+# The directories that hold no package source (`evoserve::compute::UNSOURCED`, `package`).
+evoserve.workspace = true
 # The sealing key's randomness (`seal`).
 getrandom.workspace = true
+# The ignore files that leave files out of a package's source (`package`).
+ignore.workspace = true
 # Toolchain children (`child`): the reaper's fork, Landlock, resource limits, and O_NOFOLLOW
 # workspace enforcement (J1).
 libc.workspace = true
@@ -24,6 +30,8 @@ serde_json.workspace = true
 service.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+# A save of the package index that fails, which only costs the next process a read (`package`).
+tracing.workspace = true
 # The GPU targets' description, `python/src/evoserve_compile/targets.toml`.
 toml.workspace = true
 

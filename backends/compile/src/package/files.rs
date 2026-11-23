@@ -42,7 +42,7 @@ struct Rules {
 /// # Errors
 ///
 /// As [`package_paths`], or a file that cannot be read.
-pub(super) fn package_files(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> {
+pub fn package_files(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> {
     package_paths(root)?
         .into_iter()
         .map(|path| {
@@ -103,46 +103,6 @@ pub(super) fn package_paths(root: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
     let mut stack = above.unwrap_or_default();
     let mut files = BTreeSet::new();
     walk(&rules, root, &mut stack, &mut files)?;
-    Ok(files)
-}
-
-/// Every file beneath `directory`, by its path relative to it, with its contents: a copy the base
-/// wrote of a package's files (`package::write`), which holds the files read of the package and
-/// nothing else, so each is read back whatever its name.
-///
-/// # Errors
-///
-/// Fails when a directory or a file cannot be read.
-pub(super) fn copied_files(directory: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> {
-    fn read(
-        root: &Path,
-        directory: &Path,
-        files: &mut BTreeMap<PathBuf, Vec<u8>>,
-    ) -> anyhow::Result<()> {
-        let entries = std::fs::read_dir(directory)
-            .with_context(|| format!("reading {}", directory.display()))?;
-        for entry in entries {
-            let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
-            let path = entry.path();
-            let kind = entry
-                .file_type()
-                .with_context(|| format!("reading {}", path.display()))?;
-            if kind.is_dir() {
-                read(root, &path, files)?;
-            } else if kind.is_file() {
-                let contents =
-                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-                let relative = path
-                    .strip_prefix(root)
-                    .with_context(|| format!("{} lies outside the copy", path.display()))?;
-                files.insert(relative.to_owned(), contents);
-            }
-        }
-        Ok(())
-    }
-
-    let mut files = BTreeMap::new();
-    read(directory, directory, &mut files)?;
     Ok(files)
 }
 
