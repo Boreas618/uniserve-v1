@@ -904,7 +904,8 @@ pub open spec fn spec_head_disconnect(
     }
 }
 
-/// `ClaimWait(h)` in `DeviceStorage.tla`: shoot down previous claim's victims.
+/// `ClaimWait(h)` in `DeviceStorage.tla`: shoot down previous claim's victims, unless the
+/// fence of one failed (the claim is then refused).
 pub open spec fn spec_claim_wait(
     pre: DeviceStorageSpec,
     post: DeviceStorageSpec,
@@ -916,6 +917,7 @@ pub open spec fn spec_claim_wait(
         let victims = pre.claim_victims(d);
         &&& pre.dep_of(d).head != Some(head)
         &&& !victims.is_empty()
+        &&& forall|w: ProcId| victims.contains(w) ==> pre.procs[w].shoot != ShootState::Failed
         &&& post.procs == Map::new(
             pre.procs.dom(),
             |p: ProcId| if victims.contains(p) && pre.procs[p].shoot == ShootState::None {
@@ -1510,7 +1512,8 @@ pub open spec fn spec_get_found(
         pre.tensors.contains_key(id) && pre.sees(proc_id, pre.tensors[id]))
 }
 
-/// `GetWait(p, K)` in `DeviceStorage.tla`.
+/// `GetWait(p, K)` in `DeviceStorage.tla`: the writers are shot down, unless the fence of one
+/// failed (the get is then refused).
 pub open spec fn spec_get_wait(
     pre: DeviceStorageSpec,
     post: DeviceStorageSpec,
@@ -1524,6 +1527,8 @@ pub open spec fn spec_get_wait(
         let victims = pre.write_victims(proc_id, found);
         &&& !victims.is_empty()
         &&& forall|w: ProcId| victims.contains(w) ==> pre.superseded(w, proc_id)
+        &&& forall|w: ProcId| victims.contains(w) ==>
+            !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Failed)
         &&& post.procs == Map::new(
             pre.procs.dom(),
             |q: ProcId| if victims.contains(q) && pre.procs[q].shoot == ShootState::None {
@@ -1630,7 +1635,8 @@ pub open spec fn spec_promote_victims(pre: DeviceStorageSpec, p: ProcId, ids: Se
     })
 }
 
-/// `PromoteWait(p, I)` in `DeviceStorage.tla`: the writers of the copies are shot down.
+/// `PromoteWait(p, I)` in `DeviceStorage.tla`: the writers of the copies are shot down, unless
+/// the fence of one failed (the promotion is then refused).
 pub open spec fn spec_promote_wait(
     pre: DeviceStorageSpec,
     post: DeviceStorageSpec,
@@ -1646,6 +1652,8 @@ pub open spec fn spec_promote_wait(
         &&& forall|w: ProcId| victims.contains(w) ==>
             !(pre.is_held(w) && pre.is_connected(w)
                 && pre.procs[w].identity.scope != pre.procs[proc_id].identity.scope)
+        &&& forall|w: ProcId| victims.contains(w) ==>
+            !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Failed)
         &&& post.procs == Map::new(
             pre.procs.dom(),
             |q: ProcId| if victims.contains(q) && pre.procs[q].shoot == ShootState::None {
