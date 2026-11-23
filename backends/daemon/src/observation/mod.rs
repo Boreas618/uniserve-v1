@@ -212,7 +212,7 @@ impl Store {
     /// The events of `kinds` (every kind when empty) appended after `after`, oldest first, at
     /// most `limit` of them: the bound counts the kinds read alone, so events of other kinds never
     /// crowd out the ones read.
-    fn events_of(&self, kinds: &[String], after: u64, limit: usize) -> Vec<Event> {
+    pub(crate) fn events_of(&self, kinds: &[String], after: u64, limit: usize) -> Vec<Event> {
         self.core.read_events(|table| {
             table
                 .after(after)

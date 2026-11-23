@@ -124,14 +124,16 @@ pub enum EngineOp {
     /// change.
     ApplyProgram(Program),
     /// Evaluates registered wasm `Controller` packages with current options, optional active
-    /// update trial context, and time-series snapshot: with a trial every controller (an
-    /// update's judgment), without one the controllers whose period has elapsed at `now_ns`
-    /// (nanoseconds since the UNIX epoch).
+    /// update trial context, time-series snapshot and lifecycle events: with a trial or events
+    /// every controller (an update's judgment, an event every controller observes), otherwise
+    /// the controllers whose period has elapsed at `now_ns` (nanoseconds since the UNIX epoch).
+    /// An engine of a version before `CONTROLLER_EVENTS` is lent no events.
     TuneControllers {
         options: Vec<u8>,
         trial: Option<Vec<u8>>,
         now_ns: u64,
         series: Vec<wire::SeriesSnapshot>,
+        events: Vec<wire::ControllerEvent>,
     },
     /// Routes `request` (prost-encoded `wire::Request` bytes) over the serving `slots` by the
     /// deployment's `Schedule::pick`, as `HandleBytes` routes a request it lowers.
@@ -1149,8 +1151,9 @@ impl EngineClient {
                 trial,
                 now_ns,
                 series,
+                events,
             } => {
-                self.tune_controllers_op(options, trial, now_ns, series)
+                self.tune_controllers_op(options, trial, now_ns, series, events)
                     .await
             }
         }
@@ -1371,7 +1374,16 @@ impl EngineClient {
         trial: Option<Vec<u8>>,
         now_ns: u64,
         series: Vec<wire::SeriesSnapshot>,
+        events: Vec<wire::ControllerEvent>,
     ) -> Result<EngineReply, String> {
+        let events = if self
+            .interface()
+            .is_some_and(|version| version < proto::CONTROLLER_EVENTS)
+        {
+            Vec::new()
+        } else {
+            events
+        };
         match self
             .ask(move |id| {
                 wire::engine_command::Kind::TuneControllers(wire::TuneControllers {
@@ -1380,6 +1392,7 @@ impl EngineClient {
                     trial,
                     now_ns,
                     series,
+                    events,
                 })
             })
             .await?

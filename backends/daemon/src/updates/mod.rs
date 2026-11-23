@@ -8,6 +8,7 @@
 //! written from the machine's outputs alone.
 
 pub(crate) mod change;
+pub(crate) mod controllers;
 mod effects;
 pub(crate) mod interference;
 pub(crate) mod observe;
@@ -1054,6 +1055,17 @@ impl Updater {
             return None;
         }
         state.trial.as_mut()?.sample(counts)
+    }
+
+    /// The update on trial whose trial began ([`Self::begin_trial`]), with a receiver of each
+    /// reading its trial reads: what the controllers are called at while it stands on trial.
+    pub(crate) fn trial_readings(&self) -> Option<(u64, Vec<tokio::sync::watch::Receiver<u64>>)> {
+        let state = self.lock();
+        let (number, stage) = state.core.in_flight()?;
+        if stage != core::Stage::Trial {
+            return None;
+        }
+        Some((number, state.trial.as_ref()?.readings()))
     }
 
     /// Rolls back update `number` on trial when a controller returns the kept side's options.

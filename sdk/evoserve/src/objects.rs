@@ -199,10 +199,12 @@ pub trait SeriesObject: Send {
     fn count(&self, window_ns: u64) -> u64;
 }
 
-/// Active update trial context read by controllers (`controller::trial()`).
+/// Active update trial context and lifecycle events read by controllers (`controller::trial()`,
+/// `controller::events()`).
 #[interface(name = "ControllerHost")]
 pub trait ControllerHostObject: Send {
     fn trial(&self) -> Option<crate::controller::Trial>;
+    fn events(&self) -> Vec<crate::controller::Event>;
 }
 
 /// The span currently closing during `Probe::on_close`.

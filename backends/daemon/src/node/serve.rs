@@ -25,9 +25,7 @@ use crate::connections::command::{self, CommandService};
 use crate::connections::listener::{Listener, ListenerHandoff};
 use crate::connections::ready::{Ready, create_instance};
 use crate::connections::{ByteDecision, ConnectionManager, Consumer};
-use crate::engine::client::{EngineOp, EngineReply};
 use crate::leader::{DeploymentSpans, Leader};
-use crate::updates::observe::{controller_options, tuned_config};
 use crate::observation::Kind;
 use crate::observation::format;
 use crate::observation::record::{self, Recorder};
@@ -36,6 +34,8 @@ use crate::package::revision::{KEPT, Record, Revisions, Status};
 use crate::package::trace::Trace;
 use crate::supervision::{Daemon, Starting};
 use crate::updates::change::Convergence;
+use crate::updates::controllers::{self, Proposal};
+use crate::updates::observe::tuned_config;
 use crate::updates::{Updater, spawn_advancer};
 
 /// The submitter a revision records for the package a node started with.
@@ -46,18 +46,6 @@ const OPERATOR: &str = "operator";
 
 /// Why a change ended when the command that submitted it ended first.
 const INTERRUPTED: &str = "the command that submitted the change ended before it converged";
-
-/// How long the controllers' periodic call waits after one it could not make: no engine serves,
-/// an update is in flight, or the call failed.
-const CONTROL_RETRY: Duration = Duration::from_secs(1);
-
-/// Nanoseconds since the UNIX epoch now: the base's clock, which the controllers' periods are
-/// kept on.
-fn unix_nanos() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
-}
 
 enum Serving {
     Idle,
@@ -1797,86 +1785,37 @@ impl Node {
         ended
     }
 
-    /// Calls the deployment's controllers every period while the deployment serves, until
-    /// `stop`, and submits what each returns ([`Self::submit_tuned`]).
+    /// Calls the deployment's controllers while it serves, until `stop`
+    /// ([`controllers::run`]), and submits what each proposes ([`Self::submit_tuned`]), one
+    /// proposal after another, each after the previous ended.
     ///
-    /// The engine keeps each controller's period, asks the ones due at the call's instant and
-    /// names when the next is due, which is when this calls again. No call is made while an
-    /// update is in flight, so a controller's next call reads what its own update did, and the
-    /// answers of one call are submitted one after another, each after the previous ended.
+    /// A proposal made while an update is in flight changes nothing: the controller reads at its
+    /// next call what the update did.
     async fn control(self: Arc<Self>, leader: Arc<Leader>, stop: CancellationToken) {
-        let mut wait = Duration::ZERO;
+        let (proposals, mut proposed) = tokio::sync::mpsc::unbounded_channel::<Proposal>();
+        tokio::spawn(controllers::run(
+            Arc::clone(&leader),
+            self.recorder.store().clone(),
+            proposals,
+            stop.clone(),
+        ));
         loop {
-            tokio::select! {
+            let proposal = tokio::select! {
                 () = stop.cancelled() => return,
-                () = tokio::time::sleep(wait) => {}
-            }
-            wait = CONTROL_RETRY;
+                proposal = proposed.recv() => match proposal {
+                    Some(proposal) => proposal,
+                    None => return,
+                },
+            };
             if leader.update_in_flight() {
+                info!(
+                    controller = proposal.controller,
+                    "a controller's options are not submitted while an update is in flight"
+                );
                 continue;
             }
-            let Some(client) = leader.any_client() else {
-                continue;
-            };
-            // An engine of a version before `CONTROLLER_ANSWERS` keeps no periods and answers
-            // only the first controller's options: the periodic calls wait for an engine of
-            // this image.
-            if client
-                .interface()
-                .is_some_and(|version| version < proto::CONTROLLER_ANSWERS)
-            {
-                continue;
-            }
-
-            let config = leader.serving_config();
-            let read = controller_options(&config, &config.update_config.rollback, None);
-            let options = match evoserve::abi::encode(&read) {
-                Ok(options) => options,
-                Err(error) => {
-                    warn!("the controllers' options do not encode: {error}");
-                    continue;
-                }
-            };
-            let reply = client
-                .operate(EngineOp::TuneControllers {
-                    options,
-                    trial: None,
-                    now_ns: unix_nanos(),
-                    series: Vec::new(),
-                })
+            self.submit_tuned(&proposal.controller, &proposal.read, &proposal.proposed)
                 .await;
-            let (answers, next_ns) = match reply {
-                Ok(EngineReply::ControllerDecision { answers, next_ns }) => (answers, next_ns),
-                Ok(other) => {
-                    warn!(
-                        ?other,
-                        "the engine answered the controllers' call otherwise"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "the controllers were not called");
-                    continue;
-                }
-            };
-
-            for (controller, proposed) in answers {
-                let Some(proposed) = proposed else {
-                    continue;
-                };
-                match evoserve::abi::decode::<evoserve::options::Options>(&proposed) {
-                    Ok(proposed) if proposed != read => {
-                        self.submit_tuned(&controller, &read, &proposed).await;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        warn!(controller, "a controller's options do not decode: {error}")
-                    }
-                }
-            }
-            if let Some(next_ns) = next_ns {
-                wait = Duration::from_nanos(next_ns.saturating_sub(unix_nanos()));
-            }
         }
     }
 

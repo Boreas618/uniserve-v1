@@ -173,6 +173,11 @@ impl Leader {
         self.updates.status()
     }
 
+    /// The deployment's updater.
+    pub(crate) fn updater(&self) -> &Arc<Updater> {
+        &self.updates
+    }
+
     /// Whether an update is currently in flight.
     pub(crate) fn update_in_flight(&self) -> bool {
         self.updates.in_flight().is_some()

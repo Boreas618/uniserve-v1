@@ -92,7 +92,7 @@ pub mod handoff {
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
 pub const ENGINE_INTERFACE: service::Versions =
-    service::Versions::new(IMAGE, CONTROLLER_ANSWERS);
+    service::Versions::new(IMAGE, CONTROLLER_EVENTS);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -138,6 +138,13 @@ pub const FETCH: u32 = 20;
 /// and answers with the first one, in key order, that returned options
 /// (`ControllerDecision::controller`, `proposed`).
 pub const CONTROLLER_ANSWERS: u32 = 21;
+
+/// The version of the engine interface in which `TuneControllers` lends the controllers the
+/// deployment's lifecycle events recorded since the previous call that lent events
+/// (`TuneControllers::events`, which `controller::events()` returns), and a call that lends events
+/// asks every controller. An engine whose connection agreed on an earlier version is lent no
+/// events.
+pub const CONTROLLER_EVENTS: u32 = 22;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

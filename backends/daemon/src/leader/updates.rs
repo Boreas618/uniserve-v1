@@ -43,7 +43,7 @@ use crate::updates::UpdateError;
 use crate::updates::change::{Convergence, Serving, Sides};
 use crate::updates::interference::{Throttle, Throttling, control as throttle_control};
 use crate::updates::observe::{
-    Baseline, Observer, Trial, controller_options, next_record, span as observe_span,
+    Baseline, Observer, Trial, controller_options, span as observe_span,
 };
 use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
 use evoserve_core::updater as core;
@@ -1517,13 +1517,13 @@ impl Replica {
         }
     }
 
-    /// Waits for the next thing an update's follower acts on.
+    /// Waits for the next thing an update's follower acts on: the update's next phase, or the
+    /// end of its trial, which commits it. The controllers judge the trial apart from its
+    /// followers (`updates::controllers`).
     async fn next_phase(
         updater: &crate::updates::Updater,
         number: u64,
         phases: &mut watch::Receiver<Option<(u64, Phase)>>,
-        trial: &mut [watch::Receiver<u64>],
-        controller_client: Option<&Arc<EngineClient>>,
     ) -> Option<Phase> {
         let ends = updater.ends(number);
         let expiry = async {
@@ -1532,7 +1532,6 @@ impl Replica {
                 None => std::future::pending().await,
             }
         };
-        let reading = next_record(trial);
         tokio::select! {
             changed = phases.changed() => {
                 if changed.is_err() {
@@ -1540,52 +1539,6 @@ impl Replica {
                 }
             }
             () = expiry => updater.conclude(number),
-            () = reading => {
-                if let (Some(sample), Some(client)) =
-                    (updater.sample_trial(number, request_counts()), controller_client)
-                {
-                    match client
-                        .operate(EngineOp::TuneControllers {
-                            options: sample.options,
-                            trial: Some(sample.trial),
-                            now_ns: sample.now_ns,
-                            series: sample.series,
-                        })
-                        .await
-                    {
-                        // Any controller that answers the kept side's options rolls the update
-                        // back, whatever the controllers before it answered.
-                        Ok(EngineReply::ControllerDecision { answers, .. }) => {
-                            let keeping = answers.iter().find(|(_, proposed)| {
-                                proposed.as_deref() == Some(sample.kept.as_slice())
-                            });
-                            if let Some((controller, _)) = keeping
-                                && let Some(failure) = updater.controller_rollback(
-                                    number,
-                                    controller,
-                                    "trial threshold breached".to_owned(),
-                                )
-                            {
-                                warn!(
-                                    number,
-                                    controller,
-                                    kind = %failure.kind,
-                                    reason = %failure.reason,
-                                    "a controller selected the kept options; rolling back"
-                                );
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::debug!(
-                                number,
-                                %error,
-                                "trial controller evaluation skipped"
-                            );
-                        }
-                    }
-                }
-            }
         }
         phases.borrow_and_update();
         updater.phase_of(number)
@@ -1602,7 +1555,7 @@ impl Replica {
         built: Built,
     ) {
         let mut phases = updater.watch();
-        let mut trial = Vec::new();
+        let mut began = false;
         let mut phase = updater.phase_of(number);
         let kept_config = self.config();
         let mut idle_probed = false;
@@ -1657,12 +1610,12 @@ impl Replica {
                         }
                     }
                 }
-                Some(Phase::Trial) if trial.is_empty() => {
+                Some(Phase::Trial) if !began => {
                     let epoch = self.hold.client().map(|client| client.epoch());
                     let target_opts = controller_options(&config, &options.rollback, None);
                     let kept_opts =
                         controller_options(&kept_config, &options.rollback, Some("kept"));
-                    let began = updater.begin_trial(|switch| {
+                    let began_trial = updater.begin_trial(|switch| {
                         Trial::begin(
                             options.rollback.clone(),
                             epoch
@@ -1683,9 +1636,7 @@ impl Replica {
                         )
                         .over(self.recorder.store().stats())
                     });
-                    if began {
-                        trial.push(self.observer.records());
-                    }
+                    began = began_trial;
                 }
                 Some(Phase::Committed) => {
                     let target = crate::config::engine_config(&config);
@@ -1706,9 +1657,7 @@ impl Replica {
                 Some(Phase::RolledBack | Phase::Abandoned) | None => return,
                 Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
             }
-            let client = self.hold.client();
-            phase = Self::next_phase(updater, number, &mut phases, &mut trial, client.as_ref())
-                .await;
+            phase = Self::next_phase(updater, number, &mut phases).await;
         }
     }
 
@@ -1896,7 +1845,7 @@ impl Replicas {
                         return;
                     }
                 }
-                next = Replica::next_phase(updater, number, &mut phases, &mut [], None) => {
+                next = Replica::next_phase(updater, number, &mut phases) => {
                     phase = next;
                 }
             }
@@ -1959,19 +1908,19 @@ impl Replicas {
             .iter()
             .find_map(|(client, _)| client.as_ref())
             .map(|client| client.epoch());
-        let mut trial = Vec::new();
+        let mut began = false;
         let mut serving_again: Vec<Option<Arc<EngineClient>>> =
             before.iter().map(|(client, _)| client.clone()).collect();
         let mut relaunched: Vec<Option<Result<Vec<u64>, String>>> = vec![None; previous.len()];
         let mut returned = false;
         let mut phase = updater.phase_of(number);
         while phase.is_some_and(|phase| !phase.ended()) {
-            if phase == Some(Phase::Trial) && trial.is_empty() {
+            if phase == Some(Phase::Trial) && !began {
                 let judged = || routed.iter().take(previous.len());
                 let target_opts = controller_options(&config, &options.rollback, None);
                 let kept_opts =
                     controller_options(&config_before, &options.rollback, Some("kept"));
-                let began = updater.begin_trial(|switch| {
+                let began_trial = updater.begin_trial(|switch| {
                     let baselines = judged()
                         .map(|replica| {
                             Baseline::new(
@@ -1992,11 +1941,7 @@ impl Replicas {
                     )
                     .over(recorder.store().stats())
                 });
-                if began {
-                    trial = judged()
-                        .map(|replica| replica.observer().records())
-                        .collect();
-                }
+                began = began_trial;
             }
             // The engines of the previous epoch the rollback starts again, by replica: a replica's
             // world starts once, and each engine's start is reported by consuming its relaunch.
@@ -2092,13 +2037,7 @@ impl Replicas {
                     }
                 }
                 () = updater.relaunch_wanted() => {}
-                next = Replica::next_phase(
-                    updater,
-                    number,
-                    &mut phases,
-                    &mut trial,
-                    clients.first(),
-                ) => phase = next,
+                next = Replica::next_phase(updater, number, &mut phases) => phase = next,
             }
         }
 
