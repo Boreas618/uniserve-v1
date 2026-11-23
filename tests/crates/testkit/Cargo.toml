@@ -15,6 +15,7 @@ publish = false
 default = ["engine-fakes"]
 engine-fakes = [
     "dep:anyhow",
+    "dep:compile",
     "dep:crossbeam-channel",
     "dep:engine",
     "dep:nn-testing",
@@ -36,6 +37,7 @@ engine-fakes = [
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
+compile = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 engine = { workspace = true, optional = true }
 # The released checkpoints an ignored test reads, resolved into the Hugging Face cache

@@ -14,13 +14,11 @@ publish = false
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
-# The toolchain child a package's `cargo metadata` runs as (`compile::child`, J1), and the seals
-# of the copies of a deployment's source (`compile::seal`).
+# The source a deployment's module is built from, its digest and this host's copy of it
+# (`compile::package`), and the seals of revisions (`compile::seal`).
 compile.workspace = true
 futures.workspace = true
 humantime.workspace = true
-# The ignore files that leave a file out of a package's source (`package::files`).
-ignore.workspace = true
 libc.workspace = true
 prost.workspace = true
 proto.workspace = true

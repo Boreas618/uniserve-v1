@@ -17,7 +17,7 @@
 //! writer's clock that runs up to a second ahead of this host's. A file digested while it was
 //! racily clean is digested again the next time it is read, and is trusted from then on.
 //!
-//! The index is one file of the user's cache directory, sealed ([`compile::seal`]) so an index
+//! The index is one file of the user's cache directory, sealed ([`crate::seal`]) so an index
 //! no base process wrote is never trusted: a process that finds none, or one that does not
 //! verify, reads every file and writes the index again. A process keeps the index in memory
 //! once read and saves it when an entry changed.
@@ -127,13 +127,15 @@ fn index() -> &'static Mutex<Index> {
 
 /// The index's file, `None` when no cache directory is stated.
 fn path() -> Option<PathBuf> {
-    service::cache_directory().ok().map(|cache| cache.join(FILE))
+    service::cache_directory()
+        .ok()
+        .map(|cache| cache.join(FILE))
 }
 
 /// The index the user's cache directory holds, when a base process sealed it.
 fn load() -> Option<Index> {
     let path = path()?;
-    let bytes = compile::seal::read_file(&path, CONTEXT).ok()?;
+    let bytes = crate::seal::read_file(&path, CONTEXT).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -165,7 +167,9 @@ pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
 
     let digested = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
     if stat_of(path)? == stat {
@@ -211,7 +215,11 @@ pub(super) fn save() {
     }
     index.saves += 1;
     if index.entries.len() > ENTRIES {
-        let mut ages: Vec<u64> = index.entries.values().map(|entry| entry.confirmed).collect();
+        let mut ages: Vec<u64> = index
+            .entries
+            .values()
+            .map(|entry| entry.confirmed)
+            .collect();
         ages.sort_unstable();
         let oldest = ages[ages.len() - ENTRIES];
         index.entries.retain(|_, entry| entry.confirmed >= oldest);
@@ -219,7 +227,7 @@ pub(super) fn save() {
     let saved = serde_json::to_vec(&*index)
         .map_err(anyhow::Error::from)
         .and_then(|bytes| {
-            compile::seal::write_file(&path, &bytes, CONTEXT).map_err(anyhow::Error::from)
+            crate::seal::write_file(&path, &bytes, CONTEXT).map_err(anyhow::Error::from)
         });
     match saved {
         Ok(()) => index.dirty = false,
@@ -239,7 +247,7 @@ mod hex_manifests {
     ) -> Result<S::Ok, S::Error> {
         let written: Vec<(&PathBuf, String)> = manifests
             .iter()
-            .map(|(path, digest)| (path, super::super::hex(digest)))
+            .map(|(path, digest)| (path, crate::key::hex(digest)))
             .collect();
         written.serialize(serializer)
     }
@@ -262,7 +270,7 @@ mod hex_digest {
         digest: &[u8; 32],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&super::super::hex(digest))
+        serializer.serialize_str(&crate::key::hex(digest))
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(

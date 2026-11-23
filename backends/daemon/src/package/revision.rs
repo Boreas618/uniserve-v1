@@ -35,7 +35,7 @@
 //! (`$XDG_STATE_HOME`, else `~/.local/state`), never the runtime directory, which ends with the
 //! user's session.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
@@ -328,7 +328,7 @@ impl Revisions {
     pub fn load(&self, number: u64) -> anyhow::Result<(Package, Record)> {
         let path = self.path(number);
         let record = self.record(number)?;
-        let files = super::files::copied_files(&path.join(SOURCE))?;
+        let files = copied_files(&path.join(SOURCE))?;
         let source = record.source.clone();
         let builtins = record
             .builtins
@@ -349,7 +349,8 @@ impl Revisions {
     /// Fails when the revision is missing, does not read, or cannot be updated.
     pub fn load_for_image(&self, number: u64) -> anyhow::Result<(Package, Record)> {
         let (mut package, mut record) = self.load(number)?;
-        let builtins = super::builtins().context("reading this image's built-in packages")?;
+        let builtins =
+            compile::package::builtins().context("reading this image's built-in packages")?;
         if record.builtins.as_ref() != Some(&builtins) {
             self.serve_with(number, &builtins)?;
             record.builtins = Some(builtins.clone());
@@ -715,6 +716,46 @@ fn sync_directory(path: &Path) -> anyhow::Result<()> {
     std::fs::File::open(path)
         .and_then(|directory| directory.sync_all())
         .with_context(|| format!("syncing {}", path.display()))
+}
+
+/// Every file beneath `directory`, by its path relative to it, with its contents: a copy the base
+/// wrote of a package's files (`package::write`), which holds the files read of the package and
+/// nothing else, so each is read back whatever its name.
+///
+/// # Errors
+///
+/// Fails when a directory or a file cannot be read.
+fn copied_files(directory: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    fn read(
+        root: &Path,
+        directory: &Path,
+        files: &mut BTreeMap<PathBuf, Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        let entries = std::fs::read_dir(directory)
+            .with_context(|| format!("reading {}", directory.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading {}", directory.display()))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("reading {}", path.display()))?;
+            if kind.is_dir() {
+                read(root, &path, files)?;
+            } else if kind.is_file() {
+                let contents =
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                let relative = path
+                    .strip_prefix(root)
+                    .with_context(|| format!("{} lies outside the copy", path.display()))?;
+                files.insert(relative.to_owned(), contents);
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = BTreeMap::new();
+    read(directory, directory, &mut files)?;
+    Ok(files)
 }
 
 #[cfg(test)]

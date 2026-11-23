@@ -5,7 +5,8 @@
 //! interface) and runs a Storage Server on a thread of its own process. It starts the built
 //! `evoserve engine` with a launch of the Qwen3-MoE fixture on one rank of one group, `device = "meta"`: the
 //! engine says hello and `Starting`, claims the node's Storage Server, starts its rank, opens
-//! its session, opens its schedule and serves; it states its metrics, takes a request while
+//! its session, opens its schedule and serves, building no module (the host holds the built-in
+//! packages' module under their source digest, `testkit::builtins`); it states its metrics, takes a request while
 //! asleep, which it holds (a meta engine computes nothing, so no request may run on it), and
 //! exits with status 0 once shut down, its session closed. The others start an epoch of two
 //! processes of this host standing for two hosts, each with a Storage Server of its own: a text
@@ -148,12 +149,29 @@ struct Daemon {
     token: storage::Claim,
 }
 
+/// A stub of cargo in `directory`, which an engine started there builds with (`CARGO`): every run
+/// of it fails, so an engine that builds a module fails its start, stating the run.
+fn cargo_stub(directory: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let stub = directory.join("cargo");
+    let script = "#!/bin/sh\necho \"cargo $*: a warm start builds no module\" >&2\nexit 1\n";
+    std::fs::write(&stub, script).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub
+}
+
 /// Starts the built `evoserve engine` with `launch`, written into `directory` and passed as the
 /// inherited descriptor of that file (`proto::LAUNCH_OPTION`), and plays its daemon up to the
 /// claim, which it makes at `storage` for the engine and responds with: the engine says hello and
 /// `Starting` on its request interface, says hello on its process interface and claims. The process also inherits the
 /// descriptors `inherited` open, as the daemon's supervisor places the sockets it reserved for a
 /// scheduler node.
+///
+/// The engine's start is a warm one: the host holds the module and device slice of every package
+/// a test's launch names under its source digest (`testkit::builtins::package`), so the engine
+/// builds none, and it builds with the [`cargo_stub`] of `directory`, which fails the start of an
+/// engine that would.
 fn started(
     directory: &Path,
     launch: &EngineArgs,
@@ -172,7 +190,8 @@ fn started(
     command
         .arg(proto::ENGINE_COMMAND)
         .arg(proto::LAUNCH_OPTION)
-        .arg(launch_file.as_raw_fd().to_string());
+        .arg(launch_file.as_raw_fd().to_string())
+        .env("CARGO", cargo_stub(directory));
     service::inherit(
         &mut command,
         inherited.iter().copied().chain([launch_file.as_fd()]),
@@ -352,7 +371,8 @@ fn an_engine_started_on_the_meta_device_serves_and_shuts_down() {
     } = started(directory.path(), &launch, &storage, &[]);
 
     // The start ends serving: `Serving` with what it serves on the request interface, and the
-    // first generation on the process interface.
+    // first generation on the process interface. It is a warm start, which builds no module: its
+    // cargo fails every run (`cargo_stub`).
     let info = until(&mut requests, LONG, |kind| match kind {
         from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
             Some(state.info.expect("a serving engine states what it serves"))

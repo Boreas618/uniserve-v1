@@ -15,7 +15,9 @@
 //!
 //! The crate also holds the two mechanisms every native toolchain path of the base shares: the
 //! confined, bounded process every piece of package code runs in ([`child`], backend assumption
-//! J1), and the seals that let a base process trust an artifact another one wrote ([`seal`]).
+//! J1), and the seals that let a base process trust an artifact another one wrote ([`seal`]); and
+//! what a package's module is built from ([`package`]): the source every process that serves the
+//! package names it by, through one digest, and the copy of that source each host builds from.
 
 mod cache;
 pub mod cargo;
@@ -23,6 +25,7 @@ pub mod child;
 mod environment;
 mod jobs;
 mod key;
+pub mod package;
 pub mod seal;
 mod source;
 mod target;
