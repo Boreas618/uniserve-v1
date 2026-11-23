@@ -357,7 +357,9 @@ impl Deployment {
     fn entered(&mut self) -> Vec<&'static str> {
         let mut entered = Vec::new();
         while let Ok(transition) = self.transitions.try_recv() {
-            entered.push(transition.phase.name());
+            if transition.lost.is_none() {
+                entered.push(transition.phase.name());
+            }
         }
         entered
     }

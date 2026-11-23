@@ -10,8 +10,10 @@
 //!   `rollback.window_ns`, and `rollback.metric.<name>`) against the trial and kept-side series.
 //!   Any breach returns `Some(trial.kept)`, telling the base to switch directly back to the kept
 //!   side without starting a new update.
+//! - A target engine lost on trial (an `update` event of kind `lost`) is started again in its
+//!   place by the base; unless `rollback.target_lost` is `relaunch`, the trial rolls back.
 
-use evoserve::controller::{self, Controller, Trial, TrialPhase};
+use evoserve::controller::{self, Controller, Event, Trial, TrialPhase};
 use evoserve::options::Options;
 use evoserve::register;
 use evoserve::stats::stats;
@@ -53,6 +55,10 @@ pub const OPT_THROUGHPUT_REGRESSION: &str = "rollback.throughput_regression";
 /// Option key carrying the regression evaluation window in nanoseconds.
 pub const OPT_WINDOW_NS: &str = "rollback.window_ns";
 
+/// Option key stating what a target engine lost on trial makes of the trial: `rollback` (the
+/// default) rolls it back, `relaunch` lets it go on with the target started again in its place.
+pub const OPT_TARGET_LOST: &str = "rollback.target_lost";
+
 /// Option key prefix for per-metric trial sum bounds (`rollback.metric.<name>`).
 pub const OPT_METRIC_PREFIX: &str = "rollback.metric.";
 
@@ -90,7 +96,24 @@ impl TrialJudge {
         None
     }
 
+    /// Whether `event` states the loss of a target engine since the trial began.
+    fn target_lost(event: &Event, trial: &Trial) -> bool {
+        event.source == "update"
+            && event.kind == "lost"
+            && event.label("side") == Some("target")
+            && event.at >= trial.since
+    }
+
     fn judge_trial(&self, options: &Options, trial: &Trial, elapsed: Duration) -> Option<Options> {
+        let relaunches = options.extra(OPT_TARGET_LOST) == Some("relaunch");
+        if !relaunches
+            && controller::events()
+                .iter()
+                .any(|event| Self::target_lost(event, trial))
+        {
+            return Some(trial.kept.clone());
+        }
+
         if let Some(limit) = Self::parse_f64(options, OPT_FAILURE_RATE) {
             let ended = stats(TRIAL_REQUESTS_ENDED).window(elapsed).sum();
             let failed = stats(TRIAL_REQUESTS_FAILED).window(elapsed).sum();
@@ -244,6 +267,32 @@ mod tests {
         }));
         base.series("departed_tokens_total", 1.0);
         assert_eq!(base.run(|| TrialJudge.tune(&metric_target)), Some(kept));
+    }
+
+    #[test]
+    fn trial_rolls_back_on_a_lost_target_unless_it_relaunches() {
+        let kept = options(&[]);
+        let lost = evoserve::controller::Event {
+            at: Instant::from_nanos(500_000_000),
+            source: "update".to_owned(),
+            kind: "lost".to_owned(),
+            labels: [("side".to_owned(), "target".to_owned())].into(),
+        };
+        let mut base = Base::default();
+        base.at(1_000_000_000);
+        base.set_trial(Some(Trial {
+            kept: kept.clone(),
+            since: Instant::from_nanos(0),
+            phase: TrialPhase::Trial,
+        }));
+        assert_eq!(base.run(|| TrialJudge.tune(&options(&[]))), None);
+
+        base.set_events(vec![lost.clone()]);
+        assert_eq!(base.run(|| TrialJudge.tune(&options(&[]))), Some(kept));
+
+        base.set_events(vec![lost]);
+        let relaunching = options(&[(OPT_TARGET_LOST, "relaunch")]);
+        assert_eq!(base.run(|| TrialJudge.tune(&relaunching)), None);
     }
 
     #[test]
