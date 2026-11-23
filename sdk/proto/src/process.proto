@@ -586,18 +586,31 @@ message Prepare {
   // generation's when absent. A generation of other options captures every
   // bucket of the shapes they give the runners.
   optional evoserve.common.GraphOptions graphs = 5;
+  // The number of the update that sends it (`proto::UPDATE_TAGS`), which the
+  // reports it causes echo; 0 on a connection of an earlier version.
+  uint64 update = 6;
 }
 
 message Switch {
   uint64 generation = 1;
+  // The number of the update that sends it (`proto::UPDATE_TAGS`), which the
+  // reports it causes echo; 0 on a connection of an earlier version.
+  uint64 update = 2;
 }
 
-message Commit {}
+message Commit {
+  // The number of the update that sends it (`proto::UPDATE_TAGS`), which the
+  // reports it causes echo; 0 on a connection of an earlier version.
+  uint64 update = 1;
+}
 
 // The reason is the daemon's account of why the trial ended: a threshold, the
 // deadline, or the operator's own words; empty when it states none.
 message Rollback {
   string reason = 1;
+  // The number of the update that sends it (`proto::UPDATE_TAGS`), which the
+  // reports it causes echo; 0 on a connection of an earlier version.
+  uint64 update = 2;
 }
 
 message Drain {
@@ -782,14 +795,29 @@ message Prepared {
   // this generation's among them: the daemon adds them to the record of the
   // revision that converges (`EngineArgs::module_keys`).
   repeated string module_keys = 3;
+  // The number of the update whose command caused it (`proto::UPDATE_TAGS`):
+  // the prepare's, the switch's or the rollback's; for a rollback the engine
+  // takes by itself, the update it was switching for. 0 on a connection of an
+  // earlier version.
+  uint64 update = 4;
 }
 
 message PrepareFailed {
   string reason = 1;
+  // The number of the update whose command caused it (`proto::UPDATE_TAGS`):
+  // the prepare's, the switch's or the rollback's; for a rollback the engine
+  // takes by itself, the update it was switching for. 0 on a connection of an
+  // earlier version.
+  uint64 update = 2;
 }
 
 message Switched {
   uint64 generation = 1;
+  // The number of the update whose command caused it (`proto::UPDATE_TAGS`):
+  // the prepare's, the switch's or the rollback's; for a rollback the engine
+  // takes by itself, the update it was switching for. 0 on a connection of an
+  // earlier version.
+  uint64 update = 2;
 }
 
 message Warming {
@@ -803,6 +831,11 @@ message Committed {}
 
 message RolledBack {
   string reason = 1;
+  // The number of the update whose command caused it (`proto::UPDATE_TAGS`):
+  // the prepare's, the switch's or the rollback's; for a rollback the engine
+  // takes by itself, the update it was switching for. 0 on a connection of an
+  // earlier version.
+  uint64 update = 2;
 }
 
 // A parked engine's readiness.

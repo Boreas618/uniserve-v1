@@ -1246,6 +1246,10 @@ impl Phases {
             }
             i = i + 1;
         }
+        let update = match &self.active {
+            Some(u) => u.number,
+            None => 0,
+        };
         let mut hi: usize = 0;
         while hi < heads.len()
             invariant
@@ -1279,7 +1283,7 @@ impl Phases {
                     self.emit(Output::Command(Command {
                         host: clone_string(&engines[ej].host),
                         launch: head,
-                        command: EngineCommand::Grow,
+                        command: EngineCommand::Grow { update },
                     }));
                     break;
                 }
@@ -2624,6 +2628,10 @@ impl Phases {
             Some(u) => clone_nodes(u.nodes.as_slice()),
             None => Vec::new(),
         };
+        let update = match &self.active {
+            Some(u) => u.number,
+            None => 0,
+        };
         let mut i: usize = 0;
         while i < nodes.len()
             invariant
@@ -2641,7 +2649,7 @@ impl Phases {
             self.emit(Output::Command(Command {
                 host: clone_string(&nodes[i].host),
                 launch: nodes[i].launch,
-                command: EngineCommand::Prepare,
+                command: EngineCommand::Prepare { update },
             }));
             i = i + 1;
         }
@@ -3909,18 +3917,22 @@ impl Phases {
 
     fn clone_engine_report(r: &EngineReport) -> EngineReport {
         match r {
-            EngineReport::Prepared { generation, uncompared } => EngineReport::Prepared {
+            EngineReport::Prepared { generation, uncompared, update } => EngineReport::Prepared {
                 generation: *generation,
                 uncompared: clone_string_vec(uncompared.as_slice()),
+                update: *update,
             },
-            EngineReport::PrepareFailed { reason } => EngineReport::PrepareFailed {
+            EngineReport::PrepareFailed { reason, update } => EngineReport::PrepareFailed {
                 reason: clone_string(reason),
+                update: *update,
             },
-            EngineReport::Switched { generation } => EngineReport::Switched {
+            EngineReport::Switched { generation, update } => EngineReport::Switched {
                 generation: *generation,
+                update: *update,
             },
-            EngineReport::RolledBack { reason } => EngineReport::RolledBack {
+            EngineReport::RolledBack { reason, update } => EngineReport::RolledBack {
                 reason: clone_string(reason),
+                update: *update,
             },
             EngineReport::Parked { generation, shares_regions } => EngineReport::Parked {
                 generation: *generation,
@@ -4076,8 +4088,8 @@ impl Phases {
             final(self).wf(),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
-        let (stage, back, swaps) = match &self.active {
-            Some(u) => (u.stage, u.back, u.program.is_some()),
+        let (stage, back, swaps, number) = match &self.active {
+            Some(u) => (u.stage, u.back, u.program.is_some(), u.number),
             None => {
                 proof { self.lemma_wf_implies_spec_inv(); }
                 return;
@@ -4089,6 +4101,19 @@ impl Phases {
             proof { self.lemma_wf_implies_spec_inv(); }
             return;
         }
+        // A report another update's command caused answers nothing this update awaits
+        // (`Updater.tla` `GenerationReport`); an untagged one (0) is taken as this update's.
+        let caused_by = match &report {
+            EngineReport::Prepared { update, .. }
+            | EngineReport::PrepareFailed { update, .. }
+            | EngineReport::Switched { update, .. }
+            | EngineReport::RolledBack { update, .. } => *update,
+            _ => 0,
+        };
+        if caused_by != 0 && caused_by != number {
+            proof { self.lemma_wf_implies_spec_inv(); }
+            return;
+        }
         match (stage, back, report) {
             (
                 Stage::Preparing,
@@ -4096,6 +4121,7 @@ impl Phases {
                 EngineReport::Prepared {
                     generation,
                     uncompared,
+                    ..
                 },
             ) => {
                 if let Some(mut u) = self.active.take() {
@@ -4116,7 +4142,7 @@ impl Phases {
                     self.active = Some(u);
                 }
             }
-            (Stage::Preparing, _, EngineReport::PrepareFailed { reason }) => {
+            (Stage::Preparing, _, EngineReport::PrepareFailed { reason, .. }) => {
                 self.abandon(Failure::new(FailureKind::PrepareFailed, reason), now_ns);
             }
             (Stage::Preparing, _, EngineReport::Fault(failure)) => {
@@ -4129,8 +4155,8 @@ impl Phases {
                     self.active = Some(u);
                 }
             }
-            (Stage::Switching, false, EngineReport::RolledBack { reason })
-            | (Stage::Trial, _, EngineReport::RolledBack { reason }) => {
+            (Stage::Switching, false, EngineReport::RolledBack { reason, .. })
+            | (Stage::Trial, _, EngineReport::RolledBack { reason, .. }) => {
                 self.roll_back(
                     Failure::new(FailureKind::RolledBack, reason),
                     Some(node),
@@ -4260,7 +4286,7 @@ impl Phases {
                     now_ns,
                 );
             }
-            (Stage::Preparing, _, EngineReport::PrepareFailed { reason }) => {
+            (Stage::Preparing, _, EngineReport::PrepareFailed { reason, .. }) => {
                 self.abandon(Failure::new(FailureKind::PrepareFailed, reason), now_ns);
             }
             (Stage::Switching, false, EngineReport::Serving { generation: held }) => {
@@ -5237,6 +5263,10 @@ impl Phases {
                 },
                 None => Vec::new(),
             };
+            let update = match &self.active {
+                Some(u) => u.number,
+                None => 0,
+            };
             let mut i: usize = 0;
             while i < nodes.len()
                 invariant
@@ -5263,6 +5293,7 @@ impl Phases {
                     launch: nodes[i].launch,
                     command: EngineCommand::Rollback {
                         reason: clone_string(&failure.reason),
+                        update,
                     },
                 }));
                 i = i + 1;
@@ -5437,6 +5468,10 @@ impl Phases {
                 Some(u) => clone_nodes(u.nodes.as_slice()),
                 None => Vec::new(),
             };
+            let update = match &self.active {
+                Some(u) => u.number,
+                None => 0,
+            };
             let mut index: usize = 0;
             while index < nodes.len()
                 invariant
@@ -5468,6 +5503,7 @@ impl Phases {
                         launch: nodes[index].launch,
                         command: EngineCommand::Rollback {
                             reason: clone_string(&failure.reason),
+                            update,
                         },
                     }));
                 }
@@ -5612,7 +5648,7 @@ impl Phases {
                             grow: *grow,
                         },
                     ),
-                    (host, launch, _) => (clone_string(host), *launch, EngineCommand::Grow),
+                    (host, launch, _) => (clone_string(host), *launch, EngineCommand::Grow { update: 0 }),
                 };
                 self.emit(Output::Command(Command {
                     host: h,
@@ -7250,7 +7286,7 @@ impl Phases {
                         cmds.push((
                             clone_string(&u.nodes[i].host),
                             u.nodes[i].launch,
-                            EngineCommand::Switch { generation },
+                            EngineCommand::Switch { generation, update: u.number },
                         ));
                         i = i + 1;
                     }
@@ -7296,10 +7332,10 @@ impl Phases {
             decreases cmds@.len() - ci,
         {
             let (host, launch, command) = match &cmds[ci] {
-                (h, l, EngineCommand::Switch { generation }) => (
+                (h, l, EngineCommand::Switch { generation, update }) => (
                     clone_string(h),
                     *l,
-                    EngineCommand::Switch { generation: *generation },
+                    EngineCommand::Switch { generation: *generation, update: *update },
                 ),
                 (h, l, EngineCommand::Promote { recompute, grow }) => (
                     clone_string(h),
@@ -7309,7 +7345,7 @@ impl Phases {
                         grow: *grow,
                     },
                 ),
-                (h, l, _) => (clone_string(h), *l, EngineCommand::Prepare),
+                (h, l, _) => (clone_string(h), *l, EngineCommand::Grow { update: 0 }),
             };
             self.emit(Output::Command(Command {
                 host,
@@ -7831,6 +7867,10 @@ impl Phases {
                 Some(u) => clone_nodes(u.nodes.as_slice()),
                 None => Vec::new(),
             };
+            let update = match &self.active {
+                Some(u) => u.number,
+                None => 0,
+            };
             let mut ni: usize = 0;
             while ni < nodes.len()
                 invariant
@@ -7852,7 +7892,7 @@ impl Phases {
                 self.emit(Output::Command(Command {
                     host: clone_string(&nodes[ni].host),
                     launch: nodes[ni].launch,
-                    command: EngineCommand::Commit,
+                    command: EngineCommand::Commit { update },
                 }));
                 ni = ni + 1;
             }

@@ -313,6 +313,9 @@ impl MainProcess {
     /// Sends one report on the process interface. A report is unasked, so one the daemon cannot
     /// read costs its record and not the engine's service.
     pub(super) fn report(&mut self, report: proto::process::Report) {
+        // A report of the generation update in flight names it, unless its sender named the
+        // update another command of which caused it.
+        let report = super::lifecycle::tagged(report, self.updating);
         tracing::info!(report = ?report.kind, "reporting to the daemon");
         let mut link = service::lock(&self.process);
         let Some(process) = link.as_mut() else {

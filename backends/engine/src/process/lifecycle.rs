@@ -444,11 +444,26 @@ pub(crate) fn drained_report(epoch: u64) -> Report {
     report(report::Kind::Drained(proto::process::Drained { epoch }))
 }
 
-/// `PrepareFailed` for `reason`.
+/// `PrepareFailed` for `reason`; the engine names its update when it sends it ([`tagged`]).
 pub(crate) fn prepare_failed(reason: String) -> Report {
     report(report::Kind::PrepareFailed(proto::process::PrepareFailed {
         reason,
+        update: 0,
     }))
+}
+
+/// `report` naming update `update` when it is a report a generation command causes (`Prepared`,
+/// `PrepareFailed`, `Switched`, `RolledBack`) and names none yet (`proto::UPDATE_TAGS`); any
+/// other report as it is.
+pub(crate) fn tagged(mut report: Report, update: u64) -> Report {
+    match report.kind.as_mut() {
+        Some(report::Kind::Prepared(prepared)) if prepared.update == 0 => prepared.update = update,
+        Some(report::Kind::PrepareFailed(failed)) if failed.update == 0 => failed.update = update,
+        Some(report::Kind::Switched(switched)) if switched.update == 0 => switched.update = update,
+        Some(report::Kind::RolledBack(rolled)) if rolled.update == 0 => rolled.update = update,
+        _ => {}
+    }
+    report
 }
 
 /// `Committed`.
@@ -460,6 +475,7 @@ pub(crate) fn committed() -> Report {
 pub(crate) fn rolled_back(reason: String) -> Report {
     report(report::Kind::RolledBack(proto::process::RolledBack {
         reason,
+        update: 0,
     }))
 }
 
@@ -813,6 +829,7 @@ mod tests {
             kind(&report),
             &report::Kind::RolledBack(proto::process::RolledBack {
                 reason: "a peer failed".to_owned(),
+                update: 0,
             })
         );
         assert_eq!(update, Update::Steady);

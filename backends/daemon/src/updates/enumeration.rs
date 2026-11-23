@@ -41,6 +41,8 @@ const BUILD: &str = "2.0.0+target";
 const OTHER_BUILD: &str = "2.0.0+other";
 /// A trial no input reaches the end of: only a decision ends it.
 const LONG: Duration = Duration::from_secs(3600);
+/// An earlier update's number, which a report its command caused names.
+const STALE: u64 = 7;
 
 /// One engine of a configuration: its node, launch generation, first group rank, world's
 /// scheduler node and epoch.
@@ -633,17 +635,29 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
         inputs.push(Input::Exit(launch));
         match configuration.form {
             Form::Generation => {
+                // Each report names the configuration's update (1); a rollback an earlier
+                // update's command caused names that update (`STALE`), and answers nothing.
                 for kind in [
                     Kind::Prepared(process::Prepared {
                         generation: 2,
+                        update: 1,
                         ..Default::default()
                     }),
                     Kind::PrepareFailed(process::PrepareFailed {
                         reason: "a kernel did not build".to_owned(),
+                        update: 1,
                     }),
-                    Kind::Switched(process::Switched { generation: 2 }),
+                    Kind::Switched(process::Switched {
+                        generation: 2,
+                        update: 1,
+                    }),
                     Kind::RolledBack(process::RolledBack {
                         reason: "a capture failed".to_owned(),
+                        update: 1,
+                    }),
+                    Kind::RolledBack(process::RolledBack {
+                        reason: "an earlier update's rollback".to_owned(),
+                        update: STALE,
                     }),
                 ] {
                     inputs.push(Input::Report(launch, kind));
@@ -653,11 +667,16 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
                 for kind in [
                     Kind::Prepared(process::Prepared {
                         generation: 2,
+                        update: 1,
                         ..Default::default()
                     }),
-                    Kind::Switched(process::Switched { generation: 2 }),
+                    Kind::Switched(process::Switched {
+                        generation: 2,
+                        update: 1,
+                    }),
                     Kind::RolledBack(process::RolledBack {
                         reason: "a capture failed".to_owned(),
+                        update: 1,
                     }),
                 ] {
                     inputs.push(Input::Report(launch, kind));

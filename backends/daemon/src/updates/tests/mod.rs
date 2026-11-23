@@ -448,7 +448,10 @@ fn a_generation_update_serves_on_trial_and_a_commit_keeps_it() {
     // The switch names the generation the engine numbered when it prepared.
     assert_eq!(
         deployment.engines.received(PREVIOUS)[1],
-        command::Kind::Switch(process::Switch { generation: 2 })
+        command::Kind::Switch(process::Switch {
+            generation: 2,
+            update: 1
+        })
     );
     let status = deployment.status();
     assert_eq!(status["phase"], "trial");
@@ -699,6 +702,7 @@ fn a_rollback_by_decision_returns_to_the_kept_generation() {
         deployment.engines.received(PREVIOUS).last(),
         Some(&command::Kind::Rollback(process::Rollback {
             reason: "the responses got worse".to_owned(),
+            update: 1,
         }))
     );
     assert_eq!(deployment.engines.engine(PREVIOUS).generation(), 1);
