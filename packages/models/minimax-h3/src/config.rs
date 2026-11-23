@@ -455,23 +455,10 @@ impl DenoiserConfig {
         let shifts = (shift("scheduler")?, shift("audio_scheduler")?);
 
         let contract = checkpoint.file(CONTRACT).ok();
-        let (network, stated) = match &contract {
-            None => {
-                let network = NETWORKS
-                    .into_iter()
-                    .find(|network| checkpoint.file(&format!("{network}/config.json")).is_ok())
-                    .ok_or_else(|| {
-                        Error::new(format!(
-                            "the checkpoint presents none of the networks {NETWORKS:?}"
-                        ))
-                    })?;
-                (network, None)
-            }
-            Some(bytes) => {
-                let contract: Value = serde_json::from_slice(bytes)?;
-                (student_network(&contract)?, Some(contract))
-            }
-        };
+        let network = networks(checkpoint)?[0];
+        let stated = contract
+            .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+            .transpose()?;
 
         let file = format!("{network}/config.json");
         let transformer = TransformerConfig::read(&sidecar(checkpoint, &file)?, &file)?;
@@ -500,6 +487,32 @@ impl DenoiserConfig {
             network,
         })
     }
+}
+
+/// The networks `checkpoint` presents, each a denoiser block of its own: a student's one network
+/// as its contract states it, or each of the release's [`NETWORKS`] whose configuration the
+/// checkpoint holds. A rank opens the first, and the base presents a rank only the networks of
+/// the blocks its deployment runs, so a release's rank denoises with the one its deployment
+/// places.
+///
+/// # Errors
+///
+/// A contract that names no network, or a release that holds none.
+pub(crate) fn networks(checkpoint: &Checkpoint) -> Result<Vec<&'static str>> {
+    if let Ok(bytes) = checkpoint.file(CONTRACT) {
+        let contract: Value = serde_json::from_slice(&bytes)?;
+        return Ok(vec![student_network(&contract)?]);
+    }
+    let held: Vec<&'static str> = NETWORKS
+        .into_iter()
+        .filter(|network| checkpoint.file(&format!("{network}/config.json")).is_ok())
+        .collect();
+    if held.is_empty() {
+        return Err(Error::new(format!(
+            "the checkpoint presents none of the networks {NETWORKS:?}"
+        )));
+    }
+    Ok(held)
 }
 
 /// The network a student's contract distils: a `t2av` student's `transformer` (`task`), or a

@@ -443,10 +443,10 @@ pub(crate) fn serves(
 pub(crate) fn load_with_format(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, blocks, order): (
+    (checkpoint, mesh, (blocks, unread), order): (
         &nn::Checkpoint,
         DeviceMesh,
-        &BTreeMap<String, DeviceMesh>,
+        (&BTreeMap<String, DeviceMesh>, &[String]),
         &ExpertOrder,
     ),
     loader: &WeightLoader<'_>,
@@ -473,7 +473,7 @@ pub(crate) fn load_with_format(
         .ordered(order.clone());
     let shape_host = match blocks.is_empty() {
         true => shape_host,
-        false => shape_host.placed_in(blocks.clone()),
+        false => shape_host.placed_in(blocks.clone(), unread.to_vec()),
     };
     let (shape_objects, shape_host) = shape_host.into_objects();
     let mut shapes =
@@ -531,7 +531,9 @@ pub(crate) fn load_with_format(
     // The kernels the base's calls on the model's behalf resolve in, from its open on: the
     // conversions and copies its loading asks the base for are kernels of these modules.
     let kernels = Arc::new(dispatch::Kernels::new(builtins, served.as_ref())?);
-    let files = Files::of(checkpoint).with_format(load_format);
+    let files = Files::of(checkpoint)
+        .with_format(load_format)
+        .without(unread);
     let tensor_host = TensorHost::new(files.clone())
         .with_quantization(quantization.clone())
         .with_drafts(drafts)

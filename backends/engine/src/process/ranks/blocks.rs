@@ -82,8 +82,10 @@ pub(crate) fn stated(
 }
 
 /// Checks the deployment's worker groups against the blocks the model declares: every block a
-/// group states is declared and stated in a partition the block admits, and every declared block
-/// is run by some group that serves requests, since a request's calls of its functions run there.
+/// group states is declared and stated in a partition the block admits, and every function a
+/// declared block computes is computed by a block some group that serves requests runs, since a
+/// request's calls of it run there. A declared block no group runs is a part the deployment
+/// does not serve (a release's other network), whose components no rank reads ([`unread`]).
 ///
 /// # Errors
 ///
@@ -101,15 +103,49 @@ pub(crate) fn check(declared: &[Block], groups: &[WorkerGroupConfig]) -> Result<
             run.push(name);
         }
     }
-    if let Some(missing) = declared.iter().find(|block| !run.contains(&block.name)) {
-        bail!(
-            "no worker group runs the block `{}` the model declares, whose functions {:?} a \
-             request calls",
-            missing.name,
-            missing.functions
-        );
+    let computed = |function: &str| {
+        declared
+            .iter()
+            .any(|block| run.contains(&block.name) && block.computes(function))
+    };
+    for block in declared {
+        if let Some(function) = block.functions.iter().find(|function| !computed(function)) {
+            bail!(
+                "no worker group runs a block that computes `{function}` (the model's block `{}` \
+                 computes it), which a request calls",
+                block.name
+            );
+        }
     }
     Ok(())
+}
+
+/// The checkpoint components of the declared blocks that no block a serving group of `groups`
+/// runs reads: what no rank of the deployment reads, which the model is shown nothing of (a
+/// release's network the deployment does not place, so the model opens the one it does).
+///
+/// # Errors
+///
+/// A group [`stated`] refuses.
+pub(crate) fn unread(declared: &[Block], groups: &[WorkerGroupConfig]) -> Result<Vec<String>> {
+    let mut run = Vec::new();
+    for group in groups {
+        run.extend(stated(declared, group)?.into_keys());
+    }
+    let read = |component: &String| {
+        declared
+            .iter()
+            .any(|block| run.contains(&block.name) && block.components.contains(component))
+    };
+    let mut unread: Vec<String> = declared
+        .iter()
+        .flat_map(|block| &block.components)
+        .filter(|component| !read(component))
+        .cloned()
+        .collect();
+    unread.sort();
+    unread.dedup();
+    Ok(unread)
 }
 
 /// The place of the rank at position `member` of `group` in each block of the group that holds
@@ -641,7 +677,7 @@ mod tests {
             r#"sequence_parallel = { kind = "ulysses", ulysses_degree = 4 }"#,
         );
         groups[0].blocks.remove("audio_decoder");
-        assert!(refusal(groups).contains("no worker group runs the block `audio_decoder`"));
+        assert!(refusal(groups).contains("computes `audio_decoder_call`"));
     }
 
     fn groups_with_extra_block() -> Vec<WorkerGroupConfig> {
@@ -654,6 +690,26 @@ mod tests {
             .blocks
             .insert("muxer".to_owned(), BlockConfig::parallel(vec![0]));
         groups
+    }
+
+    #[test]
+    fn a_block_no_group_runs_is_unread_when_another_computes_its_functions() {
+        // Two denoisers of the same functions, as a release of two networks declares them; the
+        // deployment places one.
+        let mut declared = declared();
+        declared[1].components = vec!["transformer".to_owned(), "vae".to_owned()];
+        let mut reference = declared[1].clone();
+        reference.name = "transformer_ref".to_owned();
+        reference.components = vec!["transformer_ref".to_owned(), "vae".to_owned()];
+        declared.insert(2, reference);
+        let groups = group(
+            4,
+            4,
+            r#"sequence_parallel = { kind = "ulysses", ulysses_degree = 4 }"#,
+        );
+
+        check(&declared, &groups).unwrap();
+        assert_eq!(unread(&declared, &groups).unwrap(), ["transformer_ref"]);
     }
 
     #[test]

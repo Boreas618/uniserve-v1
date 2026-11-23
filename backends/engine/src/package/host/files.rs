@@ -12,11 +12,14 @@ use evoserve::mesh::Split;
 /// pipeline component's directory wherever its source put it (an export reads the components it
 /// omits from the base release it continues), and the directory of an adapter fused into it,
 /// whose statements of the student it is (its contract) are read before the checkpoint's own.
+/// A component no block of the deployment reads, such as a network of a release the deployment
+/// does not place, holds no file the model reads.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Files {
     root: PathBuf,
     components: BTreeMap<String, PathBuf>,
     adapter: Option<PathBuf>,
+    hidden: BTreeSet<String>,
     /// Deployment weight load format (`"safetensors"` or `"dummy"`).
     load_format: String,
 }
@@ -72,6 +75,13 @@ impl Files {
         }
     }
 
+    /// These files without the checkpoint components `components`, which no block of the
+    /// deployment reads.
+    pub(crate) fn without<'a>(mut self, components: impl IntoIterator<Item = &'a String>) -> Self {
+        self.hidden.extend(components.into_iter().cloned());
+        self
+    }
+
     /// The file `name`: a file of a component's directory (`transformer/config.json`), or of
     /// the adapter's directory and then the checkpoint's own.
     pub(in crate::package) fn read(&self, name: &str) -> Result<Vec<u8>, String> {
@@ -85,10 +95,15 @@ impl Files {
         let read =
             |path: PathBuf| std::fs::read(path).map_err(|error| format!("reading {name}: {error}"));
 
-        if let Some((component, file)) = name.split_once('/')
-            && let Some(directory) = self.components.get(component)
-        {
-            return read(directory.join(file));
+        if let Some((component, file)) = name.split_once('/') {
+            if self.hidden.contains(component) {
+                return Err(format!(
+                    "reading {name}: no block of the deployment reads `{component}`"
+                ));
+            }
+            if let Some(directory) = self.components.get(component) {
+                return read(directory.join(file));
+            }
         }
         if let Some(adapter) = &self.adapter
             && adapter.join(path).is_file()
