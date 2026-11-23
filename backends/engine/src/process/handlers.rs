@@ -649,6 +649,9 @@ pub struct HandlerHost {
     registry: Registry,
     context: Arc<ArcSwap<HandlerContext>>,
     key: String,
+    /// The deployment's module this instance runs, `None` for the built-in packages alone: what
+    /// a fault of one of its handlers is a fault of ([`Self::deployment`]).
+    deployment: Option<Module>,
     /// The keys whose deployment handler this instance unregistered after it faulted, or that
     /// its owner disabled because another instance's faulted.
     disabled: BTreeSet<String>,
@@ -681,6 +684,7 @@ impl HandlerHost {
             registry,
             context: shared,
             key: key.into(),
+            deployment: module.cloned(),
             disabled: BTreeSet::new(),
         })
     }
@@ -689,6 +693,12 @@ impl HandlerHost {
     /// without acquiring any lock on the host-object read path.
     pub fn set_context(&self, context: HandlerContext) {
         self.context.store(Arc::new(context));
+    }
+
+    /// The deployment's module this instance runs: a handler that faulted in one instance is
+    /// disabled in the others of the same module only, never in an instance of another program.
+    pub fn deployment(&self) -> Option<&Module> {
+        self.deployment.as_ref()
     }
 
     /// The keys whose deployment handler is disabled in this instance: it faulted here and was

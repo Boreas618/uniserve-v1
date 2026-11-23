@@ -194,17 +194,21 @@ const QUERY_POOL_THREADS: usize = 4;
 /// - a dedicated `admin` slot for `/metrics` and the other `/admin*` routes, so observability
 ///   traffic never serializes or stalls token streaming, nor waits behind a statement.
 ///
-/// Every instance serves the same program, so a deployment handler that faulted in one instance
-/// is disabled in all of them: the pool keeps the keys an instance disabled (`disabled`), learns
-/// them as each instance comes back, and disables them in every instance it hands out, idle or
-/// built on demand, until the next program's instances replace them.
+/// A deployment handler that faulted in one instance is disabled in every instance of the same
+/// deployment module: the pool keeps each disabled key with the module it faulted in
+/// (`disabled`), learns them as each instance comes back, and disables them in every instance of
+/// that module it hands out, idle or built on demand, until the next program's instances replace
+/// the pool. The module, not the pool's epoch alone, decides: an instance of the program an
+/// update replaced may still come back (or be built for a request accepted before the update)
+/// after the update, and its faults are not the new program's.
 struct HandlerPool {
     pool: std::sync::Mutex<Vec<handlers::HandlerHost>>,
     queries: std::sync::Mutex<Vec<handlers::HandlerHost>>,
     admin: std::sync::Mutex<Option<handlers::HandlerHost>>,
     epoch: AtomicU64,
-    /// The keys whose deployment handler faulted in an instance of the current epoch's program.
-    disabled: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Each key whose deployment handler faulted in an instance of the current epoch, with the
+    /// deployment module of that instance.
+    disabled: std::sync::Mutex<Vec<(registry::Module, String)>>,
 }
 
 impl HandlerPool {
@@ -214,7 +218,7 @@ impl HandlerPool {
             queries: std::sync::Mutex::new(Vec::new()),
             admin: std::sync::Mutex::new(None),
             epoch: AtomicU64::new(0),
-            disabled: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            disabled: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -239,20 +243,39 @@ impl HandlerPool {
         service::lock(&self.disabled).clear();
     }
 
-    /// Disables in `host` every deployment handler that faulted in another instance of the
-    /// current program.
+    /// Disables in `host` every deployment handler that faulted in another instance of its
+    /// deployment module.
     fn disable_faulted(&self, host: &mut handlers::HandlerHost) {
-        for key in service::lock(&self.disabled).iter() {
-            host.disable(key);
+        let Some(module) = host.deployment().cloned() else {
+            return;
+        };
+        let keys: Vec<String> = service::lock(&self.disabled)
+            .iter()
+            .filter(|(faulted, _)| faulted.same_bytes(&module))
+            .map(|(_, key)| key.clone())
+            .collect();
+        for key in keys {
+            host.disable(&key);
         }
     }
 
-    /// Learns the deployment handlers `host`, an instance of the program of `epoch`, disabled:
-    /// an instance of an earlier program teaches nothing about the current one.
+    /// Learns the deployment handlers `host`, checked out in `epoch`, disabled: an instance
+    /// checked out before the current program's instances replaced the pool teaches nothing.
     fn learn_disabled(&self, epoch: u64, host: &handlers::HandlerHost) {
+        let Some(module) = host.deployment() else {
+            return;
+        };
         let mut disabled = service::lock(&self.disabled);
-        if self.epoch.load(Ordering::Acquire) == epoch {
-            disabled.extend(host.disabled().map(str::to_owned));
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        for key in host.disabled() {
+            let known = disabled
+                .iter()
+                .any(|(faulted, known)| known == key && faulted.same_bytes(module));
+            if !known {
+                disabled.push((module.clone(), key.to_owned()));
+            }
         }
     }
 
