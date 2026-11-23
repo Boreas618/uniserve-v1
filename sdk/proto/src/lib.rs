@@ -138,6 +138,16 @@ pub const CONTROLLER_ANSWERS: u32 = 21;
 /// events.
 pub const CONTROLLER_EVENTS: u32 = 22;
 
+/// The version of the engine interface in which a program's modules are named by their digests
+/// alone on an engine's request link: `ProgramApplied` and `ApplyProgram` carry each module's
+/// device slice and no bytes (`BuiltModule::wasm` empty), and an engine handed a program loads
+/// each module by its digest from its host's sealed module cache, or builds it from its node's
+/// copy of the source, and refuses the program when its node holds neither. A module of several
+/// megabytes then never shares the link that carries the engine's token events. An engine whose
+/// connection agreed on an earlier version answers with the bytes, and an engine of an earlier
+/// version that is handed none builds the module as it builds one it is not handed.
+pub const MODULES_BY_DIGEST: u32 = 23;
+
 /// The version of the engine interface in which the leader daemon hands each engine the buckets
 /// of the deployment's time series its observation store holds (`EngineCommand::series`,
 /// `Series`), which the engine keeps and lends its packages (`evoserve::stats`). An engine whose

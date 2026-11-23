@@ -435,6 +435,24 @@ impl MainProcess {
         reports: Result<Option<wire::operated::Reports>>,
     ) {
         let operated = match reports {
+            // A program's modules are named by their digests: no module's bytes share the link
+            // that carries the token events (`proto::MODULES_BY_DIGEST`).
+            Ok(Some(wire::operated::Reports::ProgramApplied(mut applied)))
+                if self.agreed.0 >= proto::MODULES_BY_DIGEST =>
+            {
+                for module in applied
+                    .builtins
+                    .iter_mut()
+                    .chain(applied.package.iter_mut())
+                {
+                    module.wasm = Vec::new();
+                }
+                wire::Operated {
+                    id,
+                    error: String::new(),
+                    reports: Some(wire::operated::Reports::ProgramApplied(applied)),
+                }
+            }
             Ok(Some(wire::operated::Reports::HandledBytes(mut handled)))
                 if handled.response.len() > proto::FETCH_MAX_BYTES
                     && self.agreed.0 >= proto::FETCH =>
