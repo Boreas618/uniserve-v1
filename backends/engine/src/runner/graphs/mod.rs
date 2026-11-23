@@ -498,6 +498,11 @@ impl Graphs {
             .map_or(0, |cuda| cuda.region.bytes() as u64)
     }
 
+    /// The bytes reserved for this runner's fixed input block at the start of its region.
+    pub(crate) fn inputs_bytes(&self) -> u64 {
+        self.inputs
+    }
+
     /// The base device address of the runner's region; zero for graphs that hold no device.
     pub(crate) fn region_base(&self) -> u64 {
         self.device

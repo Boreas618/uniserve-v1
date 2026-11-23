@@ -280,8 +280,9 @@ pub(crate) fn create_fitting(
 /// by more than the start's own segments past each region's first give back
 /// ([`WeightBinding::warm_rooms`]), on this process's ranks and every peer's, in one ask: a target
 /// starting beside a serving epoch that holds the quota has the serving epoch give back from its
-/// KV cache what keeping its warm segments ([`keep_warm_segments`]) could not. Nothing is asked
-/// when every GPU's own segments cover its warm process.
+/// KV cache what keeping its warm segments ([`keep_warm_segments`]) could not. Returns `Ok(true)`
+/// when room was asked of the serving epoch and `Ok(false)` when every GPU's own segments already
+/// covered its warm process.
 ///
 /// # Errors
 ///
@@ -290,7 +291,7 @@ pub(crate) fn ask_warm_room(
     head: &StorageClient,
     binding: &WeightBinding,
     room: &dyn RoomAsk,
-) -> Result<()> {
+) -> Result<bool> {
     let regions: Vec<(Vec<GroupId>, u8)> = device_regions(head)?
         .into_iter()
         .map(|(_, number, _, groups)| (groups, number))
@@ -299,14 +300,57 @@ pub(crate) fn ask_warm_room(
         .warm_rooms(&regions)
         .context("measuring the warm processes beside the KV planes")?;
     if rooms.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     room.ask(&rooms).map_err(|reason| {
         anyhow::anyhow!(
             "the warm processes pass their GPUs' quotas by more than the start's own segments give \
              back, and no room was made: {reason}"
         )
-    })
+    })?;
+    Ok(true)
+}
+
+/// Drops this epoch's retention and device mappings for any tail segments of shared KV regions
+/// that the serving predecessor withdrew during [`ask_warm_room`].
+///
+/// Because both epochs retained the shared segments, the Storage Server keeps each segment's
+/// physical VMM storage and quota reservation alive until both drop it. The predecessor already
+/// withdrew those tail segments from the buffer pool, so this epoch truncates its local cached
+/// segment table and releases the segments on its ranks without issuing a duplicate `Withdraw`.
+pub(crate) fn release_withdrawn_shared(
+    head: &mut StorageClient,
+    binding: &WeightBinding,
+) -> Result<()> {
+    let regions = device_regions(head)?;
+
+    for (index, number, name, groups) in regions {
+        let table = session(head)?
+            .1
+            .segments
+            .get(index)
+            .cloned()
+            .unwrap_or_default();
+        if table.len() <= 1 {
+            continue;
+        }
+        let Some(kept) = binding.shared_tail_kept(&groups, &table)? else {
+            continue;
+        };
+        if kept >= table.len() {
+            continue;
+        }
+
+        head.truncate_table(&name, kept);
+        binding.release_segments(&groups, number, u32::try_from(kept).unwrap_or(u32::MAX))?;
+        tracing::info!(
+            region = %name,
+            kept,
+            released = table.len() - kept,
+            "dropped retention of shared tail segments withdrawn by the serving predecessor"
+        );
+    }
+    Ok(())
 }
 
 /// Gives back, once a start's ranks are warm, the tail segments of each device region that

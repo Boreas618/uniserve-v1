@@ -211,6 +211,15 @@ pub(crate) enum Backing<'a> {
         /// serving beside it, through the daemon (`crate::memory::room`).
         room: &'a Arc<dyn RoomAsk>,
     },
+    /// Isolated resident shadow sandbox over the node's Storage Server: runs the exact same
+    /// rank bootstrap, communicator/multicast/expert-union setup, meta-profiling, kernel
+    /// resolution, and model opening as [`Backing::Serving`], substituting only read-only
+    /// zero-copy weight mapping (`WeightStore::new_readonly`, `0 B` extra weight HBM) and tiny
+    /// local KV sizing (`slots = 2`, no quota reservation or GPU division).
+    Shadow {
+        storage: &'a crate::memory::client::StorageLaunch,
+        kernels: &'a Resolve<'a>,
+    },
     /// Nothing outside this process: each rank's model is loaded from the shard headers alone
     /// ([`nn::MetaWeights`]), its runner and owners hold no device, its tensor group
     /// states its split with no communicator, and it serves generation [`FIRST_GENERATION`] of
@@ -235,7 +244,7 @@ impl Backing<'_> {
     /// The driver's or the statement's failure to state the count.
     fn multiprocessors(&self, device: DeviceId) -> Result<u32> {
         let count = match self {
-            Self::Serving { .. } => device.multiprocessors(),
+            Self::Serving { .. } | Self::Shadow { .. } => device.multiprocessors(),
             Self::Meta { multiprocessors } => multiprocessors(device),
         };
         count.with_context(|| {
@@ -270,10 +279,6 @@ pub(crate) struct LoadedRank {
     pub(crate) streams: Vec<(&'static str, Stream)>,
     /// Every kernel the rank's profile run launches, which its generation resolves: the record a
     /// start resolves from and the meta start's statement of what the rank launches.
-    #[expect(
-        dead_code,
-        reason = "a served start resolves the keys before the rank is built"
-    )]
     pub(crate) keys: Keys,
     /// The generation the rank serves.
     pub(crate) kernels: Arc<Generation>,
@@ -317,6 +322,9 @@ pub(crate) struct TextRank {
     /// What the rank's one profile pass found of each bucket of its runner, which the serving
     /// runner takes at the rank's opening instead of profiling again ([`open_ranks`]).
     pub(crate) profiles: Profiles,
+    /// Distinct `(dtype, rank)` layouts written by this rank's profiled shadow buckets (populated
+    /// for [`Backing::Shadow`] to drive lazy per-operator failure diagnostics).
+    pub(crate) written_layouts: std::collections::HashSet<(tensor::DType, usize)>,
     /// The communicator of the rank's worker group, over the group's one parallel axis (its
     /// tensor, pipeline or sequence ranks); `None` for a group of one and on the meta device.
     pub(crate) group: Option<Arc<ops::Group>>,
@@ -501,10 +509,14 @@ pub(crate) fn load_ranks(
 
     // Each rank's profile pass runs over instances of its runner, the process's host threads
     // shared among its ranks when profiling independently, or bounded on rank 0 when shared.
-    let profilers = match model_runners.first() {
-        Some(first) if symmetric_tp => first.host_threads()?.get().min(24).max(1),
-        Some(first) => (first.host_threads()?.get() / count.max(1)).max(1),
-        None => 1,
+    let profilers = if matches!(backing, Backing::Shadow { .. }) {
+        1
+    } else {
+        match model_runners.first() {
+            Some(first) if symmetric_tp => first.host_threads()?.get().min(24).max(1),
+            Some(first) => (first.host_threads()?.get() / count.max(1)).max(1),
+            None => 1,
+        }
     };
 
     let ranks = std::thread::scope(|scope| {
@@ -576,6 +588,7 @@ struct SharedProfile {
     keys: Keys,
     peaks: Peaks,
     has_content: bool,
+    written_layouts: std::collections::HashSet<(tensor::DType, usize)>,
 }
 
 /// Synchronizes a single shared profile pass from rank 0 to peer ranks in a symmetric local TP
@@ -794,6 +807,16 @@ fn load_rank(
                 .context("stating this rank's quota of its device")?;
             Some(client)
         }
+        Backing::Shadow { storage, .. } => {
+            let client = StorageClient::connect_rank(
+                storage,
+                model_runner.group(),
+                model_runner.rank(),
+                crate::process::shadow::SHADOW_ENGINE_ID,
+            )
+            .context("connecting shadow rank to the Storage Server")?;
+            Some(client)
+        }
         Backing::Meta { .. } => None,
     };
     tracing::info!(
@@ -876,7 +899,7 @@ fn load_rank(
         ProfileRole::Follower(_) | ProfileRole::Solo => None,
     };
 
-    let (profiles, keys, peaks, has_content) = if let Some(shared) = adopted {
+    let (profiles, keys, peaks, has_content, written_layouts) = if let Some(shared) = adopted {
         let mut keys = shared.keys;
         keys.extend(meta.open_keys().iter().cloned());
         tracing::info!(
@@ -884,7 +907,13 @@ fn load_rank(
             elapsed_ms = elapsed_ms(),
             "the rank adopted its symmetric group's profile"
         );
-        (shared.profiles, keys, shared.peaks, shared.has_content)
+        (
+            shared.profiles,
+            keys,
+            shared.peaks,
+            shared.has_content,
+            shared.written_layouts,
+        )
     } else {
         let meta_member = match &union {
             Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -924,20 +953,35 @@ fn load_rank(
             )?);
             profiled.set_content(Arc::clone(&memory), class)?;
         }
-        // The instances beside the profiled runner, each over a meta model and owners of its own; a
-        // member of an expert union profiles alone, its exchange recorded by its one member.
-        let beside = match &union {
-            Some(_) => Vec::new(),
-            None => profile_instances(
-                &model_runner,
-                profilers.saturating_sub(1),
-                (&layout, &experts),
-                (&unserved, inputs),
-                group.as_ref(),
-                has_content.then_some(class),
-            )?,
+        let (profiles, written_layouts) = if matches!(backing, Backing::Shadow { .. }) {
+            let graphs = crate::runner::Forward::graphs(&profiled);
+            let buckets: Vec<_> = crate::runner::Forward::buckets(&profiled)
+                .into_iter()
+                .chain(crate::runner::Forward::eager_buckets(&profiled))
+                .collect();
+            for bucket in &buckets {
+                graphs.profile_shadow(bucket, || {
+                    profiled.shadow_forward(bucket).map(|_| ())
+                })?;
+            }
+            (graphs.profiles(), graphs.written_layouts())
+        } else {
+            // The instances beside the profiled runner, each over a meta model and owners of its
+            // own; a member of an expert union profiles alone, its exchange recorded by its one
+            // member.
+            let beside = match &union {
+                Some(_) => Vec::new(),
+                None => profile_instances(
+                    &model_runner,
+                    profilers.saturating_sub(1),
+                    (&layout, &experts),
+                    (&unserved, inputs),
+                    group.as_ref(),
+                    has_content.then_some(class),
+                )?,
+            };
+            (profile(&profiled, beside)?, std::collections::HashSet::new())
         };
-        let profiles = profile(&profiled, beside)?;
         tracing::info!(
             rank = model_runner.rank(),
             elapsed_ms = elapsed_ms(),
@@ -954,7 +998,7 @@ fn load_rank(
         };
         drop(profiled);
 
-        if has_content {
+        if has_content && !matches!(backing, Backing::Shadow { .. }) {
             let (encode_keys, _) = ContentState::profile_encode(meta.as_ref(), &unserved)?;
             keys.extend(encode_keys);
         }
@@ -965,9 +1009,10 @@ fn load_rank(
                 keys: keys.clone(),
                 peaks,
                 has_content,
+                written_layouts: written_layouts.clone(),
             });
         }
-        (profiles, keys, peaks, has_content)
+        (profiles, keys, peaks, has_content, written_layouts)
     };
     tracing::info!(
         rank = model_runner.rank(),
@@ -986,13 +1031,80 @@ fn load_rank(
             kernels,
             room,
         } => (storage, kernels, room),
+        Backing::Shadow {
+            kernels: resolve, ..
+        } => {
+            let client = client.context("a shadow rank holds its Storage Server client")?;
+            let modules = resolve(device, &keys).context("resolving the shadow rank's kernels")?;
+            let kernels = Arc::new(
+                crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules),
+            );
+            // Zero-copy read-only weight mapping from Storage Server (`0 B` extra weight HBM).
+            let store = Arc::new(WeightStore::new_readonly(Arc::clone(&client), device)?);
+            let model = load_model_weights(
+                &model_runner,
+                meta.as_ref(),
+                store.as_ref(),
+                &experts,
+                device,
+                &kernels,
+            )?;
+            // Promote any open-time writable tables (e.g. `PackScales`) from `loading_tables`
+            // into `serving_tables` so subsequent `Plan::Model` verifications release superseded
+            // tables instead of leaking device memory.
+            store
+                .finish()
+                .context("recording shadow rank's open-time writable tables")?;
+            // Minimal local probe KV capacity for the shadow's buckets (no GPU quota division).
+            let max_probe_tokens = model_runner
+                .buckets()
+                .iter()
+                .map(|b| b.tokens)
+                .max()
+                .unwrap_or(1);
+            let pages_needed = (max_probe_tokens + 1)
+                .div_ceil(model_runner.page_tokens())
+                .max(2);
+            let attn_units = (layout.attention_groups() as u32).saturating_mul(pages_needed);
+            let drafts = model_runner.engine_config().speculative.num_draft_tokens;
+            let state_units = layout
+                .state_units()
+                .saturating_mul(crate::batch::cache::state_blocks(drafts));
+            let units = (1 + attn_units + state_units).max(least);
+            return Ok(LoadedRank {
+                model_runner,
+                client: Some(client),
+                store: Some(store),
+                weights: Vec::new(),
+                pool: None,
+                streams: Vec::new(),
+                keys,
+                kernels,
+                loaded: Loaded::Text(Box::new(TextRank {
+                    model,
+                    units,
+                    first: units,
+                    replaces: false,
+                    peaks,
+                    has_content,
+                    profiles,
+                    written_layouts,
+                    group,
+                    config: meta_config,
+                    cache: meta_cache,
+                    runner: None,
+                    union,
+                })),
+            });
+        }
         Backing::Meta { .. } => {
-            // The meta device allocates nothing, so each unit is one allocation granularity of it: its cache
-            // is the fewest units it serves with, each unit a segment.
+            // The meta device allocates nothing, so granularity 1 makes every unit its own
+            // segment regardless of plane_bytes or index_bytes.
             let units = crate::memory::pool::segments::segmented_units_above(
                 least,
                 layout.plane_bytes,
-                layout.plane_bytes,
+                layout.index_bytes(),
+                1,
             );
             return Ok(LoadedRank {
                 model_runner,
@@ -1011,6 +1123,7 @@ fn load_rank(
                     peaks,
                     has_content,
                     profiles,
+                    written_layouts,
                     group,
                     config: meta_config,
                     cache: meta_cache,
@@ -1050,27 +1163,14 @@ fn load_rank(
             "the serving epoch made room for the weights the rank's load adds"
         );
     }
-    let model = if !meta.open_keys().is_empty() {
-        let load_stream = Stream::new(device).context("creating weight-load stream")?;
-        let load_ctx = ops::Context::new(
-            device.0 as usize,
-            load_stream.clone(),
-            Arc::clone(&kernels),
-            platform::DeviceRange::new(platform::DevicePtr::from_address(0), 0),
-        );
-        let _load_guard = load_ctx.enter();
-        let loaded = model_runner
-            .load_text(store.as_ref(), &experts)
-            .context("loading the epoch's model")?;
-        load_stream
-            .synchronize()
-            .context("synchronizing device weight initialization")?;
-        loaded
-    } else {
-        model_runner
-            .load_text(store.as_ref(), &experts)
-            .context("loading the epoch's model")?
-    };
+    let model = load_model_weights(
+        &model_runner,
+        meta.as_ref(),
+        store.as_ref(),
+        &experts,
+        device,
+        &kernels,
+    )?;
     let weights = store.finish().context(
         "publishing the multiples of the allocation granularity of the epoch's packed weights",
     )?;
@@ -1170,6 +1270,7 @@ fn load_rank(
             peaks,
             has_content,
             profiles,
+            written_layouts,
             group,
             config: meta_config,
             cache: meta_cache,
@@ -1177,6 +1278,39 @@ fn load_rank(
             union,
         })),
     })
+}
+
+/// Loads `model_runner`'s `PackageModel` over `weights`, entering a CUDA `ops::Context` and
+/// synchronizing when `meta` declared weight-opening kernels (`open_keys`, e.g. `PackScales`).
+pub(crate) fn load_model_weights(
+    model_runner: &ModelRunner,
+    meta: &crate::package::PackageModel,
+    weights: &dyn nn::RetainedWeights,
+    experts: &ExpertOrder,
+    device: DeviceId,
+    kernels: &Arc<Generation>,
+) -> Result<Arc<crate::package::PackageModel>> {
+    if !meta.open_keys().is_empty() {
+        let load_stream = Stream::new(device).context("creating weight-load stream")?;
+        let load_ctx = ops::Context::new(
+            device.0 as usize,
+            load_stream.clone(),
+            Arc::clone(kernels),
+            platform::DeviceRange::new(platform::DevicePtr::from_address(0), 0),
+        );
+        let _load_guard = load_ctx.enter();
+        let loaded = model_runner
+            .load_text(weights, experts)
+            .context("loading the model with device open kernels")?;
+        load_stream
+            .synchronize()
+            .context("synchronizing device weight initialization")?;
+        Ok(loaded)
+    } else {
+        model_runner
+            .load_text(weights, experts)
+            .context("loading the model")
+    }
 }
 
 /// `count` instances of the profiled runner of `model_runner`'s rank beside the one the rank

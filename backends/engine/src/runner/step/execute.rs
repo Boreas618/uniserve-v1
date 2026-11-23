@@ -233,6 +233,7 @@ impl StepRunner {
         columns: &crate::batch::Columns,
         decode: bool,
     ) -> Result<()> {
+        self.slots.reset()?;
         self.slots.begin()?;
         let new = crate::batch::NewSlot {
             slot: 1,
@@ -290,21 +291,74 @@ impl StepRunner {
     }
 
     /// Runs the full production forward for `bucket` inside the isolated resident shadow sandbox
-    /// and returns `(chosen_tokens, logits)` where `logits` is the `[rows, vocab]` float tensor
-    /// projected from the final hidden row(s) for continuous end-to-end numerical comparison.
-    pub(crate) fn shadow_forward(&self, bucket: &Bucket) -> Result<(Tensor, Tensor)> {
+    /// and returns `Some((chosen_tokens, logits))` for ranks that produce logits (`None` on
+    /// dedicated expert join ranks or non-logits stages that participate only in collectives).
+    pub(crate) fn shadow_forward(&self, bucket: &Bucket) -> Result<Option<(Tensor, Tensor)>> {
         let (outputs, hidden) = self.forward_inner(bucket)?;
-        let chosen = outputs
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Invariant("shadow forward returned no chosen tokens".into()))?;
-        let hidden = hidden
-            .ok_or_else(|| Error::Invariant("shadow forward returned no hidden states".into()))?;
+        let (Some(chosen), Some(hidden)) = (outputs.into_iter().next(), hidden) else {
+            return Ok(None);
+        };
         let _packages = ops::packages::enter(self.model.packages());
         let logits_rows = self.column(Column::LogitsRows, bucket.rows as usize)?;
         let selected = hidden.index_select(&logits_rows, 0)?;
         let logits = self.model.compute_logits(&selected)?;
-        Ok((chosen, logits))
+        Ok(Some((chosen, logits)))
+    }
+
+    /// Profiles a candidate `PackageModel` on this rank's exact communicator splits, expert union,
+    /// content context, and cache layout via [`Graphs::measuring`] + [`StepRunner::remodeled`].
+    pub(crate) fn profile_shadow_model(
+        &self,
+        model: &Arc<crate::package::PackageModel>,
+        kernels: &Arc<ops::Generation>,
+        buckets: &[Bucket],
+    ) -> Result<(
+        crate::runner::graphs::Profiles,
+        crate::modules::kernels::Keys,
+        u64,
+        u64,
+        std::collections::HashSet<(tensor::DType, usize)>,
+    )> {
+        let graphs = self
+            .graphs
+            .measuring(Arc::clone(kernels), self.graphs.inputs_bytes())?;
+        let profiled = self.remodeled(model, graphs)?;
+        let g = crate::runner::Forward::graphs(profiled.as_ref());
+        for bucket in buckets {
+            g.profile_shadow(bucket, || profiled.shadow_forward(bucket).map(|_| ()))?;
+        }
+        Ok((
+            g.profiles(),
+            g.keys(),
+            g.peak(),
+            g.input_peak(),
+            g.written_layouts(),
+        ))
+    }
+
+    /// Builds a candidate `StepRunner` for `model` reusing this rank's stream, communicator group,
+    /// expert union, cache, writable slot state, and content context, adopting `profiles` onto the
+    /// new graphs.
+    pub(crate) fn remodel_shadow(
+        &self,
+        model: &Arc<crate::package::PackageModel>,
+        kernels: Arc<ops::Generation>,
+        region: Option<platform::DeviceRange>,
+        values: u64,
+        profiles: &crate::runner::graphs::Profiles,
+    ) -> Result<Box<Self>> {
+        let graphs = self
+            .graphs
+            .over(kernels, region, self.graphs.inputs_bytes(), values)?;
+        graphs.adopt_profiles(profiles);
+        let mut runner = self.remodeled(model, graphs)?;
+        // `remodeled` builds a capture-only instance with `slots.shared()` (`device: None`) and
+        // `stream: None`. A shadow candidate runner executes `start_probe_slot` (resetting counts,
+        // token-history context for Engram models, and commit progress on GPU) and may replace the
+        // baseline runner on `Commit`, so it must preserve writable device `Slots` and `stream`.
+        runner.slots = self.slots.with_rows(self.slots.rows())?;
+        runner.stream = self.stream.clone();
+        Ok(runner)
     }
 
     fn forward_inner(&self, bucket: &Bucket) -> Result<(Vec<Tensor>, Option<Tensor>)> {

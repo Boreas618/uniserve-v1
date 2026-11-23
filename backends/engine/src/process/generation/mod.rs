@@ -349,7 +349,6 @@ pub(crate) fn kernels(
             let changed = replaced_paths(&serving_entries, &replaced);
             let sources = Arc::new(crate::worker::Sources {
                 replaced: (*replaced).clone(),
-                compared: changed.clone(),
             });
             let changes = workers
                 .iter()
@@ -550,6 +549,28 @@ fn stage_kernels(
 ///
 /// A module that does not build, or a call of the serving launch tables that names a file the
 /// generation's kernel sources do not hold.
+/// Returns whether `stated` and `serving` have byte-identical builtins and deployment Wasm
+/// modules (deciding between `Plan::Sources` and `Plan::Model`).
+pub(crate) fn same_modules(
+    stated: &proto::config::GraphOptions,
+    serving: &proto::config::GraphOptions,
+) -> Result<bool> {
+    let same = |next: &proto::config::Package, kept: &proto::config::Package| -> Result<bool> {
+        if next.module() == kept.module() {
+            return Ok(true);
+        }
+        let next = crate::modules::module(next).context("building the generation's module")?;
+        let kept = crate::modules::module(kept).context("building the serving module")?;
+        Ok(next.bytes() == kept.bytes())
+    };
+    let package = match (&stated.package, &serving.package) {
+        (None, None) => true,
+        (Some(next), Some(kept)) => same(next, kept)?,
+        _ => false,
+    };
+    Ok(package && same(&stated.builtins, &serving.builtins)?)
+}
+
 fn sourced(
     held: &[Arc<ops::Generation>],
     entries: &BTreeMap<String, BTreeSet<String>>,
@@ -559,21 +580,7 @@ fn sourced(
     let (Some(serving), Some(sources)) = (held.first(), sources) else {
         return Ok(None);
     };
-    let same = |next: &proto::config::Package, kept: &proto::config::Package| -> Result<bool> {
-        if next.module() == kept.module() {
-            return Ok(true);
-        }
-        let next = crate::modules::module(next).context("building the generation's module")?;
-        let kept = crate::modules::module(kept).context("building the serving module")?;
-        Ok(next.bytes() == kept.bytes())
-    };
-    let (stated, kept) = (&options.stated, &options.serving);
-    let package = match (&stated.package, &kept.package) {
-        (None, None) => true,
-        (Some(next), Some(kept)) => same(next, kept)?,
-        _ => false,
-    };
-    if !package || !same(&stated.builtins, &kept.builtins)? {
+    if !same_modules(&options.stated, &options.serving)? {
         return Ok(None);
     }
 

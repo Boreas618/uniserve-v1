@@ -314,6 +314,11 @@ impl StorageClient {
         self.epoch
     }
 
+    /// The deployment this connection serves.
+    pub(crate) fn deployment(&self) -> &str {
+        &self.deployment
+    }
+
     /// Makes one request on the connection, as the rank doing `what`.
     ///
     /// # Errors
@@ -392,14 +397,18 @@ impl StorageClient {
         ))
     }
 
-    /// The scope's retained device bytes on `device`, which NVML attributes to no process: the
-    /// bytes of the storages the rank uses (its weights and the exclusive storages it took),
-    /// and the bytes of the exclusive storages a predecessor left that the rank has not taken.
+    /// The scope's retained device bytes on `device`, which NVML attributes to no process,
+    /// together with the Storage Server listing fetched to compute it: the bytes of the storages
+    /// the rank uses (its weights and the exclusive storages it took), and the bytes of the
+    /// exclusive storages a predecessor left that the rank has not taken.
     ///
     /// The owners take the second again, or release them when their shape changed, before
     /// allocating storage of their own, so a rank sizing its memory counts the first as its
     /// own and the second as free.
-    pub(crate) fn scope_bytes(&self, device: DeviceId) -> Result<(u64, u64)> {
+    pub(crate) fn scope_bytes_and_listing(
+        &self,
+        device: DeviceId,
+    ) -> Result<((u64, u64), storage::Listing)> {
         let scope = self.rank_scope()?;
         let mut state = lock(&self.state);
         let gpu = state.gpu(device)?;
@@ -420,7 +429,7 @@ impl StorageClient {
         let untaken = untaken_device_bytes(&listing, scope, self.epoch, gpu, &state.taken)
             .min(total);
 
-        Ok((total.saturating_sub(untaken), untaken))
+        Ok(((total.saturating_sub(untaken), untaken), listing))
     }
 
     /// Releases the exclusive storages a predecessor left that no owner of this rank took and
@@ -967,6 +976,16 @@ impl StorageClient {
             table.retain(|(held, _, _)| *held != segment);
         });
         Ok(())
+    }
+
+    /// Truncates this head's cached segment table for `region`'s memory space to `kept` segments
+    /// without issuing a `Withdraw` RPC: used when another epoch sharing the same buffer-pool
+    /// region already withdrew those tail segments during `MakeRoom` and this epoch is only
+    /// dropping its own local retention of them.
+    pub(crate) fn truncate_table(&mut self, region: &str, kept: usize) {
+        self.change_table(region, |table| {
+            table.truncate(kept);
+        });
     }
 
     /// Applies `change` to the segment table of the memory space of the region named `region`,

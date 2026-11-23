@@ -707,8 +707,13 @@ pub(crate) fn start(
     if !standby(launch) {
         // Beside a serving epoch that holds the quota, the warm processes may pass it by more
         // than this start's own segments give back: the serving epoch gives the rest first.
-        epoch::ask_warm_room(&head, &binding, room.as_ref())?;
+        // If we share KV regions with that serving epoch, any tail segments it withdrew remain
+        // retained by us until we release them too before reserving our warm process.
+        let asked_warm_room = epoch::ask_warm_room(&head, &binding, room.as_ref())?;
         epoch::keep_warm_segments(&mut head, &binding)?;
+        if asked_warm_room && shares_regions == Some(true) {
+            epoch::release_withdrawn_shared(&mut head, &binding)?;
+        }
         binding
             .reserve_serving()
             .context("reserving the warm processes in their GPUs' quotas")?;

@@ -1575,9 +1575,10 @@ mod tests {
         let layout =
             Arc::new(CacheLayout::dense(64, 2, 2, 256, PrefixCacheDtype::BFloat16).validated()?);
         let granularity = platform::DeviceAllocation::granularity(device)? as u64;
-        let units = segments::segmented_units(4096, layout.plane_bytes, granularity);
+        let units =
+            segments::segmented_units(4096, layout.plane_bytes, layout.index_bytes(), granularity);
         let config = KvCacheConfig {
-            segments: segments::own(1, units, layout.plane_bytes, granularity),
+            segments: segments::own(1, units, layout.plane_bytes, layout.index_bytes(), granularity),
             layout,
             units,
             slots: 2,

@@ -189,7 +189,6 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Receiver;
 use ops::Generation;
 use platform::DeviceId;
-use service::lock;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
 use crate::batch::{Batch, BatchId};
@@ -270,7 +269,6 @@ pub(crate) enum Change {
 /// launch those modules with the update's tolerance, which its paired forwards compare.
 pub(crate) struct Sources {
     pub(crate) replaced: BTreeMap<compile::Key, compile::Key>,
-    pub(crate) compared: Vec<String>,
 }
 
 /// What a kernel generation of other modules prepares of a worker's runners ([`Change::Model`]):
@@ -1006,20 +1004,12 @@ impl Worker {
             .transpose()
             .map_err(|error| Error::transport_source("entering the device's context", error))?;
 
-        let packages = model.text().map(|m| m.packages());
         made.into_iter()
             .map(|made| {
                 let Some((instances, held, (region, values), kernels)) = made else {
                     return Ok(None);
                 };
-                profiled(
-                    instances,
-                    &held,
-                    (region, values),
-                    (&kernels, moved),
-                    packages.clone(),
-                )
-                .map(Some)
+                profiled(instances, &held, (region, values), (&kernels, moved)).map(Some)
             })
             .collect()
     }
@@ -1042,14 +1032,12 @@ impl Worker {
         sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
-        let packages = model.as_ref().and_then(|m| m.text().map(|m| m.packages()));
         let measures = self.call("measuring the runners' shapes", move |runners| {
             runners
                 .iter()
                 .map(|runner| {
                     let graphs = runner.graphs();
                     let kernels = keyed(graphs.kernels(), sources.as_ref());
-                    let runner_packages = packages.clone().or_else(|| runner.packages());
                     Ok(runner
                         .measure(&asked, model.as_ref(), &kernels)?
                         .map(|measure| {
@@ -1058,7 +1046,6 @@ impl Worker {
                                 graphs.region_bytes(),
                                 graphs.region_base(),
                                 graphs.graph_bytes(),
-                                runner_packages,
                             )
                         }))
                 })
@@ -1068,7 +1055,7 @@ impl Worker {
         measures
             .into_iter()
             .map(|measured| {
-                let Some((measure, region, region_base, graph, packages)) = measured else {
+                let Some((measure, region, region_base, graph)) = measured else {
                     return Ok(None);
                 };
                 let instance = &*measure.instance;
@@ -1379,7 +1366,6 @@ fn profiled(
     held: &BTreeMap<Bucket, Launches>,
     (region, values): (u64, u64),
     (kernels, moved): (&Arc<Generation>, bool),
-    packages: Option<Arc<dyn ops::Packages>>,
 ) -> Result<Profiled> {
     let (capture, _) = &instances;
     let graphs = capture.graphs();

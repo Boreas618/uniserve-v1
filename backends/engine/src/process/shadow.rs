@@ -1,11 +1,15 @@
 //! Warm resident shadow sandbox for isolated pre-load candidate verification.
 //!
 //! Spawns one lightweight child process asynchronously once the serving engine enters
-//! [`Lifecycle::Serving`]. The resident shadow process maps the deployment's committed weights
-//! zero-copy read-only from the host's Storage Server (`WeightStore::new_readonly`, `0 B` extra
-//! weight HBM), holds a tiny local KV cache (`slots = 2`) and a single local eager scratch buffer
-//! sized for two deterministic probe buckets (`prefill(min(64, max_model_len))` and `decode(1)`),
-//! and captures **no CUDA graphs**.
+//! [`Lifecycle::Serving`]. The child reuses the engine's exact rank bootstrap pipeline
+//! (`ranks::load_ranks(..., Backing::Shadow)` + `ranks::open_shadow_ranks` +
+//! `StepRunner::profile_shadow_model`/`remodel_shadow`), substituting only orthogonal resource
+//! policies: zero-copy read-only weights (`WeightStore::new_readonly`, `0 B` extra weight HBM),
+//! tiny private local KV (`LocalStorage`, `slots = 2`), a single local eager scratch buffer
+//! (`Storage::linear`), two deterministic probe buckets (`prefill(min(64, max_model_len))` and
+//! `decode(1)`), and **no CUDA graphs**. Every parallel topology the engine supports (TP, PP,
+//! EP/expert union, DP, SP, NVLS multicast, multimodal) works identically with zero duplicated
+//! bootstrap logic.
 //!
 //! On every kernel/model hot-update `Prepare`, before the live serving engine touches any
 //! candidate `.cubin`, KV cache segment, or CUDA graph:
@@ -27,20 +31,19 @@
 //!    baseline in `0 ms`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use half::{bf16, f16};
-use nn::family::ExpertOrder;
 use platform::{Allocator, Budget, Device, DeviceId, DevicePtr, DeviceRange, PoolKind, Stream};
-use proto::config::{EngineArgs, GraphOptions, WorkerGroupRole};
+use proto::config::{EngineArgs, GraphOptions};
 use serde::{Deserialize, Serialize};
 use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId};
 use tensor::{DType, Tensor};
@@ -50,26 +53,24 @@ use uniserve::sampling::parameters::PARAMETER_COLUMNS;
 use crate::batch::philox::DrawAddress;
 use crate::batch::{Columns, Row, Rows, StepMode};
 use crate::memory::allocation::Storage;
-use crate::memory::client::{StorageClient, StorageLaunch};
-use crate::memory::exclusive::LocalStorage;
-use crate::memory::pool::{CacheRegions, KvCacheMemory};
+use crate::memory::client::StorageLaunch;
+use crate::memory::pool::KvCacheMemory;
 use crate::memory::tables::BlockTables;
 use crate::memory::weights::WeightStore;
 use crate::package::PackageModel;
-use crate::parallel::HostGroup;
 use crate::process::binding::Target;
+use crate::process::generation::same_modules;
 use crate::process::ranks::{
-    FIRST_GENERATION, Keys, ModelRunner, encoder_class, fewest_units, group_over, keys, meetings,
-    meta_owners, step_barriers,
+    Backing, Keys, Loaded, Meeting, ModelRunner, Resolve, load_model_weights, load_ranks,
+    open_shadow_ranks,
 };
 use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
-use crate::runner::graphs::Graphs;
 use crate::runner::step::StepRunner;
 
 /// Distinct engine launch ID used by the resident shadow's read-only Storage Server connections so
 /// it never collides with live engine launch IDs (`1, 2, ...`).
-const SHADOW_ENGINE_ID: u64 = u64::MAX - 1;
+pub(crate) const SHADOW_ENGINE_ID: u64 = u64::MAX - 1;
 
 /// Maximum tokens used for the shadow's deterministic prefill probe bucket.
 const PROBE_PREFILL_TOKENS: u32 = 64;
@@ -89,9 +90,8 @@ const STDERR_TAIL_LIMIT: usize = 64 * 1024;
 /// Maximum single IPC frame size (`16 MiB`).
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Extra headroom added to the shadow's local eager scratch buffer so small model/kernel edits do
-/// not immediately force reallocation.
-const SCRATCH_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
+/// Extra headroom when growing the shadow's local eager scratch buffer for a `Plan::Model` update.
+const SCRATCH_HEADROOM_BYTES: usize = 32 * 1024 * 1024;
 
 /// Bootstrap specification serialized into a sealed memfd and passed to `--shadow-worker <FD>`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,36 +123,39 @@ enum ShadowRequest {
 /// Frame sent from the resident shadow child back to [`ShadowSandbox`].
 #[derive(Debug, Serialize, Deserialize)]
 enum ShadowFrame {
-    /// Resident shadow finished initializing weights, communicators, and baseline probe outputs.
     Ready {
         init_ms: u64,
         ranks: usize,
         prefill_tokens: u32,
     },
-    /// Candidate modules are compiled and loaded; the 2-step continuous GPU forward is starting.
-    /// Transitions the parent watchdog from Phase 1 (`COMPILE_TIMEOUT`) to Phase 2 (`gpu_timeout`).
+    /// Sent right after candidate compilation/load completes and immediately before GPU forward
+    /// execution begins, transitioning the parent watchdog from Phase 1 to Phase 2.
     Executing,
-    /// Candidate forward completed cleanly on every rank with no sticky CUDA errors.
     Verified(VerifyOutcome),
-    /// Candidate failed compilation, loading, CUDA execution, or an unrecoverable error.
-    Failed { reason: String, poisoned: bool },
-    /// Acknowledgement for `Commit` or `Discard`.
     Ack,
+    Failed {
+        reason: String,
+        /// `true` if the CUDA context may be poisoned or child state is corrupt (child exits
+        /// immediately and parent respawns a fresh shadow). `false` for clean pre-GPU failures
+        /// such as kernel compilation errors where the resident shadow remains healthy.
+        poisoned: bool,
+    },
 }
 
-/// Verification summary returned by the resident shadow sandbox to `MainProcess::prepare`.
+/// Outcome returned by [`ShadowSandbox::verify`] for a verified candidate generation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct VerifyOutcome {
-    /// Largest relative logits difference across all ranks and both probe steps (`NaN` or `inf`
-    /// when any non-finite value appeared).
+    /// Maximum relative logits difference across both continuous probe steps (`prefill` +
+    /// `decode`) and all logits-producing ranks. `NaN` / `Inf` if any candidate output was
+    /// non-finite.
     pub(crate) max_relative_diff: f64,
-    /// Candidate greedy chosen token per probe step on rank 0 (`[prefill, decode]`).
+    /// Candidate top-1 token ID per probe step on the first logits-producing rank.
     pub(crate) chosen: Vec<u32>,
-    /// Candidate top-5 token IDs per probe step on rank 0 (for `agreement` probe).
+    /// Candidate top-5 token IDs per probe step on the first logits-producing rank.
     pub(crate) candidates: Vec<Vec<u32>>,
-    /// Baseline greedy chosen token per probe step on rank 0.
+    /// Baseline top-1 token ID per probe step on the first logits-producing rank.
     pub(crate) baseline_chosen: Vec<u32>,
-    /// Baseline top-5 token IDs per probe step on rank 0.
+    /// Baseline top-5 token IDs per probe step on the first logits-producing rank.
     pub(crate) baseline_candidates: Vec<Vec<u32>>,
     /// Elapsed wall time of the 2-step GPU forward inside the shadow, in milliseconds.
     pub(crate) forward_ms: u64,
@@ -171,7 +174,6 @@ struct ChildState {
     /// dies via `SIGKILL`), avoiding `PR_SET_PDEATHSIG` thread-exit hazards when spawned from a
     /// worker thread.
     _lifeline: OwnedFd,
-    ready: bool,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
 }
 
@@ -196,7 +198,6 @@ impl ChildState {
         if trimmed.is_empty() {
             String::new()
         } else {
-            // Keep the last ~1500 chars so PrepareFailed messages remain readable.
             let tail: String = trimmed
                 .chars()
                 .rev()
@@ -210,39 +211,33 @@ impl ChildState {
     }
 }
 
+enum SandboxSlot {
+    Empty,
+    Spawning { pid: i32 },
+    Ready(ChildState),
+    Closed,
+}
+
 /// Parent-side handle to the warm resident shadow sandbox process.
 pub(crate) struct ShadowSandbox {
     spec: Mutex<ShadowSpec>,
-    state: Mutex<Option<ChildState>>,
+    state: Mutex<SandboxSlot>,
+    cond: Condvar,
 }
 
 impl ShadowSandbox {
     /// Returns whether this engine launch should run a local resident shadow sandbox: CUDA devices
-    /// present, real checkpoint weights (not `dummy`), and the first serving worker group resides
-    /// completely on this host.
+    /// present, real checkpoint weights (not `dummy`), and all worker groups of this launch reside
+    /// on this host (`Meeting::Local`).
     pub(crate) fn supported(launch: &EngineArgs) -> bool {
         if launch.devices.is_empty() || launch.engine_config.load.format == "dummy" {
             return false;
         }
         let groups = &launch.engine_config.parallel.worker_groups;
-        let Some(group) = groups
-            .iter()
-            .find(|group| group.role == WorkerGroupRole::Model && !group.ranks.is_empty())
-        else {
-            return false;
-        };
-        if !group.ranks.iter().all(|rank| rank.host == launch.host) {
-            return false;
-        }
-        // Expert unions span all local devices; verify all groups are local when union is enabled.
-        if launch.engine_config.expert_union()
-            && !groups
+        !groups.is_empty()
+            && groups
                 .iter()
                 .all(|g| g.ranks.iter().all(|r| r.host == launch.host))
-        {
-            return false;
-        }
-        true
     }
 
     /// Spawns the resident shadow process asynchronously in the background (`0 ms` startup delay on
@@ -258,44 +253,88 @@ impl ShadowSandbox {
                 storage,
                 serving_options,
             }),
-            state: Mutex::new(None),
+            state: Mutex::new(SandboxSlot::Empty),
+            cond: Condvar::new(),
         });
         Self::schedule_spawn(Arc::clone(&sandbox));
         sandbox
     }
 
-    /// Launches a replacement shadow child on a detached background thread so neither startup nor
-    /// recovery after a faulted candidate stalls the live engine.
+    /// Launches and warms a replacement shadow child on a detached background thread so neither
+    /// startup nor recovery after a faulted candidate stalls the live engine, and reaps any failed
+    /// child immediately instead of leaving a zombie until the next `Prepare`.
     fn schedule_spawn(sandbox: Arc<Self>) {
         let _ = std::thread::Builder::new()
             .name("shadow-spawn".to_owned())
             .spawn(move || {
-                let spec = service::lock(&sandbox.spec).clone();
-                match spawn_child(&spec) {
-                    Ok(child) => {
-                        let mut guard = service::lock(&sandbox.state);
-                        if let Some(mut old) = guard.replace(child) {
-                            old.kill_and_reap();
-                        }
+                {
+                    let mut guard = service::lock(&sandbox.state);
+                    if !matches!(*guard, SandboxSlot::Empty) {
+                        return;
                     }
+                    *guard = SandboxSlot::Spawning { pid: 0 };
+                }
+
+                let spec = service::lock(&sandbox.spec).clone();
+                let mut child = match spawn_child(&spec) {
+                    Ok(child) => child,
                     Err(error) => {
                         tracing::warn!(%error, "failed to spawn resident shadow sandbox");
+                        let mut guard = service::lock(&sandbox.state);
+                        if matches!(*guard, SandboxSlot::Spawning { .. }) {
+                            *guard = SandboxSlot::Empty;
+                        }
+                        sandbox.cond.notify_all();
+                        return;
+                    }
+                };
+
+                {
+                    let mut guard = service::lock(&sandbox.state);
+                    if matches!(*guard, SandboxSlot::Closed) {
+                        drop(guard);
+                        child.kill_and_reap();
+                        sandbox.cond.notify_all();
+                        return;
+                    }
+                    *guard = SandboxSlot::Spawning { pid: child.pid };
+                }
+
+                let ready = wait_child_ready(&mut child);
+                let mut guard = service::lock(&sandbox.state);
+                if matches!(*guard, SandboxSlot::Closed) {
+                    drop(guard);
+                    child.kill_and_reap();
+                    sandbox.cond.notify_all();
+                    return;
+                }
+                match ready {
+                    Ok((init_ms, ranks, prefill_tokens)) => {
+                        tracing::info!(
+                            pid = child.pid,
+                            init_ms,
+                            ranks,
+                            prefill_tokens,
+                            "resident shadow sandbox is ready"
+                        );
+                        *guard = SandboxSlot::Ready(child);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            pid = child.pid,
+                            %error,
+                            "resident shadow sandbox failed to initialize"
+                        );
+                        child.kill_and_reap();
+                        *guard = SandboxSlot::Empty;
                     }
                 }
+                sandbox.cond.notify_all();
             });
     }
 
     /// Verifies a candidate generation inside the warm resident shadow sandbox BEFORE the live
     /// engine compiles/loads any candidate `.cubin` or touches its graphs or KV cache.
-    ///
-    /// Enforces a two-phase watchdog:
-    /// - Phase 1 (`COMPILE_TIMEOUT`): initial shadow readiness + candidate compile/load until the
-    ///   child sends [`ShadowFrame::Executing`].
-    /// - Phase 2 (`gpu_timeout.max(MIN_GPU_TIMEOUT)`): 2-step continuous GPU forward execution.
-    ///
-    /// On timeout, crash, or poisoned CUDA context, kills only the shadow process group, respawns
-    /// a fresh shadow asynchronously in the background, and returns `Err` so `Prepare` fails
-    /// cleanly without affecting the live serving engine.
     pub(crate) fn verify(
         self: &Arc<Self>,
         generation: u64,
@@ -306,46 +345,38 @@ impl ShadowSandbox {
     ) -> Result<VerifyOutcome> {
         let gpu_timeout = gpu_timeout.max(MIN_GPU_TIMEOUT);
         let mut guard = service::lock(&self.state);
-
-        // Ensure a live child exists (it may have died or not finished spawning yet).
-        if guard.is_none() {
-            let spec = service::lock(&self.spec).clone();
-            *guard = Some(spawn_child(&spec).context("spawning resident shadow sandbox")?);
+        while matches!(*guard, SandboxSlot::Spawning { .. }) {
+            guard = self.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        if matches!(*guard, SandboxSlot::Closed) {
+            bail!("resident shadow sandbox is closed");
         }
 
-        let result = (|| -> Result<(VerifyOutcome, bool)> {
-            let child = guard
-                .as_mut()
-                .ok_or_else(|| anyhow!("resident shadow sandbox unavailable"))?;
-
-            // Wait for initial warm-up `Ready` if this `Prepare` arrived immediately after boot.
-            if !child.ready {
-                match read_frame_timeout(&mut child.ipc, COMPILE_TIMEOUT) {
-                    Ok(ShadowFrame::Ready {
+        if matches!(*guard, SandboxSlot::Empty) {
+            let spec = service::lock(&self.spec).clone();
+            let mut child = spawn_child(&spec).context("spawning resident shadow sandbox")?;
+            match wait_child_ready(&mut child) {
+                Ok((init_ms, ranks, prefill_tokens)) => {
+                    tracing::info!(
+                        pid = child.pid,
                         init_ms,
                         ranks,
                         prefill_tokens,
-                    }) => {
-                        child.ready = true;
-                        tracing::info!(
-                            init_ms,
-                            ranks,
-                            prefill_tokens,
-                            "resident shadow sandbox is ready"
-                        );
-                    }
-                    Ok(ShadowFrame::Failed { reason, .. }) => {
-                        bail!("resident shadow initialization failed: {reason}");
-                    }
-                    Ok(other) => {
-                        bail!("unexpected frame while waiting for shadow readiness: {other:?}");
-                    }
-                    Err(error) => {
-                        let tail = child.stderr_summary();
-                        bail!("resident shadow did not become ready: {error:#}{tail}");
-                    }
+                        "resident shadow sandbox is ready"
+                    );
+                    *guard = SandboxSlot::Ready(child);
+                }
+                Err(error) => {
+                    child.kill_and_reap();
+                    return Err(error);
                 }
             }
+        }
+
+        let result = (|| -> Result<VerifyOutcome> {
+            let SandboxSlot::Ready(child) = &mut *guard else {
+                bail!("resident shadow sandbox unavailable");
+            };
 
             let request = ShadowRequest::Verify {
                 generation,
@@ -386,7 +417,7 @@ impl ShadowSandbox {
             };
 
             match final_frame {
-                ShadowFrame::Verified(outcome) => Ok((outcome, false)),
+                ShadowFrame::Verified(outcome) => Ok(outcome),
                 ShadowFrame::Failed { reason, poisoned } => {
                     if poisoned {
                         bail!(
@@ -401,15 +432,15 @@ impl ShadowSandbox {
         })();
 
         match result {
-            Ok((outcome, _)) => Ok(outcome),
+            Ok(outcome) => Ok(outcome),
             Err(error) => {
-                // Determine whether the shadow child is still healthy (e.g. clean compile error) or
-                // must be killed and respawned (CUDA sticky error, hang, EOF, unexpected state).
                 let needs_respawn = !error
                     .to_string()
                     .starts_with("resident shadow rejected candidate:");
                 if needs_respawn {
-                    if let Some(mut dead) = guard.take() {
+                    if let SandboxSlot::Ready(mut dead) =
+                        std::mem::replace(&mut *guard, SandboxSlot::Empty)
+                    {
                         dead.kill_and_reap();
                     }
                     drop(guard);
@@ -429,12 +460,9 @@ impl ShadowSandbox {
     pub(crate) fn commit(self: &Arc<Self>, generation: u64, options: GraphOptions) {
         service::lock(&self.spec).serving_options = options.clone();
         let mut guard = service::lock(&self.state);
-        let Some(child) = guard.as_mut() else {
+        let SandboxSlot::Ready(child) = &mut *guard else {
             return;
         };
-        if !child.ready {
-            return;
-        }
         let req = ShadowRequest::Commit {
             generation,
             options,
@@ -449,7 +477,9 @@ impl ShadowSandbox {
                 generation,
                 "resident shadow failed to commit baseline; respawning in background"
             );
-            if let Some(mut dead) = guard.take() {
+            if let SandboxSlot::Ready(mut dead) =
+                std::mem::replace(&mut *guard, SandboxSlot::Empty)
+            {
                 dead.kill_and_reap();
             }
             drop(guard);
@@ -460,19 +490,19 @@ impl ShadowSandbox {
     /// Drops any staged candidate inside the resident shadow after a failed prepare or rollback.
     pub(crate) fn discard(&self, generation: u64) {
         let mut guard = service::lock(&self.state);
-        let Some(child) = guard.as_mut() else {
+        let SandboxSlot::Ready(child) = &mut *guard else {
             return;
         };
-        if !child.ready {
-            return;
-        }
         let req = ShadowRequest::Discard { generation };
         let failed = write_frame(&mut child.ipc, &req).is_err()
             || !matches!(
                 read_frame_timeout(&mut child.ipc, Duration::from_secs(5)),
                 Ok(ShadowFrame::Ack)
             );
-        if failed && let Some(mut dead) = guard.take() {
+        if failed
+            && let SandboxSlot::Ready(mut dead) =
+                std::mem::replace(&mut *guard, SandboxSlot::Empty)
+        {
             dead.kill_and_reap();
         }
     }
@@ -480,18 +510,47 @@ impl ShadowSandbox {
 
 impl Drop for ShadowSandbox {
     fn drop(&mut self) {
-        if let Some(mut child) = service::lock(&self.state).take() {
-            let _ = write_frame(&mut child.ipc, &ShadowRequest::Shutdown);
-            let _ = child.ipc.shutdown(std::net::Shutdown::Both);
-            // Give the child a brief moment to exit cleanly before SIGKILL.
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < deadline {
-                if matches!(child.child.try_wait(), Ok(Some(_))) {
-                    return;
+        let prev = std::mem::replace(&mut *service::lock(&self.state), SandboxSlot::Closed);
+        self.cond.notify_all();
+        match prev {
+            SandboxSlot::Ready(mut child) => {
+                let _ = write_frame(&mut child.ipc, &ShadowRequest::Shutdown);
+                let _ = child.ipc.shutdown(std::net::Shutdown::Both);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline {
+                    if matches!(child.child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                child.kill_and_reap();
             }
-            child.kill_and_reap();
+            SandboxSlot::Spawning { pid } if pid > 0 => {
+                // Interrupt an in-flight background spawn so `wait_child_ready` gets EOF and reaps.
+                // SAFETY: child called `setpgid(0, 0)` in `pre_exec`.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            SandboxSlot::Empty | SandboxSlot::Spawning { .. } | SandboxSlot::Closed => {}
+        }
+    }
+}
+
+fn wait_child_ready(child: &mut ChildState) -> Result<(u64, usize, u32)> {
+    match read_frame_timeout(&mut child.ipc, COMPILE_TIMEOUT) {
+        Ok(ShadowFrame::Ready {
+            init_ms,
+            ranks,
+            prefill_tokens,
+        }) => Ok((init_ms, ranks, prefill_tokens)),
+        Ok(ShadowFrame::Failed { reason, .. }) => {
+            bail!("resident shadow initialization failed: {reason}")
+        }
+        Ok(other) => bail!("unexpected frame while waiting for shadow readiness: {other:?}"),
+        Err(error) => {
+            let tail = child.stderr_summary();
+            bail!("resident shadow did not become ready: {error:#}{tail}")
         }
     }
 }
@@ -500,17 +559,18 @@ impl Drop for ShadowSandbox {
 /// in its own process group. Lifetime is bound to the parent process via the lifeline pipe (never
 /// `PR_SET_PDEATHSIG`, which fires on spawning-thread exit on Linux).
 fn spawn_child(spec: &ShadowSpec) -> Result<ChildState> {
+    // On Linux, executing `/proc/self/exe` directly re-executes this process's own image even if
+    // the binary path on disk was atomically replaced (`std::env::current_exe` follows the link
+    // and returns a `... (deleted)` path that `execve` rejects with `ENOENT`).
+    #[cfg(target_os = "linux")]
+    let exe = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
     let exe = std::env::current_exe().context("resolving current executable for shadow worker")?;
 
-    // Serialize ShadowSpec into an anonymous memfd.
     let spec_bytes = rmp_serde::to_vec_named(spec).context("serializing ShadowSpec")?;
     let spec_fd = create_memfd(&spec_bytes).context("creating ShadowSpec memfd")?;
-
-    // Create bidirectional Unix socketpair for length-prefixed frames.
     let (parent_ipc, child_ipc) = UnixStream::pair().context("creating shadow IPC socketpair")?;
 
-    // Create lifeline pipe: child watches read end (`--lifeline`), parent holds write end so the
-    // child exits immediately if the live engine crashes or is SIGKILLed.
     let mut lifeline_fds = [-1_i32; 2];
     // SAFETY: `lifeline_fds` is a valid 2-element array for `pipe2`.
     if unsafe { libc::pipe2(lifeline_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -547,7 +607,6 @@ fn spawn_child(spec: &ShadowSpec) -> Result<ChildState> {
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // Clear FD_CLOEXEC ONLY on the three inherited descriptors.
             for fd in [spec_raw, child_ipc_raw, lifeline_raw] {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags < 0 {
@@ -565,7 +624,6 @@ fn spawn_child(spec: &ShadowSpec) -> Result<ChildState> {
         .spawn()
         .context("spawning resident shadow process")?;
     let pid = i32::try_from(child.id()).unwrap_or(0);
-    // Parent closes child-side FDs immediately so EOF propagates cleanly on child exit.
     drop(spec_fd);
     drop(child_ipc);
     drop(lifeline_read);
@@ -598,12 +656,10 @@ fn spawn_child(spec: &ShadowSpec) -> Result<ChildState> {
         pid,
         ipc: parent_ipc,
         _lifeline: lifeline_write,
-        ready: false,
         stderr_tail,
     })
 }
 
-/// Creates a memfd containing `bytes`, rewound to offset 0.
 fn create_memfd(bytes: &[u8]) -> Result<OwnedFd> {
     let name = std::ffi::CString::new("uniserve-shadow-spec")?;
     // SAFETY: `memfd_create` returns a new file descriptor or `-1` on error.
@@ -664,7 +720,7 @@ impl Budget for ShadowBudget {
     }
 }
 
-/// Per-rank host probe outputs cached from a 2-step (`prefill(64)` + `decode(1)`) eager forward.
+/// Per-rank host probe outputs cached from a 2-step (`prefill` + `decode`) eager forward.
 #[derive(Clone)]
 struct RankProbeOutputs {
     prefill_chosen: u32,
@@ -673,7 +729,8 @@ struct RankProbeOutputs {
     decode_logits: Vec<f32>,
 }
 
-/// One rank's persistent resident shadow state.
+/// One rank's persistent resident shadow state, built directly by `ranks::load_ranks` +
+/// `ranks::open_shadow_ranks`.
 struct ShadowRank {
     model_runner: ModelRunner,
     device: DeviceId,
@@ -681,7 +738,6 @@ struct ShadowRank {
     store: Arc<WeightStore>,
     cache: Arc<Mutex<KvCacheMemory>>,
     tables: BlockTables,
-    group: Option<Arc<ops::Group>>,
     /// Backing storage for `runner`'s eager scratch `DeviceRange` (kept alive as long as `runner`
     /// addresses it).
     scratch: Arc<Storage>,
@@ -689,25 +745,50 @@ struct ShadowRank {
     model: Arc<PackageModel>,
     runner: StepRunner,
     kernels: Arc<ops::Generation>,
-    /// Launch table entries `(operator, entry)` of the 2 probe buckets for fast `Plan::Sources`
-    /// diffing.
     entries: Keys,
-    /// Distinct `(dtype, rank)` layouts written by this rank's 2 probe buckets (for lazy
-    /// `difference` kernel compilation on numerical failure).
-    written_layouts: std::collections::HashSet<(DType, usize)>,
-    /// Whether `difference` kernels for `written_layouts` have been compiled and added to
-    /// `kernels`.
+    written_layouts: HashSet<(DType, usize)>,
     difference_loaded: bool,
-    baseline: RankProbeOutputs,
+    /// `None` for ranks that participate only in collectives (dedicated expert ranks or non-logits
+    /// pipeline stages).
+    baseline: Option<RankProbeOutputs>,
 }
 
 /// Candidate state staged inside a rank between `Verify` and `Commit`/`Discard`.
 struct StagedRank {
     kernels: Arc<ops::Generation>,
     entries: Keys,
-    /// Optional replacement model/runner/scratch when WASM module bytes changed (`Plan::Model`).
+    written_layouts: HashSet<(DType, usize)>,
     replacement: Option<(Arc<PackageModel>, StepRunner, Option<(Arc<Storage>, usize)>)>,
-    outputs: RankProbeOutputs,
+    outputs: Option<RankProbeOutputs>,
+}
+
+struct PreparedCandidate {
+    kernels: Arc<ops::Generation>,
+    entries: Keys,
+    written_layouts: HashSet<(DType, usize)>,
+    changed_paths: Vec<String>,
+    replacement: Option<(Arc<PackageModel>, StepRunner, Option<(Arc<Storage>, usize)>)>,
+}
+
+struct FailedVerify {
+    reason: String,
+    poisoned: bool,
+}
+
+impl FailedVerify {
+    fn clean(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            poisoned: false,
+        }
+    }
+
+    fn poisoned(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            poisoned: true,
+        }
+    }
 }
 
 /// Entrypoint of `uniserve engine --shadow-worker <spec_fd> --shadow-ipc <ipc_fd>`.
@@ -724,8 +805,7 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
     let spec: ShadowSpec = rmp_serde::from_slice(&raw).context("decoding ShadowSpec")?;
 
     let started = Instant::now();
-    let init = ShadowSession::initialize(&spec);
-    let mut session = match init {
+    let mut session = match ShadowSession::initialize(&spec) {
         Ok(session) => session,
         Err(error) => {
             let _ = write_frame(
@@ -751,10 +831,7 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
     loop {
         let request: ShadowRequest = match read_frame(&mut ipc) {
             Ok(req) => req,
-            Err(_) => {
-                // Parent closed IPC or exited.
-                return Ok(());
-            }
+            Err(_) => return Ok(()),
         };
         match request {
             ShadowRequest::Verify {
@@ -763,16 +840,13 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
                 serving,
                 compare_tolerance,
             } => match session.verify(generation, &stated, &serving, compare_tolerance, &mut ipc) {
-                Ok(outcome) => {
-                    write_frame(&mut ipc, &ShadowFrame::Verified(outcome))?;
-                }
+                Ok(outcome) => write_frame(&mut ipc, &ShadowFrame::Verified(outcome))?,
                 Err(FailedVerify { reason, poisoned }) => {
                     let _ = write_frame(&mut ipc, &ShadowFrame::Failed { reason, poisoned });
                     if poisoned {
-                        // Terminate immediately so the OS reclaims the poisoned CUDA context
-                        // without blocking on CUDA/NCCL atexit handlers.
                         let _ = std::io::Write::flush(&mut std::io::stderr());
-                        // SAFETY: terminating a poisoned worker process immediately.
+                        // SAFETY: terminating a poisoned worker process immediately so the OS
+                        // reclaims the CUDA context without blocking on CUDA/NCCL atexit handlers.
                         unsafe { libc::_exit(1) };
                     }
                 }
@@ -797,27 +871,6 @@ pub(crate) fn run_shadow_worker(spec_fd: RawFd, ipc_fd: RawFd) -> Result<()> {
     }
 }
 
-struct FailedVerify {
-    reason: String,
-    poisoned: bool,
-}
-
-impl FailedVerify {
-    fn clean(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-            poisoned: false,
-        }
-    }
-
-    fn poisoned(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-            poisoned: true,
-        }
-    }
-}
-
 struct ShadowSession {
     compiler: Arc<crate::modules::kernels::Compiler>,
     ranks: Vec<ShadowRank>,
@@ -830,9 +883,6 @@ struct ShadowSession {
 
 impl ShadowSession {
     fn initialize(spec: &ShadowSpec) -> Result<Self> {
-        // Apply `spec.serving_options` on top of the original `EngineArgs` so a respawned shadow
-        // after one or more committed hot updates initializes directly onto the currently serving
-        // generation rather than epoch 1's initial launch options.
         let mut effective = spec.launch.clone();
         effective.engine_config.builtins = spec.serving_options.builtins.clone();
         effective.engine_config.package = spec.serving_options.package.clone();
@@ -845,31 +895,7 @@ impl ShadowSession {
         let compiler = crate::modules::kernels::start(launch, false)?
             .context("resident shadow requires a CUDA compiler")?;
 
-        // Build per-rank model runners for the first serving worker group (or the full local
-        // expert union when expert union is active).
         let base_runner = ModelRunner::of(launch, None)?;
-        let all_ranks = base_runner.ranks()?;
-        let target_group = launch
-            .engine_config
-            .parallel
-            .worker_groups
-            .iter()
-            .find(|g| g.role == WorkerGroupRole::Model && !g.ranks.is_empty())
-            .map(|g| g.id.0.clone())
-            .context("deployment has no serving Model worker group")?;
-        let selected_ranks: Vec<ModelRunner> = if launch.engine_config.expert_union() {
-            all_ranks
-        } else {
-            all_ranks
-                .into_iter()
-                .filter(|mr| mr.group() == target_group)
-                .collect()
-        };
-        if selected_ranks.is_empty() {
-            bail!("no local ranks selected for resident shadow sandbox");
-        }
-
-        // Derive the exact prefill and decode function names from the deployment's planned buckets.
         let prefill_fn = base_runner
             .buckets()
             .iter()
@@ -888,32 +914,49 @@ impl ShadowSession {
             .max(1);
         let prefill_bucket = Bucket::step(prefill_fn, StepMode::PREFILL_GREEDY, 1, prefill_tokens);
         let decode_bucket = Bucket::step(decode_fn, StepMode::DECODE_GREEDY, 1, 1);
-        let shadow_buckets = Buckets::new([prefill_bucket.clone(), decode_bucket.clone()]);
 
-        let model_runners: Vec<ModelRunner> = selected_ranks
+        // Preserve any expert-union join bucket alongside the 2 deterministic probe buckets.
+        let mut bucket_list = vec![prefill_bucket.clone(), decode_bucket.clone()];
+        for b in base_runner.buckets().iter() {
+            if b.is_expert_join() {
+                bucket_list.push(b.clone());
+            }
+        }
+        let shadow_buckets = Buckets::new(bucket_list);
+
+        let model_runners: Vec<ModelRunner> = base_runner
+            .ranks()?
             .into_iter()
             .map(|mr| mr.with_slots(2).with_buckets(shadow_buckets.clone()))
             .collect();
+        if model_runners.is_empty() {
+            bail!("no local ranks selected for resident shadow sandbox");
+        }
 
-        // Form local HostGroup and per-rank collective meetings / step barriers.
-        let host_members = HostGroup::local(model_runners.len())
-            .context("creating local HostGroup for shadow ranks")?;
-        let rank_meetings = meetings(&model_runners)?;
-        let barriers = step_barriers(&model_runners)?;
+        // Reuse the engine's exact rank bootstrap (communicators, multicast, expert union,
+        // symmetric TP / asymmetric PP profiling, open_keys, and model opening) with only
+        // Backing::Shadow's orthogonal resource policy (read-only weights + minimal local KV).
+        let resolve: &Resolve<'_> = &|device, entries| {
+            let module_keys = crate::modules::kernels::module_keys(entries)?;
+            let staged = compiler.prepare_load(device, &module_keys)?;
+            compiler.finish_load(staged)
+        };
+        let mut loaded = load_ranks(
+            model_runners,
+            Backing::Shadow {
+                storage: &spec.storage,
+                kernels: resolve,
+            },
+            launch,
+            Meeting::Local,
+        )?;
+        let memories = open_shadow_ranks(&mut loaded)?;
 
-        // Fast rank-0 meta profile over just the 2 tiny probe buckets (shared across symmetric TP
-        // ranks, taking ~50-150 ms).
-        let rank0 = &model_runners[0];
-        let experts0 = rank0.experts();
-        let meta0 = rank0
-            .load_text(&nn::MetaWeights::new(), &experts0)
-            .context("meta-loading model in resident shadow")?;
-        let vocabulary = meta0.vocabulary();
-        let page_size = rank0.page_tokens();
-        let max_kv_len = launch.engine_config.model.max_model_len;
         let drafts = launch.engine_config.speculative.num_draft_tokens;
-        let layout = Arc::new(rank0.cache_layout(meta0.as_ref())?);
-
+        let state_blocks_count = crate::batch::cache::state_blocks(drafts);
+        let page_size = loaded[0].model_runner.page_tokens();
+        let max_kv_len = launch.engine_config.model.max_model_len;
+        let vocabulary = loaded[0].text()?.model.vocabulary();
         let (prefill_cols, decode_cols) = build_probe_columns(
             prefill_tokens,
             vocabulary,
@@ -923,192 +966,54 @@ impl ShadowSession {
             decode_bucket.function.clone(),
         );
 
-        let (
-            shared_profiles,
-            shared_keys,
-            shared_peak_graph,
-            shared_peak_inputs,
-            shared_written_layouts,
-        ) = {
-            let (meta_cfg, meta_cache) = meta_owners(rank0, meta0.as_ref(), &layout)?;
-            let inputs_bytes = StepRunner::input_bytes(&meta_cfg, meta0.as_ref())?;
-            let unserved = Arc::new(crate::modules::kernels::generation(0));
-            let profiled = rank0.runner(
-                Arc::clone(&meta0),
-                meta_cfg,
-                Graphs::meta(Arc::clone(&unserved), inputs_bytes),
-                None,
-                &meta_cache,
-                None,
-                None,
-                &unserved,
-            )?;
-            let g = Forward::graphs(&profiled);
-            g.profile_shadow(&prefill_bucket, || {
-                profiled.shadow_forward(&prefill_bucket).map(|_| ())
-            })?;
-            g.profile_shadow(&decode_bucket, || {
-                profiled.shadow_forward(&decode_bucket).map(|_| ())
-            })?;
-            let mut k = keys(&profiled)?;
-            k.extend(meta0.open_keys().iter().cloned());
-            (
-                g.profiles(),
-                k,
-                g.peak(),
-                g.input_peak(),
-                g.written_layouts(),
-            )
-        };
+        let mut ranks = Vec::with_capacity(loaded.len());
+        for (rank, mem) in loaded.into_iter().zip(memories) {
+            let device = rank
+                .model_runner
+                .device()
+                .context("shadow rank has no CUDA device")?;
+            let store = rank.store.context("shadow rank missing read-only store")?;
+            let Loaded::Text(text) = rank.loaded;
+            let runner = text.runner.context("shadow rank missing opened runner")?;
+            let layout = Arc::clone(service::lock(&text.cache).layout());
+            let pages_needed = (prefill_tokens + 1)
+                .div_ceil(rank.model_runner.page_tokens())
+                .max(2);
+            let mut tables = setup_probe_block_tables(&layout, pages_needed, state_blocks_count)?;
+            service::lock(&text.cache).apply(&tables.take_changes(), Some(&mem.stream))?;
+            mem.stream.synchronize()?;
 
-        // Initialize every shadow rank concurrently so NCCL communicator bootstrap completes across
-        // all local TP ranks simultaneously.
-        let pages_needed = (prefill_tokens + 1).div_ceil(page_size).max(2);
-        let attn_units = (layout.attention_groups() as u32) * pages_needed;
-        let state_blocks_count = crate::batch::cache::state_blocks(drafts);
-        let state_units_total = layout.state_units() * state_blocks_count;
-        let units = (1 + attn_units + state_units_total).max(fewest_units(&layout));
+            ranks.push(ShadowRank {
+                model_runner: rank.model_runner,
+                device,
+                stream: mem.stream,
+                store,
+                cache: text.cache,
+                tables,
+                scratch: mem.scratch,
+                scratch_bytes: mem.scratch_bytes,
+                model: text.model,
+                runner,
+                kernels: rank.kernels,
+                entries: rank.keys,
+                written_layouts: text.written_layouts,
+                difference_loaded: false,
+                baseline: None,
+            });
+        }
 
-        let ranks: Vec<ShadowRank> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(model_runners.len());
-            for (((mr, host), mut meet_list), barrier) in model_runners
-                .into_iter()
-                .zip(host_members)
-                .zip(rank_meetings)
-                .zip(barriers)
-            {
-                let compiler = Arc::clone(&compiler);
-                let storage_launch = &spec.storage;
-                let layout = Arc::clone(&layout);
-                let shared_profiles = &shared_profiles;
-                let shared_keys = &shared_keys;
-                let shared_written_layouts = &shared_written_layouts;
-                let prefill_bucket = &prefill_bucket;
-                let decode_bucket = &decode_bucket;
-                let prefill_cols = &prefill_cols;
-                let decode_cols = &decode_cols;
-
-                let handle = scope.spawn(move || -> Result<ShadowRank> {
-                    let device = mr.device().context("shadow rank has no CUDA device")?;
-                    let stream = Stream::new(device)?;
-                    let collective = mr.parallel_groups()?;
-                    let group = match collective {
-                        Some(collective) => {
-                            let meet = meet_list.drain(..).next().flatten();
-                            group_over(&host, device, &collective, true, meet, barrier)?
-                        }
-                        None => None,
-                    };
-
-                    // Resolve & load only the 2 probe buckets' kernels (disk cache hit!).
-                    let module_keys = crate::modules::kernels::module_keys(shared_keys)?;
-                    let staged = compiler.prepare_load(device, &module_keys)?;
-                    let resolved = compiler.finish_load(staged)?;
-                    let kernels = Arc::new(
-                        crate::modules::kernels::generation(FIRST_GENERATION)
-                            .with_modules(resolved),
-                    );
-
-                    // Zero-copy read-only weight mapping from Storage Server (0 B extra weight HBM).
-                    let client = StorageClient::connect_rank(
-                        storage_launch,
-                        mr.group(),
-                        mr.rank(),
-                        SHADOW_ENGINE_ID,
-                    )?;
-                    let store = Arc::new(WeightStore::new_readonly(client, device)?);
-                    let experts = mr.experts();
-                    let meta = mr.load_text(&nn::MetaWeights::new(), &experts)?;
-                    let model =
-                        load_model_with_context(&mr, &meta, &store, &experts, device, &kernels)?;
-
-                    // Tiny private local KV cache (`LocalStorage`, `slots = 2`, ~few pages).
-                    let cache_config = mr.cache_config(Arc::clone(&layout), units, None);
-                    let mut cache =
-                        KvCacheMemory::open(cache_config, (device, &[]), &LocalStorage, &stream)?;
-                    cache.set_regions(CacheRegions {
-                        units: 0,
-                        host: vec![None; layout.group_count()],
-                    })?;
-                    let mut tables =
-                        setup_probe_block_tables(&layout, pages_needed, state_blocks_count)?;
-                    cache.apply(&tables.take_changes(), Some(&stream))?;
-                    stream.synchronize()?;
-                    let cache = Arc::new(Mutex::new(cache));
-
-                    // Single local eager scratch `Storage::linear` (NO GraphPool, NO CUDA graphs!).
-                    let config = mr.causal_config(model.as_ref(), &layout, units)?;
-                    let inputs_bytes = StepRunner::input_bytes(&config, model.as_ref())?;
-                    let scratch_bytes = ((shared_peak_graph as usize) + SCRATCH_HEADROOM_BYTES)
-                        .next_multiple_of(2 * 1024 * 1024);
-                    let scratch = Storage::linear(device, scratch_bytes)?;
-                    let range = DeviceRange::new(
-                        DevicePtr::from_address(scratch.address()),
-                        scratch.bytes(),
-                    );
-                    let graphs = Graphs::new(
-                        stream.clone(),
-                        Arc::clone(&kernels),
-                        range,
-                        inputs_bytes,
-                        shared_peak_inputs.max(1024 * 1024),
-                        2,
-                    )?;
-                    graphs.adopt_profiles(shared_profiles);
-                    let mut runner = mr.runner(
-                        Arc::clone(&model),
-                        config,
-                        graphs,
-                        Some(stream.clone()),
-                        &cache,
-                        group.clone(),
-                        None,
-                        &kernels,
-                    )?;
-                    let _ = encoder_class(&layout)?;
-
-                    // Compute and cache the serving baseline outputs (prefill + decode).
-                    let baseline = run_two_step_probe(
-                        &mut runner,
-                        &cache,
-                        &tables,
-                        &stream,
-                        Arc::clone(&kernels),
-                        prefill_bucket,
-                        decode_bucket,
-                        prefill_cols,
-                        decode_cols,
-                    )?;
-
-                    Ok(ShadowRank {
-                        model_runner: mr,
-                        device,
-                        stream,
-                        store,
-                        cache,
-                        tables,
-                        group,
-                        scratch,
-                        scratch_bytes,
-                        model,
-                        runner,
-                        kernels,
-                        entries: shared_keys.clone(),
-                        written_layouts: shared_written_layouts.clone(),
-                        difference_loaded: false,
-                        baseline,
-                    })
-                });
-                handles.push(handle);
-            }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| anyhow!("shadow rank initialization thread panicked"))?
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+        // Compute and cache the serving baseline outputs across all ranks concurrently.
+        let baselines = run_probe_all(
+            &mut ranks,
+            None,
+            &prefill_bucket,
+            &decode_bucket,
+            &prefill_cols,
+            &decode_cols,
+        )?;
+        for (rank, baseline) in ranks.iter_mut().zip(baselines) {
+            rank.baseline = baseline;
+        }
 
         Ok(Self {
             compiler,
@@ -1134,40 +1039,45 @@ impl ShadowSession {
                 |e| FailedVerify::clean(format!("reading candidate kernel sources: {e:#}")),
             )?,
         );
-        let same_modules = modules_byte_equal(stated, serving)
+        let is_sources_only = same_modules(stated, serving)
             .map_err(|e| FailedVerify::clean(format!("comparing candidate wasm modules: {e:#}")))?;
 
-        // Prepare candidate generation (and optional replacement model/runner) on every rank.
         let mut prepared: Vec<PreparedCandidate> = Vec::with_capacity(self.ranks.len());
 
-        if same_modules {
-            // Fast path (`Plan::Sources`): diff only the 2 probe buckets' module keys.
-            let serving_keys = crate::modules::kernels::module_keys(&self.ranks[0].entries)
-                .map_err(|e| FailedVerify::clean(format!("parsing serving module keys: {e:#}")))?;
-            let probe_gen = self.ranks[0]
-                .kernels
-                .next(generation)
-                .with_sources(Arc::clone(&sources));
-            let replaced = probe_gen.replaced(&serving_keys).map_err(|e| {
-                FailedVerify::clean(format!("resolving replaced kernel keys: {e:#}"))
-            })?;
+        if is_sources_only {
+            // Fast path (`Plan::Sources`): diff each rank's own probe entries so asymmetric
+            // topologies (PP stages, EP attention vs expert ranks) compile only what they invoke.
+            let mut any_replaced = false;
+            let mut per_rank_replaced = Vec::with_capacity(self.ranks.len());
+            for rank in &self.ranks {
+                let serving_keys = crate::modules::kernels::module_keys(&rank.entries)
+                    .map_err(|e| FailedVerify::clean(format!("parsing serving module keys: {e:#}")))?;
+                let probe_gen = rank
+                    .kernels
+                    .next(generation)
+                    .with_sources(Arc::clone(&sources));
+                let replaced = probe_gen.replaced(&serving_keys).map_err(|e| {
+                    FailedVerify::clean(format!("resolving replaced kernel keys: {e:#}"))
+                })?;
+                any_replaced |= !replaced.is_empty();
+                per_rank_replaced.push(replaced);
+            }
 
-            if replaced.is_empty() {
-                // Candidate sources did not alter any kernel invoked by prefill(64) or decode(1).
-                let baseline = &self.ranks[0].baseline;
-                let (b_chosen, b_cands) = extract_agreement(baseline);
+            if !any_replaced {
+                let (b_chosen, b_cands) = first_agreement(self.ranks.iter().filter_map(|r| r.baseline.as_ref()));
                 let staged: Vec<StagedRank> = self
                     .ranks
                     .iter()
-                    .map(|r| StagedRank {
+                    .map(|rank| StagedRank {
                         kernels: Arc::new(
-                            r.kernels
+                            rank.kernels
                                 .next(generation)
                                 .with_sources(Arc::clone(&sources)),
                         ),
-                        entries: r.entries.clone(),
+                        entries: rank.entries.clone(),
+                        written_layouts: rank.written_layouts.clone(),
                         replacement: None,
-                        outputs: r.baseline.clone(),
+                        outputs: rank.baseline.clone(),
                     })
                     .collect();
                 self.staged = Some((generation, sources, staged));
@@ -1182,19 +1092,14 @@ impl ShadowSession {
                 });
             }
 
-            let new_keys: BTreeSet<compile::Key> = replaced.values().cloned().collect();
-            let changed_paths = replaced_operator_paths(&self.ranks[0].entries, &replaced);
-
-            for rank in &self.ranks {
-                let staged_mods =
-                    self.compiler
-                        .prepare_load(rank.device, &new_keys)
-                        .map_err(|e| {
-                            FailedVerify::clean(format!("compiling candidate kernels: {e:#}"))
-                        })?;
-                let loaded = self.compiler.finish_load(staged_mods).map_err(|e| {
-                    FailedVerify::poisoned(format!("loading candidate cubin: {e:#}"))
-                })?;
+            for (rank, replaced) in self.ranks.iter().zip(per_rank_replaced) {
+                let changed_paths = replaced_operator_paths(&rank.entries, &replaced);
+                let missing: BTreeSet<compile::Key> = replaced
+                    .values()
+                    .filter(|k| rank.kernels.module(k).is_none())
+                    .cloned()
+                    .collect();
+                let loaded = self.compile_and_load(rank.device, &missing)?;
                 let candidate_kernels = Arc::new(
                     rank.kernels
                         .next(generation)
@@ -1204,168 +1109,132 @@ impl ShadowSession {
                 prepared.push(PreparedCandidate {
                     kernels: candidate_kernels,
                     entries: rank.entries.clone(),
-                    changed_paths: changed_paths.clone(),
+                    written_layouts: rank.written_layouts.clone(),
+                    changed_paths,
                     replacement: None,
                 });
             }
         } else {
-            // Model/WASM change path (`Plan::Model`): meta-profile the 2 probe buckets, compile
-            // ONLY missing keys, and open candidate `PackageModel` over already-mapped read-only
-            // weights (`WeightStore::new_readonly`).
-            let rank0_target = target_for_options(&self.ranks[0].model_runner, stated);
-            let aimed0 = self.ranks[0]
-                .model_runner
-                .aimed(&rank0_target)
-                .map_err(|e| FailedVerify::clean(format!("aiming shadow rank 0: {e:#}")))?;
-            let meta0 = aimed0
-                .load_text(&nn::MetaWeights::new(), &aimed0.experts())
-                .map_err(|e| FailedVerify::clean(format!("meta-loading candidate model: {e:#}")))?;
-            let layout = Arc::clone(service::lock(&self.ranks[0].cache).layout());
-            let (meta_cfg, meta_cache) =
-                meta_owners(&aimed0, meta0.as_ref(), &layout).map_err(|e| {
-                    FailedVerify::clean(format!("building candidate meta owners: {e:#}"))
-                })?;
-            let inputs_bytes = StepRunner::input_bytes(&meta_cfg, meta0.as_ref())
-                .map_err(|e| FailedVerify::clean(format!("measuring candidate inputs: {e:#}")))?;
-            let unserved = Arc::new(
-                crate::modules::kernels::generation(generation).with_sources(Arc::clone(&sources)),
-            );
-            let profiled = aimed0
-                .runner(
-                    Arc::clone(&meta0),
-                    meta_cfg,
-                    Graphs::meta(Arc::clone(&unserved), inputs_bytes),
-                    None,
-                    &meta_cache,
-                    None,
-                    None,
-                    &unserved,
-                )
-                .map_err(|e| {
-                    FailedVerify::clean(format!("building candidate meta runner: {e:#}"))
-                })?;
-            let g = Forward::graphs(&profiled);
-            g.profile_shadow(&self.prefill_bucket, || {
-                profiled.shadow_forward(&self.prefill_bucket).map(|_| ())
-            })
-            .map_err(|e| FailedVerify::clean(format!("profiling candidate prefill: {e:#}")))?;
-            g.profile_shadow(&self.decode_bucket, || {
-                profiled.shadow_forward(&self.decode_bucket).map(|_| ())
-            })
-            .map_err(|e| FailedVerify::clean(format!("profiling candidate decode: {e:#}")))?;
-            let mut candidate_entries = keys(&profiled).map_err(|e| {
-                FailedVerify::clean(format!("collecting candidate kernel keys: {e:#}"))
-            })?;
-            candidate_entries.extend(meta0.open_keys().iter().cloned());
-            let peak_graph = g.peak();
-            let peak_inputs = g.input_peak();
-            let all_keys =
-                crate::modules::kernels::module_keys(&candidate_entries).map_err(|e| {
-                    FailedVerify::clean(format!("parsing candidate module keys: {e:#}"))
-                })?;
-            let changed_paths: Vec<String> = candidate_entries
-                .iter()
-                .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-
+            // Model/WASM change path (`Plan::Model`): reuse `StepRunner::profile_shadow_model` +
+            // `ranks::load_model_weights` + `StepRunner::remodel_shadow` per rank so every rank's
+            // communicator/multicast/expert-union/content state is preserved automatically.
             for rank in &self.ranks {
+                rank.store.release_tables();
+            }
+            let probe_buckets = [self.prefill_bucket.clone(), self.decode_bucket.clone()];
+            let cleanup_tables = |ranks: &[ShadowRank]| {
+                for r in ranks {
+                    r.store.abandon();
+                    r.store.release_tables();
+                }
+            };
+            for rank in &self.ranks {
+                let target = target_for_options(&rank.model_runner, stated);
+                let aimed = rank.model_runner.aimed(&target).map_err(|e| {
+                    cleanup_tables(&self.ranks);
+                    FailedVerify::clean(format!("aiming shadow rank: {e:#}"))
+                })?;
+                let experts = aimed.experts();
+                let meta = aimed.load_text(&nn::MetaWeights::new(), &experts).map_err(|e| {
+                    cleanup_tables(&self.ranks);
+                    FailedVerify::clean(format!("meta-loading candidate model: {e:#}"))
+                })?;
+                let unserved = Arc::new(
+                    crate::modules::kernels::generation(generation)
+                        .with_sources(Arc::clone(&sources)),
+                );
+                let (
+                    candidate_profiles,
+                    mut candidate_entries,
+                    peak_graph,
+                    peak_inputs,
+                    candidate_written_layouts,
+                ) = rank
+                    .runner
+                    .profile_shadow_model(&meta, &unserved, &probe_buckets)
+                    .map_err(|e| {
+                        cleanup_tables(&self.ranks);
+                        FailedVerify::clean(format!("profiling candidate model: {e:#}"))
+                    })?;
+                candidate_entries.extend(meta.open_keys().iter().cloned());
+
+                let all_keys = crate::modules::kernels::module_keys(&candidate_entries).map_err(
+                    |e| {
+                        cleanup_tables(&self.ranks);
+                        FailedVerify::clean(format!("parsing candidate module keys: {e:#}"))
+                    },
+                )?;
                 let missing: BTreeSet<compile::Key> = all_keys
-                    .iter()
+                    .into_iter()
                     .filter(|k| rank.kernels.module(k).is_none())
-                    .cloned()
                     .collect();
-                let loaded = if missing.is_empty() {
-                    Vec::new()
-                } else {
-                    let staged_mods =
-                        self.compiler
-                            .prepare_load(rank.device, &missing)
-                            .map_err(|e| {
-                                FailedVerify::clean(format!("compiling candidate kernels: {e:#}"))
-                            })?;
-                    self.compiler.finish_load(staged_mods).map_err(|e| {
-                        FailedVerify::poisoned(format!("loading candidate cubin: {e:#}"))
-                    })?
-                };
+                let loaded = self.compile_and_load(rank.device, &missing).inspect_err(|_| {
+                    cleanup_tables(&self.ranks);
+                })?;
                 let candidate_kernels = Arc::new(
                     rank.kernels
                         .next(generation)
                         .with_sources(Arc::clone(&sources))
                         .with_modules(loaded),
                 );
-
-                let target = target_for_options(&rank.model_runner, stated);
-                let aimed = rank
-                    .model_runner
-                    .aimed(&target)
-                    .map_err(|e| FailedVerify::clean(format!("aiming shadow rank: {e:#}")))?;
-                let experts = aimed.experts();
-                let meta = aimed
-                    .load_text(&nn::MetaWeights::new(), &experts)
-                    .map_err(|e| {
-                        FailedVerify::clean(format!("meta-loading candidate rank: {e:#}"))
-                    })?;
-                let model = load_model_with_context(
+                let model = load_model_weights(
                     &aimed,
-                    &meta,
-                    &rank.store,
+                    meta.as_ref(),
+                    rank.store.as_ref(),
                     &experts,
                     rank.device,
                     &candidate_kernels,
                 )
-                .map_err(|e| FailedVerify::poisoned(format!("opening candidate model: {e:#}")))?;
+                .map_err(|e| {
+                    cleanup_tables(&self.ranks);
+                    FailedVerify::poisoned(format!("opening candidate model: {e:#}"))
+                })?;
+                // Stage any newly created open-time writable tables (e.g. `PackScales`) so
+                // `commit` drops old serving tables and `discard`/failure releases staged ones.
+                rank.store.finish().map_err(|e| {
+                    cleanup_tables(&self.ranks);
+                    FailedVerify::poisoned(format!("staging candidate writable tables: {e:#}"))
+                })?;
 
-                let units = service::lock(&rank.cache).units();
-                let cfg = aimed
-                    .causal_config(model.as_ref(), &layout, units)
-                    .map_err(|e| FailedVerify::clean(format!("candidate StepConfig: {e:#}")))?;
-                let in_bytes = StepRunner::input_bytes(&cfg, model.as_ref())
-                    .map_err(|e| FailedVerify::clean(format!("candidate input bytes: {e:#}")))?;
                 let needed_scratch = (peak_graph as usize).max(1);
-                let (scratch_ref, new_scratch) = if needed_scratch <= rank.scratch_bytes {
-                    (Arc::clone(&rank.scratch), None)
+                let (new_range, new_scratch) = if needed_scratch <= rank.scratch_bytes {
+                    (None, None)
                 } else {
-                    let bytes =
-                        (needed_scratch + SCRATCH_HEADROOM_BYTES).next_multiple_of(2 * 1024 * 1024);
+                    let bytes = (needed_scratch + SCRATCH_HEADROOM_BYTES)
+                        .next_multiple_of(2 * 1024 * 1024);
                     let alloc = Storage::linear(rank.device, bytes).map_err(|e| {
                         FailedVerify::poisoned(format!("growing shadow scratch buffer: {e:#}"))
                     })?;
-                    (Arc::clone(&alloc), Some((alloc, bytes)))
+                    let range = DeviceRange::new(
+                        DevicePtr::from_address(alloc.address()),
+                        alloc.bytes(),
+                    );
+                    (Some(range), Some((alloc, bytes)))
                 };
-                let range = DeviceRange::new(
-                    DevicePtr::from_address(scratch_ref.address()),
-                    scratch_ref.bytes(),
-                );
-                let graphs = Graphs::new(
-                    rank.stream.clone(),
-                    Arc::clone(&candidate_kernels),
-                    range,
-                    in_bytes,
-                    peak_inputs.max(1024 * 1024),
-                    2,
-                )
-                .map_err(|e| FailedVerify::poisoned(format!("building candidate graphs: {e:#}")))?;
-                let runner = aimed
-                    .runner(
-                        Arc::clone(&model),
-                        cfg,
-                        graphs,
-                        Some(rank.stream.clone()),
-                        &rank.cache,
-                        rank.group.clone(),
-                        None,
-                        &candidate_kernels,
+                let runner = *rank
+                    .runner
+                    .remodel_shadow(
+                        &model,
+                        Arc::clone(&candidate_kernels),
+                        new_range,
+                        peak_inputs.max(1024 * 1024),
+                        &candidate_profiles,
                     )
                     .map_err(|e| {
-                        FailedVerify::poisoned(format!("building candidate runner: {e:#}"))
+                        FailedVerify::poisoned(format!("remodeling shadow candidate runner: {e:#}"))
                     })?;
 
+                let changed_paths: Vec<String> = candidate_entries
+                    .iter()
+                    .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
                 prepared.push(PreparedCandidate {
                     kernels: candidate_kernels,
-                    entries: candidate_entries.clone(),
-                    changed_paths: changed_paths.clone(),
+                    entries: candidate_entries,
+                    written_layouts: candidate_written_layouts,
+                    changed_paths,
                     replacement: Some((model, runner, new_scratch)),
                 });
             }
@@ -1377,53 +1246,26 @@ impl ShadowSession {
             .map_err(|e| FailedVerify::poisoned(format!("sending Executing frame: {e:#}")))?;
 
         let forward_started = Instant::now();
-        let prefill_bucket = &self.prefill_bucket;
-        let decode_bucket = &self.decode_bucket;
-        let prefill_cols = &self.prefill_cols;
-        let decode_cols = &self.decode_cols;
-
-        // Run the 2-step continuous eager forward concurrently across all shadow ranks.
-        let outputs_per_rank: Vec<RankProbeOutputs> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(self.ranks.len());
-            for (rank, cand) in self.ranks.iter_mut().zip(prepared.iter_mut()) {
-                let kernels = Arc::clone(&cand.kernels);
-                let handle = scope.spawn(move || -> Result<RankProbeOutputs> {
-                    let runner = match cand.replacement.as_mut() {
-                        Some((_, replacement_runner, _)) => replacement_runner,
-                        None => &mut rank.runner,
-                    };
-                    run_two_step_probe(
-                        runner,
-                        &rank.cache,
-                        &rank.tables,
-                        &rank.stream,
-                        kernels,
-                        prefill_bucket,
-                        decode_bucket,
-                        prefill_cols,
-                        decode_cols,
-                    )
-                });
-                handles.push(handle);
-            }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| anyhow!("shadow forward thread panicked"))?
-                })
-                .collect::<Result<Vec<_>>>()
-        })
+        let outputs_per_rank = run_probe_all(
+            &mut self.ranks,
+            Some(&mut prepared),
+            &self.prefill_bucket,
+            &self.decode_bucket,
+            &self.prefill_cols,
+            &self.decode_cols,
+        )
         .map_err(|e| FailedVerify::poisoned(format!("{e:#}")))?;
         let forward_ms = forward_started.elapsed().as_millis() as u64;
 
-        // Compute end-to-end max relative logits difference across ALL ranks and BOTH steps.
+        // Compute end-to-end max relative logits difference across ALL logits-producing ranks.
         let mut max_relative_diff = 0.0_f64;
         for (rank, outputs) in self.ranks.iter().zip(&outputs_per_rank) {
-            let d_prefill = relative_diff(&rank.baseline.prefill_logits, &outputs.prefill_logits);
-            let d_decode = relative_diff(&rank.baseline.decode_logits, &outputs.decode_logits);
-            max_relative_diff = combine_diff(max_relative_diff, d_prefill);
-            max_relative_diff = combine_diff(max_relative_diff, d_decode);
+            if let (Some(base), Some(cand)) = (&rank.baseline, outputs) {
+                let d_prefill = relative_diff(&base.prefill_logits, &cand.prefill_logits);
+                let d_decode = relative_diff(&base.decode_logits, &cand.decode_logits);
+                max_relative_diff = combine_diff(max_relative_diff, d_prefill);
+                max_relative_diff = combine_diff(max_relative_diff, d_decode);
+            }
         }
 
         // On-demand per-operator diagnostic pinpoint ONLY when end-to-end diff fails tolerance or
@@ -1438,8 +1280,9 @@ impl ShadowSession {
             None
         };
 
-        let (chosen, candidates) = extract_agreement(&outputs_per_rank[0]);
-        let (baseline_chosen, baseline_candidates) = extract_agreement(&self.ranks[0].baseline);
+        let (chosen, candidates) = first_agreement(outputs_per_rank.iter().flatten());
+        let (baseline_chosen, baseline_candidates) =
+            first_agreement(self.ranks.iter().filter_map(|r| r.baseline.as_ref()));
 
         let staged: Vec<StagedRank> = prepared
             .into_iter()
@@ -1447,6 +1290,7 @@ impl ShadowSession {
             .map(|(cand, outputs)| StagedRank {
                 kernels: cand.kernels,
                 entries: cand.entries,
+                written_layouts: cand.written_layouts,
                 replacement: cand.replacement,
                 outputs,
             })
@@ -1464,17 +1308,32 @@ impl ShadowSession {
         })
     }
 
+    fn compile_and_load(
+        &self,
+        device: DeviceId,
+        missing: &BTreeSet<compile::Key>,
+    ) -> std::result::Result<Vec<(compile::Key, Arc<ops::Image>)>, FailedVerify> {
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let staged_mods = self
+            .compiler
+            .prepare_load(device, missing)
+            .map_err(|e| FailedVerify::clean(format!("compiling candidate kernels: {e:#}")))?;
+        self.compiler
+            .finish_load(staged_mods)
+            .map_err(|e| FailedVerify::poisoned(format!("loading candidate cubin: {e:#}")))
+    }
+
     /// Lazily allocates a temporary `ops::Comparison` buffer on each rank to pinpoint which
     /// changed operator diverged when end-to-end logits exceeded tolerance.
     fn run_diagnostic(&mut self, prepared: &[PreparedCandidate]) -> Result<Option<String>> {
-        if prepared
-            .first()
-            .is_none_or(|p| p.changed_paths.is_empty() || p.replacement.is_some())
+        if prepared.iter().all(|p| p.changed_paths.is_empty())
+            || prepared.iter().any(|p| p.replacement.is_some())
         {
             return Ok(None);
         }
 
-        // Lazily compile and attach `difference` kernels to each rank's serving generation once.
         for rank in &mut self.ranks {
             if !rank.difference_loaded && !rank.written_layouts.is_empty() {
                 let diff_entries: Keys = ops::comparison::profile_difference(
@@ -1577,6 +1436,12 @@ impl ShadowSession {
                 .collect()
         });
 
+        let all_changed: Vec<&str> = prepared
+            .iter()
+            .flat_map(|p| p.changed_paths.iter().map(String::as_str))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let mut worst_calls = 0usize;
         let mut worst_diff = 0.0_f32;
         for res in results {
@@ -1591,15 +1456,13 @@ impl ShadowSession {
                 }
                 Err(error) => {
                     return Ok(Some(format!(
-                        "per-operator diagnostic on {:?} refused: {error:#}",
-                        prepared[0].changed_paths
+                        "per-operator diagnostic on {all_changed:?} refused: {error:#}"
                     )));
                 }
             }
         }
         Ok(Some(format!(
-            "per-operator diagnostic over {:?} ({worst_calls} calls): max_op_diff={worst_diff}",
-            prepared[0].changed_paths
+            "per-operator diagnostic over {all_changed:?} ({worst_calls} calls): max_op_diff={worst_diff}"
         )))
     }
 
@@ -1614,6 +1477,7 @@ impl ShadowSession {
         for (rank, staged) in self.ranks.iter_mut().zip(staged_ranks) {
             rank.kernels = staged.kernels;
             rank.entries = staged.entries;
+            rank.written_layouts = staged.written_layouts;
             rank.baseline = staged.outputs;
             rank.difference_loaded = false;
             if let Some((model, runner, new_scratch)) = staged.replacement {
@@ -1623,6 +1487,7 @@ impl ShadowSession {
                     rank.scratch = scratch;
                     rank.scratch_bytes = bytes;
                 }
+                rank.store.commit_tables();
             }
         }
     }
@@ -1630,47 +1495,77 @@ impl ShadowSession {
     fn discard(&mut self, generation: u64) {
         if self.staged.as_ref().is_some_and(|(g, ..)| *g == generation) {
             self.staged = None;
+            for rank in &self.ranks {
+                rank.store.release_tables();
+            }
         }
     }
 }
 
-struct PreparedCandidate {
-    kernels: Arc<ops::Generation>,
-    entries: Keys,
-    changed_paths: Vec<String>,
-    replacement: Option<(Arc<PackageModel>, StepRunner, Option<(Arc<Storage>, usize)>)>,
-}
-
-/// Loads `PackageModel` over `store`, entering a CUDA `ops::Context` and synchronizing when the
-/// model runs weight-opening kernels (`open_keys`, e.g. `PackScales`).
-fn load_model_with_context(
-    mr: &ModelRunner,
-    meta: &PackageModel,
-    store: &Arc<WeightStore>,
-    experts: &ExpertOrder,
-    device: DeviceId,
-    kernels: &Arc<ops::Generation>,
-) -> Result<Arc<PackageModel>> {
-    if !meta.open_keys().is_empty() {
-        let load_stream = Stream::new(device).context("creating shadow weight-load stream")?;
-        let load_ctx = ops::Context::new(
-            device.0 as usize,
-            load_stream.clone(),
-            Arc::clone(kernels),
-            DeviceRange::new(DevicePtr::from_address(0), 0),
-        );
-        let _guard = load_ctx.enter();
-        let model = mr
-            .load_text(store.as_ref(), experts)
-            .context("loading shadow model with device open kernels")?;
-        load_stream
-            .synchronize()
-            .context("synchronizing shadow weight-load stream")?;
-        Ok(model)
-    } else {
-        mr.load_text(store.as_ref(), experts)
-            .context("loading shadow model")
-    }
+/// Runs the 2-step continuous eager probe concurrently across every rank in `ranks` (using
+/// `prepared`'s candidate kernels/runners when `Some`, or each rank's baseline when `None`).
+fn run_probe_all(
+    ranks: &mut [ShadowRank],
+    mut prepared: Option<&mut [PreparedCandidate]>,
+    prefill_bucket: &Bucket,
+    decode_bucket: &Bucket,
+    prefill_cols: &Columns,
+    decode_cols: &Columns,
+) -> Result<Vec<Option<RankProbeOutputs>>> {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ranks.len());
+        match prepared.as_mut() {
+            Some(cands) => {
+                for (rank, cand) in ranks.iter_mut().zip(cands.iter_mut()) {
+                    let kernels = Arc::clone(&cand.kernels);
+                    let handle = scope.spawn(move || -> Result<Option<RankProbeOutputs>> {
+                        let runner = match cand.replacement.as_mut() {
+                            Some((_, replacement_runner, _)) => replacement_runner,
+                            None => &mut rank.runner,
+                        };
+                        run_two_step_probe(
+                            runner,
+                            &rank.cache,
+                            &rank.tables,
+                            &rank.stream,
+                            kernels,
+                            prefill_bucket,
+                            decode_bucket,
+                            prefill_cols,
+                            decode_cols,
+                        )
+                    });
+                    handles.push(handle);
+                }
+            }
+            None => {
+                for rank in ranks.iter_mut() {
+                    let kernels = Arc::clone(&rank.kernels);
+                    let handle = scope.spawn(move || -> Result<Option<RankProbeOutputs>> {
+                        run_two_step_probe(
+                            &mut rank.runner,
+                            &rank.cache,
+                            &rank.tables,
+                            &rank.stream,
+                            kernels,
+                            prefill_bucket,
+                            decode_bucket,
+                            prefill_cols,
+                            decode_cols,
+                        )
+                    });
+                    handles.push(handle);
+                }
+            }
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow!("shadow probe thread panicked"))?
+            })
+            .collect::<Result<Vec<_>>>()
+    })
 }
 
 /// Populates a standalone local [`BlockTables`] for probe slot `1` over unit pool region `0`.
@@ -1828,7 +1723,8 @@ fn build_probe_columns(
 }
 
 /// Runs the deterministic 2-step continuous eager probe (`prefill -> decode`) on one rank and
-/// extracts `(chosen, logits)` to host memory.
+/// extracts `(chosen, logits)` to host memory when the rank produces logits (`None` for ranks that
+/// participate only in collectives, still synchronizing and checking sticky CUDA errors).
 #[expect(
     clippy::too_many_arguments,
     reason = "self-contained per-rank two-step shadow probe"
@@ -1843,44 +1739,63 @@ fn run_two_step_probe(
     decode_bucket: &Bucket,
     prefill_cols: &Columns,
     decode_cols: &Columns,
-) -> Result<RankProbeOutputs> {
+) -> Result<Option<RankProbeOutputs>> {
     service::lock(cache).reset_all_units(stream)?;
     runner.start_probe_slot(prefill_cols, false)?;
 
-    let (prefill_chosen, prefill_logits) = {
+    let prefill = {
         let graphs = Forward::graphs(runner);
         graphs.run_shadow_eager(
             runner,
             prefill_bucket,
             Arc::clone(&kernels),
             |block| runner.probe_inputs(prefill_bucket, prefill_cols, tables, block),
-            |stream| {
-                let (chosen, logits) = runner.shadow_forward(prefill_bucket)?;
-                read_step_outputs(stream, &chosen, &logits)
+            |stream| match runner.shadow_forward(prefill_bucket)? {
+                Some((chosen, logits)) => Ok(Some(read_step_outputs(stream, &chosen, &logits)?)),
+                None => {
+                    sync_and_check_sticky(stream)?;
+                    Ok(None)
+                }
             },
         )?
     };
 
-    let (decode_chosen, decode_logits) = {
+    let decode = {
         let graphs = Forward::graphs(runner);
         graphs.run_shadow_eager(
             runner,
             decode_bucket,
             kernels,
             |block| runner.probe_inputs(decode_bucket, decode_cols, tables, block),
-            |stream| {
-                let (chosen, logits) = runner.shadow_forward(decode_bucket)?;
-                read_step_outputs(stream, &chosen, &logits)
+            |stream| match runner.shadow_forward(decode_bucket)? {
+                Some((chosen, logits)) => Ok(Some(read_step_outputs(stream, &chosen, &logits)?)),
+                None => {
+                    sync_and_check_sticky(stream)?;
+                    Ok(None)
+                }
             },
         )?
     };
 
-    Ok(RankProbeOutputs {
-        prefill_chosen,
-        prefill_logits,
-        decode_chosen,
-        decode_logits,
+    Ok(match (prefill, decode) {
+        (Some((prefill_chosen, prefill_logits)), Some((decode_chosen, decode_logits))) => {
+            Some(RankProbeOutputs {
+                prefill_chosen,
+                prefill_logits,
+                decode_chosen,
+                decode_logits,
+            })
+        }
+        _ => None,
     })
+}
+
+fn sync_and_check_sticky(stream: &Stream) -> crate::error::Result<()> {
+    stream.synchronize()?;
+    if let Some(sticky) = platform::PrimaryContext::retain(stream.device())?.sticky_error()? {
+        return Err(sticky.into());
+    }
+    Ok(())
 }
 
 /// Copies `chosen` (`[1]` U32/I32) and `logits` (`[1, V]` F32/BF16/F16) from GPU to host memory
@@ -1927,10 +1842,7 @@ fn read_step_outputs(
             )?;
         }
     }
-    stream.synchronize()?;
-    if let Some(sticky) = platform::PrimaryContext::retain(stream.device())?.sticky_error()? {
-        return Err(sticky.into());
-    }
+    sync_and_check_sticky(stream)?;
 
     let token = u32::from_ne_bytes([
         chosen_host[0],
@@ -2018,31 +1930,19 @@ fn top_k_tokens(logits: &[f32], k: usize) -> Vec<u32> {
     best.into_iter().map(|(_, tok)| tok).collect()
 }
 
-fn extract_agreement(outputs: &RankProbeOutputs) -> (Vec<u32>, Vec<Vec<u32>>) {
-    (
-        vec![outputs.prefill_chosen, outputs.decode_chosen],
-        vec![
-            top_k_tokens(&outputs.prefill_logits, AGREEMENT_TOP_K),
-            top_k_tokens(&outputs.decode_logits, AGREEMENT_TOP_K),
-        ],
-    )
-}
-
-fn modules_byte_equal(stated: &GraphOptions, serving: &GraphOptions) -> Result<bool> {
-    let same = |next: &proto::config::Package, kept: &proto::config::Package| -> Result<bool> {
-        if next.module() == kept.module() {
-            return Ok(true);
-        }
-        let next = crate::modules::module(next)?;
-        let kept = crate::modules::module(kept)?;
-        Ok(next.bytes() == kept.bytes())
-    };
-    let package = match (&stated.package, &serving.package) {
-        (None, None) => true,
-        (Some(next), Some(kept)) => same(next, kept)?,
-        _ => false,
-    };
-    Ok(package && same(&stated.builtins, &serving.builtins)?)
+fn first_agreement<'a>(
+    mut iter: impl Iterator<Item = &'a RankProbeOutputs>,
+) -> (Vec<u32>, Vec<Vec<u32>>) {
+    match iter.next() {
+        Some(outputs) => (
+            vec![outputs.prefill_chosen, outputs.decode_chosen],
+            vec![
+                top_k_tokens(&outputs.prefill_logits, AGREEMENT_TOP_K),
+                top_k_tokens(&outputs.decode_logits, AGREEMENT_TOP_K),
+            ],
+        ),
+        None => (Vec::new(), Vec::new()),
+    }
 }
 
 fn replaced_operator_paths(

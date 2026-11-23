@@ -213,11 +213,16 @@ fn open_rank(
         Some((_, table)) => {
             let granularity = match client {
                 Some(_) => model_runner.segment_granularity(device)?,
-                None => layout.plane_bytes,
+                None => 1,
             };
             let held = if creates_past(table) { rank.first } else { 0 };
-            let (segments, created) =
-                plane_segments(epoch, (units, held), layout.plane_bytes, granularity, table)?;
+            let (segments, created) = plane_segments(
+                epoch,
+                (units, held),
+                (layout.plane_bytes, layout.index_bytes()),
+                granularity,
+                table,
+            )?;
             (Some(segments), created)
         }
         None => (None, Segments::new()),
@@ -1034,6 +1039,135 @@ pub(crate) fn capacities(
         }
     }
     Ok(stated)
+}
+
+/// Backing local device resources opened for one rank of the isolated resident shadow sandbox
+/// (`open_shadow_ranks`): private eager scratch memory and compute stream (no `GraphPool`, no
+/// CUDA graph capture, and no Storage Server KV quota).
+pub(crate) struct ShadowRankMemory {
+    pub(crate) scratch: Arc<crate::memory::allocation::Storage>,
+    pub(crate) scratch_bytes: usize,
+    pub(crate) stream: Stream,
+}
+
+/// Extra headroom added to a shadow rank's eager scratch `Storage::linear` allocation so small
+/// candidate workspace shifts do not trigger scratch reallocation.
+const SHADOW_SCRATCH_HEADROOM: usize = 32 * 1024 * 1024;
+
+/// Opens every rank loaded under [`super::Backing::Shadow`] over private local KV cache
+/// (`LocalStorage`) and a single local eager scratch buffer (`Storage::linear`), reusing the exact
+/// `TextRank` communicator group, expert union, content context, and profiled launch tables built
+/// by [`super::load_ranks`].
+pub(crate) fn open_shadow_ranks(ranks: &mut [LoadedRank]) -> Result<Vec<ShadowRankMemory>> {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ranks.len());
+        for (index, rank) in ranks.iter_mut().enumerate() {
+            let handle = std::thread::Builder::new()
+                .name(format!("shadow-open-{index}"))
+                .spawn_scoped(scope, move || open_shadow_rank(rank))
+                .context("starting a shadow rank's opening")?;
+            handles.push(handle);
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("a shadow rank's opening panicked"))?
+            })
+            .collect::<Result<Vec<_>>>()
+    })
+}
+
+fn open_shadow_rank(rank: &mut LoadedRank) -> Result<ShadowRankMemory> {
+    let device = rank.device()?;
+    let LoadedRank {
+        model_runner,
+        kernels,
+        loaded,
+        ..
+    } = rank;
+    let Loaded::Text(text) = loaded;
+    let layout = Arc::clone(service::lock(&text.cache).layout());
+    let stream = Stream::new(device)
+        .with_context(|| format!("creating shadow stream on device {}", device.0))?;
+
+    let cache_config = model_runner.cache_config(Arc::clone(&layout), text.units, None);
+    let mut cache = KvCacheMemory::open(
+        cache_config,
+        (device, &[]),
+        &crate::memory::exclusive::LocalStorage,
+        &stream,
+    )
+    .context("opening shadow rank's local KV cache")?;
+    cache.set_regions(CacheRegions {
+        units: 0,
+        host: vec![None; layout.group_count()],
+    })?;
+    let cache = Arc::new(Mutex::new(cache));
+
+    let config = model_runner.causal_config(text.model.as_ref(), &layout, text.units)?;
+    let inputs = StepRunner::input_bytes(&config, text.model.as_ref())?;
+    let scratch_bytes = ((text.peaks.graph as usize) + SHADOW_SCRATCH_HEADROOM)
+        .next_multiple_of(2 * 1024 * 1024);
+    let scratch = crate::memory::allocation::Storage::linear(device, scratch_bytes)
+        .context("allocating shadow rank's eager scratch buffer")?;
+    let range = platform::DeviceRange::new(
+        platform::DevicePtr::from_address(scratch.address()),
+        scratch.bytes(),
+    );
+    let graphs = Graphs::new(
+        stream.clone(),
+        Arc::clone(kernels),
+        range,
+        inputs,
+        text.peaks.inputs.max(1024 * 1024),
+        2,
+    )?;
+
+    // In the shadow sandbox every rank (including dedicated expert ranks) executes the probe
+    // concurrently in `std::thread::scope`, so union members join directly without worker queues.
+    let member = match &text.union {
+        Some((group, _, _, multiprocessors)) => model_runner.union_member(
+            (device, *multiprocessors),
+            text.model.as_ref(),
+            Arc::clone(group),
+            Arc::new(|_| Ok(())),
+        )?,
+        None => None,
+    };
+
+    let mut runner = model_runner.runner(
+        Arc::clone(&text.model),
+        config.clone(),
+        graphs,
+        Some(stream.clone()),
+        &cache,
+        text.group.clone(),
+        member,
+        kernels,
+    )?;
+    if text.has_content {
+        let class = encoder_class(&layout)?;
+        let slots = (0, model_runner.slots());
+        let memory = Arc::new(BufferMemory::meta(
+            model_runner.rank(),
+            (1, 1),
+            slots,
+            0,
+            &[],
+        )?);
+        runner.set_content(memory, class)?;
+    }
+    crate::runner::Forward::graphs(&runner).adopt_profiles(&text.profiles);
+
+    text.config = config;
+    text.cache = cache;
+    text.runner = Some(runner);
+    Ok(ShadowRankMemory {
+        scratch,
+        scratch_bytes,
+        stream,
+    })
 }
 
 /// Joins what another rank of a group states into `group`, the group's statement: the group
