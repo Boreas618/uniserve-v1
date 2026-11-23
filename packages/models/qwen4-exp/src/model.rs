@@ -453,11 +453,13 @@ impl Model for Qwen4Exp {
         }
     }
 
+    /// The prompt positions no step was issued for, as one prompt step; once every prompt
+    /// position is issued, a decode of the token the request continues from. The choice reads
+    /// the host's facts only (`unissued`), so it waits for no step in flight.
     fn next(&self, request: &Request) -> Option<Forward> {
-        // The tokens not yet computed: the rest of the prompt, or the token just sampled.
-        match request.pending() {
-            0 => None,
-            tokens => Some(Forward::new("forward", tokens)),
+        match request.unissued() {
+            0 => Some(Forward::new("forward", 1)),
+            left => Some(Forward::new("forward", left)),
         }
     }
 

@@ -390,15 +390,20 @@ pub struct Dspark {
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
     /// (`Checkpoint::acceptance`).
     rates: Tensor,
+    /// The drafts a verification checks: the deployment's, at most the [`DRAFT_TOKENS`] a
+    /// proposal holds.
+    drafts: usize,
 }
 
 impl Dspark {
-    /// Opens the drafter at `weights`' `mtp.{0,1,2}`, whose verifications accept its drafts by
-    /// `rates` (`Checkpoint::acceptance`, one a draft depth).
+    /// Opens the drafter at `weights`' `mtp.{0,1,2}`, whose verifications check `drafts` of its
+    /// proposals (the deployment's, `Checkpoint::drafts`) and accept them by `rates`
+    /// (`Checkpoint::acceptance`, one a draft depth).
     pub fn open(
         config: &Config,
         weights: &Weights<'_>,
         mesh: &DeviceMesh,
+        drafts: usize,
         rates: &[f32],
     ) -> Result<Self> {
         let n_layers = config.num_nextn_predict_layers.unwrap_or(0);
@@ -465,7 +470,13 @@ impl Dspark {
             noise_token_id: config.dspark_noise_token_id.unwrap_or(128799) as usize,
             hidden_size: hidden,
             rates,
+            drafts: drafts.min(DRAFT_TOKENS),
         })
+    }
+
+    /// The drafts a verification checks after the token a request continues from.
+    pub fn drafts(&self) -> usize {
+        self.drafts
     }
 
     /// The rates a verification accepts this drafter's proposals by, one a draft depth
