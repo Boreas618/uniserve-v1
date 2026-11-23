@@ -32,7 +32,7 @@ use ::storage::protocol::{
     TensorRecord,
 };
 use evoserve_core::device_storage::{
-    ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId, Refusal,
+    Allocate, ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId, Refusal,
     Release, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
 };
 use evoserve_core::machine::{self, Machine as _};
@@ -488,6 +488,23 @@ impl Server {
     pub(super) fn report(&mut self, input: Input) {
         if let Answer::Refused(reason) = self.take(input) {
             tracing::error!(?reason, "the ledger refused a report of an output it gave");
+        }
+    }
+
+    /// Reports that the allocator made none of `allocate`'s storage. The ledger frees the
+    /// pending allocation and answers the allocation's request with `NotAllocated`, which the
+    /// caller's own response states with the allocator's reason; any other answer is a report
+    /// the ledger did not wait for.
+    pub(super) fn allocation_failed(&mut self, allocate: Allocate) {
+        match self.take(allocate.failed()) {
+            Answer::Refused(Refusal::NotAllocated) => {}
+            Answer::Refused(reason) => {
+                tracing::error!(
+                    ?reason,
+                    "the ledger refused the report of a failed allocation"
+                );
+            }
+            _ => tracing::error!("the ledger answered the report of a failed allocation"),
         }
     }
 
