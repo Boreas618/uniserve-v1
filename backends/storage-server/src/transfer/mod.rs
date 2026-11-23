@@ -9,17 +9,25 @@
 //! pools) and copies between them: it knows nothing of models,
 //! configurations, requests or byte encodings.
 //!
+//! It is also the server's allocator of device storage, so a server that
+//! serves GPUs always runs one, whether or not a calibration names its paths.
+//!
 //! It copies by its host's calibration ([`calibration`]), which the
 //! calibration step measured and the server gives it: the GPUs it copies on,
 //! the bandwidth and per-copy cost of every link (each GPU's own storage, each
 //! pair of GPUs, each GPU to and from host storage, and host storage to
 //! itself), the device storage its context takes on each GPU, and the rate of
-//! copies from other hosts. When it starts it finds the calibrated GPUs among
-//! those the driver shows ([`devices`]), connects as [`Role::Transfer`] and
-//! reports the links and the contexts ([`Request::Measured`]); it creates no
-//! context to start. It holds a GPU's context only while it has work on the
-//! GPU, reserved in the GPU's quotas at the calibrated bytes meanwhile
-//! ([`contexts`]). It runs the server's tasks ([`Event::Task`]): every move
+//! copies from other hosts. A server whose settings name no calibration gives
+//! it none: it then serves every GPU the driver shows, with the device storage
+//! its bare context takes on each, which the first Transfer Server of the
+//! server measures when it starts and the server gives every later one
+//! ([`Options::contexts`]), and states no path, so every copy fails naming its
+//! path. When it starts it finds its GPUs among those the driver shows
+//! ([`devices`]), connects as [`Role::Transfer`] and reports the links and the
+//! contexts ([`Request::Measured`]); it creates no context to start but to
+//! measure the contexts it was not given. It holds a GPU's context only while
+//! it has work on the GPU, reserved in the GPU's quotas at the context's bytes
+//! meanwhile ([`contexts`]). It runs the server's tasks ([`Event::Task`]): every move
 //! goes to the copy thread of its link and of what runs its copies ([`copy
 //! threads`]), by path:
 //!
@@ -99,8 +107,8 @@ use std::time::Duration;
 
 use ::storage::client::Client;
 use ::storage::protocol::{
-    Allocation, Event, FabricHandle, Item, Link, LinkEnd, Move, Priority, Registration, Request,
-    Response, Role, TaskFailure, TaskStatus,
+    Allocation, ContextBytes, Event, FabricHandle, Item, Link, LinkEnd, Move, Priority,
+    Registration, Request, Response, Role, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use platform::{DeviceId, PhysicalAllocation};
@@ -135,13 +143,23 @@ pub struct Options {
     /// process, as it starts its NIXL agent.
     pub mooncake: bool,
     /// The host's calibration: the GPUs to copy on (the CUDA driver loads only when it states
-    /// one), and the cost of every path.
-    pub calibration: Calibration,
+    /// one), the device storage the context takes on each, and the cost of every path. `None`
+    /// for a server whose settings name no calibration: the Transfer Server then serves every
+    /// GPU the driver shows ([`Options::contexts`]) and states no path, so every copy fails
+    /// naming its path.
+    pub calibration: Option<Calibration>,
+    /// Without a calibration, the device storage the Transfer Server's bare CUDA context takes
+    /// on each GPU it serves, as the server's first Transfer Server measured it when it started;
+    /// `None` until then, so that one measures every GPU the driver shows. The server measures
+    /// each GPU once: a Transfer Server started while deployments hold the GPUs' quotas does not
+    /// create contexts the quotas do not reserve. Unused with a calibration, which states its own.
+    pub contexts: Option<Vec<ContextBytes>>,
 }
 
 impl Options {
-    /// The options of a server serving with `settings` and the host's `calibration`.
-    pub fn of(settings: &::storage::ServerSettings, calibration: Calibration) -> Self {
+    /// The options of a server serving with `settings` and the host's `calibration`, none when
+    /// its settings name none.
+    pub fn of(settings: &::storage::ServerSettings, calibration: Option<Calibration>) -> Self {
         Self {
             chunk: settings.transfer_chunk(),
             progress: settings.transfer_progress(),
@@ -151,20 +169,37 @@ impl Options {
                 .handoff_transports
                 .contains(&evoserve::kv::Transport::Mooncake),
             calibration,
+            contexts: None,
         }
     }
 }
 
 use crate::Error;
 
-/// Find the calibrated GPUs, say hello on `channel`, the connection its Storage Server made
-/// for it, and run the server's tasks until it closes the connection.
+/// Find the GPUs to serve (the calibrated ones, else every GPU the driver shows), say hello on
+/// `channel`, the connection its Storage Server made for it, and run the server's tasks until it
+/// closes the connection.
 ///
 /// # Errors
 ///
-/// Fails when the driver does not show a calibrated GPU or the server cannot be reached.
+/// Fails when the driver does not show a calibrated GPU, a context given none cannot be
+/// measured, or the server cannot be reached.
 pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error> {
-    let calibration = Arc::new(options.calibration.clone());
+    let calibration = match &options.calibration {
+        Some(calibration) => calibration.clone(),
+        None => {
+            tracing::info!(
+                "no transfer calibration is set (`transfer_calibration`): the Transfer Server \
+                 allocates device storage on every GPU the driver shows and copies over no path"
+            );
+            let contexts = match &options.contexts {
+                Some(contexts) => contexts.clone(),
+                None => calibration::measure::contexts()?,
+            };
+            Calibration::untimed(contexts)
+        }
+    };
+    let calibration = Arc::new(calibration);
     let uuids: Vec<[u8; 16]> = calibration.gpus.iter().map(|context| context.gpu).collect();
     let gpus = Gpus::of(&uuids)?;
     let reserved = reserved(&gpus, &calibration)?;

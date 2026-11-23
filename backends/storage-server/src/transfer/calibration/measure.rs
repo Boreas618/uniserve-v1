@@ -216,19 +216,7 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
     }
     // The measurement's storage is released before the contexts are measured.
     platform::reclaim::flush()?;
-    let contexts = if gpus.is_empty() {
-        Vec::new()
-    } else {
-        let nvml = Nvml::init()?;
-        gpus.iter()
-            .map(|gpu| {
-                Ok(ContextBytes {
-                    gpu: gpu.uuid,
-                    bytes: nvml.process_storage(gpu.device)?,
-                })
-            })
-            .collect::<Result<_, platform::Error>>()?
-    };
+    let contexts = context_bytes(&gpus)?;
     drop(held);
     platform::reclaim::flush()?;
 
@@ -240,6 +228,58 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
     };
     calibration.check().map_err(Error::Calibration)?;
     Ok(calibration)
+}
+
+/// The device storage NVML attributes to this process on each of `gpus`, whose contexts the
+/// caller holds; none without a GPU, with NVML left unloaded.
+fn context_bytes(gpus: &Gpus) -> Result<Vec<ContextBytes>, platform::Error> {
+    if gpus.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nvml = Nvml::init()?;
+    gpus.iter()
+        .map(|gpu| {
+            Ok(ContextBytes {
+                gpu: gpu.uuid,
+                bytes: nvml.process_storage(gpu.device)?,
+            })
+        })
+        .collect()
+}
+
+/// The device storage a bare CUDA context takes on each GPU the driver shows, for a Transfer
+/// Server whose server's settings name no calibration: each GPU's primary context is retained,
+/// what NVML attributes to this process there measured, and the contexts released again. That
+/// Transfer Server only allocates in a GPU's context and copies nothing, so a bare context is
+/// what it holds. None when the driver cannot be loaded or shows no GPU: the Transfer Server
+/// then serves host storage alone.
+///
+/// # Errors
+///
+/// Fails when a shown GPU's context cannot be retained or measured.
+pub(crate) fn contexts() -> Result<Vec<ContextBytes>, Error> {
+    let gpus = match Gpus::shown() {
+        Ok(gpus) => gpus,
+        Err(error) => {
+            tracing::warn!(%error, "the driver shows no GPU: the Transfer Server serves host storage alone");
+            return Ok(Vec::new());
+        }
+    };
+    let held = gpus
+        .iter()
+        .map(|gpu| PrimaryContext::retain(gpu.device))
+        .collect::<Result<Vec<_>, _>>()?;
+    let contexts = context_bytes(&gpus)?;
+    drop(held);
+    platform::reclaim::flush()?;
+    for context in &contexts {
+        tracing::info!(
+            gpu = %platform::DeviceUuid(context.gpu),
+            bytes = context.bytes,
+            "measured the device storage of the Transfer Server's CUDA context"
+        );
+    }
+    Ok(contexts)
 }
 
 /// The measurement's storage on one GPU: two device allocations, a host buffer on the GPU's

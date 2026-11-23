@@ -46,7 +46,7 @@ fn rdma_host(fabric: bool) -> Running {
         nixl_transports: Transports::Rdma,
         ..::storage::ServerSettings::default()
     };
-    let options = storage_server::transfer::Options::of(&settings, calibration(paths));
+    let options = storage_server::transfer::Options::of(&settings, Some(calibration(paths)));
     let server = Running::with_children(Some(Children {
         program: helper(),
         connector: None,
@@ -168,13 +168,15 @@ mod device {
     use std::time::Instant;
 
     use ::storage::protocol::{
-        Extent, FabricExport, Link, LinkEnd, Priority, Region, Span, TaskStatus,
+        Extent, FabricExport, Link, LinkEnd, Priority, Region, Span, TaskFailure, TaskStatus,
     };
     use ::storage::{Claimant, Client, Sharing};
     use platform::{DeviceAllocation, DeviceId, HandleType, PeerMapping, ShareableHandle};
 
     use super::{endpoint, first_difference, rdma_host};
-    use crate::server::{PEER_SECRET, host, key, peer_head, scope, tensor, worker};
+    use crate::server::{
+        PEER_SECRET, Running, helper, host, key, peer_head, scope, tensor, worker,
+    };
     use crate::transfer::device::{device_bytes, gpus, publish_device_whole, record};
     use crate::transfer::{end_of, pattern, remote_region, span, tensor_region, transfer_pid};
 
@@ -221,6 +223,108 @@ mod device {
         PeerMapping::import(device, &ShareableHandle::Fabric(handle), bytes)
             .map(|mapping| device_bytes(&mapping))
             .map_err(|error| error.to_string())
+    }
+
+    /// A server whose settings name no transfer calibration runs its Transfer Server all the
+    /// same, the allocator of its device storage: a worker's device allocation is created on the
+    /// GPU, holds what the worker writes, and the Transfer Server lists the context it measured
+    /// there and no link. A copy from another host is refused, naming the path no calibration
+    /// states, and writes nothing.
+    #[test]
+    #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
+    fn a_server_without_a_calibration_creates_device_storage_and_copies_over_no_path() {
+        let source_host = rdma_host(false);
+        // The server's children as `serve` makes them from settings that name no calibration.
+        let settings = ::storage::Settings::default();
+        assert_eq!(settings.server.transfer_calibration, None);
+        let destination_host = Running::with_children(Some(
+            storage_server::Children::of(helper(), &settings).unwrap(),
+        ));
+        let [gpu] = gpus::<1>();
+        let uuid = gpu.uuid().unwrap().0;
+
+        // Its Transfer Server connects and lists the context it measured on the GPU, and no
+        // link.
+        let mut destination_head = peer_head(&destination_host.socket);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let transfer = loop {
+            if let Some(transfer) = destination_head.list().unwrap().transfer
+                && transfer.contexts.iter().any(|context| context.gpu == uuid)
+            {
+                break transfer;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no Transfer Server listed a context on {gpu}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            transfer.contexts.iter().all(|context| context.bytes > 0),
+            "{:?}",
+            transfer.contexts
+        );
+        assert!(transfer.links.is_empty(), "{:?}", transfer.links);
+        let granularity = DeviceAllocation::granularity(gpu).unwrap();
+        const COPIED: usize = 1 << 20;
+
+        // The source host: an exclusive tensor in device storage.
+        let mut source_head = peer_head(&source_host.socket);
+        let claim = source_head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut source_worker = worker(&source_host.socket, scope("text", 0), 1, claim);
+        let _source = publish_device_whole(
+            &mut source_worker,
+            vec![tensor(key(1), "weights", 0, 0, Sharing::Private)],
+            &[(record(gpu, granularity), &pattern(granularity, 5))],
+        );
+
+        // The uncalibrated host creates its worker's device storage, which holds what the
+        // worker wrote into it.
+        let claim = destination_head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut destination_worker = worker(&destination_host.socket, scope("text", 0), 1, claim);
+        let written = pattern(granularity, 9);
+        let created = publish_device_whole(
+            &mut destination_worker,
+            vec![tensor(key(3), "cache", 0, 0, Sharing::Private)],
+            &[(record(gpu, granularity), &written)],
+        );
+        let destination = created[0].device();
+        assert_eq!(first_difference(&device_bytes(destination), &written), None);
+
+        // A READ from the source host fails, naming the path into the GPU, and copies nothing.
+        let source = endpoint(&source_host.socket);
+        let task = destination_worker
+            .copy(
+                vec![span(
+                    remote_region(&source, tensor_region(1)),
+                    0,
+                    tensor_region(3),
+                    0,
+                    COPIED as u64,
+                )],
+                Priority::Promotion,
+                1,
+            )
+            .unwrap();
+        match end_of(&mut destination_worker, task) {
+            (
+                0,
+                TaskStatus::Failed {
+                    failure: TaskFailure::Copy,
+                    message,
+                },
+            ) => assert!(
+                message.contains("calibration states no rate of copies from another host")
+                    && message.contains(&platform::DeviceUuid(uuid).to_string()),
+                "the READ failed for another reason: {message}"
+            ),
+            other => panic!("a READ over no calibrated path ended {other:?}"),
+        }
+        assert_eq!(first_difference(&device_bytes(destination), &written), None);
     }
 
     #[test]
@@ -843,7 +947,7 @@ mod device {
         };
         let calibration = crate::transfer::calibration(paths);
         let settings = ::storage::ServerSettings::default();
-        let options = storage_server::transfer::Options::of(&settings, calibration);
+        let options = storage_server::transfer::Options::of(&settings, Some(calibration));
         let server = crate::server::Running::with_children(Some(storage_server::Children {
             program: crate::server::helper(),
             connector: None,
