@@ -99,7 +99,7 @@ VARIABLES
     ran,        \* every batch run: <<world, index, rank, generation>>
     misrun,     \* a rank ran a batch on a graph it did not hold
     rolledAt,   \* each world's stream length when the daemon's rollback ended, 0 before
-    rolledGens, \* the generations the daemon rolled back
+    rolledGens, \* each world's generations the daemon rolled back
     pages,      \* each host's pages
     req,        \* each request
     route,      \* the epoch each replica routes its new requests to
@@ -152,7 +152,7 @@ Init ==
     /\ ran = {}
     /\ misrun = FALSE
     /\ rolledAt = [w \in Worlds |-> 0]
-    /\ rolledGens = {}
+    /\ rolledGens = [w \in Worlds |-> {}]
     /\ pages = Pages0
     /\ req = [q \in Requests |-> [st |-> "idle", replica |-> 0, epoch |-> 0, engine |-> 0,
                                    host |-> 0, page |-> 0, keep |-> FALSE, was |-> 0]]
@@ -209,8 +209,11 @@ DaemonActsOn(input, xs) ==
        /\ cmds' = env.cmds /\ asks' = env.asks /\ served' = env.served /\ retained' = env.retained
        /\ exits' = xs
        /\ rolledAt' = IF ended THEN [w \in Worlds |-> Len(stream[w])] ELSE rolledAt
+       \* Each engine numbers its own generations: a world's rolled-back generations are those
+       \* the update's engines of that world prepared.
        /\ rolledGens' = IF ended /\ d.u.form = "generation" /\ ~d.u.program.on
-                        THEN rolledGens \cup {d.u.nodes[i].gen : i \in DOMAIN d.u.nodes}
+                        THEN [w \in Worlds |-> rolledGens[w] \cup
+                                {d.u.nodes[i].gen : i \in {j \in DOMAIN d.u.nodes : Info[d.u.nodes[j].launch].head = w}}]
                         ELSE rolledGens
        /\ rolled' = IF ended /\ d.u.form = "epoch"
                     THEN rolled \cup {d.u.targets[j].launch : j \in DOMAIN d.u.targets}
