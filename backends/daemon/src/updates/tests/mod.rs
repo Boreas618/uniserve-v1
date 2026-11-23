@@ -501,7 +501,11 @@ fn an_updates_end_stays_known_after_many_later_ends() {
             .rollback(decision("the operator"))
             .expect("an update is in flight");
         deployment.run();
-        assert_eq!(deployment.updater.in_flight(), None, "update {number} ended");
+        assert_eq!(
+            deployment.updater.in_flight(),
+            None,
+            "update {number} ended"
+        );
     }
     assert_eq!(deployment.updater.phase_of(1), Some(Phase::RolledBack));
 }

@@ -81,7 +81,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
                     report: EngineReport::Prepared {
                         generation: 2,
                         uncompared: Vec::new(),
-                                            update: 1,
+                        update: 1,
                     },
                 },
                 EngineEvent::Report {
@@ -90,7 +90,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
                     report: EngineReport::Prepared {
                         generation: 2,
                         uncompared: Vec::new(),
-                                            update: 1,
+                        update: 1,
                     },
                 },
             ],
@@ -101,12 +101,18 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
                 EngineEvent::Report {
                     host: "rank-0".to_owned(),
                     launch: 4,
-                    report: EngineReport::Switched { generation: 2, update: 1 },
+                    report: EngineReport::Switched {
+                        generation: 2,
+                        update: 1,
+                    },
                 },
                 EngineEvent::Report {
                     host: "rank-1".to_owned(),
                     launch: 5,
-                    report: EngineReport::Switched { generation: 2, update: 1 },
+                    report: EngineReport::Switched {
+                        generation: 2,
+                        update: 1,
+                    },
                 },
             ],
             now_ns: 30,
@@ -151,7 +157,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                 report: EngineReport::Prepared {
                     generation: 2,
                     uncompared: Vec::new(),
-                                    update: 1,
+                    update: 1,
                 },
             }],
             now_ns: 10,
@@ -163,7 +169,7 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                 report: EngineReport::Prepared {
                     generation: 2,
                     uncompared: Vec::new(),
-                                    update: 1,
+                    update: 1,
                 },
             }],
             now_ns: 10,
@@ -172,7 +178,10 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
             events: vec![EngineEvent::Report {
                 host: "rank-0".to_owned(),
                 launch: 4,
-                report: EngineReport::Switched { generation: 2, update: 1 },
+                report: EngineReport::Switched {
+                    generation: 2,
+                    update: 1,
+                },
             }],
             now_ns: 20,
         },
@@ -180,7 +189,10 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
             events: vec![EngineEvent::Report {
                 host: "rank-1".to_owned(),
                 launch: 5,
-                report: EngineReport::Switched { generation: 2, update: 1 },
+                report: EngineReport::Switched {
+                    generation: 2,
+                    update: 1,
+                },
             }],
             now_ns: 20,
         },
@@ -241,7 +253,7 @@ fn generation_on_trial(u: &mut Updater) {
                     report: EngineReport::Prepared {
                         generation: 2,
                         uncompared: Vec::new(),
-                                            update: 1,
+                        update: 1,
                     },
                 },
                 EngineEvent::Report {
@@ -250,7 +262,7 @@ fn generation_on_trial(u: &mut Updater) {
                     report: EngineReport::Prepared {
                         generation: 2,
                         uncompared: Vec::new(),
-                                            update: 1,
+                        update: 1,
                     },
                 },
             ],
@@ -261,12 +273,18 @@ fn generation_on_trial(u: &mut Updater) {
                 EngineEvent::Report {
                     host: "rank-0".to_owned(),
                     launch: 4,
-                    report: EngineReport::Switched { generation: 2, update: 1 },
+                    report: EngineReport::Switched {
+                        generation: 2,
+                        update: 1,
+                    },
                 },
                 EngineEvent::Report {
                     host: "rank-1".to_owned(),
                     launch: 5,
-                    report: EngineReport::Switched { generation: 2, update: 1 },
+                    report: EngineReport::Switched {
+                        generation: 2,
+                        update: 1,
+                    },
                 },
             ],
             now_ns: 30,
@@ -306,7 +324,7 @@ fn generation_rollback_settles_when_faulted_node_exits_during_rollback() {
             launch: 4,
             report: EngineReport::RolledBack {
                 reason: "rollback requested".to_owned(),
-                            update: 1,
+                update: 1,
             },
         }],
         now_ns: 50,
@@ -369,7 +387,7 @@ fn a_generation_rollback_that_does_not_reach_a_node_ends_at_its_exit() {
             launch: 4,
             report: EngineReport::RolledBack {
                 reason: "rollback requested".to_owned(),
-                            update: 1,
+                update: 1,
             },
         }],
         now_ns: 60,
@@ -432,7 +450,11 @@ fn an_earlier_updates_reports_answer_nothing_the_next_update_awaits() {
         now_ns: 20,
     });
     let _ = drain(&mut u);
-    assert_eq!(u.stage_of(2), Some(Stage::Preparing), "update 1's prepared is not update 2's");
+    assert_eq!(
+        u.stage_of(2),
+        Some(Stage::Preparing),
+        "update 1's prepared is not update 2's"
+    );
 
     for launch in [4, 5] {
         u.take(Input::Events {
@@ -460,7 +482,11 @@ fn an_earlier_updates_reports_answer_nothing_the_next_update_awaits() {
         now_ns: 40,
     });
     let _ = drain(&mut u);
-    assert_eq!(u.stage_of(2), Some(Stage::Switching), "update 1's rollback is not update 2's");
+    assert_eq!(
+        u.stage_of(2),
+        Some(Stage::Switching),
+        "update 1's rollback is not update 2's"
+    );
 
     for launch in [4, 5] {
         u.take(Input::Events {
@@ -647,7 +673,9 @@ fn a_program_the_first_replica_declines_goes_on_as_a_generation_update() {
     let prepared: BTreeSet<u64> = others
         .iter()
         .filter_map(|output| match output {
-            Output::Command(command) if matches!(command.command(), EngineCommand::Prepare { .. }) => {
+            Output::Command(command)
+                if matches!(command.command(), EngineCommand::Prepare { .. }) =>
+            {
                 Some(command.launch())
             }
             _ => None,

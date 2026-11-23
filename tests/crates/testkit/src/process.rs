@@ -205,10 +205,12 @@ impl Engine {
                 self.update = prepare.update;
                 match self.prepare_refusal.take() {
                     Some(reason) => {
-                        vec![report(report::Kind::PrepareFailed(process::PrepareFailed {
-                            reason,
-                            update: prepare.update,
-                        }))]
+                        vec![report(report::Kind::PrepareFailed(
+                            process::PrepareFailed {
+                                reason,
+                                update: prepare.update,
+                            },
+                        ))]
                     }
                     None => {
                         let generation = self.generation + 1;
