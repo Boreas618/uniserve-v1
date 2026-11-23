@@ -661,6 +661,8 @@ impl Graphs {
     /// Profiles `bucket`: its forward under the meta profile context, whose launch table and
     /// largest paired call ([`shadowed`]) these graphs keep.
     fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Table> {
+        let kernels = Arc::clone(&self.state.borrow().serving);
+        self.profile.set_kernels(kernels);
         let (table, _, copies, shadow) = self.meta_forward(&self.profile, runner, bucket, true)?;
         let written = self.profile.take_written_layouts();
 
@@ -678,6 +680,8 @@ impl Graphs {
         bucket: &Bucket,
         run: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        let kernels = Arc::clone(&self.state.borrow().serving);
+        self.profile.set_kernels(kernels);
         self.profile.reset();
         self.profile.record_launches();
         let forward = {
