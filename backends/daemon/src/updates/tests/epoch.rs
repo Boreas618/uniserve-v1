@@ -1206,6 +1206,54 @@ fn the_unavailable_marks_cross_a_daemon_handover() {
 
 /// A previous-epoch engine its owner cannot start again for a rollback is reported as such: the
 /// rollback goes on without it, nothing serves its replica, no request is moved onto it, and the
+/// A rollback whose stop of a target is not proven, here because its node does not end it in
+/// time, does not end while that target may serve on: the leader is asked to revoke it, and the
+/// rollback ends, retiring the target's epoch, only once the revocation completed.
+#[test]
+fn a_rollback_whose_target_stop_is_unproven_ends_once_the_target_is_revoked() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Trial)));
+    deployment.engines.refuse(Refusals {
+        stop: Some("rank-0: the processes of launch generations [9] did not end".to_owned()),
+        ..Refusals::default()
+    });
+
+    deployment
+        .updater
+        .rollback(decision("the target responds worse"))
+        .expect("an update is on trial");
+    deployment.run();
+    assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    let revocations = deployment.updater.revocations();
+    let launches: Vec<u64> = revocations.iter().map(|revoke| revoke.launch()).collect();
+    assert_eq!(launches, [SPAWNED]);
+    assert!(
+        deployment
+            .engines
+            .claims()
+            .iter()
+            .all(|claim| !claim.retire.contains(&TARGET)),
+        "the target's epoch is retired before the target is revoked"
+    );
+
+    for revoke in revocations {
+        deployment.updater.done(|now_ns| revoke.revoked(now_ns));
+    }
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "rolled_back");
+    assert!(
+        deployment
+            .engines
+            .claims()
+            .iter()
+            .any(|claim| claim.retire.contains(&TARGET)),
+        "the revoked target's epoch is retired"
+    );
+}
+
 /// status names its launch and why.
 #[test]
 fn a_previous_epoch_that_does_not_start_again_is_reported_unserved() {

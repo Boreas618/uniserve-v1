@@ -460,6 +460,18 @@ pub struct Relaunch {
     pub(super) head: u64,
 }
 
+/// Revoke the target engine of launch `launch` of epoch `epoch`, whose stop ended without proof
+/// that it ended, so that it can serve nothing more: once no replica routes to the epoch, its
+/// requests end and its storage's leases are revoked. Only [`Updater`] constructs one; its result
+/// is [`Revoke::revoked`], or [`Revoke::failed`].
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Revoke {
+    pub(super) ticket: Ticket,
+    pub(super) launch: u64,
+    pub(super) epoch: u64,
+}
+
 /// Start replica `replica`'s engine again, its world's first rank on `host`, directly at epoch
 /// `epoch` of a recovery ([`UpdateForm::Recovery`]). Only [`Updater`] constructs one; its result
 /// is [`Restart::started`] with the launch the engine started at, or [`Restart::failed`].
@@ -514,6 +526,7 @@ pub enum Effect {
     Publish { host: String, epoch: u64 },
     KeepWeights { host: String, epoch: u64 },
     Relaunch { launch: u64 },
+    Revoke { launch: u64 },
     Room { update: u64, host: String, launch: u64, id: u64 },
     Program { launch: u64, restore: bool },
     Restart { replica: u64 },
@@ -694,6 +707,7 @@ pub enum Output {
     Publish(Publish),
     KeepWeights(KeepWeights),
     Relaunch(Relaunch),
+    Revoke(Revoke),
     AskRoom(Room),
     Program(Program),
     Restart(Restart),
@@ -2890,6 +2904,39 @@ impl Relaunch {
     /// The engine did not start again, for `reason`: its replica serves nothing.
     pub fn failed(self, reason: String, now_ns: u64) -> Input {
         let effect = Effect::Relaunch {
+            launch: self.launch,
+        };
+        Done::of(self.ticket, effect, Outcome::Failed(reason), now_ns)
+    }
+}
+
+impl Revoke {
+    /// The launch of the target engine to revoke.
+    pub fn launch(&self) -> u64 {
+        self.launch
+    }
+
+    /// The target epoch the engine serves.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+
+    /// The engine was revoked: no replica routes to its epoch, its requests ended and its
+    /// storage's leases were revoked.
+    pub fn revoked(self, now_ns: u64) -> Input {
+        let effect = Effect::Revoke {
+            launch: self.launch,
+        };
+        Done::of(self.ticket, effect, Outcome::Done, now_ns)
+    }
+
+    /// The engine was not revoked, for `reason`: it is still awaited.
+    pub fn failed(self, reason: String, now_ns: u64) -> Input {
+        let effect = Effect::Revoke {
             launch: self.launch,
         };
         Done::of(self.ticket, effect, Outcome::Failed(reason), now_ns)

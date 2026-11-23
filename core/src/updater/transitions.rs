@@ -1905,6 +1905,29 @@ impl Phases {
             proof { self.lemma_wf_implies_spec_inv(); }
             return;
         }
+        // A rollback keeps awaiting a target whose stop ended without proof, which may serve on,
+        // and asks its revocation (`Updater.tla` `ResolveStops`): the rollback ends only once
+        // every target is proven unable to serve, by its exit observed or its revocation
+        // completed.
+        let revoke = match (dropped, &self.continuation) {
+            (Some(launch), Some(Continuation::ClaimSeq { awaiting, finish: ClaimFinish::Rollback { .. }, .. })) =>
+                u64_vec_contains(awaiting.as_slice(), launch),
+            _ => false,
+        };
+        let epoch = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(t) => t.plan.epoch,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => u.serving_epoch,
+            },
+            None => 0,
+        };
+        if revoke {
+            if let Some(launch) = dropped {
+                let ticket = self.issue();
+                self.emit(Output::Revoke(Revoke { ticket, launch, epoch }));
+            }
+        }
+        let dropped = if revoke { None } else { dropped };
         let cont = self.continuation.take();
         match cont {
             Some(Continuation::ClaimSeq {
@@ -3343,6 +3366,7 @@ impl Phases {
                 }
             }
             Effect::Publish { host, .. } => self.publish_done(host, outcome),
+            Effect::Revoke { launch } => self.revocation_done(launch, outcome, now_ns),
             Effect::Relaunch { launch } => match outcome {
                 Outcome::Started(started) => self.handle_relaunched(launch, Ok(started), now_ns),
                 other => self.handle_relaunched(launch, Err(outcome_reason(other)), now_ns),
@@ -3369,6 +3393,47 @@ impl Phases {
                 }
             }
         }
+    }
+
+    /// The end of the revocation of the target of launch `launch` (`Updater.tla`
+    /// `RevocationDone`): a target revoked can serve nothing more, so it counts as proven ended
+    /// and the claims the rollback awaits go on. A revocation that did not end leaves it awaited.
+    fn revocation_done(&mut self, launch: u64, outcome: Outcome, now_ns: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
+    {
+        let revoked = match &outcome {
+            Outcome::Done => true,
+            _ => false,
+        };
+        let target = match &self.active {
+            Some(u) => match Self::launch_of(u, launch) {
+                Some((_, true)) => true,
+                _ => false,
+            },
+            None => false,
+        };
+        if revoked && target {
+            if let Some(mut u) = self.active.take() {
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    t.targets_exited.push(launch);
+                    u.form = ActiveForm::Epoch(t);
+                }
+                self.active = Some(u);
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            self.resolve_stops(None);
+        }
+        proof {
+            self.lemma_wf_implies_spec_inv();
+            lemma_same_or_settled_refl(self.spec_view());
+        }
+        self.progress(now_ns);
+        self.finish_if_ended(now_ns);
+        proof { self.lemma_wf_implies_spec_inv(); }
     }
 
     /// The end of a retention of the previous epoch's weights on `host`.
@@ -8262,6 +8327,7 @@ pub closed spec fn spec_ticket(output: Output) -> Option<Ticket> {
         Output::Publish(e) => Some(e.ticket),
         Output::KeepWeights(e) => Some(e.ticket),
         Output::Relaunch(e) => Some(e.ticket),
+        Output::Revoke(e) => Some(e.ticket),
         Output::AskRoom(e) => Some(e.ticket),
         Output::Program(e) => Some(e.ticket),
         Output::Restart(e) => Some(e.ticket),

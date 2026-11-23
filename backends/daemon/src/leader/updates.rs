@@ -2110,6 +2110,23 @@ impl Replicas {
                     "the update returns the deployment to the previous epoch"
                 );
             }
+            // A target whose stop ended without proof may serve on: the rollback revokes it once
+            // no replica routes to the target's epoch. Its connection closes, so its requests end,
+            // and the rollback's claims then retire the epoch's storage.
+            if returned {
+                let revocations = updater.revocations();
+                for revoke in revocations {
+                    let revoked = clients
+                        .iter()
+                        .find(|client| launches(client).contains(&revoke.launch()))
+                        .cloned();
+                    if let Some(client) = revoked {
+                        let _ = tokio::task::spawn_blocking(move || client.detach()).await;
+                    }
+                    warn!(epoch, launch = revoke.launch(), "a target whose end was not proven is revoked");
+                    updater.done(|now_ns| revoke.revoked(now_ns));
+                }
+            }
             tokio::select! {
                 changed = served.changed() => {
                     if changed.is_err() {
@@ -2117,6 +2134,7 @@ impl Replicas {
                     }
                 }
                 () = updater.relaunch_wanted() => {}
+                () = updater.revocation_wanted() => {}
                 next = Replica::next_phase(updater, number, &mut phases) => phase = next,
             }
         }

@@ -66,6 +66,7 @@ CONFIGS: tuple[tuple[str, int, int], ...] = (
     ("MC_Shared", 20, 80),
     ("MC_Replicas", 20, 80),
     ("MC_Unproven", 20, 60),
+    ("MC_UnprovenTarget", 100, 60),
     ("MC_Recovery", 20, 60),
     ("MC_Steer", 20, 80),
 )

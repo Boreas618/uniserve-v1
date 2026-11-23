@@ -179,6 +179,8 @@ pub(crate) struct Updater {
     /// Woken whenever a recovery asks the leader to start a replica's engine again
     /// ([`Self::restarts`]).
     restart: tokio::sync::Notify,
+    /// Woken whenever a rollback asks the leader to revoke a target ([`Self::revocations`]).
+    revocation: tokio::sync::Notify,
     trace: OnceLock<Arc<trace::Trace>>,
 }
 
@@ -203,6 +205,9 @@ struct State {
     programs: Vec<core::Program>,
     /// The replicas' engines a recovery asked to start, which the leader starts and reports.
     restarts: Vec<core::Restart>,
+    /// The targets whose stop ended without proof that a rollback asked to revoke, which the
+    /// leader revokes once no replica routes to their epoch, and reports.
+    revocations: Vec<core::Revoke>,
     /// The version of the engine interface each engine a recovery started agreed on, by launch,
     /// which the engine's row in the process table states once the machine adopts it.
     interfaces: BTreeMap<u64, Option<u32>>,
@@ -222,6 +227,7 @@ struct Driven {
     relaunch: bool,
     program: bool,
     restart: bool,
+    revocation: bool,
 }
 
 impl State {
@@ -272,6 +278,7 @@ impl Updater {
                 relaunches: Vec::new(),
                 programs: Vec::new(),
                 restarts: Vec::new(),
+                revocations: Vec::new(),
                 interfaces: BTreeMap::new(),
                 retained: None,
             }),
@@ -283,6 +290,7 @@ impl Updater {
             relaunch: tokio::sync::Notify::new(),
             program: tokio::sync::Notify::new(),
             restart: tokio::sync::Notify::new(),
+            revocation: tokio::sync::Notify::new(),
             trace: OnceLock::new(),
         }
     }
@@ -459,6 +467,11 @@ impl Updater {
             core::Output::Restart(restart) => {
                 state.restarts.push(restart);
                 driven.restart = true;
+                return None;
+            }
+            core::Output::Revoke(revoke) => {
+                state.revocations.push(revoke);
+                driven.revocation = true;
                 return None;
             }
             core::Output::AskRoom(room) => {
@@ -686,6 +699,9 @@ impl Updater {
         if driven.restart {
             self.restart.notify_one();
         }
+        if driven.revocation {
+            self.revocation.notify_one();
+        }
         if let Some((number, report)) = driven.ended {
             for (_, phase) in driven.entered {
                 let _ = self.transitions.send(Transition {
@@ -835,6 +851,17 @@ impl Updater {
     /// Resolves once the machine asks for another relaunch.
     pub(crate) async fn relaunch_wanted(&self) {
         self.relaunch.notified().await;
+    }
+
+    /// The targets a rollback asks to revoke, each of which the leader revokes once no replica
+    /// routes to its epoch and reports by consuming it ([`core::Revoke::revoked`]).
+    pub(crate) fn revocations(&self) -> Vec<core::Revoke> {
+        std::mem::take(&mut self.lock().revocations)
+    }
+
+    /// Resolves once the machine asks for another revocation.
+    pub(crate) async fn revocation_wanted(&self) {
+        self.revocation.notified().await;
     }
 
     /// The programs the machine asks engines `takes` selects to take, each of which the leader
