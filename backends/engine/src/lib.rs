@@ -39,6 +39,7 @@ mod parallel;
 mod probes;
 mod process;
 mod profiling;
+mod reaper;
 pub mod runner;
 pub mod scheduler;
 pub mod worker;
