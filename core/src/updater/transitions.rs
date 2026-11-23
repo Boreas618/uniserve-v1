@@ -3405,20 +3405,14 @@ impl Phases {
             },
             None => false,
         };
+        // A revoked target is proven unable to serve, as a reaped one is proven ended.
         if revoked && target {
-            if let Some(mut u) = self.active.take() {
-                if let ActiveForm::Epoch(mut t) = u.form {
-                    t.targets_exited.push(launch);
-                    u.form = ActiveForm::Epoch(t);
-                }
-                self.active = Some(u);
+            self.stop_ended(launch, true, String::new());
+        } else {
+            proof {
+                self.lemma_wf_implies_spec_inv();
+                lemma_same_or_settled_refl(self.spec_view());
             }
-            proof { self.lemma_wf_implies_spec_inv(); }
-            self.resolve_stops(None);
-        }
-        proof {
-            self.lemma_wf_implies_spec_inv();
-            lemma_same_or_settled_refl(self.spec_view());
         }
         self.progress(now_ns);
         self.finish_if_ended(now_ns);
