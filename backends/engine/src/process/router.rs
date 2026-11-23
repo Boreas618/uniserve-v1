@@ -634,7 +634,7 @@ impl Router {
         let fuel = served.registry.take_fuel();
         let routed = match failure {
             Some(fault) => Err(fault),
-            None => checked(answer, id, fields.pending, &budget),
+            None => checked(answer, id, fields.pending, held.is_some(), &budget),
         };
         crate::scheduler::cost::ROUTES.add(fuel, started);
         routed
@@ -643,7 +643,12 @@ impl Router {
 
 /// The group a routing answer places the request in, the groups by the slots' positions: the
 /// one request (lent alone, so picked at most once) computes no more than its `pending` tokens,
-/// within `budget`. `None` when the answer places it nowhere.
+/// and, when it `runs` on a group, within `budget`. `None` when the answer places it nowhere.
+///
+/// The bounds are the scheduler's own (`scheduler::package::checked`): a request that waits,
+/// as a new request does when it is routed, starts its admission with its work, which computes
+/// nothing in the step, so the budget does not bound it, and its first chunk may hold more
+/// tokens than a step computes.
 ///
 /// # Errors
 ///
@@ -653,6 +658,7 @@ fn checked(
     answer: Vec<(usize, Vec<(usize, NonZeroU32)>)>,
     id: u64,
     pending: u32,
+    runs: bool,
     budget: &Budget,
 ) -> Result<Option<usize>, Fault> {
     let mut found = None;
@@ -663,7 +669,7 @@ fn checked(
                     "{tokens} tokens of request {id}, which has {pending} pending"
                 )));
             }
-            if tokens.get() > budget.tokens || budget.requests == 0 {
+            if runs && (tokens.get() > budget.tokens || budget.requests == 0) {
                 return Err(Fault::Illegal(format!(
                     "{tokens} tokens of request {id} in a step whose budget is {} of {}",
                     budget.tokens, budget.requests
@@ -809,6 +815,22 @@ mod tests {
 
         let busy = router.route(&config, packages, &request(9, 40), &slots(&[3, 1, 2]));
         assert_eq!(busy, Some((1, 1)));
+    }
+
+    /// A prompt longer than a step's token budget is routed: its first chunk starts its
+    /// admission, which the budget does not bound, and the scheduler then computes it in chunks.
+    /// A deployment that states no chunk size gives the built-in schedule a first chunk of the
+    /// whole prompt.
+    #[test]
+    fn a_prompt_longer_than_the_step_budget_is_routed() {
+        let mut router = Router::default();
+        let mut config = testkit::serving::launch().engine_config;
+        config.scheduler.chunked_prefill_size = None;
+        let packages = (&config.builtins, None);
+        let prompt = budget(&config).tokens * 2;
+
+        let routed = router.route(&config, packages, &request(1, prompt), &slots(&[0, 1]));
+        assert_eq!(routed, Some((0, 0)));
     }
 
     #[test]
