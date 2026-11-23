@@ -6,7 +6,17 @@
 //! with the toolchain the base itself is built with. The base reads that file itself and names the
 //! channel to rustup (`RUSTUP_TOOLCHAIN`), so rustup never reads a package's toolchain file: a
 //! toolchain file that names a `path` would have rustup run the package's own binaries in place
-//! of cargo and rustc, and is refused.
+//! of cargo and rustc, and is refused. rustup takes a path in `RUSTUP_TOOLCHAIN` as well (any value
+//! with a `/`, and `.`), so a channel is only a name: an ASCII letter or digit, then letters,
+//! digits, `.`, `-` and `_`, as rustup's channels (`stable`, `1.99.1`, `nightly-2026-01-01`,
+//! `stable-aarch64-unknown-linux-gnu`) are.
+//!
+//! cargo reads its configuration, which names programs it runs (`build.rustc-wrapper`,
+//! `build.rustc`), from the `.cargo` directory of its working directory and of each directory
+//! above it, besides the user's cargo home. cargo therefore runs in `/`, whose `.cargo` only the
+//! administrator writes, unless its caller names a directory whose configuration it means cargo
+//! to read (a package's build runs in the package's directory, as package code of its own): never
+//! in a directory under the host's shared temporary directory, where any user may write a `.cargo`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,8 +28,8 @@ use crate::child::Child;
 const BASE_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
 
 /// A child running cargo (the one the process's `CARGO` names, else rustup's in
-/// `$HOME/.cargo/bin`, else `cargo` on the `PATH`) with the toolchain the crate in `directory`
-/// pins ([`toolchain`]), ended once it runs `timeout` or holds `memory` bytes.
+/// `$HOME/.cargo/bin`, else `cargo` on the `PATH`) in `/` with the toolchain the crate in
+/// `directory` pins ([`toolchain`]), ended once it runs `timeout` or holds `memory` bytes.
 ///
 /// # Errors
 ///
@@ -33,7 +43,9 @@ pub fn child(directory: &Path, timeout: Duration, memory: u64) -> Result<Child, 
         })
         .filter(|cargo| cargo.exists())
         .unwrap_or_else(|| PathBuf::from("cargo"));
-    Ok(Child::new(cargo, timeout, memory).env("RUSTUP_TOOLCHAIN", toolchain(directory)?))
+    Ok(Child::new(cargo, timeout, memory)
+        .current_dir("/")
+        .env("RUSTUP_TOOLCHAIN", toolchain(directory)?))
 }
 
 /// The toolchain channel the crate in `directory` is built with: the one the nearest toolchain
@@ -69,27 +81,32 @@ pub fn toolchain(directory: &Path) -> Result<String, String> {
 }
 
 /// The channel a toolchain file `text` states: the value of its `[toolchain]` table's
-/// `channel`, or the single line of a legacy file that names a channel alone. A file that names
-/// a `path` states none.
+/// `channel`, or the single line of a legacy file, when it is a channel's name ([`named`]). A
+/// file that names a `path`, or a channel that is no name, states none.
 fn channel(text: &str) -> Option<String> {
-    match text.parse::<toml::Table>() {
+    let stated = match text.parse::<toml::Table>() {
         Ok(table) => {
             let toolchain = table.get("toolchain")?.as_table()?;
             if toolchain.contains_key("path") {
                 return None;
             }
-            toolchain.get("channel")?.as_str().map(str::to_owned)
+            toolchain.get("channel")?.as_str()?.to_owned()
         }
-        Err(_) => {
-            let line = text.trim();
-            let named = !line.is_empty()
-                && !line.contains(['/', '\n', ' '])
-                && line
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte));
-            named.then(|| line.to_owned())
-        }
-    }
+        Err(_) => text.trim().to_owned(),
+    };
+    named(&stated).then_some(stated)
+}
+
+/// Whether `channel` is a toolchain's name, which rustup never takes for a path: an ASCII letter
+/// or digit, then ASCII letters, digits, `.`, `-` and `_`.
+fn named(channel: &str) -> bool {
+    channel
+        .bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
+        && channel
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
 }
 
 #[cfg(test)]
@@ -113,11 +130,22 @@ mod tests {
         assert_eq!(channel("[toolchain]\ncomponents = [\"clippy\"]\n"), None);
         assert_eq!(channel("[toolchain]\npath = \"/package/tc\"\n"), None);
         assert_eq!(channel("/package/tc\n"), None);
+        // rustup takes a value with a `/`, and `.`, in `RUSTUP_TOOLCHAIN` for a path.
+        assert_eq!(channel("[toolchain]\nchannel = \"/package/tc\"\n"), None);
+        assert_eq!(channel("[toolchain]\nchannel = \"tc/../tc\"\n"), None);
+        assert_eq!(channel("[toolchain]\nchannel = \".\"\n"), None);
+        assert_eq!(channel(".\n"), None);
+        assert_eq!(channel("[toolchain]\nchannel = \"\"\n"), None);
+        assert_eq!(
+            channel("[toolchain]\nchannel = \"stable-aarch64-unknown-linux-gnu\"\n").as_deref(),
+            Some("stable-aarch64-unknown-linux-gnu")
+        );
         assert!(channel(BASE_TOOLCHAIN).is_some());
     }
 
     /// A crate pins the toolchain of the nearest file at or above its directory, a crate under no
-    /// file the base's, and a crate whose file names a path none at all.
+    /// file the base's, and a crate whose file names a path, as its `path` or as its `channel`,
+    /// none at all.
     #[test]
     fn a_crate_is_built_with_the_toolchain_it_pins() {
         let root = tempfile::tempdir().unwrap();
@@ -138,6 +166,16 @@ mod tests {
         std::fs::write(
             crate_directory.join("rust-toolchain.toml"),
             "[toolchain]\npath = \"/package/tc\"\n",
+        )
+        .unwrap();
+        assert!(toolchain(&crate_directory).is_err());
+
+        std::fs::write(
+            crate_directory.join("rust-toolchain.toml"),
+            format!(
+                "[toolchain]\nchannel = \"{}\"\n",
+                crate_directory.join("tc").display()
+            ),
         )
         .unwrap();
         assert!(toolchain(&crate_directory).is_err());
