@@ -10,9 +10,74 @@
 
 mod support;
 
-use support::{KV, Pool, context_state, key, step};
+use evoserve_core::Machine;
 use evoserve_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
+use evoserve_core::serving::{Input as ServingInput, Output as ServingOutput};
 use evoserve_core::storage::{Cause, Completion, Medium, OwnerId, Request};
+use support::{
+    BLOCK, KV, Pool, answer_next, arrive, context_state, decide, finish, key, launches,
+    mapped_prefix, place, publish, serving, settled, step,
+};
+
+/// B0: a block was released, and reused, while a step in flight still read it, because the
+/// release's stamps omitted that step. In the serving machine a release is an effect the core
+/// issues, not one base code states: a request that ends while a step of it runs on the device
+/// has its positions released only once that step's launch ended.
+#[test]
+fn b00_positions_a_launched_step_still_reads_are_released_only_once_it_ended() {
+    let mut machine = serving();
+    let arrived = arrive(&mut machine, 1, &[1, 2, 3, 4, 5]);
+    let _ = answer_next(&mut machine, arrived, 5);
+    let accepted = decide(&mut machine, &[(1, 5)]);
+    let mut placed = place(&mut machine, accepted);
+    let Some(launch) = launches(&mut placed).pop() else {
+        panic!("the prompt's step launches: {placed:?}");
+    };
+
+    machine.take(ServingInput::Cancelled { request: 1 });
+    let cancelled = settled(&mut machine);
+    assert!(
+        !cancelled
+            .iter()
+            .any(|output| matches!(output, ServingOutput::Release(_))),
+        "{cancelled:?}"
+    );
+
+    let ended = finish(&mut machine, launch, 10);
+    assert!(
+        ended.iter().any(
+            |output| matches!(output, ServingOutput::Release(release) if release.request() == 1)
+        ),
+        "{ended:?}"
+    );
+}
+
+/// B6, B13 and B24: positions counted as computed, or read, although no completed write put
+/// their content there (a load never issued, a previous occupant's window, a context the load
+/// did not restore). In the serving machine a request maps only shared blocks a finished step
+/// of an earlier request wrote and the pool published in every context: an admission while that
+/// step runs maps nothing, and one after it maps the published prefix.
+#[test]
+fn b06_positions_count_as_computed_only_once_a_finished_step_wrote_them() {
+    let prompt: Vec<u32> = (1..=9).collect();
+    let mut machine = serving();
+    let arrived = arrive(&mut machine, 1, &prompt);
+    let _ = answer_next(&mut machine, arrived, 9);
+    let accepted = decide(&mut machine, &[(1, 9)]);
+    let mut placed = place(&mut machine, accepted);
+    let Some(launch) = launches(&mut placed).pop() else {
+        panic!("the prompt's step launches: {placed:?}");
+    };
+
+    // The step that writes the prefix is still on the device: nothing of it is mapped.
+    let during = arrive(&mut machine, 2, &prompt);
+    assert_eq!(mapped_prefix(&during, 2), Some(0), "{during:?}");
+
+    let ended = finish(&mut machine, launch, 10);
+    let _ = publish(&mut machine, ended, 0);
+    let after = arrive(&mut machine, 3, &prompt);
+    assert_eq!(mapped_prefix(&after, 3), Some(2 * BLOCK), "{after:?}");
+}
 
 /// B5: a resumable request grows past its maximum length, taking positions beyond its table.
 /// The context machine reserves a request's positions only within its length: a step past it

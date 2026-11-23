@@ -19,7 +19,8 @@
 #   `now_evidence` cites the code.
 # - `tests`: the tests that establish the outcome, as `doc:<module>::<item>` (every doctest of that
 #   item of `src/`) or `test:<file>::<name>` (a test of `tests/<file>.rs`). For a pending defect they
-#   establish the part of the expected outcome the core already builds.
+#   establish the part of the expected outcome the core already builds; for a trusted-base defect,
+#   the part an interface of the core types, beside the act itself, which compiles.
 #
 # `tools/ownership/e1.sh` runs every test and writes `artifacts/ownership/e1/results.json` and
 # `summary.md` from this table and the tests' outcomes.
@@ -39,10 +40,10 @@ baseline = "refused-after-effect"
 baseline_by = "core Scheduler (Fault::NoGroup), after the native advance"
 baseline_evidence = "The engine advanced each request's scheduled count, computed and in-flight tokens before asking the core (backends/engine/src/scheduler/schedule/mod.rs:420-428), dropped the batches the core refused with NoGroup (core/src/scheduler.rs:1400-1406; schedule/mod.rs:278-281) and only counted the refusal (scheduler/package.rs:995-1001)."
 now = "pending"
-waits_for = "A `Launch` constructed only by the core scheduler and consumed by the executor (II.6 items 1-2), and `Candidates`/`Pick` (II.5): today `scheduler::Output::Launch` carries a `Batch` whose fields are public (core/src/scheduler.rs:287), which any base code constructs."
-expected = "compile-error E0451 (a launch the core did not accept is a forged `Launch`)"
-now_evidence = "The serving path asks the core before it advances (14d97938c), a native gate rather than a rule; nothing makes a launch depend on the core's acceptance."
-tests = []
+waits_for = "A launch the executor takes only from the core: the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet."
+expected = "compile-error E0451 (a launch the core did not accept is a forged `serving::Launch`)"
+now_evidence = "Built in the core: the serving machine's `Launch` has private fields and is made only once the scheduler accepted the step and the pool placed every position it writes (core/src/serving/mod.rs:268; doctest u01), and an answer the scheduler refuses launches nothing and advances no progress (test u01). On the serving path the engine judges a step against the core's scheduler before it advances its native progress and launches (core_driver.rs:371), a native gate rather than a rule."
+tests = ["doc:audit::u01", "test:audit::u01_a_step_the_core_refuses_launches_nothing_and_advances_no_progress"]
 
 [[defect]]
 id = "U02"
@@ -54,9 +55,9 @@ act = "Base code names published blocks without the version of the kernels that 
 baseline = "silent"
 baseline_evidence = "Block keys came from the weights digest and the cache layout only (backends/engine/src/process/ranks/open.rs:956-1040) and survived a rollback (process/generation/mod.rs:1767-1806); the buffer pool takes the key the engine states (core/src/storage.rs:715-722)."
 now = "pending"
-waits_for = "Names computed by the ledger on the serving path: the context machine's keys (II.4, II.6 item 2). The buffer pool still publishes under the key the base states (`Request::Commit { key, .. }`, core/src/storage.rs:715-722)."
+waits_for = "Names computed by the ledger on the serving path: the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet. The buffer pool still publishes under the key the base states (`Request::Commit { key, .. }`, core/src/storage.rs:715)."
 expected = "ledger: a request admitted after a replacement maps no block of the replaced version"
-now_evidence = "The engine binds its keys to the numerics of the kernels that write them (a8a9456c3), natively. The context machine computes a block's key with the package version, which a replacement advances (core/src/contexts/types.rs:64-69): test u02."
+now_evidence = "The engine binds its keys to the numerics of the kernels that write them (a8a9456c3), natively. The context layer computes a block's key with the declaration version, which a replacement advances (core/src/contexts/keys.rs): test u02."
 tests = ["test:audit::u02_a_replaced_version_s_blocks_are_never_mapped_again"]
 
 [[defect]]
@@ -83,9 +84,9 @@ act = "Base code reports a cross-host copy as ended when it timed out, so its pa
 baseline = "silent"
 baseline_evidence = "Page moves returned on a timeout or a connection error and the blocks were reclaimed (backends/storage-server/src/server/sessions/hosts.rs:291-316, :165) while the remote Mooncake task could not be cancelled (storage-server/src/mooncake.rs:276-296)."
 now = "pending"
-waits_for = "An end report constructible only by consuming the task's start, or from the remote's report (II.9 item 2): the buffer pool's `Input::Ended` and `Request::Finish` are plain values (core/src/buffer_pool/machine.rs:65-72; core/src/storage.rs:761-765)."
+waits_for = "An end of a cross-host copy constructible only by consuming the task's start, or from the remote's report (II.9 item 2): the buffer pool's `Input::Ended { queue, request, ok }` and `Request::Finish` are still plain values (core/src/buffer_pool/machine.rs:67; core/src/storage.rs:761). No branch builds it: `storage-ds` makes `DeviceStorage` (effects as consumed tokens) the ledger of the GPU tensor storage, not of pool tasks, and `engine-half` changes the pool's page placement, not its task ends."
 expected = "compile-error E0451 (an end the executor did not report is a forged report)"
-now_evidence = "The Storage Server ends cross-host tasks only on the other host's report and holds a lost executor's blocks until it ends (dba12e895, 45b051184), natively."
+now_evidence = "The Storage Server ends cross-host tasks only on the other host's report and holds a lost executor's blocks until it ends (dba12e895, 45b051184), and gives a lend's blocks again only once remote reads are revoked, the revocation answered by consuming the pool's `Revoke` token (062140764): natively for the task's end."
 tests = []
 
 [[defect]]
@@ -126,10 +127,10 @@ act = "Base code publishes as a shared prefix positions whose step failed or was
 baseline = "silent"
 baseline_evidence = "Output of an ended request was dropped before the call's error was looked at (backends/engine/src/scheduler/update/mod.rs:179-186), landed positions did not exclude in-flight prefill blocks (scheduler/request/mod.rs:287-290), and the tail commit published up to them (scheduler/kv/commits.rs:640-646)."
 now = "pending"
-waits_for = "The context machine on the serving path (II.6 item 2): the buffer pool publishes any block the owner holds under the key the base states (core/src/storage.rs:715-722)."
-expected = "ledger-refusal: Contexts refuses `Commit` of a step the device did not forward and of a request already discarded ('cannot commit step')"
-now_evidence = "The engine commits only positions a landed call wrote (6ef606e3e), natively. The context machine's refusal: test u07."
-tests = ["test:audit::u07_positions_no_completed_step_wrote_are_never_published"]
+waits_for = "The context layer on the serving path: the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet. The buffer pool publishes any block the owner holds under the key the base states (core/src/storage.rs:715)."
+expected = "compile-error E0451 (a block is published only as the `serving::Publish` the machine makes when a launched step's end commits it)"
+now_evidence = "The engine commits only positions a landed call wrote (6ef606e3e), natively. Built in the core: the serving machine's `Publish` has private fields (core/src/serving/mod.rs:275; doctest u07), and the context layer refuses a commit of a step the device did not forward or of a request already discarded (test u07)."
+tests = ["doc:audit::u07", "test:audit::u07_positions_no_completed_step_wrote_are_never_published"]
 
 [[defect]]
 id = "U08"
@@ -141,10 +142,10 @@ act = "Base code publishes a recurrent-state snapshot under the key of a block b
 baseline = "silent"
 baseline_evidence = "The imported state became the table's first checkpoint (backends/engine/src/scheduler/kv/handoff.rs:230-248) and was committed under its block boundary's key after checking only that the boundary lies within the computed positions (kv/tables.rs:67-73, kv/commits.rs:597-602)."
 now = "pending"
-waits_for = "Names computed by the ledger from the completed write that produced the content (§4.6; II.4 publish). Both ledgers accept a key the base states: the buffer pool's `Commit` (core/src/storage.rs:715-722) and the context machine's `load_tier_block`, which checks only the key's form and length (core/src/contexts/machine.rs:384, :473)."
+waits_for = "Names computed by the ledger for content a request imports (§4.6; II.4 publish). The serving machine computes the key of what a launched step writes, but has no input for a P/D import of state; on the serving path the buffer pool's `Commit` (core/src/storage.rs:715) and the context layer's `Learned` (core/src/contexts/types.rs:252) both accept a key the base states. No branch examined (`engine-half`, `storage-ds`) adds an import to the serving machine."
 expected = "ledger-refusal"
-now_evidence = "The engine commits no tail of a request that continues another epoch's state (99ab27532), natively."
-tests = []
+now_evidence = "The engine commits no tail of a request that continues another epoch's state (99ab27532), natively. Built in the core for content a step writes: a block or snapshot is published only as the serving machine's `Publish` (doctest u07)."
+tests = ["doc:audit::u07"]
 
 [[defect]]
 id = "U09"
@@ -211,11 +212,10 @@ rule = "Terms"
 act = "The daemon reports a relaunch under the previous instance's number when the start failed."
 baseline = "silent"
 baseline_evidence = "`launched.get(index).unwrap_or(*previous)` reported the old instance as restarted when nothing launched (backends/daemon/src/leader/updates.rs:1508-1509)."
-now = "pending"
-waits_for = "A relaunch report constructed only from the supervisor's evidence of the start (II.6 item 5, II.9 item 1): `updater::Input::Relaunched { previous, launch, now_ns }` is a plain value (core/src/updater/types.rs:395)."
-expected = "compile-error E0451"
-now_evidence = "No change to the report's type since the baseline."
-tests = []
+now = "trusted-base"
+trusted = "The daemon's supervision reports a relaunch's start with the launch number the node's reply named: `Relaunch::started(launch, now_ns)` takes the number as the backend states it, and the updater adopts it (core/src/updater/types.rs:2809; core/src/updater/transitions.rs:4753)"
+now_evidence = "4101aac98: every end of an effect is made by consuming the effect, so a report the updater did not ask for does not compile (E0451) and a start that failed is reported by `Relaunch::failed`. The defect's own act, reporting the previous launch number as the started one, compiles (doctest u13)."
+tests = ["doc:audit::u13"]
 
 [[defect]]
 id = "U14"
@@ -226,11 +226,10 @@ rule = "Conservation"
 act = "Base code swaps a replica's host programs (schedule, handler, controller) without the update machine."
 baseline = "silent"
 baseline_evidence = "Host-only swaps had no trial and no rollback mark (backends/daemon/src/leader/updates.rs:375-467), dropped the result of restoring the other replicas (:436-446), and restarted closed replicas outside the `Updater` (:516-697)."
-now = "pending"
-waits_for = "Mount points as ledger resources that only the update machine lends (II.6 item 5, II.8 item 1)."
-expected = "compile-error (a swap without the update machine's permit is a forged permit)"
-now_evidence = "No permit is needed to swap a program."
-tests = []
+now = "trusted-base"
+trusted = "The daemon's leader has an engine take a program only for the updater's `Program` output (backends/daemon/src/leader/updates.rs:156-300); the engine operation it sends, `EngineOp::ApplyProgram`, carries the daemon's own program value, not the updater's permit (backends/daemon/src/engine/client.rs:125, :1327)"
+now_evidence = "938ac48bd: a change of host code alone is a program update the updater decides, each replica's take an effect whose end is an input, and forging the updater's `Program` does not compile (doctest u14). Mount points are resources of the permission map in the registry, where a replacement waits for every decision lent at the mount point (backends/registry/src/mount_table.rs; II.8 item 1); neither types the daemon's command, so the act compiles in the daemon."
+tests = ["doc:audit::u14"]
 
 [[defect]]
 id = "U15"
@@ -241,11 +240,10 @@ rule = "Terms"
 act = "The backend that carries out the update machine's commands drops their results."
 baseline = "silent"
 baseline_evidence = "Commands to an unknown instance were dropped and send failures only logged (backends/daemon/src/supervision/processes.rs:509-520); a failed `Stop` was logged and the node always answered stopped (:486-507, supervision/service.rs:158-161)."
-now = "pending"
-waits_for = "The update machine's outputs as permits whose results are obtained only by consuming them (II.6 items 1 and 5): `updater::Output` is `Clone` and its answer `EffectReply` is constructible by anyone (core/src/updater/types.rs:418, :453)."
-expected = "compile-error E0451 for a forged result; a dropped permit still compiles, so reporting every result stays a backend assumption"
-now_evidence = "No change to the outputs' types since the baseline."
-tests = []
+now = "trusted-base"
+trusted = "The daemon's effect backend reports each effect's end by consuming it, every reply under a bound after which the end is unknown (backends/daemon/src/updates/mod.rs), the named assumption that a backend reports each result as it was"
+now_evidence = "4101aac98: a result is made only by consuming its effect, so a forged result (E0451) or one reported twice (E0382) does not compile (doctest u15), and a stop proves its end only by the node's reply naming the reaped launch, an unproven stop keeping the storage held. Dropping an effect, or answering a stop as exited, still compiles (Rust is affine): doctest u15."
+tests = ["doc:audit::u15"]
 
 [[defect]]
 id = "U16"
@@ -258,7 +256,7 @@ baseline = "refused-after-effect"
 baseline_by = "the engine's table check refused the next mapping of the slot, stopping the scheduler and failing the engine generation"
 baseline_evidence = "Allocations completing after the lend's stamp put the entry back (backends/engine/src/scheduler/queue.rs:966-980, memory/tables/mod.rs:703, :928); the next request mapping the slot was refused and the engine generation failed."
 now = "pending"
-waits_for = "Device block tables generated only from the ledger's outputs (II.6 item 3): the engine writes them from plain completions."
+waits_for = "Device block tables written only from the ledger's outputs (II.6 item 3): on `engine-half` the runner seam makes `Executor::map` the device tables' only writer, from the serving machine's `Map` and `Release` and the pool's placement (86704a74f; the engine crate does not build there), and the serving machine has no lend for a P/D handoff yet; on main the engine writes its tables from its own completions."
 expected = "ledger-refusal"
 now_evidence = "The engine treats a lend as an overwrite of its owner's mapped entries (f0c07e4c6), natively."
 tests = []
@@ -296,10 +294,10 @@ act = "Base code releases a window block with stamps that omit the in-flight ste
 baseline = "silent"
 baseline_evidence = "The pool defers a release only until the stamps the engine states (`Request::Release { after }`, core/src/storage.rs:708-714; core/src/buffer_pool/mod.rs:4979); stamps lower than the reading step are accepted."
 now = "pending"
-waits_for = "Reader stamps taken from the core's issued launches: a page's fragment moved into its `Launch` and returned with the launch's completion (§4.5, §4.6, II.6 item 3)."
+waits_for = "Reader stamps taken from the core's issued launches: a page's fragment moved into its `Launch` and returned with the launch's completion (§4.5, §4.6, II.6 item 3), and the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet. On main the buffer pool defers a release only until the stamps the engine states (`Request::Release { after }`)."
 expected = "compile-error E0382 (releasing a page moved into an unfinished launch)"
-now_evidence = "Release stamps are still stated by base code."
-tests = []
+now_evidence = "Release stamps are still stated by base code. Built in the core: the serving machine releases a request's positions only once no launched step of it still runs (test b00)."
+tests = ["test:kvguard::b00_positions_a_launched_step_still_reads_are_released_only_once_it_ended"]
 
 [[defect]]
 id = "B1"
@@ -348,9 +346,9 @@ act = "The scheduler moves a request's write position back into the prefix it sh
 baseline = "silent"
 baseline_evidence = "Positions were the engine's native counters, and the device wrote at positions it computed without a writable bit (prepare_inputs.py:196-212)."
 now = "pending"
-waits_for = "The context machine's positions on the serving path (II.6 item 2); the serving path's positions are still the engine's."
+waits_for = "The context layer's positions on the serving path: the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet."
 expected = "compile-error E0594 (positions are lent to the base as a share)"
-now_evidence = "Against the context machine the defect does not compile (doctest b03); on the device the writable bit refuses a write into a shared block (29b652a94), inside a kernel."
+now_evidence = "Against the context layer the defect does not compile (doctest b03); on the device the writable bit refuses a write into a shared block (29b652a94), inside a kernel."
 tests = ["doc:kvguard::b03"]
 
 [[defect]]
@@ -384,9 +382,9 @@ act = "Base code lets a resumable request grow past its maximum length, taking p
 baseline = "silent"
 baseline_evidence = "The buffer pool allocates at any position of an owner (core/src/buffer_pool/mod.rs `allocate`, no row bound); the length bound was the engine's own."
 now = "pending"
-waits_for = "The context machine's length bound on the serving path (II.6 item 2)."
+waits_for = "The context layer's length bound on the serving path: the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet."
 expected = "ledger-refusal (Contexts bounds a request's positions by `max_len`)"
-now_evidence = "The engine refuses a token bound the context cannot hold (9a8d5b090), natively; the buffer pool still allocates at any position. The context machine refuses a step past the length: test b05."
+now_evidence = "The engine refuses a token bound the context cannot hold (9a8d5b090), natively; the buffer pool still allocates at any position. The context layer refuses a step past the length: test b05."
 tests = ["test:kvguard::b05_positions_past_a_request_s_length_are_refused"]
 
 [[defect]]
@@ -402,10 +400,10 @@ act = "Base code counts blocks of a host hit as computed although their load was
 baseline = "silent"
 baseline_evidence = "Which positions count as computed was the engine's native count; reads are unchecked and a new block keeps its previous holder's values (backends/engine/src/memory/pool/mod.rs:462-465)."
 now = "pending"
-waits_for = "Content that counts only once a completed write committed it (§4.6): a launch reads only committed shares (II.6 items 2-3). The context machine's `load_tier_block` publishes a block on the base's word (core/src/contexts/machine.rs:473)."
+waits_for = "Content that counts only once a completed write committed it (§4.6): the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet. And a host-tier load as an input of the serving machine, whose destination counts only with its completion (§4.5): the serving machine maps only blocks its group holds, so a host hit has no path in it yet. In the core outside the serving machine, the context layer's `Learned` takes a key the base states (core/src/contexts/types.rs:252); in the serving machine only the pool's answer to its own `Publish` makes one."
 expected = "ledger-refusal"
-now_evidence = "No change on the serving path."
-tests = []
+now_evidence = "No change on the serving path. Built in the core: a request maps only shared blocks a finished step wrote and the pool published (test b06)."
+tests = ["test:kvguard::b06_positions_count_as_computed_only_once_a_finished_step_wrote_them"]
 
 [[defect]]
 id = "B7"
@@ -524,10 +522,10 @@ act = "A request admitted on a prefix hit reads window positions of its slot tha
 baseline = "silent"
 baseline_evidence = "Reads are unchecked and a new block keeps its previous holder's values (backends/engine/src/memory/pool/mod.rs:462-465)."
 now = "pending"
-waits_for = "The context machine's mapping on the serving path (II.6 item 2): a request reads only positions its contexts map, the window included."
+waits_for = "The context layer's mapping on the serving path, a request reading only positions its contexts map, the window included: the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet."
 expected = "ledger: admission maps the deepest prefix every context holds and the rest is computed"
-now_evidence = "No change on the serving path."
-tests = []
+now_evidence = "No change on the serving path. Built in the core: test b06."
+tests = ["test:kvguard::b06_positions_count_as_computed_only_once_a_finished_step_wrote_them"]
 
 [[defect]]
 id = "B14"
@@ -542,9 +540,9 @@ act = "Base code names stored pages without the isolation key (adapter, cache sa
 baseline = "silent"
 baseline_evidence = "The engine's key chain starts from a root that includes the isolation key (backends/engine/src/scheduler/kv/tables.rs:440-442), but the buffer pool takes whatever key the base states (core/src/storage.rs:715-722): a key without it is accepted."
 now = "pending"
-waits_for = "Names computed by the ledger (§4.6; II.4, II.6 item 2)."
+waits_for = "Names computed by the ledger from the prefix, the isolation key, the weights and the kernels (§4.6; II.4, II.6 item 2). Not built anywhere: the context layer's chain starts from a fixed root (core/src/contexts/keys.rs:29, :137) and the serving machine's `Arrival` carries no isolation key (core/src/serving/mod.rs:108), so a key of the core covers the declaration version, the context and the tokens only; no branch examined (`engine-half`, `storage-ds`) adds it."
 expected = "ledger: the name is computed from the prefix, the isolation key, the weights and the kernels"
-now_evidence = "No change: the buffer pool still takes the base's key."
+now_evidence = "No change: the buffer pool still takes the base's key; the engine's own key chain starts from a root that includes the isolation key (backends/engine/src/scheduler/kv/tables.rs:448), natively."
 tests = []
 
 [[defect]]
@@ -560,10 +558,10 @@ act = "Base code publishes a recurrent-state checkpoint that the step never wrot
 baseline = "silent"
 baseline_evidence = "The buffer pool publishes a block the owner holds under the base's key (core/src/storage.rs:715-722)."
 now = "pending"
-waits_for = "The context machine on the serving path (II.6 item 2): snapshots are taken only at a committed boundary of a forwarded step."
-expected = "ledger-refusal"
-now_evidence = "The engine commits only positions a landed call wrote, at their block boundary (6ef606e3e), natively."
-tests = []
+waits_for = "The context layer on the serving path, snapshots taken only at a committed boundary of a forwarded step: the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet."
+expected = "compile-error E0451 (a snapshot is published only as the serving machine's `Publish`)"
+now_evidence = "The engine commits only positions a landed call wrote, at their block boundary (6ef606e3e), natively. Built in the core: doctest u07."
+tests = ["doc:audit::u07"]
 
 [[defect]]
 id = "B16"
@@ -683,10 +681,10 @@ act = "Base code publishes a checkpoint at a boundary its state was not written 
 baseline = "silent"
 baseline_evidence = "The buffer pool publishes a held block under the base's key (core/src/storage.rs:715-722)."
 now = "pending"
-waits_for = "The context machine on the serving path (II.6 item 2): a snapshot is taken at the boundary its forwarded step crossed."
-expected = "ledger-refusal"
-now_evidence = "No change on the serving path."
-tests = []
+waits_for = "The context layer on the serving path, a snapshot taken at the boundary its forwarded step crossed: the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet."
+expected = "compile-error E0451 (a snapshot is published only as the serving machine's `Publish`)"
+now_evidence = "No change on the serving path. Built in the core: doctest u07."
+tests = ["doc:audit::u07"]
 
 [[defect]]
 id = "B23"
@@ -719,10 +717,10 @@ act = "Base code treats a host hit as restoring every context of a request altho
 baseline = "silent"
 baseline_evidence = "Which contexts a hit restores is decided natively; reads are unchecked (backends/engine/src/memory/pool/mod.rs:462-465)."
 now = "pending"
-waits_for = "The context machine on the serving path (II.6 item 2) and loads whose destination counts only with their completion (§4.5)."
+waits_for = "The context layer on the serving path, the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet, and loads whose destination counts only with their completion (§4.5): the serving machine maps only blocks its group holds, and a host-tier load is not one of its inputs."
 expected = "ledger: admission maps the deepest prefix every context holds"
-now_evidence = "No change on the serving path."
-tests = []
+now_evidence = "No change on the serving path. Built in the core: test b06."
+tests = ["test:kvguard::b06_positions_count_as_computed_only_once_a_finished_step_wrote_them"]
 
 [[defect]]
 id = "B25"
@@ -788,7 +786,7 @@ act = "Base code launches a decode that reads pages a split prefill or a load-ba
 baseline = "silent"
 baseline_evidence = "A batch's reads are the engine's native decision; nothing ties them to the writes' completions (backends/engine/src/runner/step/)."
 now = "pending"
-waits_for = "A `Launch` that takes only committed shares, with page fragments returned by completions (§4.5-§4.6, II.6 items 1-3)."
+waits_for = "A `Launch` that takes only committed shares, with page fragments returned by completions (§4.5-§4.6, II.6 items 1-3): the serving machine's `Launch` exists only once every position it writes is placed, and a request's steps land in launch order (L1), but it carries no fragment of the pages it reads; and the engine's scheduler running as the backend of the serving machine (`Serving`, core/src/serving, on main since 20303b3a6; M4's WP7/WP8). On main the engine forms and launches its own batches (backends/engine/src/scheduler/core_driver.rs:371, backends/engine/src/executor/route.rs:184) and no branch drives `Serving` from the engine; the runner seam it needs (`Executor::submit` of the serving machine's `LaunchRow`s, `Executor::map` as the device tables' only writer) is on branch `engine-half` (86704a74f, also `worktree-agent-a9b907a2f4496c1c6`), where the engine crate does not build yet."
 expected = "compile-error E0382"
 now_evidence = "No change on the serving path."
 tests = []
