@@ -94,6 +94,13 @@ enum Completed {
         job: Box<dyn FnOnce() -> Result<()> + Send>,
         reply: Sender<Result<()>>,
     },
+    /// A preparation's room for generation `generation`'s graphs, made on the operations thread
+    /// ([`MainProcess::make_room`]).
+    MakeRoom {
+        generation: u64,
+        job: Box<dyn FnOnce() -> Result<()> + Send>,
+        reply: Sender<Result<()>>,
+    },
     Prepared {
         generation: u64,
         result: Box<Result<(Prepared, Vec<String>)>>,
@@ -791,7 +798,9 @@ pub(crate) struct MainProcess {
     /// rollback stops it.
     switching: Option<generation::Switching>,
     /// Whether the KV cache gave segments back for the graphs of the generation update in
-    /// flight, which it grows back into once the update ends.
+    /// flight, which it grows back into once the update ends; set on the control thread when the
+    /// update's room is queued ([`MainProcess::make_room`]), and read by every grow, which stops
+    /// while it is set ([`epoch::grow`]).
     update_yielded: Arc<std::sync::atomic::AtomicBool>,
     /// The started epoch; `None` while starting.
     engine: Option<Engine>,
@@ -1726,6 +1735,11 @@ impl MainProcess {
                 job,
                 reply,
             } => self.load_modules(generation, job, reply),
+            Completed::MakeRoom {
+                generation,
+                job,
+                reply,
+            } => self.make_room(generation, job, reply),
             Completed::Prepared { generation, result } => self.prepared(generation, *result),
             Completed::Switched {
                 generation,
@@ -2318,9 +2332,12 @@ impl MainProcess {
         // comparison bound is abandoned, naming the operators it could not compare.
         let bound = self.launch.engine_config.worker.compare_timeout;
         // The KV cache gives back the tail segments the room of a device lacks for the
-        // generation's graphs, until the update ends ([`Main::grow_after_update`]).
+        // generation's graphs, until the update ends ([`Main::grow_after_update`]). The room is
+        // made on the operations thread, which runs every change of the ranks' device memory
+        // one at a time ([`MainProcess::make_room`]): a grow back after the update before this
+        // one would otherwise grant and grow into the segments this release withdraws.
         let parts = self.segment_parts().ok();
-        let yielded = Arc::clone(&self.update_yielded);
+        let room_control = self.completed.0.clone();
         let room_workers = workers.clone();
         let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
         let stated = options.as_ref().map(|options| options.stated.clone());
@@ -2346,8 +2363,22 @@ impl MainProcess {
             }
 
             tracing::info!(?rooms, "the KV cache gives room to a generation's graphs");
-            yielded.store(true, std::sync::atomic::Ordering::Release);
-            operations::make_room(schedulers, head, binding, 0, &lacking, true)
+            let (schedulers, head, binding) =
+                (schedulers.clone(), Arc::clone(head), Arc::clone(binding));
+            let job = Box::new(move || {
+                operations::make_room(&schedulers, &head, &binding, 0, &lacking, true)
+            });
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            room_control
+                .send(Completed::MakeRoom {
+                    generation,
+                    job,
+                    reply,
+                })
+                .map_err(|_| anyhow::anyhow!("the control thread ended before making room"))?;
+            replied
+                .recv()
+                .map_err(|_| anyhow::anyhow!("the engine ended before making room"))?
         };
         let shaped = shaped.map(|(_, shaped)| shaped);
         self.work(Box::new(move || {
@@ -2499,6 +2530,35 @@ impl MainProcess {
         self.serial(Box::new(move || {
             let result = epoch::at_boundary(&schedulers, job);
             let _ = reply.send(result);
+            Completed::Noop
+        }));
+    }
+
+    /// Runs `job`, the release of the KV cache's tail segments that makes the room of generation
+    /// `generation`'s graphs ([`operations::make_room`]), on the operations thread, provided the
+    /// engine is still preparing `generation` and is not draining. From here until the update
+    /// ends the cache holds the room for it: a grow stops before its next round
+    /// ([`epoch::grow`]), and the update's end grows the cache back ([`Self::grow_after_update`]).
+    fn make_room(
+        &mut self,
+        generation: u64,
+        job: Box<dyn FnOnce() -> Result<()> + Send>,
+        reply: Sender<Result<()>>,
+    ) {
+        if let Some(reason) = self.lifecycle.boundary_refusal() {
+            let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
+            return;
+        }
+        if self.update != Update::Preparing(generation) {
+            let _ = reply.send(Err(anyhow::anyhow!(
+                "generation {generation} is no longer being prepared"
+            )));
+            return;
+        }
+        self.update_yielded
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.serial(Box::new(move || {
+            let _ = reply.send(job());
             Completed::Noop
         }));
     }
@@ -2790,7 +2850,8 @@ impl MainProcess {
         }
     }
 
-    /// Discards `generation`, prepared or being prepared, on the operations thread.
+    /// Discards `generation`, prepared or being prepared, on the operations thread, and grows the
+    /// KV cache back into the room its preparation took, if it took any.
     fn discard(&mut self, generation: u64) {
         self.prepared = None;
         let Some(engine) = self.engine.as_ref() else {
@@ -2812,6 +2873,7 @@ impl MainProcess {
             }
             Completed::Noop
         }));
+        self.grow_after_update();
     }
 
     /// `Switch`: the prepared generation's schedule serves from one batch boundary of every
@@ -3114,27 +3176,15 @@ impl MainProcess {
     }
 
     /// Grows the KV cache back into the segments it gave a generation update's graphs, once the
-    /// update committed or rolled back and one generation's graphs remain.
+    /// update committed, rolled back or was discarded and one generation's graphs remain; the
+    /// grow waits as any grow does while the engine cannot apply it ([`Self::grow`]).
     fn grow_after_update(&mut self) {
-        if !self
+        if self
             .update_yielded
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            return;
+            self.grow();
         }
-        let (schedulers, head, binding) = match self.segment_parts() {
-            Ok(parts) => parts,
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "the cache does not grow back");
-                return;
-            }
-        };
-        self.serial(Box::new(move || {
-            if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
-                tracing::warn!(error = %format!("{error:#}"), "growing the cache back failed");
-            }
-            Completed::Noop
-        }));
     }
 
     /// A switch back to `kept` ended.
@@ -3295,8 +3345,9 @@ impl MainProcess {
                 return;
             }
         };
+        let held = Arc::clone(&self.update_yielded);
         self.serial(Box::new(move || {
-            if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
+            if let Err(error) = epoch::grow(&schedulers, &head, &binding, &held) {
                 tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
             }
             Completed::Noop

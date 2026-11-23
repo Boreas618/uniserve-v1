@@ -813,14 +813,17 @@ impl MainProcess {
                     result: woken.map(|_| None),
                 }
             }),
-            Ok(wire::CacheChange::Grow) => Box::new(move || {
-                let grown = epoch::grow(&schedulers, &head, &binding);
-                Completed::Operated {
-                    front,
-                    id,
-                    result: grown.map(|_| None),
-                }
-            }),
+            Ok(wire::CacheChange::Grow) => {
+                let held = Arc::clone(&self.update_yielded);
+                Box::new(move || {
+                    let grown = epoch::grow(&schedulers, &head, &binding, &held);
+                    Completed::Operated {
+                        front,
+                        id,
+                        result: grown.map(|_| None),
+                    }
+                })
+            }
             Ok(wire::CacheChange::MakeRoom) => {
                 let room = resize.room_bytes;
                 let devices = match device_bytes(&resize.device_bytes) {
