@@ -808,14 +808,17 @@ impl TransferServer {
         let cancelled = Arc::new(AtomicBool::new(false));
         self.exposing.insert(task, Arc::clone(&cancelled));
         let network = Arc::clone(&self.network);
+        let calibration = Arc::clone(&self.calibration);
         self.helpers.spawn(move || {
-            let pieces = threads::pieces(&network, task, inbound, &cancelled).map(|mut sources| {
-                pieces.append(&mut sources.pieces);
-                Sources {
-                    pieces,
-                    leases: sources.leases,
-                }
-            });
+            let pieces = threads::pieces(&network, &calibration, task, inbound, &cancelled).map(
+                |mut sources| {
+                    pieces.append(&mut sources.pieces);
+                    Sources {
+                        pieces,
+                        leases: sources.leases,
+                    }
+                },
+            );
             Some(Done::Sources {
                 task,
                 priority,

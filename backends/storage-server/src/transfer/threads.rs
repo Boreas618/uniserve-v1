@@ -41,8 +41,10 @@
 //! - **Links from other hosts.** The calibration states the rate of copies from
 //!   another host into each end of this host, over the NVLink fabric and by READ;
 //!   the first copy thread of such a link reports the link at that rate, so the
-//!   listing names the links tasks copied over. A link the calibration does not
-//!   state fails the chunks queued for it.
+//!   listing names the links tasks copied over. A source another host exposed
+//!   with a fabric handle is copied over the fabric only into a GPU the
+//!   calibration states that rate for, and READ otherwise. A link the
+//!   calibration does not state fails the chunks queued for it.
 //! - **Threads and contexts.** A copy thread runs while its queue has
 //!   chunks queued or in flight, and ends when it has none; the next piece
 //!   queued for its link and runner starts another. A GPU copy thread holds its GPU
@@ -1257,16 +1259,18 @@ pub(super) struct Sources {
 }
 
 /// Exposes remote regions through `network`, checks each span against its exposed range,
-/// registers local allocations (or imports NVLink fabric handles), and builds the pieces for
-/// task `task`. Releases any exposures acquired if preparing any move fails.
+/// registers local allocations (or imports NVLink fabric handles where `calibration` states
+/// copies over the fabric into the destination's GPU), and builds the pieces for task `task`.
+/// Releases any exposures acquired if preparing any move fails.
 pub(super) fn pieces(
     network: &Network,
+    calibration: &Calibration,
     task: u64,
     moves: Vec<Inbound>,
     cancelled: &AtomicBool,
 ) -> Result<Sources, (TaskFailure, String)> {
     let (sources, leases) = network.expose_sources(&moves, cancelled)?;
-    match build_pieces(network, task, moves, &sources, cancelled) {
+    match build_pieces(network, calibration, task, moves, &sources, cancelled) {
         Ok(pieces) => Ok(Sources { pieces, leases }),
         Err(failed) => {
             let _ = network.unexpose(leases, false);
@@ -1277,6 +1281,7 @@ pub(super) fn pieces(
 
 fn build_pieces(
     network: &Network,
+    calibration: &Calibration,
     task: u64,
     moves: Vec<Inbound>,
     sources: &super::network::ExposedSources,
@@ -1354,7 +1359,7 @@ fn build_pieces(
         // A span over the Transfer Engine is the engine's to carry.
         let fabric = source.fabric.filter(|_| transport == Transport::Nixl);
         if let (Some(fabric), Some(hold)) = (fabric, hold) {
-            match over_fabric(source, fabric, mapped, hold, &mut imports) {
+            match over_fabric(source, fabric, mapped, hold, calibration, &mut imports) {
                 Ok((thread, import)) => {
                     let source_offset = fabric
                         .offset
@@ -1399,17 +1404,29 @@ fn build_pieces(
 /// The copy thread and the source end of a move from `source`, which its host
 /// exposed with the fabric handle `fabric`, into `destination`, copied over
 /// the NVLink fabric by the copy engines of the destination's GPU, which
-/// `hold` holds.
+/// `hold` holds. Refused, so that the caller READs instead, when `calibration`
+/// states no rate of copies over the fabric into the destination's GPU: a copy
+/// thread runs only on a link its host's calibration states.
 fn over_fabric(
     source: &Source,
     fabric: FabricExport,
     destination: &Mapping,
     hold: &Hold,
+    calibration: &Calibration,
     imports: &mut HashMap<([u8; 64], DeviceId), Arc<Fabric>>,
 ) -> Result<(ThreadKey, End), String> {
     let LinkEnd::Remote { gpu: Some(gpu), .. } = &source.end else {
         return Err("a fabric handle names device storage".into());
     };
+    if calibration
+        .remote(RemotePath::Fabric, &destination.link_end())
+        .is_none()
+    {
+        return Err(format!(
+            "the host's calibration states no rate of copies over the fabric into {}",
+            storage_name(&destination.link_end())
+        ));
+    }
     let device = destination.device()?;
     // The destination's GPU context, which the import lives in.
     hold.session()?;
