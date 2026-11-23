@@ -3590,11 +3590,14 @@ impl Phases {
                 Stage::Preparing => self.abandon(failure, now_ns),
                 Stage::Switching if back => {
                     // It cannot be told to go back: it is stopped, and its replica serves nothing.
+                    // It runs the generation rolled back until its process ends, so the rollback
+                    // counts it back only once its exit is taken (`handle_exit`), not here.
                     let mut stop = false;
                     if let Some(mut u) = self.active.take() {
-                        let ghost nlen = u.nodes@.len();
-                        if idx_set_insert(&mut u.acknowledged, index, Ghost(nlen)) {
-                            u.unserved.push((launch, reason));
+                        if !idx_set_contains(&u.acknowledged, index) {
+                            if !unserved_names(u.unserved.as_slice(), launch) {
+                                u.unserved.push((launch, reason));
+                            }
                             stop = true;
                         }
                         self.active = Some(u);

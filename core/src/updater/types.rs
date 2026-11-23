@@ -1448,6 +1448,22 @@ pub(super) fn u64_vec_extend(dst: &mut Vec<u64>, src: &[u64]) {
     }
 }
 
+/// Whether `unserved` names the engine of launch `launch`.
+pub(super) fn unserved_names(unserved: &[(u64, String)], launch: u64) -> bool {
+    let mut i: usize = 0;
+    while i < unserved.len()
+        invariant
+            0 <= i <= unserved@.len(),
+        decreases unserved@.len() - i,
+    {
+        if unserved[i].0 == launch {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
 pub(super) fn str_set_insert_sorted(v: &mut Vec<String>, item: String) {
     let mut i: usize = 0;
     while i < v.len()
