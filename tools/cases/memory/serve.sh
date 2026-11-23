@@ -30,7 +30,7 @@ fi
 PEER=${EVOSERVE_PEER:-${RANK4:-rank-4}}
 NAME=memory
 CALIBRATION=/var/tmp/cases-memory/transfer-calibration.json
-MOONCAKE_MASTER=${EVOSERVE_MOONCAKE_MASTER:-/workspace/uniserve-v1/artifacts/native/mooncake-0.3.13.post1/bin/mooncake_master}
+MOONCAKE_MASTER=${EVOSERVE_MOONCAKE_MASTER:-$(command -v mooncake_master)}
 
 [ "${1:-}" = serve ] && [ -n "${2:-}" ] || { echo "usage: serve.sh serve <package> [--ready-fd N]" >&2; exit 2; }
 package=$(realpath "$2")

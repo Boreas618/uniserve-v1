@@ -14,7 +14,7 @@ All shell and Python scripts under `tools/cases/` resolve paths and cluster host
 | `EVOSERVE_CASES_WORK` | `$EVOSERVE_ROOT/target/agents/cases` | Scratch/work root for exported trees, envs, caches, state, logs, and traces |
 | `EVOSERVE_TOOLS_BIN` | `/root/.cargo/bin:/workspace/tools/uv` | Extra `PATH` prefix for Cargo/uv toolchains |
 | `EVOSERVE_FFMPEG_LIB` | `$EVOSERVE_CASES_WORK/ffmpeg-lib` (or `/workspace/tools/ffmpeg-8.1.2/shared-lib` in `bespoke/serve.sh`) | Optional FFmpeg shared-library path |
-| `EVOSERVE_MOONCAKE_MASTER` | `/workspace/uniserve-v1/artifacts/native/mooncake-0.3.13.post1/bin/mooncake_master` | Path to the `mooncake_master` executable for case 5 (`memory`) |
+| `EVOSERVE_MOONCAKE_MASTER` | `mooncake_master` on `PATH` (installed in `/usr/local/bin` with the Mooncake libraries, `docs/mooncake.md`) | Path to the `mooncake_master` executable for case 5 (`memory`) |
 | `EVOSERVE_HOSTS` | *(unset; falls back to `RANK4,RANK0`)* | Comma-separated `"<primary>,<secondary>"` host pair overriding `RANK4` and `RANK0` |
 | `RANK4` | `rank-4` | Primary 4-GPU cluster node hostname (leader for `shape`/`layers`/`bespoke`, peer for `memory`) |
 | `RANK0` | `rank-0` | Secondary 2-GPU cluster node hostname (leader for `iteration`/`memory`, peer for `shape`/`layers`) |
