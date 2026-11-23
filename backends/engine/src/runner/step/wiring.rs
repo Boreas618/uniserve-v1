@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use crate::batch::Batch;
 use crate::batch::cache::LIVE;
 use crate::memory::context::state_layers;
-use nn::NO_SLOT;
 use platform::Stream;
 use storage::runtime::Run;
 

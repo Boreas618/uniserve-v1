@@ -206,6 +206,12 @@ fn retain_devices(served: &EngineConfig, target: &mut EngineConfig) {
     }
 }
 
+/// Returns whether a `MakeRoom` refusal came from a healthy serving engine whose releasable KV
+/// segments cannot fit two coexisting engines, rather than from a transport or process failure.
+fn is_room_shortage(reason: &str) -> bool {
+    reason.contains("too little room")
+}
+
 /// The engine the hold of an epoch's replica `index` serves while `clients` serve the deployment.
 fn routed_client(clients: &[Option<Arc<EngineClient>>], index: usize) -> Option<Arc<EngineClient>> {
     let spread = index.checked_rem(clients.len())?;
@@ -590,8 +596,9 @@ impl Leader {
             || (stated.contains("device_config.device")
                 && target.device_config.device != proto::config::DeviceKind::Cuda)
             || !target.device_config.devices.is_empty();
-        if !dead_epochs.is_empty() {
-            let dead: Vec<u64> = dead_epochs.into_iter().collect();
+        let dead_list: Vec<u64> = dead_epochs.iter().copied().collect();
+        if !dead_list.is_empty() {
+            let dead = dead_list.clone();
             let keeping = Arc::clone(&control);
             let keep_hosts = hosts.clone();
             let keep_result = tokio::task::spawn_blocking(move || {
@@ -637,7 +644,11 @@ impl Leader {
             return Ok(false);
         }
         let next = deployment(target)?;
+        for dead in &dead_list {
+            self.epochs.release(*dead);
+        }
         self.epochs.install(target_epoch, &next, &[]);
+        self.epochs.announce_serve(target_epoch);
         let mut processes = self.epochs.processes();
         for client in &recovered {
             if let Some(engine) = client.engine() {
@@ -695,6 +706,105 @@ impl Leader {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Replaces serving replica(s) sequentially while keeping shared weights resident in GPU VRAM
+    /// via `NodeOp::KeepWeights`. Used when an `Effect::Epoch` coexistence attempt cannot reclaim
+    /// enough KV cache room on the serving engine(s) (for example across a KV layout change or a
+    /// monolithic-KV predecessor).
+    pub(crate) async fn replace_epoch_keeping_weights(
+        &self,
+        target: &Config,
+        stated: &Stated,
+        revision: u64,
+    ) -> Result<(), UpdateError> {
+        let settled_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while self.updates.in_flight().is_some() {
+            if tokio::time::Instant::now() >= settled_deadline {
+                return Err(UpdateError::InProgress);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let _replacing = self
+            .replicas
+            .try_lock_replacing()
+            .map_err(|_| UpdateError::InProgress)?;
+        let replicas = self.replicas();
+        if replicas.is_empty() {
+            return Err(UpdateError::NoEngine);
+        }
+        let current = replicas[0].config();
+        let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
+        let engine_config = prepare_engine(target, stated).map_err(refused)?;
+        let probe_launches = epoch_launches(&engine_config, 0, revision).map_err(refused)?;
+        if probe_launches.len() != replicas.len() {
+            return Err(UpdateError::Refused(format!(
+                "cannot replace {} serving replica(s) into {} target replica(s) sequentially",
+                replicas.len(),
+                probe_launches.len()
+            )));
+        }
+
+        let drain_budget = Duration::from_secs_f64(target.update_config.drain_s.max(5.0));
+        let mut paused_by_us = Vec::with_capacity(replicas.len());
+        for replica in &replicas {
+            let Some(client) = replica.client() else {
+                paused_by_us.push(false);
+                continue;
+            };
+            let was_paused = replica.pause();
+            paused_by_us.push(!was_paused);
+            let _ = tokio::time::timeout(drain_budget, replica.drained()).await;
+            replica.close_hold(
+                "replacing serving epoch sequentially with retained weights".to_owned(),
+            );
+            let mut states = client.states();
+            let processes = client.processes();
+            if processes.is_empty() {
+                if let Some(launch) = client.engine() {
+                    self.updates
+                        .stop_launch(crate::engine::control::ENGINE_GROUP, launch);
+                }
+            } else {
+                for process in processes {
+                    self.updates
+                        .stop_launch(crate::engine::control::ENGINE_GROUP, process.engine);
+                }
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_secs(30),
+                states.wait_for(|state| {
+                    matches!(
+                        state,
+                        crate::engine::client::EngineState::Stopped
+                            | crate::engine::client::EngineState::Failed(_)
+                    )
+                }),
+            )
+            .await;
+            drop(client);
+        }
+
+        // Allow the Storage Server to finish cleaning up closed engine client streams before
+        // `NodeOp::KeepWeights` releases dead private KV caches.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let recovered = self
+            .recover_closed_replicas(&replicas, &current, target, stated, revision)
+            .await;
+        for (replica, should_resume) in replicas.iter().zip(paused_by_us) {
+            if should_resume {
+                replica.resume();
+            }
+        }
+        if recovered? {
+            Ok(())
+        } else {
+            Err(UpdateError::Failed(anyhow::anyhow!(
+                "sequential epoch replacement did not recover all replicas"
+            )))
+        }
     }
 
     /// Starts an update in its generation form.
@@ -1059,13 +1169,18 @@ impl Leader {
                             launch = wanted.launch,
                             "the serving engines made the room the target asked for"
                         ),
-                        Err(reason) => warn!(
-                            update = wanted.update,
-                            host = %wanted.host,
-                            launch = wanted.launch,
-                            %reason,
-                            "the serving engines could not make the room the target asked for"
-                        ),
+                        Err(reason) => {
+                            if is_room_shortage(reason) {
+                                *service::lock(&leader.room_shortage) = Some(wanted.update);
+                            }
+                            warn!(
+                                update = wanted.update,
+                                host = %wanted.host,
+                                launch = wanted.launch,
+                                %reason,
+                                "the serving engines could not make the room the target asked for"
+                            );
+                        }
                     }
                     leader.updates.room_made(&wanted, made);
                 });
@@ -2119,5 +2234,33 @@ mod tests {
             !matches!(applied, Ok(Convergence::Unchanged | Convergence::InPlace)),
             "engines of another build are an epoch: {applied:?}"
         );
+    }
+
+    #[test]
+    fn room_shortage_distinguishes_kv_capacity_refusal_from_transport_errors() {
+        assert!(is_room_shortage(
+            "a release of every KV cache segment past the first across all regions leaves a device too little room for 0 bytes"
+        ));
+        assert!(!is_room_shortage(
+            "no serving engine holds a KV cache to give room from"
+        ));
+        assert!(!is_room_shortage("broken pipe"));
+    }
+
+    #[test]
+    fn epoch_release_moves_previous_serving_epoch_out_of_serving_state() {
+        let epochs = crate::epoch::Epochs::default();
+        let deployment = crate::leader::prepare::deployment(&Config::default()).unwrap();
+        epochs.install(1, &deployment, &[]);
+        epochs.install(2, &deployment, &[]);
+        epochs.release(1);
+
+        assert_eq!(
+            epochs.get(1).unwrap().status,
+            proto::admin::EpochState::Released
+        );
+        let (serving, record) = epochs.serving().unwrap();
+        assert_eq!(serving.number(), 2);
+        assert_eq!(record.status, proto::admin::EpochState::Serving);
     }
 }

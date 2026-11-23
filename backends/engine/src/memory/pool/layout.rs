@@ -466,11 +466,11 @@ impl CacheLayout {
     }
 
     /// The device bytes one unit of the pool holds over every column in the planes a device
-    /// cache splits into segments: both value planes, which a segment's release gives back and
-    /// its creation takes (`crate::memory::pool::segments`). The flags, scales and index keys
-    /// of a unit are no part of it.
+    /// cache splits into segments: both value planes and, when the layout keeps them, the
+    /// index-key plane, which a segment's release gives back and its creation takes
+    /// (`crate::memory::pool::segments`). The flags and scales of a unit are no part of it.
     pub fn split_bytes(&self) -> u64 {
-        2 * u64::from(self.columns) * self.plane_bytes
+        u64::from(self.columns) * (2 * self.plane_bytes + self.index_bytes())
     }
 
     /// The units of one block of the state group: the fewest over whose cells every field of
@@ -1149,6 +1149,14 @@ mod tests {
             assert_eq!(keyed.index_bytes(), index_plane);
             assert_eq!(keyed.groups[0].index_keys, Some(KEYS));
             assert_eq!(keyed.unit_bytes, without.unit_bytes + 10 * index_plane);
+            assert_eq!(
+                keyed.split_bytes(),
+                10 * (2 * keyed.plane_bytes + index_plane)
+            );
+            assert_eq!(
+                keyed.unit_bytes - keyed.split_bytes(),
+                without.unit_bytes - without.split_bytes()
+            );
             assert_eq!(
                 (keyed.columns, keyed.plane_bytes, keyed.quantized),
                 (without.columns, without.plane_bytes, without.quantized)

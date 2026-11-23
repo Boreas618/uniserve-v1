@@ -425,7 +425,8 @@ fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
             .unwrap(),
     );
     let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
-    let units = segments::segmented_units(512, layout.plane_bytes, granularity);
+    let units =
+        segments::segmented_units(512, layout.plane_bytes, layout.index_bytes(), granularity);
     let config = |segments| KvCacheConfig {
         layout: Arc::clone(&layout),
         units,
@@ -437,7 +438,13 @@ fn two_epochs_of_one_region_address_the_same_flags_and_scales() {
 
     // The serving epoch's rank creates the region's memory; the target's maps it from the
     // segment table the buffer pool keeps of it.
-    let made = segments::own(EPOCH, units, layout.plane_bytes, granularity);
+    let made = segments::own(
+        EPOCH,
+        units,
+        layout.plane_bytes,
+        layout.index_bytes(),
+        granularity,
+    );
     assert!(made.is_some(), "the planes split");
     let first = KvCacheMemory::open(config(made), (device, &[]), &*serving, &stream).unwrap();
     let mut unit = 0;

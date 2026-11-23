@@ -56,6 +56,9 @@ pub struct Leader {
     updates: Arc<Updater>,
     epochs: Arc<Epochs>,
     recorder: Recorder,
+    /// Update number whose coexistence `MakeRoom` ask failed because a serving engine's KV cache
+    /// could not yield enough room for two engines to coexist.
+    room_shortage: std::sync::Mutex<Option<u64>>,
     _stats_logger: Option<StatsLogger>,
 }
 
@@ -177,6 +180,18 @@ impl Leader {
     #[cfg(test)]
     pub(crate) fn update_in_flight(&self) -> bool {
         self.updates.in_flight().is_some()
+    }
+
+    /// Returns whether update `id` failed coexistence `MakeRoom` due to insufficient releasable
+    /// KV room on a serving engine, clearing the marker once observed.
+    pub(crate) fn take_room_shortage(&self, id: u64) -> bool {
+        let mut held = service::lock(&self.room_shortage);
+        if *held == Some(id) {
+            *held = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Requests rollback of the in-flight update with `failure`.
@@ -605,6 +620,7 @@ impl Leader {
             updates,
             epochs,
             recorder,
+            room_shortage: std::sync::Mutex::new(None),
             _stats_logger: stats_logger,
         })
     }

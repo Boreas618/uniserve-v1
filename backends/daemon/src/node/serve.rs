@@ -1636,6 +1636,24 @@ impl Node {
                 match leader.update_phase(id) {
                     Some(Phase::Committed) => break Ok(()),
                     Some(Phase::RolledBack | Phase::Abandoned) | None => {
+                        if leader.take_room_shortage(id) {
+                            warn!(
+                                revision = number,
+                                update = id,
+                                "coexistence epoch update could not reclaim enough KV room; \
+                                 draining serving replica(s) and replacing epoch with retained \
+                                 weights"
+                            );
+                            break Box::pin(leader.replace_epoch_keeping_weights(
+                                &package.config,
+                                &package.stated,
+                                number,
+                            ))
+                            .await
+                            .map_err(|error| {
+                                ChangeError::new(format!("{:#}", anyhow::Error::from(error)))
+                            });
+                        }
                         let reason = leader
                             .update_status()
                             .and_then(|update| update.failure)

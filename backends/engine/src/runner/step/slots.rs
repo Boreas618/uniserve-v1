@@ -515,6 +515,38 @@ impl Slots {
         ])
     }
 
+    /// The bucket row capacity this slot state's ban masks hold.
+    pub(crate) fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// Resets every slot table on the device to zero on the slot state's stream, matching a fresh
+    /// [`Slots::new`] allocation.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invariant`] if called on a read-only [`Slots::shared`] view that owns no device
+    /// write path, or the driver's refusal of `memset_d8`.
+    pub(crate) fn reset(&mut self) -> Result<()> {
+        let Some(device) = &self.device else {
+            return Err(Error::Invariant(
+                "cannot reset slot state on a shared read-only Slots view without a device stream"
+                    .into(),
+            ));
+        };
+        // SAFETY: the range is the whole allocation owned by `device.storage`, ordered on
+        // `device.stream` ahead of any subsequent `start` writes or forward kernels.
+        unsafe {
+            platform::memset_d8(
+                device.storage.address(),
+                0,
+                device.storage.bytes(),
+                &device.stream,
+            )
+        }?;
+        Ok(())
+    }
+
     /// Begins a step's writes into a staging turn no copy in flight reads.
     ///
     /// The previous step's turn gets its event, recorded behind everything that step enqueued

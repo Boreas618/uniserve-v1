@@ -554,9 +554,20 @@ mod tests {
         let layout =
             Arc::new(CacheLayout::dense(64, 4, 1, 72, PrefixCacheDtype::BFloat16).validated()?);
         let granularity = platform::DeviceAllocation::granularity(device)? as u64;
-        let units = segments::segmented_units_above(16_384, layout.plane_bytes, granularity);
-        let parts = segments::own(1, units, layout.plane_bytes, granularity)
-            .expect("a cache of whole segments");
+        let units = segments::segmented_units_above(
+            16_384,
+            layout.plane_bytes,
+            layout.index_bytes(),
+            granularity,
+        );
+        let parts = segments::own(
+            1,
+            units,
+            layout.plane_bytes,
+            layout.index_bytes(),
+            granularity,
+        )
+        .expect("a cache of whole segments");
         let planes = Planes::open(
             Arc::clone(&layout),
             units,

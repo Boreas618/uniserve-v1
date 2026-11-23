@@ -323,3 +323,63 @@ fn one_set_of_weights_has_one_identity_whatever_loads_it() {
     assert_eq!(first, identity_of(["a", "b"]));
     assert_ne!(first, identity_of(["a", "c"]));
 }
+
+/// Tail segments of a shared region that the serving predecessor withdrew during `ask_warm_room`
+/// are retained solely by the new epoch in `quota` and are truncated cleanly while segment 0,
+/// still-shared segments, and the new epoch's own segments remain intact.
+#[test]
+fn shared_tail_kept_in_quota_drops_only_withdrawn_shared_tail_segments() {
+    use storage::{Item, Quota, Reservation, Segment};
+
+    let seg = |epoch, ordinal| Segment { epoch, ordinal };
+    let res = |segment, epochs: Vec<u64>| Reservation {
+        item: Item::CacheSegment,
+        segment: Some(segment),
+        scope: None,
+        epochs,
+        bytes: 1024,
+    };
+    let quota_with = |reservations| Quota {
+        gpu: [0; 16],
+        deployment: Some("dep".into()),
+        total: 10_000,
+        limit: Some(9_000),
+        reservations,
+        host_link_bytes_per_second: None,
+        transfer_context: 0,
+    };
+
+    // Grandparent epoch 0 + predecessor epoch 1 segments; epoch 1 withdrew segments 2 and 3.
+    let table = [
+        (seg(0, 0), 0, 64),
+        (seg(1, 1), 64, 64),
+        (seg(1, 2), 128, 64),
+        (seg(0, 3), 192, 64),
+    ];
+    let quota = quota_with(vec![
+        res(seg(0, 0), vec![1, 2]),
+        res(seg(1, 1), vec![1, 2]),
+        res(seg(1, 2), vec![2]),
+        res(seg(0, 3), vec![2]),
+    ]);
+    assert_eq!(segments::shared_tail_kept_in_quota(&table, &quota, 2), 2);
+
+    // Segment 0 is always preserved even if no other epoch retains it.
+    let only_epoch_2 = quota_with(vec![res(seg(0, 0), vec![2]), res(seg(1, 1), vec![2])]);
+    assert_eq!(
+        segments::shared_tail_kept_in_quota(&table[..2], &only_epoch_2, 2),
+        1
+    );
+
+    // A tail segment created by epoch 2 itself is never truncated as a withdrawn shared segment.
+    let with_own = [(seg(1, 0), 0, 64), (seg(1, 1), 64, 64), (seg(2, 2), 128, 64)];
+    let quota_own = quota_with(vec![
+        res(seg(1, 0), vec![1, 2]),
+        res(seg(1, 1), vec![2]),
+        res(seg(2, 2), vec![2]),
+    ]);
+    assert_eq!(
+        segments::shared_tail_kept_in_quota(&with_own, &quota_own, 2),
+        3
+    );
+}

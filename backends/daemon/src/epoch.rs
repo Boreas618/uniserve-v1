@@ -165,6 +165,14 @@ impl Epochs {
         });
     }
 
+    /// Records that epoch `epoch` is no longer serving any replica.
+    pub fn release(&self, epoch: u64) {
+        if let Some(record) = service::lock(&self.records).get_mut(&epoch) {
+            record.previous = None;
+            record.status = EpochState::Released;
+        }
+    }
+
     /// Records epoch `epoch` as serving the `deployment` this node started:
     /// its build configuration and the generation its engines numbered for it. The epoch is recorded
     /// under the number its launch gave it, as an update's target and an

@@ -25,10 +25,11 @@
 //! storage in the same way, `[units, block_size / ratio, width]`, so a page's keys, values and
 //! index keys are addressed by one page id.
 //!
-//! On a device whose cache splits ([`super::segments`]), each value storage is segmented alike:
-//! the last segments are given back ([`Planes::detach_release`]) and created again at their
-//! addresses ([`Planes::prepare_restore`]). The flags, the scales and the index keys are not
-//! segmented: they are one storage each that stays mapped, a fraction of a plane's bytes.
+//! On a device whose cache splits ([`super::segments`]), each value storage — and the index-key
+//! storage when the layout carries index keys — is segmented alike: the last segments are given
+//! back ([`Planes::detach_release`]) and created again at their addresses
+//! ([`Planes::prepare_restore`]). Only the flags and FP8 scales stay unsplit: one small storage
+//! each that stays mapped.
 //!
 //! A block of the state group is units of this pool too: each field of each recurrent layer lies
 //! over consecutive cells of one column of one value storage (`CacheLayout::state`), and is lent
@@ -72,20 +73,28 @@ pub(crate) fn unit_runs(units: &[u32]) -> Vec<(u32, u32)> {
     runs
 }
 
-/// The segments of a split storage set (a device cache's value planes) and which of them are
-/// mapped.
+/// One plane of a split storage set: its Storage Server name and column-major segment parts.
+#[derive(Clone)]
+pub(super) struct SplitPlane {
+    /// The storage name (keys, values, or index keys).
+    name: String,
+    /// Column-major parts: the part of segment `k` that column `c` holds is
+    /// `c · segments.len() + k`, with `length == segment.units * unit_bytes`.
+    parts: Vec<SegmentPart>,
+}
+
+/// The segments of a split storage set (a device cache's value planes and, when present, its
+/// index-key plane) and which of them are mapped.
 pub(super) struct Segments {
     /// The segments in unit order.
     segments: Vec<crate::memory::pool::info::CacheSegment>,
     /// The first segment given back; the segment count while none is.
     released_from: u32,
-    /// The columns `parts` is laid out by: the cache's columns.
+    /// The columns each plane's `parts` is laid out by: the cache's columns.
     columns: u32,
-    /// Each split storage's parts, column-major: the part of segment `k` that column `c` holds
-    /// is `c · segments.len() + k`.
-    parts: Vec<SegmentPart>,
-    /// The names of the split storages, in the order their storages are kept.
-    names: Vec<String>,
+    /// The split planes in the order their storages are kept: keys, values, and optionally index
+    /// keys.
+    planes: Vec<SplitPlane>,
 }
 
 impl Segments {
@@ -126,11 +135,17 @@ impl Segments {
         runs
     }
 
-    /// The bytes the parts of the segments given back take in one split storage.
+    /// The total bytes the parts of the segments given back take across every split plane.
     pub(super) fn released_bytes(&self) -> u64 {
-        self.parts_of(self.released_from..self.count())
-            .into_iter()
-            .map(|part| self.parts[part].length as u64)
+        let indices = self.parts_of(self.released_from..self.count());
+        self.planes
+            .iter()
+            .map(|plane| {
+                indices
+                    .iter()
+                    .map(|&part| plane.parts[part].length as u64)
+                    .sum::<u64>()
+            })
             .sum()
     }
 
@@ -182,18 +197,10 @@ struct DevicePlanes {
 }
 
 impl DevicePlanes {
-    /// The storages that split into segments, each with its name: both value planes. Empty when
-    /// the planes do not split.
-    fn split(&self) -> Vec<(&str, &Arc<Storage>)> {
-        let Some(segments) = &self.segments else {
-            return Vec::new();
-        };
-        segments
-            .names
-            .iter()
-            .map(String::as_str)
-            .zip(self.values.iter())
-            .collect()
+    /// Iterates every segmented storage in `Segments::planes` order: keys, values, and (when
+    /// present on a split cache) index keys.
+    fn split_storages(&self) -> impl Iterator<Item = &Arc<Storage>> {
+        self.values.iter().chain(self.index_keys.as_ref())
     }
 }
 
@@ -269,8 +276,8 @@ impl Planes {
         };
 
         // The exclusive storages, in the order they are taken apart below: the value planes of
-        // a cache that does not split, the flags, the scales and the index keys. A split cache
-        // takes its value planes in segments.
+        // a cache that does not split, the flags, the scales, and (for an unsplit cache) the index
+        // keys. A split cache takes both its value planes and its index keys in segments.
         let mut configs = Vec::new();
         if parts.is_none() {
             configs.extend(VALUES.map(|name| config(name, plane_bytes)));
@@ -279,7 +286,7 @@ impl Planes {
         if layout.quantized {
             configs.extend(SCALES.map(|name| config(name, cells * 4)));
         }
-        if index_bytes > 0 {
+        if parts.is_none() && index_bytes > 0 {
             configs.push(config(INDEX_KEYS, index_bytes));
         }
 
@@ -299,11 +306,12 @@ impl Planes {
             }
         };
 
-        // Whether the values are new as a whole, and the segments created beside ones that
+        // Whether the split planes are new as a whole, and the segments created beside ones that
         // exist, whose units are reset alone.
         let values_created;
         let mut created_segments: Vec<u32> = Vec::new();
         let mut segmented = None;
+        let mut split_index_keys: Option<(Arc<Storage>, bool)> = None;
 
         let values = match parts {
             None => {
@@ -312,10 +320,17 @@ impl Planes {
                 values
             }
             Some(parts) => {
-                let names: Vec<String> = VALUES.iter().map(|name| (*name).to_owned()).collect();
+                let mut specs: Vec<(&str, u64)> = VALUES
+                    .into_iter()
+                    .map(|name| (name, layout.plane_bytes))
+                    .collect();
+                if index_bytes > 0 {
+                    specs.push((INDEX_KEYS, layout.index_bytes()));
+                }
+
                 let (storages, segments, created) = take_split(
-                    &names,
-                    (parts, layout.columns, layout.plane_bytes),
+                    &specs,
+                    (parts, layout.columns),
                     (device, &peers),
                     owner,
                     &mut runs,
@@ -326,8 +341,16 @@ impl Planes {
                         "a cache holds a key plane and a value plane".into(),
                     ));
                 };
-                values_created = created.len() == parts.len();
-                if !values_created {
+                let all_created =
+                    created.len() == parts.len() && segments.released_from == parts.len() as u32;
+                if index_bytes > 0 {
+                    let index = storages.next().ok_or_else(|| {
+                        Error::Invariant("the segmented index-key storage is missing".into())
+                    })?;
+                    split_index_keys = Some((index, all_created));
+                }
+                values_created = all_created;
+                if !all_created {
                     created_segments = created;
                 }
                 segmented = Some(segments);
@@ -341,13 +364,15 @@ impl Planes {
         } else {
             (None, false)
         };
-        let (index_keys, index_keys_created) = if index_bytes > 0 {
-            let (storage, created) = taken
-                .next()
-                .ok_or_else(|| Error::Invariant("the index-key storage is missing".into()))?;
-            (Some(storage), created)
-        } else {
-            (None, false)
+        let (index_keys, index_keys_created) = match split_index_keys {
+            Some((storage, created)) => (Some(storage), created),
+            None if index_bytes > 0 => {
+                let (storage, created) = taken
+                    .next()
+                    .ok_or_else(|| Error::Invariant("the index-key storage is missing".into()))?;
+                (Some(storage), created)
+            }
+            None => (None, false),
         };
 
         let segment_count = segmented.as_ref().map_or(0, |s| s.count() as usize);
@@ -458,14 +483,14 @@ impl Planes {
     }
 
     /// The device bytes one unit of the split planes holds over every column
-    /// ([`CacheLayout::split_bytes`]): what a segment gives back per unit, which the flags,
-    /// scales and index keys are no part of.
+    /// ([`CacheLayout::split_bytes`]): what a segment gives back per unit across the value planes
+    /// and (when present) the index-key plane, which the flags and scales are no part of.
     pub(crate) fn unit_bytes(&self) -> u64 {
         self.layout.split_bytes()
     }
 
-    /// The bytes the planes map on the device: the value planes' mapped segments, the flags,
-    /// the scales and the index keys. A sleeping rank's segments are not in it.
+    /// The bytes the planes map on the device: the split planes' mapped segments (values and, when
+    /// present, index keys), the flags, and the scales. A sleeping rank's segments are not in it.
     pub(crate) fn mapped_bytes(&self) -> u64 {
         let Some(device) = &self.device else {
             return 0;
@@ -474,16 +499,17 @@ impl Planes {
             storages.iter().map(|storage| storage.bytes() as u64).sum()
         };
 
-        // A segment is given back from every split storage, and the storages keep their length
-        // while their segments are unmapped.
-        let released = device.segments.as_ref().map_or(0, |segments| {
-            segments.released_bytes() * device.split().len() as u64
-        });
+        // A segment is given back from every split storage (the value planes and, when present,
+        // the index-key plane), while each storage keeps its reserved virtual length.
+        let released = device
+            .segments
+            .as_ref()
+            .map_or(0, Segments::released_bytes);
+        let split_bytes = bytes(&device.values) + bytes(device.index_keys.as_slice());
 
-        bytes(&device.values).saturating_sub(released)
+        split_bytes.saturating_sub(released)
             + bytes(&device.initialized)
             + device.scales.as_ref().map_or(0, |scales| bytes(scales))
-            + bytes(device.index_keys.as_slice())
     }
 
     fn cell(&self, column: u32, unit: u32) -> u64 {
@@ -825,7 +851,7 @@ impl Planes {
                     );
                     for col in 0..segments.columns as usize {
                         let part_index = col * seg_count + seg;
-                        for storage in &device.values {
+                        for storage in device.split_storages() {
                             storage.protect_segment(part_index, Protection::ReadWrite)?;
                         }
                     }
@@ -867,7 +893,7 @@ impl Planes {
                 tracing::debug!(seg, want_readonly = true, "V1 segment protection transition");
                 for col in 0..segments.columns as usize {
                     let part_index = col * seg_count + seg;
-                    for storage in &device.values {
+                    for storage in device.split_storages() {
                         storage.protect_segment(part_index, Protection::ReadOnly)?;
                     }
                 }
@@ -879,16 +905,16 @@ impl Planes {
     }
 
     /// Resets units `[first, first + count)` of every column with fills issued on `stream`:
-    /// flags zero, scales one, and the values zero when `values`. The index
-    /// keys stay as they are: they have no flag, and a unit's next owner reads no key before it
-    /// stored it.
+    /// flags zero, scales one, and the value and index-key planes zero when `values`. When
+    /// `values` is false (ordinary unit allocation), the values and index keys stay as they are:
+    /// a unit's next owner writes them before readers consult them.
     ///
-    /// The values are filled with one fill per mapped extent: a column's units are consecutive
-    /// and mapped, while the columns of a split cache lie apart by the segments given back from
-    /// each column's tail, which a fill's range may not span although no row touches them. The
-    /// values are reset only where units are created, so their fills are rare; the flags and
-    /// scales, reset with every allocation, are storages that never split and take one strided
-    /// fill each.
+    /// The split planes are filled with one fill per mapped extent: a column's units are
+    /// consecutive and mapped, while the columns of a split cache lie apart by the segments given
+    /// back from each column's tail, which a fill's range may not span although no row touches
+    /// them. The split planes are reset only where units are created or restored, so their fills
+    /// are rare; the flags and scales, reset with every allocation, are storages that never split
+    /// and take one strided fill each.
     pub(crate) fn reset_units(
         &self,
         first: u32,
@@ -905,6 +931,10 @@ impl Planes {
             &device.values,
             &device.initialized,
             device.scales.as_ref(),
+            device
+                .index_keys
+                .as_ref()
+                .map(|storage| (storage, self.layout.index_bytes())),
             (self.layout.columns, self.units, self.layout.plane_bytes),
             (first, count),
             values,
@@ -1081,13 +1111,14 @@ impl Planes {
         let indices = segments.parts_of(first..from);
         let units = segments.first_unit(from) - segments.first_unit(first);
         segments.released_from = first;
+        let planes = segments.planes.clone();
+        let storages: Vec<Arc<Storage>> = device.split_storages().cloned().collect();
 
         Ok(Some(SplitRelease {
             device: device.device,
             peers: device.peers.clone(),
-            names: segments.names.clone(),
-            parts: segments.parts.clone(),
-            storages: device.values.clone(),
+            planes,
+            storages,
             indices,
             first,
             from,
@@ -1109,7 +1140,7 @@ impl Planes {
         'segments: for segment in 0..count {
             for column in 0..segments.columns {
                 let index = (column * count + segment) as usize;
-                for storage in &device.values {
+                for storage in device.values.iter().chain(device.index_keys.as_ref()) {
                     if !storage.segment_mapped(index)? {
                         break 'segments;
                     }
@@ -1150,14 +1181,15 @@ impl Planes {
         Ok(Some(SplitRestore {
             device: device.device,
             peers: device.peers.clone(),
-            names: segments.names.clone(),
-            parts: segments.parts.clone(),
+            planes: segments.planes.clone(),
             values: device.values.clone(),
             initialized: device.initialized.clone(),
             scales: device.scales.clone(),
+            index_keys: device.index_keys.clone(),
             columns: self.layout.columns,
             pool_units: self.units,
             plane_bytes: self.layout.plane_bytes,
+            index_bytes: self.layout.index_bytes(),
             indices,
             from,
             count,
@@ -1275,9 +1307,8 @@ fn segment_needs_writable(
 pub(crate) struct SplitRelease {
     device: DeviceId,
     peers: Vec<DeviceId>,
-    names: Vec<String>,
-    parts: Vec<SegmentPart>,
-    storages: [Arc<Storage>; 2],
+    planes: Vec<SplitPlane>,
+    storages: Vec<Arc<Storage>>,
     indices: Vec<usize>,
     first: u32,
     from: u32,
@@ -1290,12 +1321,12 @@ impl SplitRelease {
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
         let began = std::time::Instant::now();
         let configs: Vec<SegmentedConfig<'_>> = self
-            .names
+            .planes
             .iter()
-            .map(|name| SegmentedConfig {
-                name,
+            .map(|plane| SegmentedConfig {
+                name: &plane.name,
                 device: self.device,
-                parts: &self.parts,
+                parts: &plane.parts,
                 access: &self.peers,
             })
             .collect();
@@ -1306,8 +1337,13 @@ impl SplitRelease {
             .collect();
         owner.release_many(&pairs, &self.indices)?;
 
+        let names: Vec<&str> = self
+            .planes
+            .iter()
+            .map(|plane| plane.name.as_str())
+            .collect();
         tracing::info!(
-            names = ?self.names,
+            names = ?names,
             first = self.first,
             segments = self.from - self.first,
             units = self.units,
@@ -1323,14 +1359,15 @@ impl SplitRelease {
 pub(crate) struct SplitRestore {
     device: DeviceId,
     peers: Vec<DeviceId>,
-    names: Vec<String>,
-    parts: Vec<SegmentPart>,
+    planes: Vec<SplitPlane>,
     values: [Arc<Storage>; 2],
     initialized: [Arc<Storage>; 2],
     scales: Option<[Arc<Storage>; 2]>,
+    index_keys: Option<Arc<Storage>>,
     columns: u32,
     pool_units: u32,
     plane_bytes: u64,
+    index_bytes: u64,
     indices: Vec<usize>,
     from: u32,
     count: u32,
@@ -1350,20 +1387,23 @@ impl SplitRestore {
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage, stream: &Stream) -> Result<()> {
         let began = std::time::Instant::now();
         let configs: Vec<SegmentedConfig<'_>> = self
-            .names
+            .planes
             .iter()
-            .map(|name| SegmentedConfig {
-                name,
+            .map(|plane| SegmentedConfig {
+                name: &plane.name,
                 device: self.device,
-                parts: &self.parts,
+                parts: &plane.parts,
                 access: &self.peers,
             })
             .collect();
-        let pairs: Vec<(&SegmentedConfig<'_>, &Storage)> = configs
+        let storages: Vec<&Storage> = self
+            .values
             .iter()
-            .zip(&self.values)
-            .map(|(config, storage)| (config, storage.as_ref()))
+            .chain(self.index_keys.as_ref())
+            .map(Arc::as_ref)
             .collect();
+        let pairs: Vec<(&SegmentedConfig<'_>, &Storage)> =
+            configs.iter().zip(storages).collect();
 
         owner.restore_many(&pairs, &self.indices)?;
 
@@ -1371,6 +1411,9 @@ impl SplitRestore {
             &self.values,
             &self.initialized,
             self.scales.as_ref(),
+            self.index_keys
+                .as_ref()
+                .map(|storage| (storage, self.index_bytes)),
             (self.columns, self.pool_units, self.plane_bytes),
             (self.first_unit, self.units),
             true,
@@ -1389,8 +1432,13 @@ impl SplitRestore {
             return Err(error);
         }
 
+        let names: Vec<&str> = self
+            .planes
+            .iter()
+            .map(|plane| plane.name.as_str())
+            .collect();
         tracing::info!(
-            names = ?self.names,
+            names = ?names,
             first = self.from,
             segments = self.count - self.from,
             elapsed_ms = began.elapsed().as_millis() as u64,
@@ -1401,10 +1449,12 @@ impl SplitRestore {
 }
 
 /// Resets units `[first, first + count)` across all `columns` of the given device plane storages.
+#[allow(clippy::too_many_arguments)]
 fn reset_device_units(
     values: &[Arc<Storage>; 2],
     initialized: &[Arc<Storage>; 2],
     scales: Option<&[Arc<Storage>; 2]>,
+    index_keys: Option<(&Arc<Storage>, u64)>,
     (columns, pool_units, plane_bytes): (u32, u32, u64),
     (first, count): (u32, u32),
     clear_values: bool,
@@ -1425,6 +1475,19 @@ fn reset_device_units(
 
             for column in 0..columns {
                 // SAFETY: the range lies inside a storage owned by the planes: units
+                // `[first, first + count)` of one column, mapped and ordered before readers.
+                unsafe { fill(stream, base + (column * pitch) as u64, 0, 1, rows) }?;
+            }
+        }
+        if let Some((storage, index_bytes)) = index_keys
+            && index_bytes > 0
+        {
+            let index = index_bytes as usize;
+            let base = storage.address() + (first * index) as u64;
+            let (rows, pitch) = (count * index, units * index);
+
+            for column in 0..columns {
+                // SAFETY: the range lies inside the index-key storage owned by the planes: units
                 // `[first, first + count)` of one column, mapped and ordered before readers.
                 unsafe { fill(stream, base + (column * pitch) as u64, 0, 1, rows) }?;
             }
@@ -1515,53 +1578,62 @@ fn cell_runs(
 /// state, and the segments created for this rank.
 type Split = (Vec<Arc<Storage>>, Segments, Vec<u32>);
 
-/// Takes the storages `names` of a split set in `parts` segments on `device`, which `peers`
-/// address, from `owner`, adding their runs to `runs`: each storage holds `columns` columns, the
-/// part of a column of a segment its units at `unit_bytes` each (a value plane's column holds a
-/// plane per unit). Returns the
-/// storages, the segments' state and the segments created for this rank.
+/// Takes the storages `specs` (`(name, unit_bytes)`) of a split set in `parts` segments on
+/// `device`, which `peers` address, from `owner`, adding their runs to `runs`: each storage holds
+/// `columns` columns, the part of a column of a segment its units at that plane's `unit_bytes`
+/// each (a value plane holds `plane_bytes` per unit; an index-key plane holds `index_bytes` per
+/// unit). Returns the storages, the segments' state and the segments created for this rank.
 ///
 /// # Errors
 ///
 /// When `owner` refuses a storage, or the segments given back are not the same ones of every
 /// column of every storage, from one segment on.
 pub(super) fn take_split(
-    names: &[String],
-    (parts, columns, unit_bytes): (&[PlaneSegment], u32, u64),
+    specs: &[(&str, u64)],
+    (parts, columns): (&[PlaneSegment], u32),
     (device, peers): (DeviceId, &[DeviceId]),
     owner: &dyn ExclusiveStorage,
     runs: &mut Vec<crate::memory::pool::info::CachePlaneRun>,
 ) -> Result<Split> {
     let count = parts.len() as u32;
 
-    // Part `c · count + k` holds column `c` of segment `k`: its units at `unit_bytes` each.
-    let segment_parts: Vec<SegmentPart> = (0..columns)
-        .flat_map(|column| {
-            parts.iter().map(move |part| SegmentPart {
-                length: part.segment.units as usize * unit_bytes as usize,
-                column,
-                segment: part.segment,
-                create: part.create,
-            })
+    // Each plane builds its own column-major part list because `INDEX_KEYS` can have a different
+    // per-unit byte width than `VALUES` while sharing the exact same segment boundaries.
+    let planes: Vec<SplitPlane> = specs
+        .iter()
+        .map(|&(name, unit_bytes)| SplitPlane {
+            name: name.to_owned(),
+            parts: (0..columns)
+                .flat_map(|column| {
+                    parts.iter().map(move |part| SegmentPart {
+                        length: part.segment.units as usize * unit_bytes as usize,
+                        column,
+                        segment: part.segment,
+                        create: part.create,
+                    })
+                })
+                .collect(),
         })
         .collect();
 
-    let configs: Vec<SegmentedConfig<'_>> = names
+    let configs: Vec<SegmentedConfig<'_>> = planes
         .iter()
-        .map(|name| SegmentedConfig {
-            name,
+        .map(|plane| SegmentedConfig {
+            name: &plane.name,
             device,
-            parts: &segment_parts,
+            parts: &plane.parts,
             access: peers,
         })
         .collect();
     let taken = owner.segmented_many(&configs)?;
 
-    let mut storages = Vec::with_capacity(names.len());
+    let mut storages = Vec::with_capacity(planes.len());
     let mut created = vec![false; parts.len()];
-    for ((name, config), (storage, made)) in names.iter().zip(&configs).zip(taken) {
+    for (((plane, &(_, unit_bytes)), config), (storage, made)) in
+        planes.iter().zip(specs).zip(&configs).zip(taken)
+    {
         let mut first = 0;
-        for (index, part) in segment_parts.iter().enumerate() {
+        for (index, part) in plane.parts.iter().enumerate() {
             if (index as u32).is_multiple_of(count) {
                 first = 0;
             }
@@ -1569,7 +1641,7 @@ pub(super) fn take_split(
                 && storage.segment_mapped(index)?
             {
                 runs.push(crate::memory::pool::info::CachePlaneRun {
-                    field: format!("{name}/{}", part.column),
+                    field: format!("{}/{}", plane.name, part.column),
                     key,
                     gpu,
                     first,
@@ -1605,6 +1677,7 @@ pub(super) fn take_split(
             break;
         }
     }
+    let names: Vec<&str> = planes.iter().map(|plane| plane.name.as_str()).collect();
     for column in 0..columns {
         for segment in 0..count {
             let gone = mapped(segment, column)?.iter().any(|mapped| !mapped);
@@ -1622,8 +1695,7 @@ pub(super) fn take_split(
         segments: parts.iter().map(|part| part.segment).collect(),
         released_from,
         columns,
-        parts: segment_parts,
-        names: names.to_vec(),
+        planes,
     };
     let created = (0..count)
         .filter(|segment| created[*segment as usize])
@@ -1857,5 +1929,133 @@ mod tests {
             1,
             &[(5, 1, true)],
         ));
+    }
+
+    /// Releasing tail segments of a split indexed cache accounts for both value planes and the
+    /// index-key plane in `Segments::released_bytes`, matching `CacheLayout::split_bytes()` per
+    /// unit while keeping segment 0 mapped.
+    #[test]
+    fn split_indexed_segments_account_for_values_and_index_keys_on_release() -> Result<()> {
+        let keys = IndexKeys {
+            width: 19 * 64,
+            ratio: 1,
+        };
+        let layout = CacheLayout::dense(64, 4, 1, 16, PrefixCacheDtype::BFloat16)
+            .with_index_keys(keys)?
+            .validated()?;
+        assert_eq!(layout.plane_bytes, 2048);
+        assert_eq!(layout.index_bytes(), 19 * 8192);
+        assert_eq!(
+            layout.split_bytes(),
+            4 * (2 * layout.plane_bytes + layout.index_bytes())
+        );
+
+        let granularity = 4 * 1024 * 1024;
+        let parts = segments::own(
+            1,
+            8192,
+            layout.plane_bytes,
+            layout.index_bytes(),
+            granularity,
+        )
+        .expect("four 2048-unit segments");
+        assert_eq!(parts.len(), 4);
+
+        let make_plane = |name: &str, unit_bytes: u64| SplitPlane {
+            name: name.to_owned(),
+            parts: (0..layout.columns)
+                .flat_map(|column| {
+                    parts.iter().map(move |part| SegmentPart {
+                        length: part.segment.units as usize * unit_bytes as usize,
+                        column,
+                        segment: part.segment,
+                        create: part.create,
+                    })
+                })
+                .collect(),
+        };
+        let mut segments = Segments {
+            segments: parts.iter().map(|part| part.segment).collect(),
+            released_from: 4,
+            columns: layout.columns,
+            planes: vec![
+                make_plane(VALUES[0], layout.plane_bytes),
+                make_plane(VALUES[1], layout.plane_bytes),
+                make_plane(INDEX_KEYS, layout.index_bytes()),
+            ],
+        };
+
+        assert_eq!(segments.released_bytes(), 0);
+        // Releasing segments 1..4 preserves segment 0 (2048 units) and frees 6144 units across
+        // keys, values, and index keys.
+        segments.released_from = 1;
+        assert_eq!(segments.released_bytes(), 6144 * layout.split_bytes());
+        assert_eq!(segments.first_unit(1), 2048);
+        Ok(())
+    }
+
+    /// Releasing and restoring tail segments of a segmented indexed cache preserves unit 0's
+    /// mapped index-key and value bytes while freeing and restoring tail segments cleanly.
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn segmented_index_keys_release_and_restore_preserve_unit_zero() -> Result<()> {
+        let device = DeviceId(0);
+        let stream = Stream::new(device)?;
+        let local = crate::memory::exclusive::LocalStorage;
+
+        let keys = IndexKeys { width: 64, ratio: 1 };
+        let layout = Arc::new(
+            CacheLayout::dense(64, 2, 1, 16, PrefixCacheDtype::BFloat16)
+                .with_index_keys(keys)?
+                .validated()?,
+        );
+        let granularity = platform::DeviceAllocation::granularity(device)? as u64;
+        let units = segments::segmented_units_above(
+            2,
+            layout.plane_bytes,
+            layout.index_bytes(),
+            granularity,
+        ) * 2;
+        let parts = segments::own(
+            1,
+            units,
+            layout.plane_bytes,
+            layout.index_bytes(),
+            granularity,
+        )
+        .expect("two segments");
+        assert_eq!(parts.len(), 2);
+
+        let mut planes = Planes::open(
+            Arc::clone(&layout),
+            units,
+            Some(&parts),
+            (device, &[]),
+            &local,
+            &stream,
+        )?;
+        let full_mapped = planes.mapped_bytes();
+        let unit0_index_addr = planes.index_address(0, 0)?;
+
+        let release = planes
+            .detach_release(1)?
+            .expect("segment 1 detaches for release");
+        release.run(&local)?;
+        assert_eq!(planes.held_segments(), 1);
+        assert_eq!(
+            full_mapped - planes.mapped_bytes(),
+            u64::from(parts[1].segment.units) * layout.split_bytes()
+        );
+        assert_eq!(planes.index_address(0, 0)?, unit0_index_addr);
+
+        let restore = planes
+            .prepare_restore(None)?
+            .expect("segment 1 prepares for restore");
+        restore.run(&local, &stream)?;
+        planes.commit_restore(restore.count());
+        assert_eq!(planes.held_segments(), 2);
+        assert_eq!(planes.mapped_bytes(), full_mapped);
+        assert_eq!(planes.index_address(0, 0)?, unit0_index_addr);
+        Ok(())
     }
 }
