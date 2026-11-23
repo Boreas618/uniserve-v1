@@ -35,7 +35,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ::storage::protocol::{Role, StorageRecord, VERSIONS};
+use ::storage::protocol::{ContextBytes, Role, StorageRecord, VERSIONS};
 use ::storage::runtime;
 use evoserve_core::device_storage::{DeviceStorage, Image as LedgerImage};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,11 @@ struct State {
     task_totals: Vec<(String, Vec<::storage::protocol::TaskTotal>)>,
     /// The sessions with the buffer pools and the pools' images.
     sessions: SessionsHandoff,
+    /// The device storage of the Transfer Server's CUDA context on each GPU, as the server's
+    /// first Transfer Server measured it when it runs by no calibration: the next image's
+    /// Transfer Server is given them rather than measuring the GPUs again while deployments hold
+    /// their quotas.
+    transfer_contexts: Option<Vec<ContextBytes>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -366,6 +371,11 @@ impl Server {
                 .collect(),
             task_totals: self.transfers.task_totals(),
             sessions,
+            transfer_contexts: self
+                .transfers
+                .process
+                .measured_contexts()
+                .map(<[_]>::to_vec),
         };
 
         let image = Image {
@@ -484,10 +494,19 @@ impl Server {
             .collect::<io::Result<Vec<_>>>()?;
         let sessions = Sessions::resume(handoff.sessions, queues, &handoff.settings.server)?;
         let shootdowns = ShootDowns::new(handoff.settings.server.shoot_down())?;
-        let children = program
+        let mut children = program
             .map(|program| crate::Children::of(program, &handoff.settings))
             .transpose()
             .map_err(io::Error::other)?;
+        // A Transfer Server that runs by no calibration goes on with the contexts the previous
+        // image's measured.
+        if let Some(transfer) = children
+            .as_mut()
+            .and_then(|children| children.transfer.as_mut())
+            && transfer.calibration.is_none()
+        {
+            transfer.contexts = handoff.transfer_contexts;
+        }
         let (program, connector, transfer) =
             crate::child::supervisors(children, &handoff.settings.server)?;
         let mut server = Self {

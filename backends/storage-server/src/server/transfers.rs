@@ -511,6 +511,9 @@ impl Server {
                         None => known.push(measured.clone()),
                     }
                 }
+                // A Transfer Server that runs by no calibration measured its contexts when it
+                // started: every later one is given them, so none measures again.
+                self.transfers.process.contexts_measured(contexts);
                 let known = &mut self.transfers.contexts;
                 for context in contexts {
                     tracing::info!(

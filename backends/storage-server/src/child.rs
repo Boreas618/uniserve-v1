@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use crate::timer::Timer;
 
-use ::storage::protocol::{Child, ChildListing};
+use ::storage::protocol::{Child, ChildListing, ContextBytes};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::time::Timespec;
 use serde::{Deserialize, Serialize};
@@ -321,37 +321,31 @@ pub struct Children {
     pub program: Program,
     /// The Mooncake connector's settings; no connector when `None`.
     pub connector: Option<::storage::connector::Settings>,
-    /// The Transfer Server's options; no Transfer Server when `None`, so that nothing the
-    /// server holds can be copied.
+    /// The Transfer Server's options; no Transfer Server when `None`, so that the server
+    /// creates no device storage and copies nothing it holds.
     pub transfer: Option<crate::transfer::Options>,
 }
 
 impl Children {
     /// The children of a server serving with `settings`, run from `program`: the connector the
-    /// settings state, and the Transfer Server, by the host's calibration the settings name
-    /// (none without one, so transfers are refused as unavailable).
+    /// settings state, and the Transfer Server, the server's allocator of device storage, which
+    /// copies by the host's calibration the settings name; without one it copies over no path
+    /// ([`crate::transfer::Options::calibration`]).
     ///
     /// # Errors
     ///
     /// Fails when the calibration the settings name cannot be read or does not hold together.
     pub fn of(program: Program, settings: &::storage::Settings) -> Result<Self, crate::Error> {
-        let transfer = match &settings.server.transfer_calibration {
-            Some(path) => {
-                let calibration = crate::transfer::Calibration::read(path)?;
-                Some(crate::transfer::Options::of(&settings.server, calibration))
-            }
-            None => {
-                tracing::warn!(
-                    "no transfer calibration is set (`transfer_calibration`): the server runs no \
-                     Transfer Server, and refuses transfers as unavailable"
-                );
-                None
-            }
-        };
+        let calibration = settings
+            .server
+            .transfer_calibration
+            .as_deref()
+            .map(crate::transfer::Calibration::read)
+            .transpose()?;
         Ok(Self {
             program,
             connector: settings.connector.clone(),
-            transfer,
+            transfer: Some(crate::transfer::Options::of(&settings.server, calibration)),
         })
     }
 }
@@ -467,6 +461,30 @@ impl Process {
         if let Some(Launch::Transfer(options)) = &mut self.launch {
             options.chunk = settings.transfer_chunk();
             options.progress = settings.transfer_progress();
+        }
+    }
+
+    /// Starts the Transfer Server again with `contexts`, the device storage its CUDA context
+    /// takes on each GPU as the running one measured it, when it runs by no calibration and was
+    /// given none: the server measures each GPU's context once.
+    pub(super) fn contexts_measured(&mut self, contexts: &[ContextBytes]) {
+        if let Some(Launch::Transfer(options)) = &mut self.launch
+            && options.calibration.is_none()
+            && options.contexts.is_none()
+            && !contexts.is_empty()
+        {
+            options.contexts = Some(contexts.to_vec());
+        }
+    }
+
+    /// The device storage of the Transfer Server's CUDA context on each GPU, as the server's
+    /// first Transfer Server measured it, for a Transfer Server that runs by no calibration.
+    pub(super) fn measured_contexts(&self) -> Option<&[ContextBytes]> {
+        match &self.launch {
+            Some(Launch::Transfer(options)) if options.calibration.is_none() => {
+                options.contexts.as_deref()
+            }
+            _ => None,
         }
     }
 

@@ -104,6 +104,22 @@ pub struct RemoteCost {
 }
 
 impl Calibration {
+    /// The record a Transfer Server copies by when its server's settings name no calibration:
+    /// `gpus`, each with the device storage its context takes, and no path timed, so a copy
+    /// over any path fails naming it. It is never written, and [`Calibration::check`] refuses it
+    /// for timing nothing.
+    pub fn untimed(gpus: Vec<ContextBytes>) -> Self {
+        Self {
+            method: Method {
+                sample_bytes: 0,
+                samples: 0,
+            },
+            gpus,
+            links: Vec::new(),
+            remote: Vec::new(),
+        }
+    }
+
     /// The calibration the JSON document at `path` states, checked ([`Calibration::check`]).
     ///
     /// # Errors

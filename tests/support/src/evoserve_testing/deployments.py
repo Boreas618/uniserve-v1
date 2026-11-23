@@ -318,7 +318,8 @@ class Deployments:
                 beside the one it left; a fresh one by default.
             calibration: The transfer calibration its Storage Server copies
                 by (:meth:`calibration`), for a deployment that transfers;
-                without one its Storage Server runs no Transfer Server.
+                without one its Storage Server's Transfer Server creates
+                device storage but copies over no path.
             dependencies: The package's ``[dependencies]``, for a deployment
                 composed of packages (its model, its kernels).
             main: The package's ``src/main.rs``, which registers what its

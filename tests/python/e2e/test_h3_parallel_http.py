@@ -437,7 +437,8 @@ def test_block_bindings_on_two_hosts_release_cancelled_requests(
 
     # The reading host's Transfer Server reads each crossing product from
     # the writing host's memory through NIXL: both hosts' calibrations time
-    # those READs, and without one a Storage Server runs no Transfer Server.
+    # those READs, and without one a Storage Server's Transfer Server copies
+    # over no path.
     calibration = deployments.calibration(reads=True)
     with (
         deployments.serve(
