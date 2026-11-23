@@ -55,8 +55,8 @@ Both compositions mount `arrival` at every child path, the same schedule the bas
 ## 4. Order and repetitions
 
 1. Slices, one per package (`slice-single`, `slice-role`, `slice-tenant`: 200 rows at 5 requests per second), read in full before any other point: the validity checks of section 8, the replicas' counters (every `role` request imported by replica 1, every `tenant` request on its tenant's replica) and the deployment's log.
-2. `calibration` (suite: `alone`, then `calibration`, one start of `single`), on `rank-2` under the measure lock; the rates recorded (section 11).
-3. Formal runs: three repetitions, each package's suite `<package>-rates` (`low`, then `high`, on one start) once per repetition, in a rotated order: `r1` single, role, tenant; `r2` role, tenant, single; `r3` tenant, single, role. Each run's result is read before the next starts.
+2. `calibration` and `alone` (suite `capacity`: one start of `single`), on `rank-2` under the measure lock; the rates recorded (section 11).
+3. Formal runs: three repetitions, each package's suite `<package>-rates` (`low`, then `high`, on one start) once per repetition, in a rotated order: `r1` single, role, tenant; `r2` role, tenant, single; `r3` tenant, single, role. The runs are queued in that order and the queue stops at the first run whose harness fails; each run's result is read as it completes, and the queue is stopped at the first anomaly found in it.
 4. Limits: a deployment must serve within 1800 s. A run's wall limit is three times its prediction from the slice (startup, the two points' arrival spans at their rates and their drains); a run predicted to exceed 15 minutes is inspected every 15 minutes (results so far, the server log, GPU and host memory, processes) and stopped on any anomaly. Host memory: 250 GB available before a start.
 5. At most one confirmation rerun of a failed run while its cause is unexplained. An invalid run's evidence moves to `artifacts/ownership/e4/superseded/<run>-<UTC>-<reason>/` and never enters a table.
 6. Outputs: `artifacts/ownership/e4/<run>/` (`slices`, `calibration`, `r1`, `r2`, `r3`): each point's harness bundle (`<point>/`), the server log, `harness-<selection>.log`, `samples-<selection>.jsonl`, `calibration-<selection>.log`, `host-start-<selection>.txt`, `host-end-<selection>.txt`; `artifacts/ownership/e4/summary.md` and `results.json` from `report.py`.
@@ -108,4 +108,4 @@ Section 11 records each amendment before the runs it governs; where one conflict
 
 ## 11. Amendments
 
-None yet.
+1. Capacity and rates (2026-11-30, before any formal point). The selection `calibration` named both a point and the suite of `alone` and `calibration`, and the harness ran the point alone (`artifacts/ownership/e4/calibration/calibration/`, valid: 2400 of 2400 requests): the capacity is its request throughput, **39.998 requests per second** (output 9164 tokens per second), so the rates are **`low` = 14.0** and **`high` = 28.0** requests per second. The suite is renamed `capacity`, and `alone` runs as its own selection on a fresh start of `single` (`artifacts/ownership/e4/calibration/alone/`).
