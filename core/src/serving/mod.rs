@@ -46,6 +46,11 @@
 //!   reaches that prefix. The positions past it are computed again: the request's steps stage its
 //!   whole record from the host (its [`RequestView::prompt`] is the record's length from then
 //!   on), and a step that ends before the record does commits no token.
+//! - **Drain** ([`Input::Drain`]): the scheduler admits nothing more; preempted requests leave at
+//!   once and running ones by themselves or at the drain's deadline, as [`End::Evicted`];
+//!   [`Serving::drained`] tells when none is held. [`Input::Uncordon`] admits again. Giving the
+//!   arenas' memory back as requests leave (the pool's `Resize`) is the backend's, over the
+//!   [`Release`]s and [`Forget`]s it performs.
 //! - **A change of group** ([`Input::MoveGroup`]): a running or preempted request with no step
 //!   in flight, no reservation and no row on the device moves to another group, keeping every
 //!   position it holds: the pool copies its private cells and the shared blocks it holds that the
@@ -146,8 +151,12 @@ pub enum End {
     /// A step of the request failed, or its result was one no machine takes.
     Failed,
     /// The arrival was refused: a request of that number is served already, its prompt is empty
-    /// or no shorter than the length limit, or its group does not exist.
+    /// or no shorter than the length limit, its group does not exist, or the scheduler is
+    /// draining.
     Refused,
+    /// The scheduler was drained: the request leaves it unfinished, its committed tokens told,
+    /// and may continue elsewhere from them.
+    Evicted,
 }
 
 /// What a client of a request is told.
@@ -254,6 +263,13 @@ pub enum Input {
     Preempt { request: RequestId },
     /// A preempted request is admitted again at the deepest cached prefix of its record.
     Resume { request: RequestId },
+    /// Drain the scheduler: from now on it admits nothing ([`End::Refused`]), every preempted
+    /// request leaves at once ([`End::Evicted`]), and the running ones run to their end or, once
+    /// the time reaches `deadline` ([`Input::Tick`]), leave ([`End::Evicted`]), whatever steps
+    /// they have in flight.
+    Drain { deadline: Option<u64> },
+    /// The scheduler admits requests again; a deadline of a drain no longer applies.
+    Uncordon,
     /// A request with no step in flight, no reservation and no row on the device moves to
     /// `group`: its later steps run there.
     MoveGroup { request: RequestId, group: GroupId },
@@ -699,6 +715,12 @@ pub struct Serving {
     pub(crate) snapshots: Vec<usize>,
     /// The number the next question is put under.
     pub(crate) asked: u64,
+    /// Whether the scheduler admits nothing (it is draining).
+    pub(crate) cordoned: bool,
+    /// The time from which a draining scheduler evicts the requests it still runs.
+    pub(crate) deadline: Option<u64>,
+    /// The time of the last [`Input::Tick`].
+    pub(crate) now: u64,
     /// Inputs that answered or reported nothing `Serving` asked for, or that a machine refused.
     /// Each changed nothing of what it named.
     pub(crate) refused: u64,
@@ -958,6 +980,9 @@ impl Serving {
             pending: None,
             snapshots,
             asked: 0,
+            cordoned: false,
+            deadline: None,
+            now: 0,
             refused: 0,
             outputs: FifoQueue::new(),
         })
