@@ -5112,6 +5112,7 @@ dependencies = [
  "crossbeam-channel",
  "engine",
  "evoserve",
+ "evoserve-core",
  "evoserve-testing",
  "media",
  "nn",
