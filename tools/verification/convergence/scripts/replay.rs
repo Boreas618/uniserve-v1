@@ -19,7 +19,7 @@ use evoserve_core::machine::Machine;
 use evoserve_core::updater::{
     ActiveModel, Claim, Command, ContinuationModel, CopySource, EngineCommand, EngineEvent,
     EngineReport, EpochPlan, EpochRecord, EpochStatus, Failure, FailureKind, Input, KeepPrevious,
-    KeepWeights, Node, Output, Program, ProgramModel, Publish, Relaunch, Restart,
+    KeepWeights, Node, Output, Program, ProgramModel, Publish, Relaunch, Restart, Revoke,
     RetentionModel, Room, Scope, Spawn, Stop, TargetLaunch, Ticket, UpdateForm, UpdateSpec,
     Updater, WHOLE,
 };
@@ -521,6 +521,7 @@ enum Held {
     Publish(Publish),
     Keep(KeepWeights),
     Relaunch(Relaunch),
+    Revoke(Revoke),
     Room(Room),
     Program(Program),
     Restart(Restart),
@@ -603,6 +604,15 @@ impl Backend {
                     out.push(J::Obj(vec![("k", s("relaunch")), ("ticket", J::Int(r.ticket())), ("launch", J::Int(r.launch()))]));
                     self.held.insert(r.ticket(), Held::Relaunch(r));
                 }
+                Output::Revoke(r) => {
+                    out.push(J::Obj(vec![
+                        ("k", s("revoke")),
+                        ("ticket", J::Int(r.ticket())),
+                        ("launch", J::Int(r.launch())),
+                        ("epoch", J::Int(r.epoch())),
+                    ]));
+                    self.held.insert(r.ticket(), Held::Revoke(r));
+                }
                 Output::AskRoom(r) => {
                     out.push(J::Obj(vec![
                         ("k", s("ask_room")),
@@ -677,6 +687,8 @@ impl Backend {
             (Held::Keep(kw), _) => kw.failed(reason(), now),
             (Held::Relaunch(r), "started") => r.started(outcome.get("launch").as_u64(), now),
             (Held::Relaunch(r), _) => r.failed(reason(), now),
+            (Held::Revoke(r), "done") => r.revoked(now),
+            (Held::Revoke(r), _) => r.failed(reason(), now),
             (Held::Room(r), "done") => r.made(now),
             (Held::Room(r), _) => r.refused(reason(), now),
             (Held::Program(p), "done") => p.swapped(now),

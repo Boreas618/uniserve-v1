@@ -1038,6 +1038,10 @@ pub(crate) fn output_json(output: &core::Output) -> Option<Value> {
         core::Output::Relaunch(relaunch) => {
             json!({"k": "relaunch", "ticket": relaunch.ticket(), "launch": relaunch.launch()})
         }
+        core::Output::Revoke(revoke) => json!({
+            "k": "revoke", "ticket": revoke.ticket(), "launch": revoke.launch(),
+            "epoch": revoke.epoch(),
+        }),
         core::Output::AskRoom(room) => json!({
             "k": "ask_room", "ticket": room.ticket(), "update": room.update(), "host": room.host(),
             "launch": room.launch(), "id": room.id(),
@@ -1077,6 +1081,7 @@ pub(crate) fn done_json(input: &core::Input) -> Value {
             json!({"k": "keep", "host": host, "epoch": epoch})
         }
         core::Effect::Relaunch { launch } => json!({"k": "relaunch", "launch": launch}),
+        core::Effect::Revoke { launch } => json!({"k": "revoke", "launch": launch}),
         core::Effect::Room {
             update,
             host,
