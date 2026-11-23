@@ -332,6 +332,7 @@ pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: u
             recorder.scheduler(at, &stats);
         }
         Stats::Memory(devices) => recorder.memory(replica, &devices),
+        Stats::RoutingRefusals(refusals) => recorder.routing_refusals(replica, refusals),
     })
 }
 

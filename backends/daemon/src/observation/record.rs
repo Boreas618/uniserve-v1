@@ -565,6 +565,19 @@ impl Recorder {
 
     /// Records one report of replica `replica`'s main process: each device's budget and mapped
     /// pool bytes.
+    /// Counts `refusals`, the routing answers of the deployment's schedule that engine `replica`'s
+    /// main process refused in an interval, into the refusals its schedulers' steps count, under
+    /// the engine's `replica` and no scheduler.
+    pub(crate) fn routing_refusals(&self, replica: u32, refusals: u64) {
+        let labels: Labels = [("replica".to_owned(), replica.to_string())].into();
+        self.add(
+            "evoserve_schedule_refusals_total",
+            &labels,
+            self.revision(),
+            refusals as f64,
+        );
+    }
+
     pub(crate) fn memory(&self, replica: u32, devices: &[DeviceMemory]) {
         let revision = self.revision();
         for device in devices {

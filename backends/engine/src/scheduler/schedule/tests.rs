@@ -654,3 +654,80 @@ fn a_call_the_core_refuses_changes_nothing() {
         "each refused call is counted"
     );
 }
+
+/// A waiting request alone, which the scheduler has room to admit, under a schedule whose every
+/// answer naming it the interface refuses (the testkit's deployment `Ranked` asks one token more
+/// than a request of priority -2 has pending): each step forms nothing and leaves it out, so its
+/// wait counts, and once it has waited past the starvation bound the stall is the schedule's
+/// fault, which the scheduler reports as it rolls the schedule back.
+#[test]
+fn a_waiting_request_whose_every_answer_is_refused_faults_the_schedule_past_the_bound() {
+    let mut bench = bench(4096);
+    let (output, outputs) = crossbeam_channel::unbounded();
+    bench.scheduler.output = output;
+    serve(
+        &mut bench,
+        0,
+        WorkerGroupRole::Model,
+        &["prefill", "decode"],
+    );
+    bench.scheduler.groups[0].capacity.kv_cache = Some(KvCacheConfig::default());
+    bench.scheduler.limits = GenerationLimits {
+        features: GenerationFeatures::all(),
+        ..GenerationLimits::default()
+    };
+
+    let ranked = proto::config::Package {
+        directory: concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/crates/testkit/tests/deployment"
+        )
+        .to_owned(),
+        digest: String::new(),
+        kernels: proto::config::Kernels::new(),
+    };
+    let module = crate::modules::module(&ranked).expect("the testkit's deployment builds");
+    let builtins = registry::tree_builtins().expect("the built-in packages build");
+    let prepared = bench
+        .scheduler
+        .schedule
+        .preparation()
+        .prepare(builtins.clone(), Some(module))
+        .expect("the deployment's schedule instantiates");
+    let (reply, switched) = crossbeam_channel::bounded(1);
+    bench.scheduler.apply(super::super::Message::SetSchedule(
+        Box::new(prepared),
+        reply,
+    ));
+    switched.recv().unwrap().expect("the schedule switches");
+    bench.scheduler.apply(super::super::Message::CommitSchedule);
+
+    let bound = Duration::from_millis(100);
+    bench
+        .scheduler
+        .tune(|tuning| tuning.starvation_timeout = bound);
+    bench.scheduler.apply(super::super::Message::Retune);
+    let mut excess = tokens(1, &[1, 2, 3], 4);
+    excess.priority = -2;
+    bench.scheduler.add_request(excess.into(), WINDOW);
+
+    // Steps 20 ms apart, until the schedule faults or well past the bound.
+    let started = Instant::now();
+    let mut faults = Vec::new();
+    while faults.is_empty() && started.elapsed() < bound * 10 {
+        assert!(
+            bench.scheduler.schedule().is_empty(),
+            "a refused step forms nothing"
+        );
+        faults.extend(outputs.try_iter().filter_map(|output| match output {
+            Output::ScheduleRolledBack(fault) => Some(fault),
+            _ => None,
+        }));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(bench.scheduler.stats.schedule_refusals >= 1);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("stalled ready request 1"), "{faults:?}");
+    assert!(started.elapsed() > bound);
+}

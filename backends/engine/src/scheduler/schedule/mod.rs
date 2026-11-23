@@ -233,6 +233,10 @@ impl Scheduler {
         let work = match self.pick() {
             Ok(work) => work,
             Err(fault) => {
+                // The step forms nothing: every waiting request was left out of it, and waits on
+                // with room as after a step whose work names none of them, so a schedule whose
+                // every answer naming a request is refused starves it past the bound.
+                self.update_stats_wait(&[], started);
                 self.schedule_failed(fault);
                 return Vec::new();
             }

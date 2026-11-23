@@ -1,0 +1,13 @@
+[package]
+name = "deployment-starvation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment whose schedule starves every request: it places no request in any batch, which the router's starvation bound must make the schedule's fault."
+
+[dependencies]
+evoserve.workspace = true
+
+[lints]
+workspace = true

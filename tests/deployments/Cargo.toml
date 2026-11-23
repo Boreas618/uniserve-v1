@@ -29,6 +29,7 @@ members = [
     "reclaim",
     "shortest-first",
     "speculation",
+    "starvation",
 ]
 
 [workspace.package]
