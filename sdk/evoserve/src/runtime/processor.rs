@@ -20,6 +20,10 @@
 //! message JSON ◀──parse── Completion { text, finished, reasoning, tools }
 //! ```
 //!
+//! A media model's processor also states the container of what its decoders generate
+//! ([`Processor::mux`]): once a request's last decode ran, the base hands it the frames and the
+//! soundtrack its decoders packed and writes the container it returns as the request's media.
+//!
 //! The base keeps everything common to every model: the protocol, tokenization and
 //! detokenization, stop strings, sampling, the decoding of media containers and the assembly of
 //! the response. What depends on the model is the processor's: its prompt format, where content
@@ -67,6 +71,43 @@ pub trait Processor: Sized + 'static {
     ///
     /// Text that breaks the format the model writes in, such as a malformed tool call.
     fn parse(&self, completion: &Completion) -> Result<Vec<u8>>;
+
+    // NAME-PENDING: `mux`, `Decoded`, `Container`.
+    /// Writes what a media model's decoders generated for one request into its container: the
+    /// frames and the soundtrack ([`Decoded`]), encoded at the rates the model generates them and
+    /// multiplexed into one file, through the base's media object (`evoserve::media`).
+    ///
+    /// # Errors
+    ///
+    /// A model that generates no media (the default), or media its decoders do not produce.
+    fn mux(&self, decoded: &Decoded) -> Result<Container> {
+        let _ = decoded;
+        Err(Error::new("the model generates no media"))
+    }
+}
+
+/// What a media model's decoders generated for one request, packed into the formats the base
+/// encodes (`evoserve::primitives::RgbBytes`, `PcmInterleave`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decoded {
+    /// The frames' width and height, in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The frames, in timeline order.
+    pub frames: u32,
+    /// `[frames, height, width, 3]` 8-bit RGB.
+    pub rgb: Vec<u8>,
+    /// The soundtrack: interleaved stereo 16-bit little-endian PCM; empty for a model that
+    /// generates none.
+    pub pcm: Vec<u8>,
+}
+
+/// A request's media as a client downloads it: a container's bytes and its media type.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Container {
+    /// The container's media type (`video/mp4`).
+    pub content_type: String,
+    pub bytes: Vec<u8>,
 }
 
 /// A conversation to render, as JSON: `messages` as the client sent them; `tools`, the tools
@@ -232,12 +273,16 @@ pub trait Processing {
 
     /// `Processor::parse` of the opened processor.
     fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>>;
+
+    /// `Processor::mux` of the opened processor.
+    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Container>;
 }
 
 impl Interface for dyn Processing {
     const NAME: &'static str = "Processor";
-    const METHODS: &'static [&'static str] = &["open", "render", "parse"];
+    const METHODS: &'static [&'static str] = &["open", "render", "parse", "mux"];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -265,6 +310,13 @@ impl Interface for dyn Processing {
                 let (processor, completion): (u64, Completion) = abi::decode(input)?;
 
                 output(&processing.parse(opened(processor), &completion)?)
+            }
+
+            // mux(processor, decoded) -> the container.
+            3 => {
+                let (processor, decoded): (u64, Decoded) = abi::decode(input)?;
+
+                output(&processing.mux(opened(processor), &decoded)?)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -314,6 +366,10 @@ impl<P: Processor> Processing for Typed<P> {
 
     fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>> {
         Self::processor(processor)?.parse(completion)
+    }
+
+    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Container> {
+        Self::processor(processor)?.mux(decoded)
     }
 }
 
