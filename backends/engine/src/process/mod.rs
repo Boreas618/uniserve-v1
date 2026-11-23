@@ -38,6 +38,7 @@ pub(crate) mod binding;
 mod chat;
 pub(crate) mod controllers;
 mod daemon;
+pub(crate) mod egress;
 mod epoch;
 mod generation;
 pub mod handlers;
@@ -69,7 +70,7 @@ use proto::process::command;
 use proto::request::wire::{self, engine_command, from_engine};
 use proto::request::{ArtifactMedia, RequestId};
 
-use service::Connection;
+use service::{Connection, lock};
 
 pub use daemon::connect;
 use lifecycle::{Lifecycle, Update};
@@ -915,8 +916,9 @@ pub(crate) struct MainProcess {
     /// The version of the engine interface this process speaks on every link: the one its
     /// request link agreed on, which every daemon it attaches to serves it in.
     agreed: proto::Version,
-    /// The write half of the process interface; `None` once the daemon closed it.
-    process: Option<Connection>,
+    /// The write half of the process interface, shared with the packages' outbound connection
+    /// asks ([`egress::Relay`]); `None` once the daemon closed it.
+    process: egress::ProcessLink,
     launch: EngineArgs,
     lifecycle: Lifecycle,
     update: Update,
@@ -1049,8 +1051,11 @@ impl MainProcess {
         let writer = process
             .writer()
             .context("a write half of the process interface")?;
+        let writer: egress::ProcessLink = Arc::new(std::sync::Mutex::new(Some(writer)));
+        let relay = Arc::new(egress::Relay::new(Arc::clone(&writer), agreed));
+        egress::install(Arc::clone(&relay));
         daemon::read_requests(0, requests, inbox.0.clone())?;
-        daemon::read_commands(process, inbox.0.clone())?;
+        daemon::read_commands(process, inbox.0.clone(), relay)?;
 
         let (operations, jobs) = crossbeam_channel::unbounded::<Job>();
         let done = completed.0.clone();
@@ -1120,7 +1125,7 @@ impl MainProcess {
             fronts: vec![Some(front)],
             windows: vec![window],
             agreed,
-            process: Some(writer),
+            process: writer,
             watchdog: Watchdog::new(launch.engine_config.worker.watchdog_timeout)?,
             launch,
             lifecycle: Lifecycle::Starting,
@@ -2089,7 +2094,7 @@ impl MainProcess {
             Input::Command(Some(command)) => self.command(*command),
             Input::Command(None) => {
                 tracing::warn!("the daemon closed this engine's process interface");
-                self.process = None;
+                *lock(&self.process) = None;
                 self.end_when_unserved();
             }
             Input::Faulted(rank) => self.faulted(rank),
@@ -2127,7 +2132,7 @@ impl MainProcess {
     /// and every front closed. A hot restart closes the launching daemon's interfaces and leaves
     /// the attached front serving.
     fn end_when_unserved(&mut self) {
-        if self.process.is_none() && self.fronts.iter().all(Option::is_none) {
+        if lock(&self.process).is_none() && self.fronts.iter().all(Option::is_none) {
             self.ending.get_or_insert(Ok(()));
         }
     }
@@ -2291,7 +2296,7 @@ impl MainProcess {
         for connection in self.fronts.iter().flatten() {
             connection.shutdown();
         }
-        if let Some(process) = &self.process {
+        if let Some(process) = lock(&self.process).as_ref() {
             process.shutdown();
         }
         Ok(())
@@ -2492,6 +2497,14 @@ impl MainProcess {
             }
             command::Kind::Grow(_) => self.grow(),
             command::Kind::Room(room) => self.room_made(room),
+            // The interface's reader hands each answer to the ask that waits for it
+            // (`egress::Relay::answer`): one here answers an ask that stopped waiting.
+            command::Kind::Dialed(_)
+            | command::Kind::Sent(_)
+            | command::Kind::Received(_)
+            | command::Kind::HungUp(_) => {
+                tracing::debug!("an outbound connection answer no ask waits for");
+            }
         }
     }
 

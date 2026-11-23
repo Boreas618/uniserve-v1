@@ -391,8 +391,9 @@ fn receive_part(
 }
 
 /// Starts the reader thread of the process interface, which hands every command of `connection`
-/// to the control thread as [`Input::Command`] and ends with `Command(None)` once the daemon
-/// closed it.
+/// to the control thread as [`Input::Command`], but for the answers to the packages' outbound
+/// connection asks, which `relay` hands their askers, and ends with `Command(None)` once the
+/// daemon closed it.
 ///
 /// # Errors
 ///
@@ -400,16 +401,25 @@ fn receive_part(
 pub(crate) fn read_commands(
     connection: Connection,
     inbox: Sender<Input>,
+    relay: Arc<super::egress::Relay>,
 ) -> Result<JoinHandle<()>> {
     let closing = inbox.clone();
     read(
         "commands".to_owned(),
         connection,
-        // The process interface passes no descriptor to the engine.
+        // The process interface passes no descriptor to the engine. An answer to a package's
+        // outbound connection ask goes to the asker, which waits for it on its own thread.
         move |message: proto::process::Downstream, _| match message.kind {
             Some(downstream::Kind::Event(proto::process::Event {
                 kind: Some(proto::process::event::Kind::Command(command)),
-            })) => inbox.send(Input::Command(Some(Box::new(command)))).is_ok(),
+            })) => match command.kind.map(|kind| relay.answer(kind)) {
+                Some(None) => true,
+                kind => inbox
+                    .send(Input::Command(Some(Box::new(proto::process::Command {
+                        kind: kind.flatten(),
+                    }))))
+                    .is_ok(),
+            },
             // An exit names a group this process does not supervise, and this process sends no
             // request after its claim.
             Some(other) => {

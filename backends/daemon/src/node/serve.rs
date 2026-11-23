@@ -1157,6 +1157,15 @@ impl Node {
             leader.trace_updates(trace);
         }
         let name = leader.served_model_name().to_string();
+        // The leader carries its engines' outbound connection asks over this node's connections.
+        if let Some(link) = daemon.as_ref().and_then(Daemon::egress_link) {
+            super::egress::serve(
+                link,
+                Arc::clone(&self.connections),
+                Arc::clone(&leader),
+                token.clone(),
+            );
+        }
         let daemon = Arc::new(Mutex::new(daemon));
         let status_stop = token.child_token();
         status::watch(&leader, self.recorder.clone(), &status_stop);

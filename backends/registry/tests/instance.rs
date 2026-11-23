@@ -636,6 +636,7 @@ fn model_objects_with(
     let mut objects = Objects::new(
         std::sync::Arc::new(registry::Unread),
         std::sync::Arc::new(registry::Discard),
+        std::sync::Arc::new(registry::Unreachable),
     );
     objects.register_backend(checkpoint_backend);
     objects.register_backend(TestTensor {
@@ -724,6 +725,7 @@ fn schedule_objects() -> Objects {
     let mut objects = Objects::new(
         std::sync::Arc::new(registry::Unread),
         std::sync::Arc::new(registry::Discard),
+        std::sync::Arc::new(registry::Unreachable),
     );
     objects.register_service::<dyn QueueObject>(Box::new(TestQueue), Access::Read);
     objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
@@ -1707,6 +1709,7 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
     let mut objects = Objects::new(
         std::sync::Arc::new(registry::Unread),
         std::sync::Arc::new(registry::Discard),
+        std::sync::Arc::new(registry::Unreachable),
     );
     objects.register_service::<dyn SpanStoreObject>(Box::new(state.clone()), Access::Read);
     objects.register_service::<dyn StatsObject>(Box::new(state.clone()), Access::Write);
@@ -1797,6 +1800,7 @@ fn a_probe_that_faults_attaching_leaves_the_others_attached() {
         Some(&module()),
         &functions,
         std::sync::Arc::new(registry::Unread),
+        std::sync::Arc::new(registry::Unreachable),
         Budget::MODEL,
     )
     .expect("the modules load");

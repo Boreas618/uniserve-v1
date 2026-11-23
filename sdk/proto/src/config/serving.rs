@@ -117,6 +117,24 @@ pub struct ServerConfig {
     pub retry_after: Duration,
     /// The records of background requests the leader daemon keeps.
     pub video_jobs: VideoJobs,
+    /// The addresses a package may dial over a `Connection`, each `<host>:<port>` or
+    /// `unix:<path>`, as a Kubernetes NetworkPolicy's egress rules admit destinations: the daemon
+    /// refuses a dial of any other address. Empty, no package dials.
+    pub egress: Vec<String>,
+}
+
+/// Whether `address` names a destination a dial can reach: `<host>:<port>` with a non-empty host
+/// that names no scheme or path and a port from 1 to 65535, or `unix:<path>` with an absolute
+/// path.
+pub fn dialable(address: &str) -> bool {
+    if let Some(path) = address.strip_prefix("unix:") {
+        return path.starts_with('/');
+    }
+    address
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| {
+            !host.is_empty() && !host.contains('/') && port.parse::<u16>().is_ok_and(|p| p > 0)
+        })
 }
 
 impl Default for ServerConfig {
@@ -133,6 +151,7 @@ impl Default for ServerConfig {
             max_request_id: REQUEST_ID_BYTES,
             retry_after: RETRY_AFTER,
             video_jobs: VIDEO_JOBS,
+            egress: Vec::new(),
         }
     }
 }

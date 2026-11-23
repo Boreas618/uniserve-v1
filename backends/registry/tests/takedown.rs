@@ -91,6 +91,7 @@ fn registry() -> Registry {
         Objects::new(
             std::sync::Arc::new(registry::Unread),
             std::sync::Arc::new(registry::Discard),
+            std::sync::Arc::new(registry::Unreachable),
         ),
         Budget::MODEL,
     )

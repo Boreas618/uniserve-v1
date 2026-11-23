@@ -2,6 +2,7 @@
 //! listeners, policy convergence, status sampling, and in-place exec handoff.
 
 pub(crate) mod choices;
+mod egress;
 pub(crate) mod handoff;
 pub(crate) mod serve;
 pub(crate) mod status;

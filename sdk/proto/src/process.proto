@@ -566,6 +566,13 @@ message Command {
     // engines made the room, or `refused` states why they could not, and the
     // update is abandoned.
     Room room = 10;
+    // The responses to a package's outbound connection asks of the same `id`
+    // (`Dial`, `Send`, `Receive`, `Hangup`), each sent on a link whose agreed
+    // version is `proto::CONNECTIONS` or later.
+    Dialed dialed = 11;
+    Sent sent = 12;
+    Received received = 13;
+    HungUp hung_up = 14;
   }
 }
 
@@ -638,6 +645,70 @@ message Room {
   string refused = 2;
 }
 
+// Dial `address`, an entry of the deployment's `server_config.egress`
+// (`<host>:<port>` or `unix:<path>`), waiting at most `timeout_ms` for the
+// peer: answered by `Dialed`.
+message Dial {
+  // Numbers the asks of one engine, which their answers name.
+  uint64 id = 1;
+  string address = 2;
+  uint64 timeout_ms = 3;
+}
+
+// The connection a `Dial` established, or why the dial failed.
+message Dialed {
+  uint64 id = 1;
+  // The daemon's identity of the connection, which `Send`, `Receive` and
+  // `Hangup` name; meaningful when `error` is empty.
+  uint64 connection = 2;
+  // Why the dial failed: the address is outside the allowlist, the peer
+  // refused or was unreachable, or the dial timed out. Empty when it
+  // succeeded.
+  string error = 3;
+}
+
+// Write `bytes` to `connection` after every byte sent before: answered by
+// `Sent` once the daemon queued them.
+message Send {
+  uint64 id = 1;
+  uint64 connection = 2;
+  bytes bytes = 3;
+}
+
+message Sent {
+  uint64 id = 1;
+  // Why the bytes were refused (the connection closed); empty when queued.
+  string error = 2;
+}
+
+// Read up to `max_bytes` of what `connection` received and was not read:
+// answered by `Received`, empty when nothing waits.
+message Receive {
+  uint64 id = 1;
+  uint64 connection = 2;
+  uint64 max_bytes = 3;
+}
+
+message Received {
+  uint64 id = 1;
+  bytes bytes = 2;
+  // Why nothing could be read: the connection closed, or its peer closed it
+  // and every byte it sent was read. Empty otherwise.
+  string error = 3;
+}
+
+// Close `connection` once the bytes sent before are written: answered by
+// `HungUp`.
+message Hangup {
+  uint64 id = 1;
+  uint64 connection = 2;
+}
+
+message HungUp {
+  uint64 id = 1;
+  string error = 2;
+}
+
 // What an engine tells its daemon, unasked: the acknowledgement of a command,
 // the lifecycle state it reached, or a failure it observed.
 message Report {
@@ -688,6 +759,15 @@ message Report {
     Shrunk shrunk = 14;
     // A target's start lacks room in its GPUs' quotas and waits for `Room`.
     RoomWanted room_wanted = 15;
+    // A package's outbound connection asks (`evoserve::base::connect`,
+    // `connection_write`, `connection_read`, `connection_close`), which the
+    // leader daemon carries out over its connections (`server_config.egress`)
+    // and answers with the command of the same `id`. Sent on a link whose
+    // agreed version is `proto::CONNECTIONS` or later.
+    Dial dial = 16;
+    Send send = 17;
+    Receive receive = 18;
+    Hangup hangup = 19;
   }
 }
 

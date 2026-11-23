@@ -1,11 +1,11 @@
 //! The services every host of the engine process lends a package through its object table: the
-//! base's clock and the deployment's time series, read as a package reads them, through the
-//! handles its instance is lent when it starts.
+//! base's clock, the deployment's time series and outbound connections, reached as a package
+//! reaches them, through the handles its instance is lent when it starts.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use evoserve::interface::Interface;
-use evoserve::objects::{ClockObject, SeriesObject, StatsObject};
+use evoserve::objects::{ClockObject, ConnectionObject, SeriesObject, StatsObject};
 use proto::request::wire;
 use registry::{Handle, Objects};
 use serde::Serialize;
@@ -96,6 +96,21 @@ fn every_host_lends_the_one_clock() {
         assert!(
             (earliest..=latest).contains(now),
             "the {host} host's clock reads {now}, outside [{earliest}, {latest}]"
+        );
+    }
+}
+
+/// Every host lends outbound connections (`evoserve::base::connect`): a package of any interface
+/// dials through the same service, which the process's link to its daemon carries.
+#[test]
+fn every_host_lends_outbound_connections() {
+    const CONNECTION: &str = <dyn ConnectionObject as Interface>::NAME;
+
+    for (host, mut objects) in hosts(ControllerContext::default()) {
+        instance(&mut objects);
+        assert!(
+            objects.startup(CONNECTION).is_some(),
+            "the {host} host lends no {CONNECTION}"
         );
     }
 }

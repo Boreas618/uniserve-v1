@@ -836,6 +836,13 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
              place their own ranks"
         );
     }
+    // A dial names one destination of the allowlist exactly, so an entry is one address.
+    for address in &config.server_config.egress {
+        anyhow::ensure!(
+            proto::config::dialable(address),
+            "`server_config.egress` entry {address:?} is no `<host>:<port>` or `unix:<path>` address"
+        );
+    }
     // A stated key is the token itself: an empty one would admit an empty bearer token.
     anyhow::ensure!(
         config
