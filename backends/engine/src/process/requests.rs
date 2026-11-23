@@ -724,8 +724,15 @@ mod tests {
 
     /// A control thread of the fixture's launch serving over `front` and `process`, whose engine
     /// runs one scheduler; the returned receiver reads what the control thread sends that
-    /// scheduler.
-    fn serving(front: UnixStream, process: UnixStream) -> (MainProcess, Receiver<Message>) {
+    /// scheduler, and the returned sender writes what the scheduler outputs.
+    fn serving(
+        front: UnixStream,
+        process: UnixStream,
+    ) -> (
+        MainProcess,
+        Receiver<Message>,
+        Sender<crate::scheduler::Output>,
+    ) {
         let launch = testkit::serving::launch();
         let config = &launch.engine_config;
         let mut main = MainProcess::new(
@@ -739,7 +746,7 @@ mod tests {
 
         // An engine of no rank: one scheduler, whose inbox the test reads.
         let (inbox, mailbox) = crossbeam_channel::unbounded();
-        let (_output, outputs) = crossbeam_channel::unbounded();
+        let (output, outputs) = crossbeam_channel::unbounded();
         let limits = proto::request::GenerationLimits::default();
         let ceilings = crate::scheduler::ceilings([]);
         let scheduling = proto::config::SchedulerConfig::of(
@@ -783,7 +790,7 @@ mod tests {
             streams: Arc::new(Vec::new()),
             shares_regions: None,
         });
-        (main, mailbox)
+        (main, mailbox, output)
     }
 
     /// The frame of front `front` that reports `events` of the request it names `local`
@@ -837,7 +844,7 @@ mod tests {
         for report_first in [false, true] {
             let (engine_front, _predecessor) = UnixStream::pair().unwrap();
             let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-            let (mut main, mailbox) = serving(engine_front, engine_process);
+            let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
             main.streams
                 .insert(ENGINE, RequestStream::new(0, PREDECESSOR, 0));
             main.named.insert((0, PREDECESSOR), ENGINE);
@@ -881,6 +888,75 @@ mod tests {
             );
             assert_eq!(main.streams[&ENGINE].front(), 1);
         }
+    }
+
+    /// An engine its daemon ends with `SIGTERM` tells its front that it drains before its
+    /// requests leave it as lost: a daemon reads a front's frames in order, so the loss finds the
+    /// engine no longer serving and its continuation waits for another engine, instead of being
+    /// submitted to this one again and lost a second time. The engine states that it stopped
+    /// once it closed, after the requests left.
+    #[test]
+    fn a_terminated_engine_drains_before_its_requests_leave_as_lost() {
+        let (engine_front, daemon_front) = UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+        let (mut main, mailbox, outputs) = serving(engine_front, engine_process);
+        main.streams
+            .insert(ENGINE, RequestStream::new(0, ENGINE, 0));
+
+        // The scheduler ends its request as the drain states, and stops at the shutdown.
+        let scheduler = std::thread::spawn(move || {
+            for message in mailbox {
+                match message {
+                    Message::Drain(cause, _, _, reply) => {
+                        let lost = Event::Migratable {
+                            cause,
+                            denoised_steps: 0,
+                            stored_layout: Vec::new(),
+                            lend: None,
+                        };
+                        outputs
+                            .send(crate::scheduler::Output::Events(vec![(ENGINE, lost)]))
+                            .unwrap();
+                        reply.send(()).unwrap();
+                    }
+                    Message::Shutdown => return,
+                    _ => {}
+                }
+            }
+        });
+
+        main.input(Input::Terminate);
+        let ending = main.ending.take().expect("SIGTERM ends the control thread");
+        assert!(main.end(ending).is_ok());
+        scheduler.join().unwrap();
+
+        // The engine closed its front once it stopped: every frame it wrote is read before the
+        // close.
+        let mut daemon = Connection::new(daemon_front).unwrap();
+        let mut frames = Vec::new();
+        while let Ok(Some(frame)) =
+            daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
+        {
+            frames.push(match frame.kind {
+                Some(from_engine::Kind::State(state))
+                    if state.state == wire::EngineState::Draining as i32 =>
+                {
+                    "draining"
+                }
+                Some(from_engine::Kind::State(state))
+                    if state.state == wire::EngineState::Stopped as i32 =>
+                {
+                    "stopped"
+                }
+                Some(from_engine::Kind::Event(wire::Event {
+                    kind: Some(wire::event::Kind::Migratable(lost)),
+                    ..
+                })) if lost.cause == proto::request::wire::MigrationCause::Loss as i32 => "lost",
+                // What else the engine states as it ends (its metrics) orders nothing here.
+                _ => continue,
+            });
+        }
+        assert_eq!(frames, ["draining", "lost", "stopped"]);
     }
 
     /// A request that names a scheduler of the engine goes to it, whatever the load.

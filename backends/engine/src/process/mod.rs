@@ -2140,7 +2140,23 @@ impl MainProcess {
     /// continues each from its record on the engine that serves next. The requests' terminals
     /// reach the daemon with the schedulers' other outputs as the engine closes; a request whose
     /// shutdown ended it as aborted would end its response instead.
+    ///
+    /// Every front is first told that the engine drains (`Draining`: it admits nothing more and
+    /// its requests leave as migratable). A front reads its frames in order, so a daemon that
+    /// reads a request's loss reads this engine as no longer serving and holds the continuation
+    /// until another engine serves; told only after, as `Stopped` once the engine closed, it
+    /// would submit the continuation to this engine again, which loses it a second time and
+    /// counts a second loss against the request's `max_migrations`. `Stopped` stays the report
+    /// that the engine closed, which proves its end to the daemon.
     fn lose_requests(&mut self) {
+        if self.engine.is_none() {
+            return;
+        }
+        self.broadcast(&from_engine::Kind::State(wire::State {
+            state: wire::EngineState::Draining as i32,
+            info: None,
+            error: String::new(),
+        }));
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
