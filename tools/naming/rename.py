@@ -14,8 +14,12 @@ The run is deterministic: the same tree and mapping give the same result,
 and a second run changes nothing. A build error after the run names a use of
 a renamed item outside its entry's `paths` (code that moved or appeared since
 the entry was written): widen that entry's `paths` and run it again on the
-tree before the rename. `specs/ownership.md`, which Git ignores, is renamed
-when it is present.
+tree before the rename. `cargo check` does not build the packages under
+`packages/`, which the engine compiles to WebAssembly: `cargo test -p engine
+--lib process::` builds the built-in packages and the registry's test
+deployment from the renamed tree, under a cache of its own
+(`XDG_CACHE_HOME`). `specs/ownership.md`, which Git ignores, is renamed when
+it is present.
 
 The mapping (`tools/naming/names.toml` by default) holds the decisions as
 entries, all applied in one deterministic pass over every tracked text file of
@@ -703,8 +707,13 @@ class FileRewriter:
         if free and r.when != "qualified" and self.in_use(start, end):
             return True
         declared = self.declared(start, r.when)
-        if declared and r.impl and language(self.path) == "c":
-            return bool(self.impl_at(start) & set(r.impl))
+        if declared and r.impl:
+            # `impl` names Rust types: a declaration is the item's only inside
+            # an `impl` block of one of them, so a declaration in another
+            # language (a Python `def` of the same name) is another item.
+            return language(self.path) == "c" and bool(
+                self.impl_at(start) & set(r.impl)
+            )
         # A variant is declared on its own line of its enum, never after a
         # keyword: a type of the same name declared there is another item.
         if declared and r.when != "qualified":

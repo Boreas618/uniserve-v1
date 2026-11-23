@@ -4311,8 +4311,8 @@ replace = "child::Result::\\1"
 id = "v-lend"
 area = "vocabulary"
 paths = ["backends/registry/src/mount_table.rs"]
-pattern = "(use evoserve_core::permission_map::\\{\\s*)(?!self,)"
-replace = "\\1self, "
+pattern = "(use evoserve_core::permission_map::\\{)(?!\\s*self,)(\\s*)"
+replace = "\\1\\2self, "
 
 [[literal]]
 id = "v-lend"
