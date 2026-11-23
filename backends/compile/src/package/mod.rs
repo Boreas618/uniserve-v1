@@ -66,8 +66,7 @@ pub fn builtins() -> anyhow::Result<proto::config::Package> {
     // Every engine builds the built-in packages' module from the copy of what was digested here,
     // as it builds a deployment's.
     if !copy::held(&digest, &directory)? {
-        copy::write(&digest, &contents(files)?)
-            .context("keeping the source of the built-in packages")?;
+        copy::keep(&digest, files).context("keeping the source of the built-in packages")?;
     }
     Ok(proto::config::Package {
         directory: directory.to_string_lossy().into_owned(),
@@ -553,19 +552,6 @@ impl Content {
     }
 }
 
-/// The bytes of every file of `files`, a module's source ([`Read::files`]), by its absolute path
-/// as a copy names it ([`copy::write`]).
-///
-/// # Errors
-///
-/// As [`Content::bytes`].
-pub fn contents(files: BTreeMap<PathBuf, Content>) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    files
-        .into_iter()
-        .map(|(path, content)| Ok((path.to_string_lossy().into_owned(), content.bytes()?)))
-        .collect()
-}
-
 /// What the module of the package in `directory` is built from, its digest and the kernel sources
 /// of its path packages: the lowercase hexadecimal SHA-256 over the SHA-256 of its workspace's
 /// lockfile, then, for every path package the root package depends on transitively (itself
@@ -899,9 +885,14 @@ mod tests {
     #[test]
     fn the_copy_of_the_built_in_packages_loads_as_a_workspace() {
         let builtins = builtins().unwrap();
-        let copy =
-            service::module_source(&builtins.digest, Path::new(&builtins.directory)).unwrap();
-        assert_ne!(copy, Path::new(&builtins.directory));
+        let placed = tempfile::tempdir().unwrap();
+        for (path, bytes) in copy::read(&builtins.digest).unwrap() {
+            let file = placed.path().join(copy::relative(&path).unwrap());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        let directory = copy::relative(&builtins.directory).unwrap();
+        let copy = placed.path().join(directory);
         let lockfile = workspace_root(&copy).join(LOCKFILE);
         metadata(&copy, &lockfile).unwrap();
     }

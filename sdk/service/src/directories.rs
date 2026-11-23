@@ -84,37 +84,18 @@ pub fn keep_kernel_source(digest: &str, bytes: &[u8]) -> io::Result<()> {
     std::fs::rename(&staged, &kept)
 }
 
-/// This host's copy of the source of digest `digest` that a deployment's module is built from:
-/// `$XDG_CACHE_HOME/evoserve/sources/<digest>`, under which every file
-/// lies at its absolute path on the deployment's leader, so the root package and the path
-/// packages it names by relative paths keep their places to one another. The daemon of a node of
-/// a deployment of several nodes writes it, from the leader's, before an engine there builds the
-/// module.
+/// This host's copies of the sources deployments' modules are built from:
+/// `$XDG_CACHE_HOME/evoserve/sources`, which holds the sealed tree of each source's digest, naming
+/// every file at its absolute path on the deployment's leader by the object that holds its bytes,
+/// and the objects, each named by the SHA-256 of its bytes (`compile::package::copy`). The daemon
+/// that reads a package writes its copy, and the daemon of every other node of a deployment of
+/// several nodes the leader's, before an engine there builds the module from it.
 ///
 /// # Errors
 ///
 /// Fails when the cache directory is not stated ([`cache_directory`]).
-pub fn source_copy(digest: &str) -> io::Result<PathBuf> {
-    Ok(cache_directory()?.join(SOURCES).join(digest))
-}
-
-/// The directory this host builds the module of the root package `directory`, of source digest
-/// `digest`, from: the root package's place in this host's copy of the source
-/// ([`source_copy`]) once the host holds it, and `directory` itself otherwise, as the leader of
-/// a deployment of one node builds it. Every process of a host that builds a deployment's module
-/// (the daemon for its handlers, processors, controllers, probes and routing, the engines for
-/// the step loop) builds the same copy.
-///
-/// # Errors
-///
-/// Fails when the cache directory is not stated ([`cache_directory`]).
-pub fn module_source(digest: &str, directory: &Path) -> io::Result<PathBuf> {
-    let copy = source_copy(digest)?.join(directory.strip_prefix("/").unwrap_or(directory));
-    Ok(if copy.is_dir() {
-        copy
-    } else {
-        directory.to_path_buf()
-    })
+pub fn source_copies() -> io::Result<PathBuf> {
+    Ok(cache_directory()?.join(SOURCES))
 }
 
 /// The directory of the deployment `name` inside `directory`, one of EvoServe's own

@@ -54,8 +54,7 @@ pub use connection::{
     Wake, Waker, receive_buffer_bytes, wait_ready,
 };
 pub use directories::{
-    cache_directory, data_directory, deployment, keep_kernel_source, kernel_source, module_source,
-    source_copy,
+    cache_directory, data_directory, deployment, keep_kernel_source, kernel_source, source_copies,
 };
 pub use endpoint::{Endpoint, EndpointError};
 pub use mapping::Mapping;
