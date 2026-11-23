@@ -433,18 +433,15 @@ impl ShapeHost {
         (objects, host)
     }
 
-    pub(crate) fn begin_next(
-        &mut self,
-        prompt: u32,
-        generated: u32,
-        uncomputed: u32,
-        extra: HashMap<String, String>,
-    ) {
+    /// Serves the request `waiting` states to the model's `next` until [`Self::end_next`].
+    pub(crate) fn begin_next(&mut self, waiting: crate::package::Waiting) {
         self.record = Some(Record {
-            extra,
-            generated: u64::from(generated),
-            pending: u64::from(uncomputed),
-            prompt: u64::from(prompt),
+            extra: waiting.extra,
+            generated: u64::from(waiting.generated),
+            pending: u64::from(waiting.uncomputed),
+            prompt: u64::from(waiting.prompt),
+            computed: u64::from(waiting.computed),
+            in_flight: u64::from(waiting.in_flight),
         });
     }
 

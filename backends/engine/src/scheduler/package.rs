@@ -1002,10 +1002,7 @@ impl Scheduler {
             Some((_, Some(call))) => self.pending(request).min(call.positions()),
             _ => self.pending(request),
         };
-        let (computed, in_flight) = self
-            .core
-            .progress(request.id)
-            .unwrap_or((request.landed_tokens(), request.num_tokens_in_flight));
+        let (computed, in_flight) = self.progress_of(request);
         Fields {
             priority: request.input.priority(),
             arrived_at: monotonic_nanos(request.arrival),
@@ -1289,10 +1286,9 @@ impl Scheduler {
             .filter(|id| {
                 self.requests.get(id).is_some_and(|request| {
                     request.status != RequestStatus::Finished
-                        && self
-                            .next
-                            .get(id)
-                            .is_none_or(|(asked, _)| *asked != request.computed())
+                        && self.next.get(id).is_none_or(|(asked, _)| {
+                            *asked != (request.computed(), self.progress_of(request))
+                        })
                 })
             })
             .collect();
@@ -1302,7 +1298,8 @@ impl Scheduler {
             let Some(request) = self.requests.get(&id) else {
                 continue;
             };
-            let computed = request.computed();
+            let progress = self.progress_of(request);
+            let asked = (request.computed(), progress);
             let waiting = Waiting {
                 prompt: request.num_prompt_tokens,
                 generated: if request.queued {
@@ -1310,6 +1307,8 @@ impl Scheduler {
                 } else {
                     request.generated()
                 },
+                computed: progress.0,
+                in_flight: progress.1,
                 uncomputed: self.uncomputed(request),
                 extra: HashMap::new(),
             };
@@ -1321,7 +1320,7 @@ impl Scheduler {
             if next.is_none() {
                 ended.push(id);
             }
-            self.next.insert(id, (computed, next));
+            self.next.insert(id, (asked, next));
         }
 
         for id in ended {
@@ -1329,6 +1328,16 @@ impl Scheduler {
             self.finish(id, terminal);
         }
         Ok(())
+    }
+
+    /// `(computed, in_flight)` of `request` as the core's record states them: the positions whose
+    /// results reached the host, and those its steps on the device may still commit. A request
+    /// the core does not hold yet (one waiting for its admission) has computed what it landed and
+    /// has nothing in flight.
+    fn progress_of(&self, request: &Request) -> (u32, u32) {
+        self.core
+            .progress(request.id)
+            .unwrap_or((request.landed_tokens(), request.num_tokens_in_flight))
     }
 
     /// The tokens of `request` the base has not computed: the rest of its prompt, or the token it
