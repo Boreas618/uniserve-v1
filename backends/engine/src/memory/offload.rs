@@ -57,7 +57,7 @@ const HOST_ALIGNMENT: u64 = 4096;
 
 /// Which checkpoint tensors the blocks a rank keeps in host storage read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Scope {
+pub enum Scope {
     /// Every tensor: the block is the whole model, or reads a flat checkpoint's own shards.
     Whole,
     /// The tensors of these components, a pipeline's directories, which name a tensor's first
@@ -311,7 +311,7 @@ struct State {
 }
 
 /// A rank's offloaded layer stack: its plan, its weights' host storage and its device slots.
-pub(crate) struct HostLayers {
+pub struct HostLayers {
     plan: Plan,
     device: DeviceId,
     client: Arc<StorageClient>,

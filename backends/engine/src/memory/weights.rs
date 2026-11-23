@@ -304,7 +304,7 @@ impl WeightStore {
     ///
     /// A store that holds a stack already, no stack among the weights of the scope, or the
     /// refusal of the stack's slots or host storage.
-    pub(crate) fn offload(
+    pub fn offload(
         &self,
         loads: &[(WeightKey, bool, u64)],
         scope: &Scope,
