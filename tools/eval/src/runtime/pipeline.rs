@@ -517,13 +517,14 @@ async fn measure(
     let metrics_before: Arc<Mutex<Map<String, Value>>> = Arc::new(Mutex::new(Map::new()));
     let measured_from: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
     let snapshot = {
-        let (stores, metrics_before, measured_from) = (
+        let (client, stores, metrics_before, measured_from) = (
+            client.clone(),
             stores.clone(),
             Arc::clone(&metrics_before),
             Arc::clone(&measured_from),
         );
         async move {
-            let totals = server_totals(&stores, timeout).await?;
+            let totals = server_totals(&client, &stores, timeout).await?;
             *lock(&metrics_before) = totals;
             *lock(&measured_from) = wall();
             Ok(())
@@ -636,7 +637,7 @@ async fn measure(
         }
     }
     // Counters and provenance after the window.
-    let metrics_after = server_totals(&stores, timeout).await?;
+    let metrics_after = server_totals(&client, &stores, timeout).await?;
     let server_version = version(&client, &origins[0]).await;
 
     // A request a cancel change disconnected is the change's doing: counted
@@ -770,23 +771,24 @@ async fn measure(
     Ok(summary)
 }
 
-/// Each origin's counter totals ([`telemetry::totals`]), each store read
-/// within `within`; `null` for an origin without an admin socket, a server
-/// that reports no observations.
+/// Each origin's counter totals ([`telemetry::totals`]), each read within
+/// `within` from the exposition of the deployment's store; `null` for an
+/// origin without an admin socket, a server that reports no observation store.
 ///
 /// # Errors
 ///
 /// When an origin's store refuses the read or does not respond within
 /// `within`: the point's telemetry would be missing, so the point fails.
 async fn server_totals(
+    client: &reqwest::Client,
     stores: &[(String, Option<PathBuf>)],
     within: Duration,
 ) -> Result<Map<String, Value>> {
     let mut totals = Map::new();
     for (origin, socket) in stores {
         let read = match socket {
-            Some(socket) => Value::Object(
-                telemetry::totals(socket, within)
+            Some(_) => Value::Object(
+                telemetry::totals(client, origin, within)
                     .await
                     .with_context(|| format!("reading the counter totals of {origin}"))?,
             ),

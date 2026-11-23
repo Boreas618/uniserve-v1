@@ -1,6 +1,8 @@
 //! A deployment's admin API, an HTTP/1.1 server on a Unix socket: the harness
-//! observes through `/admin/query` alone (`docs/admin.md`); it changes the
-//! deployment by running its command again (`load`).
+//! reads the deployment's events and buckets through `/admin/query`
+//! (`docs/admin.md`) and its counter totals from the store's exposition at
+//! `/metrics` (`telemetry::totals`); it changes the deployment by running its
+//! command again (`load`).
 //!
 //! The observation store has two tables, `stats` (one metric value per time
 //! bucket) and `events` (one row per thing that happened); a statement is
