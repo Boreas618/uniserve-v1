@@ -80,10 +80,16 @@ pub const FORK_JOIN_THREADS: usize = 16;
 
 /// `work` applied to every item of `items`, on at most [`FORK_JOIN_THREADS`] scoped threads
 /// that each take the next item not yet taken (fork-join), the results in the items' order. A
-/// small batch runs on the calling thread alone. What a caller reads or writes many files with,
-/// each a round trip a network file system serves at its own latency.
+/// single item runs on the calling thread. What a caller reads, writes or syncs files with, each
+/// a round trip a network file system serves at its own latency: a sync of a few milliseconds
+/// costs far more than a thread's start, so even two items take a thread each.
+///
+/// The work is an update's preparation beside serving (reading a package, writing and staging
+/// its copies, instantiating its schedules), never serving itself, so its threads run at the
+/// lowest priority (`nice` 19): on a busy host a serving thread always takes a CPU first, and a
+/// preparation's burst of threads delays no step.
 pub fn fork_join<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = FORK_JOIN_THREADS.min(items.len() / 4);
+    let threads = FORK_JOIN_THREADS.min(items.len());
     if threads <= 1 {
         return items.iter().map(work).collect();
     }
@@ -92,6 +98,9 @@ pub fn fork_join<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
+                // `None` names the calling thread, whose nice value Linux keeps apart from its
+                // process's other threads; a priority that cannot be lowered leaves it as it is.
+                let _ = rustix::process::setpriority_process(None, 19);
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = items.get(index) else {
