@@ -1,0 +1,4443 @@
+# The naming decisions of the ownership design, as the rename tool applies
+# them (`python3 tools/naming/rename.py --help`). Each entry cites its decision
+# (`id`, the decision document's key) and the decision's source.
+#
+# Paths are those after the moves. `area` groups the entries by the part of
+# the tree they rename, in the order the renamed tree is committed.
+
+[settings]
+exclude = [
+    "artifacts/**",
+    "docs/minimax_h3/**",
+    "docs/names.md",
+    "tools/naming/**",
+    "**/LICENSE*",
+    "refs/**",
+]
+# Untracked design documents that share the vocabulary.
+extra = ["specs/ownership.md"]
+# The line limits of the formatters (rustfmt, ruff): a comment or docstring
+# paragraph a rename lengthens past them is filled again.
+line_length = { ".rs" = 100, ".py" = 80 }
+
+# source: vLLM 的 compute_hash 是“影响编译后计算的因素的哈希”，与 numerics 标识（工具链、目标、设备、内核源）一致；build_id
+# 只标识二进制本身，cache_salt 是请求级盐值。
+[[move]]
+id = "a-engine-numerics"
+area = "engine"
+from = "backends/engine/src/batch/numerics.rs"
+to = "backends/engine/src/batch/compute_hash.rs"
+
+# source: vLLM 的 compute_hash 是“影响编译后计算的因素的哈希”，与 numerics 标识（工具链、目标、设备、内核源）一致；build_id
+# 只标识二进制本身，cache_salt 是请求级盐值。
+[[move]]
+id = "a-engine-numerics"
+area = "engine"
+from = "backends/engine/src/scheduler/kv/tests/numerics.rs"
+to = "backends/engine/src/scheduler/kv/tests/compute_hash.rs"
+
+# source: 根词已定为 PermissionMap，模块名随之为 permission_map（Atmosphere 的扁平权限表）。
+[[move]]
+id = "a-core-mod-ledger"
+area = "vocabulary"
+from = "core/src/ledger/algebra.rs"
+to = "core/src/permission_map/pcm.rs"
+
+# source: 根词已定为 PermissionMap，模块名随之为 permission_map（Atmosphere 的扁平权限表）。
+[[move]]
+id = "a-core-mod-ledger"
+area = "vocabulary"
+from = "core/src/ledger"
+to = "core/src/permission_map"
+
+# source: 它就是 Atmosphere（SOSP '23）那张扁平 permission map：从资源到权限的权威映射，Verus 规格也按它的布局写；论文里称这个组件为
+# reference monitor（Anderson 1972），代码里的类型叫它持有的那张表。
+[[move]]
+id = "v-ledger"
+area = "vocabulary"
+from = "core/src/device_storage/ledger.rs"
+to = "core/src/device_storage/permission_map.rs"
+
+# source: 插件决定、核心执行的边界正是 Hydra 的策略/机制分离，brand 只是实现手段。
+[[move]]
+id = "a-core-mod-decision"
+area = "vocabulary"
+from = "core/src/decision.rs"
+to = "core/src/policy.rs"
+
+# source: 脚本检查三条分层规则，与 tools/layering 一致；deny.py 与 lints.py 各只覆盖部分规则。
+[[move]]
+id = "a-rules-tools-ownership-rules-py"
+area = "rules"
+from = "tools/ownership/rules.py"
+to = "tools/layering/layers.py"
+
+# source: 目录主体是分层规则检查，THE 分层最贴切；deny 只对应其中一条规则，ownership 指 E1 实验而非检查本身。
+[[move]]
+id = "a-rules-tools-ownership"
+area = "rules"
+from = "tools/ownership"
+to = "tools/layering"
+
+# source: 脚本把 trace 行转成评测数据集行，对应 vLLM benchmarks 的 dataset 概念；sample_requests 指随机采样，而本脚本是确定性转换。
+[[move]]
+id = "a-tools-tools-cases-memory-shifting-make-prompts-py"
+area = "tools"
+from = "tools/cases/memory-shifting/make_prompts.py"
+to = "tools/cases/unified-memory/make_dataset.py"
+
+# source: 脚本对一个已启动服务器跑一次服务评测，与 SGLang bench_serving 一致；MLPerf scenario 指负载模式而非单次运行。
+[[move]]
+id = "a-tools-tools-cases-memory-shifting-run-point-sh"
+area = "tools"
+from = "tools/cases/memory-shifting/run_point.sh"
+to = "tools/cases/unified-memory/bench_serving.sh"
+
+# source: 每秒抓取 /metrics 正是 Prometheus 的 scrape；sample 是数据点而非动作。
+[[move]]
+id = "a-tools-tools-cases-memory-shifting-sample-metrics-py"
+area = "tools"
+from = "tools/cases/memory-shifting/sample_metrics.py"
+to = "tools/cases/unified-memory/scrape_metrics.py"
+
+# source: 该案例比较的核心机制是 SGLang unified memory 与 EvoServe arena 的内存共享，名称点明比较对象；hybrid-kv-cache 是
+# vLLM 的另一实现，非本案参照。
+[[move]]
+id = "a-tools-tools-cases-memory-shifting"
+area = "tools"
+from = "tools/cases/memory-shifting"
+to = "tools/cases/unified-memory"
+
+# source: 按序串行运行多个参数点，对应 vLLM bench sweep；bench_serving 只指单次运行。
+[[move]]
+id = "a-tools-tools-cases-microbatches-measure-sh"
+area = "tools"
+from = "tools/cases/microbatches/measure.sh"
+to = "tools/cases/dual-batch-overlap/sweep.sh"
+
+# source: 与 memory-shifting 的 make_dataset.py 一致，脚本生成固定的数据集行。
+[[move]]
+id = "a-tools-tools-cases-microbatches-prompts-py"
+area = "tools"
+from = "tools/cases/microbatches/prompts.py"
+to = "tools/cases/dual-batch-overlap/make_dataset.py"
+
+# source: 案例测量的正是双微批重叠的端到端收益，与前述 DBO 推荐一致。
+[[move]]
+id = "a-tools-tools-cases-microbatches"
+area = "tools"
+from = "tools/cases/microbatches"
+to = "tools/cases/dual-batch-overlap"
+
+# source: 配置覆盖权重在 GPU 与主机间迁移，对应 migrate_pages；offload 只覆盖单向。
+[[move]]
+id = "a-verification-mc-moves"
+area = "verification"
+from = "tools/verification/device-storage/configs/MC_Moves.tla"
+to = "tools/verification/device-storage/configs/MC_Migrate.tla"
+
+# source: 配置覆盖权重在 GPU 与主机间迁移，对应 migrate_pages；offload 只覆盖单向。
+[[move]]
+id = "a-verification-mc-moves"
+area = "verification"
+from = "tools/verification/device-storage/configs/MC_Moves.cfg"
+to = "tools/verification/device-storage/configs/MC_Migrate.cfg"
+
+# source: TLAPS 证明模块按其证明的规格命名，且避免与已有 SchedProof.tla 混淆；下划线写法与仓库 *Proof 惯例不符。
+[[move]]
+id = "a-verification-core-proof"
+area = "verification"
+from = "tools/verification/scheduler/proof/CoreProof.tla"
+to = "tools/verification/scheduler/proof/SchedulerCoreProof.tla"
+
+# source: 模块陈述的是核心调度器的安全性质（Alpern–Schneider safety），且避开已存在的 SchedulerSafety.tla；另一候选冗长。
+[[move]]
+id = "a-verification-scheduler-core"
+area = "verification"
+from = "tools/verification/scheduler/properties/SchedulerCore.tla"
+to = "tools/verification/scheduler/properties/CoreSafety.tla"
+
+# source: 证明拆分无领域术语，按内容命名与调度器 SchedStepApply 等一致；编号无语义。
+[[move]]
+id = "a-verification-storage-step5"
+area = "verification"
+from = "tools/verification/device-storage/proof/StorageStep5.tla"
+to = "tools/verification/device-storage/proof/StorageStepAlloc.tla"
+
+# Everywhere: every authoritative record of resources is a permission map.
+# source: 它就是 Atmosphere（SOSP '23）那张扁平 permission map：从资源到权限的权威映射，Verus 规格也按它的布局写；论文里称这个组件为
+# reference monitor（Anderson 1972），代码里的类型叫它持有的那张表。
+[[vocab]]
+id = "v-ledger"
+area = "vocabulary"
+prose = true
+paths = ["**"]
+words = { ledger = "permission map", ledgers = "permission maps" }
+
+# In the PermissionMap, the handle tables that refine it and their consumers. `lender` becomes
+# `lessor`, the party granting a lease. The buffer pool's KV lends, which carry a lease of their
+# own, keep their name (see the hand-back report).
+# source: 借出带期限、带读写属性、可撤销、到期失效——这正是 lease：Hubris 的 IPC lease 按读/写属性在调用期间借出内存并在回复时撤销，Gray &
+# Cheriton 的 lease 有 term 和 expiry；和后面的 expiry、revoke、fencing 是同一套词。
+[[vocab]]
+id = "v-lend"
+area = "vocabulary"
+prose = true
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+words = { lend = "lease", lends = "leases", lent = "leased", lending = "leasing", lender = "lessor", lenders = "lessors", loan = "lease", loans = "leases", lendable = "leasable", unlent = "unleased" }
+
+# source: 一方手里对一个资源的整份、份额或只读份额，正是 Boyland 的分数权限和 Verus 的 tracked permission；不选 capability，因为
+# ownership.md §4.11 正是以 capability 可复制、难撤销为理由才改用所有权。
+[[vocab]]
+id = "v-fragment"
+area = "vocabulary"
+prose = true
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+words = { fragment = "permission", fragments = "permissions" }
+
+# Decided `Lifetime` (the user's fixed vocabulary; the saved vocabulary record still reads
+# `LeaseTerm`).
+# source: 既然借出叫 lease，结束条件就用 Gray & Cheriton 的 lease term；RustBelt 的 lifetime 留给证明里讲借用的地方。
+[[vocab]]
+id = "v-term"
+area = "vocabulary"
+prose = true
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+protect = ["\\bin terms of\\b", "\\b(long|short|near)-term\\b", "\\bterms? of art\\b", "\\bin [\\w']+ terms\\b", "\\bevery other term\\b"]
+words = { term = "lifetime", terms = "lifetimes" }
+
+# source: Lampson、Abadi、Burrows、Wobber（TOCS '92）：权利归属的主体就是 principal；不选 domain，因为 daemon 里已有
+# failure domain，会混淆。
+[[vocab]]
+id = "v-holder"
+area = "vocabulary"
+prose = true
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+words = { holder = "principal", holders = "principals" }
+
+# Decided `Completion` (the user's fixed vocabulary; the saved vocabulary record still reads
+# `DeadToken`). E1's measurement evidence keeps its word.
+# source: Rule 3 和定理 5 的证明里用的就是 RustBelt 的 †κ（dead token）：只有寿命真正结束时才拿得到；代码和论文用同一个词。
+[[vocab]]
+id = "v-evidence"
+area = "vocabulary"
+prose = true
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+exclude = ["tests/ownership/defects.toml", "tools/layering/e1*", "tools/ownership/e1*", "tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+words = { evidence = "completion" }
+
+# source: 持有这枚凭证的一方负责收回已结束持有者的资源，等同 Unix 的 reaper（PR_SET_CHILD_SUBREAPER）；凭证用
+# exited/expired/timed_out 回应，读作“reaper 报告退出”。
+[[vocab]]
+id = "v-watch"
+area = "vocabulary"
+prose = true
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+words = { watch = "reaper", watches = "reapers" }
+
+# source: 这枚凭证只能用“撤销已完成”来回应，正是 seL4 的 revoke 语义；fencing token 在 Kleppmann 那里是附在写上的递增号，我们这里由
+# generation 承担。
+[[vocab]]
+id = "v-fence"
+area = "vocabulary"
+prose = true
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+words = { fence = "revocation", fences = "revocations", fenced = "revoked", fencing = "revoking" }
+
+# Identifiers only: the prose `element` of a resource algebra keeps Iris's word.
+# source: 这个枚举是 PCM 的载体集（carrier set）：Unit、Excl、Frac、Ag、Invalid；Verus 的 PCM 示例也用 *Carrier
+# 命名这种类型。Permission 已留给上面的“一份权限”。
+[[vocab]]
+id = "v-element"
+area = "vocabulary"
+paths = ["core/src/permission_map/**", "core/src/handles/**", "core/src/handles.rs", "backends/registry/src/mount_table.rs", "core/src/lib.rs"]
+words = { element = "carrier", elements = "carriers" }
+
+# source: 把借出的独占位置按插件的选择重新指派，主要是页和请求到组的映射，对应 mremap 与 L4 的重新映射；rearrange 不是领域术语。
+[[vocab]]
+id = "v-rearrange"
+area = "vocabulary"
+prose = true
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+words = { rearrange = "remap", rearranges = "remaps", rearranged = "remapped", rearranging = "remapping", rearrangement = "remapping", rearrangements = "remappings" }
+
+# source: 本身就是事务里的成名术语，语义一致。
+[[kept]]
+id = "v-commit"
+name = "commit"
+
+# source: RCU 的 publish（rcu_assign_pointer）正是“发布后只读共享”；seal 偏向“不可再改”，少了共享这一层。
+[[kept]]
+id = "v-publish"
+name = "publish"
+
+# source: Linux mm 的 page reclaim、内存回收文献的标准说法，语义一致。
+[[kept]]
+id = "v-reclaim"
+name = "reclaim"
+
+# source: Unix 与 Plan 9 的 mount point，语义一致。
+[[kept]]
+id = "v-mount"
+name = "mount point"
+
+# source: Hubris TaskId 里的 generation、generational index，语义一致；badge 在 seL4 里是区分持有者而不是区分复用。
+[[kept]]
+id = "v-generation"
+name = "generation"
+
+# source: 子进程周期性报告仍在解析，即 Raft/故障检测器意义上的心跳间隔；TCP keepalive 是传输层探测而非应用进度报告。
+[[rename]]
+id = "a-download-heartbeat"
+area = "download"
+from = "HEARTBEAT"
+to = "HEARTBEAT_INTERVAL"
+paths = ["backends/download/**"]
+
+# source: 心跳故障检测器在超时内未收到心跳即判定失效，正是“沉默过久视为卡死”；ZooKeeper 会话超时与 gRPC keepalive 超时语义更窄。
+[[rename]]
+id = "a-download-silence"
+area = "download"
+from = "SILENCE"
+to = "HEARTBEAT_TIMEOUT"
+paths = ["backends/download/**"]
+
+# source: 该响应每个心跳发送一次、只表明仍在工作，与 HEARTBEAT 常量配套；HTTP 102 只发送一次中间响应。
+[[rename]]
+id = "a-download-response-resolving"
+area = "download"
+from = "Resolving"
+to = "Heartbeat"
+when = "qualified"
+owners = ["Response"]
+def = ["backends/download/src/protocol.rs"]
+paths = ["backends/download/**"]
+
+# source: 函数把 Triton 的缓存目录放进作业工作区，TRITON_CACHE_DIR 是其直接对应名，triton_home 还包含 dump/override
+# 目录但不如前者常见。
+[[rename]]
+id = "a-compile-workspace-caches"
+area = "compile"
+from = "workspace_caches"
+to = "triton_cache_dir"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 加载前对照记录校验文件正是 Linux IMA appraisal 的含义，verify 泛指离线校验。
+[[rename]]
+id = "a-compile-cache-verify"
+area = "compile"
+from = "verify"
+to = "appraise"
+when = "call"
+impl = ["Cache"]
+receivers = ["cache"]
+owners = ["Cache"]
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 沙箱只允许改写单个文件正是 Landlock LANDLOCK_ACCESS_FS_WRITE_FILE 规则，bind 还意味着挂载。
+[[rename]]
+id = "a-compile-child-writable-file"
+area = "compile"
+from = "writable_file"
+to = "allow_write_file"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 错误表示宿主无法提供沙箱，正是 Landlock 返回 EOPNOTSUPP 的情形，unconfined 指进程状态而非能力缺失。
+[[rename]]
+id = "a-compile-error-unconfined"
+area = "compile"
+from = "Unconfined"
+to = "Unsupported"
+when = "qualified"
+owners = ["Error"]
+def = ["backends/compile/src/child.rs"]
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 子进程输出流的去向（捕获、文件、丢弃）正是 Rust std process::Stdio 的语义，Redirection 是 shell 语法概念。
+[[rename]]
+id = "a-compile-sink"
+area = "compile"
+from = "Sink"
+to = "Stdio"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 子进程以退出、超时或 OOM 被杀结束，恰好是 systemd Result= 的取值集合，WaitStatus 不包含超时与 OOM。
+[[rename]]
+id = "a-compile-outcome"
+area = "compile"
+from = "Outcome"
+to = "Result"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 超出常驻内存上限被全部杀死对应 cgroup v2 memory.events 的 oom_kill，OomKilled 与之等价但前者是内核计数名。
+[[rename]]
+id = "a-compile-outcome-memory-exceeded"
+area = "compile"
+from = "MemoryExceeded"
+to = "OomKill"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 错误覆盖封存与校验两类失败，Linux 完整性子系统（IMA/EVM）统称 integrity，Verity 只指 fs-verity 一种机制。
+[[rename]]
+id = "a-compile-error-seal"
+area = "compile"
+from = "Seal"
+to = "Integrity"
+when = "qualified"
+owners = ["Error"]
+def = ["backends/compile/src/lib.rs"]
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 仅本用户可读、存放密钥的目录正是 systemd 的 $CREDENTIALS_DIRECTORY，keyring 是内核内存中的密钥环而非目录。
+[[rename]]
+id = "a-compile-key-directory"
+area = "compile"
+from = "key_directory"
+to = "credentials_directory"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 读取前先校验内容正是 fs-verity 的验证读，read_appraised 侧重打开时的评估。
+[[rename]]
+id = "a-compile-read-file"
+area = "compile"
+from = "read_file"
+to = "read_verified"
+when = "call"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 封存使文件只读并记录摘要，与 FS_IOC_ENABLE_VERITY 的效果一致，memfd seal 不记录摘要，Nix 名称过长。
+[[rename]]
+id = "a-compile-seal-tree"
+area = "compile"
+from = "seal_tree"
+to = "enable_verity"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 与 Cache::verify 的选择一致，IMA appraisal 即对照记录的度量值检查。
+[[rename]]
+id = "a-compile-verify-tree"
+area = "compile"
+from = "verify_tree"
+to = "appraise"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 独占写/共享读的锁正是 flock(2) LOCK_EX/LOCK_SH，lock_tree 比 flock_tree 不绑定具体系统调用。
+[[rename]]
+id = "a-compile-hold-tree"
+area = "compile"
+from = "hold_tree"
+to = "lock_tree"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 解封让目录重新可写，对应清除 FS_IMMUTABLE_FL，FITHAW 是解冻整个文件系统。
+[[rename]]
+id = "a-compile-unseal"
+area = "compile"
+from = "unseal"
+to = "clear_immutable"
+when = "call"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: Rust std 的 remove_dir_all 正是递归删除目录树，delete_path 是 Nix 内部函数，知名度较低。
+[[rename]]
+id = "a-compile-remove-tree"
+area = "compile"
+from = "remove_tree"
+to = "remove_dir_all"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 读者信任树的两种方式正对应 IMA/EVM 评估的本机 HMAC 与内容哈希，Integrity 更宽泛。
+[[rename]]
+id = "a-compile-trust"
+area = "compile"
+from = "Trust"
+to = "Appraisal"
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 缺少封存记录正是 IMA 的 INTEGRITY_NOLABEL，NotFound 不区分“文件不存在”和“未封存”。
+[[rename]]
+id = "a-compile-refused-unsealed"
+area = "compile"
+from = "Unsealed"
+to = "NoLabel"
+when = "qualified"
+owners = ["Refused"]
+def = ["backends/compile/src/seal.rs"]
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: 内容与记录不符正是 IMA 的 INTEGRITY_FAIL，Modified 来自 Nix 的提示文本而非标识符。
+[[rename]]
+id = "a-compile-refused-altered"
+area = "compile"
+from = "Altered"
+to = "IntegrityFail"
+when = "qualified"
+owners = ["Refused"]
+def = ["backends/compile/src/seal.rs"]
+paths = ["backends/compile/**", "backends/registry/src/build.rs", "backends/registry/src/instance.rs", "backends/ops/src/dispatch.rs", "backends/daemon/src/package/mod.rs", "backends/daemon/src/package/copy.rs", "backends/daemon/src/package/index.rs", "backends/engine/src/modules/mod.rs"]
+
+# source: HF transformers 与 vLLM 都把预处理图像的组件称为 image_processor，与检查点的图像处理器一致；ProcessorMixin 还包括分词器。
+[[rename]]
+id = "a-models-vision-tower-with-images"
+area = "models"
+from = "with_images"
+to = "with_image_processor"
+paths = ["packages/models/**"]
+
+# source: HF 预处理配置用 image_mean/image_std 表示每通道均值与标准差，与返回值一致；normalize 是操作名，fused 前缀是私有实现细节。
+[[rename]]
+id = "a-models-image-rules-pixel-normalization"
+area = "models"
+from = "pixel_normalization"
+to = "mean_std"
+paths = ["packages/models/qwen3-vl/**"]
+
+# One entry for `Dspark::rates` and `Mtp::rates`, both decided `acceptance_rates`.
+# source: Leviathan 等定义的接受率 α 与 vLLM 按位置的接受率就是每个草稿深度的接受率；draft_acceptance_rate 是 v0 的单一汇总指标。
+[[rename]]
+id = "a-models-dspark-rates"
+area = "models"
+from = "rates"
+to = "acceptance_rates"
+when = "call"
+impl = ["Dspark", "Mtp"]
+receivers = ["dspark", "mtp", "self\\.dspark", "self\\.mtp", "drafter"]
+owners = ["Dspark", "Mtp"]
+paths = ["packages/models/deepseek-v41/**", "packages/models/qwen36/**"]
+
+# Mtp::rates → acceptance_rates: the entry of a-models-dspark-rates renames it.
+[[alias]]
+id = "a-models-mtp-rates"
+same_as = "a-models-dspark-rates"
+
+# source: 词根已定为 Completion：结束凭证。
+[[rename]]
+id = "a-ledger-evidence"
+area = "permission-map"
+from = "Evidence"
+to = "Completion"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 超时只是报告而非结束凭证，正是 Chandra–Toueg 失效检测器“怀疑”的含义；Timeout/ETIMEDOUT 暗示操作已失败。
+[[rename]]
+id = "a-ledger-timeout"
+area = "permission-map"
+from = "Timeout"
+to = "Suspicion"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 词根已定为 remap：Rearrangement → Remapping。
+[[rename]]
+id = "a-ledger-rearrangement"
+area = "permission-map"
+from = "Rearrangement"
+to = "Remapping"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 词根已定：Output::Watch → Output::Reaper。
+[[rename]]
+id = "a-ledger-output-watch"
+area = "permission-map"
+from = "Watch"
+to = "Reaper"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 词根已定：Output::Fence → Output::Revocation。
+[[rename]]
+id = "a-ledger-output-fence"
+area = "permission-map"
+from = "Fence"
+to = "Revocation"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: Linux quotactl 的配额正是“上限加已用量”，与 Quota{limit, drawn} 一致；cgroup 是层级控制组，untyped 是内存区域。
+[[kept]]
+id = "a-ledger-quota-get"
+name = "quota"
+
+# source: 词根已定为 Lifetime（RustBelt），其中生命周期令牌 [κ] 表示 κ 存活；is_valid 对应租约期限语义。
+[[rename]]
+id = "a-ledger-is-live"
+area = "permission-map"
+from = "is_live"
+to = "is_alive"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 按挂载点保留的词根，被后续挂载遮住的下层挂载在 Linux 中称为 overmounted；beneath 只是 move_mount 的标志名。
+[[rename]]
+id = "a-ledger-covered"
+area = "permission-map"
+from = "covered"
+to = "overmounted"
+when = "call"
+impl = ["Ledger", "PermissionMap"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 参考监视器的访问矩阵中受保护的实体称为 object（Lampson 1971），与 PermissionMap 词根一致；Linux struct resource
+# 专指物理地址区间。
+[[rename]]
+id = "a-ledger-resources"
+area = "permission-map"
+from = "resources"
+to = "objects"
+when = "call"
+impl = ["Ledger", "PermissionMap"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 与 quota 访问器一致，Linux quotactl 的按 id 配额；cgroups 是层级结构。
+[[kept]]
+id = "a-ledger-quotas"
+name = "quotas"
+
+# source: 词根已定：Ledger::loans → PermissionMap::leases。
+[[rename]]
+id = "a-ledger-loans"
+area = "permission-map"
+from = "loans"
+to = "leases"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 词根已定：Loan::holder → Lease::principal。
+[[rename]]
+id = "a-ledger-loan-holder"
+area = "permission-map"
+from = "holder"
+to = "principal"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 词根已定：Loan::term → Lease::lifetime。
+[[rename]]
+id = "a-ledger-loan-term"
+area = "permission-map"
+from = "term"
+to = "lifetime"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 每项是 (资源, 访问)，即已定词根 Permission；capabilities 属 seL4 的能力模型，与已定词根不一致。
+[[rename]]
+id = "a-ledger-loan-items"
+area = "permission-map"
+from = "items"
+to = "permissions"
+when = "call"
+impl = ["Loan", "Lease"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: NFSv4 的 DELEGRETURN 正是持有者归还委托，与归还全部 Permission 一致；replied 只覆盖 IPC 应答，relinquished
+# 的出处不确定。
+[[kept]]
+id = "a-ledger-loan-returned"
+name = "returned"
+
+# source: 词根已定为 remap：Loan::rearranged → Lease::remapped。
+[[rename]]
+id = "a-ledger-loan-rearranged"
+area = "permission-map"
+from = "rearranged"
+to = "remapped"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 词根已定：Loan::rearrange → Lease::remap。
+[[rename]]
+id = "a-ledger-loan-rearrange"
+area = "permission-map"
+from = "rearrange"
+to = "remap"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# Watch::term → lifetime: the entry of a-ledger-loan-term renames it.
+[[alias]]
+id = "a-ledger-watch-term"
+same_as = "a-ledger-loan-term"
+
+# Action::holder → principal: the entry of a-ledger-loan-holder renames it.
+[[alias]]
+id = "a-ledger-action-holder"
+same_as = "a-ledger-loan-holder"
+
+# source: 参考监视器裁决 principal 对 object 的访问（Lampson 1971; Anderson 1972），与已定词根
+# Principal/PermissionMap 配套；resource 是组件模型类型名。
+[[rename]]
+id = "a-ledger-action-resource"
+area = "permission-map"
+from = "resource"
+to = "object"
+when = "call"
+impl = ["Action"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: ENOENT/ZX_ERR_NOT_FOUND 即“所指对象不存在”，加上对象类别以区别 UnknownResource；FailedLookup 指能力空间查找失败。
+[[rename]]
+id = "a-ledger-refusal-unknown-quota"
+area = "permission-map"
+from = "UnknownQuota"
+to = "QuotaNotFound"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: ENOENT/ZX_ERR_NOT_FOUND 精确表示所指资源不存在；FailedLookup 指能力槽查找失败。
+[[rename]]
+id = "a-ledger-refusal-unknown-resource"
+area = "permission-map"
+from = "UnknownResource"
+to = "NotFound"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: EEXIST/ZX_ERR_ALREADY_EXISTS 正是“标识已被占用”；seL4_DeleteFirst 指目标槽被占，属能力槽语义。
+[[rename]]
+id = "a-ledger-refusal-resource-exists"
+area = "permission-map"
+from = "ResourceExists"
+to = "AlreadyExists"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: seL4_RevokeFirst 表示仍有派生能力未撤销，正对应资源部分仍被租出或发布；EBUSY 不说明原因。
+[[rename]]
+id = "a-ledger-refusal-not-whole"
+area = "permission-map"
+from = "NotWhole"
+to = "RevokeFirst"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: 按已定词根 lease 改写：资源不能按所请求的访问或生命周期租出；IllegalOperation/NotSupported 不说明是租出被拒。
+[[rename]]
+id = "a-ledger-refusal-not-lendable"
+area = "permission-map"
+from = "NotLendable"
+to = "NotLeasable"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: 挂载点词根保留，原名直接说明“一份租约跨两个挂载点”；CrossDevice(EXDEV) 是同构的领域先例，但会丢失“挂载点”这一已定词。
+[[kept]]
+id = "a-ledger-refusal-two-mount-points"
+name = "TwoMountPoints"
+
+# source: 按已定词根：EmptyLoan → EmptyLease；InvalidArgument 不指明是空租约。
+[[rename]]
+id = "a-ledger-refusal-empty-loan"
+area = "permission-map"
+from = "EmptyLoan"
+to = "EmptyLease"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: Zircon ZX_ERR_NO_RESOURCES 表示某类内核资源（如句柄编号）耗尽，正是代数或覆盖深度用完；EOVERFLOW 指数值溢出。
+[[rename]]
+id = "a-ledger-refusal-exhausted"
+area = "permission-map"
+from = "Exhausted"
+to = "NoResources"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: 按已定词根：UnknownLoan → UnknownLease；BadHandle/EBADF 是同义先例但不指明租约。
+[[rename]]
+id = "a-ledger-refusal-unknown-loan"
+area = "permission-map"
+from = "UnknownLoan"
+to = "UnknownLease"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: seL4_FailedLookup 表示调用者能力空间中找不到对应能力，正是租约不持有该资源的 Permission；NotOwner 已用于会话打开者。
+[[rename]]
+id = "a-ledger-refusal-not-held"
+area = "permission-map"
+from = "NotHeld"
+to = "FailedLookup"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: EPERM 的原文就是 'Operation not permitted'，原名已是领域术语；AccessDenied/EACCES 指权限位或句柄权限。
+[[kept]]
+id = "a-ledger-refusal-not-permitted"
+name = "NotPermitted"
+
+# source: 按已定词根：WrongTerm → WrongLifetime；IllegalOperation 不指明是生命周期不符。
+[[rename]]
+id = "a-ledger-refusal-wrong-term"
+area = "permission-map"
+from = "WrongTerm"
+to = "WrongLifetime"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: Zircon ZX_ERR_BAD_STATE 即“对象当前状态下操作无效”，与内容不是提交/发布/回收所需状态一致；IllegalOperation 指操作对对象类型无效。
+[[rename]]
+id = "a-ledger-refusal-wrong-content"
+area = "permission-map"
+from = "WrongContent"
+to = "BadState"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: Zircon ZX_ERR_WRONG_TYPE 正是“对象类型不对”；seL4_InvalidCapability 还包括能力无效等其它情形。
+[[rename]]
+id = "a-ledger-refusal-wrong-kind"
+area = "permission-map"
+from = "WrongKind"
+to = "WrongType"
+when = "qualified"
+owners = ["Refusal", "Error"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "backends/engine/src/scheduler/package.rs"]
+
+# source: seL4_Untyped_Retype 从 untyped 内存按大小创建对象，与从配额按数量创建资源一致；Charge 只记账不创建对象。
+[[rename]]
+id = "a-ledger-input-draw"
+area = "permission-map"
+from = "Draw"
+to = "Retype"
+when = "qualified"
+owners = ["Input"]
+def = ["core/src/permission_map/machine.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 挂载点词根保留，umount 叠挂载时露出下层挂载正是本输入；Unbind 指驱动解绑。
+[[kept]]
+id = "a-ledger-input-unmount"
+name = "Unmount"
+
+# source: 词根已定：Input::Rearrange → Input::Remap。
+[[rename]]
+id = "a-ledger-input-rearrange"
+area = "permission-map"
+from = "Rearrange"
+to = "Remap"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# The module, whose file moves to `core/src/permission_map/pcm.rs`.
+# source: 该模块实现 vstd 的 PCM 与 ResourceAlgebra，模块名随 vstd::pcm 最直接；cmra 是 Iris 的步进索引版本，此处没有步进索引。
+[[rename]]
+id = "a-ledger-mod-algebra"
+area = "vocabulary"
+from = "algebra"
+to = "pcm"
+when = "path"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 模块存放定理 1–5 的陈述与证明，Coq/Isabelle 与 seL4 证明都以 theorem 命名；lemmas 应留给辅助引理。
+[[kept]]
+id = "a-ledger-mod-theorems"
+name = "theorems"
+
+# source: Rust 的 PoisonError 表示持有者中途异常结束、数据不可信，正是借方未归还就结束后内容不可读；Uninit 只覆盖新建情形。
+[[rename]]
+id = "a-ledger-content-undefined"
+area = "permission-map"
+from = "Undefined"
+to = "Poisoned"
+when = "qualified"
+owners = ["Content", "Value"]
+def = ["core/src/permission_map/model.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: Iris 的 Excl 正是独占整体（可写、释放、复用）；Boyland 的 Full 与 RustBelt 的 Unique 同义，但 Exclusive 与代数里的
+# Excl 一致。
+[[rename]]
+id = "a-ledger-access-whole"
+area = "permission-map"
+from = "Whole"
+to = "Exclusive"
+when = "qualified"
+owners = ["Access"]
+def = ["core/src/permission_map/model.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# Access::Rearrange → Remap: the entry of a-ledger-input-rearrange renames it.
+[[alias]]
+id = "a-ledger-access-rearrange"
+same_as = "a-ledger-input-rearrange"
+
+# The PermissionMap's type and its re-export `evoserve_core::Term`, which the registry and the
+# engine's package host use.
+# source: 词根已定为 Lifetime（RustBelt）。
+[[rename]]
+id = "a-ledger-term"
+area = "vocabulary"
+from = "Term"
+to = "Lifetime"
+paths = ["**/*.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md", "docs/**"]
+
+# source: 按已定词根：Term::CrossHost → Lifetime::CrossHost；Remote 只说远端访问，Lease 会与租约词根重复。
+[[kept]]
+id = "a-ledger-term-cross-host"
+name = "CrossHost"
+
+# source: 词根已定为 Principal（Lampson et al. TOCS '92）。
+[[rename]]
+id = "a-ledger-holder"
+area = "permission-map"
+from = "Holder"
+to = "Principal"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 按已定词根：Holder::Core → Principal::Core；Kernel/Auth 与参考监视器身份重复或含义不同。
+[[kept]]
+id = "a-ledger-holder-core"
+name = "Core"
+
+# source: 插件就是 Wasm 模块实例，Instance 精确；Guest 是虚拟化语境的泛称。
+[[rename]]
+id = "a-ledger-holder-plugin"
+area = "permission-map"
+from = "Plugin"
+to = "Instance"
+when = "qualified"
+owners = ["Holder", "Principal"]
+def = ["core/src/permission_map/model.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 挂载点词根保留，挂载在挂载点上的实现直接称 Implementation 与 Input::Mount 的字段一致；Driver/Mount 都会引入别的对象类型。
+[[kept]]
+id = "a-ledger-holder-implementation"
+name = "Implementation"
+
+# source: 在途的拷贝或设备批次对应 NIXL 传输请求 / dmaengine 事务；InFlight 是 TCP 的数据量概念。
+[[rename]]
+id = "a-ledger-kind-flight"
+area = "permission-map"
+from = "Flight"
+to = "Transfer"
+when = "qualified"
+owners = ["Kind", "ObjectType"]
+def = ["core/src/permission_map/model.rs"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 挂载点词根保留不变。
+[[kept]]
+id = "a-ledger-kind-mount-point"
+name = "MountPoint"
+
+# source: JNI 的 PopLocalFrame 释放最内层帧创建的全部局部引用，与结束最内层嵌套调用借出的句柄一致；exit_call 只是对组件模型行为的描述。
+[[rename]]
+id = "a-handles-unnest"
+area = "handles"
+from = "unnest"
+to = "pop_frame"
+paths = ["**/*.rs"]
+
+# source: Kubernetes 的 binding cycle 表示已选定、正在异步落位且不再被调度拒绝，与“已开始放置内存、不能再 reject”最接近；vLLM 的状态专指等待远端
+# KV。
+[[rename]]
+id = "a-sdk-request-admitting"
+area = "sdk"
+from = "admitting"
+to = "binding"
+when = "call"
+impl = ["Request"]
+paths = ["sdk/evoserve/**", "packages/**", "tests/**"]
+
+# source: Linux file->private_data 是驱动在多次调用之间保存的每连接状态，与“为下一次调用保留协议状态”一致；Mach continuation
+# 指线程恢复函数，含义更宽。
+[[rename]]
+id = "a-sdk-response-keeping"
+area = "sdk"
+from = "keeping"
+to = "with_private_data"
+when = "call"
+impl = ["Response"]
+paths = ["sdk/evoserve/**", "packages/**", "tests/**"]
+
+# source: 投机解码文献（Leviathan 等）统一称 acceptance rate，按深度给出即一组 rates；vLLM 的 per-position 是统计日志名而非 API。
+[[rename]]
+id = "a-sdk-checkpoint-acceptance"
+area = "sdk"
+from = "checkpoint_acceptance"
+to = "checkpoint_acceptance_rates"
+paths = ["packages/models/**", "sdk/evoserve/**", "backends/engine/**"]
+
+# source: vLLM v1 allocate_slots 的 num_lookahead_tokens 正是“超过已提交位置、本步写入的位置数”；lookahead_slots 是 v0
+# 旧称。
+[[rename]]
+id = "a-sdk-context-ahead-positions"
+area = "sdk"
+from = "ahead_positions"
+to = "lookahead_tokens"
+paths = ["**/*.rs"]
+
+# source: 与 reads_ahead 同一概念，采用同一术语 MTP 深度；shift 只表达移一位。
+[[rename]]
+id = "a-sdk-context-after-positions"
+area = "sdk"
+from = "after_positions"
+to = "mtp_depth"
+paths = ["**/*.rs"]
+
+# source: 连接已无待写帧即可移交，对应 POSIX tcdrain/SIOCOUTQ 为零的“已排空”；is_flushed 指用户缓冲刷新，层次更低。
+[[rename]]
+id = "a-service-connection-passes-on"
+area = "service"
+from = "passes_on"
+to = "drained"
+paths = ["sdk/service/**", "backends/**", "cli/**", "tests/**", "core/**"]
+
+# source: POSIX mmap 映射一个文件描述符即此方法所做；map_readonly 只是复合词。
+[[rename]]
+id = "a-service-mapping-file"
+area = "service"
+from = "file"
+to = "map"
+when = "call"
+impl = ["Mapping"]
+owners = ["Mapping"]
+receivers = ["mapping"]
+paths = ["sdk/service/**", "backends/**", "cli/**", "tests/**", "core/**"]
+
+# source: Linux memfd 的 seals 正是禁止写入、增长、收缩，与此方法的前置条件同名同义；map_sealed 为复合词。
+[[kept]]
+id = "a-service-mapping-sealed"
+name = "sealed"
+
+# source: Polygraphy 的 Comparator 正是“对同一输入比较两个运行器输出”的探针，含义与本结构一致；Lockstep 强调同步执行而非事后计数比较。
+[[rename]]
+id = "a-packages-agreement"
+area = "packages"
+from = "Agreement"
+to = "Comparator"
+paths = ["packages/controllers/agreement/**", "backends/registry/tests/probes.rs"]
+
+# source: CUPTI 的 kernel activity 记录即每个 kernel 的起止时间戳，与“围绕每个 kernel 打时间戳”完全对应；KernelTrace
+# 偏工具开关，EventTimer 只描述计时手段。
+[[rename]]
+id = "a-packages-kernel-time"
+area = "packages"
+from = "KernelTime"
+to = "KernelActivity"
+paths = ["packages/probes/latency/**", "backends/registry/tests/probes.rs", "docs/profiling.md"]
+
+# source: vLLM DBO 同样按解码 token 阈值把一步切成两个微批以让通信与计算重叠，语义和阈值参数都对上；SGLang TBO 的阈值含义不同，ubatching 只是模块名。
+[[rename]]
+id = "a-packages-built-in-runner-splitting"
+area = "packages"
+from = "splitting"
+to = "dual_batch_overlap"
+when = "call"
+impl = ["BuiltInRunner"]
+paths = ["packages/runners/graph-runner/**"]
+
+# source: 与 splitting 的推荐保持一致，采用 vLLM DBO 这一带阈值的双微批重叠术语；TBO 的阈值语义不同。
+[[rename]]
+id = "a-packages-register-split"
+area = "packages"
+from = "register_split"
+to = "register_dual_batch_overlap"
+paths = ["**"]
+
+# source: vLLM 的 dbo_decode_token_threshold 就是“达到多少解码 token 才切成两个
+# ubatch”，与本常量含义一致；UBATCH_THRESHOLD 只是复合词。
+[[rename]]
+id = "a-packages-split-rows"
+area = "packages"
+from = "SPLIT_ROWS"
+to = "DBO_DECODE_TOKEN_THRESHOLD"
+paths = ["**"]
+
+# source: SGLang 的 speculative_num_draft_tokens 是验证树中每请求的 token
+# 数且带父指针，与本定义（含根、按父链回溯）最贴合；TensorRT-LLM 的 decoding tokens 同义但不带树结构语境。
+[[rename]]
+id = "a-packages-evoserve-history"
+area = "packages"
+from = "EVOSERVE_HISTORY"
+to = "EVOSERVE_DRAFT_TOKENS"
+paths = ["**"]
+
+# source: 原名已遵循 TLA+ Toolbox 的 MC 模型模块约定；MCArena 是 Examples 仓库的变体。
+[[kept]]
+id = "a-verification-mc-arena"
+name = "MC_Arena"
+
+# source: seL4 的 pspace_distinct 正是“同一处内存只属于一个对象”的不变式，与本性质一致；互斥指临界区。
+[[rename]]
+id = "a-verification-one-holder"
+area = "verification"
+from = "OneHolder"
+to = "Distinct"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 不变式说 Deallocate 指名的位置都已空闲，即被释放者不再被持有，复合词直述其义；DeallocateFree 难读。
+[[rename]]
+id = "a-verification-dealloc-free"
+area = "verification"
+from = "DeallocFree"
+to = "FreedNotHeld"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 退休范围要等读者的戳到达才归还，正是 RCU 宽限期；第二个候选混用两套术语。
+[[rename]]
+id = "a-verification-returned-after-readers"
+area = "verification"
+from = "ReturnedAfterReaders"
+to = "FreedAfterGracePeriod"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 性质说新范围只放在先前空闲的格子，即伙伴分配器只从空闲块分配；Disjoint 侧重重叠而非来源。
+[[rename]]
+id = "a-verification-placed-in-free"
+area = "verification"
+from = "PlacedInFree"
+to = "AllocatedFromFree"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 迁移成功后才把块指向新页，对应 Linux 迁移完成时的 remove_migration_ptes 重映射；MigratedOnSuccess 未体现指向变化。
+[[rename]]
+id = "a-verification-repointed-on-end"
+area = "verification"
+from = "RepointedOnEnd"
+to = "RemappedOnEnd"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 活页的所属块在步间稳定不变，page_owner 加稳定性质最直述；NoReassignment 依赖 seL4 的 retype 语境。
+[[rename]]
+id = "a-verification-live-keeps-its-block"
+area = "verification"
+from = "LiveKeepsItsBlock"
+to = "OwnerStable"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 移动携带最后写者的戳，即复制在写事件之后排序，对应 CUDA event 等待；RAW hazard 表述更抽象。
+[[rename]]
+id = "a-verification-move-after-writers"
+area = "verification"
+from = "MoveAfterWriters"
+to = "CopyAfterWriteEvent"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 根词已定为 lease，但此动作的触发正是对端连接关闭，EPOLLRDHUP 的 peer closed 精确且不依赖根词；Disconnected 属 RDMA CM。
+[[rename]]
+id = "a-verification-borrower-gone"
+area = "verification"
+from = "BorrowerGone"
+to = "PeerClosed"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 远端读被撤销后回收，正是 seL4 Revoke 含义，并与 Revocation 根词一致；Deregistered 只描述 RDMA 一种手段。
+[[kept]]
+id = "a-verification-revoked"
+name = "Revoked"
+
+# source: 任务是否结束未知，Kubernetes 的 Unknown 相位正是此义；suspected 表示怀疑而非状态。
+[[rename]]
+id = "a-verification-import-lost"
+area = "verification"
+from = "ImportLost"
+to = "ImportUnknown"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 与 ImportUnknown 成对，表示未知状态的任务最终报告退出；LostReaped 混用两种术语。
+[[rename]]
+id = "a-verification-lost-end"
+area = "verification"
+from = "LostEnd"
+to = "UnknownExited"
+paths = ["tools/verification/buffer-pool/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: execve 未替换映像、原进程继续运行，正是 POSIX execve 失败的语义；ReexecFailed 是复合词。
+[[rename]]
+id = "a-verification-daemon-exec-cancel"
+area = "verification"
+from = "DaemonExecCancel"
+to = "ExecFailed"
+paths = ["tools/verification/connections/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: “结束后不再运行”即 Chandy–Lamport 所说终止是稳定性质；ExitFinal 是复合词。
+[[rename]]
+id = "a-verification-ends-once-action"
+area = "verification"
+from = "EndsOnceAction"
+to = "TerminationStable"
+paths = ["tools/verification/requests/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 算子只是给被拒答复计数，复合词直述且与 Refusal 词族一致；Drop 指网络丢包，语义偏离。
+[[rename]]
+id = "a-verification-refuse"
+area = "verification"
+from = "Refuse"
+to = "CountRefused"
+paths = ["tools/verification/scheduler/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: Raft 中过期消息被忽略即 stale，原名已是领域术语；duplicate 只覆盖已答复的一半。
+[[kept]]
+id = "a-verification-pick-stale"
+name = "PickStale"
+
+# source: 与 PickStale 一致，Raft 的 stale 表示过期报告被忽略；out-of-order 只覆盖顺序错一种情况。
+[[kept]]
+id = "a-verification-finish-stale"
+name = "FinishStale"
+
+# source: 在每个输入后若有就绪请求即发起下一步调度决定，正是 Linux need_resched 的含义；SetNeedResched 是设置动作名。
+[[rename]]
+id = "a-verification-ask-in"
+area = "verification"
+from = "AskIn"
+to = "NeedResched"
+paths = ["tools/verification/scheduler/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: TLAPS 证明模块按其证明的规格命名，且避免与已有 SchedProof.tla 混淆；下划线写法与仓库 *Proof 惯例不符。
+[[rename]]
+id = "a-verification-core-proof"
+area = "verification"
+from = "CoreProof"
+to = "SchedulerCoreProof"
+paths = ["tools/verification/scheduler/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 模块陈述的是核心调度器的安全性质（Alpern–Schneider safety），且避开已存在的 SchedulerSafety.tla；另一候选冗长。
+[[rename]]
+id = "a-verification-scheduler-core"
+area = "verification"
+from = "SchedulerCore"
+to = "CoreSafety"
+paths = ["tools/verification/scheduler/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 原名遵循 MC 模块约定并使用 DeepSeek-V3 的 MTP 术语；MCMtp 只是变体。
+[[kept]]
+id = "a-verification-mc-mtp"
+name = "MC_Mtp"
+
+# source: 保留前缀步骤、丢弃其后并释放超出位置，正是 ftruncate/Raft 日志截断；TruncateSuffix 冗余。
+[[rename]]
+id = "a-verification-trim"
+area = "verification"
+from = "Trim"
+to = "Truncate"
+paths = ["tools/verification/context-layer/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 配置覆盖同键副本合并为一份，正是 KSM 的 merge；dedup 偏存储去重。
+[[kept]]
+id = "a-verification-mc-merge"
+name = "MC_Merge"
+
+# source: 配置覆盖权重在 GPU 与主机间迁移，对应 migrate_pages；offload 只覆盖单向。
+[[rename]]
+id = "a-verification-mc-moves"
+area = "verification"
+from = "MC_Moves"
+to = "MC_Migrate"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 原名使用 ZooKeeper/Chubby 的 session 术语且遵循 MC 约定。
+[[kept]]
+id = "a-verification-mc-sessions"
+name = "MC_Sessions"
+
+# source: 根词已定：杀进程式的 fence/shoot down 随 Revocation 根词，此动作即撤销在期限内未完成；StonithFailed 与之同义但引入另一套术语。
+[[rename]]
+id = "a-verification-shoot-fail"
+area = "verification"
+from = "ShootFail"
+to = "RevocationFailed"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 算子判定进程能否访问张量，即 Lampson 访问矩阵的授权检查；may_access 风格偏函数名。
+[[rename]]
+id = "a-verification-tensor-admitted"
+area = "verification"
+from = "TensorAdmitted"
+to = "TensorAuthorized"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 待定分配因失败被撤回，正是 Kubernetes Unreserve 的语义；cuMemRelease 指释放已完成的物理分配。
+[[rename]]
+id = "a-verification-unallocate"
+area = "verification"
+from = "Unallocate"
+to = "Unreserve"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 迁移开始时先创建等大的目标存储，正是 alloc_migration_target；MigrateBegin 是复合词。
+[[rename]]
+id = "a-verification-move-begin"
+area = "verification"
+from = "MoveBegin"
+to = "MigrateAllocTarget"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 复制完成后新副本取代旧副本、旧者释放，正是 migrate_folio_move 阶段；Migrated 是结果状态名。
+[[rename]]
+id = "a-verification-relocate"
+area = "verification"
+from = "Relocate"
+to = "MigrateMove"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 打开会话并声明令牌，对应 ZooKeeper createSession；iSCSI Login 语境偏存储网络。
+[[rename]]
+id = "a-verification-open-session"
+area = "verification"
+from = "OpenSession"
+to = "CreateSession"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 原名即 ZooKeeper 的 closeSession 操作；Logout 属 iSCSI。
+[[kept]]
+id = "a-verification-close-session"
+name = "CloseSession"
+
+# source: 会话关闭或被拒后移除其记录，正是 ZooKeeper SessionTracker.removeSession；Closed 只覆盖关闭一种原因。
+[[rename]]
+id = "a-verification-session-end"
+area = "verification"
+from = "SessionEnd"
+to = "RemoveSession"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 遗忘无人引用的已结束进程即回收进程表项，正是 waitpid 的 reap；release_task 是内核函数名。
+[[rename]]
+id = "a-verification-prune"
+area = "verification"
+from = "Prune"
+to = "Reap"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 证明拆分无领域术语，按内容命名与调度器 SchedStepApply 等一致；编号无语义。
+[[rename]]
+id = "a-verification-storage-step5"
+area = "verification"
+from = "StorageStep5"
+to = "StorageStepAlloc"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 保留者随被取走的副本转到新副本，与页迁移时引用转移一致，且与 MigrateMove 同族；Mach 端口权转移语境较远。
+[[rename]]
+id = "a-verification-carried"
+area = "verification"
+from = "Carried"
+to = "RetainerMigrated"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 每次授予都须来自当前声明下的进程，正是 Chubby CheckSequencer 的检查；fencing token 一词会与已定的 Revocation 根词混淆。
+[[rename]]
+id = "a-verification-scoped"
+area = "verification"
+from = "Scoped"
+to = "SequencerValid"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 与 Scoped 的推荐一致，会话只能在声明当前序列号时打开。
+[[rename]]
+id = "a-verification-session-step"
+area = "verification"
+from = "SessionStep"
+to = "SessionSequencerValid"
+paths = ["tools/verification/device-storage/**", "tools/verification/*.py", "tools/verification/README.md"]
+
+# source: 这是 engine::batch::Numerics 的测试镜像，应与其推荐名 ComputeHash/compute_hash 一致；vLLM 的 compute_hash
+# 正是“影响计算结果的因素的哈希”，build_id 只标识二进制，cache_salt 是隔离缓存的盐值。
+[[rename]]
+id = "a-tests-numerics"
+area = "tests"
+from = "numerics"
+to = "compute_hash"
+paths = ["tests/crates/testkit/**"]
+
+# source: deadline 与被测调度包同名（对应 SCHED_DEADLINE），保持一致最清楚；edf 是算法名，与包名不符。
+[[kept]]
+id = "a-tests-deployment-deadline"
+name = "deployment-deadline"
+
+# source: crate 主体是 rustdoc compile_fail 文档测试，名称直接说明用途；ui 测试指 rustc 自身测试套件。
+[[rename]]
+id = "a-tests-ownership-defects"
+area = "tests"
+from = "ownership-defects"
+to = "ownership-compile-fail"
+paths = ["**"]
+
+# source: fd_install 把文件放回描述符表槽位，与把 take_control 取走的连接放回原处一致；领域内没有更贴切的现成术语。
+[[rename]]
+id = "a-engine-engine-client-restore-control"
+area = "engine"
+from = "restore_control"
+to = "install_control"
+paths = ["backends/daemon/**"]
+
+# source: Erlang/OTP supervisor 的 child 正是“监督者所知的被监督进程”；systemd service 单元指整个服务配置。
+[[rename]]
+id = "a-engine-engine-process"
+area = "engine"
+from = "EngineProcess"
+to = "Child"
+paths = ["backends/daemon/**"]
+
+# source: Ceph admin socket 是守护进程的本地控制套接字，客户端经它发命令，正是本结构的角色；Docker socket 是产品特定名，ControlPath
+# 用于会话复用。
+[[rename]]
+id = "a-engine-process-socket"
+area = "engine"
+from = "ProcessSocket"
+to = "AdminSocket"
+paths = ["backends/daemon/**"]
+
+# The module `engine::batch::numerics` and every `numerics` of the engine and its tests (the
+# mirror in testkit's pools, `a-tests-numerics`).
+# source: vLLM 的 compute_hash 是“影响编译后计算的因素的哈希”，与 numerics 标识（工具链、目标、设备、内核源）一致；build_id
+# 只标识二进制本身，cache_salt 是请求级盐值。
+[[rename]]
+id = "a-engine-numerics"
+area = "engine"
+from = "numerics"
+to = "compute_hash"
+paths = ["backends/engine/**", "tests/crates/testkit/**", "docs/architecture.md"]
+
+# source: Bazel 的 input_root 是一个动作读取的全部输入，正是一个包在设备上计算所依赖的切片与内核源；Nix inputSrcs 只含源码。
+[[rename]]
+id = "a-engine-computed"
+area = "engine"
+from = "Computed"
+to = "InputRoot"
+paths = ["backends/engine/src/batch/**", "backends/engine/src/scheduler/**"]
+
+# source: 与模块名一致：ComputeHash 表示决定计算结果的全部因素的哈希，块键绑定到它；BuildId 只标识二进制，CacheSalt 是请求级隔离，ActionDigest
+# 来自构建系统。
+[[rename]]
+id = "a-engine-numerics-2"
+area = "engine"
+from = "Numerics"
+to = "ComputeHash"
+paths = ["backends/engine/**", "tests/crates/testkit/**", "docs/architecture.md"]
+
+# source: 消息把之后所有块的键绑定到新的计算标识，命名应随 Numerics 的推荐名 ComputeHash；ExtraKeys 指额外键而非整体重绑定。
+[[rename]]
+id = "a-engine-message-numerics"
+area = "engine"
+from = "Numerics"
+to = "SetComputeHash"
+when = "qualified"
+owners = ["Message"]
+def = ["backends/engine/src/scheduler/types.rs"]
+paths = ["backends/engine/**", "tests/crates/testkit/**"]
+
+# source: DeepSeek-V3 报告与 GPipe 都把切分批次以重叠通信与计算的单位称为 micro-batch，原名即是领域术语；two_batch_overlap 是
+# SGLang 的特定实现名。
+[[kept]]
+id = "a-engine-microbatch"
+name = "microbatch"
+
+# source: DeepSeek-V3 报告描述的正是两个 micro-batch 的计算与 all-to-all 相互重叠，与本函数一致；two_batch_overlap 是
+# SGLang 实现名，interleave 在 Megatron 中指虚拟流水段。
+[[rename]]
+id = "a-engine-interleave"
+area = "engine"
+from = "interleave"
+to = "overlap_microbatches"
+when = "call"
+paths = ["backends/ops/**", "backends/engine/**", "packages/runners/**"]
+
+# source: 该节点就是 cuGraphAddEmptyNode 创建的、不做工作只排序依赖的空节点；GraphNode 过泛。
+[[rename]]
+id = "a-engine-capture-node"
+area = "engine"
+from = "CaptureNode"
+to = "EmptyNode"
+paths = ["backends/platform/**", "backends/ops/**"]
+
+# source: CUDA 文档把空节点用作图中各阶段之间的 barrier，与“之后捕获的工作都排在其后”一致；join 只描述流汇合，且 fence 在 GPU 语境指内存序栅栏。
+[[rename]]
+id = "a-engine-fence"
+area = "engine"
+from = "fence"
+to = "barrier"
+when = "call"
+paths = ["backends/platform/**", "backends/ops/**"]
+
+# source: 直接对应 cuGraphAddDependencies，即在图中添加依赖边；happen_before 是关系名而非操作名。
+[[rename]]
+id = "a-engine-capture-node-precede"
+area = "engine"
+from = "precede"
+to = "add_dependency"
+when = "call"
+paths = ["backends/platform/**", "backends/ops/**"]
+
+# source: override_creds 表示之后的操作以另一身份进行直到恢复，正是后续借出/采用归属于解析出的实例；kthread_use_mm 只涉及地址空间。
+[[rename]]
+id = "a-engine-registry-objects-for"
+area = "engine"
+from = "objects_for"
+to = "override_instance"
+paths = ["backends/registry/**", "backends/engine/**"]
+
+# source: 注册键像挂载点一样层叠，撤下后键解析到被覆盖的实现，正是 umount 叠挂载的效果；driver_unregister 没有回退语义。
+[[rename]]
+id = "a-engine-registry-take-down"
+area = "engine"
+from = "take_down"
+to = "unmount"
+when = "call"
+impl = ["Registry"]
+paths = ["backends/registry/**", "backends/engine/**"]
+
+# source: 与 take_down 的推荐名 unmount 保持一致；unregistered 没有回退语义。
+[[rename]]
+id = "a-engine-registry-taken-down"
+area = "engine"
+from = "taken_down"
+to = "unmounted"
+when = "call"
+impl = ["Registry"]
+paths = ["backends/registry/**", "backends/engine/**"]
+
+# source: PyTorch 的 Tensor.view(dtype) 正是以另一元素大小读同一字节、且要求末维步长为 1，与实现约束完全一致；JAX bitcast 改变轴数。
+[[rename]]
+id = "a-engine-layout-reinterpreted"
+area = "engine"
+from = "reinterpreted"
+to = "view_dtype"
+when = "call"
+paths = ["backends/tensor/**", "backends/ops/**", "backends/nn/**", "backends/engine/**"]
+
+# source: vLLM 的 num_lookahead_slots 是一步写到已知 token 之后的槽位数，正是 ahead 的含义；max_draft_len 与
+# num_speculative_tokens 只在投机解码中成立。
+[[rename]]
+id = "a-engine-context-layout-ahead"
+area = "engine"
+from = "ahead"
+to = "lookahead"
+when = "call"
+impl = ["ContextLayout"]
+owners = ["ContextLayout"]
+receivers = ["ContextLayout::\\w+\\([^;]*\\)"]
+paths = ["backends/engine/src/memory/context.rs", "backends/engine/src/package/mod.rs"]
+
+# source: vLLM 的 logits_indices 是需要计算 logits 的 token 行，其长度正是本方法返回值；num_sampled_tokens 只适用于投机解码场景。
+[[rename]]
+id = "a-engine-bucket-logits"
+area = "engine"
+from = "logits"
+to = "num_logits"
+when = "call"
+impl = ["Bucket"]
+receivers = ["bucket", "b"]
+owners = ["Bucket"]
+paths = ["backends/engine/src/runner/**"]
+
+# source: 根词 lend 已定为 lease，把视图作为候选租给本次决定应随之命名为 lease。
+[[rename]]
+id = "a-decision-brand-lend"
+area = "vocabulary"
+from = "lend"
+to = "lease"
+when = "call"
+impl = ["Brand"]
+receivers = ["brand", "host", "guest"]
+owners = ["Brand"]
+paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
+
+# source: 把品牌索引转回整数正是 indexing 的 Index::integer()，unbrand 只是复合造词。
+[[rename]]
+id = "a-decision-brand-index"
+area = "decisions"
+from = "index"
+to = "integer"
+when = "call"
+impl = ["Brand"]
+receivers = ["brand", "host", "guest"]
+owners = ["Brand"]
+paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
+
+# source: 就绪请求即 Linux 可运行任务，runnable 比 ready 更准确地表示可被调度执行。
+[[rename]]
+id = "a-scheduler-candidates"
+area = "decisions"
+from = "candidates"
+to = "runnable"
+when = "call"
+impl = ["Scheduler"]
+receivers = ["scheduler", "sched", "start"]
+owners = ["Scheduler"]
+paths = ["core/src/scheduler.rs", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+
+# source: 把决定交给 BPF 策略、由核心校验并执行，正是 sched_ext ops.dispatch 的分工，schedule 与 pick_next 不含“外部策略”含义。
+[[rename]]
+id = "a-scheduler-decide"
+area = "decisions"
+from = "decide"
+to = "dispatch"
+when = "call"
+impl = ["Scheduler"]
+receivers = ["scheduler", "sched", "start"]
+owners = ["Scheduler"]
+paths = ["core/src/scheduler.rs", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+
+# source: 只校验、不改变状态并返回首个错误，正是 Kubernetes server-side dry run，ENABLED 是谓词而非检查调用。
+[[rename]]
+id = "a-scheduler-judge"
+area = "decisions"
+from = "judge"
+to = "dry_run"
+when = "call"
+impl = ["Scheduler"]
+receivers = ["scheduler", "sched", "start"]
+owners = ["Scheduler"]
+paths = ["core/src/scheduler.rs", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+
+# One entry for `ClaimClient::admit_peers` and `Client::admit_peers`, both decided `set_cookie`.
+# source: Erlang 分布式中 set_cookie 设置其他节点必须证明持有的共享秘密，与本调用一致；TLS PSK 与 CHAP secret 多指点对点预置而非部署级。
+[[rename]]
+id = "a-storage-claim-client-admit-peers"
+area = "storage"
+from = "admit_peers"
+to = "set_cookie"
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# source: 等待某请求的完成或超时，正是 io_uring_wait_cqe_timeout 的语义；Condvar::wait_timeout 等待的是条件变量而非响应。
+[[rename]]
+id = "a-storage-client-wait-response"
+area = "storage"
+from = "wait_response"
+to = "wait_completion_timeout"
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# Client::admit_peers → set_cookie: the entry of a-storage-claim-client-admit-peers renames it.
+[[alias]]
+id = "a-storage-client-admit-peers"
+same_as = "a-storage-claim-client-admit-peers"
+
+# source: 返回连接所证明的密钥属于哪个部署，正是 TLS 1.3 的 PSK identity；Kerberos realm 指管理域，范围更大。
+[[rename]]
+id = "a-storage-role-deployment-proven"
+area = "storage"
+from = "deployment_proven"
+to = "psk_identity"
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# source: 与 set_cookie、challenge 系列保持同一 Erlang 分布式握手术语体系，且同为部署级共享秘密；PSK/SharedSecret 亦可但会混用两套协议词汇。
+[[rename]]
+id = "a-storage-peer-secret"
+area = "storage"
+from = "PeerSecret"
+to = "Cookie"
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# source: TLS 1.3 PSK binder 是以 PSK 对 hello 记录做 HMAC，与本证明绑定 hello 中角色的设计一致；CHAP response 与 Erlang
+# digest 不绑定 hello 内容。
+[[rename]]
+id = "a-storage-hello-proof"
+area = "storage"
+from = "proof"
+to = "binder"
+when = "call"
+impl = ["Hello"]
+owners = ["Hello"]
+receivers = ["hello", "head", "peer\\(\\\"[a-z]*\\\"\\)", "Hello::new\\([^()]*\\([^()]*\\)\\)"]
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# source: gRPC UNAUTHENTICATED 准确表示“对端未通过身份认证”；EKEYREJECTED 指密钥被拒，CHAP Failure 太泛。
+[[rename]]
+id = "a-storage-refusal-unproven"
+area = "storage"
+from = "Unproven"
+to = "Unauthenticated"
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# source: 与服务器的 Challenge 配对，Erlang 握手正用 challenge reply 表示答复挑战的证明；CHAP Response 过于泛化。
+[[rename]]
+id = "a-storage-client-message-proof"
+area = "storage"
+from = "Proof"
+to = "ChallengeReply"
+when = "qualified"
+owners = ["ClientMessage"]
+def = ["sdk/storage/src/protocol.rs"]
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# source: CHAP 与 Erlang 握手都称服务器发出的新鲜随机数为 challenge，含义一致；SendChallenge 是动作名。
+[[kept]]
+id = "a-storage-server-message-challenge"
+name = "Challenge"
+
+# source: 协议版本常量按其引入的特性命名，该版本引入的正是 CHAP 式挑战-应答认证；另一候选是复合词。
+[[rename]]
+id = "a-storage-proven"
+area = "storage"
+from = "PROVEN"
+to = "CHALLENGE_RESPONSE"
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# One entry for `Request::Peers` and `Event::Peers`, both decided `SetCookie`.
+# source: 与 Cookie/set_cookie 保持同一术语；SetPsk 会引入另一套协议词汇。
+[[rename]]
+id = "a-storage-request-peers"
+area = "storage"
+from = "Peers"
+to = "SetCookie"
+when = "qualified"
+owners = ["Request", "Event"]
+def = ["sdk/storage/src/protocol.rs"]
+paths = ["sdk/storage/**", "backends/storage-server/**", "backends/daemon/**", "backends/engine/**", "tests/**"]
+
+# Event::Peers → SetCookie: the entry of a-storage-request-peers renames it.
+[[alias]]
+id = "a-storage-event-peers"
+same_as = "a-storage-request-peers"
+
+# source: FFmpeg av_max_alloc 就是单个缓冲区的最大分配字节数，且出自同一媒体栈；KMALLOC_MAX_SIZE 是内核分配器。
+[[rename]]
+id = "a-media-output-bytes"
+area = "media"
+from = "OUTPUT_BYTES"
+to = "MAX_ALLOC"
+paths = ["backends/media/**"]
+
+# source: gRPC 的每调用 deadline 正是一次调用的最长运行时间，原名即是领域术语；LINK_TIMEOUT 是 io_uring 专用。
+[[kept]]
+id = "a-media-call-deadline"
+name = "CALL_DEADLINE"
+
+# source: Kubernetes 的终止宽限期正是“超时后等待自行结束再强杀”的时间；systemd TimeoutStopSec 同义但名称不表达宽限。
+[[rename]]
+id = "a-media-call-grace"
+area = "media"
+from = "CALL_GRACE"
+to = "TERMINATION_GRACE"
+paths = ["backends/media/**"]
+
+# source: 直接以 setrlimit 的 RLIMIT_AS 命名，读者立刻知道限制机制；CHILD_ADDRESS_SPACE 也有出处但不指明是 rlimit。
+[[rename]]
+id = "a-media-child-address-space"
+area = "media"
+from = "CHILD_ADDRESS_SPACE"
+to = "CHILD_RLIMIT_AS"
+paths = ["backends/media/**"]
+
+# source: 与 RLIMIT_AS 命名一致，直接指明每次调用重设的 RLIMIT_CPU；CALL_CPU_TIME 未指明机制。
+[[rename]]
+id = "a-media-call-cpu"
+area = "media"
+from = "CALL_CPU"
+to = "CALL_RLIMIT_CPU"
+paths = ["backends/media/**"]
+
+# source: FFmpeg 的 nb_samples 正是每声道采样数，与本上限的单位一致；max_samples 的单位并非每声道。
+[[rename]]
+id = "a-media-audio-samples"
+area = "media"
+from = "AUDIO_SAMPLES"
+to = "MAX_NB_SAMPLES"
+paths = ["backends/media/**"]
+
+# source: 方法就是在每个请求前重设 RLIMIT_CPU，命名直接指明机制；seL4 MCS 预算是调度配额，机制不同。
+[[rename]]
+id = "a-media-service-cpu-per-call"
+area = "media"
+from = "cpu_per_call"
+to = "rlimit_cpu"
+paths = ["backends/media/**"]
+
+# source: 累计发送流偏移就是 TCP 序列号空间，偏移不符即序列号不匹配，UnacceptableAck 只覆盖 ACK 方向。
+[[rename]]
+id = "a-b-connections-connectionfault-writeoffsetmismatch"
+area = "connections"
+from = "WriteOffsetMismatch"
+to = "SequenceMismatch"
+paths = ["**"]
+
+# source: execve(2) 只在失败时返回，旧映像继续运行正是此义，ReexecFailed 绑定 systemd。
+[[rename]]
+id = "a-b-connections-input-daemonexeccancel"
+area = "connections"
+from = "DaemonExecCancel"
+to = "ExecFailed"
+paths = ["**"]
+
+# source: 授权的 accept 未取得连接正是 EWOULDBLOCK/EAGAIN 的语义，WouldBlock 比 Again 更自明。
+[[rename]]
+id = "a-b-connections-untaken"
+area = "connections"
+from = "Untaken"
+to = "WouldBlock"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: 在机器接受之前由后端报告的已取连接，正对应 io_uring IORING_OP_ACCEPT 的完成项。
+[[rename]]
+id = "a-b-connections-accepting"
+area = "connections"
+from = "Accepting"
+to = "AcceptCompletion"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: 套接字写失败即 write(2) 返回 -1，SendError 只对应 send(2)。
+[[rename]]
+id = "a-b-connections-writefailed"
+area = "connections"
+from = "WriteFailed"
+to = "WriteError"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: 新映像接管序列化状态与描述符，正是 systemd daemon-reexec 后的 deserialize 阶段，Adopted 只涵盖描述符。
+[[rename]]
+id = "a-b-connections-finishing"
+area = "connections"
+from = "Finishing"
+to = "Deserialized"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: 与输入 DaemonExecCancel 的选择保持一致。
+[[rename]]
+id = "a-b-connections-output-execcancelled"
+area = "connections"
+from = "ExecCancelled"
+to = "ExecFailed"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: 向外建立连接即 connect(2)，在 POSIX 系统中最通行，Plan 9 dial 知名度较低。
+[[rename]]
+id = "a-b-connections-dial"
+area = "connections"
+from = "Dial"
+to = "Connect"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: Rust std 的 TcpListener 正是处于 listen 状态的套接字，名称与语义完全一致，listen_fd 只是其描述符形式。
+[[kept]]
+id = "a-b-connections-grant-listener"
+name = "listener"
+
+# source: 与 Untaken→WouldBlock 的选择一致。
+[[rename]]
+id = "a-b-connections-grant-untaken"
+area = "connections"
+from = "untaken"
+to = "would_block"
+when = "call"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: Rust std 的 TcpListener 正是处于 listen 状态的套接字，名称与语义完全一致，listen_fd 只是其描述符形式。
+[[kept]]
+id = "a-b-connections-accepted-listener"
+name = "listener"
+
+# One entry for the twelve `::connection` accessors of the connection outputs, all decided `fd`.
+# source: 连接访问器返回的就是 POSIX 套接字描述符，fd 与 read/write/close 等系统调用的参数名一致，比 socket 更短且不与 socket(2)
+# 创建调用混淆。
+[[rename]]
+id = "a-b-connections-accepted-connection"
+area = "connections"
+from = "connection"
+to = "fd"
+when = "call"
+impl = ["Accepted", "Dial", "Call", "Delivered", "Write", "Close", "Accepting", "NeedMore", "Commit", "Written", "WriteFailed", "Connect", "AcceptCompletion", "WriteError"]
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# Dial::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-dial-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# Call::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-call-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# source: 解析回调未消费任何字节并要求更多数据，正是 Linux strparser 的 need_bytes，partial 来自用户态库。
+[[rename]]
+id = "a-b-connections-call-need-more"
+area = "connections"
+from = "need_more"
+to = "need_bytes"
+when = "call"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# Delivered::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-delivered-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# Write::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-write-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# source: write(2) 返回已写字节数、余下部分继续写，正是 written 的含义，completed 偏向 io_uring 完成项。
+[[rename]]
+id = "a-b-connections-write-wrote"
+area = "connections"
+from = "wrote"
+to = "written"
+when = "call"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# Close::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-close-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# source: Rust std 的 TcpListener 正是处于 listen 状态的套接字，名称与语义完全一致，listen_fd 只是其描述符形式。
+[[kept]]
+id = "a-b-connections-untaken-listener"
+name = "listener"
+
+# source: Rust std 的 TcpListener 正是处于 listen 状态的套接字，名称与语义完全一致，listen_fd 只是其描述符形式。
+[[kept]]
+id = "a-b-connections-accepting-listener"
+name = "listener"
+
+# Accepting::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-accepting-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# NeedMore::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-needmore-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# Commit::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-commit-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# Written::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-written-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# WriteFailed::connection → fd: the entry of a-b-connections-accepted-connection renames it.
+[[alias]]
+id = "a-b-connections-writefailed-connection"
+same_as = "a-b-connections-accepted-connection"
+
+# source: 回放构造函数与 Untaken→WouldBlock 一致。
+[[rename]]
+id = "a-b-connections-untake"
+area = "connections"
+from = "untake"
+to = "would_block"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# need_more → need_bytes: the entry of a-b-connections-call-need-more renames it.
+[[alias]]
+id = "a-b-connections-need-more"
+same_as = "a-b-connections-call-need-more"
+
+# source: 与 WriteError 的选择一致。
+[[kept]]
+id = "a-b-connections-write-error"
+name = "write_error"
+
+# source: 与 Finishing→Deserialized 的选择一致。
+[[rename]]
+id = "a-b-connections-exec-finish"
+area = "connections"
+from = "exec_finish"
+to = "deserialized"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: 与 ExecFailed 的选择一致。
+[[rename]]
+id = "a-b-connections-exec-cancel"
+area = "connections"
+from = "exec_cancel"
+to = "exec_failed"
+paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+
+# source: 与 Dial→Connect 的选择一致。
+[[rename]]
+id = "a-b-connections-dial-2"
+area = "connections"
+from = "dial"
+to = "connect"
+when = "call"
+paths = ["core/src/connections.rs", "core/tests/**"]
+
+# source: RFC 9293 用 deliver 指 TCP 把数据交付给接收用户，与“字节已提交给处理器”一致，recv 是调用而非交付记录。
+[[kept]]
+id = "a-b-connections-delivered"
+name = "delivered"
+
+# source: 把状态跨 exec 交给下一个映像正是 Linux KHO（Kexec HandOver）的术语，fd_store 只覆盖描述符。
+[[kept]]
+id = "a-b-connections-handover"
+name = "handover"
+
+# source: Linux remove_migration_ptes 之后页表映射到新页，正是“块此后从新位置读页”的含义，Migrated 指整个迁移而非重新指向这一结果。
+[[rename]]
+id = "a-b-arena-repointed"
+area = "arena"
+from = "Repointed"
+to = "Remapped"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**", "core/src/buffer_pool/**", "backends/storage-server/**", "tools/verification/buffer-pool/**"]
+
+# Output::Repointed → Output::Remapped: the entry of a-b-arena-repointed renames it.
+[[alias]]
+id = "a-b-arena-output-repointed"
+same_as = "a-b-arena-repointed"
+
+# source: jemalloc 的 arenas 正是一个分配器所管的一组 arena 及其状态，pg_data_t 是 NUMA 节点结构，语义偏离。
+[[kept]]
+id = "a-b-arena-arenas"
+name = "Arenas"
+
+# source: Verus vstd 的 View trait 正是可执行值的幽灵抽象，名称与仓库已用的 View 约定一致，Abstraction 只是论文中的描述词。
+[[kept]]
+id = "a-b-arena-arenaview"
+name = "ArenaView"
+
+# source: 同 ArenaView，沿用 Verus vstd View 约定。
+[[kept]]
+id = "a-b-arena-arenasview"
+name = "ArenasView"
+
+# source: CUDA 的 CUmemLocation.type 正区分 DEVICE 与 HOST，恰是 arena 所在介质的含义，memory_type 是指针属性，tier 指
+# NUMA 分层。
+[[rename]]
+id = "a-b-arena-arena-medium"
+area = "arena"
+from = "medium"
+to = "location"
+when = "call"
+impl = ["Arena"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 访问器随 Arenas 的选择，jemalloc 的 arenas 名称一致，zones 是 Linux 区域概念，含义不同。
+[[kept]]
+id = "a-b-arena-arenas-arenas"
+name = "arenas"
+
+# source: 正在进行的页移动即 Linux mm 的页迁移，与 Flight→Migration 的选择一致，in_flight 只说明在途而不说明是什么。
+[[rename]]
+id = "a-b-arena-arenas-flights"
+area = "arena"
+from = "flights"
+to = "migrations"
+when = "call"
+impl = ["Arenas"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 核心向分配器插件发出并等待其回答的调用正是 Clark SOSP '85 定义的 upcall，outstanding 只描述未完成状态而不指明调用方向。
+[[rename]]
+id = "a-b-arena-arenas-question"
+area = "arena"
+from = "question"
+to = "upcall"
+when = "call"
+impl = ["Arenas"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 退役字节等待一组读者戳全部到达后才复用，正是 Linux RCU 宽限期（含 polled cookie）的语义，limbo/retire list
+# 是存放对象的列表而非等待条件本身。
+[[rename]]
+id = "a-b-arena-retirement"
+area = "arena"
+from = "Retirement"
+to = "GracePeriod"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 在途的页拷贝且源页在结束前仍有效，正是 Linux mm 页迁移的语义，MigrationEntry 专指迁移期间的页表项。
+[[rename]]
+id = "a-b-arena-flight"
+area = "arena"
+from = "Flight"
+to = "Migration"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 分配提问中的每一项是一次分配请求，vLLM/SGLang 的 allocate 接口都以请求为单位，Layout 只覆盖大小与对齐。
+[[rename]]
+id = "a-b-arena-allocate-demands"
+area = "arena"
+from = "demands"
+to = "requests"
+when = "call"
+impl = ["Allocate"]
+receivers = ["question", "again", "allocate"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 这是分配后仍无处放置、需由压缩/迁移腾出空间的需求，Linux compaction 以失败的分配阶为目标，shortfall 比 failed_requests
+# 更准确地表达“缺口”。
+[[rename]]
+id = "a-b-arena-migrate-unplaced"
+area = "arena"
+from = "unplaced"
+to = "shortfall"
+when = "call"
+impl = ["Migrate"]
+receivers = ["question", "migrate"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Linux migrate_folio(dst, src) 用 dst 指迁移目标，与 Repointed::to 一致，target 在 migrate_pages(2)
+# 中指节点集合。
+[[rename]]
+id = "a-b-arena-move-to"
+area = "arena"
+from = "to"
+to = "dst"
+when = "call"
+impl = ["Move"]
+receivers = ["mv", "m", "move_"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 与 migrate_folio 的 src 对应且与 dst 成对，old_address 是 mremap 的虚拟地址语义。
+[[rename]]
+id = "a-b-arena-repointed-from"
+area = "arena"
+from = "from"
+to = "src"
+when = "call"
+impl = ["Repointed", "Remapped"]
+receivers = ["repointed", "remapped", "moved"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 与 migrate_folio 的 dst 对应，并与 Move::to 保持一致。
+[[rename]]
+id = "a-b-arena-repointed-to"
+area = "arena"
+from = "to"
+to = "dst"
+when = "call"
+impl = ["Repointed", "Remapped"]
+receivers = ["repointed", "remapped", "moved"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: move_pages(2) 正是把各页分别移到指定位置的成对列表，与迁移回答的 (页, 新位置) 对完全一致。
+[[kept]]
+id = "a-b-arena-migrated-moves"
+name = "moves"
+
+# source: Linux 迁移结果用 MIGRATEPAGE_SUCCESS 表示移动成功，status 是枚举而这里只是布尔值。
+[[rename]]
+id = "a-b-arena-finished-ok"
+area = "arena"
+from = "ok"
+to = "success"
+when = "call"
+impl = ["Finished"]
+receivers = ["finished", "f"]
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: 两个区从 arena 两端相向增长、中间空隙共用，正是 Knuth TAOCP 2.2.2 的双栈相向分配，TopDown 只描述一个方向。
+[[rename]]
+id = "a-b-arena-bands"
+area = "arena"
+from = "Bands"
+to = "DoubleEnded"
+paths = ["packages/allocators/bands/**", "tests/crates/testkit/tests/arena/**"]
+
+# source: 该包把 2 MiB 单位切成等大槽位，正是 Bonwick slab 的定义，GRANULARITY 只说明其大小来源。
+[[kept]]
+id = "a-b-arena-slab"
+name = "SLAB"
+
+# source: 状态覆盖所有尺寸和所有 arena，对应 Bonwick 的整个 slab 分配器，kmem_cache 只是单一对象尺寸的缓存。
+[[rename]]
+id = "a-b-arena-slabs"
+area = "arena"
+from = "Slabs"
+to = "SlabAllocator"
+paths = ["packages/allocators/slab/**", "tests/crates/testkit/tests/arena/**"]
+
+# source: 分配器的 migrate 入口回答“移动哪些页以腾出空间”，即 Linux 的内存压缩，migrate_pages(2) 是按节点搬迁进程页。
+[[rename]]
+id = "a-b-arena-migrate"
+area = "arena"
+from = "MIGRATE"
+to = "COMPACT"
+paths = ["sdk/evoserve/**", "backends/registry/**", "backends/engine/**", "packages/allocators/**", "tests/crates/**"]
+
+# source: 分配器从宿主读取内存区域与已被占用的页，恰如 Linux 页分配器从 memblock.memory/reserved 初始化，extent_hooks
+# 方向相反（分配器向提供者要内存）。
+[[rename]]
+id = "a-b-arena-allocatorhostobject"
+area = "arena"
+from = "AllocatorHostObject"
+to = "Memblock"
+paths = ["**"]
+
+# source: 与 Memblock 的选择配对，memblock.memory 即可用内存区域，held 对应 reserved。
+[[rename]]
+id = "a-b-arena-allocatorhostobject-arenas"
+area = "arena"
+from = "arenas"
+to = "memory"
+when = "call"
+impl = ["AllocatorHostObject", "Memblock"]
+paths = ["sdk/evoserve/src/objects.rs", "sdk/evoserve/src/base.rs", "tests/crates/evoserve-testing/**", "tests/crates/testkit/**"]
+
+# source: 测试基座声明一个内存区域正是 memblock_add 的语义，arenas.create 是创建分配器 arena 而非声明内存。
+[[rename]]
+id = "a-b-arena-base-arena"
+area = "arena"
+from = "arena"
+to = "memblock_add"
+when = "call"
+impl = ["Base"]
+paths = ["tests/crates/evoserve-testing/**", "packages/allocators/**", "tests/crates/testkit/tests/arena/**"]
+
+# source: 脚本把 trace 行转成评测数据集行，对应 vLLM benchmarks 的 dataset 概念；sample_requests 指随机采样，而本脚本是确定性转换。
+[[rename]]
+id = "a-tools-tools-cases-memory-shifting-make-prompts-py"
+area = "tools"
+from = "make_prompts.py"
+to = "make_dataset.py"
+paths = ["tools/cases/unified-memory/**"]
+
+# source: 生成带到达时间与输入输出长度的请求轨迹，与 Mooncake trace 含义一致；arrivals 只覆盖到达过程。
+[[kept]]
+id = "a-tools-tools-cases-memory-shifting-make-trace-py"
+name = "make_trace.py"
+
+# source: 这是服务就绪探测路径，与 Kubernetes readinessProbe.httpGet.path 同义；health 指存活/健康，语义更宽。
+[[rename]]
+id = "a-tools-ready-path"
+area = "tools"
+from = "ready_path"
+to = "readiness_path"
+paths = ["tools/cases/**"]
+
+# source: 记录产物由何系统、何轨迹产生，正是 SLSA provenance 的含义；system_desc 只覆盖系统一项。
+[[kept]]
+id = "a-tools-provenance"
+name = "provenance"
+
+# source: 该案例比较的核心机制是 SGLang unified memory 与 EvoServe arena 的内存共享，名称点明比较对象；hybrid-kv-cache 是
+# vLLM 的另一实现，非本案参照。
+[[rename]]
+id = "a-tools-tools-cases-memory-shifting"
+area = "tools"
+from = "memory-shifting"
+to = "unified-memory"
+paths = ["tools/cases/**", "docs/**"]
+
+# source: 脚本对一个已启动服务器跑一次服务评测，与 SGLang bench_serving 一致；MLPerf scenario 指负载模式而非单次运行。
+[[rename]]
+id = "a-tools-tools-cases-memory-shifting-run-point-sh"
+area = "tools"
+from = "run_point.sh"
+to = "bench_serving.sh"
+paths = ["tools/cases/unified-memory/**"]
+
+# source: 每秒抓取 /metrics 正是 Prometheus 的 scrape；sample 是数据点而非动作。
+[[rename]]
+id = "a-tools-tools-cases-memory-shifting-sample-metrics-py"
+area = "tools"
+from = "sample_metrics.py"
+to = "scrape_metrics.py"
+paths = ["tools/cases/unified-memory/**"]
+
+# source: 按序串行运行多个参数点，对应 vLLM bench sweep；bench_serving 只指单次运行。
+[[rename]]
+id = "a-tools-tools-cases-microbatches-measure-sh"
+area = "tools"
+from = "measure.sh"
+to = "sweep.sh"
+paths = ["tools/cases/dual-batch-overlap/**"]
+
+# source: 目录主要保存测量状态，systemd 的 STATE_DIRECTORY 含义最接近；TMPDIR 暗示可随时丢弃。
+[[rename]]
+id = "a-tools-evoserve-microbatches-work"
+area = "tools"
+from = "EVOSERVE_MICROBATCHES_WORK"
+to = "EVOSERVE_MICROBATCHES_STATE_DIRECTORY"
+paths = ["**"]
+
+# source: 以 CUDA 标准环境变量指定参与的两块 GPU 最直观；NVIDIA_VISIBLE_DEVICES 属容器工具链。
+[[rename]]
+id = "a-tools-gpus"
+area = "tools"
+from = "GPUS"
+to = "CUDA_VISIBLE_DEVICES"
+paths = ["tools/cases/dual-batch-overlap/**"]
+
+# source: 与 dual_batch_overlap 的推荐一致；tbo 属另一实现的术语。
+[[rename]]
+id = "a-tools-microbatches-split"
+area = "tools"
+from = "microbatches-split"
+to = "microbatches-dbo"
+paths = ["**"]
+
+# source: 与 split 包成对，用 DBO 关闭表述整步运行。
+[[rename]]
+id = "a-tools-microbatches-whole"
+area = "tools"
+from = "microbatches-whole"
+to = "microbatches-no-dbo"
+paths = ["**"]
+
+# source: 与 memory-shifting 的 make_dataset.py 一致，脚本生成固定的数据集行。
+[[rename]]
+id = "a-tools-tools-cases-microbatches-prompts-py"
+area = "tools"
+from = "prompts.py"
+to = "make_dataset.py"
+paths = ["tools/cases/dual-batch-overlap/**"]
+
+# source: 按位置映射到块的表就是 vLLM 的 BlockTable，页表一词在本系统另有含义，易混淆。
+[[rename]]
+id = "a-b-buffer-pool-imagetable"
+area = "buffer-pool"
+from = "ImageTable"
+to = "ImageBlockTable"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 按偏移记录的空闲字节区间正是 XFS 的空闲 extent，free list 一般不保证按偏移有序。
+[[rename]]
+id = "a-b-buffer-pool-imageranges"
+area = "buffer-pool"
+from = "ImageRanges"
+to = "ImageFreeExtents"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 这是原地重启交接的幽灵状态，Raft 的 snapshot 正指可交接并恢复的完整状态，而 Image* 前缀已被可执行的镜像类型占用，ImageView 会与之混淆。
+[[rename]]
+id = "a-b-buffer-pool-regionstate"
+area = "buffer-pool"
+from = "RegionState"
+to = "RegionSnapshot"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 这是原地重启交接的幽灵状态，Raft 的 snapshot 正指可交接并恢复的完整状态，而 Image* 前缀已被可执行的镜像类型占用，ImageView 会与之混淆。
+[[rename]]
+id = "a-b-buffer-pool-ownerstate"
+area = "buffer-pool"
+from = "OwnerState"
+to = "OwnerSnapshot"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 这是原地重启交接的幽灵状态，Raft 的 snapshot 正指可交接并恢复的完整状态，而 Image* 前缀已被可执行的镜像类型占用，ImageView 会与之混淆。
+[[rename]]
+id = "a-b-buffer-pool-entrystate"
+area = "buffer-pool"
+from = "EntryState"
+to = "EntrySnapshot"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 等待戳到达后才执行的工作即 Linux 延迟工作（call_rcu 回调），RcuCallback 过于绑定 RCU 实现。
+[[rename]]
+id = "a-b-buffer-pool-deferredstate"
+area = "buffer-pool"
+from = "DeferredState"
+to = "DeferredWork"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 这是原地重启交接的幽灵状态，Raft 的 snapshot 正指可交接并恢复的完整状态，而 Image* 前缀已被可执行的镜像类型占用，ImageView 会与之混淆。
+[[rename]]
+id = "a-b-buffer-pool-groupstate"
+area = "buffer-pool"
+from = "GroupState"
+to = "GroupSnapshot"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 这是原地重启交接的幽灵状态，Raft 的 snapshot 正指可交接并恢复的完整状态，而 Image* 前缀已被可执行的镜像类型占用，ImageView 会与之混淆。
+[[rename]]
+id = "a-b-buffer-pool-copystate"
+area = "buffer-pool"
+from = "CopyState"
+to = "CopySnapshot"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 这是原地重启交接的幽灵状态，Raft 的 snapshot 正指可交接并恢复的完整状态，而 Image* 前缀已被可执行的镜像类型占用，ImageView 会与之混淆。
+[[rename]]
+id = "a-b-buffer-pool-importstate"
+area = "buffer-pool"
+from = "ImportState"
+to = "ImportSnapshot"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 这是原地重启交接的幽灵状态，Raft 的 snapshot 正指可交接并恢复的完整状态，而 Image* 前缀已被可执行的镜像类型占用，ImageView 会与之混淆。
+[[rename]]
+id = "a-b-buffer-pool-poolstate"
+area = "buffer-pool"
+from = "PoolState"
+to = "PoolSnapshot"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 这是持有租约的连接对端，getpeername(2) 的 peer 正是此义，connection 过于泛化。
+[[kept]]
+id = "a-b-buffer-pool-revoke-peer"
+name = "peer"
+
+# source: 承载被租出块内容的已注册内存即 RDMA 的 memory region，UCX mem_h 是句柄而非内存本身。
+[[rename]]
+id = "a-b-buffer-pool-revoke-memories"
+area = "buffer-pool"
+from = "memories"
+to = "regions"
+when = "call"
+impl = ["Revoke"]
+receivers = ["revoke", "revoking", "revoking\\.remove\\([^()]*\\)"]
+owners = ["Revoke"]
+paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
+
+# source: 后端确认远端再也无法读取，正对应 ibv_dereg_mr 使 MR 失效，LOCAL_INV 只是使一个 key 失效。
+[[rename]]
+id = "a-b-buffer-pool-revoke-revoked"
+area = "buffer-pool"
+from = "revoked"
+to = "deregistered"
+when = "call"
+impl = ["Revoke"]
+receivers = ["revoke", "revoking", "revoking\\.remove\\([^()]*\\)"]
+owners = ["Revoke"]
+paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
+
+# source: 与根词 Revocation（seL4）一致，seL4_CNode_Revoke 返回即表示所有派生权限已消失，与此回答语义相同。
+[[kept]]
+id = "a-b-buffer-pool-revoked"
+name = "Revoked"
+
+# source: 该步骤处理的是持有借出的对端连接关闭（EPOLLRDHUP 的 peer closed），与 Input::PeerClosed 和 TLA+ 动作 PeerClosed
+# 一致；lessee_closed 可作为强调租约一方的备选，disconnected/down 分属 RDMA CM 与 Erlang。
+[[rename]]
+id = "a-b-buffer-pool-bufferpool-borrower-gone"
+area = "buffer-pool"
+from = "borrower_gone"
+to = "peer_closed"
+paths = ["**/*.rs", "tools/verification/**"]
+
+# source: 与 Revoked 回答及根词 Revocation 一致，deregistered 只覆盖 RDMA 路径。
+[[kept]]
+id = "a-b-buffer-pool-bufferpool-revoked"
+name = "revoked"
+
+# source: 租约在撤销完成前由撤销持有，正是 seL4 删除过程中的 Zombie 能力，CSS_DYING 是 cgroup 专用标志。
+[[rename]]
+id = "a-b-buffer-pool-revoking"
+area = "buffer-pool"
+from = "REVOKING"
+to = "ZOMBIE"
+paths = ["core/src/buffer_pool/**"]
+
+# source: 与根词 Revocation（seL4_CNode_Revoke）一致，Deregister 只覆盖 RDMA 一种后端。
+[[kept]]
+id = "a-b-buffer-pool-revoke"
+name = "Revoke"
+
+# source: 触发这一输入的事实是对端连接关闭（EPOLLRDHUP 的 peer closed），与 TLA+ 动作 BorrowerGone→PeerClosed
+# 保持一致且不依赖根词；LesseeClosed 语义相同但多绕了一层租约措辞，Disconnected/Down 分属 RDMA CM 与 Erlang 监视。
+[[rename]]
+id = "a-b-buffer-pool-input-borrowergone"
+area = "buffer-pool"
+from = "BorrowerGone"
+to = "PeerClosed"
+paths = ["**"]
+
+# source: 与根词 Revocation 及输出 Revoke 成对一致。
+[[kept]]
+id = "a-b-buffer-pool-input-revoked"
+name = "Revoked"
+
+# source: 沿用 Verus vstd View 约定，与 ArenaView 一致。
+[[kept]]
+id = "a-b-buffer-pool-poolview"
+name = "PoolView"
+
+# source: 脚本检查三条分层规则，与 tools/layering 一致；deny.py 与 lints.py 各只覆盖部分规则。
+[[rename]]
+id = "a-rules-tools-ownership-rules-py"
+area = "rules"
+from = "rules.py"
+to = "layers.py"
+paths = ["tools/layering/**", "justfile", "Cargo.toml", "docs/**", "AGENTS.md", "README.md", "deny.toml"]
+
+# source: 一次放置中张量在存储里的字节区间即 extent，NIXL 描述符还含设备号，语义偏宽。
+[[rename]]
+id = "a-device-storage-spec-put"
+area = "device-storage"
+from = "SpecPut"
+to = "SpecExtent"
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: 根词 holder 已定为 Principal，待分配存储所为的一方（进程或权重移动）随之命名为 Principal。
+[[rename]]
+id = "a-device-storage-storage-holder"
+area = "device-storage"
+from = "StorageHolder"
+to = "StoragePrincipal"
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: 为某个工作进程持有的分配，POSIX 进程即此义，Pid 只是其标识。
+[[rename]]
+id = "a-device-storage-storage-holder-proc"
+area = "device-storage"
+from = "Proc"
+to = "Process"
+when = "qualified"
+owners = ["StorageHolder", "StoragePrincipal"]
+def = ["core/src/device_storage/types.rs"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: 存储的生命周期阶段对应 Kubernetes PersistentVolumePhase，State 过于泛化。
+[[rename]]
+id = "a-device-storage-storage-state"
+area = "device-storage"
+from = "StorageState"
+to = "StoragePhase"
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: 不含派生索引、供恢复的记录正是 CRIU 镜像的含义，Snapshot 更偏整体状态。
+[[kept]]
+id = "a-device-storage-storage-image"
+name = "StorageImage"
+
+# source: 根词 Fence 已定为 Revocation（seL4），一次撤销结束的输入随之命名为 Revoked。
+[[rename]]
+id = "a-device-storage-input-fenced"
+area = "device-storage"
+from = "Fenced"
+to = "Revoked"
+when = "qualified"
+owners = ["Input"]
+def = ["core/src/device_storage/types.rs"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: 会话标识正是 ZooKeeper 的 session id，Incarnation 只表达代数部分。
+[[kept]]
+id = "a-device-storage-session-id"
+name = "SessionId"
+
+# source: 会话打开被拒或关闭都以会话关闭告终，ZooKeeper KeeperState.Closed 即此义，SessionResult 是造词。
+[[rename]]
+id = "a-device-storage-session-end"
+area = "device-storage"
+from = "SessionEnd"
+to = "SessionClosed"
+paths = ["core/src/device_storage/**", "backends/storage-server/**"]
+
+# source: kill 输出点名的进程即 kill(2) 的 pid 参数，pgid 只是其进程组。
+[[rename]]
+id = "a-device-storage-kill-proc-id"
+area = "device-storage"
+from = "proc_id"
+to = "pid"
+when = "call"
+impl = ["Kill"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# One entry for `Allocate::tag` and `Move::tag`, both decided `user_data`.
+# source: 调用方请求标签原样随响应返回，正是 io_uring sqe.user_data，wr_id 仅限 RDMA。
+[[rename]]
+id = "a-device-storage-allocate-tag"
+area = "device-storage"
+from = "tag"
+to = "user_data"
+when = "call"
+impl = ["Allocate", "Move"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# Move::tag → user_data: the entry of a-device-storage-allocate-tag renames it.
+[[alias]]
+id = "a-device-storage-move-tag"
+same_as = "a-device-storage-allocate-tag"
+
+# source: ECONNREFUSED 正是“对端拒绝、连接未建立”，与缓冲池拒绝会话布局、会话未打开完全对应；REJECTED 属 RDMA CM 专用事件，范围更窄。
+[[kept]]
+id = "a-device-storage-open-refused"
+name = "refused"
+
+# source: SO_LINGER 是“关闭时等待未完成工作结束、否则立即返回”的开关，与该布尔字段语义一致；drain 指驱逐节点负载，偏集群运维。
+[[rename]]
+id = "a-device-storage-close-follow"
+area = "device-storage"
+from = "follow"
+to = "linger"
+when = "call"
+impl = ["Close"]
+receivers = ["close"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: cgroup.procs 表示一组所等待/包含的进程集合，正对应关闭所等的引擎进程；pids 暗示 OS pid，而 ProcId 是服务器分配的连接号。
+[[kept]]
+id = "a-device-storage-close-procs"
+name = "procs"
+
+# source: CUdevice 是 CUDA 对 GPU 的标准称呼，关闭等待的正是这些 GPU；devId 只是 NIXL 描述符里的字段名。
+[[rename]]
+id = "a-device-storage-close-locations"
+area = "device-storage"
+from = "locations"
+to = "devices"
+when = "call"
+impl = ["Close"]
+receivers = ["close"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: ZooKeeper 的 KeeperState.Closed 正是“会话已关闭”的状态名，与本方法报告会话关闭一致；done 是 channel
+# 习语，disconnected 指链路断开而非会话关闭。
+[[kept]]
+id = "a-device-storage-close-closed"
+name = "closed"
+
+# One entry for `Release::storages` and `Grant::storages`, both decided `allocations`.
+# source: 存储即 CUDA VMM 分配，释放对应 cuMemRelease 释放 CUmemGenericAllocationHandle；buffers 只描述了其 dma-buf
+# 共享形式。
+[[rename]]
+id = "a-device-storage-release-storages"
+area = "device-storage"
+from = "storages"
+to = "allocations"
+when = "call"
+impl = ["Release", "Grant"]
+receivers = ["release", "grant"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# Grant::storages → allocations: the entry of a-device-storage-release-storages renames it.
+[[alias]]
+id = "a-device-storage-grant-storages"
+same_as = "a-device-storage-release-storages"
+
+# source: cuMemExportToShareableHandle 正是“把分配导出为可共享 fd 交给另一进程”，服务器仍保有该分配；PassFd 只说传递方式，Grant 在 L4
+# 中意味着授出方失去映射。
+[[rename]]
+id = "a-device-storage-granting"
+area = "device-storage"
+from = "Granting"
+to = "Export"
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# Output::Granting → Export: the entry of a-device-storage-granting renames it.
+[[alias]]
+id = "a-device-storage-output-granting"
+same_as = "a-device-storage-granting"
+
+# source: CUDA_ERROR_INVALID_HANDLE 表示调用者给出的句柄不是其有效分配，覆盖主要情形；BadHandle 是 Zircon 同义词，RangeError
+# 只覆盖越界一种情形。
+[[rename]]
+id = "a-device-storage-refusal-not-allocated"
+area = "device-storage"
+from = "NotAllocated"
+to = "InvalidHandle"
+when = "qualified"
+owners = ["Refusal"]
+def = ["core/src/device_storage/types.rs"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: 失败原因是进程在截止时间前未离开 GPU，ETIMEDOUT 精确描述；Busy 不表达截止时间，FencingFailed 依赖 fence 词根而该词根已改为
+# Revocation。
+[[rename]]
+id = "a-device-storage-refusal-shoot-down-failed"
+area = "device-storage"
+from = "ShootDownFailed"
+to = "TimedOut"
+when = "qualified"
+owners = ["Refusal"]
+def = ["core/src/device_storage/types.rs"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: io_uring 对没有该 user_data 的在途请求返回 ENOENT，正是“应答对象不在途”；BadState 过于宽泛。
+[[rename]]
+id = "a-device-storage-refusal-unanswered"
+area = "device-storage"
+from = "Unanswered"
+to = "NotFound"
+when = "qualified"
+owners = ["Refusal"]
+def = ["core/src/device_storage/types.rs"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: EISCONN 是“对已连接的套接字再次连接”，与重复打开已打开会话完全对应；AlreadyBound 指绑定，Busy 过泛。
+[[rename]]
+id = "a-device-storage-refusal-session-open"
+area = "device-storage"
+from = "SessionOpen"
+to = "IsConnected"
+when = "qualified"
+owners = ["Refusal"]
+def = ["core/src/device_storage/types.rs"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: EPERM 在 Unix V7 的原文就是 'Not owner'，与“关闭者不是会话的打开者”一致；AccessDenied 指句柄权限不足。
+[[rename]]
+id = "a-device-storage-refusal-not-opener"
+area = "device-storage"
+from = "NotOpener"
+to = "NotOwner"
+when = "qualified"
+owners = ["Refusal"]
+def = ["core/src/device_storage/types.rs"]
+paths = ["core/src/device_storage/**", "backends/storage-server/**", "tools/verification/device-storage/**", "sdk/storage/**", "core/tests/**"]
+
+# source: 等待的是替换引擎所执行程序的效果，BPF_LINK_UPDATE 即原子替换已挂载程序；livepatch 指内核补丁，语境偏离。
+[[rename]]
+id = "a-updater-spec-continuation-programs"
+area = "updater"
+from = "Programs"
+to = "ProgramUpdates"
+when = "qualified"
+owners = ["SpecContinuation"]
+def = ["core/src/updater/spec.rs"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: verbs 的 ibv_wc.opcode 正是完成记录所报告的操作种类，与本访问器一致；request 指整个请求对象。
+[[rename]]
+id = "a-updater-done-effect"
+area = "updater"
+from = "effect"
+to = "opcode"
+when = "call"
+impl = ["Done"]
+receivers = ["done"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: verbs ibv_wc.status 与 NVMe CQE status 都表示操作如何结束，且是枚举，与 Outcome 一致；io_uring res 是整数返回值。
+[[rename]]
+id = "a-updater-done-outcome"
+area = "updater"
+from = "outcome"
+to = "status"
+when = "call"
+impl = ["Done"]
+receivers = ["done"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: rr 的 record/replay 正是由记录轨迹重建执行，原名即领域术语；from_trace 偏向验证方法名。
+[[kept]]
+id = "a-updater-done-replayed"
+name = "replayed"
+
+# The module `replayed`; the constructor `Done::replayed` keeps its name.
+# source: 模块收录从记录轨迹重建的效果，rr 的 replay 含义一致；trace 指记录本身而非重放。
+[[rename]]
+id = "a-updater-replayed"
+area = "updater"
+from = "replayed"
+to = "replay"
+when = "path"
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 结果是 Outcome::Failed，与 posix_spawn 失败即未创建子进程一致，也与同模块其他 failed 保持一致；FailedCreate 是控制器事件名。
+[[rename]]
+id = "a-updater-spawn-refused"
+area = "updater"
+from = "refused"
+to = "failed"
+when = "call"
+impl = ["Spawn"]
+receivers = ["spawn"]
+owners = ["Spawn"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 命令未到达引擎，对应 ICMP 目的不可达/EHOSTUNREACH；Mach send 失败语义更窄。
+[[rename]]
+id = "a-updater-command-undelivered"
+area = "updater"
+from = "undelivered"
+to = "unreachable"
+when = "call"
+impl = ["Command"]
+receivers = ["command"]
+owners = ["Command"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: OAuth scope 表示授权覆盖的范围，与“声明所覆盖的范围”一致，且与 Scope 类型同名；etcd keys 指键而非范围。
+[[kept]]
+id = "a-updater-claim-scopes"
+name = "scopes"
+
+# source: 危险指针/EBR 中 retire 表示移出使用、待无人引用后回收，正是这些 epoch 的处置；retire_epochs 冗余。
+[[kept]]
+id = "a-updater-claim-retire"
+name = "retire"
+
+# source: Chubby 的 Acquire 表示已持有锁，与“节点持有该声明”一致；granted 属 DLM 队列术语。
+[[rename]]
+id = "a-updater-claim-claimed"
+area = "updater"
+from = "claimed"
+to = "acquired"
+when = "call"
+impl = ["Claim"]
+receivers = ["claim"]
+owners = ["Claim"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 与 acquired 成对，对应 Chubby TryAcquire 失败；DLM 的 not_granted 多一层排队语义。
+[[rename]]
+id = "a-updater-claim-refused"
+area = "updater"
+from = "refused"
+to = "not_acquired"
+when = "call"
+impl = ["Claim"]
+receivers = ["claim"]
+owners = ["Claim"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 把权重移到主机内存在推理服务中统称 offload（vLLM sleep level 1）；to_host 只说方向。
+[[rename]]
+id = "a-updater-keep-weights-to-host"
+area = "updater"
+from = "to_host"
+to = "offload"
+when = "call"
+impl = ["KeepWeights"]
+receivers = ["keep"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: TensorRT 中一方 build、其余反序列化正与“本引擎构建、其他副本安装”对应，原名即领域术语；builder 是名词角色。
+[[kept]]
+id = "a-updater-program-builds"
+name = "builds"
+
+# source: 回到正在服务的旧程序即回滚，Kubernetes rollout undo 同义；unpatch/downgrade 分属补丁与发布升级语境。
+[[rename]]
+id = "a-updater-program-restores"
+area = "updater"
+from = "restores"
+to = "rollback"
+when = "call"
+impl = ["Program"]
+receivers = ["program", "build", "install", "restore", "standby", "promoted"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 程序在下一步被替换执行，与 BPF_LINK_UPDATE 替换已挂载程序一致；patched 指内核补丁。
+[[rename]]
+id = "a-updater-program-swapped"
+area = "updater"
+from = "swapped"
+to = "replaced"
+when = "call"
+impl = ["Program"]
+receivers = ["program", "build", "install", "restore", "standby", "promoted", "programs\\.remove\\(0\\)"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 程序模块在设备上的计算结果不同而被拒，正是 TensorRT 拒绝不兼容引擎计划的含义；vermagic 不匹配侧重版本串。
+[[rename]]
+id = "a-updater-program-declined"
+area = "updater"
+from = "declined"
+to = "incompatible"
+when = "call"
+impl = ["Program"]
+receivers = ["program", "programs\\.remove\\(0\\)"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 返回的是按 UUID 标识的设备及字节数，CUDA 以 UUID 标识 device，原名准确；mem_limits 只描述字节部分。
+[[kept]]
+id = "a-updater-room-devices"
+name = "devices"
+
+# source: 引擎无法腾出所需内存，对应 seL4_NotEnoughMemory；no_memory 是 errno 风格缩写。
+[[rename]]
+id = "a-updater-room-refused"
+area = "updater"
+from = "refused"
+to = "not_enough_memory"
+when = "call"
+impl = ["Room"]
+receivers = ["wanted", "room"]
+owners = ["Room"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 请求时给出、完成时原样带回的标识正是 io_uring user_data；WrId 与 CommandId 同义但领域更窄。
+[[rename]]
+id = "a-updater-ticket"
+area = "updater"
+from = "Ticket"
+to = "UserData"
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 与 Program::declined 的推荐保持一致。
+[[rename]]
+id = "a-updater-outcome-declined"
+area = "updater"
+from = "Declined"
+to = "Incompatible"
+when = "qualified"
+owners = ["Outcome"]
+def = ["core/src/updater/types.rs"]
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 监督者停止一个子进程正是 OTP supervisor:terminate_child；systemd StopUnit 针对单元而非受监督的子进程。
+[[rename]]
+id = "a-updater-input-stop-engine"
+area = "updater"
+from = "StopEngine"
+to = "TerminateChild"
+paths = ["core/src/updater/**", "backends/daemon/**", "tools/verification/convergence/**"]
+
+# source: 步写到已提交位置之后的位置数正是 vLLM 的 lookahead slots，max_draft_len 只适用于投机解码草稿。
+[[rename]]
+id = "a-contexts-contexts-max-ahead"
+area = "contexts"
+from = "max_ahead"
+to = "num_lookahead_slots"
+paths = ["core/src/contexts/**", "backends/engine/**", "tools/verification/context-layer/**", "core/tests/**"]
+
+# source: 每个上下文的块表宽度即 vLLM v1 BlockTable 的 max_num_blocks_per_req，与 TRT-LLM 名称等价但 vLLM
+# 更贴近本仓库的块表模型。
+[[rename]]
+id = "a-contexts-contexts-num-indices"
+area = "contexts"
+from = "num_indices"
+to = "max_num_blocks_per_req"
+paths = ["core/src/contexts/**", "backends/engine/**", "tools/verification/context-layer/**", "core/tests/**"]
+
+# source: 按摘要索引的共享块即 vLLM 的前缀缓存块，radix_cache 指的是 SGLang 的树结构而非块集合。
+[[rename]]
+id = "a-contexts-contexts-shared-blocks"
+area = "contexts"
+from = "shared_blocks"
+to = "cached_blocks"
+when = "call"
+impl = ["Contexts"]
+paths = ["core/src/contexts/**", "backends/engine/**", "tools/verification/context-layer/**", "core/tests/**"]
+
+# source: 请求独占的位置对应私有页，与 Shared 成对，Anon 强调“非文件后备”而偏离本义。
+[[rename]]
+id = "a-contexts-cell-own"
+area = "contexts"
+from = "Own"
+to = "Private"
+when = "qualified"
+owners = ["Cell"]
+def = ["core/src/contexts/types.rs"]
+paths = ["core/src/contexts/**", "backends/engine/**", "tools/verification/context-layer/**", "core/tests/**"]
+
+# source: 迁移后仍放不下即内存不足，seL4_NotEnoughMemory 名称自明，ENOMEM 缩写不如它清晰。
+[[rename]]
+id = "a-contexts-input-short"
+area = "contexts"
+from = "Short"
+to = "NotEnoughMemory"
+when = "qualified"
+owners = ["Input", "CtxInput"]
+def = ["core/src/contexts/types.rs"]
+paths = ["core/src/contexts/**", "backends/engine/**", "tools/verification/context-layer/**", "core/tests/**"]
+
+# One entry for `Input::Learned` and `Output::Learned`, both decided `BlockStored`.
+# source: 缓冲池声明它在某键下持有共享块，正是 vLLM KV 事件 BlockStored，Cached/Inserted 是动作而非通告。
+[[rename]]
+id = "a-contexts-input-learned"
+area = "contexts"
+from = "Learned"
+to = "BlockStored"
+when = "qualified"
+owners = ["Input", "Output", "CtxInput", "CtxOutput"]
+def = ["core/src/contexts/types.rs"]
+paths = ["core/src/contexts/**", "backends/engine/**", "tools/verification/context-layer/**", "core/tests/**"]
+
+# Output::Learned → BlockStored: the entry of a-contexts-input-learned renames it.
+[[alias]]
+id = "a-contexts-output-learned"
+same_as = "a-contexts-input-learned"
+
+# source: 需要的位置现在无法预留但之后可能可以，正是 vLLM AllocStatus.LATER，ENOSPC 意味着永久无空间。
+[[rename]]
+id = "a-fault-beyond-room"
+area = "core"
+from = "BeyondRoom"
+to = "Later"
+paths = ["**"]
+
+# The module and its re-export `evoserve::decision` (the file moves to `core/src/policy.rs`).
+# source: 插件决定、核心执行的边界正是 Hydra 的策略/机制分离，brand 只是实现手段。
+[[rename]]
+id = "a-core-mod-decision"
+area = "vocabulary"
+from = "decision"
+to = "policy"
+when = "path"
+paths = ["**"]
+
+# source: 根词已定为 PermissionMap，模块名随之为 permission_map（Atmosphere 的扁平权限表）。
+[[rename]]
+id = "a-core-mod-ledger"
+area = "vocabulary"
+from = "ledger"
+to = "permission_map"
+when = "path"
+paths = ["**"]
+
+# source: 在途步骤使请求不能迁到其他组，正是 Linux 调度器中被钉住任务的含义，EBUSY 过于宽泛。
+[[kept]]
+id = "a-fault-pinned"
+name = "Pinned"
+
+# source: 已定方向为参考监视器授权：Loan::act → Lease::authorize，即经租约请求对资源的访问授权；invoke/access 分别指能力调用和文件访问检查。
+[[rename]]
+id = "ledger-act"
+area = "permission-map"
+from = "act"
+to = "authorize"
+when = "call"
+impl = ["Loan", "Lease"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+receivers = ["loan", "lease", "lent", "leased", "reader", "writer", "copy", "tokens\\.loans\\[i\\]", "tokens\\.leases\\[i\\]"]
+
+# source: Iris 的 big_opM 正是对映射中所有元素做幺半群运算的折叠；fold 不表达交换幺半群的顺序无关性。
+[[rename]]
+id = "ledger-combine"
+area = "permission-map"
+from = "combine"
+to = "big_op"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: Iris 中 Excl v / Ag v 携带的值即权威元素的值，与 Undefined/Written/Named 所描述的内容一致；ContentState 是自造复合词。
+[[rename]]
+id = "ledger-content"
+area = "permission-map"
+from = "Content"
+to = "Value"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "tests/ownership/tests/audit.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 词根已定为 Carrier：资源代数的载体集合元素。
+[[rename]]
+id = "ledger-element"
+area = "permission-map"
+from = "Element"
+to = "Carrier"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 词根已定为 Reaper，示例 Watch::exited → Reaper::exited；POSIX 中 exited 即子进程退出状态。
+[[kept]]
+id = "ledger-exited"
+name = "exited"
+
+# source: lease 到期即 expiry（Gray & Cheriton），凭证已定名 Reaper，方法读作 Reaper::expired。
+[[kept]]
+id = "ledger-expired"
+name = "expired"
+
+# source: 借出已定为 lease，到期就是 lease 的 expiry（Gray & Cheriton，SOSP '89），与 Lease、Revocation 同一套词。
+[[kept]]
+id = "ledger-expiry"
+name = "Expiry"
+
+# Fence → Revocation: the entry of a-ledger-output-fence renames it.
+[[alias]]
+id = "ledger-fence"
+same_as = "a-ledger-output-fence"
+
+# source: Iris 的包含序 b ≼ a 就是该谓词的定义（文档注明等价于包含）；vstd 的 incl 是同一概念的缩写，included 更可读。
+[[rename]]
+id = "ledger-fits"
+area = "permission-map"
+from = "fits"
+to = "included"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# One field for three helpers; its comment decides each: `ended_loan` → `ended_lease` (by the
+# vocabulary), `core_holds` → `is_final`, `answers` → `completes`.
+# source: 三个辅助谓词分别建议 ended_lease（随 lease 词根）、is_final（seL4 isFinalCapability）、completes（与
+# Completion 词根一致）；此处只能填一个，以 core_holds → is_final 为代表。
+[[rename]]
+id = "ledger-helpers"
+area = "permission-map"
+from = "core_holds"
+to = "is_final"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: 三个辅助谓词分别建议 ended_lease（随 lease 词根）、is_final（seL4 isFinalCapability）、completes（与
+# Completion 词根一致）；此处只能填一个，以 core_holds → is_final 为代表。
+[[rename]]
+id = "ledger-helpers"
+area = "permission-map"
+from = "answers"
+to = "completes"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# Its comment decides both: `ResourceId` → `ObjectId`, `QuotaId` kept.
+# source: ResourceId 建议 ObjectId（Zircon koid），QuotaId 保持原名（Linux kqid）；两者均有领域出处。
+[[rename]]
+id = "ledger-ids"
+area = "permission-map"
+from = "ResourceId"
+to = "ObjectId"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: seL4_ObjectType 与 Zircon zx_obj_type_t 都是内核对象的种类枚举，与参考监视器的 object 用词配套；ResourceType
+# 是组件模型的类型声明。
+[[rename]]
+id = "ledger-kind"
+area = "permission-map"
+from = "Kind"
+to = "ObjectType"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 按已定词根：LoanView → LeaseView，并沿用 vstd View 约定。
+[[rename]]
+id = "ledger-loanview"
+area = "permission-map"
+from = "LoanView"
+to = "LeaseView"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: Verus vstd 的 View 就是可执行状态的抽象视图，与账本的 ghost 抽象状态一致；State 指 VerusSync 状态机字段，AbstractState
+# 偏理论。
+[[rename]]
+id = "ledger-model"
+area = "permission-map"
+from = "Model"
+to = "View"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: 定理说的是规格与一个不加约束的环境（插件）组合后的行为，正是 Abadi–Lamport 的开放系统组合；is_behavior 没说明插件参与。
+[[rename]]
+id = "ledger-plugged"
+area = "permission-map"
+from = "plugged"
+to = "composed_with"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: vstd 的 frame_preserving_update 正是定义 3 的保框架更新；cmra_update 是 Iris 的同义记法。
+[[rename]]
+id = "ledger-preserves"
+area = "permission-map"
+from = "preserves"
+to = "frame_preserving"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: 它是每个资源的权威记录 ●a 及其已租出部分，即 Iris auth 的权威部分；Descriptor 是 Linux 页描述符，语义较泛。
+[[rename]]
+id = "ledger-record"
+area = "permission-map"
+from = "Record"
+to = "Auth"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: seL4_Error 是内核拒绝调用时返回的原因枚举，与参考监视器拒绝输入一致；Errno/Status 是 POSIX/Zircon 的同类名。
+[[rename]]
+id = "ledger-refusal"
+area = "permission-map"
+from = "Refusal"
+to = "Error"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "tests/ownership/tests/audit.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: seL4_Error 是内核拒绝调用时返回的原因枚举，与参考监视器拒绝输入一致；Errno/Status 是 POSIX/Zircon 的同类名。
+[[rename]]
+id = "ledger-refusal"
+area = "permission-map"
+from = "Refusal"
+to = "Error"
+when = "path"
+paths = ["backends/engine/src/scheduler/package.rs"]
+
+# source: 词根已定为 Revocation，示例 Fence::revoked → Revocation::revoked，与 seL4_CNode_Revoke
+# 完成一致；invalidated/deregistered 只覆盖 RDMA 一种撤销方式。
+[[kept]]
+id = "ledger-revoked"
+name = "revoked"
+
+# source: 挂载点故障后回退到它覆盖的实现，与 livepatch 撤销补丁回到原函数一致；rollback 是部署层操作。
+[[rename]]
+id = "ledger-settle"
+area = "permission-map"
+from = "settle"
+to = "revert"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: 超时只是怀疑、不是结束凭证，正是 Chandra–Toueg 的 suspect；timed_out 暗示操作已失败。
+[[rename]]
+id = "ledger-timed-out"
+area = "permission-map"
+from = "timed_out"
+to = "suspected"
+when = "call"
+impl = ["Watch", "Reaper"]
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/src/mount_table.rs", "core/tests/**", "tests/ownership/**", "core/src/lib.rs", "docs/architecture.md", "docs/configuration.md", "specs/ownership.md"]
+
+# source: Iris 的 auth_both_valid 正是权威元素与片段一起有效（b ≼ a 且 ✓a），与定义 2 一致；单独的 valid 丢失了“与片段映射一起”的含义。
+[[rename]]
+id = "ledger-valid-with"
+area = "permission-map"
+from = "valid_with"
+to = "auth_valid"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# Watch → Reaper: the entry of a-ledger-output-watch renames it.
+[[alias]]
+id = "ledger-watch"
+same_as = "a-ledger-output-watch"
+
+# source: 函数计算的正是归还一个 Permission 后剩下的框架，与 Reynolds 框架规则的 frame 一致；difference 是集合差，一般资源代数没有减法。
+[[rename]]
+id = "ledger-without"
+area = "permission-map"
+from = "without"
+to = "frame"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: 与 Dspark/Mtp 的 rates 保持同一术语，按深度的接受率；conditional 前缀是自造复合词。
+[[rename]]
+id = "models-acceptance"
+area = "models"
+from = "acceptance"
+to = "acceptance_rates"
+when = "call"
+impl = ["Checkpoint"]
+receivers = ["checkpoint"]
+owners = ["Checkpoint"]
+paths = ["packages/models/**", "sdk/evoserve/**", "backends/engine/**"]
+
+# source: POSIX execve 规定未设 FD_CLOEXEC 的描述符以原编号被继承，与本函数完全一致；pass_fds 来自 Python，adddup2 是 spawn
+# 的机制名。
+[[kept]]
+id = "service-inherit"
+name = "inherit"
+
+# source: Zircon 用 mapping（VmMapping）指映射进地址空间的一段对象，含义与本类型一致；Mmap 是系统调用名，Vma 指内核内部结构。
+[[kept]]
+id = "service-mapping"
+name = "Mapping"
+
+# source: 与 service-default-stop-signals 同一函数，推荐相同。
+[[rename]]
+id = "service-stop-signals"
+area = "service"
+from = "default_stop_signals"
+to = "default_signals"
+paths = ["sdk/service/**", "backends/**", "cli/**", "tests/**", "core/**"]
+
+# source: 与 tools-tools-verification-line-count-py 同一脚本，推荐相同。
+[[kept]]
+id = "tools-line-count"
+name = "line_count.py"
+
+# source: Verus vstd: Set::disjoint / separation logic disjointness (Reynolds LICS '02)
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "apart"
+to = "disjoint"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Verus vstd: Set::disjoint
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "apart_all"
+to = "all_disjoint"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Linux mm: range_in_vma() (range lies inside the area)
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "within"
+to = "range_in_arena"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Linux mm: range_in_vma()
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "bounded"
+to = "ranges_in_arena"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Verus vstd: Seq sorted_by + Set::disjoint
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "ordered"
+to = "sorted_disjoint"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Linux dma-fence: dma_fence_is_signaled() (stamp/seqno reached)
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "reached"
+to = "signaled"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Linux drm_syncobj: timeline point signal (seqno advanced to a value)
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "raised"
+to = "signaled_to"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Linux dma-fence: dma_fence_is_signaled()
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "all_reached"
+to = "all_signaled"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Linux RCU: quiescent state (nothing in flight waits)
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "settled"
+to = "quiescent"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: seL4: an invocation returning seL4_Error leaves state unchanged (matches
+# Output::spec_refused)
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "ignored"
+to = "refused"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Lamport, Specifying Systems §2: an action is a transition relation on states
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "turn"
+to = "hold_transition"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Lamport, Specifying Systems §2: transition relation
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "turn_by"
+to = "hold_transition_by"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: IronFleet SOSP '15 / TLA+: monotonicity invariant of a state component
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "grows"
+to = "holds_monotonic"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: root choice: ledger → PermissionMap (Atmosphere)
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "same_ledger"
+to = "same_permission_map"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: root choice: ledger → PermissionMap (Atmosphere); vstd *_wf
+[[rename]]
+id = "h-core-src-buffer_pool-arena.rs"
+area = "arena"
+from = "spec_ledger_wf"
+to = "spec_permission_map_wf"
+when = "call"
+paths = ["core/src/buffer_pool/arena.rs", "core/src/buffer_pool/arena/**"]
+
+# source: Verus vstd: Seq::is_prefix_of
+[[rename]]
+id = "h-core-src-buffer_pool-mod.rs"
+area = "buffer-pool"
+from = "seq_extends"
+to = "is_prefix_of"
+when = "call"
+paths = ["core/src/buffer_pool/**"]
+
+# source: Boyland SAS '03: fractional permission (fraction < 1 grants read only)
+[[rename]]
+id = "h-core-src-ledger-algebra.rs"
+area = "permission-map"
+from = "lemma_share_is_read_only"
+to = "lemma_fraction_is_read_only"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: Boyland SAS '03: full permission (fraction 1) is exclusive; Iris Excl
+[[rename]]
+id = "h-core-src-ledger-algebra.rs"
+area = "permission-map"
+from = "lemma_whole_is_exclusive"
+to = "lemma_full_is_exclusive"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: Verus vstd: View trait (view(), x@)
+[[rename]]
+id = "h-core-src-ledger-machine.rs"
+area = "permission-map"
+from = "model"
+to = "view"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: Anderson 1972 reference monitor: authorization check (matches Lease::authorize)
+[[rename]]
+id = "h-core-src-ledger-machine.rs"
+area = "permission-map"
+from = "allowed"
+to = "authorized"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: evidence → Completion (Linux struct completion)
+[[rename]]
+id = "h-core-src-ledger-machine.rs"
+area = "permission-map"
+from = "evidence_fits"
+to = "completion_fits"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lend → lease (Hubris IPC lease)
+[[rename]]
+id = "h-core-src-ledger-machine.rs"
+area = "permission-map"
+from = "lend_outputs"
+to = "lease_outputs"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: holder → Principal (Lampson et al. TOCS '92)
+[[rename]]
+id = "h-core-src-ledger-machine.rs"
+area = "permission-map"
+from = "spec_holder"
+to = "spec_principal"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: loan → lease; Gray & Cheriton SOSP '89 lease end
+[[rename]]
+id = "h-core-src-ledger-machine.rs"
+area = "permission-map"
+from = "ends"
+to = "lease_ends"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lend → lease (Hubris IPC lease)
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lend"
+to = "lease"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lend_items"
+to = "lease_items"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lend_one"
+to = "lease_one"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lend_record"
+to = "lease_record"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lendable"
+to = "leasable"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "record_lendable"
+to = "record_leasable"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "can_lend"
+to = "can_lease"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "loan_valid"
+to = "lease_valid"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: fragment → Permission (Boyland SAS '03)
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "fragment_valid"
+to = "permission_valid"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choices: lease + Carrier (Iris RA carrier)
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lent_element"
+to = "leased_carrier"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: element → Carrier (Iris RA carrier)
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "drawn_element"
+to = "drawn_carrier"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lemma_lend"
+to = "lemma_lease"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lemma_lend_items_frame"
+to = "lemma_lease_items_frame"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lemma_lend_one"
+to = "lemma_lease_one"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lemma_lend_prefix"
+to = "lemma_lease_prefix"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lemma_nothing_lent"
+to = "lemma_nothing_leased"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: Gray & Cheriton SOSP '89: granting a lease (lease creation); root choice lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "open"
+to = "open_lease"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: Linux RCU / epoch reclamation: retiring an identifier so it is never reused; root
+# choice lease
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "close"
+to = "retire_lease"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: seL4: seL4_Untyped_Retype (follows Input::Draw → Retype)
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "draw"
+to = "retype"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: seL4: seL4_Untyped_Retype
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "can_draw"
+to = "can_retype"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: seL4: seL4_Untyped_Retype
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "draws"
+to = "retypes"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: seL4: seL4_Untyped_Retype
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lemma_draw"
+to = "lemma_retype"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: seL4: seL4_Untyped_Retype
+[[rename]]
+id = "h-core-src-ledger-model.rs"
+area = "permission-map"
+from = "lemma_draws_same"
+to = "lemma_retypes_same"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs"]
+
+# source: root choice: ledger → PermissionMap (Atmosphere)
+[[rename]]
+id = "h-core-src-ledger-theorems.rs"
+area = "permission-map"
+from = "ledger_decide"
+to = "permission_map_decide"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/**", "backends/engine/src/scheduler/package.rs"]
+
+# source: root choice: PermissionMap
+[[rename]]
+id = "h-core-src-ledger-theorems.rs"
+area = "permission-map"
+from = "ledger_determined"
+to = "permission_map_determined"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/**", "backends/engine/src/scheduler/package.rs"]
+
+# source: root choices: PermissionMap + lease
+[[rename]]
+id = "h-core-src-ledger-theorems.rs"
+area = "permission-map"
+from = "ledger_lent"
+to = "permission_map_leased"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/**", "backends/engine/src/scheduler/package.rs"]
+
+# source: root choice: PermissionMap
+[[rename]]
+id = "h-core-src-ledger-theorems.rs"
+area = "permission-map"
+from = "ledger_spec"
+to = "permission_map_spec"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/**", "backends/engine/src/scheduler/package.rs"]
+
+# source: root choice: PermissionMap
+[[rename]]
+id = "h-core-src-ledger-theorems.rs"
+area = "permission-map"
+from = "theorem_ledger_plugin_independence"
+to = "theorem_permission_map_plugin_independence"
+when = "call"
+paths = ["core/src/permission_map/**", "core/src/handles/refinement.rs", "backends/registry/**", "backends/engine/src/scheduler/package.rs"]
+
+# source: Verus vstd convention: spec_ prefix (e.g. Vec::spec_len)
+[[rename]]
+id = "h-core-src-requests.rs"
+area = "core"
+from = "outputs_spec"
+to = "spec_outputs"
+when = "call"
+paths = ["core/src/requests.rs", "core/tests/**"]
+
+# source: Verus: inv / *_inv invariant naming (state_machine! #[invariant])
+[[rename]]
+id = "h-core-src-requests.rs"
+area = "core"
+from = "q5_ends_once"
+to = "inv_ends_once"
+when = "call"
+paths = ["core/src/requests.rs", "core/tests/**"]
+
+# source: Verus: invariant naming
+[[rename]]
+id = "h-core-src-requests.rs"
+area = "core"
+from = "q5_running_meets_no_stop"
+to = "inv_running_meets_no_stop"
+when = "call"
+paths = ["core/src/requests.rs", "core/tests/**"]
+
+# source: Linux mm / CUDA: an allocation reserved but not yet populated (MAP_POPULATE /
+# cuMemCreate before cuMemMap)
+[[rename]]
+id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+area = "device-storage"
+from = "pending"
+to = "unpopulated"
+when = "call"
+paths = ["core/src/device_storage/**"]
+
+# source: Linux mm: page reference (page_ref / get_page): the tensor holds a reference to the
+# process
+[[rename]]
+id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+area = "device-storage"
+from = "refers"
+to = "references"
+when = "call"
+paths = ["core/src/device_storage/**"]
+
+# source: Linux mm: page reference
+[[rename]]
+id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+area = "device-storage"
+from = "tensor_refers"
+to = "tensor_references"
+when = "call"
+paths = ["core/src/device_storage/**"]
+
+# source: Linux kernel: refcount drop (put/drop of a retained reference)
+[[rename]]
+id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+area = "device-storage"
+from = "gone_retain"
+to = "dropped_retain"
+when = "call"
+paths = ["core/src/device_storage/**"]
+
+# source: root choice: fence → Revocation (seL4_CNode_Revoke)
+[[rename]]
+id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+area = "device-storage"
+from = "spec_shoot_failed"
+to = "spec_revocation_failed"
+when = "call"
+paths = ["core/src/device_storage/**"]
+
+# source: root choice: fence → Revocation (seL4_CNode_Revoke)
+[[rename]]
+id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+area = "device-storage"
+from = "spec_fenced"
+to = "spec_revoked"
+when = "call"
+paths = ["core/src/device_storage/**"]
+
+# The refinement's `fragment(r, n, principal)`, the permission of a slot, would become
+# `permission`, which already names the helper mapping a handle's access to the PermissionMap's
+# (NAME-PENDING, decided in batch 2).
+# source: 一方手里对一个资源的整份、份额或只读份额，正是 Boyland 的分数权限和 Verus 的 tracked permission；不选 capability，因为
+# ownership.md §4.11 正是以 capability 可复制、难撤销为理由才改用所有权。
+[[rename]]
+id = "v-fragment"
+area = "vocabulary"
+from = "fragment"
+to = "slot_permission"
+when = "call"
+paths = ["core/src/handles/refinement.rs"]
+
+# `Handles::lease` and `Objects::lease_payload` (the vocabulary's names) at their callers.
+# source: 借出带期限、带读写属性、可撤销、到期失效——这正是 lease：Hubris 的 IPC lease 按读/写属性在调用期间借出内存并在回复时撤销，Gray &
+# Cheriton 的 lease 有 term 和 expiry；和后面的 expiry、revoke、fencing 是同一套词。
+[[rename]]
+id = "v-lend"
+area = "vocabulary"
+from = "lend"
+to = "lease"
+when = "call"
+owners = ["Handles"]
+impl = ["Handles", "OperatorBackend"]
+receivers = ["handles", "self\\.handles"]
+paths = ["backends/engine/**"]
+
+# source: 借出带期限、带读写属性、可撤销、到期失效——这正是 lease：Hubris 的 IPC lease 按读/写属性在调用期间借出内存并在回复时撤销，Gray &
+# Cheriton 的 lease 有 term 和 expiry；和后面的 expiry、revoke、fencing 是同一套词。
+[[rename]]
+id = "v-lend"
+area = "vocabulary"
+from = "lend_payload"
+to = "lease_payload"
+paths = ["backends/engine/**"]
+
+# `HandleInfo::lifetime` (the vocabulary's name) at its readers.
+# source: 既然借出叫 lease，结束条件就用 Gray & Cheriton 的 lease term；RustBelt 的 lifetime 留给证明里讲借用的地方。
+[[rename]]
+id = "v-term"
+area = "vocabulary"
+from = "term"
+to = "lifetime"
+when = "member"
+receivers = ["info"]
+paths = ["backends/engine/src/package/**"]
+
+# source: 调度读取的服务选项即 vLLM 的 SchedulerConfig（vllm/config.py）；options 是普通英语词。
+[[rename]]
+id = "b2-sdk-options"
+area = "sdk"
+from = "options"
+to = "scheduler_config"
+by = "claude"
+when = "call"
+paths = ["sdk/evoserve/src/schedule.rs"]
+
+# source: 调度读取的服务选项即 vLLM 的 SchedulerConfig（vllm/config.py）；options 是普通英语词。
+[[rename]]
+id = "b2-sdk-options"
+area = "sdk"
+from = "options"
+to = "scheduler_config"
+by = "claude"
+when = "qualified"
+owners = ["schedule"]
+paths = ["**/*.rs"]
+
+# source: 决定的回答作为位置跨模块边界返回，即 L4/seL4 IPC 的 reply（seL4_Reply；Liedtke, SOSP 1995）；Answer 是普通英语词，且与
+# buffer pool 的 Request::Answer 同名。
+[[rename]]
+id = "b2-sdk-answer"
+area = "sdk"
+from = "Answer"
+to = "Reply"
+by = "claude"
+paths = ["sdk/evoserve/**"]
+
+# source: 从候选表中取出该位置的 pick 并留下空位，正是 Rust std Option::take 的语义；picked 只是过去分词。
+[[rename]]
+id = "b2-sdk-picked"
+area = "sdk"
+from = "picked"
+to = "take"
+by = "claude"
+when = "call"
+paths = ["sdk/evoserve/**"]
+
+# On the admin paging branch; absent from main.
+# source: 响应按片发送正是 HTTP/1.1 分块传输的 chunk（RFC 9112 §7.1）；part 不是领域术语。
+[[rename]]
+id = "b2-admin-response-part"
+area = "sdk"
+from = "ResponsePart"
+to = "Chunk"
+by = "claude"
+paths = ["**/*.rs"]
+
+# source: 请求块表的一项映射到私有页、共享块或空，正是 Linux 页表项 pte_t（MAP_PRIVATE/MAP_SHARED 之分）；PagedAttention 的
+# block table entry 是三词复合。
+[[rename]]
+id = "b2-contexts-cell"
+area = "contexts"
+from = "Cell"
+to = "Pte"
+by = "claude"
+paths = ["core/src/contexts/**", "core/tests/**", "tools/verification/context-layer/**"]
+
+# The struct; the variant `Pte::Shared` (MAP_SHARED) keeps its name.
+# source: 每组按摘要登记的共享块即 vLLM v1 前缀缓存的 cached block（KVCacheBlock 带 block_hash）。
+[[rename]]
+id = "b2-contexts-shared"
+area = "contexts"
+from = "Shared"
+to = "CachedBlock"
+by = "claude"
+paths = ["core/src/contexts/**"]
+except = ["Cell", "Pte"]
+
+# source: 按前缀链计算的块键即 vLLM 的 block hash（hash_block_tokens）；链式结构本身保留 hash chain（Lamport, CACM
+# 1981）的 chain_* 名。
+[[rename]]
+id = "b2-contexts-block-digest"
+area = "contexts"
+from = "block_digest"
+to = "block_hash"
+by = "claude"
+paths = ["core/src/contexts/**", "core/tests/**", "tools/verification/context-layer/**", "backends/engine/**"]
+
+# source: 按前缀链计算的块键即 vLLM 的 block hash（hash_block_tokens）；链式结构本身保留 hash chain（Lamport, CACM
+# 1981）的 chain_* 名。
+[[rename]]
+id = "b2-contexts-block-digest"
+area = "contexts"
+from = "spec_block_digest"
+to = "spec_block_hash"
+by = "claude"
+paths = ["core/src/contexts/**", "core/tests/**", "tools/verification/context-layer/**"]
+
+# source: 释放请求块表中的各项即 Linux mm 的 unmap（unmap_vmas / zap_pte_range）。
+[[rename]]
+id = "b2-contexts-release-cells"
+area = "contexts"
+from = "release_cells"
+to = "unmap"
+by = "claude"
+paths = ["core/src/contexts/**", "core/tests/**", "tools/verification/context-layer/**"]
+
+# source: 随已定的 TLA Trim → Truncate（Linux truncate_inode_pages_range）。
+[[rename]]
+id = "b2-contexts-trim"
+area = "contexts"
+from = "spec_trim"
+to = "spec_truncate"
+by = "claude"
+paths = ["core/src/contexts/**", "core/tests/**", "tools/verification/context-layer/**"]
+
+# source: 请求实际占有的块数即 proc(5) 的 resident set size（VmRSS）；footprint 不是领域术语。
+[[rename]]
+id = "b2-contexts-footprint"
+area = "contexts"
+from = "footprint"
+to = "rss"
+by = "claude"
+paths = ["core/src/contexts/**", "core/tests/**", "tools/verification/context-layer/**"]
+
+# source: 不变式说已被提交位置写满的私有块必须发布，即 vLLM v1 前缀缓存只缓存 full blocks。
+[[rename]]
+id = "b2-contexts-filled"
+area = "contexts"
+from = "Filled"
+to = "FullBlocks"
+by = "claude"
+paths = ["core/src/contexts/**", "core/tests/**", "tools/verification/context-layer/**"]
+
+# source: 窗口滑过的块被丢弃即 Longformer（Beltagy et al., 2020）与 vLLM SlidingWindowSpec 的 sliding window。
+[[rename]]
+id = "b2-contexts-windowed"
+area = "contexts"
+from = "Windowed"
+to = "SlidingWindow"
+by = "claude"
+paths = ["core/src/contexts/**", "core/tests/**", "tools/verification/context-layer/**"]
+
+# source: 句柄所指的连续字节区间正是 ext4/XFS 的 extent（struct ext4_extent：起点与长度），保留。
+[[kept]]
+id = "b2-handles-extent"
+name = "Extent"
+by = "claude"
+
+# source: Zircon 的 zx_object_get_info(ZX_INFO_HANDLE_BASIC) 返回句柄的基本信息，与本结构（接口、区间、权限、寿命）一致，保留。
+[[kept]]
+id = "b2-handles-handle-info"
+name = "HandleInfo"
+by = "claude"
+
+# source: 代已过期的句柄正是 NFS 的 ESTALE（Stale file handle）：名字仍在、所指已不在，保留。
+[[kept]]
+id = "b2-fault-stale"
+name = "Stale"
+by = "claude"
+
+# source: 视图超出源的字节区间对应 Zircon 的 ZX_ERR_OUT_OF_RANGE，保留。
+[[kept]]
+id = "b2-fault-out-of-range"
+name = "OutOfRange"
+by = "claude"
+
+# source: 对象身份跨句柄共享正是 Zircon 的 koid（kernel object id），保留。
+[[kept]]
+id = "b2-registry-koid"
+name = "Koid"
+by = "claude"
+
+# source: pick 在候选序列中的序号正是 Rust std Iterator::position 的含义，保留。
+[[kept]]
+id = "b2-sdk-position"
+name = "position"
+by = "claude"
+
+# source: 把决定转给挂在覆盖该键路径上的实现，正是 Linux mount(8) 的挂载点语义（与已定的 mount point 一致），保留。
+[[kept]]
+id = "b2-sdk-mounted"
+name = "mounted"
+by = "claude"
+
+# source: 宿主一侧经调用编码访问实现的对象，正是 RPC 的 stub（Birrell & Nelson, TOCS 1984），保留。
+[[kept]]
+id = "b2-sdk-stub"
+name = "Stub"
+by = "claude"
+
+# source: 实例启动时宿主交给它、持有到结束的服务句柄，正是 Fuchsia processargs 的 startup
+# handles（zx_take_startup_handle），保留。
+[[kept]]
+id = "b2-sdk-startup"
+name = "startup"
+by = "claude"
+
+# source: 把另一接口的对象只读地转借给一次核函数调用，即 Rust / RustBelt 的共享借用（shared borrow），保留。
+[[kept]]
+id = "b2-sdk-borrow"
+name = "Borrow"
+by = "claude"
+
+# source: 按游标取下一批行正是 PostgreSQL FETCH 与 PEP 249 fetchmany，保留。
+[[kept]]
+id = "b2-admin-fetch"
+name = "Fetch"
+by = "claude"
+
+# source: 所取的观测表即 SQL 表（table），保留。
+[[kept]]
+id = "b2-admin-fetch-table"
+name = "table"
+by = "claude"
+
+# source: PEP 249 fetchmany / PostgreSQL FETCH 作用于 events 表，保留。
+[[kept]]
+id = "b2-admin-fetch-events"
+name = "fetch_events"
+by = "claude"
+
+# source: 同 fetch_events：PEP 249 Cursor.fetchmany，保留。
+[[kept]]
+id = "b2-admin-handler-context-fetch"
+name = "fetch"
+by = "claude"
+
+# source: 请求与应答以 correlation_id 配对，正是 Kafka 协议的 FetchResponse 与 correlation_id，保留。
+[[kept]]
+id = "b2-admin-fetch-response"
+name = "FetchResponse"
+by = "claude"
+
+# source: SQL 游标（PEP 249 Connection.cursor() / Cursor.fetchmany），保留。
+[[kept]]
+id = "b2-admin-cursor"
+name = "Cursor"
+by = "claude"
+
+# source: 与 DataFusion 的 TableProvider::scan 一致，保留。
+[[kept]]
+id = "b2-admin-table-provider"
+name = "TableProvider"
+by = "claude"
+
+# source: 行的列即 Arrow/DataFusion schema 的 columns，保留。
+[[kept]]
+id = "b2-admin-row-columns"
+name = "columns"
+by = "claude"
+
+# source: 同 Fetch：PostgreSQL FETCH；每次取回的字节上限对应 JDBC setFetchSize 的取回批量，保留。
+[[kept]]
+id = "b2-admin-fetch-consts"
+name = "FETCH"
+by = "claude"
+
+# source: 与已定的 Cell::Own → Private 成对，取 mmap(2) MAP_SHARED，保留。
+[[kept]]
+id = "b2-contexts-cell-shared"
+name = "Shared"
+by = "claude"
+
+# source: Denning（Virtual Memory, 1970）的 placement 策略即“放在哪里”，保留。
+[[kept]]
+id = "b2-contexts-placement"
+name = "Placement"
+by = "claude"
+
+# source: 投机解码的 draft tokens（Leviathan et al., ICML 2023），保留。
+[[kept]]
+id = "b2-contexts-draft"
+name = "Draft"
+by = "claude"
+
+# source: Linux mount table（/proc/self/mounts, proc(5)），保留。
+[[kept]]
+id = "b2-m9-mount-table"
+name = "MountTable"
+by = "claude"
+
+# source: Gray & Cheriton 的 lease（SOSP 1989），与已定词根一致，保留。
+[[kept]]
+id = "b2-m9-lease"
+name = "Lease"
+by = "claude"
+
+# source: 静默条件 no outstanding foreign transactions（Boos et al., EuroSys 2017, StateSpill），保留。
+[[kept]]
+id = "b2-m9-outstanding"
+name = "outstanding"
+by = "claude"
+
+# source: 与 register::kernel(path, ..) 对称：在挂载路径注册实现，取 mount(2) 的 at-a-path 语义，保留。
+[[kept]]
+id = "b2-m9-schedule-at"
+name = "schedule_at"
+by = "claude"
+
+# source: WebAssembly 规范的 invoke 加 Linux 挂载点，保留。
+[[kept]]
+id = "b2-m9-invoke-mounted"
+name = "invoke_mounted"
+by = "claude"
+
+# source: Goyal, Guo & Vin, A Hierarchical CPU Scheduler for Multimedia Operating Systems（OSDI
+# 1996），保留。
+[[kept]]
+id = "b2-m9-hierarchical"
+name = "Hierarchical"
+by = "claude"
+
+# source: Tenant 即多租户隔离（vLLM cache_salt 的 multi-tenant 用法）；Role 是 PD 分离中实例的角色（DistServe 的
+# prefill/decode role），保留。
+[[kept]]
+id = "b2-m9-division"
+name = "Tenant"
+by = "claude"
+
+# source: 跨版本交接软状态即 CRIU 的 checkpoint/restore 与 StateSpill 的 state transfer；save/restore 与
+# Theseus 的说法一致，保留。
+[[kept]]
+id = "b2-m9-save-restore"
+name = "save"
+by = "claude"
+
+# source: 沿用已有路由词汇（路由表 route），decode_wire 与 encode_wire 对称，保留。
+[[kept]]
+id = "b2-m9-route"
+name = "Route"
+by = "claude"
+
+# source: 建立新 epoch 的恢复阶段即 Viewstamped Replication Revisited §4.3 与 Zab 的 recovery phase，保留。
+[[kept]]
+id = "b2-updater-recovery"
+name = "Recovery"
+by = "claude"
+
+# source: Erlang/OTP supervisor 的 restart_child 与 Microreboot（Candea et al., OSDI 2004），保留。
+[[kept]]
+id = "b2-updater-restart"
+name = "Restart"
+by = "claude"
+
+# source: RCU 的 publish（rcu_assign_pointer），与已保留的 publish 一致，保留。
+[[kept]]
+id = "b2-updater-publications"
+name = "Publications"
+by = "claude"
+
+# source: 热备（hot standby, Gray & Reuter, Transaction Processing §3）的引擎，保留。
+[[kept]]
+id = "b2-updater-standby"
+name = "standby_engine"
+by = "claude"
+
+# source: Unix 回收已退出子进程即 reap（wait(2)），与已定的 Reaper 一致，保留。
+[[kept]]
+id = "b2-updater-reaped"
+name = "reaped"
+by = "claude"
+
+# proof helper names kept
+[[kept]]
+id = "h-core-src-buffer_pool-bridge.rs"
+name = "core/src/buffer_pool/bridge.rs 的 1 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-core-src-buffer_pool-image.rs"
+name = "core/src/buffer_pool/image.rs 的 2 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-core-src-buffer_pool-machine.rs"
+name = "core/src/buffer_pool/machine.rs 的 4 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-core-src-connections.rs"
+name = "core/src/connections.rs 的 19 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-core-src-decision.rs"
+name = "core/src/decision.rs 的 2 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-worktree-agent-a208eee2bb4d81966:core-src-updater-spec.rs"
+name = "worktree-agent-a208eee2bb4d81966:core/src/updater/spec.rs 的 3 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-worktree-agent-a208eee2bb4d81966:core-src-updater-transitions.rs"
+name = "worktree-agent-a208eee2bb4d81966:core/src/updater/transitions.rs 的 10 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-worktree-agent-a964a4020f057f71f:core-src-scheduler.rs"
+name = "worktree-agent-a964a4020f057f71f:core/src/scheduler.rs 的 1 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-worktree-agent-aa39032294ef6f39f:core-src-contexts-keys.rs"
+name = "worktree-agent-aa39032294ef6f39f:core/src/contexts/keys.rs 的 7 个证明辅助名"
+
+# proof helper names kept
+[[kept]]
+id = "h-worktree-agent-aa39032294ef6f39f:core-src-contexts-types.rs"
+name = "worktree-agent-aa39032294ef6f39f:core/src/contexts/types.rs 的 1 个证明辅助名"
+
+# `child::Result` (the decided name of `Outcome`) shadows the prelude's `Result` in its own
+# module.
+[[literal]]
+id = "a-compile-outcome"
+area = "compile"
+paths = ["backends/compile/src/child.rs"]
+pattern = "(?<![:\\w])Result<"
+replace = "std::result::Result<"
+
+# Importers name the outcome `child::Result`, keeping the prelude's `Result`.
+[[literal]]
+id = "a-compile-outcome"
+area = "compile"
+paths = ["backends/compile/src/jobs.rs", "backends/compile/tests/confinement.rs", "backends/registry/src/build.rs"]
+pattern = "use (crate|compile)::child::\\{(Child, )?Result, Stdio\\};"
+replace = "use \\1::child::{self, \\2Stdio};"
+
+[[literal]]
+id = "a-compile-outcome"
+area = "compile"
+paths = ["backends/compile/src/jobs.rs", "backends/compile/tests/confinement.rs", "backends/registry/src/build.rs"]
+pattern = "(?<![:\\w])Result::(Exited|TimedOut|OomKill)"
+replace = "child::Result::\\1"
+
+# The registry's `Lease` (a mount point's lease with its reaper) holds the PermissionMap's
+# `Lease`, which the vocabulary gives the same name: the registry names it
+# `permission_map::Lease`.
+[[literal]]
+id = "v-lend"
+area = "vocabulary"
+paths = ["backends/registry/src/mount_table.rs"]
+pattern = "(use evoserve_core::permission_map::\\{\\s*)(?!self,)"
+replace = "\\1self, "
+
+[[literal]]
+id = "v-lend"
+area = "vocabulary"
+paths = ["backends/registry/src/mount_table.rs"]
+pattern = "PermissionMap, Lease, "
+replace = "PermissionMap, "
+
+[[literal]]
+id = "v-lend"
+area = "vocabulary"
+paths = ["backends/registry/src/mount_table.rs"]
+pattern = "^    lease: Lease,$"
+replace = "    lease: permission_map::Lease,"
+
+# The PermissionMap's abstract state is named `View` (vstd's word for it); a module that
+# glob-imports both it and vstd's prelude names the struct explicitly and keeps vstd's `View`
+# trait in scope for `@`.
+[[literal]]
+id = "ledger-model"
+area = "permission-map"
+paths = ["core/src/permission_map/machine.rs", "core/src/permission_map/theorems.rs", "core/src/permission_map/tests.rs"]
+pattern = "\\A(?![\\s\\S]*^use super::model::View;$)([\\s\\S]*?)^use super::model::\\*;\\n"
+replace = "\\1use super::model::*;\nuse super::model::View;\nuse vstd::prelude::View as _;\n"
+
+[[literal]]
+id = "ledger-model"
+area = "permission-map"
+paths = ["core/src/handles/refinement.rs"]
+pattern = "\\A(?![\\s\\S]*^use crate::permission_map::model::View;$)([\\s\\S]*?)^use crate::permission_map::model::\\{self, \\*\\};\\n"
+replace = "\\1use crate::permission_map::model::{self, *};\nuse crate::permission_map::model::View;\nuse vstd::prelude::View as _;\n"
+
+# The layer rules' tables and keys (`a-rules-*`): `rules` → `layers`, `rules.classes` →
+# `rules.layers` (so `workspace.metadata.layers.layers`), `rules.pending` → `exemptions`,
+# `pending.unsafe` → `unsafe_code`; the class keys `ledger` → `permission_map` (by the
+# vocabulary), `interface` → `abi`, `backend` → `mechanism`, `numerics` → `ops`, `wiring` →
+# `bin`, `plugin` → `module`, `tool` → `tools`, `test` → `testonly`.
+[[literal]]
+id = "a-rules-rules-pending-unsafe"
+area = "rules"
+pattern = "workspace\\.metadata\\.rules\\.pending\\.unsafe\\b"
+replace = "workspace.metadata.layers.exemptions.unsafe_code"
+
+[[literal]]
+id = "a-rules-rules-pending"
+area = "rules"
+pattern = "workspace\\.metadata\\.rules\\.pending\\b"
+replace = "workspace.metadata.layers.exemptions"
+
+[[literal]]
+id = "a-rules-rules-classes"
+area = "rules"
+pattern = "workspace\\.metadata\\.rules\\.classes\\b"
+replace = "workspace.metadata.layers.layers"
+
+[[literal]]
+id = "a-rules-workspace-metadata-rules"
+area = "rules"
+pattern = "workspace\\.metadata\\.rules\\b"
+replace = "workspace.metadata.layers"
+
+[[literal]]
+id = "a-rules-rules-classes-interface"
+area = "rules"
+paths = ["Cargo.toml"]
+pattern = "^interface = \\["
+replace = "abi = ["
+
+[[literal]]
+id = "a-rules-rules-classes-backend"
+area = "rules"
+paths = ["Cargo.toml"]
+pattern = "^backend = \\["
+replace = "mechanism = ["
+
+[[literal]]
+id = "a-rules-rules-classes-numerics"
+area = "rules"
+paths = ["Cargo.toml"]
+pattern = "^numerics = \\["
+replace = "ops = ["
+
+[[literal]]
+id = "a-rules-rules-classes-wiring"
+area = "rules"
+paths = ["Cargo.toml"]
+pattern = "^wiring = \\["
+replace = "bin = ["
+
+[[literal]]
+id = "a-rules-rules-classes-plugin"
+area = "rules"
+paths = ["Cargo.toml"]
+pattern = "^plugin = \\["
+replace = "module = ["
+
+[[literal]]
+id = "a-rules-rules-classes-tool"
+area = "rules"
+paths = ["Cargo.toml"]
+pattern = "^tool = \\["
+replace = "tools = ["
+
+[[literal]]
+id = "a-rules-rules-classes-test"
+area = "rules"
+paths = ["Cargo.toml"]
+pattern = "^test = \\["
+replace = "testonly = ["
+
+[[literal]]
+id = "a-rules-rules-classes"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "^SERVED = \\[[^\\]]*\\]$"
+replace = "SERVED = [\"permission_map\", \"abi\", \"ops\", \"bin\", \"module\", \"mechanism\"]"
+
+[[literal]]
+id = "a-rules-rules-classes"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "^OUTSIDE = \\[[^\\]]*\\]$"
+replace = "OUTSIDE = [\"tools\", \"testonly\"]"
+
+[[literal]]
+id = "a-rules-workspace-metadata-rules"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "\\.get\\(\"rules\", \\{\\}\\)"
+replace = ".get(\"layers\", {})"
+
+[[literal]]
+id = "a-rules-rules-classes"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "rules\\.get\\(\"classes\", \\{\\}\\)"
+replace = "rules.get(\"layers\", {})"
+
+[[literal]]
+id = "a-rules-rules-pending"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "rules\\.get\\(\"pending\", \\{\\}\\)"
+replace = "rules.get(\"exemptions\", {})"
+
+[[literal]]
+id = "a-rules-rules-pending-unsafe"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "\"unsafe\"(?=: \"forbids|\\] = )"
+replace = "\"unsafe_code\""
+
+[[literal]]
+id = "a-rules-rules-pending-unsafe"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "^  unsafe      the crate"
+replace = "  unsafe_code the crate"
+
+[[literal]]
+id = "a-rules-rules-classes-backend"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "!= \"backend\""
+replace = "!= \"mechanism\""
+
+[[literal]]
+id = "a-rules-rules-classes"
+area = "rules"
+paths = ["tools/layering/layers.py"]
+pattern = "A `backend` is exempt from the rules; `tool`\\nand `test` crates"
+replace = "A `mechanism` is exempt from the rules; `tools`\nand `testonly` crates"
+
+# Paths into Verus's standard library name its modules, not ours.
+[[keep]]
+pattern = "\\bvstd::[A-Za-z_:]+"
