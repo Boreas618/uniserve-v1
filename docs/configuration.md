@@ -676,21 +676,9 @@ distribution = "temporal_units"
 [worker_groups.blocks.audio_decoder]
 distribution = "temporal_units"
 
-[worker_groups.blocks.latent_encoder]
-distribution = "temporal_units"
-
-# The host media blocks, on each replica's CUDA ranks.
-[worker_groups.blocks.video_codec]
-distribution = "temporal_units"
-
-[worker_groups.blocks.muxer]
-ranks = [0]
-
-[worker_groups.blocks.media_reader]
-ranks = [0]
 ```
 
-The host media blocks, the H.264 encoders (`video_codec`), the muxer and the media reader, run on the host inside the main process of the ranks they are placed on, and a main process serves CUDA devices only, so a deployment places them on CUDA ranks: a rank on `cpu` is refused when the node is launched.
+The blocks a group may state are the blocks the served model declares (`evoserve::model::Model::blocks`), each with the checkpoint components its functions read, the functions it computes and the partitions it admits; startup refuses a block the model does not declare, a split along an axis the block does not admit, and a deployment in which no group serving requests runs one of the declared blocks. MiniMax-H3 declares `text_encoder` (tensor splits), its denoiser, named after the network the checkpoint serves (`transformer`, or `transformer_ref` for an OmniRef release), with the condition encoders its projections read (Ulysses, all-gather, tensor and pipeline splits), and `video_decoder` and `audio_decoder` (blocks of units). A text model declares the one block `model`. A group of one rank that states only `model` runs every block the model declares whole on that rank. Each rank reads the weights of the blocks that hold it, and the collective groups of each block's axes are formed over the deployment's ranks at startup ([Parallelism](architecture.md#parallelism)).
 
 A `[[worker_groups]]` table takes:
 
@@ -711,10 +699,10 @@ A block table takes:
 | --- | --- | --- |
 | `ranks` | Every rank of the replica | Indices into one replica's ranks; their order assigns each rank its position in the parallel degrees or the unit schedule. A denoiser block's positions run over the Ulysses degree fastest, then the tensor degree, then the all-gather degree, and the pipeline degree slowest: in a block of `tensor_parallel_size = 2` and Ulysses degree 2, positions 0 and 1 are one Ulysses group and positions 0 and 2 one tensor group |
 | `tensor_parallel_size`, `pipeline_parallel_size` | `1` | Model-parallel degrees |
-| `sequence_parallel` | `{ kind = "local" }` | `{ kind = "ulysses", ulysses_degree = N }` with optional `projection` and `projection_rows`, `{ kind = "allgather", allgather_degree = N }`, or `{ kind = "hybrid", ulysses_degree = N, allgather_degree = M }` |
-| `distribution` | Unset | `temporal_units` runs its own copy of the block on every rank and deals independent media units among them. Each block admits the forms its owner declares, which startup checks: the model family's for a part of its pipeline (MiniMax-H3's video decoder deals one unit per rank, its text encoder and denoisers take none), the engine's for the host blocks `media_reader` and `muxer` (one rank, no distribution) and `video_codec` (one unit per rank) |
+| `sequence_parallel` | `{ kind = "local" }` | `{ kind = "ulysses", ulysses_degree = N }` with an optional `projection` (`gather` or `exchange`), `{ kind = "allgather", allgather_degree = N }`, or `{ kind = "hybrid", ulysses_degree = N, allgather_degree = M }`; `projection_rows` is refused at startup |
+| `distribution` | Unset | `temporal_units` runs its own copy of the block on every rank and deals independent media units among them. A block admits it when the model declares the block a block of units (`evoserve::model::Partition::Units`, MiniMax-H3's decoders); a model-parallel block (its text encoder and denoiser) takes none, which startup checks |
 | `units_per_rank` | `1` | Consecutive units each rank takes under `distribution` |
-| `weights` | `device` | `host` keeps the dense projection weights of the block's repeated layer stack in page-locked host storage and serves it without CUDA graphs |
+| `weights` | `device` | Where a block keeps its weights; every rank keeps them in device storage, and `host` is refused at startup |
 
 Without a distribution, a block's ranks number the product of its degrees. `configs/` holds the published deployments, and the [FastH3 guide](minimax_h3/minimax_h3.md#deployments) lists the FastH3 files.
 

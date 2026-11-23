@@ -122,7 +122,7 @@ video_config = { max_seconds = 5, text_capacities = [8192], max_condition_rows =
 media_config = { directory = "/srv/media" }
 ```
 
-A package's `[[package.metadata.evoserve.worker_groups]]` tables place each block on devices ([Configuration](../configuration.md#deployment-layout)). These four-GPU packages run four-way Ulysses denoising, TP4 text encoding, the latent encoder and one video and audio decoding unit per rank in a `model` worker, and the H.264 encoders, the muxer and the media reader, which decodes condition media. The media blocks run on the host inside the main process, which serves CUDA devices only, so a deployment places them on CUDA ranks; a rank on `cpu` is refused when the node is launched. The media reader runs on a GPU rank: its decoded pixels lie in that GPU's storage, which the condition encoders of the same host read there and those of another host read once the hosts' Storage Servers copied them to it ([Two hosts](#two-hosts)). Check a running server with:
+A package's `[[package.metadata.evoserve.worker_groups]]` tables place each block on devices ([Configuration](../configuration.md#deployment-layout)). These four-GPU packages run four-way Ulysses denoising, TP4 text encoding and one video and audio decoding unit per rank in a `model` worker. A group states the blocks MiniMax-H3 declares (`Model::blocks`): `text_encoder` (a tensor split), the denoiser named after the network the checkpoint serves (`transformer`, or `transformer_ref` for an OmniRef release; Ulysses, all-gather, tensor and pipeline splits), whose ranks also encode the request's visual and audio conditions, and `video_decoder` and `audio_decoder`, which deal units over their ranks (`distribution = "temporal_units"`); startup refuses any other block and any split a block does not admit. The media blocks run on the host inside the main process, which serves CUDA devices only, so a deployment places them on CUDA ranks; a rank on `cpu` is refused when the node is launched. The media reader runs on a GPU rank: its decoded pixels lie in that GPU's storage, which the condition encoders of the same host read there and those of another host read once the hosts' Storage Servers copied them to it ([Two hosts](#two-hosts)). Check a running server with:
 
 ```bash
 curl --fail-with-body http://127.0.0.1:8000/health
@@ -150,16 +150,16 @@ The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` that de
 | `ulysses8-reference` | Eight on one host | Ulysses8 `transformer_ref` | TP8 |
 | `ulysses8-reference-two-host` | Four on each of two hosts | Ulysses8 `transformer_ref` | TP4 on the first host |
 
-A block placed with `weights = "host"` keeps the dense projection weights of its repeated layer stack in page-locked host storage. Each rank holds a few layer-sized device slots, the fewest of at least four that divide the layer count (five for FastH3's 50 layers), and copies each layer into its slot on its own stream up to that count less two layers ahead of its use, while the layers before it compute. Biases and every other weight stay on the device, and the released device storage becomes capacity. `fasth3-dp8-text-tp8-host-weights` places every copy's denoiser this way, and each copy holds its own weights in host storage. On eight RTX PRO 6000 it serves the BF16 checkpoint for throughput with `max_running_requests = 8`, `max_model_len = 10240`, `video_config = { text_capacities = [1024], sizes = ["1344x768"] }` and `mem_fraction_static = 0.92`, the options of the `rtx-pro-6000-8-dp8-bf16` evaluation server.
+A block placed with `weights = "host"` is refused at startup: every rank keeps its blocks' weights in device storage, so `fasth3-dp8-text-tp8-host-weights` does not start.
 
-A Ulysses denoiser's `sequence_parallel` table also selects how each layer's Q/K/V/gate projection reaches every rank's heads. With `projection = "gather"`, the default, every rank all-gathers the other ranks' input rows and projects its own heads, holding the projection weights partitioned by head. With `projection = "exchange"`, every rank projects its own rows for all heads, holding the whole weights, and sends each rank that rank's heads. For FastH3 the exchange transfers two thirds of the gather's bytes with eight ranks and more than the gather with four, and every rank holds the whole Q/K/V/gate weights of the 50 layers, 14.4 GiB in BF16, instead of its share of them. `projection_rows = <rows>` makes the exchange project and send each rank's rows in steps of that many rows, each step's transfer overlapping the next step's projection; without it the exchange sends the whole shard at once. A step holds whole attention tiles: a multiple of the checkpoint's 64- or 128-row tile, so a multiple of 128 suits every FastH3 checkpoint. Every mode produces the same values and serves every precision preset. None applies to the `allgather` kind, which exchanges no heads, and the Ulysses members of a `hybrid` split gather. A denoiser that exchanges in steps:
+A Ulysses denoiser's `sequence_parallel` table also selects how each layer's Q/K/V/gate projection reaches every rank's heads. With `projection = "gather"`, the default, every rank all-gathers the other ranks' input rows and projects its own heads, holding the projection weights partitioned by head. With `projection = "exchange"`, every rank projects its own rows for all heads, holding the whole weights, and sends each rank that rank's heads. For FastH3 the exchange transfers two thirds of the gather's bytes with eight ranks and more than the gather with four, and every rank holds the whole Q/K/V/gate weights of the 50 layers, 14.4 GiB in BF16, instead of its share of them. The exchange sends each rank's whole shard at once; a block that states `projection_rows` is refused at startup. Every mode produces the same values and serves every precision preset. None applies to the `allgather` kind, which exchanges no heads, and the Ulysses members of a `hybrid` split gather. A denoiser that exchanges:
 
 ```toml
 [worker_groups.blocks.transformer]
-sequence_parallel = { kind = "ulysses", ulysses_degree = 8, projection = "exchange", projection_rows = 4096 }
+sequence_parallel = { kind = "ulysses", ulysses_degree = 8, projection = "exchange" }
 ```
 
-One replica across every GPU gives the lowest latency; replicas serve more requests at once when the offered concurrency keeps them busy. The two-host reference package spreads a request's condition encoding over both hosts: its media reader runs in a one-GPU `reader` worker on the first host, and while the text encoder encodes the prompt on the first host's four GPUs, the latent encoder, whose ranks list the second host's GPUs first, deals the request's condition units to the ranks the prompt leaves free, those on the second host reading the decoded references once they were copied to that host ([Two hosts](#two-hosts)). The validated FastH3 settings:
+One replica across every GPU gives the lowest latency; replicas serve more requests at once when the offered concurrency keeps them busy. The two-host reference package encodes prompts on the first host's four GPUs and denoises over both hosts' eight. The validated FastH3 settings:
 
 | Hardware | Goal | Deployment | Options |
 | --- | --- | --- | --- |
@@ -188,7 +188,7 @@ admin_config = { host = "0.0.0.0", port = 8000 }' fasth3-two-host/Cargo.toml
 evoserve serve fasth3-two-host
 ```
 
-Each host's main process holds the products of a request its ranks write: the condition media, the conditioning, the latents, the decoded and encoded video units with their splice tails, and the track. A product its ranks on one host write and ranks on the other read is copied between the two hosts' memories by the Transfer Server of the reading host's Storage Server, over NVLink where the two hosts share a fabric and over the network otherwise, after the call that writes it and before the call that reads it; the server places each request's stages on replicas that need no copy whenever one serves the stage. `fasth3-ulysses4x2-two-host` places each replica's text encoder, denoiser, decoders, codecs, muxer and media reader on one host, so its requests copy nothing between hosts. `ulysses8-two-host` and `ulysses8-reference-two-host` place one `model` worker across both hosts beside a `muxer` and a `reader` worker on the first host: the condition media the reader decodes and the conditioning the text encoder's first rank writes on the first host are copied to the second before its latent preparation, and in `ulysses8-two-host` the vision pixels before its text encoding. Every rank decodes its own units of each decode round into its host's memory and keeps its latents there, a round's splice tail passes from one decoder rank to the next over the decoder ranks' communicator inside the call, each host encodes the units its own ranks decoded, and the encoded units of the second host are copied to the first for the muxer. A copy that fails ends its request as migratable, and the daemon submits it again.
+A block whose ranks lie on both hosts forms its groups across the two main processes: every rank of the deployment forms every block's groups over the epoch's host group in one order, and NCCL joins each group's members wherever they run.
 
 ## Startup and capacity
 
@@ -305,14 +305,6 @@ queue_depth = 6
 distribution = "temporal_units"
 [package.metadata.evoserve.worker_groups.blocks.audio_decoder]
 distribution = "temporal_units"
-[package.metadata.evoserve.worker_groups.blocks.latent_encoder]
-ranks = [0]
-[package.metadata.evoserve.worker_groups.blocks.video_codec]
-distribution = "temporal_units"
-[package.metadata.evoserve.worker_groups.blocks.muxer]
-ranks = [0]
-[package.metadata.evoserve.worker_groups.blocks.media_reader]
-ranks = [0]
 ```
 
 ```rust
@@ -322,20 +314,18 @@ fn main() {
 }
 ```
 
-The rules (`MinimaxH3Pipeline`, the package's `evoserve::video::Video`) state the pipeline to the engine:
+The model declares its blocks to the engine (`MinimaxH3::blocks`):
 
-| Rule | States |
-| --- | --- |
-| Composition | Which source holds each component: the checkpoint, the base release an export continues (the `base_model_revision` of its `fastvideo_inference.json`) for the components the export omits, and an adapter whose edits are fused into `transformer`; and the precision each component's projections are read in under the deployment's `quantization` or a packed ModelOpt export's manifest ([Precision](#precision)) |
-| Pipeline | The phases, the products they pass and the blocks: `text_encoder`, `transformer`, `transformer_ref`, `video_decoder`, `audio_decoder` and `latent_encoder`, each with the components its ranks compute with, so a rank reads the weights of its own blocks alone |
-| Tasks and capacities | The kinds of request the placed network serves (`t2va` and `fl2va` on `transformer`, `ref2va` on `transformer_ref`), the resolutions, the timelines a duration admits, the rows a condition set takes and the largest references a layout holds |
-| Layout and schedule | A request's packed layout, its denoising steps (the base release's 50-point grid, a student's DMD ladder or parallel-decoding block grid) and its condition pieces |
-| Media | The pixel and audio formats conditions are read in, the vision tokens and patch grid of an image or a video, the clip windows the decoders read and the splices that fade a clip against its predecessor |
-| Description | What request processing binds the placed denoiser's video processor with |
+| Block | Components it reads | Functions | Partition |
+| --- | --- | --- | --- |
+| `text_encoder` | `text_encoder` | `encode` | Tensor |
+| `transformer` (`transformer_ref` for an OmniRef release) | the network, `vae`, `audio_vae` | `initialize`, `noise`, `start`, `condition`, `condition_noise`, `condition_media`, `condition_audio`, `denoise` | Ulysses, all-gather, tensor, pipeline |
+| `video_decoder` | `vae` | `gather_video`, `decode_video`, `splice` | Units |
+| `audio_decoder` | `audio_vae` | `decode_audio` | Units |
 
-The rules run in an instance of the module of their own over the composed checkpoint's files and read no weight; request-level facts that request processing also states (the output clock, the frame and resolution rules, the reference limits) come from `minimax_h3::request`, so both sides apply one statement.
+A rank opens the parts of the blocks that hold it at its place in each (`Checkpoint::mesh`): the network at its denoiser place, with the video and audio encoders the condition functions read beside it, the text encoder at its tensor split, and each decoder whole.
 
-The model reads its checkpoint itself, each component from the source the composition names: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 student's `fastvideo_inference.json` (a DMD ladder or a parallel-decoding block grid, and its attention, dense or video sparse); the base release runs its 50-point grid. The checkpoint a rank opens presents the network it denoises with (`transformer`, or `transformer_ref` for `ref2va`), an export's components from the base release it continues, and an adapter's contract from the adapter's directory, whose edits are fused into the network's weights as they are read ([FastH3 adapters](#fasth3-adapters)). A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the functions a request computes in turn and their calls: `encode`, `condition` (the latent preparation), the schedule's `denoise` steps, `decode_audio` and one `decode_video` per media unit; the scheduler plans the request's calls from these answers. Its `forward` computes the function each call of the pipeline names:
+The model reads its checkpoint itself, each component from its own directory of the checkpoint: the network's `transformer/config.json`, the schedulers' shifts, and a FastH3 student's `fastvideo_inference.json` (a DMD ladder or a parallel-decoding block grid, and its attention, dense or video sparse); the base release runs its 50-point grid. The checkpoint a rank opens presents the network it denoises with (`transformer`, or `transformer_ref` for `ref2va`), an export's components from the base release it continues, and an adapter's contract from the adapter's directory, whose edits are fused into the network's weights as they are read ([FastH3 adapters](#fasth3-adapters)). A request keeps four contexts: the prompt's features and the conditioning the network reads, appended and keyed by content, and the video and audio latents, which every denoising step overwrites. Its `next` names the functions a request computes in turn and their calls: `encode`, `condition` (the latent preparation), the schedule's `denoise` steps, `decode_audio` and one `decode_video` per media unit; the scheduler plans the request's calls from these answers. Its `forward` computes the function each call of the pipeline names:
 
 | Function | Computes |
 | --- | --- |
