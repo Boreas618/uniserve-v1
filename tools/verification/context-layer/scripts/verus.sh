@@ -29,4 +29,4 @@ LOG="$LOGS/verus-contexts.log"
     "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 
-grep -q "0 errors" "$LOG"
+verus_verified "$LOG"

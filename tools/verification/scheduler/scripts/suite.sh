@@ -139,9 +139,9 @@ for part in $parts; do
             done <<< "$core_witnesses"
             wait ;;
         verus)
-            out=$(./verus.sh 2>&1)
-            if echo "$out" | grep -q "0 errors"; then
-                echo "ok    Verus core/src/scheduler.rs: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+            # verus.sh exits zero only on a results line with functions verified and no error.
+            if out=$(./verus.sh 2>&1); then
+                echo "ok    Verus core/src/scheduler.rs: $(echo "$out" | tail -1)" >> "$results"
             else
                 echo "FAIL  Verus core/src/scheduler.rs: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
             fi ;;

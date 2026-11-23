@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# The workspace's crate layering: which crates each layer may reach through its normal
+# dependencies (README.md, Architecture). It reads each crate's dependency graph with
+# `cargo tree --offline` and fails when
+#
+#   - the default `evoserve-core` reaches `serde` or depends on another workspace crate;
+#   - `daemon` reaches the engine, the numerical crates, media, `wasmtime` or a protocol crate;
+#   - `engine` reaches `daemon`;
+#   - `storage-server` reaches `daemon`, `engine`, `tensor` or `nn`;
+#   - `tensor` depends on another workspace crate;
+#   - `nn` depends on `platform` directly.
+#
+# A graph it cannot read fails the check: every query must exit zero and print the tree of the
+# crate it names (its root line `<crate> v<version> (<path>)`), so no boundary is reported as
+# holding from a missing or foreign graph.
+#   layers.sh [WORKSPACE_ROOT]
+set -euo pipefail
+
+root=$(cd "${1:-$(dirname "${BASH_SOURCE[0]}")/../..}" && pwd)
+cd "$root"
+
+# The dependency tree of one crate, `cargo tree -p <crate> [options]`. Exits the check when cargo
+# fails or the tree's first line is not the crate's own: the caller assigns the result, so
+# `set -e` ends the script on this function's failure.
+tree() {
+    local crate=$1 output
+    shift
+    if ! output=$(cargo tree -p "$crate" --offline "$@"); then
+        echo "FAIL: cannot read the dependency graph of $crate (cargo tree -p $crate $*)" >&2
+        return 1
+    fi
+    if [[ ${output%%$'\n'*} != "$crate v"* ]]; then
+        echo "FAIL: the dependency graph of $crate does not start at $crate (cargo tree -p $crate $*)" >&2
+        return 1
+    fi
+    printf '%s\n' "$output"
+}
+
+# The direct dependencies of a tree read with `--depth 1`: every line below its root.
+direct() {
+    tail -n +2 <<<"$1"
+}
+
+failed=0
+violation() {
+    echo "FAIL: $1" >&2
+    failed=1
+}
+
+# Each graph is read whole before any is interpreted; `grep` reads a here-string, so a match
+# never closes a pipe on cargo.
+core=$(tree evoserve-core --no-default-features -e normal)
+core_direct=$(tree evoserve-core --no-default-features -e normal --depth 1)
+daemon=$(tree daemon -e normal)
+engine=$(tree engine -e normal)
+storage=$(tree storage-server -e normal)
+tensor_direct=$(tree tensor -e normal --depth 1)
+nn_direct=$(tree nn -e normal --depth 1)
+
+# The core: no serde in its default build and no edge to another workspace crate, whose lines
+# name a path under the workspace root.
+if grep -qw serde <<<"$core"; then
+    violation "default evoserve-core dependency tree contains serde"
+fi
+if direct "$core_direct" | grep -Fq "($root/"; then
+    violation "evoserve-core depends on another workspace crate"
+fi
+
+# The daemon executes no package code and holds no numerical or protocol crate.
+if grep -qE '\b(engine|tensor|ops|nn|media|wasmtime|axum|datafusion|arrow|hf-hub|reqwest|zeromq)\b' <<<"$daemon"; then
+    violation "daemon violates its layer boundary"
+fi
+if grep -qE '\bdaemon v' <<<"$engine"; then
+    violation "engine depends on daemon"
+fi
+if grep -qE '\b(daemon|engine|tensor|nn) v' <<<"$storage"; then
+    violation "storage-server violates its layer boundary"
+fi
+
+# The numerical crates: tensor stands alone, and nn reaches the device only through its layers.
+if direct "$tensor_direct" | grep -Fq "($root/"; then
+    violation "tensor depends on a workspace crate"
+fi
+if direct "$nn_direct" | grep -qE '\bplatform v'; then
+    violation "nn directly depends on platform"
+fi
+
+if ((failed)); then
+    exit 1
+fi
+echo "ok    layers: all crate layer boundaries hold"

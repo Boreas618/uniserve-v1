@@ -118,9 +118,9 @@ for part in $parts; do
             if [ "$answers" = " 13 unsat;" ]; then echo "ok    addresses: 13 goals unsat" >> "$results"
             else echo "FAIL  addresses: expected 13 unsat, got:$answers" >> "$results"; fi ;;
         verus)
-            out=$(./verus.sh 2>&1)
-            if echo "$out" | grep -q "0 errors"; then
-                echo "ok    Verus core/src/buffer_pool/: $(echo "$out" | grep 'verification results' | tail -1)" >> "$results"
+            # verus.sh exits zero only on a results line with functions verified and no error.
+            if out=$(./verus.sh 2>&1); then
+                echo "ok    Verus core/src/buffer_pool/: $(echo "$out" | tail -1)" >> "$results"
             else
                 echo "FAIL  Verus core/src/buffer_pool/: $(echo "$out" | tail -3 | tr '\n' ' ')" >> "$results"
             fi ;;
