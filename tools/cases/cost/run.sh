@@ -83,10 +83,34 @@ main() {
     nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv >&2
     exit 1
   fi
-  # A point queued behind the lock is a `flock` process whose command names its harness: it waits
-  # and runs nothing.
+  # A harness or server is recognized by its own argument vector, not by a substring of its command
+  # line: a shell whose `-c` string or a `flock` whose queued command names a harness runs nothing
+  # itself. A harness is `evoserve-eval run` or `uniserve-eval run` (argv[0] and argv[1]); an SGLang
+  # server is an interpreter run with `-m sglang.launch_server`; a vLLM server is the `vllm` entry
+  # point (argv[0], or argv[1] under its interpreter) followed by `serve`.
+  benchmark_process() {
+    local argv
+    mapfile -d '' -t argv < "/proc/$1/cmdline" 2> /dev/null || return 1
+    [ "${#argv[@]}" -ge 2 ] || return 1
+    case "${argv[0]##*/}" in
+      flock | bash | sh | dash | zsh | ssh | timeout | nohup) return 1 ;;
+    esac
+    case "${argv[0]##*/} ${argv[1]}" in
+      "evoserve-eval run" | "uniserve-eval run" | "vllm serve") return 0 ;;
+    esac
+    local i
+    for ((i = 0; i + 1 < ${#argv[@]}; i++)); do
+      if [ "${argv[i]}" = -m ] && [ "${argv[i + 1]}" = sglang.launch_server ]; then
+        return 0
+      fi
+      if [ "${argv[i]##*/}" = vllm ] && [ "${argv[i + 1]}" = serve ]; then
+        return 0
+      fi
+    done
+    return 1
+  }
   for pid in $(pgrep -f 'evoserve-eval run|uniserve-eval run|sglang.launch_server|vllm serve'); do
-    if [ "$(ps -o comm= -p "$pid")" != flock ]; then
+    if benchmark_process "$pid"; then
       echo "run.sh: another benchmark server or harness runs on the host" >&2
       ps -o pid,etimes,cmd -p "$pid" >&2
       exit 1
