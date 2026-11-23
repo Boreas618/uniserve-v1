@@ -220,11 +220,12 @@ DaemonActsOn(input, xs) ==
        /\ cmds' = env.cmds /\ asks' = env.asks /\ served' = env.served /\ retained' = env.retained
        /\ exits' = xs
        /\ rolledAt' = IF ended THEN [w \in Worlds |-> Len(stream[w])] ELSE rolledAt
-       \* Each engine numbers its own generations: a world's rolled-back generations are those
-       \* the update's engines of that world prepared.
+       \* Each engine numbers its own generations, and a world's batches run the generations its
+       \* scheduler node numbered: a world's rolled-back generations are those its scheduler node
+       \* prepared for the update.
        /\ rolledGens' = IF ended /\ d.u.form = "generation" /\ ~d.u.program.on
                         THEN [w \in Worlds |-> rolledGens[w] \cup
-                                {d.u.nodes[i].gen : i \in {j \in DOMAIN d.u.nodes : Info[d.u.nodes[j].launch].head = w}}]
+                                {d.u.nodes[i].gen : i \in {j \in DOMAIN d.u.nodes : d.u.nodes[j].launch = w}}]
                         ELSE rolledGens
        /\ rolled' = IF ended /\ d.u.form = "epoch"
                     THEN rolled \cup {d.u.targets[j].launch : j \in DOMAIN d.u.targets}
