@@ -450,7 +450,7 @@ impl ModelRunner {
         let opened = if load_format == "dummy" {
             nn::Checkpoint::config_only(self.checkpoint())
         } else {
-            nn::Checkpoint::open(self.checkpoint())?
+            crate::package::open_checkpoint(self.checkpoint())?
         };
 
         // The model the deployment's module or a built-in package registers for the
@@ -617,7 +617,7 @@ impl ModelRunner {
         if self.engine_config().load.format == "dummy" {
             Ok(nn::Checkpoint::config_only(self.checkpoint()))
         } else {
-            nn::Checkpoint::open(self.checkpoint())
+            crate::package::open_checkpoint(self.checkpoint())
                 .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
         }
     }

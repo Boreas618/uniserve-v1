@@ -334,6 +334,13 @@ impl Library {
     ///
     /// When the directory holds neither the single shard's name nor the index's, or both, or its
     /// index does not parse or names no file.
+    /// Whether `directory` declares a shard set under this library's names: one shard or a
+    /// shard index.
+    pub(super) fn declares_shards(self, directory: &Path) -> bool {
+        directory.join(self.single_shard()).is_file()
+            || directory.join(self.shard_index()).is_file()
+    }
+
     pub(super) fn shards(self, directory: &Path) -> Result<Vec<PathBuf>> {
         let single = directory.join(self.single_shard());
         let index = directory.join(self.shard_index());
