@@ -27,7 +27,7 @@
 //! keeps under its keys (the request's prefix and its previous life's private pages, which
 //! `CacheResume` names): it computes again only the positions below the record's that it
 //! finds no block for, and counts them (`evoserve_request_recomputed_tokens_total`). A record
-//! crosses the daemon's exec with its response (`evoserve.handoff.ChatStream.request`), and
+//! crosses the daemon's exec with its response (`node::handoff::StreamHandoff::record`), and
 //! the next image's stream migrates from it as this one would have. The request's consumer reads one stream throughout
 //! ([`RequestEvents`]): the new engine continues after the last token it
 //! received and charges the request's whole usage, or continues the
