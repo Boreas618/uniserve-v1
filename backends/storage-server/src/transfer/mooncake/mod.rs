@@ -37,10 +37,12 @@ pub(crate) const RELEASE: &str = crate::dlopen::MOONCAKE_RELEASE;
 
 pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// The settings the Transfer Engine reads from the environment when an engine starts, which the
-/// `storage-server` command states in its process before any thread starts
-/// ([`crate::command::run`]), so its Transfer Server and its calibration step, and every child
-/// it starts, hold them: device storage registers through its dma-buf (`WITH_NVIDIA_PEERMEM=0`),
-/// as UCX registers it for NIXL, since the server's device storage is CUDA VMM allocations,
-/// which the engine's default, a registration of the address through nvidia-peermem, refuses.
+/// The settings the Transfer Engine reads from the environment when an engine starts, which
+/// every process of the `storage-server` command that starts one holds from its exec: the server
+/// states them to each child it starts ([`crate::child::Program`]), so its Transfer Server holds
+/// them, and the calibration step executes itself again with them when it was started without
+/// them ([`crate::command::run`]). Device storage registers through its dma-buf
+/// (`WITH_NVIDIA_PEERMEM=0`), as UCX registers it for NIXL, since the server's device storage is
+/// CUDA VMM allocations, which the engine's default, a registration of the address through
+/// nvidia-peermem, refuses.
 pub(crate) const ENVIRONMENT: [(&str, &str); 1] = [("WITH_NVIDIA_PEERMEM", "0")];
