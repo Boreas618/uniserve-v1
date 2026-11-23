@@ -92,8 +92,7 @@ pub mod handoff {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions =
-    service::Versions::new(IMAGE, CONTROLLER_EVENTS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(IMAGE, SERIES);
 
 /// The version of the engine interface whose records name no engine package: a daemon starts
 /// every engine from its own image, so an epoch's module set, its launch and the configuration it
@@ -146,6 +145,12 @@ pub const CONTROLLER_ANSWERS: u32 = 21;
 /// asks every controller. An engine whose connection agreed on an earlier version is lent no
 /// events.
 pub const CONTROLLER_EVENTS: u32 = 22;
+
+/// The version of the engine interface in which the leader daemon hands each engine the buckets
+/// of the deployment's time series its observation store holds (`EngineCommand::series`,
+/// `Series`), which the engine keeps and lends its packages (`evoserve::stats`). An engine whose
+/// connection agreed on an earlier version is handed no series, and its packages read none.
+pub const SERIES: u32 = 24;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

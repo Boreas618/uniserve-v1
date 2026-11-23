@@ -1810,6 +1810,13 @@ impl Node {
     /// next call what the update did.
     async fn control(self: Arc<Self>, leader: Arc<Leader>, stop: CancellationToken) {
         let (proposals, mut proposed) = tokio::sync::mpsc::unbounded_channel::<Proposal>();
+        // The engines keep the deployment's series their packages read, whatever controllers
+        // the deployment registers.
+        tokio::spawn(crate::leader::series::run(
+            Arc::clone(&leader),
+            self.recorder.store().stats(),
+            stop.clone(),
+        ));
         tokio::spawn(controllers::run(
             Arc::clone(&leader),
             self.recorder.store().clone(),

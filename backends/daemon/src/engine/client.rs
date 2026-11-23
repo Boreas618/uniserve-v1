@@ -135,6 +135,10 @@ pub enum EngineOp {
         series: Vec<wire::SeriesSnapshot>,
         events: Vec<wire::ControllerEvent>,
     },
+    /// Hands the engine the buckets of the deployment's time series (`wire::Series`, its `id`
+    /// the command's own), which its packages read; sent to an engine of version `SERIES` or
+    /// later.
+    Series(Vec<wire::SeriesMetric>),
     /// Routes `request` (prost-encoded `wire::Request` bytes) over the serving `slots` by the
     /// deployment's `Schedule::pick`, as `HandleBytes` routes a request it lowers.
     Route {
@@ -1149,6 +1153,7 @@ impl EngineClient {
                 events_json,
             } => self.notify(session, events_json).await,
             EngineOp::ApplyProgram(program) => self.apply_program(program).await,
+            EngineOp::Series(metrics) => self.series(metrics).await,
             EngineOp::TuneControllers {
                 options,
                 trial,
@@ -1314,6 +1319,16 @@ impl EngineClient {
                 Ok(EngineReply::AdapterReports(reports.ranks))
             }
             other => Err(unexpected("unload_adapter", other)),
+        }
+    }
+
+    async fn series(&self, metrics: Vec<wire::SeriesMetric>) -> Result<EngineReply, String> {
+        match self
+            .ask(|id| wire::engine_command::Kind::Series(wire::Series { id, metrics }))
+            .await?
+        {
+            None => Ok(EngineReply::Empty),
+            other => Err(unexpected("series", other)),
         }
     }
 
