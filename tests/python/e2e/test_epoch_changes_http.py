@@ -436,12 +436,19 @@ def _epochs_of(quotas: list[dict[str, Any]], item: str) -> set[tuple[int, ...]]:
     }
 
 
-def _segments_of(server: Server, epoch: int, after: int | None = None) -> int:
-    """The KV cache segments `epoch` holds on the deployment's GPUs, in a
-    second after the moment `after` (:func:`_quotas`).
+def _cache_bytes_of(
+    server: Server, epoch: int, after: int | None = None
+) -> int:
+    """The bytes of the KV cache segments `epoch` holds on the deployment's
+    GPUs, in a second after the moment `after` (:func:`_quotas`).
+
+    The quota states the segments of one scope and set of epochs as one
+    reservation of their bytes together (``evoserve_gpu_reserved_bytes``), so
+    an epoch that gives segments back holds fewer bytes, not fewer
+    reservations.
     """  # noqa: D205
     return sum(
-        1
+        entry["bytes"]
         for quota in _quotas(server, after)
         for entry in quota["reservations"]
         if entry["item"] == "cache_segment" and epoch in entry["epochs"]
@@ -777,7 +784,7 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
     with _serve(deployments, READ_TRIAL) as server:
         serving = _executing(server)
         engines_before = _running_engines(server)
-        held = _segments_of(server, serving)
+        held = _cache_bytes_of(server, serving)
         response = _chat(server, CACHED_PROMPT)
         _, cached = _found(server, lambda: _chat(server, CACHED_PROMPT))
         assert cached["hits"] > 0, cached
@@ -795,8 +802,8 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
             assert (serving, trial.epoch) not in _epochs_of(
                 quotas, "cache_segment"
             ), quotas
-            assert _segments_of(server, serving, trial.began) < held, quotas
-            assert _segments_of(server, trial.epoch, trial.began) > 0, quotas
+            assert _cache_bytes_of(server, serving, trial.began) < held, quotas
+            assert _cache_bytes_of(server, trial.epoch, trial.began) > 0, quotas
 
             # The migrated request streams on the target, so its admission
             # is counted before the cached prompt's is read.
