@@ -54,10 +54,8 @@ NoNewAfterRollback ==
              /\ rolledAt[w] # 0 /\ i > rolledAt[w] => g \notin rolledGens[w]
     /\ ~late
 
-\* A commit decided: the daemon's update entered `committed`.
-CommitDecided ==
-    \/ \E k \in DOMAIN d.ended : d.ended[k][2] = "committed"
-    \/ d.active /\ d.u.phase = "committed"
+\* A commit decided: an update of the daemon entered `committed`.
+CommitDecided == decided # {}
 
 ReleasedAfterCommit ==
     \A r \in Launches : \A g \in released[r] :

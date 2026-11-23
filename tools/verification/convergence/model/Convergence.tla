@@ -80,6 +80,7 @@ Executors == {Info[l].host : l \in Launches} \cup {Leader}
 VARIABLES
     d,          \* the daemon's state (`Updater.tla`)
     next,       \* the plan's next update
+    decided,    \* the numbers of the updates whose commit was decided, kept for good
     cmds,       \* each launch's commands, in the order sent
     hellos,     \* events not yet taken by the daemon: hellos, reports and exits, each in order
     reports,
@@ -109,7 +110,7 @@ VARIABLES
     late,       \* a request computed on a rolled-back target after the rollback ended
     rolled      \* the targets of the epoch updates whose rollback ended
 
-daemonVars == <<d, next>>
+daemonVars == <<d, next, decided>>
 engineVars == <<cmds, hellos, reports, exits, eng, faults>>
 effectVars == <<asks, replies, retained, issued>>
 batchVars == <<stream, pos, graph, installed, released, switching, ran, misrun, rolledAt, rolledGens>>
@@ -130,6 +131,7 @@ Alive(l) == eng[l].life \in Living
 Init ==
     /\ d = InitDaemon(Recs0)
     /\ next = 1
+    /\ decided = {}
     /\ cmds = [l \in Launches |-> << >>]
     /\ hellos = << >> /\ reports = << >> /\ exits = << >>
     /\ eng = [l \in Launches |->
@@ -204,8 +206,17 @@ DaemonActsOn(input, xs) ==
         \* The update's rollback ended with this input.
         ended == d.active /\ ~a.d.active /\ a.d.ended # << >>
                   /\ a.d.ended[Len(a.d.ended)] = <<d.u.n, "rolled_back">>
+        \* The update is committed after this input, or this input ended it committed: the update
+        \* active before it, or the one an apply started. The daemon keeps only its last ends
+        \* (`EndedKept`), so what was decided is kept here.
+        last == a.d.ended[Len(a.d.ended)]
+        commits == (IF a.d.active /\ a.d.u.phase = "committed" THEN {a.d.u.n} ELSE {})
+                   \cup (IF (d.active \/ input.k = "apply") /\ ~a.d.active /\ a.d.ended # << >>
+                            /\ last[2] = "committed"
+                         THEN {last[1]} ELSE {})
     IN /\ Allowed(d, input)
        /\ d' = a.d
+       /\ decided' = decided \cup commits
        /\ cmds' = env.cmds /\ asks' = env.asks /\ served' = env.served /\ retained' = env.retained
        /\ exits' = xs
        /\ rolledAt' = IF ended THEN [w \in Worlds |-> Len(stream[w])] ELSE rolledAt
