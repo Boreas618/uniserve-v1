@@ -3046,6 +3046,7 @@ impl ContextsDriver {
             machine.take(CtxInput::AddRequest {
                 home: *home,
                 prompt: prompt.clone(),
+                inputs: Vec::new(),
             });
             assert_eq!(
                 drain(&mut machine),
@@ -3251,7 +3252,7 @@ impl ContextsDriver {
     fn describe(&self, input: &CtxInput) -> (&'static str, Json) {
         let r = |request: &usize| ("r", Json::usize(*request));
         match input {
-            CtxInput::AddRequest { home, prompt } => {
+            CtxInput::AddRequest { home, prompt, .. } => {
                 let free = self
                     .machine
                     .requests()
@@ -3633,6 +3634,7 @@ fn export_contexts_traces() {
     text.accept(CtxInput::AddRequest {
         home: 0,
         prompt: vec![1, 2, 4],
+        inputs: Vec::new(),
     });
     assert_eq!(text.admit(1), 2);
     text.accept(CtxInput::Forget { request: 0 });
@@ -3864,6 +3866,7 @@ fn export_contexts_traces() {
     mtp.accept(CtxInput::AddRequest {
         home: 0,
         prompt: vec![1, 2, 3],
+        inputs: Vec::new(),
     });
     assert_eq!(mtp.admit(0), 2);
     write_jsonl("context-layer", "pos_mtp_ahead_after", &mtp.lines);
@@ -4109,6 +4112,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
         CtxInput::AddRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4],
+            inputs: Vec::new(),
         },
         CtxInput::Admit { request: 0 },
         CtxInput::Pick {
@@ -4205,6 +4209,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                 },
                 home: 0,
                 params: Vec::new(),
+                inputs: Vec::new(),
             }));
             next_id += 1;
         }

@@ -59,6 +59,7 @@ pub(super) fn vacant_request() -> (res: Request) {
     Request {
         state: RequestState::Free,
         rec: Vec::new(),
+        inputs: Vec::new(),
         n: 0,
         group: 0,
         chain: Vec::new(),
@@ -242,10 +243,16 @@ proof fn lemma_first_free(reqs: Seq<Request>, i: int)
 
 /// `AddRequest` preserves the invariant, C7 and C11: the slot the request arrives in is idle and
 /// every other request is unchanged.
-proof fn lemma_add_request_preserves(pre: Contexts, post: Contexts, home: usize, prompt: Seq<Token>)
+proof fn lemma_add_request_preserves(
+    pre: Contexts,
+    post: Contexts,
+    home: usize,
+    prompt: Seq<Token>,
+    inputs: Seq<Placeholder>,
+)
     requires
         pre.state_wf(),
-        spec_add_request(pre, post, home, prompt),
+        spec_add_request(pre, post, home, prompt, inputs),
     ensures
         post.state_wf(),
         spec_recorded(pre, post),
@@ -767,14 +774,15 @@ impl Contexts {
     }
 
     /// `Input::AddRequest`.
-    pub(crate) fn add_request(&mut self, home: usize, prompt: Vec<Token>)
+    pub(crate) fn add_request(&mut self, home: usize, prompt: Vec<Token>, inputs: Vec<Placeholder>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_add_request(*old(self), *final(self), home, prompt@) || spec_stutter(*old(self), *final(self)),
+            spec_add_request(*old(self), *final(self), home, prompt@, inputs@) || spec_stutter(*old(self), *final(self)),
     {
         let ghost tokens = prompt@;
+        let ghost rows = inputs@;
         if home >= self.shared.len() {
             self.emit(Output::Rejected { reason: "add request: unknown home group" });
             return;
@@ -789,7 +797,7 @@ impl Contexts {
             return;
         }
 
-        let chain = chain_of(prompt.as_slice(), self.block_size);
+        let chain = chain_of(prompt.as_slice(), inputs.as_slice(), self.block_size);
         if r < self.reqs.len() {
             // A free slot's tables are empty and of the layer's shape (`req_inv`): keep them and
             // give the slot the request's record.
@@ -797,6 +805,7 @@ impl Contexts {
             self.reqs.set_and_swap(r, &mut req);
             req.state = RequestState::Waiting;
             req.rec = prompt;
+            req.inputs = inputs;
             req.chain = chain;
             req.group = home;
             self.reqs.set_and_swap(r, &mut req);
@@ -823,6 +832,7 @@ impl Contexts {
             let req = Request {
                 state: RequestState::Waiting,
                 rec: prompt,
+                inputs,
                 n: 0,
                 group: home,
                 chain,
@@ -841,8 +851,8 @@ impl Contexts {
             if (r as int) < old(self).reqs@.len() {
                 assert(old(self).reqs@[r as int] == old(self).reqs@[r as int]);
             }
-            assert(spec_add_request(*old(self), *self, home, tokens));
-            lemma_add_request_preserves(*old(self), *self, home, tokens);
+            assert(spec_add_request(*old(self), *self, home, tokens, rows));
+            lemma_add_request_preserves(*old(self), *self, home, tokens, rows);
         }
         let ghost mid = *self;
         self.emit(Output::Added { request: r });
@@ -872,6 +882,7 @@ impl Contexts {
         self.reqs.set_and_swap(request, &mut req);
         req.state = RequestState::Free;
         req.rec = Vec::new();
+        req.inputs = Vec::new();
         req.chain = Vec::new();
         self.reqs.set_and_swap(request, &mut req);
 

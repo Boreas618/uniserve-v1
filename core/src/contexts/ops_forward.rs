@@ -716,7 +716,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
                     c as nat,
                     post.decls@[c].by_content,
                     post.decls@[c].after as nat,
-                    req.rec@,
+                    req.rec@, req.inputs@,
                     k,
                     post.block_size as nat,
                 ),
@@ -799,7 +799,7 @@ proof fn lemma_forward_content(pre: Contexts, post: Contexts, r: usize, tokens: 
                         c as nat,
                         post.decls@[c].by_content,
                         post.decls@[c].after as nat,
-                        q.rec@,
+                        q.rec@, q.inputs@,
                         k,
                         post.block_size as nat,
                     ),
@@ -914,6 +914,7 @@ fn placeholder_request() -> Request {
     Request {
         state: RequestState::Free,
         rec: Vec::new(),
+        inputs: Vec::new(),
         n: 0,
         group: 0,
         chain: Vec::new(),
@@ -937,6 +938,7 @@ impl Contexts {
     /// values are ghost. An input that cannot run is rejected and changes nothing else. Reads
     /// only the steps that ran (to measure the device's record) and changes only the step it
     /// records.
+    #[verifier::spinoff_prover]
     pub(crate) fn forward(&mut self, request: usize, tokens: Vec<Token>)
         requires
             old(self).wf(),
@@ -1013,6 +1015,9 @@ impl Contexts {
         // request back.
         let mut req = placeholder_request();
         self.reqs.set_and_swap(request, &mut req);
+        proof {
+            assert(req == p);
+        }
         let ran = Step {
             bound: req.steps[i].bound,
             asked: req.steps[i].asked,
@@ -1028,6 +1033,10 @@ impl Contexts {
         req.steps.set(i, ran);
         req.pval = Ghost(forward_pval(pre, p, base as int, top as int, m as int, record, inputs));
         req.lval = Ghost(forward_lval(pre, p, m as int, inputs));
+        proof {
+            // The record, its inputs, its chain and its group are the request's own.
+            assert(spec_same_record(req, p));
+        }
         self.reqs.set_and_swap(request, &mut req);
 
         proof {

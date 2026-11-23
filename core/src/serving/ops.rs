@@ -470,8 +470,14 @@ impl Serving {
             Some(record) => record.generated.len(),
             None => 0,
         };
+        let inputs = copy_inputs(&self.contexts.reqs[slot].inputs);
         let asked = self.question();
-        self.emit(Output::Next(Next { asked, request: id, view: RequestView { prompt, computed, in_flight, generated } }));
+        self.emit(Output::Next(Next {
+            asked,
+            request: id,
+            view: RequestView { prompt, computed, in_flight, generated },
+            inputs,
+        }));
         self.set_question(slot, Some(asked), (computed, in_flight));
         proof {
             assert forall|l: Set<int>| pre.spec_linked(l) implies #[trigger] self.spec_linked(l) by {
@@ -2125,9 +2131,10 @@ impl Serving {
                 } else {
                     None
                 };
+                let encodes = encodes_of(&self.contexts.reqs[slot].inputs, base, top);
                 planned.push(Planned {
                     group,
-                    row: LaunchRow { request, slot, function, bound, base, staged, samples: top >= prompt },
+                    row: LaunchRow { request, slot, function, bound, base, staged, samples: top >= prompt, encodes },
                 });
                 wi += 1;
             }
@@ -3616,9 +3623,9 @@ impl Serving {
 
 /// `AddRequest`: the request waits in the lowest free slot (a new one past the others when none
 /// is free), its record the prompt.
-proof fn lemma_added(pre: Contexts, post: Contexts, home: usize, prompt: Seq<Token>)
+proof fn lemma_added(pre: Contexts, post: Contexts, home: usize, prompt: Seq<Token>, inputs: Seq<Placeholder>)
     requires
-        spec_add_request(pre, post, home, prompt),
+        spec_add_request(pre, post, home, prompt, inputs),
         0 <= crate::contexts::spec_first_free(pre.reqs@, 0) <= pre.reqs@.len(),
     ensures
         ({
@@ -3811,9 +3818,9 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Arrival { request, prompt, seed, stop, home, params } = arrival;
+        let Arrival { request, prompt, seed, stop, home, params, inputs } = arrival;
         if self.cordoned || self.ids.contains_key(&request) || prompt.len() == 0 || prompt.len() >= self.contexts.max_len
-            || home as usize >= self.contexts.shared.len()
+            || home as usize >= self.contexts.shared.len() || !inputs_within(&inputs, prompt.len())
         {
             self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
             proof {
@@ -3826,7 +3833,8 @@ impl Serving {
         let slot = self.contexts.first_free();
         let mut none: Vec<(usize, usize)> = Vec::new();
         let registered = copy_tokens(&prompt);
-        self.contexts.take(CtxInput::AddRequest { home: home as usize, prompt: registered });
+        let ghost rows = inputs@;
+        self.contexts.take(CtxInput::AddRequest { home: home as usize, prompt: registered, inputs });
         let ghost added = self.contexts;
         let _ = self.drain_contexts(request, slot, home, 0, &mut none);
         let waits = slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {
@@ -3836,7 +3844,7 @@ impl Serving {
         if !waits {
             proof {
                 if !spec_stutter(pre.contexts, added) {
-                    lemma_added(pre.contexts, added, home as usize, prompt@);
+                    lemma_added(pre.contexts, added, home as usize, prompt@, rows);
                 }
             }
             self.refuse();
@@ -3848,7 +3856,7 @@ impl Serving {
         }
         proof {
             assert(!spec_stutter(pre.contexts, added));
-            lemma_added(pre.contexts, added, home as usize, prompt@);
+            lemma_added(pre.contexts, added, home as usize, prompt@, rows);
         }
         let ghost waiting = self.contexts;
 

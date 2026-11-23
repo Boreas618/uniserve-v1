@@ -167,6 +167,7 @@ fn u02_a_replaced_version_s_blocks_are_never_mapped_again() {
         Input::AddRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4, 5],
+            inputs: Vec::new(),
         },
     );
     let admitted = step(&mut machine, Input::Admit { request: 1 });
@@ -187,6 +188,7 @@ fn u02_a_replaced_version_s_blocks_are_never_mapped_again() {
         Input::AddRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4, 5],
+            inputs: Vec::new(),
         },
     );
     let admitted = step(&mut machine, Input::Admit { request: 2 });
@@ -213,6 +215,7 @@ fn u07_positions_no_completed_step_wrote_are_never_published() {
         Input::AddRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4],
+            inputs: Vec::new(),
         },
     );
     step(&mut machine, Input::Admit { request: 0 });
@@ -268,6 +271,7 @@ fn u07_positions_no_completed_step_wrote_are_never_published() {
         Input::AddRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4, 5],
+            inputs: Vec::new(),
         },
     );
     let admitted = step(&mut machine, Input::Admit { request: 1 });
