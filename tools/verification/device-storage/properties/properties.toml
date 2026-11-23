@@ -119,12 +119,12 @@ whose connection closed."""
 formulas = ["TaskFinality"]
 violated_by = ["BusyHandover"]
 guarantee_to = ["buffer-pool A5 (liveness)", "buffer-pool P4"]
-status = "open"
-configurations = []
-not_proved = """Not searched on the current model: `MC_Finality`'s liveness check (`suite.sh \
-finality`) was not run on it; `BusyHandover` violates it there (`log.md` entry 11). A proof of \
-S7 ranks each task's chunks through the Transfer Server's steps, its loss and the server's \
-reaping with ENABLED over the whole model."""
+status = "checked"
+configurations = ["MC_Finality"]
+not_proved = """Checked, not proved: `MC_Finality`'s complete search under `FairSpec` finds no \
+violation (`log.md` entry 17); `BusyHandover` violates it there (entry 11). A proof of S7 ranks \
+each task's chunks through the Transfer Server's steps, its loss and the server's reaping with \
+ENABLED over the whole model."""
 
 [[property]]
 id = "S8"
