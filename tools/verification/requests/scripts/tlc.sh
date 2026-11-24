@@ -1,40 +1,10 @@
 #!/bin/bash
-# Runs TLC on one configuration of the Requests model.
+# Runs TLC on one configuration of the Requests model and prints its verdict (`tlc_run` of
+# ../../scripts/env.sh states the options HAZARDS, RULES, ONLY and LIVE, the logs and the verdict).
+#   tlc.sh CONFIG [-- TLC_ARGUMENT...]
+# LIVE=1 checks Q2 and the progress of `RequestsLiveness`.
 set -u
 source "$(dirname "$0")/../../scripts/env.sh"
-T=$(resolve_tla_tools)
-config=$1; shift; [ "${1:-}" = "--" ] && shift
-here=$(cd "$(dirname "$0")/.." && pwd)
-logs=${TLC_LOGS:-$(cd "$here/../../.." && pwd)/artifacts/verification/requests}; mkdir -p "$logs"
-configs=${TLC_CONFIGS:-$here/configs}
-cd "$configs"
-cfg="$configs/$config.cfg"; name="$config"; spec="$config.tla"; live=()
-if [ -n "${LIVE:-}" ]; then
-    name="${config}Live"; spec="$logs/$name.tla"; live=(-lncheck final)
-    printf -- '---- MODULE %s ----\nEXTENDS %s, RequestsLiveness\n====\n' "$name" "$config" > "$spec"
-    awk '/^SPECIFICATION/ { print "SPECIFICATION FairSpec"; next }
-         /^SYMMETRY/ { next }
-         /^PROPERTIES/ { print; print "    Q2_TokensAppendOnly RequestsFinish EngineRecovers"; skip = 1; next }
-         skip && /^    / { next } { skip = 0; print }' "$cfg" > "$logs/$name.cfg"
-    cfg="$logs/$name.cfg"
-fi
-if [ -n "${HAZARDS:-}" ]; then
-    name="$name-$HAZARDS"; sed "s/Hazards = {}/Hazards = {\"$HAZARDS\"}/" "$cfg" > "$logs/$name.cfg"; cfg="$logs/$name.cfg"
-fi
-if [ -n "${ONLY:-}" ]; then
-    name="$name-$(echo $ONLY | tr ' ' '-')"
-    awk -v only="$ONLY" '/^INVARIANTS/ { print; print "    TypeOK " only; skip = 1; next }
-                         skip && /^    / { next } { skip = 0; print }' "$cfg" > "$logs/$name.cfg.tmp"
-    mv "$logs/$name.cfg.tmp" "$logs/$name.cfg"; cfg="$logs/$name.cfg"
-fi
-log="$logs/$name.log"
-states=${TLC_STATES:-$logs}; mkdir -p "$states"
-"$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -Xmx${TLC_HEAP:-16g} \
-    -DTLA-Library="$here/configs:$here/model:$here/properties:$here/proof" -cp "$T/tla2tools.jar" tlc2.TLC \
-    -workers ${TLC_WORKERS:-16} -noGenerateSpecTE -metadir "$states/states-$name" -config "$cfg" "${live[@]}" "$@" "$spec" > "$log" 2>&1
-status=$?
-rm -rf "$states/states-$name"
-grep -E "^Error: (Invariant|Action property|Temporal|Deadlock|.*is violated)|^State [0-9]+: <|states generated,|Model checking completed|The depth of the complete|Finished in|^Error: " "$log" \
-    | sed -E 's/^(State [0-9]+: <[A-Za-z0-9_]+(\([^)]*\))?).*/\1>/'
-echo "exit $status, log $log"
-exit $status
+TLC_LIVE_PROPERTIES="Q2_TokensAppendOnly RequestsFinish EngineRecovers"
+TLC_LIVE_MODULE=RequestsLiveness
+tlc_run "$(cd "$(dirname "$0")/.." && pwd)" "$@"

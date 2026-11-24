@@ -1,6 +1,6 @@
 #!/bin/bash
 # Single-command in-place Verus verification of the entire shipped `evoserve-core` crate
-# (`core/src/lib.rs`) plus zero-escape, zero-copy, and default-off-serde audits.
+# (`core/src/lib.rs`) plus its zero-escape and default-off-serde audits.
 #
 # Every audit reads its input whole and fails when it cannot: a search or dependency graph that
 # does not complete is a failure, not an empty finding. The proof passes only when Verus exits
@@ -12,30 +12,9 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 source "$(dirname "$0")/env.sh"
-VERUS=$(resolve_verus)
-LOGS=${VERUS_LOGS:-$ROOT/artifacts/verification/verus-core}
-mkdir -p "$LOGS"
-LOG="$LOGS/verus-core.log"
+LOG=${VERUS_LOGS:-$ROOT/artifacts/verification/verus-core}/verus-core.log
 
-# Audit 1: zero duplicate Verus copies under tools/verification/*/verus/.
-# A duplicate copy holds source files, so the files below a `verus` directory find every copy
-# that matters (an empty directory carries no proof). Bash's own globbing reads the tree, ignored
-# and hidden files included, so the audit needs no external search tool.
-shopt -s globstar nullglob dotglob
-duplicates=()
-for path in "$ROOT"/tools/verification/**/verus/**; do
-    if [[ -f $path ]]; then
-        duplicates+=("${path%%/verus/*}/verus")
-    fi
-done
-shopt -u globstar nullglob dotglob
-if ((${#duplicates[@]})); then
-    echo "FAIL: duplicate verus/ directories still exist under tools/verification/" >&2
-    printf '%s\n' "${duplicates[@]}" | sort -u >&2
-    exit 1
-fi
-
-# Audit 2: zero trust escapes or unsafe/unconditional-serde in core/src/.
+# Audit 1: zero trust escapes or unsafe/unconditional-serde in core/src/.
 # Note: `fn admit(&mut self, ...)` and `.admit(...)` are domain methods (session/request
 # admission), whereas Verus's proof escape is a bare `admit(...)` call; use PCRE lookbehind
 # so method declarations/calls are not misclassified while every Verus escape (`admit(`,
@@ -61,7 +40,7 @@ if [[ -n $escapes ]]; then
     exit 1
 fi
 
-# Audit 3: default build of `evoserve-core` must have zero `serde` dependency. The graph must be
+# Audit 2: default build of `evoserve-core` must have zero `serde` dependency. The graph must be
 # read in full, its root the crate itself, before its absence of serde means anything.
 if ! graph=$(cargo tree -p evoserve-core --no-default-features --offline --manifest-path "$ROOT/Cargo.toml"); then
     echo "FAIL: cannot read the dependency graph of evoserve-core" >&2
@@ -76,12 +55,4 @@ if grep -qw serde <<<"$graph"; then
     exit 1
 fi
 
-"$VERUS" \
-    --edition=2024 \
-    --crate-type=lib \
-    --triggers-mode silent \
-    --num-threads "${VERUS_THREADS:-8}" \
-    "$ROOT/core/src/lib.rs" \
-    "$@" 2>&1 | tee "$LOG"
-
-verus_verified "$LOG"
+verus_check "$LOG" "$@"

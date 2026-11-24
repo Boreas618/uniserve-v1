@@ -12,6 +12,7 @@
 set -u
 source "$(dirname "$0")/../../scripts/env.sh"
 T=$(resolve_tla_tools)
+java=$(resolve_java) || exit 1
 here=$(cd "$(dirname "$0")/.." && pwd)
 logs=${TLC_LOGS:-$(mktemp -d)}; mkdir -p "$logs"; logs=$(cd "$logs" && pwd)
 # TLC's states and behaviour graph: the liveness check reads the graph at random, so it
@@ -43,7 +44,7 @@ for config in $configs; do
         /^CHECK_DEADLOCK/ { print "PROPERTIES " props }
         { skip = 0; print }' "$here/configs/$config.cfg" > "$logs/$name.cfg"
     log="$logs/$name.log"
-    (cd "$logs" && "$T"/jdk-21.0.13+9/bin/java -XX:+UseParallelGC -Xmx${TLC_HEAP:-64g} \
+    (cd "$logs" && "$java" -XX:+UseParallelGC -Xmx${TLC_HEAP:-64g} \
         -DTLA-Library="$here/configs:$here/model:$here/properties:$here/proof:$T/tlaps/lib/tlapm/stdlib" \
         -cp "$T/tla2tools.jar" tlc2.TLC -workers ${TLC_WORKERS:-32} -lncheck final -noGenerateSpecTE \
         -metadir "$states/states-$name" -config "$name.cfg" "$name.tla" > "$log" 2>&1)

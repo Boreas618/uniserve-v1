@@ -2,7 +2,7 @@
 
 The formal models of EvoServe's core state machines and distributed protocols, their unbounded TLAPS safety proofs, the in-place Verus proofs directly on the shipped `core/src/` source files, and the mechanical bidirectional cross-checks and dual-side hazards connecting every TLA+ model to shipped Rust. Each model lies in a folder of its own with its `README.md` and `log.md`: what it models, how to run its checks, and what they establish.
 
-One command verifies the entire shipped `evoserve-core` crate in place under Verus with zero `assume`, `admit`, `external_body`, `external_fn_specification`, `external_type_specification`, `verifier::external`, `unsafe`, or `serde`, and zero duplicate `verus/` copies:
+One command verifies the entire shipped `evoserve-core` crate in place under Verus with zero `assume`, `admit`, `external_body`, `external_fn_specification`, `external_type_specification`, `verifier::external`, `unsafe`, or `serde`:
 
 ```bash
 tools/verification/scripts/verus_core.sh
@@ -23,6 +23,16 @@ At revision `61ed9aff7`, with Verus `0.2026.11.22.1ce6a59` (the release of the `
 | [`requests/`](requests/README.md) | Daemon durable `Requests` ([The request interface](../../docs/architecture.md#the-request-interface), [Failure handling](../../docs/architecture.md#failure-handling)): admission, mounting, step launch, all-rank completion barrier, two-phase context-before-record commit, append-only tokens, resumability after engine loss | `core/src/requests.rs` (1-to-1 `spec fn`s) | Proved (Q1–Q4; 2 modules, 270 obligations, 0 failed) | Rust → TLC 3/3 pos (114 steps) + 4/4 neg rejected; TLC → Rust 3 configs / 80 tr / 1,853 steps / 10 actions, 0 mismatches; 9/9 hazards |
 
 Support modules inside `core/src/` (`collections.rs`, `fault.rs`, `machine.rs`, `key.rs`, `sha256.rs`, `storage.rs`) are likewise verified in place under `verus_core.sh`, which the single command's count above includes. Every model folder holds `model/`, `properties/`, `proof/`, `configs/`, `scripts/`, and `log.md` (with each run's prediction and recorded outcome).
+
+## Running the checks
+
+Every model's `scripts/` runs its tools through the shared runners of [`scripts/env.sh`](scripts/env.sh), so the tools are found and run the same way for every model:
+
+- **Tools.** Verus is `$VERUS`, else `verus` on `PATH`, else `$VERUS_HOME/verus`, else the Verus of the tools directory. The TLA+ tools (TLC's `tla2tools.jar`, TLAPS's `tlapm` with z3, Apalache) are `$TLA_TOOLS`, else `tla/` of the tools directory. Java is `$JAVA`, else the newest `jdk-*` in the TLA+ tools, else `$JAVA_HOME/bin/java`, else `java` on `PATH`. The tools directory is `$EVOSERVE_TOOLS_DIR`, by default `tools/` beside the repository. Python scripts resolve the same tools through [`tool_paths.py`](tool_paths.py).
+- **Verus (`scripts/verus.sh`).** Verifies `core/src/lib.rs` in place, limited to the model's modules, with `VERUS_THREADS` threads (default 8); the run passes only when Verus exits zero and its last results line states at least one function verified and no error.
+- **TLAPS (`scripts/prove.sh [MODULE...]`).** Proves each module in `proof/`, which keeps the fingerprints of proved obligations (`.tlacache`), with `model/` and `properties/` on the include path, and prints each module's verdict line; its log is `proof/<module>.log`. Every obligation's z3 runs through [`scripts/z3-capped.sh`](scripts/z3-capped.sh), capped at `Z3_MEMORY_MB` (default 12000) and `Z3_SECONDS` (default 600), so `TLAPS_THREADS` times the memory cap bounds a module's memory; solvers left when `tlapm` ends are stopped. `TLAPS_THREADS`, `TLAPS_STRETCH` and `TLAPS_METHOD` override the model's defaults.
+- **TLC (`scripts/tlc.sh CONFIG` or `MODULE [CONFIG]`, then `-- TLC_ARGUMENT...`).** Runs one configuration of `configs/` with `configs/`, `model/`, `properties/`, `proof/` and TLAPS's standard modules as TLC's library, and prints the violated property with the actions of the shortest behaviour, or the states of a complete search. `HAZARDS=Name[,Name...]` switches hazards on, `RULES=Def` replaces the configuration's rules (`Rules <- AllRules`), `ONLY="Name..."` replaces its invariants by `TypeOK` and the names it does not state among its properties, and `LIVE=1` checks it under `FairSpec` with no symmetry and the model's liveness properties added. The output is kept in `$TLC_LOGS` (default `artifacts/verification/<model>/`), TLC's states in `$TLC_STATES` (default `$TLC_LOGS`), removed when the run ends; a liveness check reads its behaviour graph at random, so `TLC_STATES` belongs on a local disk. `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and heap.
+- **Suites (`scripts/suite.sh [PART...]`).** Run every check of a model and write one `ok` or `FAIL` line per run to `$TLC_LOGS/suite.txt`; a TLC run is `ok` when it ends as stated: a complete search without a violation, or a violation of the property stated for a hazard or a witness.
 
 ## Composition
 

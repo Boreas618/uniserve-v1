@@ -9,6 +9,7 @@
 #   suite.sh [pins|design|mutations|hazards|validation|addresses|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
+source ../../scripts/env.sh
 root=$(cd ../../../.. && pwd)
 PYTHON=${PYTHON:-$root/.venv/bin/python}
 export TLC_LOGS=${TLC_LOGS:-$(mktemp -d)}
@@ -70,47 +71,28 @@ MC_HostSplit NoR5 CopiesPlaced
 MC_Handoff NoR3 ImportsPlaced
 "
 
-# Runs one configuration and records whether it ended as `expected`: "none" for
-# a complete search without a violation, else a pattern of invariant names.
-run() {
-    local label=$1 config=$2 expected=$3 output violated
-    output=$(./tlc.sh "$config" 2>&1)
-    violated=$(echo "$output" | sed -nE 's/^Error: (Invariant|Temporal property) (.*) (is|was) violated.*/\2/p' | head -1)
-    if [ "$expected" = none ]; then
-        if echo "$output" | grep -q "Model checking completed. No error has been found."; then
-            echo "ok    $label: $(echo "$output" | grep 'distinct states found' | tail -1)" >> "$results"
-        else
-            echo "FAIL  $label: expected a complete search, got: ${violated:-$(echo "$output" | tail -1)}" >> "$results"
-        fi
-    elif [ -n "$violated" ] && echo "$violated" | grep -Eqx "$expected"; then
-        echo "ok    $label: $violated" >> "$results"
-    else
-        echo "FAIL  $label: expected $expected, got: ${violated:-no violation}" >> "$results"
-    fi
-}
-
 for part in $parts; do
     case $part in
         pins)
             if ./pins.py check > "$TLC_LOGS/pins.txt" 2>&1; then echo "ok    pins: $(cat "$TLC_LOGS/pins.txt")" >> "$results"
             else echo "FAIL  pins: $(tr '\n' ';' < "$TLC_LOGS/pins.txt")" >> "$results"; fi ;;
         design)
-            for config in $design; do run "$config" "$config" none & done ;;
+            for config in $design; do tlc_expect "$results" "$config" "$config" none & done ;;
         mutations)
             while read -r config rule expected; do
-                [ -n "$config" ] && RULES=$rule run "$config $rule" "$config" "$expected"
+                [ -n "$config" ] && RULES=$rule tlc_expect "$results" "$config $rule" "$config" "$expected"
             done <<< "$mutations" ;;
         hazards)
             while read -r config hazard expected; do
-                [ -n "$config" ] && HAZARDS=$hazard run "$config $hazard" "$config" "$expected"
+                [ -n "$config" ] && HAZARDS=$hazard tlc_expect "$results" "$config $hazard" "$config" "$expected"
             done <<< "$hazards" ;;
         validation)
             while read -r config change property; do
                 [ -n "$config" ] || continue
                 if [ "${change#NoR}" != "$change" ]; then
-                    RULES=$change ONLY=$property run "$config $change $property" "$config" "$property"
+                    RULES=$change ONLY=$property tlc_expect "$results" "$config $change $property" "$config" "$property"
                 else
-                    HAZARDS=$change ONLY=$property run "$config $change $property" "$config" "$property"
+                    HAZARDS=$change ONLY=$property tlc_expect "$results" "$config $change $property" "$config" "$property"
                 fi
             done <<< "$validation" ;;
         addresses)

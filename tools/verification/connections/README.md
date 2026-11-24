@@ -41,7 +41,7 @@ HAZARDS=DropConnOnExec tools/verification/connections/scripts/tlc.sh MC_Recovery
 LIVE=1 tools/verification/connections/scripts/tlc.sh MC_Recovery    # FairSpec, no symmetry
 ```
 
-TLC uses `tla2tools.jar` under JDK 21, TLAPS uses `tlapm` with `z3-capped.sh` from `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${EVOSERVE_TOOLS_DIR:-../tools}/tla`), and Verus uses `$VERUS` (or `verus` on `PATH`) (`0.2026.11.22`). Working states and logs live under `artifacts/verification/connections/` and working state directories are removed on completion.
+The tools, their discovery and the options of `tlc.sh`, `prove.sh` and `verus.sh` are those of [Running the checks](../README.md#running-the-checks) (Verus `0.2026.11.22`); TLC's output and Verus's log go to `artifacts/verification/connections/`.
 
 ## What is established
 

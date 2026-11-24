@@ -14,6 +14,7 @@
 # $SWITCH_WORKERS workers (default 96) and a heap of $SWITCH_HEAP (default 200g).
 set -u
 cd "$(dirname "$0")"
+source ../../scripts/env.sh
 export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/data-plane/suite}
 parts=${*:-design hazards validation witnesses finality}
 mkdir -p "$TLC_LOGS"
@@ -60,49 +61,30 @@ MC_Reshard NoReshard NoStaleMiss
 MC_Hybrid NoStatePush NoStateRead NoStateComputed
 "
 
-# Runs one configuration and records whether it ended as `expected`: "none" for
-# a complete search without a violation, else a pattern of property names.
-run() {
-    local label=$1 config=$2 expected=$3 output violated
-    output=$(./tlc.sh "$config" 2>&1)
-    violated=$(echo "$output" | sed -nE 's/^Error: (Invariant|Temporal property|Action property) (.*) (is|was) violated.*/\2/p' | head -1)
-    if [ "$expected" = none ]; then
-        if echo "$output" | grep -q "Model checking completed. No error has been found."; then
-            echo "ok    $label: $(echo "$output" | grep 'distinct states found' | tail -1)" >> "$results"
-        else
-            echo "FAIL  $label: expected a complete search, got: ${violated:-$(echo "$output" | tail -1)}" >> "$results"
-        fi
-    elif [ -n "$violated" ] && echo "$violated" | grep -Eqx "$expected"; then
-        echo "ok    $label: $violated" >> "$results"
-    else
-        echo "FAIL  $label: expected $expected, got: ${violated:-no violation}" >> "$results"
-    fi
-}
-
 for part in $parts; do
     case $part in
         design)
             for entry in $design; do
                 config=${entry%:*}; workers=${entry#*:}
-                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g run "$config" "$config" none &
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g tlc_expect "$results" "$config" "$config" none &
             done
             wait
-            TLC_WORKERS=${SWITCH_WORKERS:-96} TLC_HEAP=${SWITCH_HEAP:-200g} run MC_Switch MC_Switch none ;;
+            TLC_WORKERS=${SWITCH_WORKERS:-96} TLC_HEAP=${SWITCH_HEAP:-200g} tlc_expect "$results" MC_Switch MC_Switch none ;;
         hazards)
             while read -r config hazard expected; do
                 [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY="$safety" \
-                    run "$config $hazard" "$config" "$expected" &
+                    tlc_expect "$results" "$config $hazard" "$config" "$expected" &
             done <<< "$hazards" ;;
         validation)
             while read -r config hazard expected; do
                 [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard ONLY="${expected//|/ }" \
-                    run "$config $hazard ${expected//|/ }" "$config" "$expected" &
+                    tlc_expect "$results" "$config $hazard ${expected//|/ }" "$config" "$expected" &
             done <<< "$validation" ;;
         witnesses)
             while read -r config names; do
                 [ -n "$config" ] || continue
                 for name in $names; do
-                    TLC_WORKERS=4 TLC_HEAP=8g ONLY=$name run "$config $name" "$config" "$name" &
+                    TLC_WORKERS=4 TLC_HEAP=8g ONLY=$name tlc_expect "$results" "$config $name" "$config" "$name" &
                 done
             done <<< "$witnesses" ;;
         finality)
@@ -111,13 +93,13 @@ for part in $parts; do
             # of the two it does not (MC_Reuse, MC_Switch: up to 72 times their states).
             for entry in MC_Handoff:8 MC_Reshard:8 MC_Hybrid:16 MC_Stale:48; do
                 config=${entry%:*}; workers=${entry#*:}
-                TLC_WORKERS=$workers TLC_HEAP=$((workers * 4))g LIVE=1 run "$config FairSpec" "$config" none &
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 4))g LIVE=1 tlc_expect "$results" "$config FairSpec" "$config" none &
             done
             for config in MC_FinalityReuse MC_FinalitySwitch MC_FinalityRoom; do
-                TLC_WORKERS=8 TLC_HEAP=64g run "$config" "$config" none &
+                TLC_WORKERS=8 TLC_HEAP=64g tlc_expect "$results" "$config" "$config" none &
             done
             for hazard in ReserveFirst UnleasedHold; do
-                TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard run "MC_FinalityRoom $hazard" MC_FinalityRoom Finality &
+                TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard tlc_expect "$results" "MC_FinalityRoom $hazard" MC_FinalityRoom Finality &
             done ;;
     esac
 done

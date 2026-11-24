@@ -1,23 +1,10 @@
 #!/bin/bash
 # Verifies the shipped `Scheduler` and `Executor` state machines in place
-# (`core/src/scheduler.rs`).
-#   verus.sh [extra verus args...]
+# (`core/src/scheduler.rs`),
+# its log in $VERUS_LOGS (default artifacts/verification/scheduler).
+#   verus.sh [VERUS_ARGUMENT...]
 set -euo pipefail
-
 source "$(dirname "$0")/../../scripts/env.sh"
-VERUS=$(resolve_verus)
-ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
-LOGS=${VERUS_LOGS:-$ROOT/artifacts/verification/scheduler}
-mkdir -p "$LOGS"
-LOG="$LOGS/verus-scheduler.log"
-
-"$VERUS" \
-    --edition=2024 \
-    --crate-type=lib \
-    --triggers-mode silent \
-    --num-threads "${VERUS_THREADS:-8}" \
+verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/scheduler}/verus-scheduler.log" \
     --verify-only-module scheduler \
-    "$ROOT/core/src/lib.rs" \
-    "$@" 2>&1 | tee "$LOG"
-
-verus_verified "$LOG"
+    "$@"
