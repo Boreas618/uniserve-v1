@@ -510,49 +510,7 @@ pub(crate) async fn exec(
 
     // The engines' control connections: each is given back to its client unless the exec
     // replaces the image.
-    let mut controlled = Vec::new();
-    let mut replicas = Vec::new();
-    for (index, (replica, config)) in engines.iter().zip(replica_configs).enumerate() {
-        let control = match replica.client.as_ref() {
-            Some(client) => match client.take_control() {
-                Some(control) if control.passes_on() => {
-                    // A connection that can pass on hands over; were it to fail, the controls
-                    // taken so far are given back before the exec gives up.
-                    let control = match control.hand_over() {
-                        Ok(control) => control,
-                        Err(error) => {
-                            give_back_controls(&mut descriptors, &replicas, controlled);
-                            return Err(anyhow::Error::new(error)
-                                .context("handing over an engine's control connection"));
-                        }
-                    };
-                    controlled.push((index, Arc::clone(client)));
-                    let at = descriptors.push(control.descriptor);
-                    Some((at, control.unix, control.received))
-                }
-                Some(control) => {
-                    client.restore_control(control);
-                    give_back_controls(&mut descriptors, &replicas, controlled);
-                    anyhow::bail!(
-                        "an engine's control connection has frames to write: it is not handed over"
-                    );
-                }
-                None => None,
-            },
-            None => None,
-        };
-        replicas.push(ReplicaHandoff {
-            control,
-            engine: replica.engine,
-            next_engine: replica.next_engine,
-            served: replica.served.clone(),
-            config,
-            paused: replica.paused,
-            asleep: replica.asleep,
-            sleep_paused: replica.sleep_paused,
-            unavailable: replica.unavailable.clone(),
-        });
-    }
+    let (replicas, controlled) = hand_controls(&engines, replica_configs, &mut descriptors)?;
 
     let service_handover = service::lock(&daemon)
         .as_mut()
@@ -628,19 +586,34 @@ pub(crate) async fn exec(
     let error = execute(&mut handoff, &descriptors, &image);
 
     // The exec did not replace this image: it goes on with what it handed over.
+    take_back(&daemon, &serving, handoff, &mut descriptors, controlled);
+    Err(error)
+}
+
+/// Takes back, after an exec that did not replace this image, what it handed over in `handoff`:
+/// the engines' control connections (`controlled`) and the daemon's service, whose thread goes on
+/// from its handoff on the host `serving` names. A service that cannot go on is logged.
+fn take_back(
+    daemon: &Mutex<Option<Daemon>>,
+    serving: &Config,
+    handoff: Handoff,
+    descriptors: &mut Descriptors,
+    controlled: Controlled,
+) {
     let Handoff {
         service,
         service_descriptors,
         replicas,
         ..
     } = handoff;
-    give_back_controls(&mut descriptors, &replicas, controlled);
+    give_back_controls(descriptors, &replicas, controlled);
+
     let service_fds: Option<Vec<OwnedFd>> = service_descriptors
         .iter()
         .map(|&at| descriptors.take(at))
         .collect();
-    let host = crate::config::leader_host(&serving);
-    let taken_back = match (service::lock(&daemon).as_mut(), service_fds) {
+    let host = crate::config::leader_host(serving);
+    let taken_back = match (service::lock(daemon).as_mut(), service_fds) {
         (Some(daemon), Some(fds)) => daemon.take_back(host, service, fds),
         _ => Err(anyhow::anyhow!(
             "the daemon's service handoff lacks its descriptors"
@@ -649,7 +622,69 @@ pub(crate) async fn exec(
     if let Err(again) = taken_back {
         warn!("the daemon's service did not go on after the exec failed: {again:#}");
     }
-    Err(error)
+}
+
+/// The clients whose engines' control connections an exec took, by their replica's index.
+type Controlled = Vec<(usize, Arc<crate::engine::client::EngineClient>)>;
+
+/// The engines whose control connections an exec hands over: the replica handoffs of `engines`
+/// (with their printed configurations `configs`), each control connection's descriptor pushed
+/// onto `descriptors`, and the clients whose connections were taken, which
+/// [`give_back_controls`] returns them to when the exec does not replace the image.
+///
+/// # Errors
+///
+/// A control connection that cannot be handed over, or has frames still to write; every
+/// connection taken before it is given back first.
+fn hand_controls(
+    engines: &[crate::leader::replica::EngineHandoff],
+    configs: Vec<String>,
+    descriptors: &mut Descriptors,
+) -> anyhow::Result<(Vec<ReplicaHandoff>, Controlled)> {
+    let mut controlled = Vec::new();
+    let mut replicas = Vec::new();
+    for (index, (replica, config)) in engines.iter().zip(configs).enumerate() {
+        let control = match replica.client.as_ref() {
+            Some(client) => match client.take_control() {
+                Some(control) if control.passes_on() => {
+                    // A connection that can pass on hands over; were it to fail, the controls
+                    // taken so far are given back before the exec gives up.
+                    let control = match control.hand_over() {
+                        Ok(control) => control,
+                        Err(error) => {
+                            give_back_controls(descriptors, &replicas, controlled);
+                            return Err(anyhow::Error::new(error)
+                                .context("handing over an engine's control connection"));
+                        }
+                    };
+                    controlled.push((index, Arc::clone(client)));
+                    let at = descriptors.push(control.descriptor);
+                    Some((at, control.unix, control.received))
+                }
+                Some(control) => {
+                    client.restore_control(control);
+                    give_back_controls(descriptors, &replicas, controlled);
+                    anyhow::bail!(
+                        "an engine's control connection has frames to write: it is not handed over"
+                    );
+                }
+                None => None,
+            },
+            None => None,
+        };
+        replicas.push(ReplicaHandoff {
+            control,
+            engine: replica.engine,
+            next_engine: replica.next_engine,
+            served: replica.served.clone(),
+            config,
+            paused: replica.paused,
+            asleep: replica.asleep,
+            sleep_paused: replica.sleep_paused,
+            unavailable: replica.unavailable.clone(),
+        });
+    }
+    Ok((replicas, controlled))
 }
 
 /// Gives each engine's control connection the exec took back to its client: its process lives
@@ -657,7 +692,7 @@ pub(crate) async fn exec(
 fn give_back_controls(
     descriptors: &mut Descriptors,
     replicas: &[ReplicaHandoff],
-    controlled: Vec<(usize, Arc<crate::engine::client::EngineClient>)>,
+    controlled: Controlled,
 ) {
     for (index, client) in controlled {
         let Some((at, unix, received)) = replicas.get(index).and_then(|r| r.control.clone()) else {
@@ -950,25 +985,8 @@ async fn restore(
         _ => None,
     };
 
-    let mut listener_resumed =
-        resume_listener(listener, &mut taken).context("resuming the client listener")?;
-    let bound = |admin: &AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
-    if bound(&address) != bound(&config.admin_config) {
-        drop(listener_resumed);
-        listener_resumed = Listener::bind(&config.admin_config)
-            .await
-            .with_context(|| {
-                format!(
-                    "binding the client listener at {:?}",
-                    bound(&config.admin_config)
-                )
-            })?;
-        info!(
-            host = config.admin_config.host,
-            port = config.admin_config.port,
-            "the client listener moved to the address the options state"
-        );
-    }
+    let listener_resumed =
+        resume_client_listener(listener, &address, &config.admin_config, &mut taken).await?;
     let admin = resume_listener(admin, &mut taken).context("resuming the admin socket")?;
     let command = crate::connections::command::Listener::resume(
         resume_listener(command, &mut taken).context("resuming the command's socket")?,
@@ -983,24 +1001,7 @@ async fn restore(
         deployment.clone(),
     )?;
 
-    let replicas = replicas
-        .into_iter()
-        .map(|replica| {
-            let connection = replica
-                .control
-                .as_ref()
-                .map(|(at, unix, received)| {
-                    service::Connection::resume(SocketHandoff {
-                        descriptor: take(&mut taken, *at)?,
-                        unix: *unix,
-                        received: received.clone(),
-                    })
-                    .context("resuming a replica's engine control connection")
-                })
-                .transpose()?;
-            Ok((replica, connection))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let replicas = resume_controls(replicas, &mut taken)?;
     let service_fds = service_descriptors
         .into_iter()
         .map(|at| take(&mut taken, at))
@@ -1043,54 +1044,15 @@ async fn restore(
             .context("the leader's daemon commands no engine")?;
     spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
     let control = Arc::new(control);
-    let adopting = Arc::clone(&control);
-    let daemon_options = config.clone();
-    let reporting = recorder.clone();
-    let adopted = tokio::task::spawn_blocking(move || {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = replicas
-                .into_iter()
-                .enumerate()
-                .map(|(index, (replica, connection))| {
-                    let adopting = &adopting;
-                    let daemon_options = &daemon_options;
-                    let reporting = &reporting;
-                    scope.spawn(move || -> anyhow::Result<_> {
-                        let options = replica_options(&replica.config, daemon_options)?;
-                        let served = replica.served.clone();
-                        let observer = Arc::new(Observer::new(observe_span(&options.update_config)));
-                        let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
-                        let client = if replica.engine == 0 {
-                            None
-                        } else {
-                            Some(adopting.adopt(
-                                replica.engine,
-                                replica.next_engine,
-                                served.epoch,
-                                connection,
-                                sink,
-                                None,
-                            )?)
-                        };
-                        Ok((replica, options, served, observer, client))
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("replica adopt thread panicked"))?
-                })
-                .collect::<anyhow::Result<Vec<_>>>()
-        })
-    })
-    .await
-    .context("the engines' adoption did not complete")??;
+    let adopted = adopt_replicas(&control, replicas, &config, &recorder).await?;
     let mut adopted = adopted.into_iter();
-    let (first_handoff, options, served, observer, client) =
-        adopted.next().context("the handoff names no replicas")?;
+    let Adopted {
+        handoff: first_handoff,
+        options,
+        served,
+        observer,
+        client,
+    } = adopted.next().context("the handoff names no replicas")?;
     let served_epoch = served.epoch;
     let first_meta = client
         .as_ref()
@@ -1115,15 +1077,14 @@ async fn restore(
         crate::leader::jobs::unix_now(),
     );
     if let Some((interface, build)) = first_meta {
-        let (record, process) = adopted_epoch(
+        record_adopted(
+            &epoch_records,
+            &recorder,
             served_epoch,
             (first_handoff.engine, interface, build.as_deref()),
             adopted_pids.get(&first_handoff.engine).copied(),
             &options,
         )?;
-        epoch_records.record(served_epoch, record);
-        recorder.process(&crate::config::leader_host(&options), &process);
-        epoch_records.adopt_process(process);
     }
     if admissions_paused {
         leader.pause_all();
@@ -1137,21 +1098,26 @@ async fn restore(
         first_handoff.unavailable,
         next == Next::Serve || refused.is_some(),
     );
-    for (index, (handoff, options, served, observer, client)) in adopted.enumerate() {
-        if let Some(ref c) = client {
-            let interface = c.interface();
-            let build = c.build().map(str::to_owned);
-            if epoch_records.recorded(served.epoch).is_none() {
-                let (record, process) = adopted_epoch(
-                    served.epoch,
-                    (handoff.engine, interface, build.as_deref()),
-                    adopted_pids.get(&handoff.engine).copied(),
-                    &options,
-                )?;
-                epoch_records.record(served.epoch, record);
-                recorder.process(&crate::config::leader_host(&options), &process);
-                epoch_records.adopt_process(process);
-            }
+    for (index, adopted) in adopted.enumerate() {
+        let Adopted {
+            handoff,
+            options,
+            served,
+            observer,
+            client,
+        } = adopted;
+        // Replicas of one epoch share its record, which the first of them states.
+        if let Some(client) = &client
+            && epoch_records.recorded(served.epoch).is_none()
+        {
+            record_adopted(
+                &epoch_records,
+                &recorder,
+                served.epoch,
+                (handoff.engine, client.interface(), client.build()),
+                adopted_pids.get(&handoff.engine).copied(),
+                &options,
+            )?;
         }
         leader.adopt_replica(
             index + 1,
@@ -1178,9 +1144,9 @@ async fn restore(
 
     let conn_fds = connection_fds
         .into_iter()
-        .map(|[sock, rx, tx]| {
+        .map(|[socket, rx, tx]| {
             Ok((
-                take(&mut taken, sock)?,
+                take(&mut taken, socket)?,
                 take(&mut taken, rx)?,
                 take(&mut taken, tx)?,
             ))
@@ -1217,6 +1183,150 @@ async fn restore(
         commanded,
         previous,
     })
+}
+
+/// The client listener the exec handed over, bound at `bound_at`; or, when the options this image
+/// serves with state another address (`stated`), a listener bound there instead.
+async fn resume_client_listener(
+    listener: Indexed<(ListenerHandoff, usize)>,
+    bound_at: &AdminConfig,
+    stated: &AdminConfig,
+    taken: &mut [Option<OwnedFd>],
+) -> anyhow::Result<Listener> {
+    let resumed = resume_listener(listener, taken).context("resuming the client listener")?;
+    let address = |admin: &AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
+    if address(bound_at) == address(stated) {
+        return Ok(resumed);
+    }
+
+    drop(resumed);
+    let moved = Listener::bind(stated)
+        .await
+        .with_context(|| format!("binding the client listener at {:?}", address(stated)))?;
+    info!(
+        host = stated.host,
+        port = stated.port,
+        "the client listener moved to the address the options state"
+    );
+    Ok(moved)
+}
+
+/// Each replica the exec handed over with its engine's control connection resumed from the
+/// descriptors `taken`; none for a replica whose connection was not handed over.
+fn resume_controls(
+    replicas: Vec<ReplicaHandoff>,
+    taken: &mut [Option<OwnedFd>],
+) -> anyhow::Result<Vec<(ReplicaHandoff, Option<service::Connection>)>> {
+    replicas
+        .into_iter()
+        .map(|replica| {
+            let connection = replica
+                .control
+                .as_ref()
+                .map(|(at, unix, received)| {
+                    service::Connection::resume(SocketHandoff {
+                        descriptor: take(taken, *at)?,
+                        unix: *unix,
+                        received: received.clone(),
+                    })
+                    .context("resuming a replica's engine control connection")
+                })
+                .transpose()?;
+            Ok((replica, connection))
+        })
+        .collect()
+}
+
+/// A replica the exec handed over, adopted by this image: its handoff, the options it serves
+/// with, the launch it serves, its observer and its engine's client (none for a replica that
+/// had no engine).
+struct Adopted {
+    handoff: ReplicaHandoff,
+    options: Config,
+    served: proto::config::EngineArgs,
+    observer: Arc<Observer>,
+    client: Option<crate::engine::client::EngineClient>,
+}
+
+/// Adopts the engine of every replica the exec handed over (`replicas`, each with its engine's
+/// control connection), in handoff order. Each adoption waits for its engine to dial the request
+/// socket again and greet, so the replicas are adopted on threads of their own, at once.
+async fn adopt_replicas(
+    control: &Arc<EngineControl>,
+    replicas: Vec<(ReplicaHandoff, Option<service::Connection>)>,
+    config: &Config,
+    recorder: &Recorder,
+) -> anyhow::Result<Vec<Adopted>> {
+    let adopting = Arc::clone(control);
+    let daemon_options = config.clone();
+    let reporting = recorder.clone();
+    tokio::task::spawn_blocking(move || {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = replicas
+                .into_iter()
+                .enumerate()
+                .map(|(index, (replica, connection))| {
+                    let adopting = &adopting;
+                    let daemon_options = &daemon_options;
+                    let reporting = &reporting;
+                    scope.spawn(move || -> anyhow::Result<_> {
+                        let options = replica_options(&replica.config, daemon_options)?;
+                        let served = replica.served.clone();
+                        let observer =
+                            Arc::new(Observer::new(observe_span(&options.update_config)));
+                        let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
+                        let client = if replica.engine == 0 {
+                            None
+                        } else {
+                            Some(adopting.adopt(
+                                replica.engine,
+                                replica.next_engine,
+                                served.epoch,
+                                connection,
+                                sink,
+                                None,
+                            )?)
+                        };
+                        Ok(Adopted {
+                            handoff: replica,
+                            options,
+                            served,
+                            observer,
+                            client,
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("replica adopt thread panicked"))?
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
+    })
+    .await
+    .context("the engines' adoption did not complete")?
+}
+
+/// Records the epoch `epoch` a replica's adopted engine serves, as the engine `engine` (its launch,
+/// interface and build) of process `pid` states it, and adopts that process into the epochs'
+/// table.
+fn record_adopted(
+    epochs: &crate::epoch::Epochs,
+    recorder: &Recorder,
+    epoch: u64,
+    engine: (u64, Option<u32>, Option<&str>),
+    pid: Option<u32>,
+    options: &Config,
+) -> anyhow::Result<()> {
+    let (record, process) = adopted_epoch(epoch, engine, pid, options)?;
+    epochs.record(epoch, record);
+    recorder.process(&crate::config::leader_host(options), &process);
+    epochs.adopt_process(process);
+    Ok(())
 }
 
 fn resume_listener(
