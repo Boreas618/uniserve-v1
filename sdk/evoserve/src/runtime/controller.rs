@@ -32,9 +32,13 @@ pub struct Trial {
     pub phase: TrialPhase,
 }
 
-/// The requests that ended while an update stood on trial: a counter the base adds to as they
-/// end, from the trial's beginning on. Read over the time since [`Trial::since`], it counts the
-/// trial's requests.
+/// The inference requests that ended while an update stood on trial: a counter the base adds to
+/// as they end, from the trial's beginning on. Read over the time since [`Trial::since`], it
+/// counts the trial's requests. An inference request is one a handler turned into a computation
+/// (a completion, an embedding, a synchronous video, a video job's creation), counted whether it
+/// was computed, shed or refused; what a handler answers without computing (the metrics, the
+/// model list, a client error, an operation on job records) and the admin API's requests are not
+/// counted.
 pub const TRIAL_REQUESTS_ENDED: &str = "evoserve_trial_requests_ended_total";
 
 /// The requests of [`TRIAL_REQUESTS_ENDED`] that failed: a counter.

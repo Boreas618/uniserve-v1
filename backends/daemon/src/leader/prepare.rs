@@ -26,7 +26,6 @@ use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
@@ -136,15 +135,6 @@ pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: u
         Stats::Memory(devices) => recorder.memory(replica, &devices),
         Stats::RoutingRefusals(refusals) => recorder.routing_refusals(replica, refusals),
     })
-}
-
-/// How many requests ended since the daemon started, and how many failed.
-pub(crate) fn request_counts() -> (u64, u64) {
-    let counts = &record::REQUESTS;
-    (
-        counts.ended.load(Ordering::Relaxed),
-        counts.failed.load(Ordering::Relaxed),
-    )
 }
 
 /// Every checkpoint a configuration names, resolved once: what a revision serves.

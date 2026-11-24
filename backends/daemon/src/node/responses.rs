@@ -216,9 +216,10 @@ impl ActiveStreams {
     }
 }
 
-/// Ends a compute response that cannot go on, whose request bytes were committed: a response
-/// whose head has not left is answered with a 503 its client retries; one that streams, whose
-/// head left, ends with its connection's close.
+/// Ends a response that cannot go on, whose request bytes were committed: a response whose head
+/// has not left is answered with a 503 its client retries; one that streams, whose head left,
+/// ends with its connection's close. The caller counts an inference request it ended
+/// (`Recorder::requests`).
 pub(super) fn end_unfinished(
     conns: &ConnectionManager,
     conn_id: evoserve_core::connections::ConnId,
@@ -236,7 +237,6 @@ pub(super) fn end_unfinished(
         conns.respond_current(conn_id, response);
     }
     conns.close_connection(conn_id);
-    crate::observation::record::REQUESTS.record_completed(true);
 }
 
 /// A response's registration in [`ActiveStreams`], which its end removes.
@@ -506,6 +506,8 @@ pub(super) async fn serve_job(
     } = response;
 
     let proto::request::wire::JobRequest { session, kind } = job;
+    // A job's creation is an inference request; the other operations read or drop its records.
+    let creates = matches!(kind, Some(Kind::Create(_)));
     let records = Arc::clone(leader.jobs());
     let limits = leader.server_config().video_jobs;
     let now = jobs::unix_now();
@@ -571,14 +573,18 @@ pub(super) async fn serve_job(
     let body = body.as_ref().map(|media| media.bytes.bytes());
     match send_format_with(&leader, &recorder, &conns, conn_id, op, body).await {
         Some(formatted) => {
-            crate::observation::record::REQUESTS.record_completed(formatted.failed);
+            if creates {
+                recorder.requests().ended(formatted.failed);
+            }
             if formatted.live {
                 conns.drive_if_pending(conn_id);
             }
         }
         None => {
             conns.close_connection(conn_id);
-            crate::observation::record::REQUESTS.record_completed(true);
+            if creates {
+                recorder.requests().ended(true);
+            }
         }
     }
 }
@@ -696,7 +702,7 @@ pub(super) async fn drive_compute_request(
         );
         conns.respond_current(conn_id, response);
         conns.close_connection(conn_id);
-        crate::observation::record::REQUESTS.record_completed(true);
+        recorder.requests().ended(true);
     };
 
     let wire::ComputeTask {
@@ -724,7 +730,7 @@ pub(super) async fn drive_compute_request(
                 }],
             };
             let _ = send_format(&leader, &recorder, &conns, conn_id, op).await;
-            crate::observation::record::REQUESTS.record_completed(true);
+            recorder.requests().ended(true);
         }
     };
 
@@ -736,7 +742,7 @@ pub(super) async fn drive_compute_request(
             Err(error) => {
                 warn!(%error, "decoding ComputeTask wire request failed");
                 conns.close_connection(conn_id);
-                crate::observation::record::REQUESTS.record_completed(true);
+                recorder.requests().ended(true);
                 return;
             }
         };
@@ -857,7 +863,7 @@ pub(super) async fn resume_compute_request(
                     "taking over in-flight compute stream after exec failed"
                 );
                 conns.close_connection(conn_id);
-                crate::observation::record::REQUESTS.record_completed(true);
+                recorder.requests().ended(true);
                 return;
             }
         }
@@ -933,7 +939,7 @@ async fn run_compute_loop(
         );
         conns.respond_current(conn_id, response);
         conns.close_connection(conn_id);
-        crate::observation::record::REQUESTS.record_completed(true);
+        recorder.requests().ended(true);
     };
     let timed = |choice: u32, at_ns: u64, ev: Event| wire::TimedEvent {
         at_ns,
@@ -1047,7 +1053,7 @@ async fn run_compute_loop(
             let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await else {
                 choices.cancel();
                 conns.close_connection(conn_id);
-                crate::observation::record::REQUESTS.record_completed(true);
+                recorder.requests().ended(true);
                 return;
             };
             session = formatted.session;
@@ -1055,7 +1061,7 @@ async fn run_compute_loop(
                 // End every open choice when the handler finishes the response (whether normally,
                 // early on a protocol stop condition, or on failure).
                 choices.finish(if formatted.failed { "error" } else { "stop" });
-                crate::observation::record::REQUESTS.record_completed(formatted.failed);
+                recorder.requests().ended(formatted.failed);
                 if formatted.live {
                     conns.drive_if_pending(conn_id);
                 }
@@ -1111,13 +1117,13 @@ async fn run_compute_loop(
             events: collected,
         };
         if let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await {
-            crate::observation::record::REQUESTS.record_completed(formatted.failed);
+            recorder.requests().ended(formatted.failed);
             if formatted.live {
                 conns.drive_if_pending(conn_id);
             }
         } else {
             conns.close_connection(conn_id);
-            crate::observation::record::REQUESTS.record_completed(true);
+            recorder.requests().ended(true);
         }
     }
 }

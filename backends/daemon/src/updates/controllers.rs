@@ -31,7 +31,6 @@ use tracing::{debug, warn};
 use crate::clock;
 use crate::engine::client::{EngineOp, EngineReply};
 use crate::leader::Leader;
-use crate::leader::prepare::request_counts;
 use crate::observation::{Event, Kind, Store};
 use crate::updates::observe::{controller_options, next_record};
 
@@ -125,7 +124,7 @@ pub(crate) async fn run(
         let judged = match in_flight {
             None => None,
             Some((number, Phase::Trial)) => {
-                match updater.sample_trial(number, request_counts()) {
+                match updater.sample_trial(number, leader.recorder().requests().counts()) {
                     Some(sample) => Some((number, sample)),
                     // The trial has not begun yet: its follower begins it once it saw the phase.
                     None => {
