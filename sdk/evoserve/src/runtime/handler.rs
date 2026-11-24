@@ -212,6 +212,58 @@ pub mod http {
         )))
     }
 
+    /// The most bytes one read of an outbound connection takes in [`call`].
+    const READ_BYTES: u32 = 64 * 1024;
+
+    /// Sends `request` to the peer at `address` (an entry of the deployment's
+    /// `server_config.egress`) on a connection of its own and returns the peer's answer, read
+    /// until it parses whole: the client half of a package that calls an HTTP service (an etcd
+    /// gateway, an OTLP collector). The connection is closed after the answer.
+    ///
+    /// # Errors
+    ///
+    /// A connection the egress refuses, a write or read that fails, an answer that does not
+    /// parse, and no complete answer within `timeout`. A status that is not success is the
+    /// caller's to judge.
+    pub fn call(
+        address: &str,
+        request: &Request,
+        timeout: crate::time::Duration,
+    ) -> Result<Response> {
+        let connection = crate::base::connect(address)?;
+        let answer = exchange(connection, &request.to_http1_bytes(), address, timeout);
+        let closed = crate::base::connection_close(connection);
+        let response = answer?;
+        closed?;
+        Ok(response)
+    }
+
+    /// Writes `request` on `connection` and reads until the answer is complete.
+    fn exchange(
+        connection: u32,
+        request: &[u8],
+        address: &str,
+        timeout: crate::time::Duration,
+    ) -> Result<Response> {
+        crate::base::connection_write(connection, request)?;
+
+        // A read returns what arrived, empty when nothing waits, so the answer is read until it
+        // parses whole or the timeout passes.
+        let started = crate::time::Instant::now();
+        let mut received = Vec::new();
+        loop {
+            if let Some((_, response)) = parse_response(&received)? {
+                return Ok(response);
+            }
+            if crate::time::Instant::now() - started > timeout {
+                return Err(Error::new(format!(
+                    "{address} gave no complete answer within {timeout:?}"
+                )));
+            }
+            received.extend(crate::base::connection_read(connection, READ_BYTES)?);
+        }
+    }
+
     /// Which side's message [`message`] frames: a request without framing has no body; a
     /// response without framing is refused, but for the statuses that have none.
     #[derive(Clone, Copy, PartialEq, Eq)]

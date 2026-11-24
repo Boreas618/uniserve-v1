@@ -146,16 +146,17 @@ impl Handler for Prometheus {
     }
 }
 
-/// OTLP/HTTP Protobuf push probe.
+/// The OTLP/HTTP push of the deployment's series and events: attached to the schedule's `pick`
+/// for its clock, it pushes what the collector has not taken every `period_ns`.
 pub struct OtlpProbe {
-    config: Option<OtlpConfig>,
+    config: OtlpConfig,
     cursor: ExportCursor,
     last_push_ns: u64,
 }
 
 impl OtlpProbe {
-    /// Creates a new OTLP probe (idle until configured).
-    pub fn new(config: Option<OtlpConfig>) -> Self {
+    /// The push to the collector `config` states.
+    pub fn new(config: OtlpConfig) -> Self {
         Self {
             config,
             cursor: ExportCursor::default(),
@@ -163,61 +164,72 @@ impl OtlpProbe {
         }
     }
 
-    /// Creates an OTLP probe configured from deployment options (`telemetry.otlp.*`), staying
-    /// idle when no collector endpoint is set.
-    pub fn from_options(options: &evoserve::options::Options) -> Self {
-        Self::new(OtlpConfig::from_options(options))
-    }
-
-    /// Updates or clears the active OTLP exporter configuration.
-    pub fn configure(&mut self, config: Option<OtlpConfig>) {
-        self.config = config;
-    }
-
-    /// Returns the active OTLP exporter configuration, if enabled.
-    pub fn config(&self) -> Option<&OtlpConfig> {
-        self.config.as_ref()
-    }
-
-    /// Pushes pending metrics and events over outbound connections when the configured period has
-    /// elapsed, advancing the cursor only after the outbound write succeeds.
+    /// Pushes the `points` and `events` the collector has not taken once `period_ns` passed
+    /// since the last push. The cursor advances past them only once the collector accepted
+    /// both (a 2xx answer), so a refused or failed push is sent again at the next.
     pub fn push_if_due(&mut self, now_ns: u64, points: &[MetricPoint], events: &[EventRecord]) {
-        let Some(cfg) = &self.config else {
-            return;
-        };
-        if now_ns.saturating_sub(self.last_push_ns) < cfg.period_ns {
+        if now_ns.saturating_sub(self.last_push_ns) < self.config.period_ns {
             return;
         }
         self.last_push_ns = now_ns;
+
         let (pending_points, pending_events) = self.cursor.select(points, events);
-        if !pending_points.is_empty() {
-            let body = encode_metrics_request(&cfg.deployment, &pending_points);
-            let req = otlp::http_post_protobuf(&cfg.host, "/v1/metrics", &body);
-            if send_http(&cfg.address, &req).is_err() {
-                return;
+        let pushes = [
+            (
+                "/v1/metrics",
+                !pending_points.is_empty(),
+                encode_metrics_request(&self.config.deployment, &pending_points),
+            ),
+            (
+                "/v1/logs",
+                !pending_events.is_empty(),
+                encode_logs_request(&self.config.deployment, &pending_events),
+            ),
+        ];
+        for (path, due, body) in pushes {
+            if !due {
+                continue;
             }
-        }
-        if !pending_events.is_empty() {
-            let body = encode_logs_request(&cfg.deployment, &pending_events);
-            let req = otlp::http_post_protobuf(&cfg.host, "/v1/logs", &body);
-            if send_http(&cfg.address, &req).is_err() {
+            if let Err(error) = self.post(path, body) {
+                evoserve::base::log(
+                    evoserve::abi::Level::Warn,
+                    &format!("telemetry.otlp: pushing {path}: {error}"),
+                );
                 return;
             }
         }
         self.cursor.advance(&pending_points, &pending_events);
     }
-}
 
-fn send_http(address: &str, wire: &[u8]) -> evoserve::Result<()> {
-    let conn = evoserve::base::connect(address)?;
-    let res = evoserve::base::connection_write(conn, wire);
-    let _ = evoserve::base::connection_close(conn);
-    res
+    /// Posts the OTLP message `body` at `path` and checks the collector accepted it.
+    fn post(&self, path: &str, body: Vec<u8>) -> evoserve::Result<()> {
+        let request = http::Request::new(
+            "POST",
+            path,
+            vec![
+                ("host".to_owned(), self.config.address.clone()),
+                (
+                    "content-type".to_owned(),
+                    "application/x-protobuf".to_owned(),
+                ),
+                ("connection".to_owned(), "close".to_owned()),
+            ],
+            body,
+        );
+        let response = http::call(&self.config.address, &request, self.config.timeout)?;
+        match response.status() {
+            200..=299 => Ok(()),
+            status => Err(evoserve::Error::new(format!(
+                "the collector answered {status}: {}",
+                String::from_utf8_lossy(response.bytes())
+            ))),
+        }
+    }
 }
 
 impl Probe for OtlpProbe {
     fn enabled(&self, function: &Function) -> bool {
-        self.config.is_some() && function.is("Schedule::pick")
+        function.is("Schedule::pick")
     }
 
     fn on_close(&mut self, span: &Span) {
@@ -264,13 +276,16 @@ impl Probe for OtlpProbe {
     }
 }
 
-/// Registers the Prometheus `/metrics` handler and the OTLP push probe.
-///
-/// The built-in `telemetry.otlp` probe starts idle until a deployment package overrides the
-/// `"telemetry.otlp"` key with [`OtlpProbe::new`] or [`OtlpProbe::from_options`].
+/// Registers the Prometheus `/metrics` handler.
 pub fn register() {
     evoserve::register::handler("/metrics", Prometheus);
-    evoserve::register::probe("telemetry.otlp", OtlpProbe::new(None));
+}
+
+/// Registers the Prometheus `/metrics` handler and the push of the deployment's series and
+/// events to the OTLP collector `config` states (`telemetry.otlp`), from a deployment's `main`.
+pub fn register_with(config: OtlpConfig) {
+    register();
+    evoserve::register::probe("telemetry.otlp", OtlpProbe::new(config));
 }
 
 #[cfg(test)]
@@ -388,15 +403,19 @@ mod tests {
         }];
 
         let metrics_pb = encode_metrics_request("sim", &points);
-        assert!(metrics_pb.windows(b"evoserve_requests_total".len()).any(|w| w == b"evoserve_requests_total"));
+        assert!(
+            metrics_pb
+                .windows(b"evoserve_requests_total".len())
+                .any(|w| w == b"evoserve_requests_total")
+        );
         assert!(metrics_pb.windows(b"sim".len()).any(|w| w == b"sim"));
 
         let logs_pb = encode_logs_request("sim", &events);
-        assert!(logs_pb.windows(b"finish_reason".len()).any(|w| w == b"finish_reason"));
-
-        let wire = otlp::http_post_protobuf("127.0.0.1:4318", "/v1/metrics", &metrics_pb);
-        assert!(wire.starts_with(b"POST /v1/metrics HTTP/1.1\r\n"));
-        assert!(wire.windows(b"application/x-protobuf".len()).any(|w| w == b"application/x-protobuf"));
+        assert!(
+            logs_pb
+                .windows(b"finish_reason".len())
+                .any(|w| w == b"finish_reason")
+        );
 
         let mut cursor = ExportCursor::default();
         let (p1, e1) = cursor.select(&points, &events);
@@ -451,50 +470,83 @@ mod tests {
     }
 
     #[test]
-    fn otlp_config_parses_endpoints_and_toggles_probe_attachment() {
-        let cfg = OtlpConfig::parse_endpoint(
-            "http://127.0.0.1:4318/v1/metrics",
-            "prod",
-            5_000_000_000,
-        )
-        .expect("parse endpoint");
+    fn an_otlp_endpoint_names_a_plain_http_collector() {
+        let cfg =
+            OtlpConfig::parse_endpoint("http://127.0.0.1:4318/v1/metrics", "prod", 5_000_000_000)
+                .expect("parse endpoint");
         assert_eq!(cfg.address, "127.0.0.1:4318");
-        assert_eq!(cfg.host, "127.0.0.1:4318");
         assert_eq!(cfg.deployment, "prod");
         assert_eq!(cfg.period_ns, 5_000_000_000);
 
         let default_port = OtlpConfig::parse_endpoint("otel-collector", "dev", 1_000).unwrap();
         assert_eq!(default_port.address, "otel-collector:4318");
-        assert!(OtlpConfig::parse_endpoint("   ", "dev", 1_000).is_none());
+        assert!(OtlpConfig::parse_endpoint("   ", "dev", 1_000).is_err());
+        assert!(OtlpConfig::parse_endpoint("https://collector:4318", "dev", 1_000).is_err());
+    }
 
-        let pick = Function::new("Schedule::pick", false);
-        let other = Function::new("Handler::respond", false);
-        let mut probe = OtlpProbe::new(None);
-        assert!(!probe.enabled(&pick));
-
-        probe.configure(Some(cfg));
-        assert!(probe.config().is_some());
-        assert!(probe.enabled(&pick));
-        assert!(!probe.enabled(&other));
-
-        let opts = evoserve::options::Options {
-            model: "m".to_owned(),
-            max_model_len: 1024,
-            max_num_batched_tokens: 1024,
-            max_running_requests: 1,
-            chunked_prefill_size: 1024,
-            tensor_parallel_size: 1,
-            data_parallel_size: 1,
-            extra: BTreeMap::from([
-                ("telemetry.otlp.endpoint".to_owned(), "http://collector:4318".to_owned()),
-                ("telemetry.otlp.deployment".to_owned(), "staging".to_owned()),
-                ("telemetry.otlp.period_ms".to_owned(), "2500".to_owned()),
-            ]),
+    /// The series of one counter at `start_ns`, and one event `id`.
+    fn observations(start_ns: i64, id: u64) -> (Vec<MetricPoint>, Vec<EventRecord>) {
+        let point = MetricPoint {
+            start_ns,
+            end_ns: start_ns + 1,
+            name: "request_success_total".to_owned(),
+            instrument: Instrument::Counter,
+            labels: BTreeMap::new(),
+            value: 1.0,
+            histogram: None,
+            revision: 1,
         };
-        let from_opts = OtlpConfig::from_options(&opts).expect("config from options");
-        assert_eq!(from_opts.address, "collector:4318");
-        assert_eq!(from_opts.deployment, "staging");
-        assert_eq!(from_opts.period_ns, 2_500_000_000);
-        assert!(OtlpProbe::from_options(&opts).enabled(&pick));
+        let event = EventRecord {
+            id,
+            time_ns: start_ns,
+            kind: "revision".to_owned(),
+            labels: BTreeMap::new(),
+            fields: BTreeMap::new(),
+            revision: 1,
+        };
+        (vec![point], vec![event])
+    }
+
+    #[test]
+    fn the_push_resends_what_the_collector_refused_and_nothing_it_accepted() {
+        use std::sync::{Arc, Mutex};
+
+        let received: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
+        let status = Arc::new(Mutex::new(503_u16));
+        let mut base = evoserve_testing::Base::default();
+        let (log, answer) = (Arc::clone(&received), Arc::clone(&status));
+        base.serve("collector:4318", move |written| {
+            let (_, request) = http::parse_request(written).unwrap()?;
+            assert_eq!(
+                request.header("content-type"),
+                Some("application/x-protobuf")
+            );
+            let status = *answer.lock().unwrap();
+            log.lock()
+                .unwrap()
+                .push((request.path().to_owned(), status));
+            Some(http::Response::new(status).to_http1_bytes())
+        });
+
+        let config = OtlpConfig::parse_endpoint("collector", "dev", 10).unwrap();
+        let mut probe = OtlpProbe::new(config);
+        let (points, events) = observations(100, 1);
+
+        // A refused push takes nothing: the next one sends the same series and its events.
+        base.run(|| probe.push_if_due(10, &points, &events));
+        *status.lock().unwrap() = 200;
+        base.run(|| probe.push_if_due(20, &points, &events));
+        base.run(|| probe.push_if_due(30, &points, &events));
+
+        let pushes = received.lock().unwrap().clone();
+        assert_eq!(
+            pushes,
+            vec![
+                ("/v1/metrics".to_owned(), 503),
+                ("/v1/metrics".to_owned(), 200),
+                ("/v1/logs".to_owned(), 200),
+            ]
+        );
+        assert!(base.logged().iter().any(|line| line.contains("503")));
     }
 }

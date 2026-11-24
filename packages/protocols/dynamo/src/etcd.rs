@@ -8,15 +8,11 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use evoserve::base;
 use evoserve::handler::http;
-use evoserve::time::{Duration, Instant};
+use evoserve::time::Duration;
 use evoserve::{Error, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
-
-/// The most bytes one read of the connection takes.
-const READ_BYTES: u32 = 64 * 1024;
 
 /// An etcd cluster reached through its JSON gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,12 +193,7 @@ impl Etcd {
             ],
             body.to_string().into_bytes(),
         );
-
-        let connection = base::connect(&self.address)?;
-        let answer = self.exchange(connection, &request.to_http1_bytes());
-        let closed = base::connection_close(connection);
-        let response = answer?;
-        closed?;
+        let response = http::call(&self.address, &request, self.timeout)?;
 
         if !(200..300).contains(&response.status()) {
             return Err(Error::new(format!(
@@ -214,28 +205,6 @@ impl Etcd {
         serde_json::from_slice(response.bytes()).map_err(|error| {
             Error::new(format!("etcd's answer to {path} does not decode: {error}"))
         })
-    }
-
-    /// Writes `request` on `connection` and reads until its answer is complete.
-    fn exchange(&self, connection: u32, request: &[u8]) -> Result<http::Response> {
-        base::connection_write(connection, request)?;
-
-        // A read returns what arrived, empty when nothing waits, so the answer is read until it
-        // parses whole or the timeout passes.
-        let started = Instant::now();
-        let mut received = Vec::new();
-        loop {
-            if let Some((_, response)) = http::parse_response(&received)? {
-                return Ok(response);
-            }
-            if Instant::now() - started > self.timeout {
-                return Err(Error::new(format!(
-                    "etcd at {} gave no complete answer within {:?}",
-                    self.address, self.timeout
-                )));
-            }
-            received.extend(base::connection_read(connection, READ_BYTES)?);
-        }
     }
 }
 
