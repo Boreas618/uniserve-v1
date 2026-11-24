@@ -14,9 +14,19 @@ publish = false
 name = "evoserve"
 path = "src/main.rs"
 
+# A development build serves the checkout it was compiled in as its sysroot (`compile::sysroot`):
+# a Cargo build in a checkout, and the editable install of the repository's environment
+# (`setup.py`). An installation is built without it and finds its sysroot in
+# `<prefix>/share/evoserve` beside `<prefix>/bin/evoserve`.
+[features]
+default = ["live-source"]
+live-source = ["compile/live-source"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+# The sysroot every process of the executable serves with (`sysroot`).
+compile.workspace = true
 daemon.workspace = true
 # The engine process, which the `engine` command serves and a node's daemon starts from this
 # executable's own image.

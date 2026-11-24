@@ -26,7 +26,8 @@ pub fn package() -> proto::config::Package {
     static PACKAGE: OnceLock<proto::config::Package> = OnceLock::new();
     PACKAGE
         .get_or_init(|| {
-            let package = compile::package::builtins().expect("the built-in packages read");
+            let package = compile::package::builtins(std::path::Path::new(proto::WORKSPACE))
+                .expect("the built-in packages read");
             engine::modules::slice(Some(&package)).expect("the built-in packages build");
             package
         })

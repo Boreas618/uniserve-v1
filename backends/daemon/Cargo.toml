@@ -43,6 +43,9 @@ evoserve-core = { workspace = true, features = ["serde"] }
 uuid.workspace = true
 
 [dev-dependencies]
+# The tests read packages as a daemon of a development build does: with the checkout they are
+# compiled in as the sysroot (`compile::sysroot`), whose built-in packages they are served with.
+compile = { workspace = true, features = ["live-source"] }
 expect-test.workspace = true
 # The supervisor's stand-in rank process creates an interprocess event on a device.
 platform.workspace = true

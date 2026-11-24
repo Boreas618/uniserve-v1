@@ -60,13 +60,16 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
     if held(&module.digest, &package.source.directory)? {
         return Ok(());
     }
-    let compile::package::Read { digest, files, .. } =
-        compile::package::source(&package.source.directory).with_context(|| {
-            format!(
-                "reading the package in {}",
-                package.source.directory.display()
-            )
-        })?;
+    let compile::package::Read { digest, files, .. } = compile::package::source(
+        &package.source.directory,
+        compile::sysroot::locate()?.path(),
+    )
+    .with_context(|| {
+        format!(
+            "reading the package in {}",
+            package.source.directory.display()
+        )
+    })?;
     ensure!(
         digest == module.digest,
         "the package in {} changed since it was read: its source is of digest {digest}, and the \

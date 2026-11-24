@@ -1,7 +1,7 @@
 //! A package's source: what the module of a root package is built from, the digest that names it,
 //! and this host's copy of it ([`copy`]).
 //!
-//! A root package (a deployment's, or the built-in packages of the EvoServe source tree,
+//! A root package (a deployment's, or the built-in packages of the executable's sysroot,
 //! [`builtins`]) is built into its module by every process that serves it (`registry::Module`).
 //! What it is built from is read here ([`source`]): the files of every path package it depends on
 //! transitively, the lockfile of its workspace and the toolchain and cargo configuration cargo and
@@ -40,9 +40,9 @@ pub const METADATA: &str = "evoserve";
 pub const INTERFACE: &str = "evoserve";
 
 /// The built-in packages the engines serve (`evoserve-builtins`): `packages/builtins` of the
-/// EvoServe source tree this executable was built from (`proto::WORKSPACE`), and the digest of
-/// what its module is built from, every path package it depends on, as a deployment's root
-/// package's digest covers its own ([`source`]).
+/// sysroot `sysroot` (the executable's, [`crate::sysroot::locate`]), and the digest of what
+/// its module is built from, every path package it depends on, as a deployment's root package's
+/// digest covers its own ([`source`]).
 ///
 /// The copy of that source is kept on this host under the digest ([`copy`]), and every kernel
 /// source under its own ([`keep_kernel`]): an engine of the host builds the module from the copy
@@ -53,15 +53,15 @@ pub const INTERFACE: &str = "evoserve";
 ///
 /// # Errors
 ///
-/// Fails when the tree holds no built-in packages, a file of them cannot be read, or the copy of
-/// their source cannot be kept.
-pub fn builtins() -> anyhow::Result<proto::config::Package> {
-    let directory = Path::new(proto::WORKSPACE).join("packages/builtins");
+/// Fails when the sysroot holds no built-in packages, a file of them cannot be read, or the copy
+/// of their source cannot be kept.
+pub fn builtins(sysroot: &Path) -> anyhow::Result<proto::config::Package> {
+    let directory = sysroot.join(crate::sysroot::BUILTINS);
     let Read {
         digest,
         files,
         kernels,
-    } = source(&directory)
+    } = source(&directory, sysroot)
         .with_context(|| format!("reading the built-in packages at {}", directory.display()))?;
     // Every engine builds the built-in packages' module from the copy of what was digested here,
     // as it builds a deployment's.
@@ -231,8 +231,12 @@ fn read_manifest(bytes: &[u8]) -> anyhow::Result<index::Manifest> {
 /// `cargo metadata` completely. Packages that depend on `evoserve` validate and reuse the cached
 /// path-dependency graph when `Cargo.lock` and every resolved `Cargo.toml` (ignoring
 /// `[package.metadata.evoserve]` on the root) are unchanged, and are resolved offline otherwise,
-/// their lockfile seeded with the versions the EvoServe tree's build holds ([`seed_lock`]).
-fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+/// their lockfile seeded with the versions the lockfile of `sysroot` holds ([`seed_lock`]).
+fn resolve_path_graph(
+    directory: &Path,
+    base: &Path,
+    sysroot: &Path,
+) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
     #[derive(Deserialize)]
     struct Metadata {
         packages: Vec<MetadataPackage>,
@@ -286,7 +290,7 @@ fn resolve_path_graph(directory: &Path, base: &Path) -> anyhow::Result<(PathBuf,
     }
 
     let root = workspace_root(base);
-    seed_lock(&root)?;
+    seed_lock(&root, sysroot)?;
     let response = metadata(directory, &root.join(LOCKFILE))?;
     let metadata: Metadata =
         serde_json::from_slice(&response).context("reading cargo metadata's response")?;
@@ -354,38 +358,39 @@ fn workspace_root(base: &Path) -> PathBuf {
         .unwrap_or_else(|| base.to_path_buf())
 }
 
-/// Seeds the lockfile of the workspace rooted at `root` with the registry packages the EvoServe
-/// tree's own lockfile holds (`proto::WORKSPACE`), before cargo resolves the package offline.
+/// Seeds the lockfile of the workspace rooted at `root` with the registry packages the lockfile
+/// of the sysroot `sysroot` holds ([`crate::sysroot`]), before cargo resolves the package
+/// offline.
 ///
 /// A dependency a base crate gains (the interface crate's, say) is new to the lockfile of every
 /// deployment package that depends on that crate. Cargo keeps a version a lockfile lists when it
 /// meets the requirement and resolves only the rest; offline, it restricts each crate apart to
 /// the versions downloaded locally, so it can choose a crate some other build downloaded without
-/// the optional dependencies this one enables, whose download then fails. The tree's lockfile
-/// names a whole graph its own build downloaded: listing its versions locks every dependency the
-/// package's lockfile does not yet hold to that graph, so no package needs a network fetch for
-/// what the base already builds with. The package's own entries come first and win where both
-/// lockfiles hold a name and version; cargo writes the lockfile back with only the packages the
-/// resolution uses, so a resolution that needs nothing new leaves it as it was.
+/// the optional dependencies this one enables, whose download then fails. The sysroot's lockfile
+/// names a whole graph the build of its packages downloaded: listing its versions locks every
+/// dependency the package's lockfile does not yet hold to that graph, so no package needs a
+/// network fetch for what the base already builds with. The package's own entries come first and
+/// win where both lockfiles hold a name and version; cargo writes the lockfile back with only the
+/// packages the resolution uses, so a resolution that needs nothing new leaves it as it was.
 ///
 /// Every dependency is written by name, version and source, which keeps two versions of one name
-/// from the two lockfiles apart. A package of the tree's own workspace has the tree's lockfile and
-/// is left as it is.
-fn seed_lock(root: &Path) -> anyhow::Result<()> {
-    let tree = Path::new(proto::WORKSPACE);
-    if root.canonicalize().ok() == tree.canonicalize().ok() {
+/// from the two lockfiles apart. A package of the sysroot's own workspace has the sysroot's
+/// lockfile and is left as it is.
+fn seed_lock(root: &Path, sysroot: &Path) -> anyhow::Result<()> {
+    if root.canonicalize().ok() == sysroot.canonicalize().ok() {
         return Ok(());
     }
 
-    let held_path = tree.join(LOCKFILE);
+    let held_path = sysroot.join(LOCKFILE);
     let Some(held) = read_lock(&held_path)? else {
         return Ok(());
     };
     let lock_path = root.join(LOCKFILE);
     let mut lock = read_lock(&lock_path)?.unwrap_or_default();
 
-    // The package's entries, then each registry entry of the tree's it lacks. Path entries of
-    // the tree name its own crates, which the package's resolution reads from their manifests.
+    // The package's entries, then each registry entry of the sysroot's it lacks. Path entries of
+    // the sysroot name its own crates, which the package's resolution reads from their
+    // manifests.
     let mut packages =
         qualified_packages(&lock).with_context(|| format!("reading {}", lock_path.display()))?;
     let mut listed: BTreeSet<(String, String, String)> =
@@ -562,7 +567,8 @@ impl Content {
 /// manifest is covered without the deployment's options ([`without_options`]). The files are
 /// returned by their absolute paths, the root package's under `directory`: a node of the
 /// deployment writes them at those paths under its copy of the source (`service::source_copy`)
-/// and builds the module there.
+/// and builds the module there. A package outside the sysroot `sysroot`'s workspace that cargo
+/// resolves is resolved with the sysroot's registry versions ([`seed_lock`]).
 ///
 /// A file's SHA-256 is the index's when its `stat` is the one the index recorded ([`index`]), so
 /// reading a package again reads only the files that changed and the manifests; the bytes of
@@ -580,7 +586,7 @@ impl Content {
 /// and every engine compiles the bytes read here. The base refuses a module whose build reads a
 /// kernel source (`registry::Module::build`), so the module's digest covers everything it is built
 /// from.
-pub fn source(directory: &Path) -> anyhow::Result<Read> {
+pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
     /// A file of a path package as it was digested.
     enum Digested {
         /// A kernel source, by its lowercase hexadecimal digest.
@@ -598,7 +604,7 @@ pub fn source(directory: &Path) -> anyhow::Result<Read> {
         .canonicalize()
         .unwrap_or_else(|_| directory.to_path_buf());
     let (workspace_root, directories) =
-        service::logging::timed("resolve", || resolve_path_graph(directory, &base))?;
+        service::logging::timed("resolve", || resolve_path_graph(directory, &base, sysroot))?;
     let placed = |file: &Path| match file.strip_prefix(&base) {
         Ok(inside) => directory.join(inside),
         Err(_) => file.to_path_buf(),
@@ -946,12 +952,17 @@ fn bare_bytes(mut table: toml::Table) -> anyhow::Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// The sysroot the tests read: the checkout they are compiled in.
+    fn checkout() -> &'static Path {
+        Path::new(proto::WORKSPACE)
+    }
+
     /// A source's digest is the digest of its copy's files (`digest_of`), which a node verifies
     /// a copy it receives by: the built-in packages' copy, with its lockfile, path packages and
     /// the workspace manifest the copy states, is of the digest their read names.
     #[test]
     fn the_digest_of_a_source_is_the_digest_of_its_copy() {
-        let builtins = builtins().unwrap();
+        let builtins = builtins(checkout()).unwrap();
         let files = copy::read(&builtins.digest).unwrap();
         let (digest, objects) = digest_of(Path::new(&builtins.directory), &files).unwrap();
         assert_eq!(digest, builtins.digest);
@@ -963,7 +974,7 @@ mod tests {
     /// holds, and every one of them resolves offline.
     #[test]
     fn the_copy_of_the_built_in_packages_loads_as_a_workspace() {
-        let builtins = builtins().unwrap();
+        let builtins = builtins(checkout()).unwrap();
         let placed = tempfile::tempdir().unwrap();
         for (path, bytes) in copy::read(&builtins.digest).unwrap() {
             let file = placed.path().join(copy::relative(&path).unwrap());
@@ -976,13 +987,14 @@ mod tests {
         metadata(&copy, &lockfile).unwrap();
     }
 
-    /// A package outside the tree resolves offline to the registry versions the tree's own build
-    /// holds: its lockfile, written by the resolution, lists only packages of the tree's
-    /// lockfile, at the tree's versions, however newer the versions the local index names.
+    /// A package outside the sysroot resolves offline to the registry versions the sysroot's
+    /// lockfile holds: its lockfile, written by the resolution, lists only packages of the
+    /// sysroot's lockfile, at the sysroot's versions, however newer the versions the local index
+    /// names.
     #[test]
-    fn a_package_resolves_to_the_versions_the_tree_holds() {
+    fn a_package_resolves_to_the_versions_the_sysroot_holds() {
         let directory = tempfile::tempdir().unwrap();
-        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/evoserve");
+        let interface = checkout().join("sdk/evoserve");
         std::fs::create_dir(directory.path().join("src")).unwrap();
         std::fs::write(directory.path().join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(
@@ -994,7 +1006,7 @@ mod tests {
             ),
         )
         .unwrap();
-        source(directory.path()).unwrap();
+        source(directory.path(), checkout()).unwrap();
 
         let registry = |lock: &toml::Table| -> BTreeSet<(String, String, String)> {
             qualified_packages(lock)
@@ -1004,11 +1016,7 @@ mod tests {
                 .filter(|(_, _, source)| !source.is_empty())
                 .collect()
         };
-        let tree = registry(
-            &read_lock(&Path::new(proto::WORKSPACE).join(LOCKFILE))
-                .unwrap()
-                .unwrap(),
-        );
+        let tree = registry(&read_lock(&checkout().join(LOCKFILE)).unwrap().unwrap());
         let resolved = registry(
             &read_lock(&directory.path().join(LOCKFILE))
                 .unwrap()

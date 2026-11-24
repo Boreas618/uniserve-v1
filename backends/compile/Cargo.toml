@@ -35,6 +35,12 @@ tracing.workspace = true
 # The GPU targets' description, `python/src/evoserve_compile/targets.toml`.
 toml.workspace = true
 
+# Whether the executable serves the checkout it was compiled in as its sysroot (`sysroot`): a
+# development build's live source. An installation is built without it and finds its sysroot
+# beside its executable.
+[features]
+live-source = []
+
 [dev-dependencies]
 tempfile.workspace = true
 

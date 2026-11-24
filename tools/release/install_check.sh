@@ -6,8 +6,15 @@
 # `uv pip install` (a release build of the executables through setuptools-rust), removes the
 # unpacked source, and then requires:
 #   - the installed executables `evoserve` (`--help`) and `evoserve-download` to run;
+#   - `evoserve sysroot` to name the sysroot installed beside the executable,
+#     `<environment>/share/evoserve`, which holds the built-in packages (docs/configuration.md,
+#     Sysroot);
+#   - the README's video quickstart package, which names the interface crate and the MiniMax-H3
+#     package by their paths in that sysroot, to resolve to the sysroot's packages;
 #   - the installed distribution to state `License-Expression: Apache-2.0` and to carry LICENSE
 #     and NOTICE.
+# The installation is left in WORK_DIR/env, which the GPU case of
+# tests/python/e2e/test_installation_http.py serves the README's chat quickstart from.
 # `evoserve-media` is an optional executable (it needs FFmpeg 8.1 with libx264 on the build host)
 # and is exercised only when the installation holds it.
 #
@@ -54,6 +61,42 @@ helper evoserve-download
 if [[ -e $environment/bin/evoserve-media ]]; then
     helper evoserve-media
 fi
+
+# The installed executable serves the sysroot beside it, never the source it was built from,
+# which is gone.
+sysroot=$("$environment/bin/evoserve" sysroot)
+if [[ $sysroot != "$(cd "$environment/share/evoserve" && pwd -P)" ]] \
+    || [[ ! -f $sysroot/packages/builtins/Cargo.toml ]]; then
+    echo "FAIL: the installed evoserve serves the sysroot $sysroot" >&2
+    exit 1
+fi
+echo "ok    evoserve serves the sysroot installed beside it"
+
+# The README's video quickstart: a package of its own, outside every Cargo workspace, composed of
+# the interface crate and the MiniMax-H3 package by their paths in the sysroot.
+quickstart=$(mktemp -d)
+trap 'rm -rf "$quickstart"' EXIT
+(cd "$quickstart" && cargo new --quiet --vcs none fasth3)
+cat >> "$quickstart/fasth3/Cargo.toml" <<TOML
+evoserve = { path = "$sysroot/sdk/evoserve" }
+minimax-h3 = { path = "$sysroot/packages/models/minimax-h3" }
+TOML
+echo 'fn main() { minimax_h3::register(); }' > "$quickstart/fasth3/src/main.rs"
+cargo metadata --format-version 1 --manifest-path "$quickstart/fasth3/Cargo.toml" \
+    | "$environment/bin/python" -I -c '
+import json, sys
+from pathlib import Path
+
+sysroot = Path(sys.argv[1])
+manifests = {
+    package["name"]: Path(package["manifest_path"])
+    for package in json.load(sys.stdin)["packages"]
+}
+for name in ("evoserve", "minimax-h3"):
+    if not manifests[name].is_relative_to(sysroot):
+        raise SystemExit(f"FAIL: {name} resolves to {manifests[name]}")
+' "$sysroot"
+echo "ok    the video quickstart package resolves to the sysroot's packages"
 
 "$environment/bin/python" -I - <<'PYTHON'
 from importlib import metadata

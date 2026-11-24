@@ -17,7 +17,9 @@
 //! confined, bounded process every piece of package code runs in ([`child`], backend assumption
 //! J1), and the seals that let a base process trust an artifact another one wrote ([`seal`]); and
 //! what a package's module is built from ([`package`]): the source every process that serves the
-//! package names it by, through one digest, and the copy of that source each host builds from.
+//! package names it by, through one digest, and the copy of that source each host builds from;
+//! and the sysroot ([`sysroot`]), the directory of the built-in packages and the compile
+//! environment an executable serves with.
 
 mod cache;
 pub mod cargo;
@@ -28,6 +30,7 @@ mod key;
 pub mod package;
 pub mod seal;
 mod source;
+pub mod sysroot;
 mod target;
 
 use std::path::{Path, PathBuf};

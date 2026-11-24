@@ -1,8 +1,9 @@
 //! The compile environment: the locked Python project that holds the toolchains a kernel source
 //! compiles with, and its description.
 //!
-//! The environment is the locked project `crates/compile/python` of an EvoServe source tree. uv
-//! creates it, or brings it to the tree's lock, the first time a compile job needs it
+//! The environment is the locked project `backends/compile/python` of the executable's sysroot
+//! ([`crate::sysroot`]). uv creates it, or brings it to the project's lock, the first time a
+//! compile job needs it
 //! ([`Environment::sync`]), and the cache runs the environment's program,
 //! `evoserve-compile toolchain --json`, once and keeps the description ([`Toolchain`]): the
 //! versions of Triton, the CuTe DSL, the CUDA toolkit, cuDNN and the host C++ compiler, the
@@ -11,8 +12,8 @@
 //! description passed back in its request, and the description's digest is part of every key
 //! ([`crate::Key`]).
 //!
-//! A host without a source tree, or whose environment uv cannot create, compiles nothing: it
-//! serves what the cache's roots hold, and a module they lack is refused with the reason
+//! A host without a sysroot, or whose environment uv cannot create, compiles nothing: it serves
+//! what the cache's roots hold, and a module they lack is refused with the reason
 //! ([`crate::Error::Toolchain`]).
 
 use std::collections::BTreeMap;
@@ -28,7 +29,7 @@ use crate::key::hex;
 use crate::source::Kind;
 use crate::{Error, Result};
 
-/// The compile environment's project, relative to a source tree's root.
+/// The compile environment's project, relative to a sysroot.
 pub const PROJECT: &str = "backends/compile/python";
 
 /// The program of the compile environment.
@@ -49,7 +50,7 @@ const SYNCED_LOCK: &str = "evoserve-synced-lock";
 /// it, because uv creates that directory.
 const SYNC_LOCK: &str = ".venv.lock";
 
-/// The compile environment of a source tree, as uv installs it in the project's own `.venv`.
+/// The compile environment of a sysroot, as uv installs it in the project's own `.venv`.
 #[derive(Clone, Debug)]
 pub struct Environment {
     /// The environment's program, [`PROGRAM`] in its `bin`.
@@ -59,9 +60,10 @@ pub struct Environment {
 }
 
 impl Environment {
-    /// The environment of the source tree `source`, created, or brought to the tree's lock, by
-    /// `uv sync --locked`. An environment already brought to the tree's lock is left as it is,
-    /// so the processes of one tree, on every host that mounts it, share it.
+    /// The environment of the sysroot `sysroot`, created, or brought to its project's lock, by
+    /// `uv sync --locked`. An environment already brought to that lock is left as it is, so the
+    /// processes of one sysroot, on every host that mounts it, share it. The project's directory
+    /// is written: the environment, its record and its lock file lie in it.
     ///
     /// uv does not leave every environment at its lock as it is: it reinstalls a distribution
     /// whose wheel states a platform tag uv does not count as the host's (NVIDIA's aarch64
@@ -69,16 +71,16 @@ impl Environment {
     /// distributions while another's sync reinstalls one finds a distribution with no metadata.
     /// A sync therefore runs only for a lock the environment does not record ([`SYNCED_LOCK`]),
     /// and the decision and the sync run under an exclusive lock of [`SYNC_LOCK`], which a
-    /// process holds on every host that shares the tree (`flock`, coherent across a cluster file
-    /// system mounted with it).
+    /// process holds on every host that shares the sysroot (`flock`, coherent across a cluster
+    /// file system mounted with it).
     ///
     /// # Errors
     ///
     /// [`Error::Toolchain`] naming why there is no environment: the project's lock cannot be
     /// read or held, uv cannot be run, its sync fails, with what uv said, or the record of the
     /// synced lock cannot be written.
-    pub fn sync(source: &Path) -> Result<Self> {
-        let project = source.join(PROJECT);
+    pub fn sync(sysroot: &Path) -> Result<Self> {
+        let project = sysroot.join(PROJECT);
         let directory = project.join(DIRECTORY);
         let environment = Self {
             program: directory.join("bin").join(PROGRAM),

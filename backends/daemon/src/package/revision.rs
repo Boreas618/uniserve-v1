@@ -341,16 +341,22 @@ impl Revisions {
     }
 
     /// Revision `number` refreshed to this executable image's built-in packages, used after a
-    /// daemon `exec` so the newly executed image serves the revision with its own tree's built-in
-    /// packages and records them on the revision.
+    /// daemon `exec` so the newly executed image serves the revision with the built-in packages
+    /// of its own sysroot (`compile::sysroot`) and records them on the revision.
     ///
     /// # Errors
     ///
     /// Fails when the revision is missing, does not read, or cannot be updated.
     pub fn load_for_image(&self, number: u64) -> anyhow::Result<(Package, Record)> {
         let (mut package, mut record) = self.load(number)?;
-        let builtins =
-            compile::package::builtins().context("reading this image's built-in packages")?;
+        let sysroot = compile::sysroot::locate()?;
+        let builtins = compile::package::builtins(sysroot.path()).with_context(|| {
+            format!(
+                "reading this image's built-in packages in {} (named by {})",
+                sysroot.path().display(),
+                sysroot.origin()
+            )
+        })?;
         if record.builtins.as_ref() != Some(&builtins) {
             self.serve_with(number, &builtins)?;
             record.builtins = Some(builtins.clone());
