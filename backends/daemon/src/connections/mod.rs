@@ -92,6 +92,11 @@ pub(crate) enum Consumer {
 pub(crate) enum ByteDecision {
     /// Need more bytes before a complete frame/request is present.
     NeedMore,
+    /// Need more bytes, and the frame cannot be complete (nor refused) before `total` unread
+    /// bytes are buffered, as a request head's declared body length states: no call is made on
+    /// the connection until they arrived, so a body that arrives in many reads is handed to a
+    /// handler once rather than once a read.
+    NeedBytes { total: usize },
     /// Consumed `consumed` bytes and produced `response` bytes to write back on the socket.
     Commit {
         consumed: usize,
@@ -114,6 +119,10 @@ impl std::fmt::Debug for ByteDecision {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NeedMore => formatter.write_str("NeedMore"),
+            Self::NeedBytes { total } => formatter
+                .debug_struct("NeedBytes")
+                .field("total", total)
+                .finish(),
             Self::Commit {
                 consumed,
                 response,
@@ -247,6 +256,9 @@ struct LiveConnection {
     io: Option<JoinHandle<Vec<Write>>>,
     /// The daemon's shutdown, which ends the reader without closing the connection.
     shutdown: CancellationToken,
+    /// The unread bytes the last handler call said its frame needs at least
+    /// ([`ByteDecision::NeedBytes`]); 0 when any new byte may complete it.
+    awaited: usize,
 }
 
 enum Outbound {
@@ -425,6 +437,11 @@ impl ManagerState {
             let _ = self.step(Input::LoseEngine);
         }
         let _ = self.step(Input::RestartEngine);
+        // What a call of the generation that ended said its frames await is that engine's: the
+        // next generation's calls see every unread byte.
+        for conn in self.live.values_mut() {
+            conn.awaited = 0;
+        }
         self.engine()
     }
 }
@@ -1150,6 +1167,7 @@ impl ConnectionManager {
                 halt,
                 io: Some(io),
                 shutdown,
+                awaited: 0,
             },
         );
     }
@@ -1369,7 +1387,9 @@ impl ConnectionManager {
                     return;
                 }
                 let len = state.machine.unread(id).len();
-                if len == 0 {
+                // A frame that needs more bytes than are unread waits for them without a call.
+                let awaited = state.live.get(&id).map_or(0, |conn| conn.awaited);
+                if len == 0 || len < awaited {
                     return;
                 }
                 // The consumer of the call's own generation: a consumer set later starts the
@@ -1419,8 +1439,16 @@ impl ConnectionManager {
                 return;
             };
 
+            // What the call decided replaces what the previous one awaited.
+            let awaited = match decision {
+                ByteDecision::NeedBytes { total } => total,
+                _ => 0,
+            };
+            if let Some(conn) = service::lock(&self.state).live.get_mut(&id) {
+                conn.awaited = awaited;
+            }
             match decision {
-                ByteDecision::NeedMore => {
+                ByteDecision::NeedMore | ByteDecision::NeedBytes { .. } => {
                     let _ = service::lock(&self.state).step(call.need_more());
                     return;
                 }
@@ -2028,6 +2056,68 @@ mod tests {
         assert!(text.contains("connection: close"), "{text}");
         assert!(text.contains("payload_too_large"), "{text}");
         assert_eq!(manager.open_count(), 0);
+        shutdown.cancel();
+    }
+
+    /// A body that arrives in many reads is handed to the consumer once it is whole: a call that
+    /// states the bytes its frame awaits (`NeedBytes`, as the engine's HTTP framing states a
+    /// declared body's end) is not followed by another until they are buffered, so the bytes
+    /// the consumer is handed stay linear in the request's size, not quadratic.
+    #[tokio::test]
+    async fn a_fragmented_body_is_handed_over_once_it_is_whole() {
+        let body = "x".repeat(64 * 1024);
+        let request = format!(
+            "POST /v1/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let whole = request.len();
+        let handed = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (counted, called) = (Arc::clone(&handed), Arc::clone(&calls));
+        let shutdown = CancellationToken::new();
+        let manager = ConnectionManager::new(1 << 20);
+        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
+            counted.fetch_add(bytes.len(), Ordering::SeqCst);
+            called.fetch_add(1, Ordering::SeqCst);
+            let Some(head) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return ByteDecision::NeedMore;
+            };
+            if bytes.len() < whole {
+                return ByteDecision::NeedBytes { total: whole };
+            }
+            assert!(head < whole);
+            ByteDecision::Commit {
+                consumed: whole,
+                response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                    .to_vec(),
+                close_after: true,
+            }
+        })));
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        manager
+            .accept_stream(Either::Right(server_sock), shutdown.clone())
+            .unwrap();
+
+        // The head first, then the body a kibibyte at a time, each written before the next.
+        let (head, rest) = request.split_at(whole - body.len());
+        client_sock.write_all(head.as_bytes()).await.unwrap();
+        for piece in rest.as_bytes().chunks(1024) {
+            client_sock.write_all(piece).await.unwrap();
+            client_sock.flush().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+
+        // The head's call, at most one more for a read that split the head, and the whole
+        // request's: never one a read.
+        let calls = calls.load(Ordering::SeqCst);
+        assert!(calls <= 3, "{calls} calls");
+        let handed = handed.load(Ordering::SeqCst);
+        assert!(
+            handed <= 2 * whole,
+            "{handed} bytes handed for a request of {whole}"
+        );
         shutdown.cancel();
     }
 

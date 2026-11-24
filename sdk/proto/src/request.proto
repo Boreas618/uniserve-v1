@@ -728,6 +728,14 @@ message HandledBytes {
   // `response` is empty. Sent on a connection whose agreed version is
   // `proto::JOBS` or later.
   optional JobRequest job = 7;
+  // When `need_more`: the unread bytes, counted from the first byte the call
+  // was handed, that the frame cannot be complete (nor refused) before, as a
+  // request head's declared body length or its next chunk states; 0 when any
+  // further byte may complete it. The daemon makes no further call on the
+  // connection until that many are buffered, so a body that arrives in many
+  // reads is handed over once. A daemon that does not read it calls on every
+  // read, as before.
+  uint64 need_bytes = 8;
 }
 
 // NAME-PENDING: `JobRequest`, `JobCreate`, `JobRecord`, `JobStatus`, `JobFailure`, `JobMedia`,

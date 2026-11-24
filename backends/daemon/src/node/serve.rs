@@ -1440,8 +1440,12 @@ impl Node {
                         match reply {
                             Ok(crate::engine::client::EngineReply::HandledBytes {
                                 need_more: true,
+                                need_bytes,
                                 ..
-                            }) => crate::connections::ByteDecision::NeedMore,
+                            }) => match need_bytes {
+                                0 => crate::connections::ByteDecision::NeedMore,
+                                total => crate::connections::ByteDecision::NeedBytes { total },
+                            },
                             Ok(crate::engine::client::EngineReply::HandledBytes {
                                 need_more: false,
                                 consumed,
@@ -1533,6 +1537,7 @@ impl Node {
                                 compute: None,
                                 subscription: None,
                                 job: None,
+                                ..
                             }) => {
                                 crate::observation::record::REQUESTS.record_http_reply(&response);
                                 crate::connections::ByteDecision::Close { response }
@@ -1545,6 +1550,7 @@ impl Node {
                                 compute: None,
                                 subscription: None,
                                 job: None,
+                                ..
                             }) => {
                                 crate::observation::record::REQUESTS.record_http_reply(&response);
                                 crate::connections::ByteDecision::Commit {
