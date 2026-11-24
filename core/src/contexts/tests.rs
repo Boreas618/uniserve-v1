@@ -929,3 +929,142 @@ fn footprint_grows_linearly_with_committed_tokens() {
         END - MIDPOINT
     );
 }
+
+/// Names the shared block of group `group` under `digest` as the pool's block `block`.
+fn name_block(m: &mut Contexts, group: usize, block: usize, key: BlockKey) {
+    let digest = key.digest;
+    let out = take(m, Input::Learned { group, block, key });
+    assert_eq!(
+        out,
+        vec![Output::Learned {
+            group,
+            block,
+            digest
+        }]
+    );
+}
+
+#[test]
+fn a_demoted_block_counts_for_a_request_only_once_the_pool_loaded_it() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    admit_request(&mut m, a);
+    let key = step(&mut m, a, 2, Vec::new()).published[0].2.clone();
+    let digest = key.digest;
+    name_block(&mut m, 0, 10, key);
+
+    // A block a running request holds is not evicted; once it ended, the block leaves the
+    // group and the tier keeps it.
+    assert!(refused(&take(&mut m, Input::Demote { block: 10 })));
+    take(&mut m, Input::Discard { request: a });
+    let out = take(&mut m, Input::Demote { block: 10 });
+    assert_eq!(
+        out,
+        vec![Output::Demoted {
+            group: 0,
+            block: 10,
+            digest
+        }]
+    );
+    assert!(catalogue(&m, 0).is_empty());
+    assert_eq!(m.tier_blocks().len(), 1);
+
+    // A request of the same prefix would map it once loaded; admitted before, it maps nothing.
+    let b = add(&mut m, 0, vec![1, 2, 4]);
+    assert_eq!(m.tier_hits(b), vec![digest]);
+    assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
+
+    // Loaded into the group, the block maps for the next request.
+    let c = add(&mut m, 0, vec![1, 2, 5]);
+    let out = take(
+        &mut m,
+        Input::Load {
+            group: 0,
+            block: 11,
+            digest,
+        },
+    );
+    assert_eq!(
+        out,
+        vec![Output::Loaded {
+            group: 0,
+            block: 11,
+            digest
+        }]
+    );
+    assert!(m.tier_hits(c).is_empty());
+    assert_eq!(admit_request(&mut m, c), (2, vec![(0, 0, digest)]));
+
+    // A load of a digest the group knows, or under an identity the pool named already, is
+    // refused; so is a store of a digest the tier holds.
+    assert!(refused(&take(
+        &mut m,
+        Input::Load {
+            group: 0,
+            block: 12,
+            digest
+        }
+    )));
+    assert!(refused(&take(
+        &mut m,
+        Input::Store {
+            group: 0,
+            block: 11
+        }
+    )));
+}
+
+#[test]
+fn a_tier_hit_counts_only_through_the_depth_every_context_reaches() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    admit_request(&mut m, a);
+
+    // The commit publishes the first block of the appended context but takes no snapshot of
+    // the overwritten one; the pool stores the block in the tier and evicts it.
+    let key = step(&mut m, a, 2, Vec::new()).published[0].2.clone();
+    let digest = key.digest;
+    name_block(&mut m, 0, 10, key);
+    let out = take(
+        &mut m,
+        Input::Store {
+            group: 0,
+            block: 10,
+        },
+    );
+    assert_eq!(
+        out,
+        vec![Output::Stored {
+            group: 0,
+            block: 10,
+            digest
+        }]
+    );
+    take(&mut m, Input::Discard { request: a });
+    assert!(refused(&take(
+        &mut m,
+        Input::Store {
+            group: 0,
+            block: 10
+        }
+    )));
+    take(&mut m, Input::Demote { block: 10 });
+
+    // The appended context reaches depth 2 through the tier, the overwritten one does not:
+    // nothing is worth loading, and admission starts at 0.
+    let b = add(&mut m, 0, vec![1, 2, 4]);
+    assert!(m.tier_hits(b).is_empty());
+    assert_eq!(admit_request(&mut m, b).0, 0);
+
+    // With the block loaded anyway, admission still starts where every context reaches.
+    take(
+        &mut m,
+        Input::Load {
+            group: 0,
+            block: 11,
+            digest,
+        },
+    );
+    let c = add(&mut m, 0, vec![1, 2, 5]);
+    assert_eq!(admit_request(&mut m, c), (0, Vec::new()));
+}

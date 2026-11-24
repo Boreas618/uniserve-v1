@@ -77,6 +77,7 @@ CONSTANTS
     MaxMoves,    \* changes of group (a bound)
     MaxPreempts, \* preemptions (a bound)
     MaxForgets,  \* slots of ended requests made reusable (a bound)
+    MaxTier,     \* blocks the host tier holds at most (a bound; 0 for no tier)
     Hazards      \* the hazards switched on
 
 \* A position cell: no position, a private one of the request, or one of the
@@ -182,10 +183,11 @@ VARIABLES
     faults, moves, preempts, forgets,
     ever,     \* every token prefix some request committed (history)
     pubs,     \* every key a request published (history: what the pool may state)
+    tier,     \* the blocks the host tier holds: <<key, content>>, one per key
     seen      \* the behaviours reached, some by request (history, for the witnesses)
 
 vars == <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
-          faults, moves, preempts, forgets, ever, pubs, seen>>
+          faults, moves, preempts, forgets, ever, pubs, tier, seen>>
 
 (***************************************************************************)
 (* Shared blocks and what a request's positions hold.                      *)
@@ -206,6 +208,10 @@ Content(r, c, i) ==
     IF x = Own THEN pval[r][c][BlockOf(i)][SlotOf(i)]
     ELSE IF IsRef(x) THEN ValOf(grp[r], KeyOf(x))[SlotOf(i)]
     ELSE Nothing
+
+\* The host tier: whether it holds a block under a key, and what it holds.
+InTier(key) == \E t \in tier : t[1] = key
+TierVal(key) == (CHOOSE t \in tier : t[1] = key)[2]
 
 Empty == [c \in Contexts |-> [k \in Indices |-> None]]
 NoLive == [c \in Contexts |-> FALSE]
@@ -306,9 +312,15 @@ Admit(r) ==
     /\ live' = [live EXCEPT ![r] = [c \in Contexts |-> c \in Overwritten]]
     /\ lval' = [lval EXCEPT ![r] = [c \in Contexts |->
                    IF c \in Overwritten THEN StateAt(ver, c, rec[r], from(c)) ELSE Nothing]]
+    \* A hit that maps a block the tier holds, once the pool loaded a block of
+    \* the tier (`tierHit`, a witness of the tier's path).
     /\ seen' = seen \cup (IF d > 0 THEN {"hit"} \cup (IF Overwritten # {} THEN {"snapshotHit"} ELSE {}) ELSE {})
                      \cup (IF ("replaced" \o r) \in seen THEN {"replacedAdmitted"} ELSE {})
-    /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+                     \cup (IF d > 0 /\ "loaded" \in seen
+                              /\ \E c \in Contexts, k \in Indices :
+                                    mapped(c, k) # None /\ InTier(KeyOf(mapped(c, k)))
+                           THEN {"tierHit"} ELSE {})
+    /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 (***************************************************************************)
 (* A step: the schedule gives a request a bound; the base reserves private *)
@@ -341,7 +353,7 @@ Pick(r) ==
                      THEN Own ELSE tab[r][c][i]]]]
         /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
     /\ seen' = seen \cup (IF steps[r] # <<>> THEN {"overlapped"} ELSE {})
-    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The pool placed the oldest reservation it was asked for: it answers in the
 \* order it was asked.
@@ -349,7 +361,7 @@ Placed(r) ==
     /\ phase[r] = "running"
     /\ Placing(r) # {}
     /\ steps' = [steps EXCEPT ![r][Least(Placing(r))].placed = TRUE]
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, seen>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier, seen>>
 
 \* How many proposals stand: a proposal stands while every one before it
 \* stood and it equals the token the model samples after its prefix.
@@ -404,7 +416,7 @@ Forward(r) ==
                        ELSE Tail(steps[r])]
         /\ seen' = seen \cup (IF base < n[r] + SumBounds(SubSeq(steps[r], 1, i - 1))
                               THEN {"behind"} ELSE {})
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The oldest step's result lands: the request commits the positions that
 \* stood and records the tokens they leave; it publishes the blocks they
@@ -511,7 +523,7 @@ Commit(r) ==
               \cup (IF \E c \in Appended, k \in Indices : dup(c, k) THEN {"deduplicated"} ELSE {})
               \cup (IF ("moved" \o r) \in seen THEN {"movedCommit"} ELSE {})
               \cup (IF ("faultKept" \o r) \in seen THEN {"faultCommit"} ELSE {})
-    /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets>>
+    /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets, tier>>
 
 \* A waiting or running request ends, whatever steps it has in flight (a stop
 \* fact met, the client cancelled, a step of it failed): no step in flight
@@ -524,7 +536,7 @@ Discard(r) ==
     /\ n' = [n EXCEPT ![r] = 0]
     /\ steps' = [steps EXCEPT ![r] = <<>>]
     /\ seen' = seen \cup {"discarded"}
-    /\ UNCHANGED <<rec, grp, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<rec, grp, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The steps `keep` stay in flight and the others are dropped: the private
 \* positions past the reservation of the steps that stay are released.
@@ -546,7 +558,7 @@ Withdraw(r) ==
     /\ ~steps[r][Len(steps[r])].fwd \/ "WithdrawRan" \in Hazards
     /\ Trim(r, SubSeq(steps[r], 1, Len(steps[r]) - 1))
     /\ seen' = seen \cup {"withdrawn"}
-    /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The pool could not place the reservations it was asked for, after
 \* migrating: every step not placed is dropped (the core asks the schedule to
@@ -556,7 +568,7 @@ Short(r) ==
     /\ Placing(r) # {}
     /\ Trim(r, IF "ShortPlaced" \in Hazards THEN <<>> ELSE SubSeq(steps[r], 1, Least(Placing(r)) - 1))
     /\ seen' = seen \cup {"short"}
-    /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 (***************************************************************************)
 (* What else happens to a request's contexts.                              *)
@@ -573,7 +585,7 @@ Preempt(r) ==
     /\ phase' = [phase EXCEPT ![r] = "waiting"]
     /\ n' = [n EXCEPT ![r] = 0]
     /\ preempts' = preempts + 1
-    /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, forgets, ever, pubs, seen>>
+    /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, forgets, ever, pubs, tier, seen>>
 
 \* The schedule names a shared block as a victim (`Victim::Block`): the base
 \* takes it only when no request of its group holds it. `ReclaimHeld` takes a
@@ -583,7 +595,7 @@ Reclaim(g, key) ==
     /\ HoldersOf(g, key) = {} \/ "ReclaimHeld" \in Hazards
     /\ shared' = shared \ Lookup(g, key)
     /\ seen' = seen \cup {"reclaimed"}
-    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The pool states a shared block it holds in a group: one a request
 \* published, copied to another group or kept in a tier.
@@ -592,7 +604,84 @@ Learned(g, key) ==
     /\ ~Found(g, key)
     /\ shared' = shared \cup {<<g, key, KeyContent(key)>>}
     /\ seen' = seen \cup {"learned"}
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+
+(***************************************************************************)
+(* The host tier. The pool copies a shared block of a group to host memory *)
+(* (`Store`), or evicts a block no request holds keeping that copy         *)
+(* (`Demote`); a block of the tier counts in a group only once the pool    *)
+(* loaded it there and states it (`Load`): admission looks prefixes up in  *)
+(* the group's shared blocks alone, so it maps a tier block only after its *)
+(* load completed, and starts from the deepest position every context      *)
+(* reaches there.                                                          *)
+(***************************************************************************)
+
+\* The pool's copy of a shared block the group knows to the tier completed.
+Store(g, key) ==
+    /\ Found(g, key)
+    /\ ~InTier(key)
+    /\ Cardinality(tier) < MaxTier
+    /\ tier' = tier \cup {<<key, ValOf(g, key)>>}
+    /\ seen' = seen \cup {"stored"}
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+
+\* The pool loaded a block of the tier into group g and states it there, with
+\* the content the tier holds.
+Load(g, key) ==
+    /\ InTier(key)
+    /\ ~Found(g, key)
+    /\ shared' = shared \cup {<<g, key, TierVal(key)>>}
+    /\ seen' = seen \cup {"loaded"}
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+
+\* A shared block no request of its group holds is evicted to the tier: it
+\* leaves the group, and the tier keeps (or already holds) its copy.
+Demote(g, key) ==
+    /\ Found(g, key)
+    /\ HoldersOf(g, key) = {}
+    /\ InTier(key) \/ Cardinality(tier) < MaxTier
+    /\ shared' = shared \ Lookup(g, key)
+    /\ tier' = IF InTier(key) THEN tier ELSE tier \cup {<<key, ValOf(g, key)>>}
+    /\ seen' = seen \cup {"demoted"}
     /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs>>
+
+\* Admission that takes a host hit wrongly. `LoadUncompleted` counts a block
+\* the tier holds as found in the group though its load never completed;
+\* `TierPartial` starts from the deepest position the appended contexts
+\* reach, the hit taken for every context although the others' state (an
+\* overwritten context's snapshot) is not there. Neither is an action of the
+\* design.
+AdmitHit(r) ==
+    LET g == grp[r]
+        has(key) == Found(g, key) \/ ("LoadUncompleted" \in Hazards /\ InTier(key))
+        reaches(c, dd) ==
+            IF Kind[c] = "append"
+            THEN \A k \in 1 .. (dd \div B) :
+                    (Window[c] = 0 \/ k * B > dd - Window[c])
+                        => has(BlockKey(ver, c, Salt[r], rec[r], k))
+            ELSE dd = 0 \/ has(SnapKey(ver, c, Salt[r], rec[r], dd))
+        counted == IF "TierPartial" \in Hazards THEN Appended ELSE Contexts
+        d == Max({dd \in Depths(r) : \A c \in counted : reaches(c, dd)})
+        mapped(c, k) ==
+            IF Kind[c] = "append"
+            THEN IF k * B <= d
+                    /\ (Window[c] = 0 \/ k * B > d - Window[c])
+                    /\ has(BlockKey(ver, c, Salt[r], rec[r], k))
+                 THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k)) ELSE None
+            ELSE IF d > 0 /\ k * B = d
+                 THEN Ref(SnapKey(ver, c, Salt[r], rec[r], d)) ELSE None
+    IN
+    /\ {"LoadUncompleted", "TierPartial"} \cap Hazards # {}
+    /\ phase[r] = "waiting"
+    /\ steps[r] = <<>>
+    /\ phase' = [phase EXCEPT ![r] = "running"]
+    /\ n' = [n EXCEPT ![r] = d]
+    /\ tab' = [tab EXCEPT ![r] = [c \in Contexts |-> [k \in Indices |-> mapped(c, k)]]]
+    /\ live' = [live EXCEPT ![r] = [c \in Contexts |-> c \in Overwritten]]
+    /\ lval' = [lval EXCEPT ![r] = [c \in Contexts |->
+                   IF c \in Overwritten THEN StateAt(ver, c, rec[r], d) ELSE Nothing]]
+    /\ seen' = seen \cup (IF d > 0 THEN {"hit"} ELSE {})
+    /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The steps in flight on group g are lost: a function trapped in them, or a
 \* rank of the group computing them was lost. The positions they were given
@@ -629,7 +718,7 @@ Fault(g) ==
     /\ seen' = seen \cup {("faultKept" \o r) : r \in {r \in kept : n[r] > 0}}
                      \cup (IF \E r \in Requests : grp[r] # g /\ phase[r] = "running" /\ steps[r] # <<>>
                            THEN {"faultSpared"} ELSE {})
-    /\ UNCHANGED <<rec, grp, shared, ver, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<rec, grp, shared, ver, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The deployment's packages are replaced at a step boundary by ones whose
 \* declaration changed: every context is dropped, and each running request
@@ -648,7 +737,7 @@ Replace ==
     /\ phase' = [r \in Requests |-> IF r \in running THEN "waiting" ELSE phase[r]]
     /\ n' = [r \in Requests |-> IF r \in running THEN 0 ELSE n[r]]
     /\ seen' = seen \cup {"replaced"} \cup {("replaced" \o r) : r \in held}
-    /\ UNCHANGED <<rec, grp, steps, shared, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<rec, grp, steps, shared, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 \* A request changes groups at a step boundary (the schedule returned it in
 \* another group's batch). The pool copies its private positions to the other
@@ -677,7 +766,7 @@ Move(r, g2) ==
        ELSE /\ shared' = shared \cup {<<g2, key, ValOf(grp[r], key)>> : key \in missing}
             /\ UNCHANGED <<phase, n, tab, live, pval, lval>>
             /\ seen' = seen \cup (IF n[r] > 0 THEN {("moved" \o r)} ELSE {})
-    /\ UNCHANGED <<rec, steps, ver, faults, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<rec, steps, ver, faults, preempts, forgets, ever, pubs, tier>>
 
 \* An ended request's slot becomes reusable. `ForgetRunning` forgets a
 \* request that still runs.
@@ -686,7 +775,7 @@ Forget(r) ==
     /\ forgets < MaxForgets
     /\ phase' = [phase EXCEPT ![r] = "free"]
     /\ forgets' = forgets + 1
-    /\ UNCHANGED <<rec, n, grp, tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, ever, pubs, seen>>
+    /\ UNCHANGED <<rec, n, grp, tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, ever, pubs, tier, seen>>
 
 \* A request arrives in a reusable slot.
 AddRequest(r) ==
@@ -696,7 +785,7 @@ AddRequest(r) ==
     /\ grp' = [grp EXCEPT ![r] = Home[r]]
     /\ n' = [n EXCEPT ![r] = 0]
     /\ seen' = seen \cup {"reused"}
-    /\ UNCHANGED <<tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
+    /\ UNCHANGED <<tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 (***************************************************************************)
 (* The specification.                                                      *)
@@ -720,6 +809,7 @@ Init ==
     /\ forgets = 0
     /\ ever = {}
     /\ pubs = {}
+    /\ tier = {}
     /\ seen = {}
 
 Next ==
@@ -731,6 +821,9 @@ Next ==
     \/ \E g \in Groups, key \in pubs : Learned(g, key)
     \/ \E g \in Groups : Fault(g)
     \/ Replace
+    \/ \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
+    \/ \E g \in Groups, t \in tier : Load(g, t[1])
+    \/ \E r \in Requests : AdmitHit(r)
 
 Spec == Init /\ [][Next]_vars
 

@@ -298,6 +298,23 @@ pub struct Migrated {
     blocks: Vec<(usize, Key)>,
 }
 
+/// The pool's identities of the tier blocks a [`Load`] or a [`Prefetch`] loaded into a group.
+/// Only [`Load::loaded`] and [`Prefetch::loaded`] construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Loaded {
+    request: Option<RequestId>,
+    group: GroupId,
+    blocks: Vec<(usize, Key)>,
+}
+
+/// The end of a [`Store`]: the tier holds the block's copy. Only [`Store::stored`] constructs
+/// one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stored {
+    block: usize,
+    demote: bool,
+}
+
 /// Everything that reaches [`Serving`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
@@ -338,6 +355,18 @@ pub enum Input {
     Finished(Finished),
     Lost(Lost),
     Learned(Learned),
+    /// The pool's policy keeps a copy of shared block `block` in the host tier ([`Store`]); the
+    /// block stays in its group.
+    Store { block: usize },
+    /// The pool would evict unheld shared block `block` to the host tier: once its copy is
+    /// stored ([`Store`] with [`Store::demotes`]), it leaves its group when no request of the
+    /// group holds it then ([`Reclaim`]).
+    Demote { block: usize },
+    Stored(Stored),
+    /// Load the blocks of the host tier under `digests` into `group` ahead of the requests that
+    /// will map them ([`Prefetch`]): only digests the tier holds and the group lacks are asked.
+    Prefetch { group: GroupId, digests: Vec<Key> },
+    Loaded(Loaded),
 }
 
 /// The execution-cache entry of a request: inserted by consuming it.
@@ -418,6 +447,36 @@ pub struct Release {
     cells: Vec<(usize, usize)>,
 }
 
+/// A request waits for blocks of the host tier: the pool loads each block under `digests` into
+/// `group` (blocks the request's own keys name, through the deepest position every context
+/// reaches with them), then answers [`Load::loaded`]; the request is admitted then, mapping the
+/// blocks loaded. Until then it holds no position and its client is told nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Load {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+    digests: Vec<Key>,
+}
+
+/// Load the host tier's blocks under `digests` into `group`, with no request waiting for them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Prefetch {
+    group: GroupId,
+    digests: Vec<Key>,
+}
+
+/// Copy shared block `block` of `group`, under `digest`, to the host tier; the tier counts it
+/// once [`Store::stored`] arrives. A demotion ([`Store::demotes`]) then frees the block's pages
+/// if [`Reclaim`] grants it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Store {
+    group: GroupId,
+    block: usize,
+    digest: Key,
+    demote: bool,
+}
+
 /// The answer to [`Input::Reclaim`]: whether the pool may free the shared block.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reclaim {
@@ -452,6 +511,9 @@ pub enum Output {
     Reclaim(Reclaim),
     Emit(Emit),
     Forget(Forget),
+    Load(Load),
+    Prefetch(Prefetch),
+    Store(Store),
     /// The schedule in effect is at fault; the registry unregisters it.
     Fault(Fault),
 }
@@ -671,6 +733,104 @@ impl Migrate {
             }
         }
         Input::Migrated(Migrated { group: self.to, blocks })
+    }
+}
+
+/// One pool identity per digest, in order (fewer identities: the rest were not loaded).
+fn bind_ids(digests: Vec<Key>, ids: Vec<usize>) -> Vec<(usize, Key)> {
+    let mut blocks: Vec<(usize, Key)> = Vec::new();
+    let mut keys = digests;
+    while keys.len() > ids.len()
+        decreases keys@.len(),
+    {
+        let _ = keys.pop();
+    }
+    let n = keys.len();
+    let mut i: usize = n;
+    while i > 0
+        invariant
+            i <= n,
+            n <= ids@.len(),
+            keys@.len() == i,
+        decreases i,
+    {
+        i -= 1;
+        match keys.pop() {
+            Some(key) => blocks.push((ids[i], key)),
+            None => {},
+        }
+    }
+    blocks
+}
+
+impl Load {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// The group the blocks are loaded into.
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The digests of the tier's blocks to load.
+    pub fn digests(&self) -> &Vec<Key> {
+        &self.digests
+    }
+
+    /// The pool loaded the blocks into the group under the identities `ids`, one per digest in
+    /// order; a digest with no identity was not loaded.
+    pub fn loaded(self, ids: Vec<usize>) -> Input {
+        Input::Loaded(Loaded { request: Some(self.request), group: self.group, blocks: bind_ids(self.digests, ids) })
+    }
+}
+
+impl Prefetch {
+    /// The group the blocks are loaded into.
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The digests of the tier's blocks to load.
+    pub fn digests(&self) -> &Vec<Key> {
+        &self.digests
+    }
+
+    /// The pool loaded the blocks into the group under the identities `ids`, one per digest in
+    /// order; a digest with no identity was not loaded.
+    pub fn loaded(self, ids: Vec<usize>) -> Input {
+        Input::Loaded(Loaded { request: None, group: self.group, blocks: bind_ids(self.digests, ids) })
+    }
+}
+
+impl Store {
+    /// The group whose block is copied.
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The pool's identity of the block.
+    pub fn block(&self) -> usize {
+        self.block
+    }
+
+    /// The digest the tier keeps the copy under.
+    pub fn digest(&self) -> Key {
+        self.digest
+    }
+
+    /// Whether the block leaves its group once stored (a demotion).
+    pub fn demotes(&self) -> bool {
+        self.demote
+    }
+
+    /// The tier holds the block's copy.
+    pub fn stored(self) -> Input {
+        Input::Stored(Stored { block: self.block, demote: self.demote })
     }
 }
 

@@ -408,6 +408,7 @@ spec fn fault_frame(pre: Contexts, cur: Contexts) -> bool {
     &&& cur.num_indices == pre.num_indices
     &&& cur.decls@ == pre.decls@
     &&& cur.shared@ == pre.shared@
+    &&& cur.tier == pre.tier
     &&& cur.ver == pre.ver
     &&& cur.ever@ == pre.ever@
     &&& cur.outputs == pre.outputs
@@ -878,6 +879,7 @@ spec fn move_copied(pre: Contexts, cur: Contexts, r: int, g2: int, c: int, k: in
     &&& cur.max_ahead == pre.max_ahead
     &&& cur.num_indices == pre.num_indices
     &&& cur.decls@ == pre.decls@
+    &&& cur.tier == pre.tier
     &&& cur.ver == pre.ver
     &&& cur.ever@ == pre.ever@
     &&& cur.outputs == pre.outputs
@@ -982,6 +984,7 @@ proof fn lemma_move_spec(pre: Contexts, cur: Contexts, post: Contexts, request: 
         post.max_ahead == cur.max_ahead,
         post.num_indices == cur.num_indices,
         post.decls@ == cur.decls@,
+        post.tier == cur.tier,
         post.ver == cur.ver,
         post.ever@ == cur.ever@,
         post.shared@ == cur.shared@,

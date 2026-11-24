@@ -91,6 +91,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Groups",
     "MC_Mtp",
     "MC_Tenants",
+    "MC_Tier",
 )
 
 # The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
@@ -148,6 +149,11 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "prompts": {"r1": "aba", "r2": "aba"},
         "homes": {"r1": "g1", "r2": "g1"},
         "salts": {"r1": "s1", "r2": "s2"},
+    },
+    "MC_Tier": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "abb"},
+        "homes": {"r1": "g1", "r2": "g1"},
     },
 }
 
@@ -290,6 +296,9 @@ class Normalizer:
                 [groups.index(s[0]), self.key(s[1])]
                 for s in st["shared"]["$set"]
             ],
+            "tier": sorted(
+                (self.key(t[0]) for t in st["tier"]["$set"]), key=json.dumps
+            ),
             "ver": st["ver"],
         }
 
@@ -297,9 +306,12 @@ class Normalizer:
         """Each step of a TLA behaviour: its action, names and state.
 
         A step names the request, group and key its action takes. TLC names the disjuncts of `Next` that quantify over the shared blocks
-        (`Reclaim(s[1], s[2])`) and over the published keys (`Learned(g,
-        key)`) by `Next` alone: the step that drops one shared block is
-        `Reclaim` of it, the one that adds one is `Learned` of it.
+        (`Reclaim(s[1], s[2])`, `Store(s[1], s[2])`, `Demote(s[1], s[2])`),
+        over the published keys (`Learned(g, key)`) and over the tier
+        (`Load(g, t[1])`) by `Next` alone: the step that drops one shared
+        block is `Demote` of it when the tier gains its key, else `Reclaim`;
+        the one that adds one is `Load` of it when the tier holds its key,
+        else `Learned`; the one that only adds a key to the tier is `Store`.
         """
         out: list[dict[str, Any]] = []
         prev: dict[str, Any] | None = None
@@ -312,12 +324,25 @@ class Normalizer:
                 assert prev is not None
                 before = {json.dumps(e) for e in prev["shared"]}
                 after = {json.dumps(e) for e in st["shared"]}
+                tier_before = {json.dumps(k) for k in prev["tier"]}
+                tier_after = {json.dumps(k) for k in st["tier"]}
                 if len(after) == len(before) - 1 and after < before:
-                    norm["act"] = "Reclaim"
                     (entry,) = before - after
+                    key = json.dumps(json.loads(entry)[1])
+                    gained = key in tier_after and key not in tier_before
+                    norm["act"] = "Demote" if gained else "Reclaim"
                 elif len(after) == len(before) + 1 and before < after:
-                    norm["act"] = "Learned"
                     (entry,) = after - before
+                    key = json.dumps(json.loads(entry)[1])
+                    norm["act"] = "Load" if key in tier_before else "Learned"
+                elif (
+                    after == before and len(tier_after) == len(tier_before) + 1
+                ):
+                    (key,) = tier_after - tier_before
+                    norm["act"] = "Store"
+                    entry = min(
+                        e for e in before if json.dumps(json.loads(e)[1]) == key
+                    )
                 else:
                     raise ValueError(f"unidentified Next step: {step}")
                 norm["g"], norm["key"] = json.loads(entry)
@@ -501,6 +526,7 @@ struct TState {
     live: Vec<Vec<bool>>,
     steps: Vec<Vec<TStep>>,
     shared: BTreeSet<(usize, TKey)>,
+    tier: BTreeSet<TKey>,
     ver: usize,
 }
 
@@ -608,6 +634,7 @@ fn parse_state(v: &JVal) -> TState {
                 (a[0].as_usize(), parse_key(&a[1]))
             })
             .collect(),
+        tier: v.get("tier").as_arr().iter().map(parse_key).collect(),
         ver: v.get("ver").as_usize(),
     }
 }
@@ -895,6 +922,11 @@ impl Driver {
         }
         let want_set: BTreeSet<(usize, Key)> = want.keys().copied().collect();
         assert_eq!(got, want_set, "{ctx}: catalogue");
+
+        // The host tier: the digests of the TLA tier's keys.
+        let want_tier: BTreeSet<Key> = st.tier.iter().map(|key| self.digest(key)).collect();
+        let got_tier: BTreeSet<Key> = m.tier_blocks().into_iter().map(|(d, _)| d).collect();
+        assert_eq!(got_tier, want_tier, "{ctx}: tier");
 
         if let Err(e) = m.check() {
             panic!("{ctx}: Contexts::check failed: {e}");
@@ -1187,7 +1219,16 @@ impl Driver {
                 self.expect(Input::Learned { group: g, block, key: bk }, vec![Output::Learned { group: g, block, digest: d }], ctx);
                 self.ids.insert((g, d), block);
             }
-            "Reclaim" => {
+            "Load" => {
+                let g = v.get("g").as_usize();
+                let key = parse_key(v.get("key"));
+                let d = self.digest(&key);
+                let block = self.next_id;
+                self.next_id += 1;
+                self.expect(Input::Load { group: g, block, digest: d }, vec![Output::Loaded { group: g, block, digest: d }], ctx);
+                self.ids.insert((g, d), block);
+            }
+            "Reclaim" | "Store" | "Demote" => {
                 let g = v.get("g").as_usize();
                 let key = parse_key(v.get("key"));
                 let d = self.digest(&key);
@@ -1205,8 +1246,19 @@ impl Driver {
                         id
                     }
                 };
-                self.expect(Input::Reclaim { block }, vec![Output::Reclaimed { group: g, block, digest: d }], ctx);
-                self.ids.remove(&(g, d));
+                match act {
+                    "Store" => {
+                        self.expect(Input::Store { group: g, block }, vec![Output::Stored { group: g, block, digest: d }], ctx);
+                    }
+                    "Demote" => {
+                        self.expect(Input::Demote { block }, vec![Output::Demoted { group: g, block, digest: d }], ctx);
+                        self.ids.remove(&(g, d));
+                    }
+                    _ => {
+                        self.expect(Input::Reclaim { block }, vec![Output::Reclaimed { group: g, block, digest: d }], ctx);
+                        self.ids.remove(&(g, d));
+                    }
+                }
             }
             "Fault" => {
                 let g = v.get("g").as_usize();

@@ -28,7 +28,7 @@ use crate::contexts::{
     spec_forget_enabled, spec_forward, spec_learned, spec_pick, spec_pick_enabled, spec_placed,
     spec_reclaim, spec_short, spec_stutter, spec_upper, spec_withdraw, spec_withdraw_enabled,
     spec_preempt, spec_move, spec_replace, spec_replace_enabled, decls_view, spec_fault,
-    spec_fault_enabled, spec_same_record,
+    spec_fault_enabled, spec_same_record, spec_store, spec_load, spec_demote,
     spec_dev_n, spec_dev_rec, spec_ran_count, spec_placed_count, spec_trim, commit_rest,
 };
 #[cfg(verus_keep_ghost)]
@@ -44,7 +44,7 @@ verus! {
 pub(crate) struct Drained {
     /// The reservations picked: `(base, top, reserve)`.
     pub(crate) picked: Vec<(usize, usize, Vec<(usize, usize)>)>,
-    /// Whether a shared block was reclaimed.
+    /// Whether a shared block was reclaimed or demoted.
     pub(crate) reclaimed: bool,
 }
 
@@ -339,6 +339,11 @@ impl Serving {
                     self.emit(Output::Migrate(Migrate { request: id, slot, from: from as u32, to: to as u32, copied }));
                 },
                 Some(CtxOutput::Reclaimed { block, .. }) => {
+                    drained.reclaimed = true;
+                    self.emit(Output::Reclaim(Reclaim { block, granted: true }));
+                },
+                Some(CtxOutput::Demoted { block, .. }) => {
+                    // The block's copy is in the tier: its pages in the group may go.
                     drained.reclaimed = true;
                     self.emit(Output::Reclaim(Reclaim { block, granted: true }));
                 },
@@ -637,6 +642,164 @@ impl Serving {
                 reveal(spec_learned);
                 lemma_same_links(before, *self, Set::empty());
             }
+        }
+    }
+
+    /// The pool keeps a copy of shared block `block` in the host tier, or (`demote`) evicts it
+    /// there: [`Store`] asks for the copy when the layer knows the block and the tier does not
+    /// hold its digest. A demotion of a block whose digest the tier holds needs no copy and is
+    /// decided at once, as [`Input::Reclaim`] is. Anything else is refused.
+    fn store(&mut self, block: usize, demote: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let (g, idx) = match self.contexts.find_block(block) {
+            Some(found) => found,
+            None => {
+                if demote {
+                    self.emit(Output::Reclaim(Reclaim { block, granted: false }));
+                } else {
+                    self.refuse();
+                }
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            },
+        };
+        let digest = *self.contexts.shared[g].key_at(idx);
+        if self.contexts.tier_holds(&digest) {
+            if demote {
+                self.stored(Stored { block, demote: true });
+            } else {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+            }
+            return;
+        }
+        self.emit(Output::Store(Store { group: g as GroupId, block, digest, demote }));
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
+    }
+
+    /// The pool stored block `block`'s copy in the host tier: the tier counts it from now on
+    /// (`Contexts` `Store`), and a demotion evicts the block from its group when no request of
+    /// the group holds it ([`Reclaim`], granted or not; `Contexts` `Demote`).
+    fn stored(&mut self, stored: Stored)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let Stored { block, demote } = stored;
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        if demote {
+            self.contexts.take(CtxInput::Demote { block });
+            let drained = self.drain_contexts(0, 0, 0, 0, &mut none);
+            if !drained.reclaimed {
+                self.emit(Output::Reclaim(Reclaim { block, granted: false }));
+            }
+            proof {
+                reveal(spec_demote);
+                lemma_same_links(pre, *self, Set::empty());
+            }
+        } else {
+            let group = match self.contexts.find_block(block) {
+                Some((g, _)) => g,
+                None => {
+                    self.refuse();
+                    proof {
+                        lemma_same_links(pre, *self, Set::empty());
+                    }
+                    return;
+                },
+            };
+            self.contexts.take(CtxInput::Store { group, block });
+            let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
+            proof {
+                reveal(spec_store);
+                lemma_same_links(pre, *self, Set::empty());
+            }
+        }
+    }
+
+    /// Asks the pool to load the tier's blocks under `digests` that `group` lacks into it
+    /// ([`Prefetch`]); none asked when every one is in the group or not in the tier.
+    fn prefetch(&mut self, group: GroupId, digests: Vec<Key>)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if group as usize >= self.contexts.shared.len() {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let mut wanted: Vec<Key> = Vec::new();
+        let mut i: usize = 0;
+        while i < digests.len()
+            invariant
+                self.wf(),
+                *self == pre,
+                (group as usize) < self.contexts.shared@.len(),
+            decreases digests@.len() - i,
+        {
+            let x = digests[i];
+            if self.contexts.tier_holds(&x) && !self.contexts.shared[group as usize].contains_key(&x) {
+                wanted.push(x);
+            }
+            i += 1;
+        }
+        if wanted.len() > 0 {
+            self.emit(Output::Prefetch(Prefetch { group, digests: wanted }));
+        }
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
+    }
+
+    /// The pool loaded tier blocks into a group: `Contexts` takes each (`Load`), which the group
+    /// knows from now on; a request waiting for them is admitted then.
+    fn loaded(&mut self, loaded: Loaded)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let Loaded { request, group, blocks } = loaded;
+        let mut blocks = blocks;
+        while blocks.len() > 0
+            invariant
+                self.spec_inv(),
+            decreases blocks@.len(),
+        {
+            let (block, digest) = match blocks.pop() {
+                Some(b) => b,
+                None => break,
+            };
+            let ghost before = *self;
+            self.contexts.take(CtxInput::Load { group: group as usize, block, digest });
+            let mut none: Vec<(usize, usize)> = Vec::new();
+            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+            proof {
+                reveal(spec_load);
+                lemma_same_links(before, *self, Set::empty());
+            }
+        }
+        match request {
+            Some(request) => self.admit_waiting(request),
+            None => {},
         }
     }
 
@@ -1109,12 +1272,53 @@ impl Serving {
         }
     }
 
-    /// The preempted request `request` is admitted again: `Contexts` maps the deepest cached
-    /// prefix of its record ([`Map`]), `Requests` mounts its record, which reaches that prefix,
-    /// and the model is asked for its next step. Its steps stage its record from the host through
-    /// its last token (the record's length is its [`RequestView::prompt`] from now on). Any other
-    /// request is refused.
+    /// The preempted request `request` resumes: when blocks of the host tier would let it start
+    /// deeper than its group's alone, the pool is asked to load them ([`Load`]) and it is
+    /// admitted once they are loaded; otherwise it is admitted now. Any other request is refused.
     fn resume(&mut self, request: RequestId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let slot = match self.slot_of(request) {
+            Some(slot) => slot,
+            None => {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            },
+        };
+        let (live, group) = match &self.entries[slot] {
+            Some(e) => (e.id == request && e.ended.is_none(), e.group),
+            None => (false, 0),
+        };
+        let waits = match self.contexts.reqs[slot].state {
+            RequestState::Waiting => true,
+            _ => false,
+        };
+        if live && waits {
+            let digests = self.contexts.tier_hits(slot);
+            if digests.len() > 0 {
+                self.emit(Output::Load(Load { request, slot, group, digests }));
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                return;
+            }
+        }
+        self.admit_waiting(request);
+    }
+
+    /// The waiting request `request` (preempted, or waiting for tier blocks) is admitted:
+    /// `Contexts` maps the deepest cached prefix of its record ([`Map`]), `Requests` mounts its
+    /// record, which reaches that prefix, and the model is asked for its next step. Its steps
+    /// stage its record from the host through its last token (the record's length is its
+    /// [`RequestView::prompt`] from now on). Any other request is refused.
+    fn admit_waiting(&mut self, request: RequestId)
         requires
             old(self).spec_inv(),
         ensures
@@ -4893,6 +5097,14 @@ impl Serving {
         }
         let ghost waiting = self.contexts;
 
+        // Blocks of the host tier would let it start deeper: it waits, holding no position,
+        // until the pool loaded them ([`Load`]).
+        let digests = self.contexts.tier_hits(slot);
+        if digests.len() > 0 {
+            self.arrive_loading(request, slot, home, prompt, seed, stop, params, digests, Ghost(pre));
+            return;
+        }
+
         // `Contexts` admits it, mapping the deepest cached prefix every context reaches.
         self.contexts.take(CtxInput::Admit { request: slot });
         let ghost admitted = self.contexts;
@@ -5019,6 +5231,100 @@ impl Serving {
     }
 }
 
+impl Serving {
+    /// The arrival of `request`, registered waiting in `Contexts` slot `slot` (free before the
+    /// arrival `pre`), whose start the host tier's blocks `digests` would deepen: `Requests`
+    /// admits its record, which is not mounted and reaches no position, the backend's execution
+    /// cache takes its parameters ([`Admit`]), and the pool is asked to load the blocks
+    /// ([`Load`]). It is admitted in `Contexts` once they are loaded ([`Load::loaded`]).
+    fn arrive_loading(
+        &mut self,
+        request: RequestId,
+        slot: usize,
+        home: GroupId,
+        prompt: Vec<Token>,
+        seed: u64,
+        stop: Stop,
+        params: Vec<u8>,
+        digests: Vec<Key>,
+        Ghost(pre): Ghost<Serving>,
+    )
+        requires
+            old(self).wf(),
+            pre.spec_inv(),
+            !pre.ids.map_view().dom().contains(request),
+            !pre.requests.records_spec().dom().contains(request),
+            old(self).requests == pre.requests,
+            old(self).scheduler == pre.scheduler,
+            old(self).entries@ == pre.entries@,
+            old(self).ids == pre.ids,
+            0 <= slot <= pre.contexts.reqs@.len(),
+            old(self).contexts.reqs@.len() == if slot < pre.contexts.reqs@.len() { pre.contexts.reqs@.len() } else { pre.contexts.reqs@.len() + 1 },
+            forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != slot ==> #[trigger] old(self).contexts.reqs@[s] == pre.contexts.reqs@[s],
+            slot < pre.contexts.reqs@.len() ==> pre.contexts.reqs@[slot as int].state == RequestState::Free,
+            old(self).contexts.reqs@[slot as int].state == RequestState::Waiting,
+            old(self).contexts.reqs@[slot as int].rec@ == prompt@,
+            prompt@.len() > 0,
+        ensures
+            final(self).spec_inv(),
+    {
+        let prompt_len = prompt.len();
+        let ghost before = *self;
+        self.requests.take(ReqInput::Admit { request, prompt, seed, stop });
+        self.drain_requests(End::Refused);
+        proof {
+            let r = self.requests.records_spec()[request];
+            assert(r.state == RecordState::Running);
+            assert(!r.mounted);
+            assert(r.rec_pos == 0);
+            assert(r.steps@.len() == 0);
+            assert(r.generated@.len() == 0);
+            assert(crate::requests::other_records_unchanged(before.requests, self.requests, request));
+        }
+
+        // The slot's entry, and the request's number.
+        let ghost unextended = *self;
+        while self.entries.len() <= slot
+            invariant
+                self.wf(),
+                Serving::spec_same_machines(unextended, *self),
+                self.entries@.len() >= unextended.entries@.len(),
+                forall|s: int| 0 <= s < unextended.entries@.len() ==> #[trigger] self.entries@[s] == unextended.entries@[s],
+                forall|s: int| unextended.entries@.len() <= s < self.entries@.len() ==> (#[trigger] self.entries@[s]) is None,
+                self.entries@.len() <= if (slot as int) < unextended.entries@.len() { unextended.entries@.len() as int } else { slot as int + 1 },
+            decreases slot + 1 - self.entries@.len(),
+        {
+            self.entries.push(None);
+        }
+        self.put_entry(slot, Some(Entry {
+            id: request,
+            group: home,
+            prompt: prompt_len,
+            ended: None,
+            reserved: false,
+            rows: 0,
+            question: None,
+            asked_at: (usize::MAX, usize::MAX),
+            function: 0,
+            deferred: Vec::new(),
+        }));
+        let _ = self.ids.insert(request, slot);
+        self.emit(Output::Admit(Admit { request, params }));
+        self.emit(Output::Load(Load { request, slot, group: home, digests }));
+        proof {
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(c.n == 0);
+            assert(c.steps@.len() == 0);
+            assert(c.rec@ =~= r.prompt@ + r.generated@);
+            assert(self.spec_scheduled(request) is None);
+            assert(spec_waits(r, c, self.entries@[slot as int].unwrap(), self.spec_scheduled(request)));
+            assert(self.spec_link(slot as int, 0));
+            lemma_arrived(pre, *self, slot as int, request);
+        }
+    }
+}
+
 impl Machine for Serving {
     type Input = Input;
     type Output = Output;
@@ -5052,6 +5358,11 @@ impl Machine for Serving {
             Input::Finished(finished) => self.finished(finished),
             Input::Lost(lost) => self.lost(lost),
             Input::Learned(learned) => self.learned(learned),
+            Input::Store { block } => self.store(block, false),
+            Input::Demote { block } => self.store(block, true),
+            Input::Stored(stored) => self.stored(stored),
+            Input::Prefetch { group, digests } => self.prefetch(group, digests),
+            Input::Loaded(loaded) => self.loaded(loaded),
         }
     }
 

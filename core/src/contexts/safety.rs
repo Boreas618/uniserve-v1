@@ -567,6 +567,29 @@ pub(crate) proof fn lemma_snap_frame(pre: Contexts, post: Contexts)
     };
 }
 
+/// A tier whose blocks are keyed and of committed prefixes under `e1` is so under every larger
+/// set of committed prefixes `e2`.
+pub(crate) proof fn lemma_tier_ever(tier: Map<Key, Shared>, e1: Set<Seq<Token>>, e2: Set<Seq<Token>>, b: nat)
+    requires
+        tier_inv(tier, e1, b),
+        e1.subset_of(e2),
+    ensures
+        tier_inv(tier, e2, b),
+{
+    reveal(tier_inv);
+    assert forall|d: Key| #[trigger] tier.contains_key(d) implies {
+        let e = tier[d];
+        &&& e.val@.len() == b as int
+        &&& e.val@ =~= key_content(e.spec_key(), b)
+        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> e2.contains(e.tokens@)
+    } by {
+        let e = tier[d];
+        if e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot {
+            assert(e1.contains(e.tokens@));
+        }
+    };
+}
+
 /// The invariant holds of `post` when the configuration and version are `pre`'s, `post`'s
 /// shared blocks satisfy `shared_inv` and still include every one a running request holds, and
 /// every request of `post` is either unchanged from `pre` or idle (`spec_idle`).
@@ -574,6 +597,7 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
     requires
         pre.state_wf(),
         spec_same_config(pre, post),
+        pre.ever@.subset_of(post.ever@),
         post.ver == pre.ver,
         post.shared_inv(),
         spec_holders_kept(pre, post),
@@ -588,6 +612,7 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
     reveal(Contexts::step_inv);
     reveal(Contexts::content_inv);
     reveal(Contexts::retained_inv);
+    lemma_tier_ever(pre.tier.map_view(), pre.ever@, post.ever@, pre.block_size as nat);
 
     assert forall|r: int| 0 <= r < post.reqs@.len() implies {
         let req = #[trigger] post.reqs@[r];

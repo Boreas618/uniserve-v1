@@ -27,5 +27,9 @@ NoWithdrawn == "withdrawn" \notin seen        \* the newest step is withdrawn be
 NoShort == "short" \notin seen                \* the pool cannot place a reservation
 NoLearned == "learned" \notin seen            \* the pool states a shared block the layer did not know
 NoReused == "reused" \notin seen              \* a request arrives in the slot of a forgotten one
+NoStored == "stored" \notin seen              \* the pool copies a shared block to the host tier
+NoDemoted == "demoted" \notin seen            \* a shared block nobody holds is evicted to the tier
+NoLoaded == "loaded" \notin seen              \* a block of the tier is loaded into a group
+NoTierHit == "tierHit" \notin seen            \* a request maps a block loaded from the tier
 
 =============================================================================

@@ -962,6 +962,8 @@ impl Contexts {
             final(self).wf(),
             spec_forward(*old(self), *final(self), request, tokens@) || spec_stutter(*old(self), *final(self)),
     {
+        // The step changes no shared block: the catalogue's invariant is carried, not read.
+        hide(Contexts::shared_inv);
         let ghost pre = *self;
         let ghost delta = tokens@;
 

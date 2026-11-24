@@ -3227,6 +3227,13 @@ impl ContextsDriver {
             }
         }
 
+        let tier = self
+            .machine
+            .tier_blocks()
+            .into_iter()
+            .map(|(digest, _)| self.key_of(&digest).json())
+            .collect();
+
         Json::obj(vec![
             ("phase", Json::Arr(phase)),
             (
@@ -3252,6 +3259,7 @@ impl ContextsDriver {
             ),
             ("steps", Json::Arr(steps)),
             ("shared", Json::Arr(shared)),
+            ("tier", Json::Arr(tier)),
             ("ver", Json::usize(self.machine.version())),
             ("faults", Json::usize(self.faults)),
             ("moves", Json::usize(self.moves)),
@@ -3365,6 +3373,42 @@ impl ContextsDriver {
                 Json::obj(vec![r(request), ("g", Json::usize(*group))]),
             ),
             CtxInput::Forget { request } => ("Forget", Json::obj(vec![r(request)])),
+            CtxInput::Store { group, block } => {
+                // The input's group and the key of the block the pool names there.
+                let mut args = vec![
+                    ("block", Json::usize(*block)),
+                    ("g", Json::usize(*group)),
+                    ("known", Json::Bool(self.ids.contains_key(block))),
+                ];
+                if let Some((_, digest)) = self.ids.get(block) {
+                    args.push(("key", self.key_of(digest).json()));
+                }
+                ("Store", Json::obj(args))
+            }
+            CtxInput::Demote { block } => {
+                let mut args = vec![
+                    ("block", Json::usize(*block)),
+                    ("known", Json::Bool(self.ids.contains_key(block))),
+                ];
+                if let Some((g, digest)) = self.ids.get(block) {
+                    args.push(("g", Json::usize(*g)));
+                    args.push(("key", self.key_of(digest).json()));
+                }
+                ("Demote", Json::obj(args))
+            }
+            CtxInput::Load {
+                group,
+                block,
+                digest,
+            } => (
+                "Load",
+                Json::obj(vec![
+                    ("g", Json::usize(*group)),
+                    ("block", Json::usize(*block)),
+                    ("key", self.key_of(digest).json()),
+                    ("named", Json::Bool(self.ids.contains_key(block))),
+                ]),
+            ),
         }
     }
 
@@ -3414,8 +3458,15 @@ impl ContextsDriver {
                 } => {
                     self.ids.insert(*block, (*group, *digest));
                 }
-                CtxOutput::Reclaimed { block, .. } => {
+                CtxOutput::Reclaimed { block, .. } | CtxOutput::Demoted { block, .. } => {
                     self.ids.remove(block);
+                }
+                CtxOutput::Loaded {
+                    group,
+                    block,
+                    digest,
+                } => {
+                    self.ids.insert(*block, (*group, *digest));
                 }
                 CtxOutput::FaultRecovered { .. } => self.faults += 1,
                 CtxOutput::MovedGroup { .. } => self.moves += 1,
@@ -3697,6 +3748,61 @@ fn export_contexts_traces() {
     hybrid.step(1, 1, 0, Vec::new());
     assert_eq!(hybrid.phase(1), RequestState::Done);
     write_jsonl("context-layer", "pos_hybrid_snapshots_fault", &hybrid.lines);
+
+    // Positive: the host tier. The first request publishes its first block and the snapshot
+    // after it, which the pool names; a store of a block the tier holds already is refused; once
+    // the request ends both are demoted to the tier and leave the group. The second request,
+    // whose prompt shares the block, maps both once they are loaded back; a second load of a
+    // digest the group knows is refused.
+    let mut tier = ContextsDriver::new(
+        "pos_tier_demote_load",
+        2,
+        6,
+        2,
+        2,
+        vec![kv(), recurrent()],
+        1,
+        vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
+    );
+    tier.admit(0);
+    assert_eq!(tier.step(0, 2, 0, vec![1]), 2);
+    let kv_block = tier.mapped_key(0, 0, 0);
+    let snapshot = tier.mapped_key(0, 1, 0);
+    tier.accept(CtxInput::Learned {
+        group: 0,
+        block: 0,
+        key: tier.block_key(&kv_block),
+    });
+    tier.accept(CtxInput::Learned {
+        group: 0,
+        block: 1,
+        key: tier.block_key(&snapshot),
+    });
+    tier.accept(CtxInput::Store { group: 0, block: 0 });
+    tier.refuse(CtxInput::Store { group: 0, block: 0 });
+    tier.refuse(CtxInput::Demote { block: 0 });
+    tier.accept(CtxInput::Discard { request: 0 });
+    tier.accept(CtxInput::Demote { block: 0 });
+    tier.accept(CtxInput::Demote { block: 1 });
+    assert_eq!(tier.machine.shared_blocks(0).len(), 0);
+    assert_eq!(tier.machine.tier_hits(1).len(), 2);
+    tier.accept(CtxInput::Load {
+        group: 0,
+        block: 2,
+        digest: kv_block,
+    });
+    tier.accept(CtxInput::Load {
+        group: 0,
+        block: 3,
+        digest: snapshot,
+    });
+    tier.refuse(CtxInput::Load {
+        group: 0,
+        block: 4,
+        digest: snapshot,
+    });
+    assert_eq!(tier.admit(1), 2);
+    write_jsonl("context-layer", "pos_tier_demote_load", &tier.lines);
 
     // Positive 3: a sliding window and a context keyed by content. The window drops a block,
     // which is then reclaimed; a request with another prefix maps nothing on admission but

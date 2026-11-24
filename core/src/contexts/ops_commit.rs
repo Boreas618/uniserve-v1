@@ -20,7 +20,7 @@ use super::keys;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
 #[cfg(verus_keep_ghost)]
-use super::safety::lemma_snap_digest_extend;
+use super::safety::{lemma_snap_digest_extend, lemma_tier_ever};
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;
@@ -1666,6 +1666,12 @@ pub(crate) proof fn lemma_commit_preserves(pre: Contexts, post: Contexts, r: int
     lemma_commit_snap_inv(pre, post, r, snaps);
     reveal(spec_commit);
     lemma_landing(pre, r);
+    // The tier is unchanged and the committed prefixes only grow.
+    assert(tier_inv(post.tier.map_view(), post.ever@, post.block_size as nat)) by {
+        let s = pre.reqs@[r].steps@[0];
+        lemma_add_prefixes_props(pre.ever@, s.record@, (s.committed_pos + 1) as nat);
+        lemma_tier_ever(pre.tier.map_view(), pre.ever@, post.ever@, pre.block_size as nat);
+    };
     assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
         && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
         && post.reqs@[rr].state != RequestState::Free implies {

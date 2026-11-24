@@ -9,10 +9,11 @@
 (* holds outside its proofs (request phases, records, committed positions, *)
 (* groups, cells with the keys of the shared blocks they map, private      *)
 (* overwritten values held, steps in flight with their placement, the      *)
-(* shared blocks each group knows, the declaration's version and the       *)
-(* counts of faults, moves, preemptions and forgotten slots). TLC tracks   *)
-(* the contents the implementation keeps as ghost state itself (`pval`,    *)
-(* `lval`, block contents, a step's proposals, `ever`, `pubs`) and checks  *)
+(* shared blocks each group knows, the keys the host tier holds, the       *)
+(* declaration's version and the counts of faults, moves, preemptions and  *)
+(* forgotten slots). TLC tracks the contents the implementation keeps as   *)
+(* ghost state itself (`pval`, `lval`, block and tier contents, a step's   *)
+(* proposals, `ever`, `pubs`) and checks                                   *)
 (* every invariant and action property of `ContextSafety` along the run.   *)
 (*                                                                         *)
 (* An input the implementation refused changed nothing, and the model      *)
@@ -48,6 +49,7 @@ View ==
      live |-> live,
      steps |-> [r \in Requests |-> [j \in 1 .. Len(steps[r]) |-> StepView(steps[r][j])]],
      shared |-> {<<s[1], s[2]>> : s \in shared},
+     tier |-> {t[1] : t \in tier},
      ver |-> ver,
      faults |-> faults,
      moves |-> moves,
@@ -101,6 +103,9 @@ Refused(m) ==
       [] m.input = "Replace" -> ~ENABLED Replace
       [] m.input = "Move" -> m.g \notin Groups \/ m.g = grp[m.r] \/ ~ENABLED Move(m.r, m.g)
       [] m.input = "Forget" -> ~ENABLED Forget(m.r)
+      [] m.input = "Store" -> ~m.known \/ ~ENABLED Store(m.g, m.key)
+      [] m.input = "Load" -> m.named \/ ~ENABLED Load(m.g, m.key)
+      [] m.input = "Demote" -> ~m.known \/ ~ENABLED Demote(m.g, m.key)
 
 \* The model action an accepted input takes. `Named` is the pool naming a
 \* shared block the layer already knows: the identity is the pool's, so the
@@ -123,6 +128,9 @@ Act(m) ==
       [] m.act = "Move" -> Move(m.r, m.g)
       [] m.act = "Forget" -> Forget(m.r)
       [] m.act = "AddRequest" -> AddRequest(m.r)
+      [] m.act = "Store" -> Store(m.g, m.key)
+      [] m.act = "Load" -> Load(m.g, m.key)
+      [] m.act = "Demote" -> Demote(m.g, m.key)
       [] m.act = "Refused" -> Refused(m) /\ Same
 
 TraceNext ==
