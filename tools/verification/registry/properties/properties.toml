@@ -6,13 +6,14 @@ file = "RegistrySafety.tla"
 name = "Valid handle provenance and lifetime"
 kind = "safety"
 statement = """A call reaches an object only through a handle that was lent to that instance \
-for a call not yet returned, or is owned by that instance and not yet released."""
-formulas = ["R1_LentBound", "R1_ReachValid"]
-violated_by = ["NoEndCallClean", "DeriveOwned", "SkipHandleCheck"]
+for a call not yet returned, or lent to it until it ends and not yet released, and every handle \
+names only bytes its object has (a view's within its source's)."""
+formulas = ["R1_LentBound", "R1_ExtentWithin", "R1_ReachValid"]
+violated_by = ["NoEndCallClean", "DeriveOwned", "SkipHandleCheck", "DeriveOutOfRange"]
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RegistryStep.tla"
-code_proof = "verus/handles.rs"
+code_proof = "core/src/handles.rs"
 configurations = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
 
 [[property]]
@@ -28,7 +29,7 @@ violated_by = ["SkipAccessCheck", "SkipAliasCheck", "DoubleWriteLend", "DeriveEs
 status = "proved"
 assumes = ["Design", "Sizes"]
 proof = "proof/RegistryStep.tla"
-code_proof = "verus/handles.rs"
+code_proof = "core/src/handles.rs"
 configurations = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
 
 [[property]]

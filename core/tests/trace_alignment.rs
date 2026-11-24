@@ -201,6 +201,10 @@ struct RegConfig {
     shared_objs: Vec<&'static str>,
     interfaces: Vec<&'static str>,
     obj_iface: BTreeMap<&'static str, &'static str>,
+    /// The bytes each object has (`Registry.tla` `ObjExtent`).
+    obj_extent: BTreeMap<&'static str, Extent>,
+    /// Every extent a handle of the run names or is asked for (`Registry.tla` `Extents`).
+    extents: Vec<Extent>,
     handles: Vec<Handle>,
     paths: Vec<&'static str>,
     reg_ids: Vec<&'static str>,
@@ -264,6 +268,19 @@ impl RegConfig {
             ),
             ("obj_iface", obj_iface),
             (
+                "obj_extent",
+                Json::Obj(
+                    self.obj_extent
+                        .iter()
+                        .map(|(o, e)| ((*o).to_owned(), extent_json(*e)))
+                        .collect(),
+                ),
+            ),
+            (
+                "extents",
+                Json::Arr(self.extents.iter().map(|e| extent_json(*e)).collect()),
+            ),
+            (
                 "handles",
                 Json::Arr(self.handles.iter().map(|h| Json::Uint(u64::from(*h))).collect()),
             ),
@@ -284,6 +301,27 @@ impl RegConfig {
             ),
             ("max_stack", Json::usize(self.max_stack)),
         ])
+    }
+}
+
+/// An extent as `Registry.tla` writes it: `<<offset, length>>`.
+fn extent_json(extent: Extent) -> Json {
+    Json::Arr(vec![Json::Uint(extent.offset), Json::Uint(extent.length)])
+}
+
+/// A term as `Registry.tla` writes it; the base lends a module instance no other term.
+fn term_name(term: Term) -> &'static str {
+    match term {
+        Term::Call => "Call",
+        Term::Mount => "Mount",
+        other => panic!("no module instance is lent a handle with term {other:?}"),
+    }
+}
+
+fn access_name(access: Access) -> &'static str {
+    match access {
+        Access::Read => "Read",
+        Access::Write => "Write",
     }
 }
 
@@ -469,29 +507,30 @@ impl RegistryDriver {
 .handles
 .iter()
 .map(|&h| {
-                        let entry = match tbl.interface_of(h) {
-                            Ok(iface) => {
-                                let obj = match tbl.check(h, iface, Access::Read) {
+                        // What the handle names: its entry's object (read through `check`), and the
+                        // interface, extent, access and term `info` reports.
+                        let entry = match tbl.info(h) {
+                            Ok(info) => {
+                                let obj = match tbl.check(h, info.interface, Access::Read) {
                                     Ok(o) => *o,
                                     Err(err) => panic!("live handle check failed: {err}"),
-                                };
-                                let access = if tbl.check(h, iface, Access::Write).is_ok() {
-                                    "Write"
-                                } else {
-                                    "Read"
                                 };
                                 Json::obj(vec![
                                     ("present", Json::Bool(true)),
                                     ("obj", Json::str(obj)),
-                                    ("iface", Json::str(iface)),
-                                    ("access", Json::str(access)),
+                                    ("iface", Json::str(info.interface)),
+                                    ("ext", extent_json(info.extent)),
+                                    ("access", Json::str(access_name(info.access))),
+                                    ("term", Json::str(term_name(info.term))),
                                 ])
                             }
                             Err(_) => Json::obj(vec![
                                 ("present", Json::Bool(false)),
                                 ("obj", Json::str("none")),
                                 ("iface", Json::str("none")),
+                                ("ext", extent_json(Extent { offset: 0, length: 0 })),
                                 ("access", Json::str("Read")),
+                                ("term", Json::str("Call")),
                             ]),
                         };
                         (h.to_string(), entry)
@@ -635,85 +674,60 @@ impl RegistryDriver {
         self.record("EndCall", Json::obj(vec![("i", Json::str(inst))]), false);
     }
 
-    fn lend(&mut self, inst: &'static str, obj: &'static str, acc: Access) -> Handle {
+    /// Lends `inst` the bytes `extent` of `obj` with `acc` until `term` ends (`Registry.tla`
+    /// `Lend`).
+    fn lend(
+        &mut self,
+        inst: &'static str,
+        obj: &'static str,
+        extent: Extent,
+        acc: Access,
+        term: Term,
+    ) -> Handle {
         let iface = self.cfg.obj_iface[obj];
         let Some(tbl) = self.handles.get_mut(inst) else {
             panic!("missing handles for {inst}");
         };
-        // A handle lent for the call in progress (`Registry.tla` `Lend`).
-        let h = tbl
-            .lend(iface, obj, Extent::whole(), acc, Term::Call)
-            .unwrap_or(0);
-        let acc_s = match acc {
-            Access::Read => "Read",
-            Access::Write => "Write",
-        };
+        let h = tbl.lend(iface, obj, extent, acc, term).unwrap_or(0);
         self.record(
             "Lend",
             Json::obj(vec![
                 ("i", Json::str(inst)),
                 ("h", Json::Uint(u64::from(h))),
                 ("o", Json::str(obj)),
-                ("acc", Json::str(acc_s)),
+                ("ext", extent_json(extent)),
+                ("acc", Json::str(access_name(acc))),
+                ("t", Json::str(term_name(term))),
             ]),
             false,
         );
         h
     }
 
-    fn adopt(&mut self, inst: &'static str, obj: &'static str, acc: Access) -> Handle {
-        let iface = self.cfg.obj_iface[obj];
+    /// Derives for `inst` a view of `src`, the bytes `extent` of its object with `acc`
+    /// (`Registry.tla` `Derive`).
+    fn derive(
+        &mut self,
+        inst: &'static str,
+        src: Handle,
+        obj: &'static str,
+        extent: Extent,
+        acc: Access,
+    ) -> Result<Handle, Fault> {
         let Some(tbl) = self.handles.get_mut(inst) else {
             panic!("missing handles for {inst}");
         };
-        // A handle the instance holds until it ends (`Registry.tla` `Adopt`).
-        let h = tbl
-            .lend(iface, obj, Extent::whole(), acc, Term::Mount)
-            .unwrap_or(0);
-        let acc_s = match acc {
-            Access::Read => "Read",
-            Access::Write => "Write",
-        };
-        self.record(
-            "Adopt",
-            Json::obj(vec![
-                ("i", Json::str(inst)),
-                ("h", Json::Uint(u64::from(h))),
-                ("o", Json::str(obj)),
-                ("acc", Json::str(acc_s)),
-            ]),
-            false,
-        );
-        h
-    }
-
-    fn derive(&mut self, inst: &'static str, src: Handle, obj: &'static str) -> Result<Handle, Fault> {
-        let Some(tbl) = self.handles.get_mut(inst) else {
-            panic!("missing handles for {inst}");
-        };
-        // A view of the whole of its source, with its source's access (`Registry.tla` `Derive`).
-        let res = tbl
-            .info(src)
-            .and_then(|info| tbl.derive(src, obj, info.extent, info.access));
-        match &res {
-            Ok(h_new) => self.record(
-                "Derive",
-                Json::obj(vec![
-                    ("i", Json::str(inst)),
-                    ("src", Json::Uint(u64::from(src))),
-                    ("h_new", Json::Uint(u64::from(*h_new))),
-                ]),
-                false,
-            ),
-            Err(_) => self.record(
-                "Derive",
-                Json::obj(vec![
-                    ("i", Json::str(inst)),
-                    ("src", Json::Uint(u64::from(src))),
-                ]),
-                true,
-            ),
+        let res = tbl.derive(src, obj, extent, acc);
+        let mut args = vec![
+            ("i", Json::str(inst)),
+            ("src", Json::Uint(u64::from(src))),
+            ("ext", extent_json(extent)),
+            ("acc", Json::str(access_name(acc))),
+        ];
+        if let Ok(h_new) = &res {
+            args.push(("h_new", Json::Uint(u64::from(*h_new))));
         }
+        self.record("Derive", Json::obj(args), res.is_err());
         res
     }
 
@@ -919,6 +933,11 @@ impl RegistryDriver {
 fn export_registry_traces() {
     // Slot 1 at generation 1: bits 0..20 hold the slot's number, bits 20..32 its generation.
     const REUSED: Handle = (1 << 20) | 1;
+    // The bytes of the objects of the runs, and the parts of them views name.
+    const EIGHT: Extent = Extent { offset: 0, length: 8 };
+    const ONE: Extent = Extent { offset: 0, length: 1 };
+    const LOW: Extent = Extent { offset: 0, length: 4 };
+    const HIGH: Extent = Extent { offset: 4, length: 4 };
 
     // Positive 1: full Handles lifecycle across 2 instances, shared/writable objects, interfaces,
     // derivation, downgrade, borrowing, aliasing refusal, release, end_call cleanup, slot reuse.
@@ -935,6 +954,12 @@ fn export_registry_traces() {
                     ("o_buf", "Tensor"),
                     ("o_queue", "Queue"),
                 ]),
+                obj_extent: BTreeMap::from([
+                    ("o_weight", EIGHT),
+                    ("o_buf", EIGHT),
+                    ("o_queue", ONE),
+                ]),
+                extents: vec![EIGHT, ONE, LOW, HIGH],
                 // The four slots' first numbers, and slot 1's number at its next generation,
                 // which the owned weight's slot is given again under once it is released.
                 handles: vec![1, 2, 3, 4, REUSED],
@@ -950,11 +975,12 @@ fn export_registry_traces() {
         drv.begin_step();
         assert!(drv.invoke("i1", "op"));
 
-        // Adopt read-only weight and writable scratch buffer; lend writable buf & read-only queue.
-        let h_weight = drv.adopt("i1", "o_weight", Access::Read);
-        let h_buf = drv.lend("i1", "o_buf", Access::Write);
-        let h_queue = drv.lend("i1", "o_queue", Access::Read);
-        let h_view = match drv.derive("i1", h_buf, "o_buf") {
+        // Lend the read-only weight until the instance ends, and the writable buffer and the
+        // read-only queue for the call; derive a writable view of the buffer's low half.
+        let h_weight = drv.lend("i1", "o_weight", EIGHT, Access::Read, Term::Mount);
+        let h_buf = drv.lend("i1", "o_buf", EIGHT, Access::Write, Term::Call);
+        let h_queue = drv.lend("i1", "o_queue", ONE, Access::Read, Term::Call);
+        let h_view = match drv.derive("i1", h_buf, "o_buf", LOW, Access::Write) {
             Ok(h) => h,
             Err(err) => panic!("derive failed: {err}"),
         };
@@ -1008,7 +1034,19 @@ fn export_registry_traces() {
             Err(Fault::Aliased(_))
         ));
         assert_eq!(drv.release("i1", h_buf), None);
-        assert!(matches!(drv.derive("i1", 0, "o_buf"), Err(Fault::NoHandle(0))));
+        assert!(matches!(
+            drv.derive("i1", 0, "o_buf", LOW, Access::Read),
+            Err(Fault::NoHandle(0))
+        ));
+        // A view names no byte its source does not, and writes nothing its source only reads.
+        assert!(matches!(
+            drv.derive("i1", h_view, "o_buf", HIGH, Access::Read),
+            Err(Fault::OutOfRange(_))
+        ));
+        assert!(matches!(
+            drv.derive("i1", h_queue, "o_queue", ONE, Access::Write),
+            Err(Fault::ReadOnly(_))
+        ));
         assert!(matches!(drv.downgrade("i1", 0), Err(Fault::NoHandle(0))));
 
         // Downgrade derived view to Read, verify write is now refused while read succeeds.
@@ -1042,7 +1080,7 @@ fn export_registry_traces() {
         // number, and the released number names nothing.
         assert_eq!(drv.release("i1", h_weight), Some("o_weight"));
         assert_eq!(drv.release("i1", h_weight), None);
-        let h_reused = drv.adopt("i1", "o_buf", Access::Write);
+        let h_reused = drv.lend("i1", "o_buf", EIGHT, Access::Write, Term::Mount);
         assert_eq!(h_reused, REUSED);
         assert!(matches!(
             drv.base_call1("i1", "Tensor", h_weight, Access::Read),
@@ -1054,7 +1092,7 @@ fn export_registry_traces() {
 
         // Instance i2 can now exclusively hold o_buf for write.
         assert!(drv.invoke("i2", "op"));
-        let h2 = drv.lend("i2", "o_buf", Access::Write);
+        let h2 = drv.lend("i2", "o_buf", EIGHT, Access::Write, Term::Call);
         assert_eq!(drv.base_call1("i2", "Tensor", h2, Access::Write), Ok("o_buf"));
         drv.end_call("i2");
         drv.end_step();
@@ -1073,6 +1111,8 @@ fn export_registry_traces() {
                 shared_objs: vec!["o1"],
                 interfaces: vec!["Tensor"],
                 obj_iface: BTreeMap::from([("o1", "Tensor")]),
+                obj_extent: BTreeMap::from([("o1", ONE)]),
+                extents: vec![ONE],
                 handles: vec![1],
                 paths: vec!["op", "op/prefill", "op/decode"],
                 reg_ids: vec!["r1", "r2", "r3", "r4"],
@@ -1157,6 +1197,8 @@ fn export_registry_traces() {
                 shared_objs: vec!["o_w"],
                 interfaces: vec!["Tensor"],
                 obj_iface: BTreeMap::from([("o_w", "Tensor"), ("o_rw", "Tensor")]),
+                obj_extent: BTreeMap::from([("o_w", ONE), ("o_rw", ONE)]),
+                extents: vec![ONE],
                 handles: vec![1, 2],
                 paths: vec!["sched", "sched/pd"],
                 reg_ids: vec!["r1", "r2"],
@@ -1173,9 +1215,9 @@ fn export_registry_traces() {
         drv.begin_step();
         assert!(!drv.switch());
         assert!(drv.invoke("i1", "sched/pd"));
-        let h1 = drv.adopt("i1", "o_w", Access::Read);
+        let h1 = drv.lend("i1", "o_w", ONE, Access::Read, Term::Mount);
         assert!(drv.invoke("i2", "sched"));
-        let h2 = drv.lend("i2", "o_rw", Access::Write);
+        let h2 = drv.lend("i2", "o_rw", ONE, Access::Write, Term::Call);
         assert_eq!(drv.base_call1("i1", "Tensor", h1, Access::Read), Ok("o_w"));
         assert_eq!(drv.base_call1("i2", "Tensor", h2, Access::Write), Ok("o_rw"));
         drv.end_call("i1");

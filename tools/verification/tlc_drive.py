@@ -277,7 +277,8 @@ impl<'a> JParser<'a> {
 REGISTRY_DRIVER_RS = RUST_JSON_PARSER + r"""
 use std::collections::{BTreeMap, BTreeSet};
 use evoserve_core::fault::Fault;
-use evoserve_core::handles::{Access, Handle, Handles};
+use evoserve_core::handles::{Access, Extent, Handle, Handles};
+use evoserve_core::ledger::Term;
 use evoserve_core::registry::{Binding, Registry};
 
 const REG_IFACE: &str = "Op";
@@ -292,6 +293,20 @@ fn parse_access(s: &str) -> Access {
         "Write" => Access::Write,
         other => panic!("unknown access {other:?}"),
     }
+}
+
+fn parse_term(s: &str) -> Term {
+    match s {
+        "Call" => Term::Call,
+        "Mount" => Term::Mount,
+        other => panic!("unknown term {other:?}"),
+    }
+}
+
+/// A TLA+ extent `<<offset, length>>`.
+fn parse_extent(v: &JVal) -> Extent {
+    let pair = v.as_arr();
+    Extent { offset: pair[0].as_u64(), length: pair[1].as_u64() }
 }
 
 fn build_reg_from_tla_table(tbl: &JVal) -> Registry<String> {
@@ -359,6 +374,20 @@ fn assert_handles_match_tla(
                     .check(h_rs, exp_iface, exp_acc)
                     .unwrap_or_else(|e| panic!("{step_ctx}: check({key:?}) failed: {e:?}"));
                 assert_eq!(got_obj.as_str(), exp_obj, "{step_ctx}: object mismatch for {key:?}");
+                let info = tbl
+                    .info(h_rs)
+                    .unwrap_or_else(|e| panic!("{step_ctx}: info({key:?}) failed: {e:?}"));
+                assert_eq!(
+                    info.extent,
+                    parse_extent(slot_v.get("ext")),
+                    "{step_ctx}: extent mismatch for {key:?}"
+                );
+                assert_eq!(info.access, exp_acc, "{step_ctx}: access mismatch for {key:?}");
+                assert_eq!(
+                    info.term,
+                    parse_term(slot_v.get("term").as_str()),
+                    "{step_ctx}: term mismatch for {key:?}"
+                );
                 if exp_acc == Access::Read {
                     assert_eq!(
                         tbl.check(h_rs, exp_iface, Access::Write),
@@ -444,10 +473,12 @@ fn main() {
                         }
                     }
                     tbl.end_call();
+                    // A handle whose term ended is refused as stale: its slot's generation
+                    // moved on.
                     for h_rs in removed_rs {
                         assert_eq!(
                             tbl.check(h_rs, "IF1", Access::Read),
-                            Err(Fault::NoHandle(h_rs)),
+                            Err(Fault::Stale(h_rs)),
                             "{ctx}: lent handle survived EndCall"
                         );
                     }
@@ -456,7 +487,9 @@ fn main() {
                     let inst = args[0].as_str();
                     let h_tla = args[1].as_str();
                     let obj = args[2].as_str();
-                    let acc = parse_access(args[3].as_str());
+                    let extent = parse_extent(&args[3]);
+                    let acc = parse_access(args[4].as_str());
+                    let term = parse_term(args[5].as_str());
                     let iface = leak_str(
                         post_st
                             .get("htable")
@@ -465,42 +498,33 @@ fn main() {
                             .get("iface")
                             .as_str(),
                     );
-                    let h_rs = handles.get_mut(inst).unwrap().lend(iface, obj.to_owned(), acc);
+                    let h_rs = handles
+                        .get_mut(inst)
+                        .unwrap()
+                        .lend(iface, obj.to_owned(), extent, acc, term)
+                        .unwrap_or_else(|e| panic!("{ctx}: lend failed: {e:?}"));
                     assert_ne!(h_rs, 0);
                     assert!(bijection.insert((inst.to_owned(), h_tla.to_owned()), h_rs).is_none());
-                    lent_tla.entry(inst.to_owned()).or_default().push(h_tla.to_owned());
-                }
-                "Adopt" => {
-                    let inst = args[0].as_str();
-                    let h_tla = args[1].as_str();
-                    let obj = args[2].as_str();
-                    let acc = parse_access(args[3].as_str());
-                    let iface = leak_str(
-                        post_st
-                            .get("htable")
-                            .tla_fn_get(inst)
-                            .tla_fn_get(h_tla)
-                            .get("iface")
-                            .as_str(),
-                    );
-                    let h_rs = handles.get_mut(inst).unwrap().adopt(iface, obj.to_owned(), acc);
-                    assert_ne!(h_rs, 0);
-                    assert!(bijection.insert((inst.to_owned(), h_tla.to_owned()), h_rs).is_none());
+                    if term == Term::Call {
+                        lent_tla.entry(inst.to_owned()).or_default().push(h_tla.to_owned());
+                    }
                 }
                 "Derive" => {
                     let inst = args[0].as_str();
                     let src_tla = args[1].as_str();
                     let new_tla = args[2].as_str();
+                    let extent = parse_extent(&args[3]);
+                    let acc = parse_access(args[4].as_str());
                     let src_rs = *bijection.get(&(inst.to_owned(), src_tla.to_owned())).unwrap();
                     let post_slot = post_st.get("htable").tla_fn_get(inst).tla_fn_get(new_tla);
                     let obj = post_slot.get("obj").as_str().to_owned();
                     let h_rs = handles
                         .get_mut(inst)
                         .unwrap()
-                        .derive(src_rs, obj)
+                        .derive(src_rs, obj, extent, acc)
                         .unwrap_or_else(|e| panic!("{ctx}: derive failed: {e:?}"));
                     assert!(bijection.insert((inst.to_owned(), new_tla.to_owned()), h_rs).is_none());
-                    if post_slot.get("hold").as_str() == "Lent" {
+                    if post_slot.get("term").as_str() == "Call" {
                         lent_tla.entry(inst.to_owned()).or_default().push(new_tla.to_owned());
                     }
                 }

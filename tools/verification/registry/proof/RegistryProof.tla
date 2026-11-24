@@ -115,7 +115,7 @@ LEMMA InitInv == Init => IndInv
     BY Assumptions DEF Init, StepInv, Sizes
   <1>4. HandleInv
     BY Assumptions DEF Init, HandleInv, EmptyHandles, NoEntry, NoReach, Sizes,
-                       R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
+                       R1_ExtentWithin, R2_ExclusiveWriter, R1_ReachValid, R2_WriteAccess, R2_NoAlias
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4 DEF IndInv
 
@@ -123,7 +123,7 @@ LEMMA InvSafe == IndInv => Safety
   <1> SUFFICES ASSUME IndInv PROVE Safety
     OBVIOUS
   <1>1. R1
-    BY DEF IndInv, HandleInv, R1, R1_LentBound, R1_ReachValid
+    BY DEF IndInv, HandleInv, R1, R1_LentBound, R1_ExtentWithin, R1_ReachValid
   <1>2. R2
     BY DEF IndInv, HandleInv, R2, R2_WriteAccess, R2_NoAlias, R2_ExclusiveWriter, R2_SharedReadOnly
   <1>3. R3

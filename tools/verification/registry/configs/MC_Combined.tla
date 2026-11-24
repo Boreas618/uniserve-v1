@@ -8,6 +8,8 @@ MCObjects == {o1, o2}
 MCSharedObjs == {o1}
 MCInterfaces == {IF1}
 MCObjIface == [o \in MCObjects |-> IF1]
+MCExtents == {<<0, 1>>}
+MCObjExtent == [o \in MCObjects |-> <<0, 1>>]
 MCHandles == {h1, h2}
 MCPaths == {"op", "op/a"}
 MCDepth == [p \in MCPaths |-> IF p = "op" THEN 1 ELSE 2]

@@ -383,7 +383,8 @@ def build_and_run_case(
 
 REGISTRY_HARNESS_RS = r"""
 use evoserve_core::fault::Fault;
-use evoserve_core::handles::{Access, Handles};
+use evoserve_core::handles::{Access, Extent, Handle, Handles};
+use evoserve_core::ledger::Term;
 use evoserve_core::registry::{Binding, Registry};
 
 fn fail(prop: &str, msg: &str) -> ! {
@@ -391,57 +392,84 @@ fn fail(prop: &str, msg: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Lends `object` whole to `table` with `access` until `term` ends.
+fn lend(
+    table: &mut Handles<&'static str>,
+    object: &'static str,
+    access: Access,
+    term: Term,
+) -> Handle {
+    match table.lend("Tensor", object, Extent::whole(), access, term) {
+        Ok(handle) => handle,
+        Err(fault) => panic!("lend refused: {fault:?}"),
+    }
+}
+
 fn main() {
     const TENSOR: &str = "Tensor";
     const OP: &str = "Op";
+    const LOW: Extent = Extent { offset: 0, length: 4 };
+    const HIGH: Extent = Extent { offset: 4, length: 4 };
 
-    // --- R1a: end_call must revoke lent handles ---
+    // --- R1a: end_call must end handles lent for the call (NoEndCallClean) ---
     {
         let mut h = Handles::new();
-        let lent = h.lend(TENSOR, "tmp", Access::Read);
+        let lent = lend(&mut h, "tmp", Access::Read, Term::Call);
         h.end_call();
         if h.check(lent, TENSOR, Access::Read).is_ok() {
-            fail("R1", "lent handle remained valid after end_call");
+            fail("R1", "handle lent for a call remained valid after end_call");
         }
     }
 
-    // --- R1b: derived view of a lent handle must end with its call ---
+    // --- R1b: a view of a handle lent for a call ends with its call (DeriveOwned) ---
     {
         let mut h = Handles::new();
-        let lent = h.lend(TENSOR, "past", Access::Read);
-        let derived = h.derive(lent, "past[..4]").expect("derive lent");
+        let lent = lend(&mut h, "past", Access::Read, Term::Call);
+        let derived = h.derive(lent, "past[..4]", LOW, Access::Read).expect("derive lent");
         h.end_call();
         if h.check(derived, TENSOR, Access::Read).is_ok() {
-            fail("R1", "derived handle from lent source survived end_call");
+            fail("R1", "view derived from a handle lent for a call survived end_call");
         }
     }
 
-    // --- R1c: borrow must reject absent / released handle (SkipHandleCheck) ---
+    // --- R1c: borrow must reject released and nonexistent handles (SkipHandleCheck) ---
     {
         let mut h = Handles::new();
-        let owned = h.adopt(TENSOR, "buf", Access::Read);
-        let _ = h.release(owned);
-        if h.borrow(TENSOR, &[(owned, Access::Read)]).is_ok() {
-            fail("R1", "borrow accepted a released/absent handle");
+        let mounted = lend(&mut h, "buf", Access::Read, Term::Mount);
+        let _ = h.release(mounted);
+        if h.borrow(TENSOR, &[(mounted, Access::Read)]).is_ok() {
+            fail("R1", "borrow accepted a released handle");
         }
         if h.borrow(TENSOR, &[(999, Access::Read)]).is_ok() {
             fail("R1", "borrow accepted a nonexistent handle");
         }
     }
 
-    // --- R2a: Read handle must not satisfy Write check (SkipAccessCheck) ---
+    // --- R1d: a view names no byte its source does not (DeriveOutOfRange) ---
     {
         let mut h = Handles::new();
-        let weight = h.adopt(TENSOR, "weight", Access::Read);
+        let buf = match h.lend(TENSOR, "buf", LOW, Access::Write, Term::Call) {
+            Ok(handle) => handle,
+            Err(fault) => panic!("lend refused: {fault:?}"),
+        };
+        if h.derive(buf, "buf[4..8]", HIGH, Access::Read).is_ok() {
+            fail("R1", "derive named bytes outside its source's extent");
+        }
+    }
+
+    // --- R2a: a read handle must not satisfy a write check (SkipAccessCheck) ---
+    {
+        let mut h = Handles::new();
+        let weight = lend(&mut h, "weight", Access::Read, Term::Mount);
         if h.check(weight, TENSOR, Access::Write).is_ok() {
             fail("R2", "read-only handle permitted write access");
         }
     }
 
-    // --- R2b: borrow must reject aliasing when either arg writes (SkipAliasCheck) ---
+    // --- R2b: borrow must reject aliasing when either argument writes (SkipAliasCheck) ---
     {
         let mut h = Handles::new();
-        let present = h.lend(TENSOR, "present", Access::Write);
+        let present = lend(&mut h, "present", Access::Write, Term::Call);
         if h.borrow(TENSOR, &[(present, Access::Read), (present, Access::Write)]).is_ok() {
             fail("R2", "borrow allowed aliasing write with read");
         }
@@ -453,19 +481,21 @@ fn main() {
     // --- R2c: derive must never escalate Read to Write (DeriveEscalate) ---
     {
         let mut h = Handles::new();
-        let weight = h.adopt(TENSOR, "weight", Access::Read);
-        let view = h.derive(weight, "weight[0..1]").expect("derive weight");
-        if h.check(view, TENSOR, Access::Write).is_ok() {
-            fail("R2", "derive escalated Read handle to Write");
+        let weight = lend(&mut h, "weight", Access::Read, Term::Mount);
+        let view = h.derive(weight, "weight[0..4]", LOW, Access::Write);
+        if let Ok(view) = view {
+            if h.check(view, TENSOR, Access::Write).is_ok() {
+                fail("R2", "derive escalated a Read handle to Write");
+            }
         }
     }
 
-    // --- R2d: lending a shared/read-only object to two instances must not grant concurrent Write (DoubleWriteLend) ---
+    // --- R2d: an object two instances are lent to read is written by neither (DoubleWriteLend) ---
     {
         let mut h1 = Handles::new();
         let mut h2 = Handles::new();
-        let a = h1.lend(TENSOR, "shared_weight", Access::Read);
-        let b = h2.lend(TENSOR, "shared_weight", Access::Read);
+        let a = lend(&mut h1, "shared_weight", Access::Read, Term::Call);
+        let b = lend(&mut h2, "shared_weight", Access::Read, Term::Call);
         let w1 = h1.check(a, TENSOR, Access::Write).is_ok();
         let w2 = h2.check(b, TENSOR, Access::Write).is_ok();
         if w1 || w2 {
@@ -547,8 +577,16 @@ REGISTRY_MODEL = ModelSpec(
             mutations=(
                 Mutation(
                     rel_path="core/src/handles.rs",
-                    old="while !self.lent.is_empty()",
-                    new="while false",
+                    old="""        let mut more = self.lent.len() > 0;
+        while more
+            invariant
+                old(self).wf(),
+                self.wf(),""",
+                    new="""        let mut more = false;
+        while more
+            invariant
+                old(self).wf(),
+                self.wf(),""",
                 ),
             ),
         ),
@@ -558,18 +596,8 @@ REGISTRY_MODEL = ModelSpec(
             mutations=(
                 Mutation(
                     rel_path="core/src/handles.rs",
-                    old="""        let entry = Entry {
-            object,
-            interface,
-            access,
-            hold,
-        };""",
-                    new="""        let entry = Entry {
-            object,
-            interface,
-            access,
-            hold: Hold::Owned,
-        };""",
+                    old="self.lend(interface, object, extent, access, term)",
+                    new="self.lend(interface, object, extent, access, Term::Mount)",
                 ),
             ),
         ),
@@ -583,6 +611,17 @@ REGISTRY_MODEL = ModelSpec(
                 return Err(fault);
             }""",
                     new="""            let _ = (handle, interface, access);""",
+                ),
+            ),
+        ),
+        HazardSpec(
+            name="DeriveOutOfRange",
+            expected_prop="R1",
+            mutations=(
+                Mutation(
+                    rel_path="core/src/handles.rs",
+                    old="if !extent.subset_of(&outer) {",
+                    new="if false && !extent.subset_of(&outer) {",
                 ),
             ),
         ),
@@ -622,15 +661,17 @@ REGISTRY_MODEL = ModelSpec(
                     old="""        let entry = Entry {
             object,
             interface,
+            extent,
             access,
-            hold: Hold::Lent,
-        };""",
+            term,
+            frame: self.depth,""",
                     new="""        let entry = Entry {
             object,
             interface,
+            extent,
             access: Access::Write,
-            hold: Hold::Lent,
-        };""",
+            term,
+            frame: self.depth,""",
                 ),
             ),
         ),
@@ -640,18 +681,12 @@ REGISTRY_MODEL = ModelSpec(
             mutations=(
                 Mutation(
                     rel_path="core/src/handles.rs",
-                    old="""        let entry = Entry {
-            object,
-            interface,
-            access,
-            hold,
-        };""",
-                    new="""        let entry = Entry {
-            object,
-            interface,
-            access: Access::Write,
-            hold,
-        };""",
+                    old="""        if access_lt(held, access) {
+            return Err(Fault::ReadOnly(source));
+        }""",
+                    new="""        if false && access_lt(held, access) {
+            return Err(Fault::ReadOnly(source));
+        }""",
                 ),
             ),
         ),
