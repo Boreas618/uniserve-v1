@@ -13,14 +13,14 @@ publish = false
 # The deployment's options.
 [package.metadata.evoserve]
 model = "Qwen/Qwen3-30B-A3B"
-hosts = ["rank-1", "rank-2"]
+hosts = ["host-0", "host-1"]
 
 [package.metadata.evoserve.moe_config]
 expert_parallel = true
 
 [[package.metadata.evoserve.worker_groups]]
 id = "attention"
-ranks = ["rank-1/cuda:0-1"]
+ranks = ["host-0/cuda:0-1"]
 queue_depth = 2
 
 [package.metadata.evoserve.worker_groups.blocks.model]
@@ -29,5 +29,5 @@ tensor_parallel_size = 2
 [[package.metadata.evoserve.worker_groups]]
 id = "experts"
 role = "experts"
-ranks = ["rank-2/cuda:0-1"]
+ranks = ["host-1/cuda:0-1"]
 queue_depth = 2

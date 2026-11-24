@@ -134,7 +134,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/capabilities | python -m json.too
 
 ### Deployments
 
-The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` that depends on `sdk/evoserve` and `packages/models/minimax-h3`, a `src/main.rs` that registers the package (`minimax_h3::register()`), and a `[package.metadata.evoserve]` that states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.evoserve.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `rank-2/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
+The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` that depends on `sdk/evoserve` and `packages/models/minimax-h3`, a `src/main.rs` that registers the package (`minimax_h3::register()`), and a `[package.metadata.evoserve]` that states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.evoserve.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `host-1/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
 
 | Package | GPUs | Denoiser | Text encoder |
 | --- | --- | --- | --- |
@@ -178,12 +178,14 @@ A deployment of several ranks needs NCCL 2.30.4 or later on the loader's default
 
 ### Two hosts
 
-The two-host packages list their hosts in `hosts`, the leader first, as `rank-1` and `rank-2`, and place the second host's ranks as `rank-2/cuda:0-3` (a rank entry without a host runs on the leader's). A deployment on other hosts states their host names (`uname -n`) in `hosts` and in its ranks. Each host resolves the leader's name. Start `evoserve serve` with the same package on both hosts: the leader binds the join port (`admin_config.join`, 29700 unless stated) on every interface and logs `awaiting the deployment's other nodes`; the second host's daemon finds itself in `hosts` and joins the leader at the first host's name and that port, and the leader starts its workers on the second host once its own start completes. A worker compiled from other sources than the leader is refused at registration, naming both builds:
+The two-host packages list their hosts in `hosts`, the leader first, as the placeholders `host-0` and `host-1`, and place the second host's ranks as `host-1/cuda:0-3` (a rank entry without a host runs on the leader's). A deployment states its hosts' names (`uname -n`) in place of the placeholders, in `hosts` and in its ranks. Each host resolves the leader's name. Start `evoserve serve` with the same package on both hosts: the leader binds the join port (`admin_config.join`, 29700 unless stated) on every interface and logs `awaiting the deployment's other nodes`; the second host's daemon finds itself in `hosts` and joins the leader at the first host's name and that port, and the leader starts its workers on the second host once its own start completes. A worker compiled from other sources than the leader is refused at registration, naming both builds:
 
 ```bash
-# on rank-1, then on rank-2, from the repository root of each: the deployment's crate
+# on the leader, then on the second host, from the repository root of each: the deployment's crate
+# with the two hosts' names (LEADER and SECOND) in place of host-0 and host-1
 cp -r configs/minimax_h3/ulysses8-two-host fasth3-two-host
-sed -i -e 's/^name = .*/name = "fasth3-two-host"/' -e "s|\.\./\.\./\.\./|$PWD/|" -e '/^served_model_name/a\
+sed -i -e 's/^name = .*/name = "fasth3-two-host"/' -e "s|\.\./\.\./\.\./|$PWD/|" \
+  -e "s/\"host-0/\"$LEADER/g" -e "s/\"host-1/\"$SECOND/g" -e '/^served_model_name/a\
 max_running_requests = 2\
 admin_config = { host = "0.0.0.0", port = 8000 }' fasth3-two-host/Cargo.toml
 evoserve serve fasth3-two-host

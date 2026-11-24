@@ -8,13 +8,13 @@ This page fixes the workload, sample set, request shape, extraction rule and com
 
 | Cell | Checkpoint | KV cache dtype | `provenance` |
 | --- | --- | --- | --- |
-| `qwen3-moe-gsm8k-bf16` | `/workspace/models/Qwen3-30B-A3B` | `bfloat16` | `precision="bfloat16"`, `kv_cache_dtype="bfloat16"` |
+| `qwen3-moe-gsm8k-bf16` | local `Qwen/Qwen3-30B-A3B` checkpoint | `bfloat16` | `precision="bfloat16"`, `kv_cache_dtype="bfloat16"` |
 | `qwen3-moe-gsm8k-nvfp4` | local `nvidia/Qwen3-30B-A3B-NVFP4` export | `bfloat16` | `precision="nvfp4"`, `kv_cache_dtype="bfloat16"` |
-| `qwen3-moe-gsm8k-bf16-fp8-kv` | `/workspace/models/Qwen3-30B-A3B` | `float8_e4m3fn` | `precision="bfloat16"`, `kv_cache_dtype="float8_e4m3fn"` |
+| `qwen3-moe-gsm8k-bf16-fp8-kv` | local `Qwen/Qwen3-30B-A3B` checkpoint | `float8_e4m3fn` | `precision="bfloat16"`, `kv_cache_dtype="float8_e4m3fn"` |
 
 All three cells also record `checkpoint = "Qwen3-30B-A3B"`; the column shows the fields that differ.
 
-The BF16 and FP8 KV cells serve the Qwen3-MoE checkpoint at `/workspace/models/Qwen3-30B-A3B`. The NVFP4 cell serves a local copy of `nvidia/Qwen3-30B-A3B-NVFP4`, a ModelOpt unified export whose own `config.json` declares its quantization, so a host without the export cannot run the NVFP4 cell. The cells differ in the checkpoint path and the KV cache dtype, and the FP8 KV cell also names an attention provider (see [FP8 KV pages](#fp8-kv-pages)). Each cell's `provenance` is its identity in the comparison.
+The BF16 and FP8 KV cells serve a local copy of the Qwen3-MoE checkpoint `Qwen/Qwen3-30B-A3B`. The NVFP4 cell serves a local copy of `nvidia/Qwen3-30B-A3B-NVFP4`, a ModelOpt unified export whose own `config.json` declares its quantization, so a host without the export cannot run the NVFP4 cell. The cells differ in the checkpoint path and the KV cache dtype, and the FP8 KV cell also names an attention provider (see [FP8 KV pages](#fp8-kv-pages)). Each cell's `provenance` is its identity in the comparison.
 
 No cell states `dtype` or `quantization`: the checkpoint's own representation is used, and `quantization_config` and its precision presets are retired in favour of the checkpoint representation and the `quantization` field. The serving capacity is build configuration: `mem_fraction_static = 0.80` and `kv_cache_config.max_tokens = 65536`, and a host may lower either without making a cell's two runs incomparable, as long as both runs of the cell state the same values.
 
@@ -137,7 +137,7 @@ cargo build --release
 install -D -m 755 target/release/evoserve .venv/bin/evoserve
 cmp target/release/evoserve .venv/bin/evoserve   # silent: the installed copy is the build
 
-BF16=/workspace/models/Qwen3-30B-A3B
+BF16=<local directory of Qwen/Qwen3-30B-A3B>
 NVFP4=<local directory of the NVFP4 export>
 for side in reference candidate; do
   fp8=torch
