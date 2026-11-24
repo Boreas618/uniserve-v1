@@ -36,9 +36,12 @@
 //!
 //! The reaper is no process of the child: it runs none of the child's code and allocates nothing
 //! once forked, so its resident pages are the base's, which the fork shares copy-on-write (an
-//! engine's whole heap). The memory limit therefore bounds the processes beneath the reaper alone,
-//! the memory the child's own work holds, which a caller reserves for it before it starts
-//! (`compile_config.peak_memory`).
+//! engine's whole heap). The program, from its fork until its `execve`, is a copy of the reaper
+//! running the base's code alone, so its resident pages are the base's too. The memory limit
+//! therefore bounds the processes beneath the reaper once the program executed, the memory the
+//! child's own work holds, which a caller reserves for it before it starts
+//! (`compile_config.peak_memory`). The program's execution is the end of a close-on-exec pipe
+//! only the program writes: its `execve` closes it, as does its exit when it could not execute.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
@@ -137,10 +140,10 @@ pub struct Child {
 }
 
 impl Child {
-    /// A child running `program`, ended once it runs `timeout` or its processes' resident memory
-    /// exceeds `memory` bytes. It runs in its scratch directory and may write nothing else until
-    /// it is given where ([`Self::current_dir`], [`Self::writable`]); its standard input is empty
-    /// and its output discarded until stated.
+    /// A child running `program`, ended once it runs `timeout` or, once the program executed,
+    /// its processes' resident memory exceeds `memory` bytes. It runs in its scratch directory
+    /// and may write nothing else until it is given where ([`Self::current_dir`],
+    /// [`Self::writable`]); its standard input is empty and its output discarded until stated.
     pub fn new(program: impl AsRef<OsStr>, timeout: Duration, memory: u64) -> Self {
         Self {
             program: program.as_ref().to_owned(),
@@ -294,6 +297,7 @@ impl Child {
         let (stderr_read, stderr_write) = sink(self.stderr).map_err(spawn)?;
         let (lifeline_read, lifeline_write) = pipe().map_err(spawn)?;
         let (status_read, status_write) = pipe().map_err(spawn)?;
+        let (exec_read, exec_write) = pipe().map_err(spawn)?;
 
         let mut argv_pointers: Vec<*const libc::c_char> =
             argv.iter().map(|arg| arg.as_ptr()).collect();
@@ -316,6 +320,7 @@ impl Child {
             stderr: stderr_write.as_raw_fd(),
             lifeline: lifeline_read.as_raw_fd(),
             status: status_write.as_raw_fd(),
+            exec: exec_write.as_raw_fd(),
             cpu: libc::rlimit {
                 rlim_cur: seconds as libc::rlim_t,
                 rlim_max: seconds as libc::rlim_t,
@@ -337,12 +342,16 @@ impl Child {
         // The child's ends of every pipe live in the reaper and the program alone, so each of
         // this process's reads ends when they do.
         drop((ruleset, stdin_read, stdout_write, stderr_write));
-        drop((lifeline_read, status_write));
+        drop((lifeline_read, status_write, exec_write));
+        nonblocking(&exec_read);
 
         let mut streams = Streams::new(stdin_write, self.input, stdout_read, stderr_read);
         let started = Instant::now();
         let mut lifeline = Some(lifeline_write);
         let mut limited = None;
+        // Until the program executed, the tree's resident pages are the base's (the module's
+        // documentation), so its memory is read only from then on.
+        let mut executed = false;
         loop {
             streams.pump(POLL);
             if reaped(reaper) {
@@ -358,12 +367,15 @@ impl Child {
                     limit: self.timeout,
                 });
             } else if self.memory > 0 {
-                let observed = held_memory(reaper as u32);
-                if observed > self.memory {
-                    limited = Some(Outcome::MemoryExceeded {
-                        observed,
-                        limit: self.memory,
-                    });
+                executed = executed || ended(&exec_read);
+                if executed {
+                    let observed = held_memory(reaper as u32);
+                    if observed > self.memory {
+                        limited = Some(Outcome::MemoryExceeded {
+                            observed,
+                            limit: self.memory,
+                        });
+                    }
                 }
             }
             if limited.is_some() {
@@ -444,6 +456,9 @@ struct Prepared {
     stderr: RawFd,
     lifeline: RawFd,
     status: RawFd,
+    /// The write end of the pipe whose end tells the base the program executed: close-on-exec,
+    /// held by the program alone once the reaper forked it.
+    exec: RawFd,
     cpu: libc::rlimit,
 }
 
@@ -513,6 +528,7 @@ unsafe fn reap(prepared: &Prepared) -> ! {
             prepared.stderr,
             prepared.lifeline,
             prepared.status,
+            prepared.exec,
         ];
         close_others(&keep);
         // Out of the base's session and process group: the signals that end the base's session
@@ -536,11 +552,14 @@ unsafe fn reap(prepared: &Prepared) -> ! {
         if program == 0 {
             start(prepared);
         }
+        // The program holds the only write end of the exec pipe from here on, which its `execve`
+        // closes.
         for fd in [
             prepared.ruleset,
             prepared.stdin,
             prepared.stdout,
             prepared.stderr,
+            prepared.exec,
         ] {
             libc::close(fd);
         }
@@ -763,7 +782,8 @@ pub fn available_memory() -> Option<u64> {
 /// The resident memory in bytes of every process the reaper `reaper` holds: its descendants,
 /// found through each process's list of children, without the reaper itself. The reaper's
 /// subreaper role keeps every process of the child beneath it, whatever session or process group
-/// it moved to; the reaper's own pages are the base's (see the module's documentation).
+/// it moved to; the reaper's own pages are the base's, as are the program's until it executed,
+/// so the base reads this only from then on (see the module's documentation).
 fn held_memory(reaper: u32) -> u64 {
     let mut pending = children(reaper);
     let mut total: u64 = 0;
@@ -1059,6 +1079,16 @@ fn nonblocking(fd: &OwnedFd) {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
         libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
+}
+
+/// Whether every write end of the pipe whose read end is `fd` (non-blocking) closed: a read
+/// finds its end rather than no data yet. Nothing writes the pipes it is asked of, so a read
+/// that returns data never happens and counts as not ended.
+fn ended(fd: &OwnedFd) -> bool {
+    let mut byte = 0_u8;
+    // SAFETY: reads at most one byte into `byte` from a descriptor this process owns.
+    let read = unsafe { libc::read(fd.as_raw_fd(), (&raw mut byte).cast(), 1) };
+    read == 0
 }
 
 /// The Landlock ruleset of a child: what it may write and read.
