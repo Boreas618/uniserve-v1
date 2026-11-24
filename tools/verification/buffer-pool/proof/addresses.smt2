@@ -1,4 +1,4 @@
-; The address arithmetic of the buffer pool (specs/buffer-pool.md §16): an
+; The address arithmetic of the buffer pool: an
 ; address computed from a run lies inside its region, distinct runs do not
 ; overlap, splitting a run loses and duplicates nothing, a token's slot names
 ; one unit, and an aligned product run stays inside the space it was given.

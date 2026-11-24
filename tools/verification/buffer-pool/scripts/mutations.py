@@ -3,7 +3,7 @@
 
     mutations.py [RULE...]          (R1 to R11 by default)
 
-For each rule R1 to R11 of specs/buffer-pool.md §9, the guard that enforces
+For each rule R1 to R11 of `KvCore`, the guard that enforces
 it in core/src/buffer_pool is replaced as stated below, the
 crate's buffer pool tests are run, and the source is restored. A rule is
 caught when the mutated crate compiles and at least one test fails. Prints

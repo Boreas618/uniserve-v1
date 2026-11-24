@@ -1,8 +1,8 @@
 ----------------------------- MODULE KvScheduler -----------------------------
 (***************************************************************************)
 (* The design model of the scheduler's side of the buffer pool             *)
-(* (specs/scheduler-design.md §3.4 to §3.6, §4.4, §4.5; specs/core.md      *)
-(* §4.1 to §4.3, §6.2, §6.3): what the scheduler believes of the cache     *)
+(* (docs/architecture.md, Serving; docs/configuration.md, Schedule): what *)
+(* the scheduler believes of the cache                                     *)
 (* (`Kv::cache`, the eviction order and its installed head), its capacity  *)
 (* view (`available`), admission, the asks ahead (`allocate_ahead`), a     *)
 (* shortage and its victims (`preempt`), the schedule's choice of a step's *)
@@ -15,7 +15,7 @@
 (* (`post`), `Victims`, `List`, and what it offers the host tier (the      *)
 (* write policy and its offers again).                                     *)
 (*                                                                         *)
-(* Its neighbours: the buffer pool of specs/buffer-pool.md §11, which      *)
+(* Its neighbours: the buffer pool (KvCore), which                         *)
 (* answers each request from its own cache in the order taken and defers a *)
 (* stamped request until its group's `completed` reaches the stamp (R3);   *)
 (* an executor with one batch in flight that stamps the requests handed to *)
@@ -103,7 +103,7 @@ VARIABLES
 vars == <<s, p, x, sq, cq, h>>
 
 (***************************************************************************)
-(* The buffer pool's words (specs/buffer-pool.md §12.5).                   *)
+(* The buffer pool's words (KvCore).                                       *)
 (***************************************************************************)
 Evictable(pp) == {k \in pp.cached : pp.pins[k] = {}}
 \* `available`: free units and those of unpinned blocks of the order this queue pair installed.
@@ -467,7 +467,7 @@ ApplyAnswers(ss, xx, hh, q) ==
 
 (***************************************************************************)
 (* Schedule validation (`Scheduler::check`), watchdog (`judge_stall`), and *)
-(* the built-in fair `arrival` schedule (`specs/core.md` §4.1 to §4.3).    *)
+(* the built-in fair `arrival` schedule.                                   *)
 (***************************************************************************)
 \* What `Scheduler::check` accepts of a schedule's answer `ans`:
 \*   - every named request belongs to `Req` (no missing request, each once, 1 block each),
@@ -715,7 +715,7 @@ Step ==
 
 \* The custom schedule returns an illegal answer (`~Check`): refused whole, leaving all
 \* request, cache, executor and queue state unchanged, emitting a fault, and unregistering
-\* to the built-in fair `arrival` schedule (`specs/core.md` §4.1, §4.3).
+\* to the built-in fair `arrival` schedule.
 PickRefused ==
     /\ s.sched = "custom"
     /\ \E ans \in SUBSET (Req \cup {BadReq}) : ~Check(s, x, ans)

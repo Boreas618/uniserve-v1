@@ -12,7 +12,7 @@ leaves code outside `verus!` unaccounted; it is counted here as `unverified`
 (executable lines of the core that the proof does not cover). `proof_to_exec`
 is (spec + proof) / (exec + proof,exec).
 
-`parts`: the parts of the trusted base named in `specs/ownership.md` §4.10,
+`parts`: the parts of the trusted base,
 each as non-test code lines (comments and blank lines excluded): the core,
 split by mode; the backend crates (the workspace members whose manifests do not
 take the workspace lint `unsafe_code = "forbid"`); the code that generates the

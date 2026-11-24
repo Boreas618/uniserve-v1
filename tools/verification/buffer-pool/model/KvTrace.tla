@@ -1,6 +1,6 @@
 ------------------------------ MODULE KvTrace ------------------------------
 (* Steps of the Rust buffer pool checked against the steps of the design   *)
-(* model's buffer pool (specs/buffer-pool.md §18). A window is a state the *)
+(* model's buffer pool, from a run's trace. A window is a state the        *)
 (* Rust buffer pool reached, the input it took and the state that followed *)
 (* (or the part of each that the transition touches, steps.py), as the     *)
 (* enumeration of L1 or the replay of a trace wrote them; TLC must find,   *)

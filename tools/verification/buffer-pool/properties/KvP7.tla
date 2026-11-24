@@ -1,5 +1,5 @@
 -------------------------------- MODULE KvP7 --------------------------------
-(* P7 Capacity identity of specs/buffer-pool.md §17.2, as a formula over   *)
+(* P7 Capacity identity of the buffer pool, as a formula over              *)
 (* KvCore.                                                                 *)
 EXTENDS KvCore, FiniteSets
 

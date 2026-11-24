@@ -1,4 +1,4 @@
-# The property list of the KV data plane (specs/kv-data-plane.md §2).
+# The property list of the KV data plane.
 #
 # One entry per property: its identifier, the module that states it, its kind,
 # its statement, the formulas that state it, the assumptions it rests on, the

@@ -4,7 +4,7 @@
 (* the group's ranks, the jobs the scheduler hands them, and the group's   *)
 (* `completed` word (crates/engine/src/executor/route.rs,                  *)
 (* crates/engine/src/worker/sequences.rs). Its guarantees are the buffer   *)
-(* pool model's assumptions A1 to A4 (specs/buffer-pool.md §9, §17).       *)
+(* pool model's assumptions A1 to A4 (../buffer-pool/README.md).           *)
 (*                                                                         *)
 (* Every job goes to every rank, in one order (`Route`'s lock): a batch,   *)
 (* numbered from 1 in the order handed; a completion to map, which writes  *)

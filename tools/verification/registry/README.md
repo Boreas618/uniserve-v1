@@ -1,6 +1,6 @@
 # The Registry machine design model and Verus handle-table proof
 
-The formal verification of `specs/core.md` §3.1, §4.3, and §6.2 (`Registry` and `Handles<T>`, in the engine): per-instance handle tables (`lend`, `adopt`, `derive`, `downgrade`, `check`/`borrow`, `release`, `end_call`), hierarchical path registration (`register` while preparing, longest-prefix `resolve`, stack-popping `unregister` falling back to covered registrations), and step-boundary registry lifecycle (`BeginStep`/`EndStep`, `Prepare`, `AbortPrepare`, `Switch`, `Commit`, `Rollback`), plus in-place unbounded Verus proofs directly on the shipped `core/src/handles.rs` and `core/src/registry.rs` (no duplicate copy under `verus/`). Nothing here needs a device.
+The formal verification of the engine's handle tables and registry ([Model packages](../../docs/architecture.md#model-packages); `Registry` and `Handles<T>`, in the engine): per-instance handle tables (`lend`, `adopt`, `derive`, `downgrade`, `check`/`borrow`, `release`, `end_call`), hierarchical path registration (`register` while preparing, longest-prefix `resolve`, stack-popping `unregister` falling back to covered registrations), and step-boundary registry lifecycle (`BeginStep`/`EndStep`, `Prepare`, `AbortPrepare`, `Switch`, `Commit`, `Rollback`), plus in-place unbounded Verus proofs directly on the shipped `core/src/handles.rs` and `core/src/registry.rs` (no duplicate copy under `verus/`). Nothing here needs a device.
 
 ## Layout
 

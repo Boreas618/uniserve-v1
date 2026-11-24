@@ -1,5 +1,5 @@
 -------------------------------- MODULE KvP2 --------------------------------
-(* P2 Integrity of specs/buffer-pool.md §17, as formulas over KvCore. *)
+(* P2 Integrity of the buffer pool, as formulas over KvCore.          *)
 EXTENDS KvCore
 
 (* P2 Integrity: a shared block is never private again, keeps its key, and *)

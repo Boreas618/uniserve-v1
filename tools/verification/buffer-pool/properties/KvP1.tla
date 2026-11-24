@@ -1,5 +1,5 @@
 -------------------------------- MODULE KvP1 --------------------------------
-(* P1 Isolation of specs/buffer-pool.md §17, as formulas over KvCore. *)
+(* P1 Isolation of the buffer pool, as formulas over KvCore.          *)
 EXTENDS KvCore
 
 (* P1 Isolation, the buffer pool's part: a free unit has no holder, and a  *)

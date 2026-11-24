@@ -1,7 +1,7 @@
 ------------------------------ MODULE Registry ------------------------------
 (***************************************************************************)
-(* The design model of EvoServe's Registry machine (specs/core.md §3.1,    *)
-(* §4.3, §6.2; specs/design.md §4.1, §8.2).                                *)
+(* The design model of EvoServe's Registry machine                         *)
+(* (docs/architecture.md, Model packages).                                 *)
 (*                                                                         *)
 (* Models three coupled responsibilities under an arbitrary environment:   *)
 (* 1. Per-instance handle tables (`lend`, `adopt`, `derive`, `downgrade`,  *)
@@ -68,7 +68,7 @@ NoReach ==
 AccessAllows(held, req) == (req = "Read") \/ (held = "Write")
 
 (***************************************************************************)
-(* Path resolution (isomorphic to specs/core/src/registry.rs).             *)
+(* Path resolution (isomorphic to core/src/registry.rs).                   *)
 (***************************************************************************)
 
 Resolves(T, k) == \E p \in Paths : k \in Covers[p] /\ Len(T[p]) > 0

@@ -1,6 +1,6 @@
 --------------------------- MODULE RegistrySafety ---------------------------
 (***************************************************************************)
-(* Safety properties R1 to R5 of Registry (specs/core.md §6.2).            *)
+(* Safety properties R1 to R5 of Registry.                                 *)
 (***************************************************************************)
 EXTENDS Registry
 

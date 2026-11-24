@@ -1,5 +1,5 @@
 -------------------------------- MODULE KvP8 --------------------------------
-(* P8 Placement of specs/buffer-pool.md §17, as formulas over KvCore.      *)
+(* P8 Placement of the buffer pool, as formulas over KvCore.               *)
 EXTENDS KvCore
 
 (* P8 Placement: a block is read only where its content is. A copy reads a *)
