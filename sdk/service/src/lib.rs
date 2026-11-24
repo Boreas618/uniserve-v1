@@ -24,6 +24,9 @@
 //! ([`Message`]). [`lock`] is the one way a thread takes a mutex, and [`wait`],
 //! [`wait_while`] and [`wait_timeout`] the one way it waits on a condition variable.
 //!
+//! A process finds a program it starts that is installed apart from it, such as the media
+//! component, by one rule ([`program`]).
+//!
 //! A process maps the files it reads in place, such as a checkpoint's shards, read-only
 //! ([`Mapping`]).
 //!
@@ -43,6 +46,7 @@ pub mod host;
 pub mod logging;
 mod mapping;
 pub mod msgpack;
+pub mod program;
 mod readiness;
 mod runtime;
 pub mod session;

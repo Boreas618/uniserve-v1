@@ -18,6 +18,12 @@ pub enum Error {
     #[error("media output requires the codec {0}, which the FFmpeg runtime does not provide")]
     MissingCodec(String),
 
+    /// The media component, the `evoserve-media` process that runs every FFmpeg call of a build
+    /// without the `ffmpeg` feature, is not installed where this process finds it
+    /// (`service::program::MEDIA`). The message names how a host installs it.
+    #[error(transparent)]
+    Missing(service::program::Missing),
+
     /// Reading a condition's media failed at the operating system.
     #[error("{context}: {source}")]
     Io {
