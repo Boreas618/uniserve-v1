@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+form_urlencoded.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 evoserve.workspace = true
