@@ -52,6 +52,9 @@ test = [
     "safetensors",
     "torch>=2.13,<2.14",
     "transformers>=4.57.1",
+    # The Dynamo case states the checkpoint's files in its worker's model card with their
+    # BLAKE3 checksums, which Dynamo's frontend verifies.
+    "blake3>=1.0",
 ]
 dev = [
     "build>=1.2",

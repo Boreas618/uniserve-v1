@@ -1,0 +1,502 @@
+"""The deployment as a worker of NVIDIA Dynamo, against Dynamo's own services.
+
+Qwen3-30B-A3B serves as a deployment crate whose ``main`` registers the model
+package ``packages/qwen3`` and calls ``dynamo::register_with``: its
+controller registers the deployment in Dynamo's discovery through a real etcd
+(``--etcd``) and applies the decisions of Dynamo's planner, which the case
+publishes through Dynamo's own virtual connector, and Dynamo's frontend
+(``python -m dynamo.frontend`` of ``--dynamo-python``) discovers it. Without
+either option the cases are skipped.
+
+- **Registration.** The worker's instance (``v1/instances/<ns>/backend/
+  generate/<id>``, its request plane at the deployment's listener) and its
+  model card (``v1/mdc/...``, with the checkpoint's files and their BLAKE3
+  checksums) are held by one etcd lease whose id is the instance id, and the
+  frontend lists the served model.
+- **Keep-alive.** The lease outlives its time to live several times over.
+- **Planner.** A decision that asks for the replicas the deployment serves is
+  acknowledged (``scaled_decision_id``); on two GPUs, a decision for two
+  decode workers becomes the deployment's ``data_parallel_size`` through an
+  update and is acknowledged once it serves.
+- **Retirement.** As the deployment stops, the worker deletes its instance
+  and then revokes its lease, which removes its card: discovery forgets it at
+  once, not when its lease would have lapsed.
+
+Each case registers in a namespace of its own, so cases that share the etcd
+read none of each other's records.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import signal
+import subprocess
+import time
+import urllib.request
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import blake3
+import pytest
+from evoserve_testing import admin, packages
+from evoserve_testing.assets import CHECKPOINTS
+from evoserve_testing.deployments import Deployments, free_port
+from evoserve_testing.servers import Server
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.gpu,
+    pytest.mark.model("qwen3"),
+]
+
+#: The deployment's served model name.
+NAME = "qwen3-dynamo"
+
+#: The worker's lease's time to live, in seconds: short, so that the case
+#: sees it renewed several times over and sees a retirement come well before
+#: the lease would lapse.
+LEASE_TTL_S = 15
+
+#: The tokens of one KV page the card states (``kv_cache_config.block_size``).
+BLOCK_SIZE = 64
+
+#: How long Dynamo's frontend may take to list a registered model, in
+#: seconds: it fetches and verifies the card's files first.
+DISCOVERED_S = 120
+
+#: How long a planner decision that changes the replicas may take to be
+#: acknowledged, in seconds: an update that loads the model on the new
+#: replica's GPU.
+SCALED_S = 1200
+
+#: The card's checked files, as Dynamo's ``ModelDeploymentCard`` names them:
+#: each field, its file type and the checkpoint's file.
+CARD_FILES = (
+    ("model_info", "hf_config_json", "config.json"),
+    ("tokenizer", "hf_tokenizer_json", "tokenizer.json"),
+    ("prompt_formatter", "hf_tokenizer_config_json", "tokenizer_config.json"),
+    ("gen_config", "hf_generation_config_json", "generation_config.json"),
+)
+
+#: The deployment's ``main``: the model package and the Dynamo worker, whose
+#: settings the case formats in.
+MAIN = """
+const FILES: &str = r#"{files}"#;
+
+fn main() {
+    qwen3::register();
+    let mut settings =
+        dynamo::Settings::new("{etcd}", "{address}", {block_size});
+    settings.namespace = "{namespace}".to_owned();
+    settings.served_model_name = Some("{name}".to_owned());
+    settings.lease_ttl = evoserve::time::Duration::from_secs({ttl});
+    settings.files = serde_json::from_str(FILES).expect("a JSON object");
+    dynamo::register_with(settings);
+}
+"""
+
+#: Publishes planner decisions through Dynamo's virtual connector, as
+#: Dynamo's planner does, and waits for each to be acknowledged: argv is the
+#: namespace, the decode workers of each decision (comma-separated) and the
+#: seconds each may take. Prints one JSON line a decision. The decisions'
+#: keys are held by the connector's runtime, so it runs until the last is
+#: acknowledged or its wait ends.
+PLANNER = """
+import asyncio, json, sys, time
+from dynamo._core import DistributedRuntime, VirtualConnectorCoordinator
+
+async def main(namespace, decodes, wait_s):
+    runtime = DistributedRuntime(
+        asyncio.get_running_loop(), "etcd", "tcp", event_plane="zmq"
+    )
+    try:
+        planner = VirtualConnectorCoordinator(runtime, namespace, 1, wait_s, 5)
+        await planner.async_init()
+        for decode in decodes:
+            await planner.update_scaling_decision(None, decode)
+            decision = planner.read_state()
+            ended = time.monotonic() + wait_s
+            acknowledged = await planner.is_scaling_ready()
+            while not acknowledged and time.monotonic() < ended:
+                await asyncio.sleep(1)
+                acknowledged = await planner.is_scaling_ready()
+            print(json.dumps({
+                "decision_id": decision.decision_id,
+                "num_decode_workers": decision.num_decode_workers,
+                "acknowledged": acknowledged,
+            }), flush=True)
+    finally:
+        runtime.shutdown()
+
+asyncio.run(main(
+    sys.argv[1], [int(n) for n in sys.argv[2].split(",")], int(sys.argv[3])
+))
+"""
+
+
+class Etcd:
+    """etcd's v3 JSON gateway at ``host:port``: keys and values cross it in
+    base64, 64-bit integers as decimal strings.
+    """  # noqa: D205
+
+    def __init__(self, endpoint: str) -> None:
+        self.url = f"http://{endpoint}"
+
+    def call(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        """The gateway's answer to `body` at `path`."""
+        request = urllib.request.Request(
+            self.url + path,
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read())
+
+    def range(self, prefix: str) -> dict[str, tuple[Any, int]]:
+        """Every key under `prefix`, with its value read as JSON and the
+        lease that holds it (0 for none).
+        """  # noqa: D205
+        end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        answer = self.call(
+            "/v3/kv/range",
+            {"key": encode(prefix), "range_end": encode(end)},
+        )
+        return {
+            decode(pair["key"]): (
+                json.loads(decode(pair.get("value", ""))),
+                int(pair.get("lease", 0)),
+            )
+            for pair in answer.get("kvs", [])
+        }
+
+    def revision(self) -> int:
+        """The store's revision now."""
+        answer = self.call("/v3/kv/range", {"key": encode("\0")})
+        return int(answer["header"]["revision"])
+
+    def remaining_s(self, lease: int) -> int:
+        """The seconds lease `lease` has left; -1 once it is gone."""
+        answer = self.call("/v3/lease/timetolive", {"ID": str(lease)})
+        return int(answer["TTL"])
+
+    def deletions(self, prefix: str, since: int) -> list[tuple[int, str]]:
+        """The deletions of keys under `prefix` after revision `since`, as
+        ``(revision, key)``, in the order etcd applied them.
+        """  # noqa: D205
+        end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        create = {
+            "create_request": {
+                "key": encode(prefix),
+                "range_end": encode(end),
+                "start_revision": str(since + 1),
+            }
+        }
+        request = urllib.request.Request(
+            self.url + "/v3/watch",
+            data=json.dumps(create).encode(),
+            headers={"content-type": "application/json"},
+        )
+        # The watch streams one JSON object a batch and never ends: the
+        # history up to now arrives in the first batches.
+        deleted: list[tuple[int, str]] = []
+        with urllib.request.urlopen(request, timeout=10) as stream:
+            try:
+                for line in stream:
+                    result = json.loads(line)["result"]
+                    for event in result.get("events", []):
+                        if event.get("type") == "DELETE":
+                            kv = event["kv"]
+                            deleted.append(
+                                (int(kv["mod_revision"]), decode(kv["key"]))
+                            )
+                    if not result.get("created") and deleted:
+                        break
+            except TimeoutError:
+                pass
+        return deleted
+
+
+def encode(text: str) -> str:
+    """`text` in base64, as the gateway carries bytes."""
+    return base64.b64encode(text.encode()).decode()
+
+
+def decode(text: str) -> str:
+    """The text of the gateway's base64 `text`."""
+    return base64.b64decode(text).decode()
+
+
+def card_files() -> dict[str, Any]:
+    """The card's checked files (:data:`CARD_FILES`): each the checkpoint's
+    file by its path, with its BLAKE3 checksum and size, which Dynamo's
+    frontend verifies before it reads the file.
+    """  # noqa: D205
+    files: dict[str, Any] = {}
+    for field, kind, name in CARD_FILES:
+        path = CHECKPOINTS["qwen3"].file(name).resolve()
+        content = path.read_bytes()
+        files[field] = {
+            kind: {
+                "path": str(path),
+                "checksum": f"blake3:{blake3.blake3(content).hexdigest()}",
+                "size": len(content),
+            }
+        }
+    return files
+
+
+@contextmanager
+def frontend(
+    dynamo_python: Path, etcd: str, namespace: str, log: Path
+) -> Iterator[str]:
+    """Dynamo's frontend over `etcd`, discovering the models of
+    `namespace`, until the block ends; its HTTP base URL.
+    """  # noqa: D205
+    port = free_port()
+    environment = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ["HOME"],
+        "ETCD_ENDPOINTS": f"http://{etcd}",
+        "DYN_DISCOVERY_BACKEND": "etcd",
+        "DYN_REQUEST_PLANE": "tcp",
+    }
+    with log.open("wb") as output:
+        process = subprocess.Popen(
+            [
+                str(dynamo_python),
+                "-m",
+                "dynamo.frontend",
+                "--http-host",
+                "127.0.0.1",
+                "--http-port",
+                str(port),
+                "--namespace",
+                namespace,
+            ],
+            env=environment,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+def listed(base_url: str) -> list[str]:
+    """The models a frontend lists; none while it does not answer."""
+    try:
+        with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5) as r:
+            return [model["id"] for model in json.loads(r.read())["data"]]
+    except OSError:
+        return []
+
+
+def plan(
+    dynamo_python: Path,
+    etcd: str,
+    namespace: str,
+    decodes: list[int],
+    wait_s: float,
+) -> list[dict[str, Any]]:
+    """Each decision of `decodes` decode workers as Dynamo's planner
+    publishes it (:data:`PLANNER`), and whether it was acknowledged within
+    `wait_s` seconds.
+    """  # noqa: D205
+    environment = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ["HOME"],
+        "ETCD_ENDPOINTS": f"http://{etcd}",
+        "DYN_DISCOVERY_BACKEND": "etcd",
+    }
+    ran = subprocess.run(
+        [
+            str(dynamo_python),
+            "-c",
+            PLANNER,
+            namespace,
+            ",".join(str(decode) for decode in decodes),
+            str(round(wait_s)),
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=wait_s * len(decodes) + 120,
+        check=False,
+    )
+    assert ran.returncode == 0, ran.stderr[-4000:]
+    return [json.loads(line) for line in ran.stdout.splitlines() if line]
+
+
+@contextmanager
+def worker(
+    deployments: Deployments, repository: Path, etcd: str, namespace: str
+) -> Iterator[tuple[Server, str]]:
+    """The deployment registered as a Dynamo worker in `namespace` of
+    `etcd`, until the block ends, and the address frontends reach its request
+    plane at: its client listener, at a port the case chooses, since the
+    address is part of its ``main``.
+    """  # noqa: D205
+    port = free_port()
+    address = f"127.0.0.1:{port}"
+    main = (
+        MAIN.replace("{files}", json.dumps(card_files()))
+        .replace("{etcd}", etcd)
+        .replace("{address}", address)
+        .replace("{block_size}", str(BLOCK_SIZE))
+        .replace("{namespace}", namespace)
+        .replace("{name}", NAME)
+        .replace("{ttl}", str(LEASE_TTL_S))
+    )
+    config = {
+        "model": CHECKPOINTS["qwen3"].model,
+        "served_model_name": NAME,
+        "max_model_len": 4096,
+        "admin_config": {"host": "127.0.0.1", "port": port},
+        "server_config": {"egress": [etcd]},
+        "kv_cache_config": {"block_size": BLOCK_SIZE},
+    }
+    with deployments.serve(
+        config,
+        name="dynamo",
+        dependencies={
+            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+            "qwen3": {"path": str(packages.package_dir(repository, "qwen3"))},
+            "dynamo": {"path": str(packages.package_dir(repository, "dynamo"))},
+            "serde_json": "1",
+        },
+        main=main,
+    ) as server:
+        yield server, address
+
+
+def registered(
+    etcd: Etcd, namespace: str
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """The one instance and the one card registered in `namespace`, and
+    the lease that holds them both.
+    """  # noqa: D205
+    instances = etcd.range(f"v1/instances/{namespace}/")
+    cards = etcd.range(f"v1/mdc/{namespace}/")
+    assert len(instances) == 1, instances
+    assert len(cards) == 1, cards
+    ((instance, instance_lease),) = instances.values()
+    ((card, card_lease),) = cards.values()
+    assert instance_lease == card_lease != 0, (instance_lease, card_lease)
+    return instance, card, instance_lease
+
+
+def test_the_worker_registers_stays_registered_and_leaves_discovery(
+    deployments: Deployments,
+    repository: Path,
+    etcd: str,
+    dynamo_python: Path,
+    tmp_path: Path,
+) -> None:
+    """The deployment registers its instance and card under one lease, the
+    frontend lists it, the lease outlives its time to live, a planner
+    decision for the replicas it serves is acknowledged, and as it stops it
+    leaves discovery before its lease would lapse.
+    """  # noqa: D205
+    namespace = f"dynamo-{uuid.uuid4().hex[:8]}"
+    store = Etcd(etcd)
+    log = tmp_path / "frontend.log"
+    with (
+        frontend(dynamo_python, etcd, namespace, log) as url,
+        worker(deployments, repository, etcd, namespace) as (server, address),
+    ):
+        server.wait_until(
+            lambda: store.range(f"v1/instances/{namespace}/"),
+            30,
+            "the worker registered no instance",
+        )
+        instance, card, lease = registered(store, namespace)
+        ident = instance["instance_id"]
+        assert ident == lease
+        assert instance["transport"] == {
+            "tcp": f"{address}/{ident:x}/{namespace}/backend/generate"
+        }
+        assert instance["request_plane_codec"] == "json"
+        stated = card["card_json"]
+        assert stated["display_name"] == NAME
+        assert stated["kv_cache_block_size"] == BLOCK_SIZE
+        assert stated["context_length"] == 4096
+        assert stated["worker_type"] == "aggregated"
+        assert stated["runtime_config"]["data_parallel_size"] == 1
+        assert stated["tokenizer"] == card_files()["tokenizer"]
+
+        # Dynamo's frontend verifies the card's files and lists the model.
+        server.wait_until(
+            lambda: NAME in listed(url),
+            DISCOVERED_S,
+            f"the frontend did not list {NAME}",
+        )
+
+        # The lease is renewed past its time to live, several times over.
+        time.sleep(server.scaled(3 * LEASE_TTL_S))
+        assert registered(store, namespace)[2] == lease
+        assert store.remaining_s(lease) > 0
+
+        # A decision for the replicas the deployment serves is acknowledged
+        # as it stands.
+        wait_s = server.scaled(60)
+        (decision,) = plan(dynamo_python, etcd, namespace, [1], wait_s)
+        assert decision["acknowledged"], decision
+        assert admin.current(server).config.get("data_parallel_size", 1) == 1
+
+        before_stop = store.revision()
+        stopped_at = time.monotonic()
+        server.stop()
+        stopped_s = time.monotonic() - stopped_at
+
+    # The worker deleted its instance, then revoked its lease, which deleted
+    # its card at a later revision; it was gone before the lease could lapse.
+    deleted = store.deletions("v1/", before_stop)
+    keys = [key for _, key in deleted]
+    instance_key = f"v1/instances/{namespace}/backend/generate/{ident:x}"
+    card_key = f"v1/mdc/{namespace}/backend/generate/{ident:x}"
+    assert instance_key in keys and card_key in keys, deleted
+    revisions = {key: revision for revision, key in deleted}
+    assert revisions[instance_key] < revisions[card_key], deleted
+    assert store.remaining_s(lease) == -1
+    assert stopped_s < LEASE_TTL_S, stopped_s
+
+
+@pytest.mark.gpus(2)
+def test_a_planner_decision_becomes_the_deployments_replicas(
+    deployments: Deployments,
+    repository: Path,
+    etcd: str,
+    dynamo_python: Path,
+) -> None:
+    """A decision of Dynamo's planner for two decode workers updates the
+    deployment of one replica to two (``data_parallel_size``), and is
+    acknowledged once the two serve.
+    """  # noqa: D205
+    namespace = f"dynamo-{uuid.uuid4().hex[:8]}"
+    store = Etcd(etcd)
+    with worker(deployments, repository, etcd, namespace) as (server, _):
+        server.wait_until(
+            lambda: store.range(f"v1/instances/{namespace}/"),
+            30,
+            "the worker registered no instance",
+        )
+        (decision,) = plan(
+            dynamo_python, etcd, namespace, [2], server.scaled(SCALED_S)
+        )
+        assert decision["acknowledged"], decision
+        current = admin.current(server)
+        assert current.config["data_parallel_size"] == 2, current
+        # The deployment stays registered as the one worker across the update.
+        registered(store, namespace)
