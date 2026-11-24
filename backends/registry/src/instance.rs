@@ -1,5 +1,5 @@
-//! The wasmtime backend for package modules: compiles modules (rejecting non-`evoserve` imports
-//! per W1), hosts `evoserve-builtins` and the deployment module in one `Store`, enforces fuel,
+//! The wasmtime backend for package modules: compiles modules (rejecting every import but the
+//! `evoserve` module's, so a module reaches the host through the base's imports alone), hosts `evoserve-builtins` and the deployment module in one `Store`, enforces fuel,
 //! memory, and epoch deadlines, checks every handle call in the calling instance's own
 //! `evoserve_core::Handles` table, and seals the registration table when `main` returns.
 
@@ -74,7 +74,7 @@ impl std::fmt::Debug for Module {
 
 impl Module {
     /// Compiles the module `bytes` once they are verified to import only from `"evoserve"` (no
-    /// WASI, W1) and to speak this base's SDK.
+    /// WASI) and to speak this base's SDK.
     ///
     /// # Errors
     ///
@@ -102,7 +102,7 @@ impl Module {
     /// wasmtime then maps. Code that does not verify (another writer's, a damaged file, code
     /// renamed from another module's name) is never deserialized: the bytes are compiled again
     /// and the code replaced. A directory that cannot be written leaves the module compiled in
-    /// memory, as `new` compiles it. The bytes are checked (W1, the SDK's ABI) before any code is
+    /// memory, as `new` compiles it. The bytes are checked (their imports, the SDK's ABI) before any code is
     /// read or kept.
     ///
     /// # Errors
@@ -1064,7 +1064,7 @@ fn fault_trap(caller: &mut Caller<'_, StoreState>, fault: Fault) -> wasmtime::Er
 /// Checks the module `bytes` before anything compiles, reads or keeps code of them: they speak
 /// the encodings of this base's SDK (a module speaks those of the SDK it was built against, and
 /// only one of this base's SDK reads and writes what this base does), and they import only from
-/// `"evoserve"` (W1), as the bytes themselves state it.
+/// `"evoserve"`, as the bytes themselves state it.
 ///
 /// # Errors
 ///

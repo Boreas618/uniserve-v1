@@ -1,5 +1,5 @@
-//! Each node's copy of the source a deployment's module is built from (the architecture documentation,
-//! §8.1).
+//! Each node's copy of the source a deployment's module is built from (`docs/architecture.md`,
+//! "The deployment's module").
 //!
 //! A deployment of several nodes serves one package, which the command names on the leader's
 //! host. The leader keeps a copy of what the package's module is built from (the root package,

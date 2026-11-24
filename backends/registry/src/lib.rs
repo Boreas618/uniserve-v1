@@ -138,7 +138,7 @@ pub fn compiling<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 /// The process's one wasmtime engine, with fuel metering and epoch interruption enabled.
 ///
 /// Spawns one daemon ticker thread (`evoserve-epoch`) incrementing the engine's epoch every
-/// [`EPOCH_TICK_MS`] milliseconds so runaway calls trap within their wall-clock deadline (`W1`).
+/// [`EPOCH_TICK_MS`] milliseconds so runaway calls trap within their wall-clock deadline.
 ///
 /// # Errors
 ///
