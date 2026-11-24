@@ -324,7 +324,7 @@ FP8_QUANTIZE = {"fp8_quantize.py": "linear/fp8/fp8_quantize.py"}
 NVFP4_QUANTIZE = {"nvfp4_quantize.py": "linear/nvfp4/nvfp4_quantize.py"}
 NVFP4_GEMM = {
     "build.py": "linear/nvfp4/build.py",
-    "nvfp4_gemm.patch": "linear/nvfp4/nvfp4_gemm.patch",
+    "nvfp4_gemm.py": "linear/nvfp4/nvfp4_gemm.py",
     "entry.cpp": "linear/nvfp4/entry.cpp",
     "nvfp4_gemm.h": "linear/nvfp4/nvfp4_gemm.h",
 }
