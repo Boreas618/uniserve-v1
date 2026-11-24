@@ -869,6 +869,42 @@ impl Replica {
         *service::lock(&self.served) = Some(args);
     }
 
+    /// States `revision`, the revision the deployment converged to, to the replica's running
+    /// engine and to the arguments a relaunch of it starts from.
+    ///
+    /// An engine labels each scheduler report with the revision of the step values it last took
+    /// (`SchedulerStats.revision`, `Tuning.revision`), and the observation store writes the
+    /// report's probe samples under that revision. A change that keeps the engine running
+    /// without new step values (a program or generation update, a change of the daemon's own
+    /// options, no change at all) would otherwise leave the engine reporting the revision
+    /// before it while the daemon serves the new one. The step values are the served
+    /// configuration's, so the schedulers take the same values again under the new revision.
+    ///
+    /// A replica with no running engine or no served arguments has nothing to state. An engine
+    /// that does not take the values keeps labelling its reports with the revision it last
+    /// took; the change has converged regardless, so that is logged, not returned.
+    pub(crate) async fn serve_revision(&self, revision: u64) {
+        let Some(client) = self.client() else {
+            return;
+        };
+        let tuning = {
+            let mut served = service::lock(&self.served);
+            let Some(served) = served.as_mut() else {
+                return;
+            };
+            served.revision = revision;
+            proto::config::Tuning::of(&served.engine_config, revision)
+        };
+
+        if let Err(error) = client.operate(EngineOp::Tune(tuning)).await {
+            warn!(
+                %error,
+                revision,
+                "the engine's reports keep the revision of the step values it last took"
+            );
+        }
+    }
+
     /// Binds this replica to the deployment's engine control.
     pub(crate) fn set_control(&self, control: Arc<EngineControl>) {
         let _ = self.control.set(control);

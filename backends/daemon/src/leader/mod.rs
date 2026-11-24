@@ -89,6 +89,14 @@ impl Leader {
         self.replicas.list()
     }
 
+    /// States `revision`, the revision the deployment converged to, to every replica's running
+    /// engine, whose reports then carry it ([`Replica::serve_revision`]).
+    pub(crate) async fn serve_revision(&self, revision: u64) {
+        for replica in self.replicas() {
+            replica.serve_revision(revision).await;
+        }
+    }
+
     /// Returns an `EngineClient` for any currently serving replica (falling back to any replica).
     pub(crate) fn any_client(&self) -> Option<Arc<EngineClient>> {
         self.replicas
