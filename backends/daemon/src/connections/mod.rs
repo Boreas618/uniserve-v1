@@ -259,6 +259,9 @@ struct LiveConnection {
     /// The unread bytes the last handler call said its frame needs at least
     /// ([`ByteDecision::NeedBytes`]); 0 when any new byte may complete it.
     awaited: usize,
+    /// Whether the peer of a dialed connection sent bytes or closed its side since it was
+    /// dialed: what ends a response delivered there ([`ConnectionManager::peer_spoke`]).
+    heard: watch::Sender<bool>,
 }
 
 enum Outbound {
@@ -1133,6 +1136,28 @@ impl ConnectionManager {
         }
     }
 
+    /// Waits until the peer of dialed connection `id` sends bytes or closes its side, or `id`
+    /// closes: at once when it already did or `id` is not live. A response delivered on a
+    /// dialed connection (`Request::reply_to`) goes one way, so whatever its peer sends back
+    /// asks to end it (Dynamo's response plane sends only its `stop` and `kill` control
+    /// messages). Never resolves for an accepted connection, whose peer's bytes are requests.
+    pub(crate) async fn peer_spoke(&self, id: ConnId) {
+        let heard = {
+            let state = service::lock(&self.state);
+            state
+                .live
+                .get(&id)
+                .map(|conn| conn.dialed.is_some().then(|| conn.heard.subscribe()))
+        };
+        let mut heard = match heard {
+            Some(Some(heard)) => heard,
+            Some(None) => return std::future::pending().await,
+            None => return,
+        };
+        // The sender goes with the connection: a closed connection ends the wait too.
+        let _ = heard.wait_for(|heard| *heard).await;
+    }
+
     /// Number of currently tracked live connections.
     #[cfg(test)]
     pub(crate) fn open_count(&self) -> usize {
@@ -1184,6 +1209,7 @@ impl ConnectionManager {
                 io: Some(io),
                 shutdown,
                 awaited: 0,
+                heard: watch::Sender::new(false),
             },
         );
     }
@@ -1341,6 +1367,7 @@ impl ConnectionManager {
             let dialed = conn.dialed.is_some();
             let buffered = state.machine.unread(id).len();
             if dialed {
+                conn.heard.send_replace(true);
                 // A package reads a dialed connection's bytes when it asks: they wait in the
                 // machine, bounded as a request is, and a peer that sends more than a package
                 // reads loses the connection rather than the daemon its memory.

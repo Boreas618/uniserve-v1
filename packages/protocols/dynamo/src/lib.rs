@@ -6,7 +6,9 @@
 //!   there. The response stream goes over a connection the worker dials back to the frontend's
 //!   response server, which the control header's `connection_info` names: the handler asks the
 //!   base to deliver the response there (`Request::reply_to`), opened by Dynamo's handshake and
-//!   prologue, then each output, `complete_final` and the sentinel ([`plane`], [`wire`]).
+//!   prologue, then each output, `complete_final` and the sentinel ([`plane`], [`wire`]). The
+//!   frontend cancels a stream by sending `stop` or `kill` on that connection, which the base
+//!   takes as the request's cancellation: the peer of a reply-to connection speaking.
 //! - [`Worker`], a controller, registers the worker in Dynamo's discovery through etcd (a lease,
 //!   its model card and its instance, renewed and revoked) and applies the decisions of Dynamo's
 //!   planner to the deployment's replicas ([`worker`]).

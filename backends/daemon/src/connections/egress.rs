@@ -256,6 +256,7 @@ impl ConnectionManager {
         match state.live.get_mut(&id) {
             Some(conn) if conn.dialed.is_some() => {
                 conn.eof = true;
+                conn.heard.send_replace(true);
                 true
             }
             _ => false,

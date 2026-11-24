@@ -24,6 +24,9 @@ either option the cases are skipped.
   decode workers becomes the deployment's ``data_parallel_size`` through an
   update and is acknowledged once it serves; the worker's lease holds
   throughout the update's preparation, and its card then states two ranks.
+- **Cancellation.** A client that closes a streamed completion midway
+  cancels it in the worker: the frontend sends ``kill`` or ``stop`` on the
+  response connection, and the request ends as aborted and holds nothing.
 - **Retirement.** As the deployment stops, the worker deletes its instance
   and then revokes its lease, which removes its card: discovery forgets it at
   once, not when its lease would have lapsed.
@@ -84,6 +87,14 @@ MAX_TOKENS = 512
 
 #: How long one chat completion through the frontend may take, in seconds.
 ANSWERED_S = 120
+
+#: The question the cancellation case asks: an answer far longer than the
+#: chunks its client reads before it goes away.
+LONG_QUESTION = (
+    "Write a detailed essay of two thousand words on the history of Paris."
+)
+LONG_TOKENS = 4000
+READ_CHUNKS = 8
 
 #: How long a planner decision that changes the replicas may take to be
 #: acknowledged, in seconds: an update that loads the model on the new
@@ -559,6 +570,107 @@ def test_the_worker_registers_stays_registered_and_leaves_discovery(
     assert revisions[instance_key] < revisions[card_key], deleted
     assert store.remaining_s(lease) == -1
     assert stopped_s < LEASE_TTL_S, stopped_s
+
+
+def in_flight(server: Server) -> float:
+    """The requests in flight on the deployment's replicas, as the leader
+    last sampled them.
+    """  # noqa: D205
+    return sum(
+        sample.value
+        for sample in admin.gauge(
+            server, "evoserve_requests_in_flight", sampled=True
+        )
+    )
+
+
+def test_a_client_that_goes_away_cancels_its_request_in_the_worker(
+    deployments: Deployments,
+    repository: Path,
+    etcd: str,
+    dynamo_python: Path,
+    tmp_path: Path,
+) -> None:
+    """A client that closes a streamed chat completion through the frontend
+    midway cancels the request in the worker: the frontend sends its
+    cancellation on the response connection, the request ends there as
+    aborted, holds nothing in the deployment any more, and the worker serves
+    the next request.
+    """  # noqa: D205
+    namespace = f"dynamo-{uuid.uuid4().hex[:8]}"
+    responses = f"127.0.0.1:{free_port()}"
+    log = tmp_path / "frontend.log"
+    with (
+        frontend(dynamo_python, etcd, namespace, log, responses) as url,
+        worker(deployments, repository, etcd, namespace, responses) as (
+            server,
+            _,
+        ),
+    ):
+        server.wait_until(
+            lambda: NAME in listed(url),
+            DISCOVERED_S,
+            f"the frontend did not list {NAME}",
+        )
+        assert (
+            admin.counter(
+                server, "evoserve_requests_total", finish_reason="abort"
+            )
+            == 0
+        )
+
+        # A long answer, streamed: the client reads its first chunks, then
+        # goes away while the worker still generates.
+        body = {
+            "model": NAME,
+            "messages": [{"role": "user", "content": LONG_QUESTION}],
+            "max_tokens": LONG_TOKENS,
+            "temperature": 0,
+            "stream": True,
+        }
+        request = urllib.request.Request(
+            f"{url}/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"content-type": "application/json"},
+        )
+        response = urllib.request.urlopen(request, timeout=ANSWERED_S)
+        chunks = 0
+        for line in response:
+            if line.startswith(b"data:"):
+                chunks += 1
+            if chunks == READ_CHUNKS:
+                break
+        response.close()
+        assert chunks == READ_CHUNKS
+
+        # The worker ends the request as aborted, long before its bound, and
+        # holds nothing of it.
+        server.wait_until(
+            lambda: (
+                admin.counter(
+                    server, "evoserve_requests_total", finish_reason="abort"
+                )
+                == 1
+            ),
+            server.scaled(30),
+            "the worker did not end the request as aborted",
+        )
+        server.wait_until(
+            lambda: in_flight(server) == 0,
+            server.scaled(30),
+            "the cancelled request is still in flight",
+        )
+        assert (
+            admin.counter(
+                server, "evoserve_requests_total", finish_reason="length"
+            )
+            == 0
+        )
+
+        # The worker serves the next request whole.
+        whole, reason = chat(url, stream=False)
+        assert "Paris" in whole, whole
+        assert reason == "stop", reason
 
 
 @pytest.mark.gpus(2)

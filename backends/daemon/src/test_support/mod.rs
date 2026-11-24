@@ -221,11 +221,24 @@ pub(crate) fn scripted_client_with(
                             }
                             _ => None,
                         };
+                        // An engine ends a request it is told to cancel, as cancelled.
+                        let cancelled =
+                            matches!(command.kind, Some(wire::command::Kind::Cancel(_)));
                         let _ = commanded.send(command);
                         match taken_over {
                             Some(named) => {
                                 events(&mut engine, id, script(Arrival::TakenOver(named)))
                             }
+                            None if cancelled => events(
+                                &mut engine,
+                                id,
+                                vec![Event::Finished {
+                                    reason: FinishReason::Cancelled,
+                                    stop_reason: None,
+                                    prompt_tokens: 0,
+                                    completion_tokens: 0,
+                                }],
+                            ),
                             None => Ok(()),
                         }
                     }

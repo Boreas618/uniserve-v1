@@ -941,6 +941,15 @@ async fn run_compute_loop(
         pause: mut pause_rx,
         registration: _registration,
     } = response;
+    // A response delivered on a dialed connection ends when its peer asks: its choices are
+    // cancelled, as a client's disconnect cancels them, which releases their engine requests.
+    let listened = Arc::clone(&conns);
+    let spoke = std::pin::pin!(async move { listened.peer_spoke(conn_id).await });
+    let mut spoke = spoke;
+    let cancelled = |choices: &mut Choices, conns: &ConnectionManager| {
+        choices.cancel();
+        conns.close_connection(conn_id);
+    };
 
     let send_timeout_504 = |conns: &ConnectionManager| {
         let response = http_error_response(
@@ -1013,9 +1022,15 @@ async fn run_compute_loop(
             }
             let (choice, at_ns, ev) = match lookahead.take() {
                 Some(next) => next,
-                None => match next_event(&mut choices, &mut pause_rx, head_deadline).await {
+                None => match next_event(&mut choices, &mut pause_rx, head_deadline, &mut spoke)
+                    .await
+                {
                     NextEvent::Event(Some((choice, ev))) => (choice, clock::now_unix_nanos(), ev),
                     NextEvent::Event(None) => return,
+                    NextEvent::Cancelled => {
+                        cancelled(&mut choices, &conns);
+                        return;
+                    }
                     NextEvent::Paused(reply_tx) => {
                         let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
                         return;
@@ -1090,19 +1105,24 @@ async fn run_compute_loop(
         // Every choice's events, until every choice ended or one failed.
         let mut collected = buffered;
         loop {
-            let (choice, ev) = match next_event(&mut choices, &mut pause_rx, head_deadline).await {
-                NextEvent::Event(Some(next)) => next,
-                NextEvent::Event(None) => break,
-                NextEvent::Paused(reply_tx) => {
-                    let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
-                    return;
-                }
-                NextEvent::Expired => {
-                    choices.cancel();
-                    send_timeout_504(&conns);
-                    return;
-                }
-            };
+            let (choice, ev) =
+                match next_event(&mut choices, &mut pause_rx, head_deadline, &mut spoke).await {
+                    NextEvent::Event(Some(next)) => next,
+                    NextEvent::Event(None) => break,
+                    NextEvent::Cancelled => {
+                        cancelled(&mut choices, &conns);
+                        return;
+                    }
+                    NextEvent::Paused(reply_tx) => {
+                        let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
+                        return;
+                    }
+                    NextEvent::Expired => {
+                        choices.cancel();
+                        send_timeout_504(&conns);
+                        return;
+                    }
+                };
             if !conns.is_live(conn_id) {
                 choices.cancel();
                 return;
@@ -1150,15 +1170,20 @@ enum NextEvent {
     Paused(tokio::sync::oneshot::Sender<Option<StreamHandoff>>),
     /// The response head's deadline passed first.
     Expired,
+    /// The peer of the connection the response is delivered on asked to end it
+    /// ([`ConnectionManager::peer_spoke`]).
+    Cancelled,
 }
 
 /// Waits for the next event of `choices` until the response head's `deadline` (none once the
 /// head left), unless an exec's pause (`pause`) comes first: a pause is answered before any event
-/// already waiting, so the response stops at the boundary it reached.
+/// already waiting, so the response stops at the boundary it reached. The peer of a response
+/// delivered elsewhere asking to end it (`spoke`) comes before any event too.
 async fn next_event(
     choices: &mut Choices,
     pause: &mut PauseRx,
     deadline: Option<tokio::time::Instant>,
+    spoke: &mut std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
 ) -> NextEvent {
     let event = async {
         match deadline {
@@ -1172,6 +1197,7 @@ async fn next_event(
     tokio::select! {
         biased;
         Ok(reply) = &mut *pause => NextEvent::Paused(reply),
+        () = spoke.as_mut() => NextEvent::Cancelled,
         next = event => next,
     }
 }

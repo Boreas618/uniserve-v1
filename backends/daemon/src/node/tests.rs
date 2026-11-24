@@ -433,6 +433,90 @@ async fn a_response_delivered_elsewhere_goes_to_a_dialed_connection() {
         .unwrap();
 }
 
+/// The peer of a response delivered elsewhere asks to end it by sending on the dialed
+/// connection (Dynamo's response plane sends `stop` or `kill` there): the response's request is
+/// cancelled in its engine and the dialed connection closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_speaks_on_a_delivered_response_cancels_its_request() {
+    use tokio::net::TcpListener;
+
+    let home = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home_address = home.local_addr().unwrap().to_string();
+    // The request generates one token and goes on generating.
+    let (client, engine) = scripted_client(1, |_| {
+        vec![proto::request::Event::TextToken {
+            id: 7,
+            logprob: None,
+        }]
+    });
+    let mut config = Config {
+        model: Some(SERVED_MODEL.to_owned()),
+        ..Config::default()
+    };
+    config.server_config.egress = vec![home_address.clone()];
+    let leader = Arc::new(crate::test_support::leader_serving(
+        config,
+        crate::config::ModelKind::Chat,
+        vec![Arc::new(client)],
+    ));
+    let shutdown = CancellationToken::new();
+    let (address, node) = serve_node(leader, &shutdown).await;
+
+    let mut requests = TcpStream::connect(&address).await.unwrap();
+    requests
+        .write_all(format!("REPLY {home_address}\n").as_bytes())
+        .await
+        .unwrap();
+    let (mut delivered, _) = tokio::time::timeout(Duration::from_secs(10), home.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"EVENT\n") {
+        let mut chunk = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(10), delivered.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "{:?}", String::from_utf8_lossy(&response));
+        response.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(String::from_utf8_lossy(&response), "PREAMBLE\nEVENT\n");
+
+    // The peer asks to end the response: its request is cancelled and the connection closes.
+    delivered.write_all(b"stop").await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), delivered.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let cancelled = engine.commands.try_iter().any(|command| {
+            matches!(
+                command.kind,
+                Some(proto::request::wire::command::Kind::Cancel(_))
+            )
+        });
+        if cancelled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the engine was not told to cancel the request"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), node)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// Reads from `client` into `read` until it holds `delimiter`; returns the bytes through it.
 async fn read_until(client: &mut TcpStream, read: &mut Vec<u8>, delimiter: &[u8]) -> Vec<u8> {
     loop {
