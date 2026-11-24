@@ -21,6 +21,12 @@ pub struct ResolvedCheckpoint {
     /// Checkpoint-relative files the source checked the directory to hold (empty for a local
     /// directory, or a cached snapshot read without the Hub's listing).
     pub files: Vec<String>,
+    /// The locator locked at the commit the resolution read, which resolves to this directory
+    /// whatever the locator's revision names later: `hf://<owner>/<name>@<commit>[/<folder>]` for
+    /// a Hugging Face snapshot ([`HubAsset::locked`]); `None` for a local directory, read in
+    /// place, and for a source that states no commit.
+    #[serde(default)]
+    pub locked: Option<String>,
 }
 
 /// Pluggable backend for resolving checkpoint locators into local directories.
@@ -87,6 +93,7 @@ impl CheckpointSource for LocalSource {
             Ok(Some(ResolvedCheckpoint {
                 directory: path.to_path_buf(),
                 files: Vec::new(),
+                locked: None,
             }))
         } else {
             Ok(None)
@@ -109,6 +116,7 @@ impl CheckpointSource for LocalSource {
         Ok(ResolvedCheckpoint {
             directory: path.to_path_buf(),
             files: Vec::new(),
+            locked: None,
         })
     }
 }
@@ -154,6 +162,7 @@ impl HubSource {
         Ok(ResolvedCheckpoint {
             directory: snapshot.directory().to_path_buf(),
             files: snapshot.files().to_vec(),
+            locked: Some(asset.locked(snapshot.commit())),
         })
     }
 
@@ -169,6 +178,7 @@ impl HubSource {
             .map(|snapshot| ResolvedCheckpoint {
                 directory: snapshot.directory().to_path_buf(),
                 files: snapshot.files().to_vec(),
+                locked: Some(asset.locked(snapshot.commit())),
             }))
     }
 }
@@ -309,6 +319,7 @@ mod tests {
             Ok(Some(ResolvedCheckpoint {
                 directory: self.directory.clone(),
                 files: vec!["config.json".to_owned()],
+                locked: None,
             }))
         }
 
@@ -320,6 +331,7 @@ mod tests {
             Ok(ResolvedCheckpoint {
                 directory: self.directory.clone(),
                 files: vec!["config.json".to_owned()],
+                locked: None,
             })
         }
     }

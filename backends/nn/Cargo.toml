@@ -15,7 +15,8 @@ tensor.workspace = true
 # The operators a fused function launches (arguments and keys), tensors over
 # retained and allocated device storage, the one dispatch point, collectives and profiler ranges.
 ops.workspace = true
-# The phase vocabulary of a kernel's selection key (`proto::module::PhaseKind`).
+# The phase vocabulary of a kernel's selection key (`proto::module::PhaseKind`), and the root file
+# a checkpoint states its format by (`proto::checkpoint::RootFile`).
 proto.workspace = true
 # The vocabulary a video model states its pipeline and its requests in, which the capabilities'
 # rule methods take and return (`evoserve::video`).

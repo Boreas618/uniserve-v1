@@ -501,30 +501,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The revision of the checkpoint `model` names, as a revision records it: the commit of the
-/// Hugging Face snapshot a repository name resolves to in the hub's cache (`refs/main`), or that
-/// a snapshot directory is; `None` for another directory, or a repository not yet downloaded.
-pub(crate) fn checkpoint_revision(model: &str) -> Option<String> {
-    let path = Path::new(model);
-    if path.is_absolute() || path.exists() {
-        let parent = path.parent()?.file_name()?;
-        return (parent == "snapshots")
-            .then(|| path.file_name()?.to_str().map(str::to_owned))
-            .flatten();
-    }
-    // The hub library's own cache convention: `HF_HUB_CACHE`, else `HF_HOME/hub`, else
-    // `~/.cache/huggingface/hub`.
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/huggingface/hub"))
-        })?;
-    let repository = format!("models--{}", model.replace('/', "--"));
-    let commit = std::fs::read_to_string(hub.join(repository).join("refs/main")).ok()?;
-    Some(commit.trim().to_owned())
-}
-
 /// The identity of the executable at `path`: its GNU build ID (the `NT_GNU_BUILD_ID` note the
 /// linker writes, a digest of the linked image), or, for an executable without one, the SHA-256
 /// of its bytes; lowercase hexadecimal.

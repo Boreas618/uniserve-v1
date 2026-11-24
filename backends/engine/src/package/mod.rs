@@ -43,6 +43,7 @@ use evoserve::objects::CheckpointObject;
 use evoserve::request::Request;
 use nn::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
 use nn::{ExpertExchange, TokenBatch, WeightLoader};
+use proto::checkpoint::RootFile;
 use registry::{
     Access, Argument, Budget, Extent, Handle, Handles, Koid, Module, ObjectEntry, Objects,
     Registry, Term, koid,
@@ -293,65 +294,53 @@ pub(crate) fn loader<'a>(
     Ok(WeightLoader::new(checkpoint, weights, None))
 }
 
-/// The checkpoint at `root` as a model package reads it: the shard set of a transformers
-/// checkpoint, whose `config.json` states its architecture, or the pipeline a diffusers modular
-/// pipeline's `modular_model_index.json` declares, each of its components from its own
-/// directory under `root` with its own shards (`nn::PipelineIndex::open`). A pipeline holds no
-/// shard set at its root.
+/// The checkpoint at `root` as a model package reads it, by the root file it is classified by
+/// (`proto::checkpoint::RootFile::of`, the rule the leader classified the launch by): the shard
+/// set of a transformers checkpoint, or the pipeline a diffusers modular pipeline's
+/// `modular_model_index.json` declares, each of its components from its own directory under
+/// `root` with its own shards (`nn::PipelineIndex::open`). A pipeline holds no shard set at its
+/// root.
 ///
 /// # Errors
 ///
 /// A directory that states neither, a pipeline component it does not hold, or shards that do
 /// not parse.
 pub(crate) fn open_checkpoint(root: &Path) -> nn::Result<nn::Checkpoint> {
-    if root.join(nn::RootFile::Config.name()).is_file() {
-        return nn::Checkpoint::open(root);
+    match RootFile::of(root).map_err(unstated)? {
+        RootFile::Config => nn::Checkpoint::open(root),
+        RootFile::ModularIndex => {
+            let source = nn::Source::Local(root.to_path_buf());
+            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?.open(&source)
+        }
     }
-    let source = nn::Source::Local(root.to_path_buf());
-    nn::PipelineIndex::read(&source, nn::RootFile::ModularIndex)?.open(&source)
 }
 
-/// The architecture the checkpoint states: the first of
-/// `architectures` in its `config.json`, or the class a diffusers pipeline's index names
-/// (`_class_name` of `model_index.json`, or of `modular_model_index.json` for a modular
-/// pipeline).
+/// The architecture the checkpoint at `checkpoint` states, read from the root file it is
+/// classified by (`proto::checkpoint::architecture`): the first of `architectures` in a
+/// transformers checkpoint's `config.json`, or the pipeline class a modular pipeline's
+/// `modular_model_index.json` names (`_class_name`).
 ///
 /// # Errors
 ///
-/// A checkpoint that holds none of these files, a file that cannot be read, or one that states
-/// no architecture.
+/// A checkpoint that holds neither file, a file that cannot be read, or one that states no
+/// architecture.
 pub(crate) fn architecture(checkpoint: &Path) -> nn::Result<String> {
-    let stated = [
-        ("config.json", "/architectures/0"),
-        ("model_index.json", "/_class_name"),
-        ("modular_model_index.json", "/_class_name"),
-    ];
-    let (path, pointer) = stated
-        .iter()
-        .map(|(file, pointer)| (checkpoint.join(file), *pointer))
-        .find(|(path, _)| path.is_file())
-        .ok_or_else(|| nn::Error::Checkpoint {
-            path: checkpoint.to_path_buf(),
-            problem: "it holds no config.json and no pipeline index".to_owned(),
-        })?;
-    let text = std::fs::read(&path).map_err(|source| nn::Error::Io {
-        path: path.clone(),
-        source,
-    })?;
-    let config: serde_json::Value =
-        serde_json::from_slice(&text).map_err(|error| nn::Error::Checkpoint {
-            path: path.clone(),
-            problem: error.to_string(),
-        })?;
+    proto::checkpoint::architecture(checkpoint).map_err(unstated)
+}
 
-    config
-        .pointer(pointer)
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| nn::Error::Checkpoint {
+/// A checkpoint the shared rule classifies no format or architecture of, as the model library
+/// states a refusal of it.
+fn unstated(error: proto::checkpoint::Error) -> nn::Error {
+    use proto::checkpoint::Error;
+
+    match error {
+        Error::Io { path, source } => nn::Error::Io { path, source },
+        Error::Unstated { path } => nn::Error::Checkpoint {
             path,
-            problem: "it states no architecture".to_owned(),
-        })
+            problem: "it holds neither config.json nor modular_model_index.json".to_owned(),
+        },
+        Error::Malformed { path, problem } => nn::Error::Checkpoint { path, problem },
+    }
 }
 
 /// Checks whether the deployment's `module` or the built-in packages' module `builtins`

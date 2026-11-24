@@ -1,7 +1,14 @@
-//! Engine launch configuration and checkpoint metadata resolution.
+//! Engine launch configuration and checkpoint resolution.
 //!
-//! Pure configuration-to-launch helpers shared by the leader's start, handoff adoption, and
-//! update paths, independent of live replicas. The daemon itself links no Hugging Face Hub
+//! A configuration's checkpoints are resolved once per revision ([`resolve_checkpoints`]): the
+//! model, its adapter and the base release a pipeline export continues, each to its local
+//! directory and the lock of the source it was read from ([`proto::checkpoint::Locks`]), and the
+//! model's format by the root file it is classified by ([`proto::checkpoint::RootFile`], the rule
+//! its engines open it by). The revision records the locks, and a revision started again
+//! resolves them rather than the references its package states, so it serves the weights it
+//! was resolved to. The configuration-to-launch helpers ([`prepare_engine`]) consume a
+//! resolution and read nothing remote, shared by the leader's start and update paths,
+//! independent of live replicas. The daemon itself links no Hugging Face Hub
 //! client, HTTP client, tokenizer, or model processor: checkpoint resolution
 //! and downloads run in the `evoserve-download` subprocess over a typed [`service::Connection`]
 //! socketpair, and model request/output processing runs in engine-hosted packages
@@ -10,7 +17,7 @@
 //! A resolution may download for a long time. The child reports every second that it is still
 //! resolving, so the daemon bounds its wait by the child's silence ([`DOWNLOAD_SILENCE`]) rather
 //! than by the transfer, and a wait that is cancelled or outlasts that silence ends the child
-//! (killed and reaped) before it reports the resolution failed. [`fetch_checkpoints`] runs the
+//! (killed and reaped) before it reports the resolution failed. [`resolve_checkpoints`] runs the
 //! downloads on the blocking pool for an async caller and cancels them when its future is
 //! dropped.
 
@@ -25,6 +32,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
+use proto::checkpoint::{Locks, RootFile};
 use service::{Cancellation, Connection, Message};
 
 use crate::config::{Config, ModelKind, Stated};
@@ -68,6 +76,9 @@ enum DownloadResponse {
         directory: PathBuf,
         #[serde(default)]
         files: Vec<String>,
+        /// The locator locked at the commit the resolution read; `None` for a local directory.
+        #[serde(default)]
+        locked: Option<String>,
     },
     NotFound,
     Error {
@@ -102,13 +113,31 @@ impl Message for DownloadResponse {
 /// How a locator is resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lookup {
-    /// From the local cache alone, without network I/O.
-    Cached,
     /// Through the child's sources, fetching what the cache lacks.
     Fetched,
-    /// As a pinned Hub release (`hf://<owner>/<name>@<revision>`), fetching what the cache lacks:
-    /// the child refuses anything else, a local path included.
+    /// As a pinned Hub release (`hf://<owner>/<name>@<revision>[/<folder>]`), fetching what the
+    /// cache lacks: the child refuses anything else, a local path included.
     Pinned,
+}
+
+/// A checkpoint as its resolution found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Resolved {
+    /// The local directory the engines open.
+    pub(crate) directory: PathBuf,
+    /// The locator locked at the commit the resolution read (`hf://<owner>/<name>@<commit>
+    /// [/<folder>]`); `None` for a directory read in place.
+    pub(crate) locked: Option<String>,
+}
+
+impl Resolved {
+    /// A directory read in place, which no lock names.
+    fn local(directory: &Path) -> Self {
+        Self {
+            directory: directory.to_path_buf(),
+            locked: None,
+        }
+    }
 }
 
 /// Supervised handle to a `evoserve-download` child process over a Unix socketpair, lifeline pipe,
@@ -199,11 +228,11 @@ impl DownloadClient {
         locator: &str,
         lookup: Lookup,
         cancel: Option<&Cancellation>,
-    ) -> anyhow::Result<Option<PathBuf>> {
+    ) -> anyhow::Result<Option<Resolved>> {
         let request = DownloadRequest::ResolveCheckpoint {
             locator: locator.to_owned(),
             files: None,
-            cache_only: lookup == Lookup::Cached,
+            cache_only: false,
             pinned: lookup == Lookup::Pinned,
         };
         if let Err(error) = self.connection.deliver(&request) {
@@ -236,7 +265,9 @@ impl DownloadClient {
             }
         };
         match response {
-            DownloadResponse::Checkpoint { directory, .. } => Ok(Some(directory)),
+            DownloadResponse::Checkpoint {
+                directory, locked, ..
+            } => Ok(Some(Resolved { directory, locked })),
             DownloadResponse::NotFound => Ok(None),
             DownloadResponse::Error { message } => {
                 bail!("resolving checkpoint `{locator}` failed: {message}");
@@ -345,198 +376,226 @@ pub(crate) fn request_counts() -> (u64, u64) {
     )
 }
 
-/// Detects whether a checkpoint directory looks like a diffusers/video pipeline or a chat model.
-pub(crate) fn detect_model_kind(config: &Config) -> ModelKind {
-    let dir = resolve_cached_checkpoint_dir(config.model.as_deref(), config.model_dir.as_deref());
-    detect_model_kind_from_dir(config, dir.as_deref())
+/// Every checkpoint a configuration names, resolved once: what a revision serves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Checkpoints {
+    /// The model's checkpoint; `None` only for a resolution that read no configuration (a test's).
+    pub(crate) model: Option<Resolved>,
+    /// The root file the model's checkpoint is classified by, which states its format.
+    pub(crate) root: Option<RootFile>,
+    /// The weight adapter's checkpoint (`lora`, `lora_dir`).
+    pub(crate) adapter: Option<Resolved>,
+    /// The base release a pipeline export continues, which its contract pins.
+    pub(crate) base: Option<Resolved>,
 }
 
-fn detect_model_kind_from_dir(config: &Config, dir: Option<&Path>) -> ModelKind {
-    if let Some(dir) = dir {
-        if is_pipeline_dir(dir) {
-            return ModelKind::Video;
+impl Checkpoints {
+    /// The lock of each checkpoint that has one: what the revision records.
+    pub(crate) fn locks(&self) -> Locks {
+        let locked = |resolved: &Option<Resolved>| {
+            resolved
+                .as_ref()
+                .and_then(|resolved| resolved.locked.clone())
+        };
+        Locks {
+            model: locked(&self.model),
+            adapter: locked(&self.adapter),
+            base: locked(&self.base),
         }
-        if dir.join("config.json").is_file() {
-            return ModelKind::Chat;
-        }
     }
-    if config.lora.is_some()
-        || config.lora_dir.is_some()
-        || config.video_config != proto::config::VideoConfig::default()
-    {
-        return ModelKind::Video;
+
+    /// The kind of model the checkpoint's format serves.
+    pub(crate) fn kind(&self) -> ModelKind {
+        ModelKind::of(self.root)
     }
-    ModelKind::Chat
 }
 
-fn is_pipeline_dir(dir: &Path) -> bool {
-    dir.join("modular_model_index.json").is_file()
-        || dir.join("model_index.json").is_file()
-        || dir.join("pipeline_index.json").is_file()
-}
-
-/// Resolves a checkpoint from local disk or, for remote locators, via a cache-only lookup against
-/// `evoserve-download`'s checkpoint sources (never performing network I/O).
-fn resolve_cached_checkpoint_dir(repo: Option<&str>, dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = dir {
-        return Some(dir.to_path_buf());
-    }
-    let repo = repo?;
-    let path = Path::new(repo);
-    if path.is_dir() {
-        return Some(path.to_path_buf());
-    }
-    if !is_checkpoint_locator(repo) {
-        return None;
-    }
-    DownloadClient::spawn()
-        .and_then(|mut client| client.resolve_checkpoint(repo, Lookup::Cached, None))
-        .ok()
-        .flatten()
-}
-
-/// Resolves a model or adapter checkpoint locator (`<owner>/<name>[@<rev>][/<folder>]`,
-/// `hf://...`, `s3://...`, `oss://...`, or local directory) to its local directory.
-fn resolve_checkpoint_dir(
-    repo: Option<&str>,
-    dir: Option<&Path>,
+/// Resolves the checkpoint a configuration states as the locator `stated` or the directory
+/// `directory`, or, when `lock` names the source an earlier resolution locked it at, that lock:
+/// `None` when the configuration states neither.
+///
+/// # Errors
+///
+/// A directory that does not exist, a locator that names no directory and no checkpoint source,
+/// a lock the cache and the Hub do not hold, and a failed resolution.
+fn resolve_one(
+    (stated, directory): (Option<&str>, Option<&Path>),
+    lock: Option<&str>,
     download: &mut Option<DownloadClient>,
     cancel: Option<&Cancellation>,
-) -> anyhow::Result<Option<PathBuf>> {
-    if let Some(dir) = dir {
+) -> anyhow::Result<Option<Resolved>> {
+    if let Some(directory) = directory {
         ensure!(
-            dir.is_dir(),
+            directory.is_dir(),
             "checkpoint directory {} does not exist",
-            dir.display()
+            directory.display()
         );
-        return Ok(Some(dir.to_path_buf()));
+        return Ok(Some(Resolved::local(directory)));
     }
-    let Some(repo) = repo else {
+    let Some(stated) = stated else {
         return Ok(None);
     };
-    let path = Path::new(repo);
-    if path.is_dir() {
-        return Ok(Some(path.to_path_buf()));
-    }
-    if !is_checkpoint_locator(repo) {
-        return Ok(None);
-    }
+    let (locator, lookup) = match lock {
+        Some(lock) => (lock, Lookup::Pinned),
+        None => {
+            if Path::new(stated).is_dir() {
+                return Ok(Some(Resolved::local(Path::new(stated))));
+            }
+            ensure!(
+                is_checkpoint_locator(stated),
+                "`{stated}` names neither a checkpoint directory nor a checkpoint source \
+                 (`<owner>/<name>[@<revision>][/<folder>]`, or a URI such as `hf://`)"
+            );
+            (stated, Lookup::Fetched)
+        }
+    };
     let client = match download {
         Some(client) => client,
         None => download.insert(DownloadClient::spawn()?),
     };
-    client.resolve_checkpoint(repo, Lookup::Fetched, cancel)
+    let resolved = client
+        .resolve_checkpoint(locator, lookup, cancel)?
+        .with_context(|| format!("the checkpoint `{locator}` resolved to nothing"))?;
+    Ok(Some(resolved))
 }
 
-/// Resolves the pinned base release (`hf://<owner>/<name>@<revision>`) of a layered video
-/// pipeline export such as FastH3 OmniRef (`fastvideo_inference.json`'s `base_model_revision`).
+/// The pinned base release (`hf://<owner>/<name>@<revision>`) a layered video pipeline export
+/// such as FastH3 OmniRef continues, as its contract (`fastvideo_inference.json`'s
+/// `base_model_revision`) states it: `None` for a checkpoint without a contract, or whose
+/// contract pins no base.
 ///
 /// The pin is resolved as a Hub release alone: a checkpoint's own metadata never names a local
 /// directory the deployment then reads.
-fn resolve_pipeline_base(
-    dir: &Path,
-    download: &mut Option<DownloadClient>,
-    cancel: Option<&Cancellation>,
-) -> anyhow::Result<Option<PathBuf>> {
-    let path = dir.join("fastvideo_inference.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(None);
+///
+/// # Errors
+///
+/// A contract that cannot be read, is not JSON, or states its pin as anything but a string.
+fn pipeline_base(directory: &Path) -> anyhow::Result<Option<String>> {
+    let path = directory.join("fastvideo_inference.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Ok(None);
-    };
-    let Some(pin) = doc
-        .get("base_model_revision")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return Ok(None);
-    };
-    let client = match download {
-        Some(client) => client,
-        None => download.insert(DownloadClient::spawn()?),
-    };
-    client
-        .resolve_checkpoint(pin, Lookup::Pinned, cancel)
-        .with_context(|| format!("resolving pinned base release `{pin}` of {}", dir.display()))
+    let contract: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    match contract.get("base_model_revision") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(pin)) => Ok(Some(pin.clone())),
+        Some(other) => bail!(
+            "{} states `base_model_revision` as {other}: state the pinned base release \
+             `hf://<owner>/<name>@<revision>`",
+            path.display()
+        ),
+    }
 }
 
-/// The local directories of a configuration's checkpoints.
-struct Checkpoints {
-    /// The model's checkpoint.
-    model: Option<PathBuf>,
-    /// The adapter's checkpoint.
-    lora: Option<PathBuf>,
-    /// The pinned base release a video pipeline export layers on.
-    base: Option<PathBuf>,
-}
-
-/// Resolves every checkpoint `config` names through one `evoserve-download` child, fetching what
-/// the cache lacks; `cancel` ends the resolution early.
-fn resolve_checkpoints(
-    config: &Config,
-    cancel: Option<&Cancellation>,
-) -> anyhow::Result<Checkpoints> {
-    resolve_through(config, cancel, None)
-}
-
-/// Resolves every checkpoint `config` names through `download`, the `evoserve-download` child
-/// when one runs already, or one this starts once a checkpoint needs it.
+/// Resolves every checkpoint `config` names through one `evoserve-download` child (`download`,
+/// or one this starts once a checkpoint needs it), fetching what the cache lacks: each through
+/// its lock in `locks` when the revision being started recorded one, and otherwise through the
+/// reference the configuration states. `cancel` ends the resolution early.
+///
+/// # Errors
+///
+/// A configuration that names no model, a checkpoint that does not resolve, a model checkpoint
+/// whose root states no format, and a contract that does not read.
 fn resolve_through(
     config: &Config,
+    locks: &Locks,
     cancel: Option<&Cancellation>,
     mut download: Option<DownloadClient>,
 ) -> anyhow::Result<Checkpoints> {
-    let model = resolve_checkpoint_dir(
-        config.model.as_deref(),
-        config.model_dir.as_deref(),
+    let model = resolve_one(
+        (config.model.as_deref(), config.model_dir.as_deref()),
+        locks.model.as_deref(),
+        &mut download,
+        cancel,
+    )?
+    .context("the configuration names no model: state `model` or `model_dir`")?;
+    let root = RootFile::of(&model.directory)
+        .with_context(|| format!("reading the format of `{}`", crate::config::model(config)))?;
+    let adapter = resolve_one(
+        (config.lora.as_deref(), config.lora_dir.as_deref()),
+        locks.adapter.as_deref(),
         &mut download,
         cancel,
     )?;
-    let lora = resolve_checkpoint_dir(
-        config.lora.as_deref(),
-        config.lora_dir.as_deref(),
-        &mut download,
-        cancel,
-    )?;
-    let base = match model.as_deref() {
-        Some(dir) if detect_model_kind_from_dir(config, Some(dir)) == ModelKind::Video => {
-            resolve_pipeline_base(dir, &mut download, cancel)?
-        }
-        _ => None,
+
+    // A pipeline export may continue a base release its contract pins; the revision's lock of
+    // it, when it recorded one, names the commit the pin resolved to.
+    let pin = match (root, locks.base.as_deref()) {
+        (RootFile::ModularIndex, Some(lock)) => Some(lock.to_owned()),
+        (RootFile::ModularIndex, None) => pipeline_base(&model.directory)?,
+        (RootFile::Config, _) => None,
     };
-    Ok(Checkpoints { model, lora, base })
+    let base = match pin {
+        Some(pin) => {
+            let client = match &mut download {
+                Some(client) => client,
+                None => download.insert(DownloadClient::spawn()?),
+            };
+            let resolved = client
+                .resolve_checkpoint(&pin, Lookup::Pinned, cancel)
+                .with_context(|| {
+                    format!(
+                        "resolving pinned base release `{pin}` of {}",
+                        model.directory.display()
+                    )
+                })?
+                .with_context(|| format!("the pinned base release `{pin}` resolved to nothing"))?;
+            Some(resolved)
+        }
+        None => None,
+    };
+
+    Ok(Checkpoints {
+        model: Some(model),
+        root: Some(root),
+        adapter,
+        base,
+    })
 }
 
 /// How long a change's checkpoints may take to download before the change is refused. The
 /// download child reports that it is resolving every second while its transfer stalls, so the
 /// silence bound ([`DOWNLOAD_SILENCE`]) does not end a stalled transfer: this bound does, whatever
-/// the download's own timeouts miss. It holds no lock meanwhile ([`fetch_checkpoints`]), so it
+/// the download's own timeouts miss. It holds no lock meanwhile ([`resolve_checkpoints`]), so it
 /// delays only the change that waits on it.
 pub(crate) const FETCH_DEADLINE: Duration = Duration::from_secs(4 * 3600);
 
-/// Fetches every checkpoint `config` names into the local cache, on the blocking pool, so a
-/// later [`prepare_engine`] of `config` reads them without downloading; a fetch that has not
-/// ended by `deadline` is cancelled and fails.
+/// Resolves every checkpoint `config` names, fetching what the local cache lacks, on the blocking
+/// pool: each through its lock in `locks` (a revision's record, for a revision started again; empty
+/// for a new revision) and otherwise through the reference `config` states. A resolution that has
+/// not ended by `deadline` is cancelled and fails.
 ///
-/// Dropping the returned future cancels the fetch: the download child is ended and reaped.
-pub(crate) async fn fetch_checkpoints(config: &Config, deadline: Duration) -> anyhow::Result<()> {
-    fetch_through(config, deadline, None).await
+/// Dropping the returned future cancels the resolution: the download child is ended and reaped.
+///
+/// # Errors
+///
+/// As [`resolve_through`], and a resolution past `deadline`.
+pub(crate) async fn resolve_checkpoints(
+    config: &Config,
+    locks: &Locks,
+    deadline: Duration,
+) -> anyhow::Result<Checkpoints> {
+    resolve_within(config, locks, deadline, None).await
 }
 
-/// [`fetch_checkpoints`] through `download`, the `evoserve-download` child when one runs already.
-async fn fetch_through(
+/// [`resolve_checkpoints`] through `download`, the `evoserve-download` child when one runs already.
+async fn resolve_within(
     config: &Config,
+    locks: &Locks,
     deadline: Duration,
     download: Option<DownloadClient>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Checkpoints> {
     let (cancel, cancellation) =
-        service::Cancel::new().context("creating the checkpoint fetch's cancellation")?;
-    let config = config.clone();
-    let fetching = tokio::task::spawn_blocking(move || {
-        resolve_through(&config, Some(&cancellation), download)
+        service::Cancel::new().context("creating the checkpoint resolution's cancellation")?;
+    let (config, locks) = (config.clone(), locks.clone());
+    let resolving = tokio::task::spawn_blocking(move || {
+        resolve_through(&config, &locks, Some(&cancellation), download)
     });
-    let fetched = match tokio::time::timeout(deadline, fetching).await {
-        Ok(fetched) => fetched,
+    let resolved = match tokio::time::timeout(deadline, resolving).await {
+        Ok(resolved) => resolved,
         Err(_) => {
             // Cancelling ends the download child, whose resolution then ends with the
             // cancellation; the thread is left to end by itself.
@@ -547,25 +606,21 @@ async fn fetch_through(
             );
         }
     };
-    // `cancel` lives in this future: dropping the future before the fetch ends cancels it.
+    // `cancel` lives in this future: dropping the future before the resolution ends cancels it.
     drop(cancel);
-    fetched.context("the checkpoint fetch's thread failed")??;
-    Ok(())
+    resolved.context("the checkpoint resolution's thread failed")?
 }
 
-/// Resolves the deployment's `EngineConfig` from `config` and `stated`, refusing options
-/// belonging to the wrong model kind, delegating remote/cached checkpoint resolution to
-/// `evoserve-download`, and populating local `config.json` defaults.
+/// Resolves the deployment's `EngineConfig` from `config` and `stated` over its resolved
+/// `checkpoints`, refusing options belonging to the wrong model kind and populating local
+/// `config.json` defaults. It reads the resolved directories alone: nothing is resolved or
+/// fetched again.
 pub(crate) fn prepare_engine(
     config: &Config,
     stated: &Stated,
+    checkpoints: &Checkpoints,
 ) -> anyhow::Result<proto::config::EngineConfig> {
-    let Checkpoints {
-        model: resolved_dir,
-        lora: resolved_lora,
-        base,
-    } = resolve_checkpoints(config, None)?;
-    let kind = detect_model_kind_from_dir(config, resolved_dir.as_deref());
+    let kind = checkpoints.kind();
     let label = match kind {
         ModelKind::Chat => "chat",
         ModelKind::Video => "video",
@@ -586,7 +641,10 @@ pub(crate) fn prepare_engine(
     if kind == ModelKind::Chat {
         engine.model.generation_limits.max_logprobs = u32::MAX;
     }
-    if let Some(dir) = resolved_dir.as_deref() {
+    engine.model.root = checkpoints.root;
+    engine.model.locks = checkpoints.locks();
+    if let Some(model) = &checkpoints.model {
+        let dir = model.directory.as_path();
         engine.model.model = dir.to_string_lossy().into_owned();
         if let Some(meta) = read_local_model_meta(dir) {
             if engine.model.max_model_len == 0 && meta.max_position_embeddings > 0 {
@@ -603,14 +661,12 @@ pub(crate) fn prepare_engine(
                 engine.model.generation_limits.encoder_cache_entries = u32::MAX;
             }
         }
-        if kind == ModelKind::Video
-            && let Some(base) = base.as_deref()
-        {
-            engine.model.base = Some(base.to_string_lossy().into_owned());
-        }
     }
-    if let Some(lora_dir) = resolved_lora.as_deref() {
-        engine.model.lora_path = Some(lora_dir.to_string_lossy().into_owned());
+    if let Some(base) = &checkpoints.base {
+        engine.model.base = Some(base.directory.to_string_lossy().into_owned());
+    }
+    if let Some(adapter) = &checkpoints.adapter {
+        engine.model.lora_path = Some(adapter.directory.to_string_lossy().into_owned());
     }
     if kind == ModelKind::Video {
         engine
@@ -792,29 +848,259 @@ mod tests {
         let reply = DownloadResponse::Checkpoint {
             directory: PathBuf::from("/tmp/snapshot"),
             files: vec!["config.json".to_owned()],
+            locked: Some("hf://Qwen/Qwen3-8B@0123456789012345678901234567890123456789".to_owned()),
         };
         server.deliver(&reply).unwrap();
         assert_eq!(client.recv_next::<DownloadResponse>().unwrap(), reply);
     }
 
-    #[test]
-    fn detect_model_kind_recognizes_modular_pipeline_and_chat_configs() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("modular_model_index.json"), "{}").unwrap();
-        let config = Config {
-            model_dir: Some(dir.path().to_path_buf()),
-            ..Config::default()
+    /// A download client over the resolution service `evoserve-download` runs
+    /// (`download::Service`), served on a thread of this test over a socketpair and reading the
+    /// Hugging Face cache `hub` alone, offline; a `sleep` stands for the child process the client
+    /// supervises.
+    fn resolving_in(hub: &Path) -> DownloadClient {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let theirs = Connection::new(theirs).unwrap();
+        let settings = download::HubSettings {
+            cache: hub.to_path_buf(),
+            fallback_caches: Vec::new(),
+            endpoint: None,
+            token: None,
+            offline: true,
+            timeout: Duration::from_secs(10),
+            listing_timeout: Duration::from_secs(10),
         };
-        assert_eq!(detect_model_kind(&config), ModelKind::Video);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            // The service ends once the client closes its end.
+            download::Service::with_hub(settings)
+                .serve(theirs, None, &runtime)
+                .unwrap();
+        });
 
-        let chat = tempfile::tempdir().unwrap();
-        std::fs::write(chat.path().join("config.json"), "{}").unwrap();
-        let mut chat_cfg = Config {
-            model_dir: Some(chat.path().to_path_buf()),
+        DownloadClient {
+            child: Command::new("sleep").arg("600").spawn().unwrap(),
+            connection: Connection::new(ours).unwrap(),
+            lifeline: None,
+            reason: service::exit_reason::create().unwrap(),
+            silence: DOWNLOAD_SILENCE,
+        }
+    }
+
+    /// Publishes `files` as the snapshot of the repository `repository` (`<owner>/<name>`) at
+    /// `commit` in the Hugging Face cache `hub`, under `folder` when one is given, and points the
+    /// repository's `main` at it, as a Hub client's download leaves them; returns the directory
+    /// that holds the files.
+    fn publish(
+        hub: &Path,
+        repository: &str,
+        (commit, folder): (&str, Option<&str>),
+        files: &[(&str, &str)],
+    ) -> PathBuf {
+        let cached = hub.join(format!("models--{}", repository.replace('/', "--")));
+        let snapshot = cached.join("snapshots").join(commit);
+        let directory = folder.map_or_else(|| snapshot.clone(), |folder| snapshot.join(folder));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, text) in files {
+            std::fs::write(directory.join(name), text).unwrap();
+        }
+        std::fs::create_dir_all(cached.join("refs")).unwrap();
+        std::fs::write(cached.join("refs/main"), commit).unwrap();
+        directory
+    }
+
+    /// A local checkpoint directory holding `files`.
+    fn holding(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            std::fs::write(directory.path().join(name), text).unwrap();
+        }
+        directory
+    }
+
+    /// A configuration serving the checkpoint directory `directory`.
+    fn serving_directory(directory: &Path) -> Config {
+        Config {
+            model_dir: Some(directory.to_path_buf()),
+            ..Config::default()
+        }
+    }
+
+    const PIPELINE_INDEX: &str = r#"{"_class_name": "MiniMaxH3ModularPipeline"}"#;
+
+    /// A directory whose only index is one no engine opens a checkpoint by is refused when the
+    /// deployment's checkpoints resolve, naming the files a checkpoint states its format by,
+    /// rather than launched as a video pipeline its engines then refuse.
+    #[test]
+    fn a_directory_without_a_root_file_is_refused_when_it_resolves() {
+        for index in ["pipeline_index.json", "model_index.json"] {
+            let directory = holding(&[(index, PIPELINE_INDEX)]);
+            let config = serving_directory(directory.path());
+            let error = resolve_through(&config, &Locks::default(), None, None).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("modular_model_index.json"),
+                "{index}: {error}"
+            );
+        }
+    }
+
+    /// The model's kind follows the format its root file states, whatever options the deployment
+    /// states: a modular pipeline launches as a video model with its defaults, and a transformers
+    /// checkpoint as a chat model even beside video options it does not state.
+    #[test]
+    fn a_launch_serves_the_kind_its_checkpoint_format_states() {
+        let stated = Stated::from_paths(Vec::new());
+
+        let pipeline = holding(&[("modular_model_index.json", PIPELINE_INDEX)]);
+        let config = serving_directory(pipeline.path());
+        let checkpoints = resolve_through(&config, &Locks::default(), None, None).unwrap();
+        assert_eq!(checkpoints.kind(), ModelKind::Video);
+        let engine = prepare_engine(&config, &stated, &checkpoints).unwrap();
+        assert_eq!(engine.model.root, Some(RootFile::ModularIndex));
+        assert_eq!(engine.model.model, pipeline.path().to_string_lossy());
+        assert!(engine.video.sizes.is_some());
+        assert!(
+            engine.model.locks.is_empty(),
+            "a directory read in place has no lock"
+        );
+
+        let chat = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
+        let mut config = serving_directory(chat.path());
+        config.video_config.max_seconds = Some(5.0);
+        let checkpoints = resolve_through(&config, &Locks::default(), None, None).unwrap();
+        assert_eq!(checkpoints.kind(), ModelKind::Chat);
+        let engine = prepare_engine(&config, &stated, &checkpoints).unwrap();
+        assert_eq!(engine.model.root, Some(RootFile::Config));
+        assert_eq!(engine.model.generation_limits.max_logprobs, u32::MAX);
+    }
+
+    /// A pipeline export's contract is read for the base release it pins only when it reads:
+    /// one that is not JSON, or states its pin as anything but a locator, fails the resolution
+    /// rather than serving the export without its base; one that pins none serves no base.
+    #[test]
+    fn a_contract_that_does_not_read_fails_the_resolution() {
+        for (contract, refusal) in [
+            ("{ not json", "fastvideo_inference.json"),
+            (r#"{"base_model_revision": 7}"#, "base_model_revision"),
+        ] {
+            let export = holding(&[
+                ("modular_model_index.json", PIPELINE_INDEX),
+                ("fastvideo_inference.json", contract),
+            ]);
+            let config = serving_directory(export.path());
+            let error = resolve_through(&config, &Locks::default(), None, None).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(refusal), "{contract}: {error}");
+        }
+
+        let export = holding(&[
+            ("modular_model_index.json", PIPELINE_INDEX),
+            ("fastvideo_inference.json", r#"{"task": "t2av"}"#),
+        ]);
+        let config = serving_directory(export.path());
+        let checkpoints = resolve_through(&config, &Locks::default(), None, None).unwrap();
+        assert_eq!(checkpoints.base, None);
+    }
+
+    /// A revision records the commit and folder each of its checkpoints resolved to (the model,
+    /// its adapter, and the base release the model's contract pins by a branch), and its launch
+    /// carries them. Started again once every branch moved on, the revision resolves its locks
+    /// and is served from the snapshots it was resolved to, while a new resolution of the same
+    /// package follows the branches.
+    #[test]
+    fn a_restarted_revision_serves_the_checkpoints_it_resolved_to() {
+        let hub = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (first, second) = (
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+        );
+        let export = [
+            ("modular_model_index.json", PIPELINE_INDEX),
+            (
+                "fastvideo_inference.json",
+                r#"{"base_model_revision": "hf://Org/Base@main"}"#,
+            ),
+        ];
+        let base = [("modular_model_index.json", PIPELINE_INDEX)];
+        let adapter = [("adapter_model.safetensors", "")];
+        let publish_all = |commit: &str| {
+            (
+                publish(hub.path(), "Org/Export", (commit, None), &export),
+                publish(hub.path(), "Org/Adapter", (commit, Some("vsa")), &adapter),
+                publish(hub.path(), "Org/Base", (commit, None), &base),
+            )
+        };
+        let (model, lora, base) = publish_all(first);
+        let config = Config {
+            model: Some("Org/Export".to_owned()),
+            lora: Some("Org/Adapter/vsa".to_owned()),
             ..Config::default()
         };
-        chat_cfg.video_config.max_seconds = Some(5.0);
-        assert_eq!(detect_model_kind(&chat_cfg), ModelKind::Chat);
+
+        let resolved = resolve_through(
+            &config,
+            &Locks::default(),
+            None,
+            Some(resolving_in(hub.path())),
+        )
+        .unwrap();
+        let locks = Locks {
+            model: Some(format!("hf://Org/Export@{first}")),
+            adapter: Some(format!("hf://Org/Adapter@{first}/vsa")),
+            base: Some(format!("hf://Org/Base@{first}")),
+        };
+        assert_eq!(resolved.locks(), locks);
+        let launch = prepare_engine(&config, &Stated::from_paths(Vec::new()), &resolved).unwrap();
+        assert_eq!(launch.model.locks, locks);
+        assert_eq!(launch.model.model, model.to_string_lossy());
+        assert_eq!(
+            launch.model.lora_path,
+            Some(lora.to_string_lossy().into_owned())
+        );
+        assert_eq!(launch.model.base, Some(base.to_string_lossy().into_owned()));
+
+        let package = crate::package::Package::of("export", config.clone()).unwrap();
+        let revision = crate::package::revision::Revisions::open(state.path().join("export"))
+            .unwrap()
+            .begin(&package, "start", None, &[], false, &resolved.locks())
+            .unwrap();
+
+        // Every branch moves on; the node starts again and reads the revision's record.
+        let (moved, _, _) = publish_all(second);
+        let record = crate::package::revision::Revisions::open(state.path().join("export"))
+            .unwrap()
+            .record(revision)
+            .unwrap();
+        assert_eq!(record.checkpoints, locks);
+        let restored = resolve_through(
+            &config,
+            &record.checkpoints,
+            None,
+            Some(resolving_in(hub.path())),
+        )
+        .unwrap();
+        assert_eq!(restored, resolved);
+
+        let followed = resolve_through(
+            &config,
+            &Locks::default(),
+            None,
+            Some(resolving_in(hub.path())),
+        )
+        .unwrap();
+        assert_eq!(
+            followed.model.as_ref().map(|model| &model.directory),
+            Some(&moved)
+        );
+        assert_eq!(
+            followed.locks().base,
+            Some(format!("hf://Org/Base@{second}"))
+        );
     }
 
     /// A stand-in for `evoserve-download` that takes its channel and never answers, recording
@@ -891,7 +1177,13 @@ mod tests {
             ..Config::default()
         };
         let started = Instant::now();
-        let fetched = fetch_through(&config, Duration::from_millis(300), Some(client)).await;
+        let fetched = resolve_within(
+            &config,
+            &Locks::default(),
+            Duration::from_millis(300),
+            Some(client),
+        )
+        .await;
         let elapsed = started.elapsed();
         assert!(
             matches!(&fetched, Err(error) if format!("{error:#}").contains("did not download")),

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use proto::checkpoint::RootFile;
 use tensor::DType;
 
 use super::adapter::{Adapter, Fusion};
@@ -12,27 +13,6 @@ pub use super::shards::{
     CheckpointFile, FileIdentity, Library, Snapshot, Source, Sources, TensorLocation,
 };
 use crate::error::{Error, Result};
-
-/// A file at a checkpoint's root that declares the checkpoint's architecture or pipeline class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RootFile {
-    /// A transformers checkpoint's `config.json`, whose `architectures[0]` names the model class.
-    Config,
-    /// A diffusers modular pipeline's `modular_model_index.json`, whose `_class_name` names the
-    /// pipeline class.
-    ModularIndex,
-}
-
-impl RootFile {
-    /// The file's name at the checkpoint's root.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Config => "config.json",
-            Self::ModularIndex => "modular_model_index.json",
-        }
-    }
-}
 
 /// A pipeline's index, as diffusers writes it: the pipeline's class and each component's
 /// library, class and directory.

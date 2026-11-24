@@ -117,6 +117,7 @@ fn subprocess_accepts_daemon_minimal_msgpack_request_shape() {
         Response::Checkpoint {
             directory: local.path().to_path_buf(),
             files: Vec::new(),
+            locked: None,
         }
     );
     conn.shutdown();

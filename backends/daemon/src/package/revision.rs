@@ -12,8 +12,11 @@
 //!
 //! `source/` holds the root package's own files (its `Cargo.toml` and `Cargo.lock` among them);
 //! `revision.toml` records where it was read from (its address, the commit, the digest of what
-//! its module is built from), the checkpoint's revision, the version of `evoserve`, who
-//! submitted it, which options changed and how each took effect, and how the change ended.
+//! its module is built from), the lock of each checkpoint it resolved (the commit and folder
+//! its model, adapter and base were read at), the version of `evoserve`, who submitted it, which
+//! options changed and how each took effect, and how the change ended. A revision started again
+//! resolves its checkpoints through those locks, so it serves the weights it was resolved to
+//! whatever its package's references name by then.
 //!
 //! `module_keys` records the key of every compiled module the revision's engines loaded
 //! (`compile::Key`, one per line, ascending; the architecture documentation). A revision begins with the
@@ -107,10 +110,11 @@ pub struct Record {
     /// Where the package was read from: its address, the directory, the commit and the digest
     /// of what its module is built from.
     pub source: super::Source,
-    /// The revision of the checkpoint the `model` option resolved to: the commit of a Hugging
-    /// Face snapshot; absent for a directory that is none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint: Option<String>,
+    /// The sources the revision's checkpoints resolved to, each locked at the commit its
+    /// resolution read (`hf://<owner>/<name>@<commit>[/<folder>]`): the model's, the adapter's
+    /// and the base release's. A checkpoint read in place from a directory has none.
+    #[serde(default, skip_serializing_if = "proto::checkpoint::Locks::is_empty")]
+    pub checkpoints: proto::checkpoint::Locks,
     /// The built-in packages the revision is served with: their directory and the digest of
     /// their source as the package was read. Absent for a revision an executable that compiled
     /// its built-in packages in recorded, which differs from every built-in package read since.
@@ -367,9 +371,10 @@ impl Revisions {
 
     /// Writes the next revision, `package` as `submitter` submitted it, with the `changes` it makes of
     /// `previous` (the current revision's package, `None` for a deployment that starts from
-    /// nothing), synced, and returns its number. `image` states that the change runs another
-    /// `evoserve` executable, which the daemon's exec takes whatever options change. Its change
-    /// is converging until [`Self::converged`] or [`Self::ended`] decides it.
+    /// nothing) and the `checkpoints` its configuration resolved to, synced, and returns its
+    /// number. `image` states that the change runs another `evoserve` executable, which the
+    /// daemon's exec takes whatever options change. Its change is converging until
+    /// [`Self::converged`] or [`Self::ended`] decides it.
     ///
     /// # Errors
     ///
@@ -381,6 +386,7 @@ impl Revisions {
         previous: Option<&Package>,
         changes: &[Change],
         image: bool,
+        checkpoints: &proto::checkpoint::Locks,
     ) -> anyhow::Result<u64> {
         let number = self.numbers()?.last().map_or(1, |last| last + 1);
         let previous_table = previous
@@ -397,11 +403,7 @@ impl Revisions {
             time: humantime::format_rfc3339_millis(SystemTime::now()).to_string(),
             submitter: submitter.to_owned(),
             source: package.source.clone(),
-            checkpoint: package
-                .config
-                .model
-                .as_deref()
-                .and_then(super::checkpoint_revision),
+            checkpoints: checkpoints.clone(),
             builtins: package.config.builtins.clone(),
             evoserve: super::evoserve_version(),
             effect: if image {
@@ -823,7 +825,14 @@ mod tests {
         let first = package("model = \"m\"\n");
         let start = proto::reload::changes(None, &first.config);
         let one = revisions
-            .begin(&first, "start", None, &start, false)
+            .begin(
+                &first,
+                "start",
+                None,
+                &start,
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
             .unwrap();
         assert_eq!(one, 1);
         assert_eq!(revisions.current().unwrap(), None);
@@ -833,7 +842,14 @@ mod tests {
         let second = package("model = \"m\"\n[scheduler_config]\nchunked_prefill_size = 4096\n");
         let changes = proto::reload::changes(Some(&first.config), &second.config);
         let two = revisions
-            .begin(&second, "chunk", Some(&first), &changes, false)
+            .begin(
+                &second,
+                "chunk",
+                Some(&first),
+                &changes,
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
             .unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.submitter, "chunk");
@@ -869,7 +885,16 @@ mod tests {
             kernels: proto::config::Kernels::new(),
         };
         first.config.builtins = Some(recorded.clone());
-        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        let one = revisions
+            .begin(
+                &first,
+                "start",
+                None,
+                &[],
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
+            .unwrap();
         revisions.converged(one, 0.1, false).unwrap();
 
         let (loaded, record) = revisions.load(one).unwrap();
@@ -884,11 +909,27 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
         let first = package("model = \"m\"\n");
-        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        let one = revisions
+            .begin(
+                &first,
+                "start",
+                None,
+                &[],
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
+            .unwrap();
         revisions.converged(one, 0.5, false).unwrap();
 
         let two = revisions
-            .begin(&first, "operator", Some(&first), &[], true)
+            .begin(
+                &first,
+                "operator",
+                Some(&first),
+                &[],
+                true,
+                &proto::checkpoint::Locks::default(),
+            )
             .unwrap();
         revisions.converged(two, 0.5, false).unwrap();
         let record = revisions.record(two).unwrap();
@@ -910,7 +951,16 @@ mod tests {
             digest: "1111111111111111".to_owned(),
             kernels: proto::config::Kernels::new(),
         });
-        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        let one = revisions
+            .begin(
+                &first,
+                "start",
+                None,
+                &[],
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
+            .unwrap();
         revisions.converged(one, 0.1, false).unwrap();
 
         let mut second = first.clone();
@@ -926,7 +976,14 @@ mod tests {
         });
         let changes = proto::reload::changes(Some(&first.config), &second.config);
         let two = revisions
-            .begin(&second, "operator", Some(&first), &changes, false)
+            .begin(
+                &second,
+                "operator",
+                Some(&first),
+                &changes,
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
             .unwrap();
         assert_eq!(
             revisions.record(two).unwrap().effect,
@@ -956,7 +1013,16 @@ mod tests {
         let first = package("model = \"m\"\n");
         {
             let revisions = Revisions::open(root.clone()).unwrap();
-            let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+            let one = revisions
+                .begin(
+                    &first,
+                    "start",
+                    None,
+                    &[],
+                    false,
+                    &proto::checkpoint::Locks::default(),
+                )
+                .unwrap();
             revisions.converged(one, 0.1, false).unwrap();
             revisions
                 .begin(
@@ -965,6 +1031,7 @@ mod tests {
                     Some(&first),
                     &[],
                     false,
+                    &proto::checkpoint::Locks::default(),
                 )
                 .unwrap();
         }
@@ -985,7 +1052,16 @@ mod tests {
         let first = package("model = \"m\"\n");
         let key = |digit: char| digit.to_string().repeat(64);
 
-        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        let one = revisions
+            .begin(
+                &first,
+                "start",
+                None,
+                &[],
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
+            .unwrap();
         revisions.add_module_keys(&[key('b'), key('a')]).unwrap();
         revisions.converged(one, 0.1, false).unwrap();
         revisions.add_module_keys(&[key('a')]).unwrap();
@@ -995,7 +1071,14 @@ mod tests {
         );
 
         let two = revisions
-            .begin(&first, "operator", Some(&first), &[], false)
+            .begin(
+                &first,
+                "operator",
+                Some(&first),
+                &[],
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
             .unwrap();
         assert_eq!(
             revisions.module_keys(two).unwrap(),
@@ -1028,18 +1111,41 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let revisions = Revisions::open(state.path().to_owned()).unwrap();
         let first = package("model = \"m\"\n");
-        let one = revisions.begin(&first, "start", None, &[], false).unwrap();
+        let one = revisions
+            .begin(
+                &first,
+                "start",
+                None,
+                &[],
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
+            .unwrap();
         revisions.converged(one, 0.1, false).unwrap();
         for _ in 0..4 {
             let number = revisions
-                .begin(&first, "operator", None, &[], false)
+                .begin(
+                    &first,
+                    "operator",
+                    None,
+                    &[],
+                    false,
+                    &proto::checkpoint::Locks::default(),
+                )
                 .unwrap();
             revisions
                 .ended(number, Status::RolledBack, "no".to_owned(), 0.0)
                 .unwrap();
         }
         let last = revisions
-            .begin(&first, "operator", None, &[], false)
+            .begin(
+                &first,
+                "operator",
+                None,
+                &[],
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
             .unwrap();
         revisions.converged(last, 0.1, false).unwrap();
         revisions.prune(2).unwrap();
