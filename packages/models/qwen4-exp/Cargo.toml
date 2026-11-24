@@ -7,7 +7,6 @@ publish = false
 description = "Qwen3.8 Flash Next (`Qwen4ExpForConditionalGeneration`, its language model) as a package: hyper-connected residual streams, gated delta network and indexed attention layers, an n-gram embedding gated into the streams, routed experts with a shared expert, an appended context of the attention layers' keys, values and index keys, and overwritten contexts of the gated delta layers' state, the n-gram layers' convolution windows and the indexers' rings."
 
 [dependencies]
-chat.workspace = true
 qwen3-vl = { path = "../qwen3-vl" }
 layers.workspace = true
 serde.workspace = true

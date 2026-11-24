@@ -335,21 +335,33 @@ impl ImageRules {
         })
     }
 
-    /// Opens Qwen-VL image rules from a checkpoint's preprocessor config files.
+    /// Opens the image rules a checkpoint's preprocessor config files state: `None` when the
+    /// checkpoint holds no image processor config ([`ProcessorConfig::FILES`]' first, a file the
+    /// base cannot read taken as absent), whose model then encodes no image. A checkpoint
+    /// without a video processor config sizes videos by its image processor's.
     ///
     /// # Errors
     ///
-    /// A checkpoint that holds no image processor config, or one [`Self::parse`] refuses.
-    pub fn open(checkpoint: &Checkpoint) -> SdkResult<Self> {
-        let image_bytes = checkpoint.file(ProcessorConfig::FILES[0])?;
-        let image_text = String::from_utf8(image_bytes)
-            .map_err(|err| Error::new(format!("{}: {err}", ProcessorConfig::FILES[0])))?;
-        let video_text = match checkpoint.file(ProcessorConfig::FILES[1]) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map_err(|err| Error::new(format!("{}: {err}", ProcessorConfig::FILES[1])))?,
+    /// A processor config that is not UTF-8, or one [`Self::parse`] refuses: a malformed vision
+    /// configuration is reported, never taken for an absent one.
+    pub fn open(checkpoint: &Checkpoint) -> SdkResult<Option<Self>> {
+        let text = |name: &str, bytes: Vec<u8>| {
+            String::from_utf8(bytes).map_err(|err| Error::new(format!("{name}: {err}")))
+        };
+
+        let [image_file, video_file] = ProcessorConfig::FILES;
+        let Ok(image_bytes) = checkpoint.file(image_file) else {
+            return Ok(None);
+        };
+        let image_text = text(image_file, image_bytes)?;
+        let video_text = match checkpoint.file(video_file) {
+            Ok(bytes) => text(video_file, bytes)?,
             Err(_) => image_text.clone(),
         };
-        Self::parse(&image_text, &video_text).map_err(Error::new)
+
+        Self::parse(&image_text, &video_text)
+            .map(Some)
+            .map_err(Error::new)
     }
 
     /// The block an image of `width` by `height` pixels takes in a context: its merged rows,
@@ -432,9 +444,9 @@ fn probed_size(probed: &[u8]) -> Result<(u32, u32), String> {
 
 /// Renders a conversation as a Qwen-VL model's processor does: the chat template's text, with
 /// one [`IMAGE_PAD`] where each image stands, and each image an input of the model's `encode`
-/// holding the client's bytes, sized from its probed dimensions ([`ImageRules::size`]). A
-/// checkpoint that states no image processor (`images` `None`) refuses a conversation with an
-/// image.
+/// holding the client's bytes, sized from its probed dimensions ([`ImageRules::size`]). Without
+/// image rules (`images` `None`: a model that encodes no image, or a checkpoint that states no
+/// image processor) a conversation with an image is refused.
 ///
 /// # Errors
 ///
@@ -451,6 +463,73 @@ pub fn render(
         images.size(&mut prompt.inputs)?;
     }
     Ok(prompt)
+}
+
+// NAME-PENDING: `Modalities`, `Modalities::IMAGES`.
+/// The inputs besides text a Qwen chat model's numerical implementation computes, which its
+/// request processing accepts ([`QwenProcessor`]). A model states what it implements: it
+/// accepts images only when it has an image context its `encode` ([`crate::ENCODE`]) writes and
+/// its forward places ([`crate::place`]).
+pub trait Modalities {
+    /// Whether the model encodes images.
+    const IMAGES: bool;
+}
+
+// NAME-PENDING: `QwenProcessor`.
+/// The request processing of a Qwen chat model `M`: a conversation rendered through the
+/// checkpoint's chat template, `<think>` reasoning, tool calls written as function and parameter
+/// tags, and, when `M` encodes images ([`Modalities::IMAGES`]), each image standing at its
+/// [`IMAGE_PAD`], sized by the checkpoint's Qwen-VL image processor. A model that encodes no
+/// image refuses a conversation with one, whatever image processor files its checkpoint holds.
+pub struct QwenProcessor<M> {
+    chat: chat::Chat,
+    /// The checkpoint's image rules: `None` for a model that encodes no image or a checkpoint
+    /// that states no image processor.
+    images: Option<ImageRules>,
+    model: std::marker::PhantomData<fn() -> M>,
+}
+
+impl<M: Modalities + 'static> evoserve::processor::Processor for QwenProcessor<M> {
+    /// # Errors
+    ///
+    /// A chat template the chat renderer refuses, and for a model that encodes images, a
+    /// malformed image processor config ([`ImageRules::open`]).
+    fn open(checkpoint: &Checkpoint) -> SdkResult<Self> {
+        let images = M::IMAGES.then_some(chat::ImageMarkup {
+            placeholder: IMAGE_PAD,
+            markup: crate::IMAGE_MARKUP,
+            function: crate::ENCODE,
+        });
+        let formats = chat::Formats {
+            reasoning: Some(chat::output::THINK),
+            tool_calls: Some(chat::ToolCallFormat::Xml),
+            images,
+        };
+
+        let chat = chat::Chat::open(checkpoint, formats)?;
+        let images = if M::IMAGES {
+            ImageRules::open(checkpoint)?
+        } else {
+            None
+        };
+
+        Ok(Self {
+            chat,
+            images,
+            model: std::marker::PhantomData,
+        })
+    }
+
+    fn render(
+        &self,
+        messages: &evoserve::processor::Messages,
+    ) -> Result<evoserve::processor::Prompt, Refusal> {
+        render(&self.chat, self.images.as_ref(), messages)
+    }
+
+    fn parse(&self, completion: &evoserve::processor::Completion) -> SdkResult<Vec<u8>> {
+        self.chat.parse(completion)
+    }
 }
 
 /// The rotary coordinates of the merged rows of a vision block of `grid` (patches, `[time,
@@ -987,6 +1066,180 @@ mod tests {
                 required: 2,
                 sampled: 1
             })
+        );
+    }
+
+    /// A checkpoint of [`TEMPLATE`] and the image processor config `image`, when one is given,
+    /// whose files the base reads as a deployment's checkpoint directory.
+    struct Files {
+        image: Option<&'static str>,
+    }
+
+    impl evoserve::objects::CheckpointObject for Files {
+        fn file(&self, name: &str) -> SdkResult<Vec<u8>> {
+            match (name, self.image) {
+                ("chat_template.jinja", _) => Ok(TEMPLATE.as_bytes().to_vec()),
+                ("preprocessor_config.json", Some(image)) => Ok(image.as_bytes().to_vec()),
+                _ => Err(Error::new(format!("reading {name}: no such file"))),
+            }
+        }
+
+        fn holds(&self, _name: &str) -> SdkResult<bool> {
+            Ok(false)
+        }
+
+        fn tensor(
+            &self,
+            _name: &str,
+            _axis: u32,
+            _split: evoserve::mesh::Split,
+            _dtype: u32,
+            _layout: evoserve::checkpoint::Layout,
+        ) -> SdkResult<u32> {
+            Err(Error::new("a processor reads no tensor"))
+        }
+
+        fn select(
+            &self,
+            _parts: &[evoserve::abi::Part],
+            _shape: &[u64],
+            _dtype: u32,
+            _layout: evoserve::checkpoint::Layout,
+        ) -> SdkResult<u32> {
+            Err(Error::new("a processor reads no tensor"))
+        }
+
+        fn mesh(&self, _block: &str) -> SdkResult<evoserve::mesh::DeviceMesh> {
+            Err(Error::new("a processor is placed in no block"))
+        }
+
+        fn format(&self) -> String {
+            "safetensors".to_owned()
+        }
+
+        fn quantization(&self) -> evoserve::options::Quantization {
+            evoserve::options::Quantization::default()
+        }
+
+        fn drafts(&self) -> u32 {
+            0
+        }
+
+        fn acceptance(&self) -> Vec<f32> {
+            Vec::new()
+        }
+    }
+
+    /// Serves a processor's calls on the test thread: the checkpoint [`Files`] lent as handle
+    /// 7, and the media probe.
+    struct Lent(Files);
+
+    impl evoserve::base::test_objects::Dispatcher for Lent {
+        fn call(
+            &mut self,
+            handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> SdkResult<Vec<u8>> {
+            use evoserve::interface::Interface;
+            use evoserve::objects::CheckpointObject;
+
+            match interface {
+                "Checkpoint" => {
+                    assert_eq!(handle, 7);
+                    <dyn CheckpointObject as Interface>::dispatch(&mut self.0, method, input)
+                }
+                _ => Media.call(handle, interface, method, input),
+            }
+        }
+
+        fn startup(&mut self, interface: &str) -> SdkResult<u32> {
+            Media.startup(interface)
+        }
+    }
+
+    /// A model that encodes images.
+    struct Images;
+
+    impl Modalities for Images {
+        const IMAGES: bool = true;
+    }
+
+    /// A model that computes text alone.
+    struct Text;
+
+    impl Modalities for Text {
+        const IMAGES: bool = false;
+    }
+
+    /// The released image processor config, as [`rules`] parses it.
+    const IMAGE_CONFIG: &str = r#"{"patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+        "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+        "size": {"shortest_edge": 65536, "longest_edge": 16777216}}"#;
+
+    /// `QwenProcessor<M>` opened over a checkpoint of the image processor config `image`, and
+    /// what it renders of `messages`.
+    fn processed<M: Modalities + 'static>(
+        image: Option<&'static str>,
+        messages: &evoserve::processor::Messages,
+    ) -> SdkResult<Result<evoserve::processor::Prompt, Refusal>> {
+        use evoserve::processor::Processor;
+
+        let (_, processed) =
+            evoserve::base::test_objects::scope(Box::new(Lent(Files { image })), || {
+                evoserve::base::test_objects::lend_checkpoint(7, |checkpoint| {
+                    let processor = QwenProcessor::<M>::open(checkpoint)?;
+                    Ok(processor.render(messages))
+                })
+            });
+        processed
+    }
+
+    /// A model that encodes images takes each image of a conversation as an input of its
+    /// `encode`, by the checkpoint's image processor; a model that computes text alone refuses
+    /// a conversation with an image even when its checkpoint holds an image processor, and
+    /// renders a text conversation.
+    #[test]
+    fn a_processor_accepts_images_only_for_a_model_that_encodes_them() {
+        let image = conversation(&[("image", "NjcyOjQ0OA=="), ("text", "what is it?")]);
+        let text = conversation(&[("text", "what is it?")]);
+
+        let prompt = processed::<Images>(Some(IMAGE_CONFIG), &image)
+            .expect("a processor")
+            .expect("an image of a model that encodes images");
+        let functions: Vec<&str> = prompt.inputs.iter().map(|input| &*input.function).collect();
+        assert_eq!(functions, [crate::ENCODE]);
+
+        let refused = processed::<Text>(Some(IMAGE_CONFIG), &image).expect("a processor");
+        assert!(
+            matches!(&refused, Err(refusal) if refusal.message.contains("image")),
+            "{refused:?}"
+        );
+        let prompt = processed::<Text>(Some(IMAGE_CONFIG), &text)
+            .expect("a processor")
+            .expect("a text conversation");
+        assert!(prompt.inputs.is_empty());
+    }
+
+    /// A checkpoint whose image processor config is malformed fails the processor's open with
+    /// the config's error; one that holds no image processor config opens a processor that
+    /// refuses images.
+    #[test]
+    fn a_malformed_image_processor_config_is_reported_and_an_absent_one_takes_no_image() {
+        let image = conversation(&[("image", "NjcyOjQ0OA=="), ("text", "what is it?")]);
+
+        let malformed = processed::<Images>(Some(r#"{"patch_size": "sixteen"}"#), &image);
+        let error = malformed.expect_err("a malformed image processor config");
+        assert!(
+            error.to_string().contains("preprocessor_config.json"),
+            "{error}"
+        );
+
+        let absent = processed::<Images>(None, &image).expect("a processor");
+        assert!(
+            matches!(&absent, Err(refusal) if refusal.param.as_deref() == Some("messages")),
+            "{absent:?}"
         );
     }
 }

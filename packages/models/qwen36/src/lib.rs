@@ -25,12 +25,10 @@ pub mod config;
 mod model;
 pub mod moe;
 pub mod mtp;
-mod processor;
 
 pub use config::{Config, LayerType, TextConfig};
 pub use model::{DecoderLayer, Qwen36, Qwen36State};
 pub use mtp::Mtp;
-pub use processor::Qwen36Processor;
 
 use evoserve::register;
 
@@ -40,5 +38,5 @@ pub const ARCHITECTURE: &str = "Qwen3_5MoeForConditionalGeneration";
 /// Registers the model and its processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
     register::model::<Qwen36>(ARCHITECTURE);
-    register::processor::<Qwen36Processor>(ARCHITECTURE);
+    register::processor::<qwen3_vl::QwenProcessor<Qwen36>>(ARCHITECTURE);
 }

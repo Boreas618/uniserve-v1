@@ -23,13 +23,11 @@ pub mod attention;
 pub mod config;
 pub mod hyper;
 mod model;
-mod processor;
 pub mod ngram;
 pub mod step;
 
 pub use config::{Config, LayerType, TextConfig};
 pub use model::{DecoderLayer, Qwen4Exp, Qwen4ExpState};
-pub use processor::Qwen4ExpProcessor;
 
 use evoserve::register;
 
@@ -39,5 +37,5 @@ pub const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
 /// Registers the model and its processors for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
     register::model::<Qwen4Exp>(ARCHITECTURE);
-    register::processor::<Qwen4ExpProcessor>(ARCHITECTURE);
+    register::processor::<qwen3_vl::QwenProcessor<Qwen4Exp>>(ARCHITECTURE);
 }

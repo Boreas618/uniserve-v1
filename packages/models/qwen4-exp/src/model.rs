@@ -366,6 +366,12 @@ impl Qwen4Exp {
     }
 }
 
+/// Qwen3.8 Flash Next computes text alone: it has no image context and no `encode`, so its
+/// request processing refuses an image whatever image processor files its checkpoint holds.
+impl qwen3_vl::Modalities for Qwen4Exp {
+    const IMAGES: bool = false;
+}
+
 impl Model for Qwen4Exp {
     type Contexts = Qwen4ExpState;
 

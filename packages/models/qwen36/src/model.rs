@@ -273,6 +273,11 @@ impl Qwen36 {
     }
 }
 
+/// Qwen3.6 encodes images: its `image` context holds the rows its vision tower's `encode` writes, which its forward places at each image's tokens.
+impl qwen3_vl::Modalities for Qwen36 {
+    const IMAGES: bool = true;
+}
+
 impl Model for Qwen36 {
     type Contexts = Qwen36State;
 
@@ -339,7 +344,7 @@ impl Model for Qwen36 {
             &checkpoint.weights(dtype).at("model").at("visual"),
             &config.quantization,
         )?
-        .with_images(ImageRules::open(checkpoint).ok())?;
+        .with_images(ImageRules::open(checkpoint)?)?;
         let (rotary, mrope) = text.rotaries()?;
         let drafts = checkpoint.drafts();
         let mtp = if drafts > 0 {
