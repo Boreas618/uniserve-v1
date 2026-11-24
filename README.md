@@ -166,6 +166,7 @@ Routes are served by the built-in WebAssembly protocol handlers (`packages/proto
 just lint                                               # cargo fmt, clippy -D warnings, ruff
 just test-rust                                          # Rust unit and integration tests
 just test-python-fast                                   # CPU-only Python unit tests
+just test-python-kernels                                # GPU checks of the built-in kernel package
 just test-python-gpu                                    # GPU e2e suite (1 xdist worker per GPU)
 VERUS_THREADS=16 tools/verification/scripts/verus_core.sh  # In-place Verus verification of core/
 ```

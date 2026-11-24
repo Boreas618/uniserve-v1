@@ -57,6 +57,18 @@ lint: fmt clippy
 test-python-fast *pytest:
     {{ uv_run }} pytest -m "unit and not gpu" "$@"
 
+# The built-in kernel package's device checks (docs/testing.md): the tests that
+# launch its programs through PyTorch in the repository's environment, then the
+# ones that compile them through the compile environment's own drivers, in an
+# environment of the compile lock and its test group (`.venv-test`) apart from
+# the one engines compile with, whose distributions are part of every module's
+# key.
+[doc("The built-in kernel package's device checks (GPU)")]
+test-python-kernels:
+    {{ uv_run }} pytest -m "unit and gpu"
+    UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/backends/compile/python/.venv-test" uv run --locked \
+        --project backends/compile/python --group test pytest -m gpu backends/compile/python/tests
+
 # One pytest-xdist worker per GPU the run may lease, each case on the GPUs it
 # leases (docs/testing.md). pytest makes its temporary directory, but not the
 # directories above it.
