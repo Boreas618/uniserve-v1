@@ -37,7 +37,7 @@ use std::num::NonZeroU32;
 use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
 use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use serde::{Deserialize, Serialize};
 
 /// First come first served.
@@ -59,25 +59,6 @@ struct Running<'s> {
     decodes: bool,
 }
 
-/// What a step has left: tokens and requests.
-struct Left {
-    tokens: u32,
-    requests: u32,
-}
-
-impl Left {
-    /// Takes up to `wanted` tokens and one request; `None` when the step has neither left.
-    fn take(&mut self, wanted: u32) -> Option<NonZeroU32> {
-        if self.requests == 0 {
-            return None;
-        }
-        let tokens = NonZeroU32::new(wanted.min(self.tokens))?;
-        self.tokens -= tokens.get();
-        self.requests -= 1;
-        Some(tokens)
-    }
-}
-
 impl Schedule for Arrival {
     fn pick<'s>(
         &mut self,
@@ -85,15 +66,8 @@ impl Schedule for Arrival {
         groups: Candidates<'s, Group>,
         budget: Budget,
     ) -> Vec<Batch<'s>> {
-        let chunk =
-            NonZeroU32::new(schedule::options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
-        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
-            groups.split().into_iter().unzip();
-        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
-        let mut left = Left {
-            tokens: budget.tokens,
-            requests: budget.requests,
-        };
+        let chunk = schedule::chunk();
+        let mut step = Packing::new(groups, &budget);
 
         // Decodes first, then the prompts already under way; a running request computes on the
         // batch of the group that holds it. Each request's fields are read from the base once.
@@ -107,7 +81,7 @@ impl Schedule for Arrival {
                 if pending == 0 {
                     return None;
                 }
-                let index = groups.iter().position(|group| group.id() == held)?;
+                let index = step.groups().iter().position(|group| group.id() == held)?;
                 let decodes = request.generated() > 0;
                 Some(Running {
                     pick,
@@ -135,61 +109,42 @@ impl Schedule for Arrival {
         };
         running.retain(|running| running.decodes == decodes);
         for running in running {
-            if let Some(tokens) = left.take(running.pending.min(most)) {
-                batches[running.index].push(running.pick, tokens);
-            }
+            step.place(running.index, running.pick, running.pending.min(most));
         }
 
-        // Then the admissions, each with its first chunk; the base admits until the first it
-        // cannot place.
-        let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
-        let mut load: Vec<usize> = groups.iter().map(Group::load).collect();
+        // Then the admissions, each with its first chunk and out of the step's budget: an
+        // admission computes nothing in the step that starts it. The base admits until the
+        // first it cannot place.
         for (pick, request) in waiting.split() {
             let Some(pending) = NonZeroU32::new(request.pending()) else {
                 continue;
             };
-            let Some(index) = self.least_loaded(&free, &load, pending.get()) else {
+            let Some(index) = self.least_loaded(&step, pending.get()) else {
                 break;
             };
-            free[index] = free[index].saturating_sub(pending.get());
-            load[index] += 1;
             self.turn = index + 1;
-            batches[index].push(pick, pending.min(chunk));
+            step.reserve(index, pick, pending.min(chunk), pending.get());
         }
 
-        batches
+        step.finish()
     }
 
+    /// Unheld shared blocks, least recently read first; then the short group's running
+    /// requests: lower priorities are served first, so the highest number and the latest
+    /// arrival give up first.
     fn preempt<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks
-            .split()
-            .into_iter()
-            .filter(|(_, block)| block.holders() == 0)
-            .collect();
-        blocks.sort_by_key(|(_, block)| block.used_at());
-
-        // Lower priorities are served first, so the highest number and latest arrival give up first.
-        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
-            .split()
-            .into_iter()
-            .filter(|(_, request)| request.group() == Some(shortage.group()))
-            .collect();
-        requests.sort_by_key(|(_, request)| Reverse((request.priority(), request.arrived_at())));
-
-        blocks
-            .into_iter()
-            .map(|(block, _)| Victim::Block(block))
-            .chain(
-                requests
-                    .into_iter()
-                    .map(|(request, _)| Victim::Request(request)),
-            )
-            .collect()
+        schedule::reclaim(
+            requests,
+            blocks,
+            shortage,
+            |block| (block.holders() == 0).then(|| block.used_at()),
+            |request| Reverse((request.priority(), request.arrived_at())),
+        )
     }
 
     fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
@@ -213,12 +168,12 @@ impl Schedule for Arrival {
 const STATE: u32 = 0x4172_7231;
 
 impl Arrival {
-    /// The group an admission of `pending` tokens goes to: the fewest requests of `load` among
-    /// the groups whose `free` positions hold it, or among all groups when none does; equally
+    /// The group an admission of `pending` tokens goes to: the fewest requests among the groups
+    /// of `step` whose free positions hold it, or among all groups when none does; equally
     /// loaded ones from [`Arrival::turn`] on, wrapping around. `None` without a group.
-    fn least_loaded(&self, free: &[u32], load: &[usize], pending: u32) -> Option<usize> {
-        let count = free.len();
-        let fits = |group: &usize| free[*group] >= pending;
+    fn least_loaded(&self, step: &Packing<'_>, pending: u32) -> Option<usize> {
+        let count = step.groups().len();
+        let fits = |group: &usize| step.free(*group) >= pending;
         let candidates: Vec<usize> = match (0..count).any(|group| fits(&group)) {
             true => (0..count).filter(fits).collect(),
             false => (0..count).collect(),
@@ -227,7 +182,7 @@ impl Arrival {
 
         candidates
             .into_iter()
-            .min_by_key(|&group| (load[group], (group + count - turn) % count))
+            .min_by_key(|&group| (step.load(group), (group + count - turn) % count))
     }
 }
 

@@ -44,7 +44,7 @@ use std::ops::Range;
 use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
 use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use evoserve::stats::stats;
 use evoserve::time::{Duration, Instant, secs};
 
@@ -166,32 +166,28 @@ impl Disaggregated {
     }
 }
 
-/// The index among the lent `groups` of the group that holds `request`; `None` for a waiting
-/// request or one whose group is not lent.
-fn holding(groups: &[Group], request: &Request) -> Option<usize> {
-    let group = request.group()?;
-    groups.iter().position(|candidate| candidate.id() == group)
-}
-
-/// The group of `range`, by index among the lent `groups`, a new prompt goes to: the least
+/// The group of `range`, by index among the groups of `step`, a new prompt goes to: the least
 /// loaded while the loads are out of balance, otherwise the one holding most of what `request`
 /// reads, the least loaded among equals; `None` for an empty range.
-fn prefill_group(
-    groups: &[Group],
-    range: Range<usize>,
-    load: &[usize],
-    request: &Request,
-) -> Option<usize> {
-    let least = range.clone().min_by_key(|&group| (load[group], group))?;
-    let most = range.clone().map(|group| load[group]).max().unwrap_or(0);
+fn prefill_group(step: &Packing<'_>, range: Range<usize>, request: &Request) -> Option<usize> {
+    let least = range
+        .clone()
+        .min_by_key(|&group| (step.load(group), group))?;
+    let most = range
+        .clone()
+        .map(|group| step.load(group))
+        .max()
+        .unwrap_or(0);
+    let least_load = step.load(least);
 
     let imbalanced =
-        most - load[least] > BALANCE_REQUESTS && most as f64 > BALANCE_FACTOR * load[least] as f64;
+        most - least_load > BALANCE_REQUESTS && most as f64 > BALANCE_FACTOR * least_load as f64;
     if imbalanced {
         return Some(least);
     }
 
-    range.min_by_key(|&group| (Reverse(groups[group].hit(request)), load[group], group))
+    let groups = step.groups();
+    range.min_by_key(|&group| (Reverse(groups[group].hit(request)), step.load(group), group))
 }
 
 impl Schedule for Disaggregated {
@@ -203,25 +199,18 @@ impl Schedule for Disaggregated {
     ) -> Vec<Batch<'s>> {
         self.tune(groups.len());
 
-        let chunk =
-            NonZeroU32::new(schedule::options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
-        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
-            groups.split().into_iter().unzip();
+        let chunk = schedule::chunk();
+        let mut step = Packing::new(groups, &budget);
+        let count = step.groups().len();
         // The first `split` groups, in the order they are lent, prefill.
-        let split = self.prefill_groups(groups.len());
+        let split = self.prefill_groups(count);
         // With one group, it computes both phases.
         let prefills = 0..split;
-        let decoders = if split == groups.len() {
-            0..groups.len()
+        let decoders = if split == count {
+            0..count
         } else {
-            split..groups.len()
+            split..count
         };
-        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
-
-        // What the step may still compute: tokens, and requests.
-        let mut tokens = budget.tokens;
-        let mut requests_left = budget.requests;
-        let mut load: Vec<usize> = groups.iter().map(Group::load).collect();
 
         // Running requests in the order they were last served, the one that waited longest for
         // its last token (or, still in its prompt, since it arrived) first, so that no running
@@ -234,36 +223,33 @@ impl Schedule for Disaggregated {
             (request.emitted_at(), request.arrived_at(), request.id().0)
         });
         for (pick, request) in running {
-            let Some(held) = holding(&groups, &request) else {
+            let Some(held) = step.holding(&request) else {
                 continue;
             };
-            let available = request.pending().min(chunk.get()).min(tokens);
-            let Some(available) = NonZeroU32::new(available).filter(|_| requests_left > 0) else {
+            let available = request.pending().min(chunk.get()).min(step.tokens());
+            let Some(available) = NonZeroU32::new(available).filter(|_| step.requests() > 0) else {
                 continue;
             };
 
             if request.generated() == 0 {
-                batches[held].push(pick, available);
-                tokens -= available.get();
-                requests_left -= 1;
+                step.place(held, pick, available.get());
                 continue;
             }
 
             let index = if decoders.contains(&held) {
                 held
             } else {
-                let Some(index) = decoders.clone().min_by_key(|&index| (load[index], index)) else {
+                let Some(index) = decoders
+                    .clone()
+                    .min_by_key(|&index| (step.load(index), index))
+                else {
                     continue;
                 };
-                load[held] = load[held].saturating_sub(1);
-                load[index] += 1;
+                step.handoff(held, index);
                 index
             };
 
-            let take = self.verified(&request, available);
-            batches[index].push(pick, take);
-            tokens -= take.get();
-            requests_left -= 1;
+            step.place(index, pick, self.verified(&request, available).get());
         }
 
         // New prompts go to a prefill group, first come, first served. The base admits them in
@@ -273,55 +259,42 @@ impl Schedule for Disaggregated {
                 continue;
             };
             // Once the step's tokens or requests are spent, every later request waits too.
-            let Some(room) = NonZeroU32::new(tokens).filter(|_| requests_left > 0) else {
+            if step.room().is_none() {
                 break;
-            };
-            let Some(index) = prefill_group(&groups, prefills.clone(), &load, &request) else {
+            }
+            let Some(index) = prefill_group(&step, prefills.clone(), &request) else {
                 break;
             };
 
             // A continuation (a handoff's, or another migration's) arrives with tokens it
             // generated: its admission brings its prompt's contexts and computes nothing in the
             // step that admits it, so it takes one token of the budget, not its prompt's.
-            let take = match request.generated() {
-                0 => pending.min(chunk).min(room),
-                _ => NonZeroU32::MIN,
+            let wanted = match request.generated() {
+                0 => pending.min(chunk).get(),
+                _ => 1,
             };
-            batches[index].push(pick, take);
-            load[index] += 1;
-            tokens -= take.get();
-            requests_left -= 1;
+            step.admit(index, pick, wanted, pending.get());
         }
 
-        batches
+        step.finish()
     }
 
+    /// Shared blocks first: the ones no record refers to before the ones a client may still
+    /// continue from, and among each the one read longest ago. Then the requests that arrived
+    /// last on the short group give up their private contexts.
     fn preempt<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        // Shared blocks go first: the ones no record refers to before the ones a client may
-        // still continue from, and among each the one read longest ago.
-        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks.split();
-        blocks.sort_by_key(|(_, block)| (block.holders() > 0, block.used_at()));
-
-        // Then the requests that arrived last on the short group give up their private
-        // contexts.
-        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
-            .split()
-            .into_iter()
-            .filter(|(_, request)| request.group() == Some(shortage.group()))
-            .collect();
-        requests.sort_by_key(|(_, request)| Reverse(request.arrived_at()));
-
-        let blocks = blocks.into_iter().map(|(block, _)| Victim::Block(block));
-        let requests = requests
-            .into_iter()
-            .map(|(request, _)| Victim::Request(request));
-
-        blocks.chain(requests).collect()
+        schedule::reclaim(
+            requests,
+            blocks,
+            shortage,
+            |block| Some((block.holders() > 0, block.used_at())),
+            |request| Reverse(request.arrived_at()),
+        )
     }
 
     fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
