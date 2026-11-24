@@ -14,68 +14,6 @@ use std::ffi::{c_char, c_int, c_void};
 
 use libloading::os::unix::Library;
 
-use crate::dlopen::AbiCheck;
-
-/// Required C API symbols exported by `libnixl_capi.so` for [`super::RELEASE`].
-pub(crate) const REQUIRED_SYMBOLS: &[&str] = &[
-    "nixl_capi_create_agent",
-    "nixl_capi_destroy_agent",
-    "nixl_capi_get_local_md",
-    "nixl_capi_load_remote_md",
-    "nixl_capi_invalidate_remote_md",
-    "nixl_capi_get_plugin_params",
-    "nixl_capi_destroy_mem_list",
-    "nixl_capi_destroy_params",
-    "nixl_capi_params_add",
-    "nixl_capi_create_backend",
-    "nixl_capi_destroy_backend",
-    "nixl_capi_create_reg_dlist",
-    "nixl_capi_destroy_reg_dlist",
-    "nixl_capi_reg_dlist_add_desc",
-    "nixl_capi_register_mem",
-    "nixl_capi_deregister_mem",
-    "nixl_capi_create_xfer_dlist",
-    "nixl_capi_destroy_xfer_dlist",
-    "nixl_capi_xfer_dlist_add_desc",
-    "nixl_capi_create_xfer_req",
-    "nixl_capi_post_xfer_req",
-    "nixl_capi_get_xfer_status",
-    "nixl_capi_release_xfer_req",
-    "nixl_capi_destroy_xfer_req",
-];
-
-/// C ABI layout invariants for types passed to `libnixl_capi.so` on LP64 Linux.
-pub(crate) const ABI_CHECKS: &[AbiCheck] = &[
-    AbiCheck {
-        name: "nixl_capi_status_t",
-        actual_size: std::mem::size_of::<Status>(),
-        expected_size: 4,
-        actual_align: std::mem::align_of::<Status>(),
-        expected_align: 4,
-    },
-    AbiCheck {
-        name: "nixl_capi_mem_type_t",
-        actual_size: std::mem::size_of::<MemType>(),
-        expected_size: 4,
-        actual_align: std::mem::align_of::<MemType>(),
-        expected_align: 4,
-    },
-    AbiCheck {
-        name: "nixl_capi_xfer_op_t",
-        actual_size: std::mem::size_of::<XferOp>(),
-        expected_size: 4,
-        actual_align: std::mem::align_of::<XferOp>(),
-        expected_align: 4,
-    },
-    AbiCheck {
-        name: "nixl_capi_handle_t",
-        actual_size: std::mem::size_of::<Handle>(),
-        expected_size: 8,
-        actual_align: std::mem::align_of::<Handle>(),
-        expected_align: 8,
-    },
-];
-
 /// `nixl_capi_status_t`.
 pub(crate) type Status = c_int;
 pub(crate) const SUCCESS: Status = 0;
@@ -95,6 +33,11 @@ pub(crate) const XFER_OP_WRITE: XferOp = 1;
 /// `nixl_capi_reg_dlist_t`, ...): a pointer to a structure the library
 /// owns.
 pub(crate) type Handle = *mut c_void;
+
+// `wrapper.h`'s enums are `int` and its handles pointers: the LP64 Linux layouts the release is
+// built with.
+const _: () = assert!(size_of::<Status>() == 4 && align_of::<Status>() == 4);
+const _: () = assert!(size_of::<Handle>() == 8 && align_of::<Handle>() == 8);
 
 /// The entry points, resolved once from the loaded library, which stays
 /// loaded for the process's life.

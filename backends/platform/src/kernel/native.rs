@@ -20,8 +20,9 @@
 //! this module's.
 //!
 //! An object's bytes can be asked what it defines
-//! ([`NativeLibrary::defined_functions`]) and what a named section of it holds
-//! ([`NativeLibrary::section`]): a reader of the ELF tables that runs no code
+//! ([`NativeLibrary::defined_functions`]), what a named section of it holds
+//! ([`NativeLibrary::section`]) and the soname it states
+//! ([`NativeLibrary::soname`]): a reader of the ELF tables that runs no code
 //! of the object.
 
 use std::path::{Path, PathBuf};
@@ -139,6 +140,21 @@ impl NativeLibrary {
         let section = file.section_by_name(name)?;
         section.data().ok().map(<[u8]>::to_vec)
     }
+
+    /// The name an ELF shared object states for itself (`DT_SONAME`), read from its bytes: the
+    /// name the dynamic linker records for it, which a loader that asked for a library by its
+    /// soname compares with the object it was given. `None` when the object states none, or when
+    /// the bytes are not an object the reader understands (as for [`Self::defined_functions`]).
+    #[must_use]
+    pub fn soname(bytes: &[u8]) -> Option<String> {
+        let file = ElfFile64::<Endianness>::parse(bytes).ok()?;
+        let table = file.elf_dynamic_table().ok()?;
+        let entry = table
+            .iter()
+            .find(|entry| entry.tag == object::elf::DT_SONAME)?;
+        let name = table.string(entry).ok()?;
+        std::str::from_utf8(name).ok().map(str::to_owned)
+    }
 }
 
 impl std::fmt::Debug for NativeLibrary {
@@ -180,6 +196,22 @@ mod tests {
             "{missing}"
         );
         assert_eq!(library.path(), Path::new("libc.so.6"));
+    }
+
+    /// The soname of the C library this test process maps, read from the library's file, is the
+    /// name it is loaded by; bytes that are no ELF object state none.
+    #[test]
+    fn a_shared_object_states_its_soname() {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let path = maps
+            .lines()
+            .filter_map(|line| line.find('/').map(|start| &line[start..]))
+            .find(|path| path.ends_with("/libc.so.6"))
+            .expect("the test process maps the C library");
+        let bytes = std::fs::read(path).unwrap();
+
+        assert_eq!(NativeLibrary::soname(&bytes).as_deref(), Some("libc.so.6"));
+        assert_eq!(NativeLibrary::soname(b"not an object"), None);
     }
 
     /// Dropping the last owner of a `NativeLibrary` unloads it via `dlclose`
