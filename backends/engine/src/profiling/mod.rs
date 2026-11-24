@@ -60,9 +60,15 @@ fn trace_whole_graphs() {
 /// CUPTI's per-node instrumentation of an executable does not survive that: with
 /// `nvidia-cuda-cupti` 13.0.85 and driver 580.82.07 on GB200, the executable's next launch faults
 /// inside CUPTI in `cuGraphLaunch`, while one instantiated after the remapping replays correctly.
-/// So a process subscribed to CUPTI replaces each executable before its next replay.
+/// So a process whose CUPTI records graphs node by node replaces each executable before its next
+/// replay. An executable instantiated while CUPTI records each launch whole, the counters' mode
+/// for as long as the process serves, replays correctly after a remapping (platform test
+/// `a_graph_traced_whole_replays_after_its_storage_is_remapped`) and is kept: its renewal would
+/// instantiate every replayed graph again on the serving thread after each segment round, while
+/// the round's unmaps hold the driver's resource lock (102-633 ms instantiations traced under
+/// load).
 pub(crate) fn storage_remapped() {
-    if platform::cupti::subscriber::subscribed() {
+    if platform::cupti::subscriber::subscribed() && !WHOLE_GRAPHS.load(Ordering::Acquire) {
         GRAPH_RENEWALS.fetch_add(1, Ordering::AcqRel);
     }
 }
