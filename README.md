@@ -10,8 +10,8 @@ EvoServe is organized into three strict layers linked by a shared SDK ([docs/arc
 | --- | --- | --- |
 | **Verified core** | `core/` (`evoserve-core`) | Pure, `unsafe`-free state machines (`BufferPool`, `DeviceStorage`, `Updater`, `Contexts`, `Scheduler`/`Executor`, `Registry`/`Handles`, `Connections`, `Requests`). Depends only on `vstd`, `verus_builtin`, and `verus_builtin_macros`. |
 | **Cross-layer SDK** | `sdk/` (`evoserve`, `proto`, `service`, `storage`) | Contracts shared across native backends and WebAssembly packages: public package interface (`sdk/evoserve`), Protobuf/IPC schemas (`sdk/proto`), host/framing services (`sdk/service`), and buffer-pool/manifest protocols (`sdk/storage`). |
-| **Native backends** | `backends/` (`daemon`, `engine`, `registry`, `storage-server`, `platform`, `tensor`, `ops`, `kernels`, `nn`, `compile`, `download`, `media`, `processing`) | OS sockets and shared-memory buffers, Storage Server and Transfer Server (CUDA VMM, host tier, NIXL/Mooncake RDMA), CUDA streams/graphs/NCCL, `wasmtime` package runtime (`backends/registry`), kernel compilation cache, checkpoint download, tokenization/parsing, and media codecs. |
-| **WebAssembly packages** | `packages/` (`builtins`, `layers`, `models/*`, `protocols/*`, `schedules/*`, `runners/*`, `probes/*`, `controllers/*`, `kernels/*`) | Every model (`qwen3`, `qwen3-vl`, `qwen36`, `qwen36-mtp`, `qwen4-exp`, `deepseek-v41`, `minimax-h3`), shared neural layers (`packages/layers`), protocol handler (`http-api`, `openai`, `sql-query`, `telemetry`, `dynamo`, `kv-events`, `processors`), schedule (`arrival`, `pd-schedule`, `priority`, …), runner (`graph-runner`), probe (`request-probes`, `step-probes`, `latency`), controller (`chunk`, `layout`, `agreement`), and kernel package (`accept`, `builtin-kernels`), executed on one `wasmtime` path (`evoserve-builtins` + deployment module). |
+| **Native backends** | `backends/` (`daemon`, `engine`, `registry`, `storage-server`, `platform`, `tensor`, `ops`, `nn`, `compile`, `download`, `media`) | OS sockets and shared-memory buffers, Storage Server and Transfer Server (CUDA VMM, host tier, NIXL/Mooncake RDMA), CUDA streams/graphs/NCCL, `wasmtime` package runtime (`backends/registry`), kernel compilation cache, checkpoint download, tokenization/parsing, and media codecs. |
+| **WebAssembly packages** | `packages/` (`builtins`, `layers`, `chat`, `models/*`, `protocols/*`, `schedules/*`, `allocators/*`, `runners/*`, `probes/*`, `controllers/*`, `kernels/*`) | Every model (`qwen3`, `qwen3-vl`, `qwen36` with its MTP drafter, `qwen4-exp`, `deepseek-v41` with its DSpark drafter, `minimax-h3`), shared neural layers (`packages/layers`) and chat formats (`packages/chat`), protocol handler (`http-api`, `openai`, `sql-query`, `telemetry`, `dynamo`, `kv-events`), schedule (`arrival`, `pd-schedule`, `priority`, `hierarchical`, …), allocator (`slab`, `bands`), runner (`graph-runner`), probe (`request-probes`, `step-probes`, `latency`), controller (`chunk`, `layout`, `agreement`, `trial`), and kernel package (`accept`, `builtin-kernels`), executed on one `wasmtime` path (`evoserve-builtins` + deployment module). |
 
 Each node runs two processes from the single `evoserve` binary:
 
@@ -146,17 +146,19 @@ backends/
   engine/               Per-epoch main process: schedulers, executor, device workers, wasm Registry hosts
   registry/             `wasmtime` package runtime (`evoserve-builtins` embedding, fuel/epoch interruption, package builds)
   storage-server/       Multi-tier buffer pool, Storage Server, Transfer Server (NIXL / Mooncake)
-  platform/, tensor/, ops/, kernels/, nn/  CUDA driver/VMM/NCCL, tensor runtime, fused ops & built-in kernels
-  compile/, download/, media/, processing/ Kernel compile cache, checkpoint fetch, FFmpeg, tokenization/parsing
+  platform/, tensor/, ops/, nn/  CUDA driver/VMM/NCCL, tensor runtime, operators, shared computation library
+  compile/, download/, media/  Kernel compile cache and compile environment, checkpoint fetch, FFmpeg
 packages/
   builtins/             Precompiled `evoserve-builtins` WebAssembly bundle of built-in packages
   layers/               Reusable neural layers linked by model packages
-  models/               Model packages (`deepseek-v41`, `minimax-h3`, `qwen3`, `qwen3-vl`, `qwen36`, `qwen36-mtp`, `qwen4-exp`)
-  protocols/            Protocol packages (`dynamo`, `http-api`, `kv-events`, `openai`, `processors`, `sql-query`, `telemetry`)
-  schedules/            Schedule packages (`arrival`, `cache-aware`, `chunked-prefill`, `deadline`, `disaggregation`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
+  chat/                 Chat templates, conversations, and reasoning/tool-call formats for model processors
+  models/               Model packages (`deepseek-v41` with DSpark, `minimax-h3`, `qwen3`, `qwen3-vl`, `qwen36` with its MTP drafter, `qwen4-exp`)
+  protocols/            Protocol packages (`dynamo`, `http-api`, `kv-events`, `openai`, `sql-query`, `telemetry`)
+  schedules/            Schedule packages (`arrival`, `cache-aware`, `chunked-prefill`, `deadline`, `disaggregation`, `hierarchical`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
+  allocators/           Allocator packages (`slab`, `bands`)
   runners/              Runner policy packages (`graph-runner`)
   probes/               Built-in and reference probe packages (`latency`, `request-probes`, `step-probes`)
-  controllers/          Controller and validation packages (`agreement`, `chunk`, `layout`)
+  controllers/          Controller and validation packages (`agreement`, `chunk`, `layout`, `trial`)
   kernels/              Kernel packages (`accept`, `builtin-kernels`)
 configs/                Published deployment packages (`minimax_h3/`, `qwen3_moe/`, `afd/`)
 tests/                  Rust test crates (`crates/`), test-only packages (`packages/`), deployments (`deployments/`), and Python suites (`python/`, `support/`)

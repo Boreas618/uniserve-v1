@@ -1,4 +1,4 @@
-# The shared sources of the built-in kernel package (`crates/kernels`).
+# The shared sources of the built-in kernel package (`packages/kernels/builtin-kernels`).
 #
 # What several kernel sources of the package compile is one library, installed
 # where they are compiled: the programmatic dependent launch prologue of the
@@ -12,7 +12,7 @@
 # include path every native compilation is given, so no source reaches
 # outside its package and none carries a copy.
 #
-# The compile environment (`crates/compile/python`) installs it from this
+# The compile environment (`backends/compile/python`) installs it from this
 # directory, and its toolchain description digests its files into every
 # module's key, so an edit is another key.
 [project]
