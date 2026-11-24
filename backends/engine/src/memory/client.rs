@@ -652,6 +652,7 @@ impl StorageClient {
                 reservations: Vec::new(),
                 host_link_bytes_per_second: None,
                 transfer_context: 0,
+                transfer_staging: 0,
             })
     }
 

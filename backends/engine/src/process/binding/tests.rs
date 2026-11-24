@@ -140,6 +140,7 @@ fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
         reservations,
         host_link_bytes_per_second: None,
         transfer_context: GIB,
+        transfer_staging: 0,
     };
 
     // 60 GiB of weights: the 1 GiB context leaves 9 GiB of the quota's other 10 whether it is
@@ -160,7 +161,7 @@ fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
     };
     assert_eq!(Room::of(&unlimited, 8 * GIB, 1).quota, 8 * GIB);
 
-    // When usage + unheld_context exceeds the quota limit, `holds` must require `given_back`
+    // When the usage and the Transfer Server's headroom exceed the quota limit, `holds` must require `given_back`
     // to clear the deficit on top of the requested room.
     let over_limit = quota(vec![reservation(Item::Weights, 70 * GIB)]);
     let over_room = Room::of(&over_limit, 100 * GIB, 1);

@@ -208,8 +208,10 @@ use crate::runtime::{Open, Opened};
 /// ([`TensorRecord::bytes`]); the Transfer Server reports the fabric handle of
 /// fabric-exportable device storage it creates ([`Request::Allocated`]) and
 /// holds the storage's creating handle until the server frees it
-/// ([`Event::StorageReleased`]). No earlier version is spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 39);
+/// ([`Event::StorageReleased`]). In version 40 a quota states the room the stagings the
+/// Transfer Server keeps for the deployment's other hosts may still take on its GPU
+/// ([`Quota::transfer_staging`]). No earlier version is spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 40);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the

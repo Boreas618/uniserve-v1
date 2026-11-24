@@ -98,6 +98,13 @@ pub struct ServerSettings {
     /// `directory_period_ms`. Unset on the leader's node, whose server holds the directory. The
     /// leader's daemon states it for every node from its own server's endpoint.
     pub directory: Option<service::Endpoint>,
+    /// The deployment's other hosts, whose Transfer Servers this server's keeps a staging for on
+    /// each GPU their exposures reach ([`STAGING_BYTES`](crate::protocol::STAGING_BYTES) at most
+    /// for each): every GPU's quota states the room those stagings may still take
+    /// ([`Quota::transfer_staging`](crate::Quota::transfer_staging)), which an engine's division
+    /// of the GPU leaves free. The deployment's daemon states it from the deployment's `hosts`,
+    /// one less than their number. Default 0, a deployment of one host.
+    pub peer_hosts: u32,
     /// How often the server reports its node's pages to the cluster directory, in milliseconds:
     /// what the directory states of a node lags its pages by up to this period. Default 1000.
     pub directory_period_ms: u64,
@@ -129,6 +136,7 @@ impl Default for ServerSettings {
             child_restart_max_s: 300,
             shoot_down_s: 60,
             directory: None,
+            peer_hosts: 0,
             directory_period_ms: 1000,
             handoff_transports: vec![evoserve::kv::Transport::Nixl],
         }
@@ -188,7 +196,8 @@ impl ServerSettings {
     /// admission, the deadlines at a task's start, the chunk and progress period at the Transfer
     /// Server's next chunk, the waits before a child starts again and the shoot-down's deadline
     /// when they begin; the cluster directory's leader and period, and the handoff's transports,
-    /// at the next report and handoff.
+    /// at the next report and handoff; the deployment's other hosts at the next quota a process
+    /// reads.
     pub fn restarts(&self, next: &Self) -> bool {
         // Every setting is named, so a new one does not compile until it is classified here.
         let Self {
@@ -206,6 +215,7 @@ impl ServerSettings {
             child_restart_max_s: _,
             shoot_down_s: _,
             directory: _,
+            peer_hosts: _,
             directory_period_ms: _,
             handoff_transports: _,
         } = self;

@@ -904,3 +904,37 @@ fn device_storage_survives_a_head_handover_and_an_exec() {
     assert_eq!((quota.limit, quota.usage()), (Some(700), 130));
     assert_eq!(reserved(&quota, Item::Weights, &[1]), 30);
 }
+
+/// A deployment of several hosts has every GPU's quota state the room the stagings its
+/// Transfer Server keeps for the other hosts may take there, one `STAGING_BYTES` for each, which
+/// an engine's division leaves free; a deployment of one host states none.
+#[test]
+fn a_quota_states_the_room_of_the_other_hosts_stagings() {
+    for (peer_hosts, room) in [
+        (0, 0),
+        (1, ::storage::protocol::STAGING_BYTES),
+        (2, 2 * ::storage::protocol::STAGING_BYTES),
+    ] {
+        let settings = ::storage::Settings {
+            server: ::storage::ServerSettings {
+                peer_hosts,
+                ..::storage::ServerSettings::default()
+            },
+            ..::storage::Settings::default()
+        };
+        let server = Running::with_settings(settings);
+        let mut head = head(&server.socket);
+        let claim = head
+            .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        head.publish(vec![1]).unwrap();
+        let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+        worker
+            .reserve(GPU, 1 << 40, Some(1 << 39), vec![(Item::Process, 600)])
+            .unwrap();
+
+        let quota = quota_of(&mut worker);
+        assert_eq!(quota.transfer_staging, room, "{peer_hosts} other hosts");
+        assert_eq!(quota.usage(), 600);
+    }
+}

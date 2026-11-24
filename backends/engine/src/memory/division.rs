@@ -138,8 +138,9 @@ pub(crate) fn process_bytes(
 /// ([`StorageClient::usage`](super::client::StorageClient::usage)) after the epoch stated its
 /// limit. Its usage counts every epoch that maps the GPU: weights and cache segments once
 /// however many epochs map them, each epoch's pools and process, and the Transfer Server's
-/// context, which is counted whether or not the server holds it now. Two kinds of reservation
-/// are the rank's to take again and count as free:
+/// headroom ([`transfer_headroom`]): its context, counted whether or not the server holds it
+/// now, and the stagings it may still keep there for the deployment's other hosts. Two kinds of
+/// reservation are the rank's to take again and count as free:
 ///
 /// - what a lost process of the same scope and epoch reserved for its pools and itself, which
 ///   the server keeps for the process that replaces it;
@@ -165,7 +166,7 @@ pub(crate) fn unreserved(
     ))?;
 
     let own = reserved_by(quota, scope, epoch);
-    let transfers = unheld_context(quota);
+    let transfers = transfer_headroom(quota);
 
     let reserved = quota
         .usage()
@@ -219,23 +220,31 @@ pub(crate) fn reserved_by(quota: &Quota, scope: &Scope, epoch: u64) -> u64 {
     })
 }
 
-/// The bytes of the Transfer Server's CUDA context on the GPU of `quota` that the quota counts
-/// but does not reserve now: the context's measured bytes while the server holds no context
-/// there, which it reserves again before its next task on the GPU and which the quota refuses
-/// once a storage took that room; zero while it holds the context, whose reservation is in the
-/// quota's usage.
-pub(crate) fn unheld_context(quota: &Quota) -> u64 {
+/// The bytes the Transfer Server may still reserve on the GPU of `quota`, which a division of
+/// the GPU leaves free beside its usage:
+///
+/// - its CUDA context's measured bytes while the server holds no context there, which it
+///   reserves again before its next task on the GPU and which the quota refuses once a storage
+///   took that room; zero while it holds the context, whose reservation is in the usage;
+/// - the stagings it may still keep for the deployment's other hosts on the GPU
+///   (`Quota::transfer_staging`, zero on a deployment of one host): a peer's first exposure
+///   that reaches the GPU reserves a staging chunk before the session that copies into it
+///   reserves the context, so a quota that left the context's room alone refuses the context,
+///   and the handoff or product that needed it fails.
+pub(crate) fn transfer_headroom(quota: &Quota) -> u64 {
     let held = quota
         .reservations
         .iter()
         .any(|reservation| reservation.item == Item::TransferContext);
+    let context = if held { 0 } else { quota.transfer_context };
 
-    if held { 0 } else { quota.transfer_context }
+    context.saturating_add(quota.transfer_staging)
 }
 
 /// The bytes by which the reservations of `quota` would pass its limit once the process of
 /// `epoch` reserves its warm process of `process` bytes on the GPU ([`process_bytes`], measured
-/// after the warm-up): the quota's usage, with the Transfer Server's context, which the quota
+/// after the warm-up): the quota's usage, with the Transfer Server's headroom
+/// ([`transfer_headroom`]: its context, which the quota
 /// counts whether or not the server holds it now, and `process` in place of any process a rank
 /// of the epoch reserved there before. Zero when they fit.
 ///
@@ -253,7 +262,7 @@ pub(crate) fn excess(quota: &Quota, epoch: u64, process: u64) -> Result<u64> {
 
     let reserved = quota
         .bytes(|reservation| reservation.item == Item::Process && reservation.epochs == [epoch]);
-    let transfers = unheld_context(quota);
+    let transfers = transfer_headroom(quota);
 
     Ok(quota
         .usage()
@@ -491,6 +500,7 @@ mod tests {
             reservations,
             host_link_bytes_per_second: None,
             transfer_context: 0,
+            transfer_staging: 0,
         }
     }
 
@@ -724,6 +734,32 @@ mod tests {
         assert_eq!(
             unreserved(&held, &scope(0), 1, 0, 0, 100 * GIB).unwrap(),
             69 * GIB
+        );
+    }
+
+    /// A deployment of several hosts leaves room on every GPU for the stagings its Transfer
+    /// Server may still keep for the other hosts, beside the context: a rank divides the limit
+    /// less both, and a warm process passes the quota by what it takes of them. A staging the
+    /// server keeps already is in the usage, and its room in the quota's staging no more.
+    #[test]
+    fn a_deployment_of_several_hosts_leaves_room_for_the_peers_stagings() {
+        let mut quota = quota(70 * GIB, Vec::new());
+        quota.transfer_context = GIB;
+        quota.transfer_staging = GIB / 2;
+        assert_eq!(
+            unreserved(&quota, &scope(0), 1, 0, 0, 100 * GIB).unwrap(),
+            70 * GIB - GIB - GIB / 2
+        );
+        assert_eq!(excess(&quota, 1, 69 * GIB).unwrap(), GIB / 2);
+
+        // A chunk of a quarter of the staging is reserved: what it takes left the room.
+        quota
+            .reservations
+            .push(reservation(Item::Staging, None, &[], GIB / 4));
+        quota.transfer_staging = GIB / 4;
+        assert_eq!(
+            unreserved(&quota, &scope(0), 1, 0, 0, 100 * GIB).unwrap(),
+            70 * GIB - GIB - GIB / 2
         );
     }
 

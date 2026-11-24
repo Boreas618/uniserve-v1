@@ -28,12 +28,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::storage::protocol::{ErrorKind, Item, Quota, Reservation, Scope, Segment};
+use ::storage::protocol::{ErrorKind, Item, Quota, Reservation, STAGING_BYTES, Scope, Segment};
 use evoserve_core::device_storage::{
     DeploymentId, ItemId, LocationId, Refusal, ScopeId, StorageHolder, StorageState, TensorAccess,
 };
 
 use super::Server;
+use crate::ClientId;
 use super::ledger::{item_of, refused};
 
 impl Server {
@@ -43,6 +44,31 @@ impl Server {
     /// item, and of what a lost process of theirs left), and the Transfer Server's against every
     /// quota of its GPU. A GPU only the Transfer Server uses has a quota of no deployment.
     pub(super) fn quotas_of(&self, gpus: &[[u8; 16]], deployment: Option<&str>) -> Vec<Quota> {
+        self.quotas_for(None, gpus, deployment)
+    }
+
+    /// [`Self::quotas_of`] as the client `id` reads them: a connection of a version before 40
+    /// is sent no staging room ([`Quota::transfer_staging`]), which that version does not have.
+    pub(super) fn quotas_for(
+        &self,
+        id: Option<ClientId>,
+        gpus: &[[u8; 16]],
+        deployment: Option<&str>,
+    ) -> Vec<Quota> {
+        let staging = id
+            .and_then(|id| self.clients.get(&id))
+            .is_none_or(|client| client.version >= 40);
+        let mut quotas = self.quotas(gpus, deployment);
+        if !staging {
+            for quota in &mut quotas {
+                quota.transfer_staging = 0;
+            }
+        }
+        quotas
+    }
+
+    /// The quotas [`Self::quotas_of`] states.
+    fn quotas(&self, gpus: &[[u8; 16]], deployment: Option<&str>) -> Vec<Quota> {
         let selected_gpu = |location: LocationId| -> Option<[u8; 16]> {
             let gpu = self.names.gpu(location)?;
             (gpus.is_empty() || gpus.contains(&gpu)).then_some(gpu)
@@ -188,10 +214,18 @@ impl Server {
         }
 
         let contexts = self.transfer_contexts();
+        // The stagings the Transfer Server may keep for the deployment's other hosts, one of
+        // `STAGING_BYTES` at most for each on every GPU their exposures reach.
+        let stagings = STAGING_BYTES.saturating_mul(u64::from(self.settings.server.peer_hosts));
         usage
             .into_iter()
             .filter_map(|((holder, location), entries)| {
                 let gpu = self.names.gpu(location)?;
+                let staged: u64 = entries
+                    .iter()
+                    .filter(|((item, scope, ..), _)| *item == Item::Staging && scope.is_none())
+                    .map(|(_, bytes)| *bytes)
+                    .sum();
                 Some(Quota {
                     gpu,
                     deployment: holder.map(|id| self.names.deployment(id).to_owned()),
@@ -212,6 +246,7 @@ impl Server {
                         .iter()
                         .find(|(of, _)| *of == gpu)
                         .map_or(0, |&(_, bytes)| bytes),
+                    transfer_staging: stagings.saturating_sub(staged),
                 })
             })
             .collect()

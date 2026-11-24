@@ -348,6 +348,9 @@ message StorageSettings {
   uint64 directory_period_ms = 18;
   // The transports a handoff's pages may cross hosts by, in order.
   repeated HandoffTransport handoff_transports = 19;
+  // The deployment's other hosts, whose Transfer Servers the server's keeps a
+  // staging for on each GPU; 0 on a deployment of one host.
+  uint32 peer_hosts = 20;
 }
 
 enum HandoffTransport {
