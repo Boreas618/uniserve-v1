@@ -1633,6 +1633,12 @@ LEMMA NoAdmitHit ==
   PROVE  FALSE
   BY DEF AdmitHit, Design
 
+(* `ImportStated` is a hazard's action alone.                              *)
+LEMMA NoImportStated ==
+  ASSUME NEW r, NEW d, ImportStated(r, d)
+  PROVE  FALSE
+  BY DEF ImportStated, Design
+
 (* A step that keeps the tier and only grows the committed prefixes keeps  *)
 (* TierKeyed.                                                              *)
 LEMMA TierKept ==

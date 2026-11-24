@@ -93,6 +93,7 @@ impl Machine for Contexts {
             Input::AddRequest { home, prompt, inputs, salt } => spec_add_request(pre, post, home, prompt@, inputs@, salt@),
             Input::Admit { request } => spec_admit(pre, post, request),
             Input::Pick { request, bound } => spec_pick(pre, post, request, bound),
+            Input::Import { request, through } => spec_import(pre, post, request, through),
             Input::Placed { request, through } => spec_placed(pre, post, request, through),
             Input::Short { request } => spec_short(pre, post, request),
             Input::Forward { request, tokens } => spec_forward(pre, post, request, tokens@),
@@ -121,6 +122,7 @@ impl Machine for Contexts {
             Input::AddRequest { home, prompt, inputs, salt } => self.add_request(home, prompt, inputs, salt),
             Input::Admit { request } => self.admit(request),
             Input::Pick { request, bound } => self.pick(request, bound),
+            Input::Import { request, through } => self.import(request, through),
             Input::Placed { request, through } => self.placed(request, through),
             Input::Short { request } => self.short(request),
             Input::Forward { request, tokens } => self.forward(request, tokens),
@@ -378,7 +380,7 @@ impl Contexts {
             let mut ran = true;
             let mut placed = true;
             for (j, step) in req.steps.iter().enumerate() {
-                if step.bound == 0 || step.bound > self.max_bound {
+                if step.bound == 0 || step.bound > self.max_len {
                     return Err(format!("request {r} step {j} has bound {}", step.bound));
                 }
                 if (step.forwarded && !ran) || (step.placed && !placed) {

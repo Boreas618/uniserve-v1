@@ -82,6 +82,14 @@
 //!   overwritten context, whose value the lost row may have overwritten in place, is preempted
 //!   and waits for [`Input::Resume`]. Its client is told nothing. A request that ended with a
 //!   row of the group on the device is forgotten.
+//! - **P/D disaggregation** ([`Input::Lend`], [`Arrival::import`]): a prefill host's request
+//!   with no step in flight lends its committed positions ([`Lend`]) and, once the decode host
+//!   holds its copy ([`Lend::taken`]), ends here as [`End::Handed`]. The decode host's request
+//!   arrives naming the positions the prefill computed; past the prefix it maps, it imports
+//!   them as one step of its own that the prefill host computed ([`Import`]): the pool places
+//!   and fills its pages, and the step lands as a row's does ([`Import::imported`]), its commit
+//!   publishing what it filled under the layer's own keys. Until a copy ends its cells are not
+//!   released, whatever ends the request meanwhile.
 //! - **The end of a request**: a stop fact met, the record reaching the length limit, a
 //!   cancellation ([`Input::Cancelled`]), or a failed row ends it in all three machines. The
 //!   positions it held are released once no launched step of it still runs on the device, and
@@ -172,6 +180,11 @@ pub struct Arrival {
     /// salt, or empty for none. Every key the request's blocks are published and looked up under
     /// covers it, so requests of different salts never share a cached block.
     pub salt: Vec<u8>,
+    /// P/D disaggregation: another host (a prefill host) computed the prompt's positions
+    /// `[0, through)` (`through` at most the prompt's length) and lends them ([`Lend`]). The
+    /// request imports the positions past the prefix it maps as one step that host computed
+    /// ([`Import`]); `None` computes the prompt here.
+    pub import: Option<usize>,
 }
 
 /// Why a request's record ended.
@@ -192,6 +205,9 @@ pub enum End {
     /// The scheduler was drained: the request leaves it unfinished, its committed tokens told,
     /// and may continue elsewhere from them.
     Evicted,
+    /// The request's positions were lent to another host, which continues it ([`Lend`]): it
+    /// leaves this scheduler, its committed tokens told.
+    Handed,
 }
 
 /// What a client of a request is told.
@@ -315,6 +331,25 @@ pub struct Stored {
     demote: bool,
 }
 
+/// The end of a [`Lend`]: whether the other host took its copy of the request's positions.
+/// Only [`Lend::taken`] and [`Lend::refused`] construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lent {
+    request: RequestId,
+    slot: usize,
+    taken: bool,
+}
+
+/// The end of an [`Import`]: the tokens the other host committed past the record, or none when
+/// the copy failed. Only [`Import::imported`] and [`Import::failed`] construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Imported {
+    request: RequestId,
+    slot: usize,
+    top: usize,
+    tokens: Option<Vec<Token>>,
+}
+
 /// Everything that reaches [`Serving`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
@@ -367,6 +402,12 @@ pub enum Input {
     /// will map them ([`Prefetch`]): only digests the tier holds and the group lacks are asked.
     Prefetch { group: GroupId, digests: Vec<Key> },
     Loaded(Loaded),
+    /// P/D disaggregation: a running request with no step in flight, no reservation and no row
+    /// on the device lends its committed positions to another host ([`Lend`]); it computes
+    /// nothing more here meanwhile.
+    Lend { request: RequestId },
+    Lent(Lent),
+    Imported(Imported),
 }
 
 /// The execution-cache entry of a request: inserted by consuming it.
@@ -497,6 +538,34 @@ pub struct Forget {
     request: RequestId,
 }
 
+/// P/D disaggregation, the lender's side: the pool copies the request's committed positions
+/// `[0, through)` of every context of its slot in `group` (the cells its table holds there, and
+/// each overwritten context's live value) to the host that continues it. No step of the request
+/// runs and none of its cells is released until [`Lend::taken`] or [`Lend::refused`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lend {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+    through: usize,
+}
+
+/// P/D disaggregation, the borrower's side: the pool places every page of the request's
+/// appended contexts through the positions `reserve` names (as for a [`Grow`]) and fills the
+/// positions `[base, top)` of every context of its slot in `group`, and each overwritten
+/// context's live value, from the host that computed them; that host's step is the request's
+/// step here. Answered by [`Import::imported`] with the tokens that host committed past the
+/// record, or by [`Import::failed`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Import {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+    base: usize,
+    top: usize,
+    reserve: Vec<(usize, usize)>,
+}
+
 /// Everything [`Serving`] asks its backend to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
@@ -514,6 +583,8 @@ pub enum Output {
     Load(Load),
     Prefetch(Prefetch),
     Store(Store),
+    Lend(Lend),
+    Import(Import),
     /// The schedule in effect is at fault; the registry unregisters it.
     Fault(Fault),
 }
@@ -763,6 +834,72 @@ fn bind_ids(digests: Vec<Key>, ids: Vec<usize>) -> Vec<(usize, Key)> {
     blocks
 }
 
+impl Lend {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The positions lent, `[0, through)`: the request's committed positions.
+    pub fn through(&self) -> usize {
+        self.through
+    }
+
+    /// The other host holds its copy: the request ends here ([`End::Handed`]).
+    pub fn taken(self) -> Input {
+        Input::Lent(Lent { request: self.request, slot: self.slot, taken: true })
+    }
+
+    /// The other host took no copy: the request runs on here.
+    pub fn refused(self) -> Input {
+        Input::Lent(Lent { request: self.request, slot: self.slot, taken: false })
+    }
+}
+
+impl Import {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The positions the other host computed and the pool fills, `[base, top)`.
+    pub fn positions(&self) -> (usize, usize) {
+        (self.base, self.top)
+    }
+
+    /// Per appended context, the position through which its pages must be placed
+    /// (`(context, through)`).
+    pub fn reserve(&self) -> &Vec<(usize, usize)> {
+        &self.reserve
+    }
+
+    /// The pool placed and filled the positions: `tokens` are the tokens the other host
+    /// committed past the record (the token it sampled when `top` is the prompt's length, else
+    /// none).
+    pub fn imported(self, tokens: Vec<Token>) -> Input {
+        Input::Imported(Imported { request: self.request, slot: self.slot, top: self.top, tokens: Some(tokens) })
+    }
+
+    /// The pool could not place or fill the positions: the request computes them here.
+    pub fn failed(self) -> Input {
+        Input::Imported(Imported { request: self.request, slot: self.slot, top: self.top, tokens: None })
+    }
+}
+
 impl Load {
     pub fn request(&self) -> RequestId {
         self.request
@@ -918,8 +1055,22 @@ pub(crate) struct Entry {
     pub(crate) asked_at: (usize, usize),
     /// The function the model stated for the request's next step.
     pub(crate) function: u32,
-    /// Cells the request released while launched rows of it still ran: released once they end.
+    /// Cells the request released while launched rows of it still ran, or while a copy of its
+    /// positions between hosts ran: released once they end.
     pub(crate) deferred: Vec<(usize, usize)>,
+    /// A copy of the request's positions between hosts the pool performs ([`Lend`],
+    /// [`Import`]), until its end arrives.
+    pub(crate) handoff: Option<Handoff>,
+}
+
+/// A copy of a request's positions between hosts (P/D disaggregation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Handoff {
+    /// The request's positions are lent to another host.
+    Lend,
+    /// The request imports positions another host computed: its reservation is that host's
+    /// step.
+    Import,
 }
 
 /// A work of the pending answer, as its row will launch.

@@ -90,6 +90,7 @@ Refused(m) ==
             \/ Len(steps[m.r]) >= MaxInFlight
             \/ m.bound \notin 1 .. MaxBound
             \/ Upper(m.r) + m.bound > MaxLen
+      [] m.input = "Import" -> ~ENABLED Import(m.r, m.through)
       [] m.input = "Placed" -> m.stale \/ ~ENABLED Placed(m.r)
       [] m.input = "Short" -> ~ENABLED Short(m.r)
       [] m.input = "Forward" -> ~ENABLED Forward(m.r) \/ ~Fits(m.r, m.tokens)
@@ -113,6 +114,7 @@ Refused(m) ==
 Act(m) ==
     CASE m.act = "Admit" -> Admit(m.r)
       [] m.act = "Pick" -> Pick(m.r)
+      [] m.act = "Import" -> Import(m.r, m.through)
       [] m.act = "Placed" -> Placed(m.r)
       [] m.act = "Short" -> Short(m.r)
       [] m.act = "Forward" -> Forward(m.r)

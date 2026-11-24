@@ -231,7 +231,7 @@ LEMMA CommitHead ==
       BY <1>0, <1>1, <2>1 DEF StepInv
     <2> QED
       BY <1>4, <2>2 DEF CmM, CmR2
-  <1>10. /\ CmS(r).bound \in 1 .. MaxBound /\ CmS(r).inputs \in Seq(Vocab)
+  <1>10. /\ CmS(r).bound \in 1 .. MaxLen /\ CmS(r).inputs \in Seq(Vocab)
          /\ CmR2(r) \in Seq(Vocab) /\ CmM(r) \in 0 .. MaxLen /\ CmS(r).top \in 0 .. MaxLen
     BY <1>4 DEF StepRec, CmM, CmR2
   <1>11. Len(CmR2(r)) \in Nat

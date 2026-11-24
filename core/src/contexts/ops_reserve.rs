@@ -71,7 +71,7 @@ spec fn req_body(s: Contexts, req: Request) -> bool {
 spec fn step_entry(s: Contexts, req: Request, j: int) -> bool {
     let st = req.steps@[j];
     let prev_rec = spec_prev_record(req, j);
-    &&& 1 <= st.bound <= s.max_bound
+    &&& 1 <= st.bound <= s.max_len
     &&& st.forwarded ==> st.placed
     &&& !st.forwarded ==> st.out@.len() == 0
     &&& st.forwarded ==> {
@@ -454,10 +454,10 @@ spec fn reserved_cell(d: ContextDecl, cell: Cell, k: int, b: int, from: int, top
 
 /// What `Pick` does to the request's steps: one more step that has not run is queued, so the
 /// reservation grows by its bound while the device's progress stays.
-proof fn lemma_pick_steps(pre: Contexts, post: Contexts, r: usize, bound: usize)
+proof fn lemma_reserve_steps(pre: Contexts, post: Contexts, r: usize, bound: usize)
     requires
         pre.state_wf(),
-        spec_pick(pre, post, r, bound),
+        spec_reserve(pre, post, r, bound),
     ensures
         ({
             let p = pre.reqs@[r as int];
@@ -472,7 +472,7 @@ proof fn lemma_pick_steps(pre: Contexts, post: Contexts, r: usize, bound: usize)
                 spec_prev_record(q, j) == spec_prev_record(p, j) && spec_prev_n(q, j) == spec_prev_n(p, j)
         }),
 {
-    reveal(spec_pick);
+    reveal(spec_reserve);
     let p = pre.reqs@[r as int];
     let q = post.reqs@[r as int];
     let len = p.steps@.len() as int;
@@ -497,16 +497,16 @@ proof fn lemma_pick_steps(pre: Contexts, post: Contexts, r: usize, bound: usize)
 
 /// `Pick` keeps the request's part of `req_inv`: a block it reserves lies past the committed
 /// positions and within the new reservation, which reaches past every block reserved before.
-proof fn lemma_pick_req(pre: Contexts, post: Contexts, r: usize, bound: usize)
+proof fn lemma_reserve_req(pre: Contexts, post: Contexts, r: usize, bound: usize)
     requires
         pre.state_wf(),
-        spec_pick(pre, post, r, bound),
+        spec_reserve(pre, post, r, bound),
     ensures
         req_body(post, post.reqs@[r as int]),
         spec_req_shape(post.reqs@[r as int], pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat),
 {
-    reveal(spec_pick);
-    lemma_pick_steps(pre, post, r, bound);
+    reveal(spec_reserve);
+    lemma_reserve_steps(pre, post, r, bound);
     lemma_req_inv(pre);
     lemma_shared_same_views(pre, post);
     let p = pre.reqs@[r as int];
@@ -546,15 +546,15 @@ proof fn lemma_pick_req(pre: Contexts, post: Contexts, r: usize, bound: usize)
 /// `Pick` keeps the request's part of `step_inv`: C9 holds of the new reservation, since every
 /// block past the old one it reaches was empty (a shared appended block holds committed
 /// positions only) and is now private; the new step has neither been placed nor run.
-proof fn lemma_pick_step(pre: Contexts, post: Contexts, r: usize, bound: usize)
+proof fn lemma_reserve_step(pre: Contexts, post: Contexts, r: usize, bound: usize)
     requires
         pre.state_wf(),
-        spec_pick(pre, post, r, bound),
+        spec_reserve(pre, post, r, bound),
     ensures
         step_body(post, post.reqs@[r as int]),
 {
-    reveal(spec_pick);
-    lemma_pick_steps(pre, post, r, bound);
+    reveal(spec_reserve);
+    lemma_reserve_steps(pre, post, r, bound);
     lemma_req_inv(pre);
     lemma_step_inv(pre);
     let p = pre.reqs@[r as int];
@@ -611,15 +611,15 @@ proof fn lemma_pick_step(pre: Contexts, post: Contexts, r: usize, bound: usize)
 
 /// `Pick` keeps the request's part of `content_inv`: a block it reserves starts at or past the
 /// old reservation, past the device's progress, so no position the invariant reads is new.
-proof fn lemma_pick_content(pre: Contexts, post: Contexts, r: usize, bound: usize)
+proof fn lemma_reserve_content(pre: Contexts, post: Contexts, r: usize, bound: usize)
     requires
         pre.state_wf(),
-        spec_pick(pre, post, r, bound),
+        spec_reserve(pre, post, r, bound),
     ensures
         content_body(post, post.reqs@[r as int]),
 {
-    reveal(spec_pick);
-    lemma_pick_steps(pre, post, r, bound);
+    reveal(spec_reserve);
+    lemma_reserve_steps(pre, post, r, bound);
     lemma_req_inv(pre);
     lemma_step_inv(pre);
     lemma_content_inv(pre);
@@ -682,14 +682,14 @@ proof fn lemma_pick_content(pre: Contexts, post: Contexts, r: usize, bound: usiz
 }
 
 /// `Pick` keeps the request's part of `retained_inv`: it only makes empty cells private.
-proof fn lemma_pick_retained(pre: Contexts, post: Contexts, r: usize, bound: usize)
+proof fn lemma_reserve_retained(pre: Contexts, post: Contexts, r: usize, bound: usize)
     requires
         pre.state_wf(),
-        spec_pick(pre, post, r, bound),
+        spec_reserve(pre, post, r, bound),
     ensures
         retained_body(post, post.reqs@[r as int]),
 {
-    reveal(spec_pick);
+    reveal(spec_reserve);
     lemma_req_inv(pre);
     lemma_retained_inv(pre);
     let p = pre.reqs@[r as int];
@@ -713,21 +713,21 @@ proof fn lemma_pick_retained(pre: Contexts, post: Contexts, r: usize, bound: usi
 
 /// `Pick` preserves the invariant, and satisfies C7 (`HandoffKeeps`), C8 (`FaultKeeps`) and C11
 /// (`Recorded`): no request changes groups, state, committed positions or record.
-pub(crate) proof fn lemma_pick_preserves(pre: Contexts, post: Contexts, r: usize, bound: usize)
+pub(crate) proof fn lemma_reserve_preserves(pre: Contexts, post: Contexts, r: usize, bound: usize)
     requires
         pre.state_wf(),
-        spec_pick(pre, post, r, bound),
+        spec_reserve(pre, post, r, bound),
     ensures
         post.state_wf(),
         spec_handoff_keeps(pre, post),
         spec_fault_keeps(pre, post),
         spec_recorded(pre, post),
 {
-    lemma_pick_req(pre, post, r, bound);
-    lemma_pick_step(pre, post, r, bound);
-    lemma_pick_content(pre, post, r, bound);
-    lemma_pick_retained(pre, post, r, bound);
-    reveal(spec_pick);
+    lemma_reserve_req(pre, post, r, bound);
+    lemma_reserve_step(pre, post, r, bound);
+    lemma_reserve_content(pre, post, r, bound);
+    lemma_reserve_retained(pre, post, r, bound);
+    reveal(spec_reserve);
     lemma_reserve_frame(pre, post, r as int);
 }
 
@@ -1728,8 +1728,6 @@ impl Contexts {
             spec_pick(*old(self), *final(self), request, bound) || spec_stutter(*old(self), *final(self)),
             spec_pick_enabled(*old(self), request, bound) ==> spec_pick(*old(self), *final(self), request, bound),
     {
-        let ghost pre = *self;
-
         if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running) {
             self.emit(Output::Rejected { reason: "pick: request is not running" });
             return;
@@ -1742,6 +1740,68 @@ impl Contexts {
             self.emit(Output::Rejected { reason: "pick: bound out of range" });
             return;
         }
+        self.reserve(request, bound);
+    }
+
+    /// `Input::Import` (P/D disaggregation): running request `request`, with no step in flight,
+    /// reserves the positions past its committed ones through `through` (within its record) as
+    /// one step, whose bound may exceed `max_bound`: another host computed them, and the step
+    /// lands by the ordinary `Forward` (the tokens that host committed past the record) and
+    /// `Commit`, which publishes the blocks and snapshots it filled under the layer's own keys.
+    /// Emits `Picked` as `Pick` does; an input that cannot run is rejected and changes nothing
+    /// else.
+    pub(crate) fn import(&mut self, request: usize, through: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_import(*old(self), *final(self), request, through) || spec_stutter(*old(self), *final(self)),
+            spec_import_enabled(*old(self), request, through) ==> spec_import(*old(self), *final(self), request, through),
+    {
+        let ghost pre = *self;
+        if request >= self.reqs.len() || !matches!(self.reqs[request].state, RequestState::Running) {
+            self.emit(Output::Rejected { reason: "import: request is not running" });
+            return;
+        }
+        if self.reqs[request].steps.len() > 0 {
+            self.emit(Output::Rejected { reason: "import: a step is in flight" });
+            return;
+        }
+        let n = self.reqs[request].n;
+        if through <= n || through > self.reqs[request].rec.len() {
+            self.emit(Output::Rejected { reason: "import: positions outside the record" });
+            return;
+        }
+        proof {
+            // The record lies within the length limit, and the window holds at least one step.
+            lemma_req_inv(pre);
+            assert(req_body(pre, pre.reqs@[request as int]));
+            assert(pre.config_wf());
+            assert(spec_upper(pre.reqs@[request as int]) == pre.reqs@[request as int].n as int) by {
+                assert(pre.reqs@[request as int].steps@.len() == 0);
+                reveal_with_fuel(spec_sum_bounds, 1);
+            };
+        }
+        self.reserve(request, through - n);
+    }
+
+    /// The reservation of `Pick` and `Import`: a step of `bound` positions past `Upper(r)` of
+    /// running request `request`, which has room in its window, unless it would reach past
+    /// `max_len` (rejected, nothing else changed).
+    fn reserve(&mut self, request: usize, bound: usize)
+        requires
+            old(self).wf(),
+            request < old(self).reqs@.len(),
+            old(self).reqs@[request as int].state == RequestState::Running,
+            old(self).reqs@[request as int].steps@.len() < old(self).max_in_flight as nat,
+            1 <= bound,
+        ensures
+            final(self).wf(),
+            spec_reserve(*old(self), *final(self), request, bound) || spec_stutter(*old(self), *final(self)),
+            spec_upper(old(self).reqs@[request as int]) + bound as int <= old(self).max_len as int
+                ==> spec_reserve(*old(self), *final(self), request, bound),
+    {
+        let ghost pre = *self;
 
         // `Upper(r)` lies within the request's length (`req_inv`), so its sum does not overflow.
         let ghost p = pre.reqs@[request as int];
@@ -1752,7 +1812,7 @@ impl Contexts {
         }
         let upper = upper_through(&self.reqs[request], self.reqs[request].steps.len());
         if bound > self.max_len - upper {
-            self.emit(Output::Rejected { reason: "pick: reservation past the request's length" });
+            self.emit(Output::Rejected { reason: "reserve: reservation past the request's length" });
             return;
         }
         let top = upper + bound;
@@ -1787,8 +1847,8 @@ impl Contexts {
         self.reqs.set_and_swap(request, &mut req);
 
         proof {
-            assert(spec_pick(pre, *self, request, bound)) by {
-                reveal(spec_pick);
+            assert(spec_reserve(pre, *self, request, bound)) by {
+                reveal(spec_reserve);
                 assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != request as int implies
                     (#[trigger] self.reqs@[rr]) == pre.reqs@[rr]
                 by {};
@@ -1796,13 +1856,13 @@ impl Contexts {
                     #[trigger] spec_group_same(pre, *self, g)
                 by {};
             };
-            lemma_pick_preserves(pre, *self, request, bound);
+            lemma_reserve_preserves(pre, *self, request, bound);
         }
         let ghost mid = *self;
         self.emit(Output::Picked { request, base: upper, top, reserve });
         proof {
             lemma_stutter_keeps(pre, mid, *self);
-            reveal(spec_pick);
+            reveal(spec_reserve);
         }
     }
 

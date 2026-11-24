@@ -873,7 +873,7 @@ impl Contexts {
             &&& forall|j: int| 0 <= j < req.steps@.len() ==> {
                 let s = #[trigger] req.steps@[j];
                 let prev_rec = spec_prev_record(req, j);
-                &&& 1 <= s.bound <= self.max_bound
+                &&& 1 <= s.bound <= self.max_len
                 // C6 Placement: a step runs only over positions the pool placed.
                 &&& s.forwarded ==> s.placed
                 &&& !s.forwarded ==> s.out@.len() == 0
@@ -1411,10 +1411,35 @@ pub open(crate) spec fn spec_forget_enabled(pre: Contexts, r: usize) -> bool {
     &&& pre.reqs@[r as int].state == RequestState::Done
 }
 
-/// `Contexts.tla` `Pick(r)`: reserves `bound` positions past `Upper(r)` and each appended
+/// `Contexts.tla` `Pick(r)`: a reservation of a step of at most `max_bound` positions.
+pub open(crate) spec fn spec_pick(pre: Contexts, post: Contexts, r: usize, bound: usize) -> bool {
+    &&& bound <= pre.max_bound
+    &&& spec_reserve(pre, post, r, bound)
+}
+
+/// Whether `Import(r, through)` is enabled: `r` runs with no step in flight, and the positions
+/// past its committed ones through `through` lie within its record.
+pub open(crate) spec fn spec_import_enabled(pre: Contexts, r: usize, through: usize) -> bool {
+    &&& (r as int) < pre.reqs@.len()
+    &&& pre.reqs@[r as int].state == RequestState::Running
+    &&& pre.reqs@[r as int].steps@.len() == 0
+    &&& pre.reqs@[r as int].n < through
+    &&& through as int <= pre.reqs@[r as int].rec@.len()
+}
+
+/// `Contexts.tla` `Import(r, d)` (P/D disaggregation): a running request with no step in flight
+/// reserves the positions past its committed ones through `through`, within its record, as one
+/// step another host computes; the step lands by the ordinary `Forward` and `Commit`, which
+/// publish what it filled under the layer's own keys.
+pub open(crate) spec fn spec_import(pre: Contexts, post: Contexts, r: usize, through: usize) -> bool {
+    &&& spec_import_enabled(pre, r, through)
+    &&& spec_reserve(pre, post, r, (through - pre.reqs@[r as int].n) as usize)
+}
+
+/// `Contexts.tla` `Reserve(r, k)`: reserves `bound` positions past `Upper(r)` and each appended
 /// context's `ahead` past them, and queues an unplaced step.
 #[verifier::opaque]
-pub open(crate) spec fn spec_pick(pre: Contexts, post: Contexts, r: usize, bound: usize) -> bool {
+pub open(crate) spec fn spec_reserve(pre: Contexts, post: Contexts, r: usize, bound: usize) -> bool {
     let b = pre.block_size as int;
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
@@ -1426,7 +1451,7 @@ pub open(crate) spec fn spec_pick(pre: Contexts, post: Contexts, r: usize, bound
     &&& spec_others_same(pre, post, r as int)
     &&& pre.reqs@[r as int].state == RequestState::Running
     &&& pre.reqs@[r as int].steps@.len() < pre.max_in_flight as nat
-    &&& 1 <= bound <= pre.max_bound
+    &&& 1 <= bound
     &&& ({
         let p = pre.reqs@[r as int];
         let q = post.reqs@[r as int];

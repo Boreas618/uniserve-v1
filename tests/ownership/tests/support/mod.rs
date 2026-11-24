@@ -317,6 +317,7 @@ pub fn arrive(
         params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
+        import: None,
     }));
     settled(machine)
 }

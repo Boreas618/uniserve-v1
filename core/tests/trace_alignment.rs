@@ -3293,6 +3293,10 @@ impl ContextsDriver {
                 "Pick",
                 Json::obj(vec![r(request), ("bound", Json::usize(*bound))]),
             ),
+            CtxInput::Import { request, through } => (
+                "Import",
+                Json::obj(vec![r(request), ("through", Json::usize(*through))]),
+            ),
             CtxInput::Placed { request, through } => {
                 // The answer is stale when it names another reservation than the oldest one
                 // waiting, as the `Picked` output that asked for it stated.
@@ -3803,6 +3807,42 @@ fn export_contexts_traces() {
     });
     assert_eq!(tier.admit(1), 2);
     write_jsonl("context-layer", "pos_tier_demote_load", &tier.lines);
+
+    // Positive: P/D disaggregation. The decode host's request imports the prompt a prefill host
+    // computed as one step past the step bound; a second import while that step is in flight
+    // is refused, as is one past the record. The step lands by the ordinary forward (the token
+    // the prefill sampled) and commit, publishing the block and the snapshot it filled under
+    // the layer's keys, and the request decodes on. A second request of the same prompt maps
+    // what the import published.
+    let mut pd = ContextsDriver::new(
+        "pos_import",
+        2,
+        6,
+        1,
+        2,
+        vec![kv(), recurrent()],
+        1,
+        vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 3])],
+    );
+    pd.admit(0);
+    pd.refuse(CtxInput::Import {
+        request: 0,
+        through: 4,
+    });
+    pd.accept(CtxInput::Import {
+        request: 0,
+        through: 3,
+    });
+    pd.refuse(CtxInput::Import {
+        request: 0,
+        through: 3,
+    });
+    pd.place(0);
+    pd.run(0, 0);
+    assert_eq!(pd.commit(0, vec![1]), 3);
+    assert_eq!(pd.step(0, 1, 0, Vec::new()), 4);
+    assert_eq!(pd.admit(1), 2);
+    write_jsonl("context-layer", "pos_import", &pd.lines);
 
     // Positive 3: a sliding window and a context keyed by content. The window drops a block,
     // which is then reclaimed; a request with another prefix maps nothing on admission but
@@ -4334,6 +4374,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                 params: Vec::new(),
                 inputs: Vec::new(),
                 salt: Vec::new(),
+                import: None,
             }));
             next_id += 1;
         }

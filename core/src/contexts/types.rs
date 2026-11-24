@@ -164,7 +164,8 @@ impl Shared {
 
 /// In-flight step state for one running request (`Contexts.tla` `Picked` / `Forward`).
 pub struct Step {
-    /// Maximum position advance reserved at `Pick` time (`1 <= bound <= max_bound`).
+    /// Maximum position advance reserved at `Pick` time (`1 <= bound <= max_bound`) or `Import`
+    /// time (through the record, within `max_len`).
     pub bound: usize,
     /// The reservation's upper position the buffer pool was asked to place (`Placed::through`).
     pub asked: usize,
@@ -251,6 +252,12 @@ pub enum Input {
     /// Reserve `bound` positions for `request`'s next step past `upper(r)`, and each appended
     /// context's `ahead` past them.
     Pick { request: usize, bound: usize },
+    /// P/D disaggregation: running request `request`, with no step in flight, reserves the
+    /// positions past its committed ones through `through` (within its record) as one step that
+    /// another host computed; it lands by `Placed`, `Forward` (the tokens that host committed
+    /// past the record: one when `through` is the record's length, else none) and `Commit`,
+    /// which publishes what it filled under the layer's own keys. Emits `Picked`.
+    Import { request: usize, through: usize },
     /// The buffer pool placed every page of `request`'s oldest unplaced reservation, through
     /// position `through` (the reservation's `Picked::top`).
     Placed { request: usize, through: usize },
@@ -764,6 +771,10 @@ impl Clone for Input {
             Self::Pick { request, bound } => Self::Pick {
                 request: *request,
                 bound: *bound,
+            },
+            Self::Import { request, through } => Self::Import {
+                request: *request,
+                through: *through,
             },
             Self::Placed { request, through } => Self::Placed {
                 request: *request,

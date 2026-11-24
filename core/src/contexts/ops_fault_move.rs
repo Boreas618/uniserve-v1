@@ -63,8 +63,8 @@ spec fn req_body(s: Contexts, req: Request) -> bool {
 }
 
 /// `Contexts::step_inv` for one running request `req`, under the declarations `decls`, `ni`
-/// block indices of `b` positions and the per-step bound `max_bound`.
-spec fn step_body(decls: Seq<ContextDecl>, ni: usize, b: usize, max_bound: usize, req: Request) -> bool {
+/// block indices of `b` positions and the length limit `max_len`.
+spec fn step_body(decls: Seq<ContextDecl>, ni: usize, b: usize, max_len: usize, req: Request) -> bool {
     &&& forall|c: int, k: int|
         0 <= c < decls.len()
         && decls[c].kind == Kind::Append
@@ -78,7 +78,7 @@ spec fn step_body(decls: Seq<ContextDecl>, ni: usize, b: usize, max_bound: usize
     &&& forall|j: int| 0 <= j < req.steps@.len() ==> {
         let s = #[trigger] req.steps@[j];
         let prev_rec = spec_prev_record(req, j);
-        &&& 1 <= s.bound <= max_bound
+        &&& 1 <= s.bound <= max_len
         &&& s.forwarded ==> s.placed
         &&& !s.forwarded ==> s.out@.len() == 0
         &&& s.forwarded ==> {
@@ -155,7 +155,7 @@ proof fn lemma_step_inv(s: Contexts)
     ensures
         s.step_inv() <==> forall|r: int|
             0 <= r < s.reqs@.len() && (#[trigger] s.reqs@[r]).state == RequestState::Running ==>
-            step_body(s.decls@, s.num_indices, s.block_size, s.max_bound, s.reqs@[r]),
+            step_body(s.decls@, s.num_indices, s.block_size, s.max_len, s.reqs@[r]),
 {
     reveal(Contexts::step_inv);
 }
@@ -526,9 +526,9 @@ proof fn lemma_shared_same_inv(pre: Contexts, post: Contexts)
 
 /// The device's progress of a running request extends its own: the record of every step that
 /// ran extends the request's record, past its committed positions.
-proof fn lemma_dev_prefix(p: Request, decls: Seq<ContextDecl>, ni: usize, b: usize, max_bound: usize)
+proof fn lemma_dev_prefix(p: Request, decls: Seq<ContextDecl>, ni: usize, b: usize, max_len: usize)
     requires
-        step_body(decls, ni, b, max_bound, p),
+        step_body(decls, ni, b, max_len, p),
     ensures
         spec_dev_n(p) >= p.n as int,
         spec_dev_rec(p).len() >= p.rec@.len(),
@@ -537,7 +537,7 @@ proof fn lemma_dev_prefix(p: Request, decls: Seq<ContextDecl>, ni: usize, b: usi
     lemma_ran_count_props(p.steps@);
     let rc = spec_ran_count(p.steps@) as int;
     if rc > 0 {
-        lemma_dev_prefix_at(p, decls, ni, b, max_bound, rc - 1);
+        lemma_dev_prefix_at(p, decls, ni, b, max_len, rc - 1);
     }
 }
 
@@ -546,11 +546,11 @@ proof fn lemma_dev_prefix_at(
     decls: Seq<ContextDecl>,
     ni: usize,
     b: usize,
-    max_bound: usize,
+    max_len: usize,
     j: int,
 )
     requires
-        step_body(decls, ni, b, max_bound, p),
+        step_body(decls, ni, b, max_len, p),
         0 <= j < p.steps@.len(),
         p.steps@[j].forwarded,
     ensures
@@ -562,7 +562,7 @@ proof fn lemma_dev_prefix_at(
     let s = p.steps@[j];
     if j > 0 {
         assert(p.steps@[j - 1].forwarded);
-        lemma_dev_prefix_at(p, decls, ni, b, max_bound, j - 1);
+        lemma_dev_prefix_at(p, decls, ni, b, max_len, j - 1);
         let prev = p.steps@[j - 1].record@;
         assert(s.record@ =~= prev + s.out@);
         assert(s.record@.subrange(0, p.rec@.len() as int) =~= prev.subrange(0, p.rec@.len() as int));
@@ -615,7 +615,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
         fault_kept_req(pre, pre.reqs@[r], post.reqs@[r]),
     ensures
         req_body(post, post.reqs@[r]),
-        step_body(post.decls@, post.num_indices, post.block_size, post.max_bound, post.reqs@[r]),
+        step_body(post.decls@, post.num_indices, post.block_size, post.max_len, post.reqs@[r]),
         content_body(post.decls@, post.num_indices, post.block_size, post.ver, post.reqs@[r]),
         retained_body(post.decls@, post.block_size, post.reqs@[r]),
 {
@@ -631,7 +631,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
     lemma_content_inv(pre);
     lemma_retained_inv(pre);
     assert(req_body(pre, p));
-    assert(step_body(pre.decls@, pre.num_indices, pre.block_size, pre.max_bound, p));
+    assert(step_body(pre.decls@, pre.num_indices, pre.block_size, pre.max_len, p));
     assert(content_body(pre.decls@, pre.num_indices, pre.block_size, pre.ver, p));
     assert(retained_body(pre.decls@, pre.block_size, p));
 
@@ -686,10 +686,10 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
         assert(p.tab@[c]@[k] == Cell::Own);
         assert(q.tab@[c]@[k] == fault_cell(pre, p, c, k));
     };
-    assert(step_body(post.decls@, post.num_indices, post.block_size, post.max_bound, q));
+    assert(step_body(post.decls@, post.num_indices, post.block_size, post.max_len, q));
 
     // `content_inv`: what the request keeps is what the device computed over its record.
-    lemma_dev_prefix(p, pre.decls@, pre.num_indices, pre.block_size, pre.max_bound);
+    lemma_dev_prefix(p, pre.decls@, pre.num_indices, pre.block_size, pre.max_len);
     assert forall|c: int, i: int|
         0 <= c < nc
         && post.decls@[c].kind == Kind::Append
@@ -809,7 +809,7 @@ proof fn lemma_fault_preserves(pre: Contexts, post: Contexts, group: usize)
         &&& config_body(post, #[trigger] post.reqs@[r])
         &&& req_body(post, post.reqs@[r])
         &&& post.reqs@[r].state == RequestState::Running ==> {
-            &&& step_body(post.decls@, post.num_indices, post.block_size, post.max_bound, post.reqs@[r])
+            &&& step_body(post.decls@, post.num_indices, post.block_size, post.max_len, post.reqs@[r])
             &&& content_body(post.decls@, post.num_indices, post.block_size, post.ver, post.reqs@[r])
             &&& retained_body(post.decls@, post.block_size, post.reqs@[r])
         }
@@ -1137,7 +1137,7 @@ proof fn lemma_move_preserves(pre: Contexts, post: Contexts, r: usize, group: us
         &&& config_body(post, #[trigger] post.reqs@[rr])
         &&& req_body(post, post.reqs@[rr])
         &&& post.reqs@[rr].state == RequestState::Running ==> {
-            &&& step_body(post.decls@, post.num_indices, post.block_size, post.max_bound, post.reqs@[rr])
+            &&& step_body(post.decls@, post.num_indices, post.block_size, post.max_len, post.reqs@[rr])
             &&& content_body(post.decls@, post.num_indices, post.block_size, post.ver, post.reqs@[rr])
             &&& retained_body(post.decls@, post.block_size, post.reqs@[rr])
         }
@@ -1159,7 +1159,7 @@ proof fn lemma_move_preserves(pre: Contexts, post: Contexts, r: usize, group: us
                 }
             };
             if p.state == RequestState::Running {
-                assert(step_body(pre.decls@, pre.num_indices, pre.block_size, pre.max_bound, p));
+                assert(step_body(pre.decls@, pre.num_indices, pre.block_size, pre.max_len, p));
                 assert(content_body(pre.decls@, pre.num_indices, pre.block_size, pre.ver, p));
                 assert(retained_body(pre.decls@, pre.block_size, p));
             }

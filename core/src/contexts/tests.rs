@@ -1068,3 +1068,67 @@ fn a_tier_hit_counts_only_through_the_depth_every_context_reaches() {
     let c = add(&mut m, 0, vec![1, 2, 5]);
     assert_eq!(admit_request(&mut m, c), (0, Vec::new()));
 }
+
+/// P/D disaggregation: a request imports the positions another host computed as one step that
+/// may exceed the step bound, never past its record and never beside a step in flight. The step
+/// lands by the ordinary forward and commit: the blocks it filled and the snapshot at the block
+/// boundary below its last position are published under the layer's own keys, so a request of
+/// the same record maps them (from the boundary below, not from the position the import reached).
+#[test]
+fn an_import_lands_as_a_step_and_publishes_under_its_own_keys() {
+    let mut m = Contexts::new(2, 16, 1, 2, vec![kv(), recurrent()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    let b = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(admit_request(&mut m, a).0, 0);
+
+    // Past the record, refused; through it, a step of five positions past the bound of one.
+    assert!(refused(&take(
+        &mut m,
+        Input::Import {
+            request: a,
+            through: 6
+        }
+    )));
+    let top = match take(
+        &mut m,
+        Input::Import {
+            request: a,
+            through: 5,
+        },
+    )
+    .as_slice()
+    {
+        [Output::Picked { base: 0, top, .. }] => *top,
+        other => panic!("expected Picked, got {other:?}"),
+    };
+    assert_eq!(top, 5);
+    // A second import beside the step in flight is refused, as a pick past the bound is.
+    assert!(refused(&take(
+        &mut m,
+        Input::Import {
+            request: a,
+            through: 5
+        }
+    )));
+    assert!(refused(&take(
+        &mut m,
+        Input::Pick {
+            request: a,
+            bound: 2
+        }
+    )));
+
+    place(&mut m, a, top);
+    forward(&mut m, a, vec![9]);
+    let landed = commit(&mut m, a, vec![1]);
+    assert_eq!(landed.committed_pos, 5);
+    // Two blocks of the appended context and the snapshot at position 4.
+    let published: Vec<(usize, usize)> =
+        landed.published.iter().map(|(c, k, _)| (*c, *k)).collect();
+    assert_eq!(published, vec![(0, 0), (0, 1), (1, 1)]);
+
+    // The other request maps both blocks and the snapshot at 4 under its own keys.
+    let (prefix, mapped) = admit_request(&mut m, b);
+    assert_eq!(prefix, 4);
+    assert_eq!(mapped.len(), 3);
+}

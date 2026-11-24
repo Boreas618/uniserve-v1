@@ -205,7 +205,7 @@ pub(crate) proof fn lemma_landing(pre: Contexts, r: int)
             &&& s.committed_pos <= s.top
             &&& s.record@ =~= p.rec@ + s.out@
             &&& (s.committed_pos as int) < s.record@.len()
-            &&& 1 <= s.bound <= pre.max_bound
+            &&& 1 <= s.bound <= pre.max_len
             &&& spec_sum_bounds(p.steps@) == s.bound as nat + spec_sum_bounds(commit_rest(p))
             &&& spec_upper(p) <= pre.max_len as int
             &&& p.rec@.len() >= 1
@@ -2194,7 +2194,7 @@ proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq
         &&& forall|j: int| 0 <= j < req.steps@.len() ==> {
             let s = #[trigger] req.steps@[j];
             let prev_rec = spec_prev_record(req, j);
-            &&& 1 <= s.bound <= post.max_bound
+            &&& 1 <= s.bound <= post.max_len
             &&& s.forwarded ==> s.placed
             &&& !s.forwarded ==> s.out@.len() == 0
             &&& s.forwarded ==> {
@@ -2228,7 +2228,7 @@ proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq
             assert forall|j: int| 0 <= j < q.steps@.len() implies {
                 let s = #[trigger] q.steps@[j];
                 let prev_rec = spec_prev_record(q, j);
-                &&& 1 <= s.bound <= post.max_bound
+                &&& 1 <= s.bound <= post.max_len
                 &&& s.forwarded ==> s.placed
                 &&& !s.forwarded ==> s.out@.len() == 0
                 &&& s.forwarded ==> {

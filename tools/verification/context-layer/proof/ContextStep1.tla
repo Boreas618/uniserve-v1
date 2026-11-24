@@ -549,30 +549,54 @@ LEMMA PickAction ==
   <1>1. "ReserveLanded" \notin Hazards /\ "AheadUnreserved" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
-    BY <1>1 DEF Pick, PkTab
+    BY <1>1 DEF Pick, Reserve, PkTab
 
-THEOREM StepPick ==
-  ASSUME IndInv, NEW r \in Requests, Pick(r)
+(* Import: the reservation of a step of bound d - n[r] for a running       *)
+(* request with no step in flight, whose bound reaches into its record.     *)
+LEMMA ImportAction ==
+  ASSUME NEW r \in Requests, NEW d, Import(r, d)
+  PROVE  /\ phase[r] = "running"
+         /\ Len(steps[r]) < MaxInFlight
+         /\ steps[r] = <<>>
+         /\ n[r] < d
+         /\ d <= Len(rec[r])
+         /\ Upper(r) + (d - n[r]) <= MaxLen
+         /\ tab' = [tab EXCEPT ![r] = PkTab(r, d - n[r])]
+         /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(d - n[r]))]
+         /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
+                        preempts, forgets, ever, pubs>>
+  <1>1. "ReserveLanded" \notin Hazards /\ "AheadUnreserved" \notin Hazards
+    BY Assumptions DEF Design
+  <1> QED
+    BY <1>1 DEF Import, Reserve, PkTab
+
+(* The reservation of a step of any bound k that fits the request's length *)
+(* keeps IndInv: Pick's, of at most MaxBound positions, and Import's.      *)
+LEMMA StepReserve ==
+  ASSUME IndInv, NEW r \in Requests, NEW k \in Nat, k >= 1,
+         phase[r] = "running",
+         Len(steps[r]) < MaxInFlight,
+         Upper(r) + k <= MaxLen,
+         tab' = [tab EXCEPT ![r] = PkTab(r, k)],
+         steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))],
+         UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
+                     preempts, forgets, ever, pubs>>
   PROVE  IndInv'
   <1>0. TypeInv /\ CatalogInv /\ ReqInv /\ IsoInv /\ StepInv
     BY DEF IndInv
   <1>R. RInv(r)
     BY IndInvRInv
   <1>RR. RunI(r) /\ ReqI(r) /\ IsoI(r)
-    <2>1. phase[r] = "running"
-      BY PickAction
-    <2> QED
-      BY <1>R, <2>1 DEF RInv
+    BY <1>R DEF RInv
   <1>1. /\ phase[r] = "running"
         /\ Len(steps[r]) < MaxInFlight
         /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
                        preempts, forgets, ever, pubs>>
-    BY PickAction
-  <1>2. PICK k \in 1 .. MaxBound :
-          /\ Upper(r) + k <= MaxLen
-          /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
-          /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
-    BY PickAction
+    OBVIOUS
+  <1>2. /\ Upper(r) + k <= MaxLen
+        /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
+        /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+    OBVIOUS
   <1> DEFINE top == Upper(r) + k
              e == Picked(k)
   <1>3. /\ r \in Running
@@ -594,8 +618,10 @@ THEOREM StepPick ==
     <2>4. e \in StepRec /\ e.bound = k /\ ~e.fwd
       <3>1. 0 \in 0 .. MaxLen /\ <<>> \in Seq(Vocab)
         BY EmptySeq
+      <3>2. k \in 1 .. MaxLen
+        BY <1>2, <2>3
       <3> QED
-        BY <3>1 DEF Picked, StepRec
+        BY <3>1, <3>2 DEF Picked, StepRec
     <2>5. DevN(r) <= Upper(r) /\ DevN(r) \in 0 .. MaxLen
       BY <1>0, <2>1, RanStepBounds
     <2> QED
@@ -907,6 +933,29 @@ THEOREM StepPick ==
       BY <1>19, <2>1
     <2> QED
       BY <1>9, <1>10, <2>2, RInvIndInvPrime
+
+THEOREM StepPick ==
+  ASSUME IndInv, NEW r \in Requests, Pick(r)
+  PROVE  IndInv'
+  <1>1. PICK k \in 1 .. MaxBound :
+          /\ Upper(r) + k <= MaxLen
+          /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
+          /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+    BY PickAction
+  <1>2. k \in Nat /\ k >= 1
+    BY Assumptions DEF Sizes
+  <1> QED
+    BY <1>1, <1>2, PickAction, StepReserve
+
+THEOREM StepImport ==
+  ASSUME IndInv, NEW r \in Requests, NEW d \in 1 .. MaxLen, Import(r, d)
+  PROVE  IndInv'
+  <1>1. n[r] \in Nat
+    BY DEF IndInv, TypeInv
+  <1>2. d - n[r] \in Nat /\ d - n[r] >= 1
+    BY <1>1, ImportAction
+  <1> QED
+    BY <1>2, ImportAction, StepReserve
 
 -----------------------------------------------------------------------------
 (* Forward: the device computes the oldest step that has not run from its  *)

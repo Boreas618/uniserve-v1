@@ -46,7 +46,7 @@ Sizes ==
 (* the forms the layer computes. A position's content is nothing, or one   *)
 (* of the values the model's computation gives.                            *)
 StepRec ==
-    [bound : 1 .. MaxBound,
+    [bound : 1 .. MaxLen,
      placed : BOOLEAN,
      fwd : BOOLEAN,
      base : 0 .. MaxLen,

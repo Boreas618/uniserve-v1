@@ -580,6 +580,7 @@ fn arrival(request: RequestId, prompt: &[u32]) -> ServInput {
         params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
+        import: None,
     })
 }
 
