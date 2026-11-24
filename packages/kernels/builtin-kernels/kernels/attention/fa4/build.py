@@ -1,7 +1,8 @@
 """The build module of `dense_attention`'s FlashAttention-4 kernel.
 
 One set of constants, one module. The constants are the kernel's
-(`DenseAttention` and `DenseAttentionVarlen` in `src/functional.rs`): the element type (``dtype``), the
+(`DenseAttention` and `DenseAttentionVarlen` in `src/functional.rs`): the
+element type (``dtype``), the
 head width, the query and key-value head counts and the mask (``causal`` or
 ``dense``). The extents of a call (batch, tokens,
 offsets, the longest query sequence) and the softmax scale are runtime words of
