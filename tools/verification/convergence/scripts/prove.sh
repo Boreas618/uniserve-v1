@@ -2,12 +2,11 @@
 # Proves modules of proof/ with TLAPS and prints each one's verdict line.
 #   prove.sh [MODULE...]
 # The default is every module that proves a property of the model as it stands: RevisionsProof
-# (`Revisions` C1), ActionProperties (E1, E2 and E4 of `Convergence`), and FoldLemmas,
+# (`Revisions` C1), ActionProperties (E1, E2 and E4 of `Convergence`), FoldLemmas,
 # UpdaterTypeInvariant and ConvergenceTypeInvariant (the typing of every daemon output and of
-# `Convergence`, and E3), and StreamInvariant (C2's engine streams). The modules `Convergence*.tla` prove the synchronous model's invariant
-# and run only when named. Each runs in proof/, which keeps the fingerprints of proved
-# obligations (.tlacache), with model/ and properties/ on its include path, and writes its log
-# to proof/<module>.log.
+# `Convergence`, and E3), and StreamInvariant (C2's engine streams). Each runs in proof/, which
+# keeps the fingerprints of proved obligations (.tlacache), with model/ and properties/ on its
+# include path, and writes its log to proof/<module>.log.
 set -u
 ulimit -c 0
 source "$(dirname "$0")/../../scripts/env.sh"
