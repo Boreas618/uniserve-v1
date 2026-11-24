@@ -3698,7 +3698,14 @@ LEMMA StaleMidTailSimple ==
           BY ONLY <1>0, <3>3, <4>1, \A k0 \in Elems(s1.vOrd) \ Elems(s2.vOrd) : k0 \in p.cached => AnsDropsKey(Head(cq), k0)
         <4>3. PICK j2 \in 2..Len(cq) :
                 cq[j2].t = "committed" /\ cq[j2].q.k = k /\ s1.st[cq[j2].q.r] \in {"wait", "done"}
-          BY ONLY <1>0, <3>1, <4>1, <4>2
+          \* <3>1's answers that drop a key, at the head (j = 1) and at `k`.
+          <5>1. 1 \in 1..Len(cq) /\ (1 + 1)..Len(cq) = 2..Len(cq) BY ONLY <1>0
+          <5>2. \E j2 \in (1 + 1)..Len(cq) :
+                   /\ cq[j2].t = "committed"
+                   /\ cq[j2].q.k = k
+                   /\ (k \in Evictable(p) => s1.st[cq[j2].q.r] \in {"wait", "done"})
+            BY ONLY <3>1, <4>1, <4>2, <5>1
+          <5> QED BY ONLY <4>1, <5>1, <5>2
         <4>4. j2 - 1 \in 1..Len(cq2) /\ cq2[j2 - 1] = cq[j2] BY ONLY <1>0, <4>3
         <4> QED BY ONLY <3>1, <4>3, <4>4, s2.vPin = s1.vPin, s2.st = s1.st
       <3>4. CASE k \notin Elems(s1.vOrd)
