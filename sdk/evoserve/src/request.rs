@@ -639,7 +639,9 @@ impl Request {
     /// deployment's `server_config.egress` lists, writes `reply_to.preamble`, then every later
     /// response, and closes that connection once the response finished. A request the base
     /// refuses before computing it is answered once, on the connection it arrived on, with no
-    /// head before the failure.
+    /// head before the failure. The dialed connection carries the response one way: whatever
+    /// its peer sends on it, or its close, cancels the request as a client's disconnect does
+    /// (its engine requests end and release what they hold), and the base closes it.
     #[must_use]
     pub fn reply_to(mut self, reply_to: ReplyTo) -> Self {
         self.reply_to = Some(reply_to);
