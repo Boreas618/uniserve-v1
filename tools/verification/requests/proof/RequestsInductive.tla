@@ -12,32 +12,35 @@ Sizes ==
     /\ Ranks # {}
     /\ PromptLen \in [Requests -> Nat]
     /\ \A q \in Requests : PromptLen[q] >= 1
-    /\ MaxGen \in Nat /\ MaxGen >= 1
+    /\ MaxGen \in Nat
+    /\ MaxBound \in Nat
+    /\ MaxInFlight \in Nat /\ MaxInFlight >= 1
     /\ MaxLosses \in Nat
     /\ MaxPreempts \in Nat
     /\ StopChoices \subseteq StopRecs
+    /\ \A st \in StopChoices : st.max <= MaxGen
     /\ NONE \notin Requests
     /\ NONE \notin Seeds
     /\ NONE \notin Tokens
 
+\* The steps in flight of a mounted request: at most `MaxInFlight`, launched by the live engine,
+\* their context commits a prefix of the queue, each committed one finished by every rank and
+\* naming 1 .. bound positions, and the context reaching the record's position plus every
+\* committed position the record has not consumed (`spec_step_inv`).
 StepInv ==
     \A q \in Requests :
         /\ (mounted[q] => engineAlive /\ rstate[q] = "running")
-        /\ (step[q].active =>
-                /\ engineAlive
-                /\ rstate[q] = "running"
-                /\ mounted[q]
-                /\ step[q].gen = engineGen
-                /\ step[q].req = q
-                /\ step[q].count >= 1
-                /\ (step[q].ctxDone =>
-                        /\ step[q].ranks = Ranks
-                        /\ ctxCommitted[q] = recPos[q] + step[q].count
-                        /\ ctxCommitted[q] <= durablePos[q]
-                        /\ ctxCommitted[q] <= TotalLen(q))
-                /\ (~step[q].ctxDone =>
-                        /\ ctxCommitted[q] = recPos[q]
-                        /\ recPos[q] + step[q].count <= TotalLen(q)))
+        /\ (~mounted[q] => steps[q] = <<>>)
+        /\ Len(steps[q]) <= MaxInFlight
+        /\ (mounted[q] => ctxCommitted[q] = recPos[q] + CommittedSum(steps[q]))
+        /\ \A i, j \in 1..Len(steps[q]) : i < j /\ steps[q][j].ctxDone => steps[q][i].ctxDone
+        /\ \A i \in 1..Len(steps[q]) :
+              /\ steps[q][i].gen = engineGen
+              /\ steps[q][i].bound >= 1
+              /\ IF steps[q][i].ctxDone
+                 THEN /\ steps[q][i].ranks = Ranks
+                      /\ steps[q][i].committed \in 1..steps[q][i].bound
+                 ELSE steps[q][i].committed = 0
 
 RecordInv ==
     \A q \in Requests :

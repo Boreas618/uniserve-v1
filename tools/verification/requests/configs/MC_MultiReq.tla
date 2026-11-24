@@ -9,6 +9,8 @@ MCTokens == {t1}
 MCSeeds == {s1, s2}
 MCPromptLen == [q \in MCRequests |-> 1]
 MCMaxGen == 2
+MCMaxBound == 1
+MCMaxInFlight == 2
 MCMaxPreempts == 0
 MCMaxLosses == 1
 
