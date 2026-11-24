@@ -17,7 +17,7 @@ use crate::connections::ready::Ready;
 use crate::observation::Kind;
 use crate::package::Package;
 use crate::package::revision::Revisions;
-use crate::test_support::scripted_leader;
+use crate::test_support::{SERVED_MODEL, leader_over, scripted_client, scripted_leader};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
@@ -215,6 +215,85 @@ async fn node_accepts_connections_through_shm_manager_and_stops_cleanly() {
         .unwrap()
         .unwrap();
     assert!(TcpStream::connect(&address).await.is_err());
+}
+
+/// A node coming down lends its controllers the node's `stopping` event before it stops its
+/// engines, so a controller can leave what it registered the deployment in (a discovery service).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_coming_down_lends_its_controllers_the_stopping_event() {
+    let (client, engine) = scripted_client(1, |_| Vec::new());
+    let leader = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
+    let config = Config::default();
+    let listener = Listener::bind(&AdminConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        ..AdminConfig::default()
+    })
+    .await
+    .unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();
+    let instance = service::Instance::create(&runtime, "daemon").unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
+    let shutdown = CancellationToken::new();
+    let recorder = leader.recorder().clone();
+    let brought = Deployment {
+        config: config.clone(),
+        stated: crate::config::Stated::default(),
+        leader,
+        daemon: None,
+        streams: Vec::new(),
+        token: shutdown.clone(),
+        next: super::handoff::Next::Serve,
+        refused: None,
+        commanded: None,
+        previous: None,
+    };
+    let start = Start {
+        options: config,
+        deployment: "sim".to_owned(),
+        revisions,
+        recorder,
+        ready: Ready::new(None, instance.path()),
+        instance,
+        connections: ConnectionManager::new(64 * 1024),
+        shutdown: shutdown.clone(),
+    };
+    let command = command::Listener::bind(&crate::test_support::unique_deployment()).unwrap();
+    let node = tokio::spawn(run(
+        start,
+        listener,
+        command,
+        First::Serving(Box::new(brought)),
+    ));
+
+    // The controllers are called as the deployment serves; then the node comes down.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while engine.tuned.try_recv().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the controllers are called as the node serves"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), node)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let lent: Vec<(String, String)> = engine
+        .tuned
+        .try_iter()
+        .flat_map(|call| call.events)
+        .map(|event| (event.source, event.kind))
+        .collect();
+    assert!(
+        lent.contains(&("node".to_owned(), "stopping".to_owned())),
+        "{lent:?}"
+    );
 }
 
 /// Reads from `client` into `read` until it holds `delimiter`; returns the bytes through it.
