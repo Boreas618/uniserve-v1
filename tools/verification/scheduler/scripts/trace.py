@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Rust -> TLC trace exporter & checker for `Scheduler` and `Executor`.
+"""Rust -> TLC: the shipped `Scheduler` and `Executor`, run and checked against their models.
 
-Compiles ONLY `(collections, handles, fault, machine, scheduler)` against cached
-`vstd`/`verus_builtin`/`verus_builtin_macros` rlibs, drives the shipped Rust
-`Scheduler` and `Executor` machines through comprehensive scenarios, and checks:
-  1. `Scheduler` step traces via `./steps.py` (`properties/SchedulerTrace.tla` /
-     `SchedulerObservation.tla`: S2 `ObsBatched`, S3 `ObsFullStale` & `ObsAgrees`).
-  2. `Executor` execution trace via TLC against `KvExecutor.tla` + `ExecutorSafety.tla`
-     (`TypeOK`, `Mapped`, `Stamped`, `Completed`, `Isolated`, `Rising`), asserting
-     TLC walks every single exported Rust step through `KvExecutor!Next`.
+Both machines are those of `core/src/scheduler.rs`.
+
+- `Scheduler`: the shared workloads (`core_rs.workloads`) run on the shipped scheduler, and each
+  run's inputs become a behaviour of `model/Scheduler.tla`: every input is the action it takes
+  (`Demand`, `Dropped`, `Answer`, `PickRefused`, `Finish`, `FinishStale`; the clock is a
+  stutter) with the state the scheduler reached after it. TLC walks the behaviour
+  (`TraceRun.tla`, written per run) with every property of `properties/SchedulerCore.tla` as an
+  invariant; a run is accepted when TLC reaches its last state with no violation. One run with a
+  launch that keeps its statement must be rejected.
+- `Executor`: one scripted execution exported and checked against `model/KvExecutor.tla` and
+  `properties/ExecutorSafety.tla`.
 
 Usage:
     trace.py [--work DIR] [--deps-dir DIR]
@@ -17,16 +20,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib.util
 import json
 import os
-import sys as _tp_sys
-import pathlib as _tp_pathlib
-_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
-if _tp_dir not in _tp_sys.path:
-    _tp_sys.path.insert(0, _tp_dir)
-import tool_paths as _tool_paths
-
 import re
 import subprocess
 import sys
@@ -37,11 +34,15 @@ HERE = Path(__file__).resolve().parent
 MODEL_DIR = HERE.parent
 VERIF_DIR = MODEL_DIR.parent
 REPO = VERIF_DIR.parents[1]
-TLA_TOOLS = _tool_paths.find_tla_tools()
 
 sys.path.insert(0, str(VERIF_DIR))
+sys.path.append(str(HERE))
+import core_rs  # noqa: E402
 import rust_hazards  # noqa: E402
 import tlc_sim  # noqa: E402
+import tool_paths as _tool_paths  # noqa: E402
+
+TLA_TOOLS = _tool_paths.find_tla_tools()
 
 
 def _load_shared_tlc_drive():
@@ -57,129 +58,88 @@ def _load_shared_tlc_drive():
 
 shared_tlc_drive = _load_shared_tlc_drive()
 
-TRACE_EXPORTER_RS = r"""
-use std::collections::BTreeMap;
-use evoserve_core::fault::Fault;
-use evoserve_core::machine::{Machine, drain};
-use evoserve_core::scheduler::{
-    Batch, BatchSeq, Budget, Executor, ExecutorInput, ExecutorOutput, Input, Output, Position,
-    Scheduler, Unit, Work,
-};
+EXPORTER_RS = (
+    core_rs.COMMON_RS
+    + core_rs.RUNS_RS
+    + r"""
+use evoserve_core::scheduler::{BatchSeq, Executor, ExecutorInput, ExecutorOutput, Position, Unit};
 
-fn emit_sched_step(
-    sched_lines: &mut Vec<String>,
-    step_no: usize,
-    ready: usize,
-    answered: bool,
-    formed: usize,
-    avail: u32,
-    word: u32,
-    stale: bool,
-    fulls: u32,
-) {
-    let ans = if answered { "true" } else { "false" };
-    let st = if stale { 1 } else { 0 };
-    sched_lines.push(format!(
-        "(Engine pid=1) a step's readiness and view of capacity scheduler=0 step={step_no} ready={ready} responded={ans} formed={formed} regions=\"0:{avail}/{word}/{st}/{fulls}\""
-    ));
+fn json_batches(batches: &[Batch]) -> String {
+    let items: Vec<String> = batches
+        .iter()
+        .map(|b| {
+            let work: Vec<String> = b.work.iter().map(|w| format!("[{},{}]", w.request, w.tokens)).collect();
+            format!("[{},[{}]]", b.group, work.join(","))
+        })
+        .collect();
+    format!("[{}]", items.join(","))
 }
 
-fn export_scheduler_traces() -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut step_no = 0usize;
+fn json_snapshot(s: &Snapshot) -> String {
+    let requests: Vec<String> = s
+        .requests
+        .iter()
+        .map(|&(id, pending, group, in_flight, idle)| {
+            let group = group.map_or("null".to_owned(), |g| g.to_string());
+            format!("[{id},{pending},{group},{in_flight},{idle}]")
+        })
+        .collect();
+    let queues: Vec<String> = s
+        .queues
+        .iter()
+        .map(|queue| {
+            let batches: Vec<String> = queue
+                .iter()
+                .map(|(step, members)| {
+                    let members: Vec<String> = members.iter().map(|m| m.to_string()).collect();
+                    format!("[{step},[{}]]", members.join(","))
+                })
+                .collect();
+            format!("[{}]", batches.join(","))
+        })
+        .collect();
+    format!(
+        r#"{{"requests":[{}],"queues":[{}],"step":{},"refused":{}}}"#,
+        requests.join(","),
+        queues.join(","),
+        s.step,
+        s.refused
+    )
+}
 
-    // Trace 1: Custom schedule refuses an illegal pick, stalls past bound, unregisters to
-    // built-in `arrival`, which finishes both requests; includes normal and post-Full stale views.
-    let mut sched = Scheduler::new(1, Budget { tokens: 2, requests: 2 }, 2);
-    sched.take(Input::Arrived { request: 1, pending: 2 });
-    sched.take(Input::Arrived { request: 2, pending: 1 });
-    let _ = drain(&mut sched);
-
-    // Step 1: illegal custom pick -> refused (`answered=false`, `formed=0`).
-    step_no += 1;
-    let ready = [1u64, 2].into_iter().filter(|&r| sched.is_ready(r)).count();
-    sched.take(Input::Picked(vec![Batch {
-        group: 0,
-        work: vec![Work { request: 99, tokens: 1 }],
-    }]));
-    let outs = drain(&mut sched);
-    assert!(matches!(outs.as_slice(), [Output::Fault(Fault::NoRequest(99))]));
-    emit_sched_step(&mut lines, step_no, ready, false, 0, 5, 4, false, 0);
-
-    // Step 2: valid custom pick of req 1 (1 token), stale=false.
-    step_no += 1;
-    let ready = [1u64, 2].into_iter().filter(|&r| sched.is_ready(r)).count();
-    sched.take(Input::Picked(vec![Batch {
-        group: 0,
-        work: vec![Work { request: 1, tokens: 1 }],
-    }]));
-    let outs = drain(&mut sched);
-    let formed = outs.iter().filter(|o| matches!(o, Output::Launch(_))).count();
-    assert_eq!(formed, 1);
-    emit_sched_step(&mut lines, step_no, ready, true, formed, 4, 4, false, 0);
-
-    // Step 3: group 0 busy -> ready=0, formed=0; a Full arrives marking view stale (`avail <= word`).
-    step_no += 1;
-    let ready = if sched.is_group_free(0) {
-        [1u64, 2].into_iter().filter(|&r| sched.is_ready(r)).count()
-    } else {
-        0
-    };
-    sched.take(Input::Picked(vec![]));
-    let outs = drain(&mut sched);
-    assert!(outs.is_empty());
-    emit_sched_step(&mut lines, step_no, ready, true, 0, 2, 2, true, 1);
-
-    // Group 0 finishes; now both req 1 (pending=1) and req 2 (pending=1) are ready.
-    sched.take(Input::Finished { group: 0 });
-    assert!(drain(&mut sched).is_empty());
-
-    // Steps 4-5: custom schedule passes over ready requests while stale=true (`answered=false` for
-    // empty custom pass matching KvScheduler `h.answered = s4.sched # "custom" \/ rows # {}`).
-    // Req 2 already accumulated `idle = 1` on Step 2, so Step 4 -> idle=2 (<= stall=2) and
-    // Step 5 -> idle=3 (> stall=2) trips the watchdog (`Fault::Stalled { request: 2, steps: 3 }`).
-    for s in 0..2 {
-        step_no += 1;
-        let ready = [1u64, 2].into_iter().filter(|&r| sched.is_ready(r)).count();
-        sched.take(Input::Picked(vec![]));
-        let outs = drain(&mut sched);
-        if s == 0 {
-            assert!(outs.is_empty());
-        } else {
-            assert_eq!(
-                outs,
-                vec![Output::Fault(Fault::Stalled {
-                    request: 2,
-                    steps: 3,
-                })]
-            );
-        }
-        emit_sched_step(&mut lines, step_no, ready, false, 0, 2, 3, true, 0);
+fn json_action(action: &Action) -> String {
+    match action {
+        Action::Demand(r, p) => format!(r#"{{"name":"Demand","args":[{r},{p}]}}"#),
+        Action::Dropped(r) => format!(r#"{{"name":"Dropped","args":[{r}]}}"#),
+        Action::Answer(b) => format!(r#"{{"name":"Answer","batches":{}}}"#, json_batches(b)),
+        Action::PickRefused(b) => format!(r#"{{"name":"PickRefused","batches":{}}}"#, json_batches(b)),
+        Action::Finish(s, g) => format!(r#"{{"name":"Finish","args":[{s},{g}]}}"#),
+        Action::FinishStale(s, g) => format!(r#"{{"name":"FinishStale","args":[{s},{g}]}}"#),
+        Action::Tick(now) => format!(r#"{{"name":"Tick","args":[{now}]}}"#),
     }
-
-    // Step 7: built-in `arrival` takes over and batches both ready requests!
-    step_no += 1;
-    let ready = [1u64, 2].into_iter().filter(|&r| sched.is_ready(r)).count();
-    sched.take(Input::Picked(vec![Batch {
-        group: 0,
-        work: vec![
-            Work { request: 1, tokens: 1 },
-            Work { request: 2, tokens: 1 },
-        ],
-    }]));
-    let outs = drain(&mut sched);
-    let formed = outs.iter().filter(|o| matches!(o, Output::Launch(_))).count();
-    assert_eq!(formed, 1);
-    emit_sched_step(&mut lines, step_no, ready, true, formed, 1, 3, true, 0);
-
-    // Finish both requests.
-    sched.take(Input::Finished { group: 0 });
-    assert_eq!(drain(&mut sched), vec![Output::Ended(1), Output::Ended(2)]);
-    sched.check_invariants().unwrap();
-
-    lines
 }
 
+fn json_run(run: &Run) -> String {
+    let events: Vec<String> = run
+        .events
+        .iter()
+        .map(|e| format!(r#"{{"action":{},"post":{}}}"#, json_action(&e.action), json_snapshot(&e.post)))
+        .collect();
+    format!(
+        r#"{{"name":"{}","groups":{},"budget":[{},{},{},{}],"stall":{},"events":[{}]}}"#,
+        run.name,
+        run.groups,
+        run.budget.tokens,
+        run.budget.requests,
+        run.budget.queue_depth,
+        run.budget.call_window,
+        run.stall,
+        events.join(",")
+    )
+}
+
+"""
+    + r"""
 fn export_executor_trace() -> String {
     let mut exec = Executor::new(2);
     let mut events: Vec<String> = Vec::new();
@@ -347,17 +307,244 @@ fn export_executor_trace() -> String {
     format!("[{}]", events.join(","))
 }
 
+"""
+    + r"""
 fn main() {
     let out_dir = std::env::args().nth(1).expect("output dir");
-    let sched_log = export_scheduler_traces().join("\n") + "\n";
-    std::fs::write(format!("{out_dir}/scheduler.log"), sched_log).expect("write scheduler.log");
-    let exec_json = export_executor_trace();
-    std::fs::write(format!("{out_dir}/executor.json"), exec_json).expect("write executor.json");
+    let runs: Vec<String> = workloads().iter().map(json_run).collect();
+    std::fs::write(format!("{out_dir}/scheduler.json"), format!("[{}]", runs.join(","))).expect("write scheduler.json");
+    std::fs::write(format!("{out_dir}/executor.json"), export_executor_trace()).expect("write executor.json");
 }
 """
+)
 
 
-def check_executor_trace_tlc(work: Path, events: list[dict]) -> tuple[bool, str]:
+def request_name(request: int) -> str:
+    return f"r{request}"
+
+
+def tla_set(items) -> str:
+    return "{" + ", ".join(items) + "}"
+
+
+def tla_fn(pairs: list[tuple[str, str]]) -> str:
+    """A function as `(k1 :> v1 @@ k2 :> v2)`."""
+    return "(" + " @@ ".join(f"{k} :> {v}" for k, v in pairs) + ")"
+
+
+def tla_answer(batches) -> str:
+    """An answer `<<[group |-> g, work |-> <<[req |-> r, tokens |-> t], ...>>], ...>>`."""
+    items = []
+    for group, work in batches:
+        works = ", ".join(
+            f'[req |-> "{request_name(r)}", tokens |-> {t}]' for r, t in work
+        )
+        items.append(f"[group |-> {group}, work |-> <<{works}>>]")
+    return "<<" + ", ".join(items) + ">>"
+
+
+def tla_post(post, requests: list[int], groups: int, stall: int) -> str:
+    """The primed variables equal to the scheduler's state after an input.
+
+    `idle` is capped at `Stall + 1`, as `IncIdle` caps it.
+    """
+    held = {r[0]: r for r in post["requests"]}
+
+    def field(index: int, absent: str, show=str) -> str:
+        return tla_fn(
+            [
+                (
+                    f'"{request_name(r)}"',
+                    show(held[r][index]) if r in held else absent,
+                )
+                for r in requests
+            ]
+        )
+
+    queues = []
+    for g in range(groups):
+        flights = ", ".join(
+            f"[step |-> {step}, members |-> {tla_set(chr(34) + request_name(m) + chr(34) for m in members)}]"
+            for step, members in post["queues"][g]
+        )
+        queues.append((str(g), f"<<{flights}>>"))
+    return " /\\ ".join(
+        [
+            f"known' = {tla_set(chr(34) + request_name(r) + chr(34) for r in sorted(held))}",
+            f"pending' = {field(1, '0')}",
+            f"group' = {field(2, 'None', lambda g: 'None' if g is None else str(g))}",
+            f"inflight' = {field(3, '0')}",
+            f"idle' = {field(4, '0', lambda i: str(min(i, stall + 1)))}",
+            f"queue' = {tla_fn(queues)}",
+            f"step' = {post['step']}",
+            f"refused' = {post['refused']}",
+        ]
+    )
+
+
+def tla_action(action) -> tuple[str, str | None]:
+    """The model's action an input takes, and the answer it puts, if any."""
+    name = action["name"]
+    args = action.get("args", [])
+    if name == "Demand":
+        return f'Demand("{request_name(args[0])}", {args[1]})', None
+    if name == "Dropped":
+        return f'Dropped("{request_name(args[0])}")', None
+    if name in ("Answer", "PickRefused"):
+        answer = tla_answer(action["batches"])
+        return f"{name}({answer})", answer
+    if name in ("Finish", "FinishStale"):
+        return f"{name}({args[0]}, {args[1]})", None
+    if name == "Tick":
+        return "UNCHANGED vars", None
+    raise ValueError(f"unknown action {name}")
+
+
+def build_module(run) -> tuple[str, str, int]:
+    """`TraceRun.tla` and `TraceRun.cfg` of one run, and the number of states its behaviour has."""
+    events = run["events"]
+    groups, stall = run["groups"], run["stall"]
+    tokens, works, depth, window = run["budget"]
+    requests = sorted(
+        {
+            e["action"]["args"][0]
+            for e in events
+            if e["action"]["name"] in ("Demand", "Dropped")
+        }
+        | {
+            w[0]
+            for e in events
+            for b in e["action"].get("batches", [])
+            for w in b[1]
+        }
+    )
+    answers: set[str] = set()
+    branches = []
+    for index, event in enumerate(events):
+        action, answer = tla_action(event["action"])
+        if answer is not None:
+            answers.add(answer)
+        post = tla_post(event["post"], requests, groups, stall)
+        branches.append(
+            f"    \\/ t = {index} /\\ {action} /\\ {post} /\\ t' = {index + 1}"
+        )
+
+    demanded = [
+        e["action"]["args"][1]
+        for e in events
+        if e["action"]["name"] == "Demand"
+    ]
+    launched = sum(1 for e in events if e["action"]["name"] == "Answer")
+    refused = max([e["post"]["refused"] for e in events] or [0])
+    module = "\n".join(
+        [
+            "---- MODULE TraceRun ----",
+            "EXTENDS SchedulerCore, TLC",
+            "VARIABLE t",
+            f"TAnswers == {tla_set(sorted(answers) or ['<<>>'])}",
+            "TraceInit == Init /\\ t = 0",
+            "TraceNext ==",
+            *branches,
+            "TraceSpec == TraceInit /\\ [][TraceNext]_<<vars, t>>",
+            "====",
+            "",
+        ]
+    )
+    config = "\n".join(
+        [
+            "SPECIFICATION TraceSpec",
+            "CONSTANTS",
+            f"    Requests = {tla_set(chr(34) + request_name(r) + chr(34) for r in requests)}",
+            f"    Groups = {tla_set(str(g) for g in range(groups))}",
+            f"    QueueDepth = {depth}",
+            f"    CallWindow = {window}",
+            f"    TokenBudget = {tokens}",
+            f"    RequestBudget = {works}",
+            f"    Stall = {stall}",
+            f"    MaxPending = {max(demanded or [1])}",
+            f"    MaxSteps = {launched + 1}",
+            f"    MaxRefused = {refused + 1}",
+            "    Answers <- TAnswers",
+            "    Hazards = {}",
+            "INVARIANTS",
+            "    TypeOK",
+            "    Depth Window Isolation Order FromCandidates InOrder Stated Watchdog Incremental",
+            "CHECK_DEADLOCK FALSE",
+            "",
+        ]
+    )
+    return module, config, len(events) + 1
+
+
+def check_run(run, work: Path, expect_accept: bool = True) -> tuple[bool, str]:
+    """TLC walks one run's behaviour; an accepted run reaches all its states with no error."""
+    module, config, states = build_module(run)
+    case = work / run["name"]
+    case.mkdir(parents=True, exist_ok=True)
+    (case / "TraceRun.tla").write_text(module)
+    (case / "TraceRun.cfg").write_text(config)
+    env = dict(
+        os.environ,
+        TLC_CONFIGS=str(case),
+        TLC_LOGS=str(case),
+        TLC_STATES=str(case),
+        TLC_WORKERS="1",
+        TLC_HEAP=os.environ.get("TLC_HEAP", "2g"),
+    )
+    res = subprocess.run(
+        [str(HERE / "tlc.sh"), "TraceRun"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    log = case / "TraceRun.log"
+    out = log.read_text() if log.exists() else res.stdout + res.stderr
+    found = re.search(r"(\d+) distinct states found", out)
+    distinct = int(found.group(1)) if found else -1
+    accepted = (
+        res.returncode == 0
+        and "No error has been found" in out
+        and distinct == states
+    )
+    # A rejection is TLC's search ending short of the run's last state, not a module that failed
+    # to parse or check.
+    rejected = res.returncode == 0 and 0 < distinct < states
+    kind = "pos" if expect_accept else "neg"
+    events = states - 1
+    if accepted if expect_accept else rejected:
+        verdict = (
+            "accepted"
+            if accepted
+            else f"rejected at state {distinct} of {states}"
+        )
+        return (
+            True,
+            f"ok    rust->tlc scheduler [{kind}] {run['name']}: {verdict} ({events} inputs)",
+        )
+    errors = [line for line in out.splitlines() if line.startswith("Error")]
+    return False, (
+        f"FAIL  rust->tlc scheduler [{kind}] {run['name']}: rc={res.returncode}, {distinct}/{states} "
+        f"states, {errors[:2]}; log {log}"
+    )
+
+
+def keeps_statement(run):
+    """The run with its first launch keeping the statement it used: no behaviour of the model."""
+    tampered = copy.deepcopy(run)
+    tampered["name"] = f"{run['name']}-keeps-statement"
+    for event in tampered["events"]:
+        if event["action"]["name"] == "Answer" and event["action"]["batches"]:
+            launched = event["action"]["batches"][0][1][0][0]
+            for record in event["post"]["requests"]:
+                if record[0] == launched:
+                    record[1] = 1
+            return tampered
+    raise ValueError(f"run {run['name']} launches nothing")
+
+
+def check_executor_trace_tlc(
+    work: Path, events: list[dict]
+) -> tuple[bool, str]:
     """Generate a TLA+ trace-replay module extending `ExecutorSafety` and check it with TLC."""
     branches: list[str] = []
     for idx, ev in enumerate(events):
@@ -371,13 +558,15 @@ def check_executor_trace_tlc(work: Path, events: list[dict]) -> tuple[bool, str]
         elif act == "Step":
             act_expr = f'Step("{ev["r"]}")'
         elif act == "Submit":
-            act_expr = f'Submit({ev["job_idx"]})'
+            act_expr = f"Submit({ev['job_idx']})"
         elif act == "DeviceEnd":
             act_expr = f'DeviceEnd("{ev["r"]}")'
         elif act == "Report":
             act_expr = f'Report("{ev["r"]}")'
         elif act == "Take":
-            act_expr = f'Take([p |-> "{ev["p"]}", u |-> "{ev["u"]}", s |-> {ev["s"]}])'
+            act_expr = (
+                f'Take([p |-> "{ev["p"]}", u |-> "{ev["u"]}", s |-> {ev["s"]}])'
+            )
         else:
             raise ValueError(f"unknown executor trace action {act}")
         branches.append(
@@ -391,9 +580,7 @@ def check_executor_trace_tlc(work: Path, events: list[dict]) -> tuple[bool, str]
         "VARIABLE step\n"
         "traceVars == <<vars, step>>\n"
         "TraceInit == Init /\\ step = 0\n"
-        "TraceAction ==\n"
-        + "\n".join(branches)
-        + "\n"
+        "TraceAction ==\n" + "\n".join(branches) + "\n"
         "TraceStep ==\n"
         f"    /\\ step < {len(events)}\n"
         "    /\\ step' = step + 1\n"
@@ -463,7 +650,9 @@ def check_executor_trace_tlc(work: Path, events: list[dict]) -> tuple[bool, str]
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Export and TLC-check Rust Scheduler + Executor traces.")
+    ap = argparse.ArgumentParser(
+        description="Export the shipped Scheduler and Executor runs and check them with TLC."
+    )
     ap.add_argument("--work", type=Path, default=None)
     ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
@@ -474,35 +663,38 @@ def main() -> int:
         model_dir="tools/verification/scheduler",
         configs=(),
         roots=("scheduler",),
-        driver_rs=TRACE_EXPORTER_RS,
+        driver_rs=EXPORTER_RS,
     )
 
     with tempfile.TemporaryDirectory(prefix="sched-rust-trace-") as tmp:
         work = args.work or Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
         exporter = shared_tlc_drive.compile_driver(spec, deps_tuple, work)
-        res_exp = subprocess.run([str(exporter), str(work)], capture_output=True, text=True)
-        if res_exp.returncode != 0:
-            print(f"FAIL  rust->tlc exporter failed:\n{res_exp.stderr}", file=sys.stderr)
-            return 1
-
-        # 1. Check Scheduler step trace via existing `./steps.py` (`SchedulerTrace.tla` S2 & S3).
-        res_steps = subprocess.run(
-            [sys.executable, str(HERE / "steps.py"), "--work", str(work / "steps"), str(work / "scheduler.log")],
-            capture_output=True,
-            text=True,
+        res = subprocess.run(
+            [str(exporter), str(work)], capture_output=True, text=True
         )
-        if res_steps.returncode != 0:
-            print(f"FAIL  rust->tlc scheduler (steps.py):\n{res_steps.stdout}\n{res_steps.stderr}", file=sys.stderr)
+        if res.returncode != 0:
+            print(
+                f"FAIL  rust->tlc exporter failed:\n{res.stderr}",
+                file=sys.stderr,
+            )
             return 1
-        summary = " | ".join(line.strip() for line in res_steps.stdout.strip().splitlines() if line.strip())
-        print(f"ok    rust->tlc scheduler: {summary}")
 
-        # 2. Check Executor trace against `KvExecutor.tla` + `ExecutorSafety.tla`.
+        all_ok = True
+        runs = json.loads((work / "scheduler.json").read_text())
+        cases = [(run, True) for run in runs] + [
+            (keeps_statement(runs[0]), False)
+        ]
+        for run, expect_accept in cases:
+            ok, msg = check_run(run, work / "runs", expect_accept)
+            print(msg)
+            all_ok &= ok
+
         events = json.loads((work / "executor.json").read_text())
-        ok_exec, msg_exec = check_executor_trace_tlc(work, events)
-        print(msg_exec)
-        return 0 if ok_exec else 1
+        ok, msg = check_executor_trace_tlc(work, events)
+        print(msg)
+        all_ok &= ok
+        return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

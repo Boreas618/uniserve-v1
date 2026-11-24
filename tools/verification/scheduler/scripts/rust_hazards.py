@@ -1,35 +1,25 @@
 #!/usr/bin/env python3
-"""Rust-side hazard verification runner for `Scheduler` and `Executor`.
+"""Rust-side hazards of the core scheduler and the executor (`core/src/scheduler.rs`).
 
-Covers ALL 11 hazards listed in `tools/verification/scheduler/scripts/suite.sh`:
-  - 8 Scheduler hazards: `ViewUnheld`, `NoWatchdog`, `PastEnd`, `NoCheck`,
-    `Unstamped`, `NoResync`, `TrustView`, `StoreLoop`
-  - 3 Executor hazards: `LargestWord`, `LaunchReport`, `EndedStamp`
+Each hazard is one guard of the shipped source mutated in a temporary copy (the guard is first
+found verbatim in the shipped file; the workspace is never touched). The harness compiled against
+the copy must report the property the hazard breaks (`VIOLATED:<Property>`), and against the
+unmutated source it must report none.
 
-Every hazard applies a surgical 1-guard mutation to a temporary copy of shipped
-`core/src/scheduler.rs` (verified verbatim against shipped source; workspace
-files are NEVER touched). Compiles ONLY `(collections, handles, fault, machine,
-scheduler)` via `rustc --edition=2024 -C panic=abort` against cached `vstd`/
-`verus_builtin`/`verus_builtin_macros` rlibs, reusing `tools/verification/rust_hazards.py`.
-
-For the 9 runtime-enforced guards (`ViewUnheld`, `NoWatchdog`, `PastEnd`, `NoCheck`,
-`Unstamped`, `TrustView`, `LargestWord`, `LaunchReport`, `EndedStamp`), the compiled
-S1-S6 + X1-X4 Rust safety harness runs and MUST pass on unmutated baseline and FAIL
-reporting `VIOLATED:<expected_prop>` on each mutated copy.
-
-For the 2 KV-view/host-tier hazards whose executable engine implementations live in
-`backends/engine/src/scheduler/kv/{mod.rs,cache.rs}` and whose S3/S5 laws are proved
-in-place as Verus lemmas in `core/src/scheduler.rs` (`NoResync` ->
-`lemma_kv_s3_preserved`, `StoreLoop` -> `lemma_kv_s5_no_immediate_reoffer`), this
-runner:
-  1. Verifies the corresponding sibling engine guards exist verbatim in
-     `backends/engine/src/scheduler/kv/{mod.rs,cache.rs}` (as well as `ViewUnheld`
-     and `TrustView` engine guards in `backends/engine/src/scheduler/`).
-  2. Verifies the unmutated baseline passes Verus on both lemmas (`0 errors`).
-  3. Applies the surgical 1-guard mutation to `core/src/scheduler.rs`, verifies
-     the mutated copy compiles under `rustc`, runs Verus `--verify-only-module scheduler
-     --verify-function <lemma>`, and asserts verification FAILS reporting
-     `VIOLATED:NoFullLoop` / `VIOLATED:NoStoreLoop`.
+- The core scheduler (`model/Scheduler.tla`, `properties/SchedulerCore.tla`): the harness runs the
+  shared workloads (`core_rs.workloads`) and checks C1 `Depth`, C2 `Window`, C3 `Isolation`,
+  C4 `Order`, R1 `FromCandidates`, R2 `InOrder`, R3 `Stated`, S2 `Watchdog` and R4 `Incremental`
+  of every input, and that no launch computes more tokens than were stated for it (the core's
+  half of `KvScheduler`'s S1 `Reads`). Hazards: `NoDepth` and `NoWindow` (the decision lends a
+  full group, a request at its window's depth), `AnyFinish`, `KeepPending`, `NoWatchdog`,
+  `NoCheck` (no `Pinned` judgment), `PastEnd` (no `BeyondPending` judgment) and `Twice`
+  (`accepts` admits work of a request the step names).
+- The executor (`model/KvExecutor.tla`): `LargestWord`, `LaunchReport`, `EndedStamp` and
+  `Unstamped`, checked on the executor's own scenarios.
+- The KV view and host tier, whose executable guards live in `backends/engine/src/scheduler/kv/`
+  and whose laws S3 and S5 are Verus lemmas of `core/src/scheduler.rs`: `NoResync` and
+  `StoreLoop` mutate the lemma's statement and Verus must reject it; the engine guards are checked
+  verbatim.
 
 Usage:
     rust_hazards.py [--deps-dir DIR] [--workers N]
@@ -40,14 +30,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
-import os
-import sys as _tp_sys
-import pathlib as _tp_pathlib
-_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
-if _tp_dir not in _tp_sys.path:
-    _tp_sys.path.insert(0, _tp_dir)
-import tool_paths as _tool_paths
-
 import re
 import subprocess
 import sys
@@ -55,17 +37,21 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MODEL_DIR = HERE.parent
-VERIF_DIR = MODEL_DIR.parent
+VERIF_DIR = HERE.parents[1]
 REPO = VERIF_DIR.parents[1]
 
+# The shared runner of `tools/verification/` before this folder, whose runner has its name.
 sys.path.insert(0, str(VERIF_DIR))
+sys.path.append(str(HERE))
+import core_rs  # noqa: E402
 import rust_hazards as shared_hazards  # noqa: E402
+import tool_paths as _tool_paths  # noqa: E402
 
 VERUS_BIN = _tool_paths.find_verus()
+SCHEDULER_RS = "core/src/scheduler.rs"
 
-# Sibling engine-level guards documented alongside `core/src/scheduler.rs`.
-# Verified verbatim on baseline so drift in engine guards is caught immediately.
+# Engine guards of the hazards whose code lives in the engine, checked verbatim so that a change
+# of them is seen here.
 ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "ViewUnheld",
@@ -94,228 +80,170 @@ ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
-# ---------------------------------------------------------------------------
-# Rust S1-S6 + X1-X4 Safety Harness (compiled against shipped / mutated core)
-# ---------------------------------------------------------------------------
-
-SCHEDULER_EXECUTOR_HARNESS_RS = r"""
-use std::collections::BTreeMap;
-use evoserve_core::fault::Fault;
-use evoserve_core::machine::{Machine, drain};
-use evoserve_core::scheduler::{
-    Batch, BatchSeq, Budget, Executor, ExecutorInput, ExecutorOutput, Input, Output, Position,
-    Scheduler, Unit, Work,
-};
+HARNESS_RS = (
+    core_rs.COMMON_RS
+    + core_rs.RUNS_RS
+    + r"""
+use evoserve_core::scheduler::{BatchSeq, Executor, ExecutorInput, ExecutorOutput, Position, Unit};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");
     std::process::exit(1);
 }
 
-fn main() {
-    // =========================================================================
-    // 1. S1 (`NoDefect` / `Writes`) — `NoCheck`: busy group must be refused
-    // =========================================================================
-    {
-        let mut sched = Scheduler::new(1, Budget { tokens: 2, requests: 2 }, 2);
-        sched.take(Input::Arrived { request: 1, pending: 2 });
-        sched.take(Input::Arrived { request: 2, pending: 2 });
-        let _ = drain(&mut sched);
+/// The properties of `properties/SchedulerCore.tla` of every event of `run`, in the order they
+/// are listed there, and the core's half of S1 `Reads`.
+fn check_run(run: &Run) {
+    let depth = run.budget.queue_depth;
+    let window = run.budget.call_window;
+    // Requests stated since their last launch (R3), and whether the watchdog faulted (S2).
+    let mut fresh: BTreeSet<RequestId> = BTreeSet::new();
+    let mut stalled = false;
 
-        // Launch request 1 on group 0 (group 0 is now busy).
-        sched.take(Input::Picked(vec![Batch {
-            group: 0,
-            work: vec![Work { request: 1, tokens: 1 }],
-        }]));
-        let outs = drain(&mut sched);
-        if !matches!(outs.as_slice(), [Output::Launch(_)]) {
-            fail("NoDefect", "valid launch on free group 0 was not emitted");
+    for (index, event) in run.events.iter().enumerate() {
+        let ctx = format!("{} event {index} {:?}", run.name, event.action);
+        let (pre, post) = (&event.pre, &event.post);
+
+        // C1 `Depth`, C4 `Order`.
+        for (group, queue) in post.queues.iter().enumerate() {
+            if queue.len() > depth as usize {
+                fail("Depth", &format!("{ctx}: group {group} holds {} batches", queue.len()));
+            }
+            if queue.windows(2).any(|pair| pair[0].0 >= pair[1].0) || queue.iter().any(|b| b.0 >= post.step) {
+                fail("Order", &format!("{ctx}: group {group}'s steps {queue:?}, next {}", post.step));
+            }
         }
-
-        // Illegal schedule attempts a second batch on already-running group 0.
-        let busy_pick = vec![Batch {
-            group: 0,
-            work: vec![Work { request: 2, tokens: 1 }],
-        }];
-        if sched.check(&busy_pick).is_ok() {
-            fail("NoDefect", "Scheduler::check accepted a batch on a busy group (NoCheck)");
-        }
-        let before = sched.clone();
-        sched.take(Input::Picked(busy_pick));
-        let outs = drain(&mut sched);
-        if outs != vec![Output::Fault(Fault::NoGroup(0))] || sched != before {
-            fail("Writes", "Scheduler failed to refuse busy-group pick whole (NoCheck)");
-        }
-        if let Err(e) = sched.check_invariants() {
-            fail("NoDefect", &e);
-        }
-    }
-
-    // =========================================================================
-    // 2. S1 (`Writes` / `Reads`) — `PastEnd`: writing past held pending blocks
-    // =========================================================================
-    {
-        let mut sched = Scheduler::new(1, Budget { tokens: 4, requests: 2 }, 2);
-        sched.take(Input::Arrived { request: 1, pending: 1 });
-        let _ = drain(&mut sched);
-
-        // Request asks for 2 tokens when only 1 block is held (`pending == 1`).
-        let past_end = vec![Batch {
-            group: 0,
-            work: vec![Work { request: 1, tokens: 2 }],
-        }];
-        // Check before `take` so an unguarded subtraction cannot panic before reporting.
-        if sched.check(&past_end).is_ok() {
-            fail("Writes", "Scheduler::check accepted work past held pending blocks (PastEnd)");
-        }
-        let before = sched.clone();
-        sched.take(Input::Picked(past_end));
-        let outs = drain(&mut sched);
-        if outs
-            != vec![Output::Fault(Fault::BeyondPending {
-                request: 1,
-                tokens: 2,
-                pending: 1,
-            })]
-            || sched != before
-        {
-            fail("Writes", "Scheduler failed to reject work past held pending blocks (PastEnd)");
-        }
-    }
-
-    // =========================================================================
-    // 3. S1 (`Reads`) — `TrustView`: short pin/confirmed demand must override
-    //    optimistic view before launching
-    // =========================================================================
-    {
-        let mut sched = Scheduler::new(1, Budget { tokens: 2, requests: 2 }, 2);
-        // Request initially admitted with optimistic cache view (`pending = 2`).
-        sched.take(Input::Arrived { request: 1, pending: 2 });
-        let _ = drain(&mut sched);
-
-        // Pool's `Pin` answer came back short (`hit < exp`), so next block is NOT held yet;
-        // confirmed demand drops to 0 until the gap is allocated.
-        sched.take(Input::Demand { request: 1, pending: 0 });
-        let _ = drain(&mut sched);
-
-        if sched.pending(1) != Some(0) {
-            fail("Reads", "Scheduler kept stale optimistic demand after short Pin (TrustView)");
-        }
-        let unpinned_read = vec![Batch {
-            group: 0,
-            work: vec![Work { request: 1, tokens: 1 }],
-        }];
-        if sched.check(&unpinned_read).is_ok() {
-            fail("Reads", "Scheduler accepted launching on unpinned block from stale view (TrustView)");
-        }
-    }
-
-    // =========================================================================
-    // 4. S2 (`Batched`) — `ViewUnheld`: schedule view must not state an unheld
-    //    prompt block (`pending == 0`) as ready
-    // =========================================================================
-    {
-        // Mirrors `MC_Starve`: req 1 is prefilling with block unheld (`pending = 0`),
-        // req 2 is decoding with block held (`pending = 1`), group 0 is free.
-        let mut sched = Scheduler::new(1, Budget { tokens: 2, requests: 2 }, 2);
-        sched.take(Input::Arrived { request: 1, pending: 0 });
-        sched.take(Input::Arrived { request: 2, pending: 1 });
-        let _ = drain(&mut sched);
-
-        // Ground-truth ready requests with held blocks (`Ready` in `KvScheduler.tla`):
-        let true_ready = [1u64, 2u64]
-            .into_iter()
-            .filter(|&r| sched.pending(r).unwrap_or(0) > 0)
-            .count();
-        assert_eq!(true_ready, 1);
-
-        // Built-in `arrival` schedule reads its view via `Scheduler::is_ready`
-        // (matching `StepLoop::step` and `Callable` in `KvScheduler.tla`):
-        // prefill pass if req 1 is callable, else decode pass with req 2.
-        let r1_callable = sched.is_ready(1);
-        let r2_callable = sched.is_ready(2);
-        let pass_prefill = r1_callable;
-        let named: Vec<u64> = if pass_prefill {
-            vec![1]
-        } else if r2_callable {
-            vec![2]
-        } else {
-            vec![]
-        };
-        // Filter named requests to actually held blocks (`pending > 0`) as `ArrivalBatch` does.
-        let work: Vec<Work> = named
-            .into_iter()
-            .filter(|&r| sched.pending(r).unwrap_or(0) > 0)
-            .map(|r| Work { request: r, tokens: 1 })
-            .collect();
-        let batches = if work.is_empty() {
-            vec![]
-        } else {
-            vec![Batch { group: 0, work }]
-        };
-
-        sched.take(Input::Picked(batches));
-        let outs = drain(&mut sched);
-        let formed = outs.iter().filter(|o| matches!(o, Output::Launch(_))).count();
-        // S2 (`ObsBatched`): `ready > 0 && answered == 1 => formed > 0`.
-        if true_ready > 0 && formed == 0 {
-            fail(
-                "Batched",
-                "arrival formed 0 batches while req 2 was ready because unheld req 1 was marked callable (ViewUnheld)",
-            );
-        }
-    }
-
-    // =========================================================================
-    // 5. S2 (`Batched`) & S6 (`Progress`) — `NoWatchdog`: stalling custom
-    //    schedule must emit `Fault::Stalled` past `stall` so `arrival` takes over
-    // =========================================================================
-    {
-        let stall = 2u32;
-        let mut sched = Scheduler::new(1, Budget { tokens: 2, requests: 2 }, stall);
-        sched.take(Input::Arrived { request: 1, pending: 1 });
-        sched.take(Input::Arrived { request: 2, pending: 1 });
-        let _ = drain(&mut sched);
-
-        let mut custom_active = true;
-        for step in 1..=(stall + 1) {
-            sched.take(Input::Picked(vec![]));
-            let outs = drain(&mut sched);
-            if outs.iter().any(|o| matches!(o, Output::Fault(Fault::Stalled { .. }))) {
-                custom_active = false;
-                if step <= stall {
-                    fail("Batched", "watchdog fired before stall bound was exceeded");
+        // C2 `Window`, C3 `Isolation`.
+        for &(id, _, group, in_flight, _) in &post.requests {
+            if in_flight > window {
+                fail("Window", &format!("{ctx}: request {id} has {in_flight} steps in flight"));
+            }
+            if group.is_none() != (in_flight == 0) {
+                fail("Isolation", &format!("{ctx}: request {id} on {group:?} with {in_flight} in flight"));
+            }
+            for (g, queue) in post.queues.iter().enumerate() {
+                let named = queue.iter().filter(|b| b.1.contains(&id)).count() as u32;
+                let expected = if group == Some(g as GroupId) { in_flight } else { 0 };
+                if named != expected {
+                    fail("Isolation", &format!("{ctx}: request {id} named by {named} batches of group {g}, expected {expected}"));
                 }
             }
         }
-        if custom_active {
-            fail(
-                "Batched",
-                "ready request passed over beyond stall bound without Fault::Stalled unregister (NoWatchdog)",
-            );
+        for queue in &post.queues {
+            for (_, members) in queue {
+                if members.iter().any(|&id| post.request(id).is_none()) {
+                    fail("Isolation", &format!("{ctx}: a batch names a request not held: {queue:?}"));
+                }
+            }
         }
 
-        // After unregister, built-in `arrival` schedules both requests and finishes them (S6).
-        sched.take(Input::Picked(vec![Batch {
-            group: 0,
-            work: vec![
-                Work { request: 1, tokens: 1 },
-                Work { request: 2, tokens: 1 },
-            ],
-        }]));
-        let outs = drain(&mut sched);
-        if !matches!(outs.as_slice(), [Output::Launch(_)]) {
-            fail("Batched", "fallback arrival batch failed to launch");
+        match &event.action {
+            Action::Demand(request, pending) => {
+                if *pending > 0 {
+                    fresh.insert(*request);
+                } else {
+                    fresh.remove(request);
+                }
+            }
+            Action::Dropped(request) => {
+                fresh.remove(request);
+            }
+            Action::Answer(batches) => {
+                let mut named = BTreeSet::new();
+                for batch in batches {
+                    // R1 `FromCandidates`: a group with room, ready requests, each once.
+                    if pre.queues[batch.group as usize].len() >= depth as usize {
+                        fail("FromCandidates", &format!("{ctx}: group {} had no room", batch.group));
+                    }
+                    for work in &batch.work {
+                        if !pre.ready.contains(&work.request) || !named.insert(work.request) {
+                            fail("FromCandidates", &format!("{ctx}: request {} was not lent", work.request));
+                        }
+                        // S1 `Reads`, the core's half: no more tokens than stated.
+                        let stated = pre.request(work.request).map_or(0, |r| r.0);
+                        if work.tokens > stated {
+                            fail("Reads", &format!("{ctx}: {} tokens of request {}, {stated} stated", work.tokens, work.request));
+                        }
+                        // R3 `Stated`: the launch consumes a statement made since the last one.
+                        if !fresh.remove(&work.request) {
+                            fail("Stated", &format!("{ctx}: request {} launched on no new statement", work.request));
+                        }
+                        if post.request(work.request).map_or(1, |r| r.0) != 0 {
+                            fail("Stated", &format!("{ctx}: request {} keeps its statement", work.request));
+                        }
+                    }
+                }
+            }
+            Action::Finish(step, group) => {
+                // R2 `InOrder`: the batch that ends is the group's oldest, launched by `step`.
+                let queue = &pre.queues[*group as usize];
+                if queue.first().map(|b| b.0) != Some(*step) {
+                    fail("InOrder", &format!("{ctx}: the report of step {step} ended {:?}", queue.first()));
+                }
+            }
+            Action::PickRefused(_) | Action::FinishStale(..) | Action::Tick(_) => {
+                if post.requests != pre.requests || post.queues != pre.queues || post.step != pre.step {
+                    fail("Unchanged", &format!("{ctx}: a refused input changed the scheduler"));
+                }
+            }
         }
-        sched.take(Input::Finished { group: 0 });
-        let outs = drain(&mut sched);
-        if outs != vec![Output::Ended(1), Output::Ended(2)] {
-            fail("Progress", "requests did not finish cleanly after arrival takeover");
+
+        // S2 `Watchdog`: a request passed over beyond the bound faulted the schedule.
+        stalled |= event.outputs.iter().any(|o| matches!(o, Out::Fault(Fault::Stalled { .. })));
+        if let Some(r) = post.requests.iter().find(|r| r.4 > run.stall) {
+            if !stalled {
+                fail("Watchdog", &format!("{ctx}: request {} passed over {} steps, no fault", r.0, r.4));
+            }
         }
     }
 
+}
+
+/// The largest statement of `run`: the probes of R4 ask up to one token more.
+fn max_tokens(run: &Run) -> u32 {
+    run.events
+        .iter()
+        .filter_map(|e| match e.action {
+            Action::Demand(_, pending) => Some(pending),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(1)
+}
+
+/// Replays the inputs of `run` on a new scheduler, which reaches every state the run recorded,
+/// and checks R4 `Incremental` in each.
+fn replay_probing(run: &Run, max_tokens: u32) {
+    let mut s = Scheduler::new(run.groups, run.budget, run.stall);
+    for event in &run.events {
+        if let Err(msg) = incremental(&s, run.groups, max_tokens) {
+            fail("Incremental", &format!("{} before {:?}: {msg}", run.name, event.action));
+        }
+        match &event.action {
+            Action::Demand(request, pending) => s.take(Input::Demand { request: *request, pending: *pending }),
+            Action::Dropped(request) => s.take(Input::Dropped { request: *request }),
+            Action::Tick(now) => s.take(Input::Tick { now: *now }),
+            Action::Answer(batches) | Action::PickRefused(batches) => {
+                let mut lent = true;
+                s.decide(|requests, groups| picks(requests, groups, batches, &mut lent));
+            }
+            Action::Finish(step, group) | Action::FinishStale(step, group) => {
+                s.take(recorded::finished(*step, *group));
+            }
+        }
+        let _ = drain(&mut s);
+        if snapshot(&s) != event.post {
+            fail("Replay", &format!("{}: replaying {:?} reached another state", run.name, event.action));
+        }
+    }
+    if let Err(msg) = incremental(&s, run.groups, max_tokens) {
+        fail("Incremental", &format!("{} at its end: {msg}", run.name));
+    }
+}
+
+fn executor_checks() {
     // =========================================================================
-    // 6. S4 (`Stamps`) — `Unstamped`: stamped release submitted after batch 1
+    // S4 (`Stamps`) — `Unstamped`: stamped release submitted after batch 1
     //    (even after batch 1 finished!) must carry `stamp >= min_launched`
     // =========================================================================
     {
@@ -351,7 +279,7 @@ fn main() {
     }
 
     // =========================================================================
-    // 7. X2 (`Stamped`) + X4 (`Isolated`) — `EndedStamp`: stamp taken while
+    // X2 (`Stamped`) + X4 (`Isolated`) — `EndedStamp`: stamp taken while
     //    batch 1 is still in flight on device must be >= 1 (launched, not done=0)
     // =========================================================================
     {
@@ -396,7 +324,7 @@ fn main() {
     }
 
     // =========================================================================
-    // 8. X3 (`Completed` & `Rising`) + X1 (`Mapped`) + X4 (`Isolated`) —
+    // X3 (`Completed` & `Rising`) + X1 (`Mapped`) + X4 (`Isolated`) —
     //    `LaunchReport` (reporting launched before DeviceEnd) &
     //    `LargestWord` (advancing word by max across ranks instead of min)
     // =========================================================================
@@ -456,117 +384,99 @@ fn main() {
         }
     }
 }
+
+fn main() {
+    // The properties of every input first, then R4 of every state the runs reached.
+    let runs = workloads();
+    for run in &runs {
+        check_run(run);
+    }
+    for run in &runs {
+        replay_probing(run, max_tokens(run));
+    }
+    executor_checks();
+}
 """
+)
 
 
-# ---------------------------------------------------------------------------
-# All 11 Hazards (9 runtime-harness + 2 Verus-lemma KV-view/host-tier hazards)
-# ---------------------------------------------------------------------------
+def guard(
+    name: str, prop: str, old: str, new: str
+) -> shared_hazards.HazardSpec:
+    """A hazard that replaces the guard `old` of `core/src/scheduler.rs` with `new`."""
+    return shared_hazards.HazardSpec(
+        name=name,
+        expected_prop=prop,
+        mutations=(shared_hazards.Mutation(SCHEDULER_RS, old, new),),
+    )
 
-RUNTIME_MODEL = shared_hazards.ModelSpec(
+
+MODEL = shared_hazards.ModelSpec(
     name="scheduler",
     roots=("scheduler",),
-    harness_rs=SCHEDULER_EXECUTOR_HARNESS_RS,
+    harness_rs=HARNESS_RS,
     hazards=(
-        shared_hazards.HazardSpec(
-            name="ViewUnheld",
-            expected_prop="Batched",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="r.pending > 0 && r.group.is_none()",
-                    new="r.group.is_none()",
-                ),
-            ),
+        # The core scheduler (`Scheduler.tla`'s hazards, and the core's half of `PastEnd`).
+        guard(
+            "NoDepth",
+            "Depth|FromCandidates",
+            "if self.running[g] < self.budget.queue_depth {\n                groups.push(g as GroupId);",
+            "if true {\n                groups.push(g as GroupId);",
         ),
-        shared_hazards.HazardSpec(
-            name="NoWatchdog",
-            expected_prop="Batched",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="if next_idle > self.stall && stalled.is_none() {",
-                    new="if false && next_idle > self.stall && stalled.is_none() {",
-                ),
-            ),
+        guard(
+            "NoWindow",
+            "Window|FromCandidates",
+            "if r.pending > 0 && r.in_flight < self.budget.call_window && room {",
+            "if r.pending > 0 && room {",
         ),
-        shared_hazards.HazardSpec(
-            name="PastEnd",
-            expected_prop="Reads|Writes|NoDefect",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="if work.tokens > req_pending {",
-                    new="if false && work.tokens > req_pending {",
-                ),
-            ),
+        guard(
+            "AnyFinish", "InOrder", "|| self.group_steps[g_idx][0] != step", ""
         ),
-        shared_hazards.HazardSpec(
-            name="NoCheck",
-            expected_prop="Reads|Writes|NoDefect",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="if g_idx >= self.running.len() || self.running[g_idx] || !seen_groups.insert(g_idx) {",
-                    new="if g_idx >= self.running.len() || false || !seen_groups.insert(g_idx) {",
-                ),
-            ),
+        guard(
+            "KeepPending",
+            "Stated|FromCandidates",
+            "pending: 0,\n                            group: Some(batch.group),",
+            "pending: self.requests[idx].1.pending,\n                            group: Some(batch.group),",
         ),
-        shared_hazards.HazardSpec(
-            name="Unstamped",
-            expected_prop="Stamps",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="stamp: max_s,",
-                    new="stamp: 0,",
-                ),
-            ),
+        guard(
+            "NoWatchdog",
+            "Watchdog",
+            "if next_idle > self.stall && stalled.is_none() {",
+            "if false && next_idle > self.stall && stalled.is_none() {",
         ),
-        shared_hazards.HazardSpec(
-            name="TrustView",
-            expected_prop="Reads",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="if self.requests[idx].1.group.is_none() {",
-                    new="if false && self.requests[idx].1.group.is_none() {",
-                ),
-            ),
+        guard(
+            "NoCheck",
+            "Isolation",
+            "Some(rg) => rg != batch.group,",
+            "Some(rg) => false,",
         ),
-        shared_hazards.HazardSpec(
-            name="LargestWord",
-            expected_prop="Completed",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="if e < level {",
-                    new="if e > level {",
-                ),
-            ),
+        guard(
+            "PastEnd",
+            "Reads",
+            "if work.tokens > req_pending {",
+            "if false && work.tokens > req_pending {",
         ),
-        shared_hazards.HazardSpec(
-            name="LaunchReport",
-            expected_prop="Completed",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="let done_val = self.ranks[r_idx].done;",
-                    new="let done_val = self.ranks[r_idx].launched;",
-                ),
-            ),
+        guard(
+            "Twice",
+            "Incremental",
+            "if !self.is_ready(request) || named {",
+            "if !self.is_ready(request) {",
         ),
-        shared_hazards.HazardSpec(
-            name="EndedStamp",
-            expected_prop="Stamped",
-            mutations=(
-                shared_hazards.Mutation(
-                    rel_path="core/src/scheduler.rs",
-                    old="let launched = rk.launched;",
-                    new="let launched = rk.done;",
-                ),
-            ),
+        # The executor (`KvExecutor.tla`'s hazards, and `KvScheduler`'s `Unstamped` at its stamp).
+        guard("LargestWord", "Completed", "if e < level {", "if e > level {"),
+        guard(
+            "LaunchReport",
+            "Completed",
+            "let done_val = self.ranks[r_idx].done;",
+            "let done_val = self.ranks[r_idx].launched;",
         ),
+        guard(
+            "EndedStamp",
+            "Stamped",
+            "let launched = rk.launched;",
+            "let launched = rk.done;",
+        ),
+        guard("Unstamped", "Stamps", "stamp: max_s,", "stamp: 0,"),
     ),
 )
 
@@ -615,20 +525,6 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
 )
 
 
-def verify_engine_sibling_guards() -> tuple[bool, str]:
-    for label, rel, snip in ENGINE_SIBLING_GUARDS:
-        path = REPO / rel
-        if not path.is_file():
-            return False, f"FAIL  engine-guard {label}: missing file {rel}"
-        cnt = path.read_text().count(snip)
-        if cnt != 1:
-            return (
-                False,
-                f"FAIL  engine-guard {label}: expected 1 occurrence of {snip!r} in {rel}, found {cnt}",
-            )
-    return True, f"ok    engine-guards scheduler: {len(ENGINE_SIBLING_GUARDS)} sibling KV/view guards verified verbatim"
-
-
 def run_verus_law_case(
     haz: VerusLawHazard,
     mutated: bool,
@@ -642,12 +538,15 @@ def run_verus_law_case(
     with tempfile.TemporaryDirectory(prefix=f"verus-haz-{haz.name}-") as tmp:
         tmp_path = Path(tmp)
         src_dir = tmp_path / "src"
-        shared_hazards.copy_core_subset(RUNTIME_MODEL.roots, src_dir, RUNTIME_MODEL.harness_rs)
+        shared_hazards.copy_core_subset(MODEL.roots, src_dir, MODEL.harness_rs)
         if mutated:
             try:
                 shared_hazards.apply_mutations(src_dir, haz.mutations)
             except Exception as exc:
-                return False, f"FAIL  rust-hazard {label}: mutation setup error: {exc}"
+                return (
+                    False,
+                    f"FAIL  rust-hazard {label}: mutation setup error: {exc}",
+                )
 
         # Confirm the copy compiles cleanly with rustc.
         core_rlib = tmp_path / "libevoserve_core.rlib"
@@ -703,13 +602,19 @@ def run_verus_law_case(
         combined = (res_v.stdout + "\n" + res_v.stderr).strip()
         if not mutated:
             if res_v.returncode == 0 and "0 errors" in combined:
-                return True, f"ok    rust-baseline scheduler-{haz.verus_fn}: verified (0 errors)"
+                return (
+                    True,
+                    f"ok    rust-baseline scheduler-{haz.verus_fn}: verified (0 errors)",
+                )
             return (
                 False,
                 f"FAIL  rust-baseline scheduler-{haz.verus_fn}: rc={res_v.returncode}, {combined[-400:]}",
             )
 
-        if res_v.returncode != 0 and re.search(r"error: postcondition not satisfied|1 errors|verification results::.*\b[1-9]\d* errors", combined):
+        if res_v.returncode != 0 and re.search(
+            r"error: postcondition not satisfied|1 errors|verification results::.*\b[1-9]\d* errors",
+            combined,
+        ):
             return (
                 True,
                 f"ok    rust-hazard {label}: VIOLATED:{haz.expected_prop} ({haz.verus_fn} rejected; {haz.engine_note})",
@@ -720,9 +625,26 @@ def run_verus_law_case(
         )
 
 
+def verify_engine_sibling_guards() -> tuple[bool, str]:
+    for label, rel, snip in ENGINE_SIBLING_GUARDS:
+        path = REPO / rel
+        if not path.is_file():
+            return False, f"FAIL  engine-guard {label}: missing file {rel}"
+        count = path.read_text().count(snip)
+        if count != 1:
+            return (
+                False,
+                f"FAIL  engine-guard {label}: expected 1 occurrence of {snip!r} in {rel}, found {count}",
+            )
+    return (
+        True,
+        f"ok    engine-guards scheduler: {len(ENGINE_SIBLING_GUARDS)} engine KV/view guards found verbatim",
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Run Rust-side hazard checks for Scheduler and Executor (all 11 suite.sh hazards)."
+        description="Run the Rust-side hazards of the scheduler and the executor."
     )
     ap.add_argument("--deps-dir", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=8)
@@ -730,47 +652,47 @@ def main() -> int:
 
     deps_tuple = shared_hazards.find_compatible_verus_deps(args.deps_dir)
 
-    # 1. Verify sibling engine guards exist verbatim.
-    ok_eng, msg_eng = verify_engine_sibling_guards()
-    print(msg_eng)
-    if not ok_eng:
+    ok, msg = verify_engine_sibling_guards()
+    print(msg)
+    if not ok:
         return 1
 
-    # 2. Run unmutated baseline (runtime S1-S6/X1-X4 harness + Verus S3/S5 baseline).
-    ok_base, msg_base = shared_hazards.build_and_run_case(RUNTIME_MODEL, None, deps_tuple)
-    print(msg_base)
-    if not ok_base:
+    # The unmutated source passes the harness and the Verus laws.
+    ok, msg = shared_hazards.build_and_run_case(MODEL, None, deps_tuple)
+    print(msg)
+    if not ok:
         return 1
-
     all_ok = True
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        base_futs = [
-            pool.submit(run_verus_law_case, haz, False, deps_tuple)
-            for haz in VERUS_LAW_HAZARDS
-        ]
-        for fut in base_futs:
-            ok, msg = fut.result()
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=args.workers
+    ) as pool:
+        for ok, msg in pool.map(
+            lambda haz: run_verus_law_case(haz, False, deps_tuple),
+            VERUS_LAW_HAZARDS,
+        ):
             print(msg)
-            if not ok:
-                all_ok = False
+            all_ok &= ok
     if not all_ok:
         return 1
 
-    # 3. Run all 11 mutated hazards concurrently (9 runtime + 2 Verus S3/S5 laws).
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futs = [
-            pool.submit(shared_hazards.build_and_run_case, RUNTIME_MODEL, haz, deps_tuple)
-            for haz in RUNTIME_MODEL.hazards
-        ] + [
+    # Every hazard breaks its property.
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=args.workers
+    ) as pool:
+        futures = [
+            pool.submit(
+                shared_hazards.build_and_run_case, MODEL, haz, deps_tuple
+            )
+            for haz in MODEL.hazards
+        ]
+        futures += [
             pool.submit(run_verus_law_case, haz, True, deps_tuple)
             for haz in VERUS_LAW_HAZARDS
         ]
-        for fut in futs:
-            ok, msg = fut.result()
+        for future in futures:
+            ok, msg = future.result()
             print(msg)
-            if not ok:
-                all_ok = False
-
+            all_ok &= ok
     return 0 if all_ok else 1
 
 
