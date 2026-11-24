@@ -1269,8 +1269,9 @@ LEMMA StreamNext ==
   <1>1. CASE UNCHANGED vars
     BY <1>1, <1>0 DEF vars, engineVars, batchVars
   <1>2. CASE Apply \/ (\E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind))
+             \/ (\E s \in Steers : Steer(s))
              \/ Wake \/ TakeEnd \/ RetainWeights \/ (\E l \in StopEngines : StopEngine(l))
-    BY <1>2, <1>0 DEF Apply, Decide, Wake, TakeEnd, RetainWeights, StopEngine, OutsideDaemon
+    BY <1>2, <1>0 DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, StopEngine, OutsideDaemon
   <1>3. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE StreamInv'
       BY <1>3

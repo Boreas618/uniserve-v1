@@ -26,6 +26,7 @@ ConstantsOK ==
     /\ IsSeq(Plan)
     /\ \A i \in 1..Len(Plan) : Plan[i].k = "apply" /\ ApplyOK(Plan[i])
     /\ IsSeq(Retention.engines) /\ IsSeq(Retention.epochs) /\ IsSeq(Retention.hosts)
+    /\ \A s \in Steers : s.k = "steer"
 
 ASSUME Assumptions == Design /\ ConstantsOK
 
@@ -381,6 +382,13 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
       BY <1>2, <2>2, <1>0, DaemonActsOK DEF Apply, DaemonActs, OutsideDaemon
   <1>3. CASE \E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind)
     BY <1>3, <1>0, InputDecide, DaemonActsOK DEF Decide, DaemonActs, OutsideDaemon
+  <1>3a. CASE \E s \in Steers : Steer(s)
+    <2>1. PICK s \in Steers : Steer(s)
+      BY <1>3a
+    <2>2. InputOK(s)
+      BY Assumptions DEF ConstantsOK, InputOK, InputKinds
+    <2> QED
+      BY <2>1, <2>2, <1>0, DaemonActsOK DEF Steer, DaemonActs, OutsideDaemon
   <1>4. CASE Wake
     <2> SUFFICES ASSUME NEW a \in 0..Len(hellos), NEW b \in 0..Len(reports), NEW c \in 0..Len(exits),
                         DaemonActs([k |-> "advance",
@@ -598,7 +606,7 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
     <2> QED
       BY <1>12, <1>0, <2>1 DEF Follow, RoleSwitch
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM TypeInvHolds == Spec => []TypeInv
   BY TypeInvInit, TypeInvNext, PTL DEF Spec
@@ -616,8 +624,9 @@ LEMMA StepKeptEpoch ==
   <1>1. CASE UNCHANGED vars
     BY <1>1, <1>a DEF vars, blockVars
   <1>2. CASE Apply \/ (\E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind))
+             \/ (\E s \in Steers : Steer(s))
              \/ Wake \/ TakeEnd \/ RetainWeights \/ (\E l \in StopEngines : StopEngine(l))
-    BY <1>2, <1>a DEF Apply, Decide, Wake, TakeEnd, RetainWeights, StopEngine, OutsideDaemon
+    BY <1>2, <1>a DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, StopEngine, OutsideDaemon
   <1>3. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE KeepsEpochs(req, req')
       BY <1>3

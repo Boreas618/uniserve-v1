@@ -20,7 +20,7 @@ UFields == {"n", "form", "digest", "se", "phase", "back", "failed", "commitAsked
             "targets", "build", "parked", "tserving", "draining", "drained", "tdraining", "tleft",
             "texited", "prevStopped", "prevExited", "weightsKept", "relaunchDue", "claimed", "keeps",
             "recompute", "complete", "tlayouts", "retire", "bystanders", "program", "replicas",
-            "rhosts", "started", "rfailed"}
+            "rhosts", "started", "rfailed", "share", "tlost", "trelaunchDue"}
 SeqUFields == {"nodes", "targets", "bystanders", "rhosts", "program"}
 PFields == {"on", "replicas", "swapped", "switched", "standbys"}
 CFields == {"k", "ticket", "next", "hosts", "steps", "cursor", "err", "finish", "stopped", "awaiting",
@@ -48,7 +48,7 @@ EventKinds == {"hello", "report", "exit"}
 DoneKinds == {"copy", "spawn", "claim", "keep", "command", "stop", "relaunch", "room", "program",
               "publish", "restart", "revoke"}
 InputKinds == {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial", "done",
-               "promote", "stop_engine", "retain"} \cup RevisionInputs
+               "promote", "stop_engine", "retain", "steer"} \cup RevisionInputs
 ApplyOK(i) == IsSeq(i.nodes) /\ IsSeq(i.bystanders) /\ IsSeq(i.rhosts) /\ IsSeq(i.standbys) /\ IsSeq(i.replicas)
 EventsOK(es) == IsSeq(es) /\ \A j \in 1..Len(es) : es[j].k \in EventKinds
 InputOK(i) ==
@@ -65,7 +65,13 @@ LEMMA NoProgramOK == ProgramOK(NoProgram)
   BY IsSeqEmpty DEF ProgramOK, NoProgram, PFields
 
 LEMMA NoUpdateOK == UpdateOK(NoUpdate)
-  BY IsSeqEmpty, NoProgramOK DEF UpdateOK, NoUpdate, UFields
+  <1>1. DOMAIN NoUpdate = UFields
+    BY DEF NoUpdate, UFields
+  <1>2. /\ NoUpdate.nodes = << >> /\ NoUpdate.targets = << >> /\ NoUpdate.bystanders = << >>
+        /\ NoUpdate.rhosts = << >> /\ NoUpdate.program = NoProgram
+    BY DEF NoUpdate
+  <1> QED
+    BY <1>1, <1>2, IsSeqEmpty, NoProgramOK DEF UpdateOK
 
 LEMMA NoFinishOK == FinishOK(NoFinish) /\ NoFinish.k = "none"
   BY IsSeqEmpty DEF FinishOK, NoFinish, FFields
@@ -239,10 +245,10 @@ LEMMA StopW ==
   PROVE  WorldOK(Stop(w, l))
   BY AskW DEF Stop
 
-LEMMA ServeW ==
-  ASSUME NEW w, WorldOK(w), NEW e
-  PROVE  WorldOK(Serve(w, e))
-  BY SendW DEF Serve
+LEMMA RouteW ==
+  ASSUME NEW w, WorldOK(w), NEW e, NEW share
+  PROVE  WorldOK(Route(w, e, share))
+  BY SendW DEF Route
 
 LEMMA ClaimAskW ==
   ASSUME NEW w, WorldOK(w), NEW s
@@ -542,7 +548,7 @@ LEMMA ResolveStopsW ==
 LEMMA PreviousServesW ==
   ASSUME NEW w, WorldOK(w), NEW i
   PROVE  WorldOK(PreviousServes(w, i))
-  BY ServeW, SetUW DEF PreviousServes, UFields, SeqUFields
+  BY RouteW, SetUW DEF PreviousServes, UFields, SeqUFields
 
 LEMMA PromotePreviousW ==
   ASSUME NEW w, WorldOK(w), NEW i
@@ -681,6 +687,43 @@ LEMMA DrainTargetsW ==
       BY ONLY <1>1, <1>2, WorldOK(w), FoldRangeInv, IsaM("blast")
   <1> QED
     BY <1>3 DEF DrainTargets
+
+LEMMA ProgressTrialW ==
+  ASSUME NEW w, WorldOK(w)
+  PROVE  WorldOK(ProgressTrial(w))
+  <1> DEFINE u == U(w)
+             w1 == IF ~u.draining /\ ~Part(u) THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
+             u1 == U(w1)
+             drained == u1.draining /\ u1.drained = DOMAIN u1.nodes
+             stops == drained /\ ~u1.prevStopped /\ u1.keeps # "parked"
+             w2 == IF stops THEN StopAll(SetU(w1, "prevStopped", TRUE), u1.nodes) ELSE w1
+  <1>1. WorldOK(w1)
+    BY SetUW, DrainNodesW DEF UFields, SeqUFields
+  <1>2. IsSeq(u1.nodes)
+    BY <1>1, WorldFacts
+  <1>3. WorldOK(w2)
+    <2>1. WorldOK(SetU(w1, "prevStopped", TRUE)) /\ IsSeq(u1.nodes)
+      BY <1>1, <1>2, SetUW DEF UFields, SeqUFields
+    <2> QED
+      BY <1>1, <2>1, StopAllW
+  <1>4. WorldOK(Committed(SetU(w2, "commitAsked", FALSE)))
+    BY <1>3, SetUW, CommittedW DEF UFields, SeqUFields
+  <1> HIDE DEF w1, u1, drained, stops, w2
+  <1> QED
+    BY <1>3, <1>4 DEF ProgressTrial, w1, u1, drained, stops, w2
+
+LEMMA CommitTrialW ==
+  ASSUME NEW w, WorldOK(w)
+  PROVE  WorldOK(CommitTrial(w))
+  <1> DEFINE u == U(w)
+  <1>1. WorldOK(SetU(w, "commitAsked", TRUE)) /\ WorldOK(SetU(w, "share", Whole))
+    BY SetUW DEF UFields, SeqUFields
+  <1>2. WorldOK(Route(SetU(w, "share", Whole), u.te, Whole))
+    BY <1>1, RouteW
+  <1>3. WorldOK(SetU(Route(SetU(w, "share", Whole), u.te, Whole), "commitAsked", TRUE))
+    BY <1>2, SetUW DEF UFields, SeqUFields
+  <1> QED
+    BY <1>1, <1>3, CommittedW, ProgressTrialW DEF CommitTrial
 
 LEMMA ProgressRollbackW ==
   ASSUME NEW w, WorldOK(w)
@@ -1021,7 +1064,7 @@ LEMMA ProgressSwitchW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(ProgressSwitch(w))
   <1> DEFINE u == U(w)
-             w1 == IF u.form = "epoch" /\ ~u.draining /\ u.tserving = DOMAIN u.targets
+             w1 == IF u.form = "epoch" /\ ~u.draining /\ u.tserving = DOMAIN u.targets /\ ~Part(u)
                    THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
   <1>1. WorldOK(w1)
     BY SetUW, DrainNodesW DEF UFields, SeqUFields
@@ -1043,8 +1086,8 @@ LEMMA ProgressSwitchW ==
     <2> QED
       BY <2>1, EnterW
   <1>4. \A w3 : WorldOK(w3) => WorldOK(RollBack(w3, 0)) /\ WorldOK(StopAll(w3, U(w3).nodes))
-                               /\ WorldOK(Committed(w3)) /\ WorldOK(Committed(StopAll(w3, U(w3).nodes)))
-    BY RollBackW, StopAllW, CommittedW, WorldFacts
+                               /\ WorldOK(CommitTrial(w3)) /\ WorldOK(CommitTrial(StopAll(w3, U(w3).nodes)))
+    BY RollBackW, StopAllW, CommitTrialW, WorldFacts
   <1>5. WorldOK(OnRecords(w1, PreviousRecords(w1), "switched")) /\ WorldOK(SetRec(w1, u.te, "status", "trial"))
     BY <1>1, <1>2, OnRecordsW, SetRecW
   <1> HIDE DEF w1
@@ -1054,7 +1097,7 @@ LEMMA ProgressSwitchW ==
 LEMMA ProgressW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(Progress(w))
-  BY SwitchW, ProgressSwitchW, ProgressRollbackW DEF Progress
+  BY SwitchW, ProgressSwitchW, ProgressRollbackW, ProgressTrialW DEF Progress
 
 -----------------------------------------------------------------------------
 (* Reports, hellos and exits.                                               *)
@@ -1094,8 +1137,8 @@ LEMMA TargetReportW ==
       BY ONLY <1>1, FilterSeq, IsaM("blast")
   <1>5. WorldOK(GrowOn(w, {r.host}, Filter(u.nodes, LAMBDA n : DrainsAcross(u, n))))
     BY <1>4, GrowOnW
-  <1>6. WorldOK(SetU(IF u.tserving = {} THEN Serve(w, u.te) ELSE w, "tserving", u.tserving \cup {j}))
-    BY ServeW, SetUW DEF UFields, SeqUFields
+  <1>6. WorldOK(SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j}))
+    BY RouteW, SetUW DEF UFields, SeqUFields
   <1>7. /\ WorldOK(SetU(w, "tleft", u.tleft \cup {j}))
         /\ WorldOK(Stop(SetU(w, "tleft", u.tleft \cup {j}), t.launch))
     BY SetUW, StopW DEF UFields, SeqUFields
@@ -1138,6 +1181,17 @@ LEMMA ProveExitW ==
   PROVE  WorldOK(ProveExit(w, launch))
   BY SetUW, KeepWeightsW DEF ProveExit, UFields, SeqUFields
 
+LEMMA RelaunchTargetW ==
+  ASSUME NEW w, WorldOK(w), NEW j, NEW launch
+  PROVE  WorldOK(RelaunchTarget(w, j, launch))
+  <1> DEFINE u == U(w)
+             w1 == SetU(SetU(w, "trelaunchDue", u.trelaunchDue \cup {j}), "tlost", u.tlost \cup {j})
+  <1>1. WorldOK(w1)
+    BY SetUW DEF UFields, SeqUFields
+  <1> HIDE DEF w1
+  <1> QED
+    BY <1>1, AskW DEF RelaunchTarget, w1
+
 LEMMA ExitW ==
   ASSUME NEW w, WorldOK(w), NEW host, NEW launch
   PROVE  WorldOK(Exit(w, host, launch))
@@ -1158,7 +1212,7 @@ LEMMA ExitW ==
     BY <1>4, SetUW, AskW DEF UFields, SeqUFields
   <1> HIDE DEF w1, w3
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonW, RollBackW, KeepWeightsW DEF Exit, w1, w3
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, AbandonW, RollBackW, KeepWeightsW, RelaunchTargetW DEF Exit, w1, w3
 
 LEMMA StopEndedW ==
   ASSUME NEW w, WorldOK(w), NEW launch, NEW proven
@@ -1237,7 +1291,7 @@ LEMMA ClaimPreparedW ==
 LEMMA PrepareEpochW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(PrepareEpoch(w))
-  BY StepContOK, SetContW, SpawnAskW, ClaimPreparedW DEF PrepareEpoch
+  BY StepContOK, SetContW, SpawnAskW, AbandonW DEF PrepareEpoch
 
 LEMMA RecoverySettleW ==
   ASSUME NEW w, WorldOK(w)
@@ -1250,13 +1304,13 @@ LEMMA RecoverySettleW ==
              Op(s, h) == [w |-> Ask(s.w, [k |-> "publish", ticket |-> Ticket(s.w), host |-> h, epoch |-> u.te]),
                           p |-> Append(s.p, Pending(Ticket(s.w), 0, FALSE, 0))]
              P(s) == WorldOK(s.w) /\ IsSeq(s.p)
-             st == Fold(u.rhosts, [w |-> Serve(w2, u.te), p |-> << >>], Op)
+             st == Fold(u.rhosts, [w |-> Route(w2, u.te, Whole), p |-> << >>], Op)
   <1>1. WorldOK(w2)
     BY SetUW, RecordW DEF UFields, SeqUFields
   <1>2. IsSeq(u.rhosts)
     BY WorldFacts
-  <1>3. P([w |-> Serve(w2, u.te), p |-> << >>])
-    BY <1>1, ServeW, IsSeqEmpty DEF P
+  <1>3. P([w |-> Route(w2, u.te, Whole), p |-> << >>])
+    BY <1>1, RouteW, IsSeqEmpty DEF P
   <1>4. \A acc : \A j \in 1..Len(u.rhosts) : P(acc) => P(Op(acc, u.rhosts[j]))
     BY AskW, IsSeqAppend DEF P
   <1>5. P(st)
@@ -1511,6 +1565,34 @@ LEMMA ReplyW ==
   <1> QED
     BY <1>1, SourceCopiedW, SpawnedW, ClaimedW DEF Reply
 
+LEMMA TargetRelaunchedW ==
+  ASSUME NEW w, WorldOK(w), NEW j, NEW previous, NEW outcome
+  PROVE  WorldOK(TargetRelaunched(w, j, previous, outcome))
+  <1> DEFINE u == U(w)
+             w1 == SetU(w, "trelaunchDue", u.trelaunchDue \ {j})
+             launch == outcome.launch
+             targets == IF "RelaunchStale" \in Hazards THEN u.targets
+                        ELSE [k \in DOMAIN u.targets |->
+                                [u.targets[k] EXCEPT !.launch = IF k = j THEN launch ELSE @,
+                                                     !.head = IF @ = previous THEN launch ELSE @]]
+             w2 == SetU(SetU(w1, "targets", targets), "tlost", u.tlost \ {j})
+  <1>1. WorldOK(w1)
+    BY SetUW DEF UFields, SeqUFields
+  <1>2. IsSeq(targets)
+    <2>1. IsSeq(u.targets)
+      BY WorldFacts
+    <2>2. IsSeq([k \in DOMAIN u.targets |->
+                   [u.targets[k] EXCEPT !.launch = IF k = j THEN launch ELSE @,
+                                        !.head = IF @ = previous THEN launch ELSE @]])
+      BY <2>1, IsSeqDomain
+    <2> QED
+      BY <2>1, <2>2
+  <1>3. WorldOK(w2) /\ WorldOK(SetU(w2, "tleft", u.tleft \ {j}))
+    BY <1>1, <1>2, SetUSeqW, SetUW DEF UFields, SeqUFields
+  <1> HIDE DEF w1, targets, w2
+  <1> QED
+    BY <1>1, <1>3, ProgressW, SettleW, RollBackW DEF TargetRelaunched, w1, targets, w2, launch
+
 LEMMA RelaunchedW ==
   ASSUME NEW w, WorldOK(w), NEW previous, NEW outcome
   PROVE  WorldOK(Relaunched(w, previous, outcome))
@@ -1532,9 +1614,11 @@ LEMMA RelaunchedW ==
     BY <1>2, PreviousServesW, ProgressW, SettleW
   <1>4. WorldOK(Settle(Progress(SetU(SetU(w, "relaunchDue", u.relaunchDue \ {i}), "acked", u.acked \cup {i}))))
     BY SetUW, ProgressW, SettleW DEF UFields, SeqUFields
+  <1>5. \A j : WorldOK(TargetRelaunched(w, j, previous, outcome))
+    BY TargetRelaunchedW
   <1> HIDE DEF w1, nodes
   <1> QED
-    BY <1>3, <1>4 DEF Relaunched, w1, nodes
+    BY <1>3, <1>4, <1>5 DEF Relaunched, w1, nodes
 
 LEMMA RoomMadeW ==
   ASSUME NEW w, WorldOK(w), NEW e, NEW outcome
@@ -1571,12 +1655,27 @@ LEMMA HandleDoneW ==
 LEMMA CommitUpdateW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(CommitUpdate(w))
-  BY SetUW, CommittedW, SettleW DEF CommitUpdate, UFields, SeqUFields
+  BY SetUW, CommitTrialW, SettleW DEF CommitUpdate, UFields, SeqUFields
 
 LEMMA RollbackUpdateW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(RollbackUpdate(w))
   BY SetUW, AbandonW, RollBackW, SettleW DEF RollbackUpdate, UFields, SeqUFields
+
+LEMMA SteerUpdateW ==
+  ASSUME NEW w, WorldOK(w), NEW input
+  PROVE  WorldOK(SteerUpdate(w, input))
+  <1> DEFINE u == U(w)
+             share == IF u.draining THEN u.share ELSE input.share
+             w1 == SetU(SetU(SetU(w, "keeps", input.keeps), "recompute", input.recompute), "share", share)
+             w2 == IF share # u.share /\ u.tserving # {} THEN Route(w1, u.te, share) ELSE w1
+  <1>1. WorldOK(w1)
+    BY SetUW DEF UFields, SeqUFields
+  <1>2. WorldOK(w2)
+    BY <1>1, RouteW
+  <1> HIDE DEF w1, w2, share
+  <1> QED
+    BY <1>2, ProgressW, SettleW DEF SteerUpdate, w1, w2, share
 
 LEMMA RevisionStepOK ==
   ASSUME NEW x, DaemonOK(x), NEW input, input.k \in RevisionInputs
@@ -1624,6 +1723,8 @@ THEOREM ActOK ==
     BY <1>1, <1>5, AdvanceUpdaterW DEF Act, RevisionInputs, InputOK
   <1>6. CASE input.k = "commit"
     BY <1>1, <1>6, CommitUpdateW DEF Act, RevisionInputs
+  <1>6a. CASE input.k = "steer"
+    BY <1>1, <1>6a, SteerUpdateW DEF Act, RevisionInputs
   <1>7. CASE input.k = "rollback"
     BY <1>1, <1>7, RollbackUpdateW DEF Act, RevisionInputs
   <1>8. CASE input.k = "threshold"
@@ -1649,7 +1750,7 @@ THEOREM ActOK ==
       BY <1>14, RevisionStepOK
     <2>2. WorldOK([w EXCEPT !.d = RevisionStep(x, input)])
       BY <2>1, IsSeqEmpty DEF WorldOK
-    <2>3. input.k \notin {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial",
+    <2>3. input.k \notin {"adopt", "apply", "advance", "commit", "steer", "rollback", "threshold", "begin_trial",
                           "done", "promote", "stop_engine", "retain"}
       BY <1>14 DEF RevisionInputs
     <2>4. Act(x, input) = [[d |-> x, out |-> << >>] EXCEPT !.d = RevisionStep(x, input)]
@@ -1657,7 +1758,7 @@ THEOREM ActOK ==
     <2> QED
       BY <2>2, <2>4
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14 DEF InputKinds
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>6a, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14 DEF InputKinds
 
 THEOREM StepOK ==
   ASSUME NEW x, DaemonOK(x), NEW input, InputOK(input)
