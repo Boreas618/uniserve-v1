@@ -8720,19 +8720,57 @@ impl Executor {
     }
 }
 
+/// The scheduler's state as `Scheduler.tla` names it, and the reports a recorded trace states, for
+/// replaying traces and checking them against the model. Verification builds only: a serving
+/// backend reports the end of a batch only by consuming the [`Launch`] it answers, and reads the
+/// scheduler only through its public queries.
+#[cfg(any(test, feature = "verification"))]
+pub mod recorded {
+    use super::*;
+
+    /// A report of the end of the batch step `step` launched on `group`, whether or not that
+    /// batch launched or is the group's oldest in flight (`Finish`, `FinishStale`).
+    pub fn finished(step: u64, group: GroupId) -> Input {
+        Input::Finished(Finished { step, group })
+    }
+
+    /// Every request the scheduler holds, ascending by id: the positions stated for its next step
+    /// (`pending`), the group its steps in flight run on (`group`), their number (`inflight`),
+    /// and the steps in a row it was ready and passed over (`idle`, not capped).
+    pub fn requests(scheduler: &Scheduler) -> Vec<(RequestId, u32, Option<GroupId>, u32, u32)> {
+        scheduler
+            .requests
+            .iter()
+            .map(|(id, r)| (*id, r.pending, r.group, r.in_flight, r.idle))
+            .collect()
+    }
+
+    /// Each group's batches in flight, oldest first: the step that launched each and the
+    /// requests it names that the scheduler has not dropped (`queue`).
+    pub fn queues(scheduler: &Scheduler) -> Vec<Vec<(u64, Vec<RequestId>)>> {
+        scheduler
+            .group_steps
+            .iter()
+            .zip(&scheduler.group_batches)
+            .map(|(steps, batches)| steps.iter().copied().zip(batches.iter().cloned()).collect())
+            .collect()
+    }
+
+    /// The step the next decision launches under (`step`).
+    pub fn step(scheduler: &Scheduler) -> u64 {
+        scheduler.step
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use super::recorded::finished;
     use super::*;
     use crate::harness;
     use crate::machine::{drain, replay};
     use crate::registry::Registry;
-
-    /// The end of a batch of step `step` on `group`, whether or not it launched.
-    fn finished(step: u64, group: GroupId) -> Input {
-        Input::Finished(Finished { step, group })
-    }
 
     /// The answer that computes, on each group `plan` names, the requests it lists with their
     /// tokens. Every group and request it names is one the decision lends.
