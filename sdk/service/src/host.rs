@@ -399,27 +399,30 @@ mod tests {
     fn a_stopping_owner_serves_no_one_and_a_starter_takes_its_socket_once_released() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("service.sock");
-        let Bound::Owner { listener, starting } = bind::<u32>(&socket).unwrap() else {
-            panic!("the first server does not own the socket");
-        };
-        let lock = starting.finish(&record(&socket)).unwrap();
 
-        // A second open file of the lock, holding it as a forked child's copy does.
+        // The files a stopping owner leaves: the start lock's file, released, and the ownership
+        // lock held by an open file of this test's alone; no record and no socket. The state is
+        // built from these files rather than from a server's stop, so no other holder (a child
+        // another test forks, which shares an owner's open files until it executes) decides
+        // when it ends.
+        drop(open_lock(&beside(&socket, "start")).unwrap());
         let held = open_lock(&beside(&socket, "lock")).unwrap();
-        drop(listener);
-        drop(lock);
-        assert!(flock(&held, libc::LOCK_EX | libc::LOCK_NB).unwrap());
+        assert!(flock(&held, libc::LOCK_EX).unwrap());
+
         assert!(running::<u32>(&socket).unwrap().is_none());
 
         let starter = {
             let socket = socket.clone();
             std::thread::spawn(move || matches!(bind::<u32>(&socket), Ok(Bound::Owner { .. })))
         };
+        // A starter cannot pass a held ownership lock: it is still waiting after any delay.
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
             !starter.is_finished(),
             "the starter took a socket whose lock is held"
         );
+        // Once released (by every holder of the open file, which a forked child may share for
+        // a while), the starter owns the socket.
         drop(held);
         assert!(
             starter.join().unwrap(),
