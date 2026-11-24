@@ -1063,11 +1063,16 @@ def _rollback_reads_back_evicted_blocks(server: Server, prompt: str) -> None:
     and responds as before.
     """  # noqa: D205
     original = _chat(server, prompt)
+    # The target serves with its own weights. The two checkpoints, each served
+    # alone, answer LONG_CACHED_PROMPT alike, so the response that tells them
+    # apart is CACHED_PROMPT's, a prefix of either prompt whose blocks the
+    # serving epoch has already stored.
+    told = _chat(server, CACHED_PROMPT)
     previous = _executing(server)
 
     with _on_trial(server, _model_change()) as trial:
         assert trial.update["shrink"] is False, trial.update
-        assert _chat(server, prompt) != original
+        assert _chat(server, CACHED_PROMPT) != told
         _fill(server, 0)
         _fault(server, trial)
 
