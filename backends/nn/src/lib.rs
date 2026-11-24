@@ -24,10 +24,10 @@
 //!
 //! | Module | Holds |
 //! | --- | --- |
-//! | [`var_builder`], [`weights`], [`checkpoint`], [`quantization`], [`adapter`] | [`VarBuilder`], [`WeightLoader`] and retained storage, safetensors shards, the quantization a checkpoint declares and its packed representations, adapter fusion |
+//! | [`weights`], [`checkpoint`], [`adapter`] | [`VarBuilder`], [`WeightLoader`] and retained storage; safetensors shards and the quantization a checkpoint declares; adapter fusion |
 //! | [`functional`] | The fused operators and stateless functions |
 //! | [`capability`] | The traits execution calls and the input values of their methods |
-//! | [`family`] | Model family metadata and parallel partition shapes |
+//! | [`family`] | How a deployment splits a model across ranks and places its routed experts |
 //! | [`collective`] | The model-facing forms of the device side's collectives |
 
 pub mod capability;
@@ -37,7 +37,7 @@ pub mod family;
 pub mod functional;
 mod load;
 
-pub use load::{adapter, checkpoint, var_builder, weights};
+pub use load::{adapter, checkpoint, weights};
 
 pub use adapter::{Adapter, Fusion};
 pub use capability::{ContentBatch, ExpertExchange, NO_SLOT, TokenBatch, spans};
@@ -48,8 +48,7 @@ pub use checkpoint::{
 pub use collective::Split;
 pub use error::{Error, ModelId, Refusal, Result};
 pub use tensor::{D, DType, Device, IndexOp, Module, Shape, Tensor};
-pub use var_builder::VarBuilder;
 pub use weights::{
-    Layout, MetaWeights, PartBlock, Provenance, RetainedWeights, Rows, Tiles, WeightKey,
-    WeightLoader, WeightSource, arrange, check_arrange,
+    Layout, MetaWeights, PartBlock, Provenance, RetainedWeights, Rows, Tiles, VarBuilder,
+    WeightKey, WeightLoader, WeightSource, arrange, check_arrange,
 };

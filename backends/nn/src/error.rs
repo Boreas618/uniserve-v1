@@ -165,8 +165,8 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// A model family as its own refusals name it: the identifier the family registers
-/// ([`crate::family::Family::id`]).
+/// A model family as its own refusals name it: the identifier its model package registers the
+/// family under.
 ///
 /// A family's code raises a refusal through its id, so every family shares one error type and
 /// a family that composes another's modules propagates that family's refusals unchanged.

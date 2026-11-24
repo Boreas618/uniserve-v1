@@ -3,5 +3,4 @@
 pub mod adapter;
 pub mod checkpoint;
 mod shards;
-pub mod var_builder;
 pub mod weights;
