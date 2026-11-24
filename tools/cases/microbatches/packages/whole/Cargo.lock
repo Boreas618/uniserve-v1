@@ -855,7 +855,6 @@ dependencies = [
 name = "qwen36"
 version = "2.0.0"
 dependencies = [
- "chat",
  "layers",
  "qwen3-vl",
  "serde",

@@ -4014,7 +4014,6 @@ dependencies = [
 name = "qwen36"
 version = "2.0.0"
 dependencies = [
- "chat",
  "evoserve",
  "layers",
  "qwen3-vl",
@@ -4025,7 +4024,6 @@ dependencies = [
 name = "qwen4-exp"
 version = "2.0.0"
 dependencies = [
- "chat",
  "evoserve",
  "layers",
  "qwen3-vl",

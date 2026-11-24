@@ -147,6 +147,16 @@ pub mod test_objects {
         }
     }
 
+    /// Runs `body` with the checkpoint lent as `handle`, as the base lends one to a package's
+    /// `Model::open` or `Processor::open` for the call: its calls reach the dispatcher in scope
+    /// ([`scope`]) as interface `Checkpoint` on `handle`.
+    pub fn lend_checkpoint<R>(
+        handle: u32,
+        body: impl FnOnce(&crate::checkpoint::Checkpoint) -> R,
+    ) -> R {
+        body(&crate::checkpoint::Checkpoint::from_handle(handle))
+    }
+
     pub(super) fn call(handle: u32, interface: &str, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         DISPATCHER.with(|cell| {
             let mut slot = cell.borrow_mut();
