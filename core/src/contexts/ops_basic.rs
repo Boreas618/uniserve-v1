@@ -562,6 +562,9 @@ proof fn lemma_replace_preserves(pre: Contexts, post: Contexts, decls: Option<Se
     assert(post.step_inv());
     assert(post.content_inv());
     assert(post.retained_inv());
+    assert(post.snap_inv()) by {
+        reveal(Contexts::snap_inv);
+    };
     assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
         && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
         && post.reqs@[rr].state != RequestState::Free implies {
@@ -674,6 +677,7 @@ impl Contexts {
             reveal(Contexts::step_inv);
             reveal(Contexts::content_inv);
             reveal(Contexts::retained_inv);
+            reveal(Contexts::snap_inv);
             assert forall|c: int| 0 <= c < res.decls@.len() implies res.decl_ok(#[trigger] res.decls@[c]) by {
                 assert(res.decls@[c] == decls@[c]);
             };

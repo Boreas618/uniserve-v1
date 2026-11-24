@@ -33,6 +33,9 @@
 //!   tokens.
 //! - C12 (`released`): a request holds private positions only through its reservation, and none
 //!   once it is not running.
+//! - C15 (`salt_isolated`): every shared block a running request holds, an appended block or a
+//!   snapshot of an overwritten context, is named by the digest of the request's own key for it,
+//!   chained from its isolation key: requests of different salts share no block.
 
 #![allow(
     clippy::implicit_saturating_sub,

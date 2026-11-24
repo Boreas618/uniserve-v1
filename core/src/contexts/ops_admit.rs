@@ -409,6 +409,72 @@ proof fn lemma_shared_exists(cell: Cell, bytes: Seq<u8>)
     }
 }
 
+/// `Admit` keeps `snap_inv`: the snapshot each overwritten context is copied from is the one at
+/// the start, under the request's own snapshot key there.
+#[verifier::spinoff_prover]
+proof fn lemma_admit_snap_inv(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_admit(pre, post, r),
+    ensures
+        post.snap_inv(),
+{
+    reveal(spec_admit);
+    let ri = r as int;
+    let q = post.reqs@[ri];
+    let b = pre.block_size as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    let d = q.n as int;
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != ri implies
+        #[trigger] post.reqs@[rr] == pre.reqs@[rr]
+    by {};
+    assert(post.snap_inv()) by {
+        reveal(Contexts::snap_inv);
+        assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies {
+            let req = post.reqs@[rr];
+            forall|c: int, k: int|
+                0 <= c < post.decls@.len()
+                && post.decls@[c].kind == Kind::Overwrite
+                && 0 <= k < post.num_indices as int ==>
+                match #[trigger] req.tab@[c]@[k] {
+                    Cell::Shared(x) => {
+                        &&& (k + 1) * (post.block_size as int) <= req.n as int
+                        &&& x.0@ == spec_snap_digest(
+                            post.ver as nat,
+                            c as nat,
+                            req.salt@,
+                            req.rec@,
+                            req.inputs@,
+                            (k + 1) * (post.block_size as int),
+                            post.block_size as nat,
+                        )
+                    },
+                    _ => true,
+                }
+        } by {
+            if rr != ri {
+                assert(post.reqs@[rr] == pre.reqs@[rr]);
+                assert(pre.reqs@[rr].state == RequestState::Running);
+            } else {
+                assert forall|c: int, k: int|
+                    0 <= c < nc && pre.decls@[c].kind == Kind::Overwrite && 0 <= k < ni implies
+                    match #[trigger] q.tab@[c]@[k] {
+                        Cell::Shared(x) => {
+                            &&& (k + 1) * b <= d
+                            &&& x.0@ == spec_snap_digest(pre.ver as nat, c as nat, q.salt@, q.rec@, q.inputs@, (k + 1) * b, b as nat)
+                        },
+                        _ => true,
+                    }
+                by {
+                    assert(pre.decls@[c].kind != Kind::Append);
+                };
+            }
+        };
+    };
+
+}
+
 /// `Admit` preserves the invariant, and with it C7 (`HandoffKeeps`), C8 (`FaultKeeps`) and
 /// C11 (`Recorded`): it changes no group, no record and no running request.
 pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usize)
@@ -494,6 +560,8 @@ pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usiz
             lemma_scale(i / b + 1, ni, b);
         };
     };
+
+    lemma_admit_snap_inv(pre, post, r);
 
     assert(post.retained_inv()) by {
         reveal(Contexts::retained_inv);
@@ -1086,6 +1154,11 @@ impl Contexts {
             } else {
                 // The overwritten value is copied from the snapshot at the start (or initial).
                 if d > 0 {
+                    proof {
+                        // A start past position 0 is at least one block deep.
+                        assert(top >= 1) by (nonlinear_arith)
+                            requires (top as int) * (b as int) == d as int, d > 0;
+                    }
                     let x = snap_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, d, b);
                     row.set(top - 1, Cell::Shared(x));
                     mapped.push((c, top - 1, x));

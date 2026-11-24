@@ -13,6 +13,8 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use super::keys::spec_block_digest;
 #[cfg(verus_keep_ghost)]
+use super::safety::{lemma_snap_frame, spec_snaps_kept};
+#[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;
 
@@ -777,6 +779,20 @@ proof fn lemma_fault_preserves(pre: Contexts, post: Contexts, group: usize)
         spec_recorded(pre, post),
 {
     lemma_fault_spec(pre, post, group);
+    // A request the fault keeps running keeps its snapshots: it drops appended cells alone.
+    assert forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).state == RequestState::Running implies {
+        &&& r < pre.reqs@.len()
+        &&& spec_snaps_kept(pre.decls@, pre.num_indices as int, pre.reqs@[r], post.reqs@[r])
+    } by {
+        let p = pre.reqs@[r];
+        let q = post.reqs@[r];
+        assert(fault_req(pre, p, q, group));
+        assert(q.rec@.subrange(0, p.rec@.len() as int) =~= p.rec@);
+        if fault_hit(p, group) && !fault_invalid(pre, p) {
+            assert(fault_kept_req(pre, p, q));
+        }
+    };
+    lemma_snap_frame(pre, post);
     lemma_has_same(pre, post);
     lemma_shared_same_inv(pre, post);
     lemma_req_inv(pre);
@@ -1036,6 +1052,18 @@ proof fn lemma_move_preserves(pre: Contexts, post: Contexts, r: usize, group: us
     let q = post.reqs@[ri];
     let g1 = p.group as int;
     let g2 = group as int;
+
+    // The request keeps every cell, its committed positions and its record.
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies {
+        &&& rr < pre.reqs@.len()
+        &&& spec_snaps_kept(pre.decls@, pre.num_indices as int, pre.reqs@[rr], post.reqs@[rr])
+    } by {
+        if rr != ri {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        }
+        assert(post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@);
+    };
+    lemma_snap_frame(pre, post);
 
     lemma_req_inv(pre);
     lemma_req_inv(post);

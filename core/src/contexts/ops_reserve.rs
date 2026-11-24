@@ -212,12 +212,28 @@ proof fn lemma_reserve_frame(pre: Contexts, post: Contexts, r: int)
         step_body(post, post.reqs@[r]),
         content_body(post, post.reqs@[r]),
         retained_body(post, post.reqs@[r]),
+        forall|c: int, k: int|
+            0 <= c < pre.decls@.len() && pre.decls@[c].kind == Kind::Overwrite && 0 <= k < pre.num_indices as int
+            ==> #[trigger] post.reqs@[r].tab@[c]@[k] == pre.reqs@[r].tab@[c]@[k],
     ensures
         post.state_wf(),
         spec_handoff_keeps(pre, post),
         spec_fault_keeps(pre, post),
         spec_recorded(pre, post),
 {
+    // The request keeps its snapshots, its committed positions and its record.
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running implies {
+        &&& rr < pre.reqs@.len()
+        &&& spec_snaps_kept(pre.decls@, pre.num_indices as int, pre.reqs@[rr], post.reqs@[rr])
+    } by {
+        if rr != r {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+            assert(pre.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@);
+        } else {
+            assert(post.reqs@[r].rec@.subrange(0, pre.reqs@[r].rec@.len() as int) =~= pre.reqs@[r].rec@);
+        }
+    };
+    lemma_snap_frame(pre, post);
     lemma_shared_same_views(pre, post);
     lemma_req_inv(pre);
     lemma_step_inv(pre);
