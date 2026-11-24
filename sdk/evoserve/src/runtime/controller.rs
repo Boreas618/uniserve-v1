@@ -32,6 +32,34 @@ pub struct Trial {
     pub phase: TrialPhase,
 }
 
+/// The requests that ended while an update stood on trial: a counter the base adds to as they
+/// end, from the trial's beginning on. Read over the time since [`Trial::since`], it counts the
+/// trial's requests.
+pub const TRIAL_REQUESTS_ENDED: &str = "evoserve_trial_requests_ended_total";
+
+/// The requests of [`TRIAL_REQUESTS_ENDED`] that failed: a counter.
+pub const TRIAL_REQUESTS_FAILED: &str = "evoserve_trial_requests_failed_total";
+
+/// The average step of the update's target on trial, in seconds: one observation per statistics
+/// report of each of its schedulers, the report's host-observed batch time over its batches.
+pub const TRIAL_STEP_SECONDS: &str = "evoserve_trial_step_seconds";
+
+/// The kept side's average step before the switch, in seconds, over the span the deployment's
+/// `update_config.baseline` states, of the replica a [`TRIAL_STEP_SECONDS`] observation's report
+/// served: observed beside each one, so that every window of the two series holds the steps and
+/// the baselines of the same replicas.
+pub const TRIAL_KEPT_STEP_SECONDS: &str = "evoserve_trial_kept_step_seconds";
+
+/// The token throughput of the update's target on trial, in tokens per second: one observation
+/// per statistics report of each of its schedulers whose interval is known (every report but a
+/// scheduler's first), the tokens its forwards computed over that interval.
+pub const TRIAL_TOKENS_PER_SECOND: &str = "evoserve_trial_tokens_per_second";
+
+/// The kept side's token throughput before the switch, in tokens per second, over the span of
+/// [`TRIAL_KEPT_STEP_SECONDS`], of the replica a [`TRIAL_TOKENS_PER_SECOND`] observation's report
+/// served: observed beside each one.
+pub const TRIAL_KEPT_TOKENS_PER_SECOND: &str = "evoserve_trial_kept_tokens_per_second";
+
 /// Returns the active update being prepared or judged on trial, if any.
 pub fn trial() -> Option<Trial> {
     base::controller_trial()

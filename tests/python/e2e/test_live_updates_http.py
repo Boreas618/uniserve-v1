@@ -182,10 +182,12 @@ def _serve(
     runtime: Path | None = None,
     host_gib: int | None = HOST_CACHE_GIB,
     calibration: Path | None = None,
+    **package: Any,
 ) -> AbstractContextManager[Server]:
     """The deployment `name` of Qwen3 serving `name` with `options`, its
     Storage Server copying by the transfer calibration `calibration` when
-    one is given.
+    one is given, and its package's ``dependencies`` and ``main`` as
+    `package` states them (:func:`_trial_controller`).
     """  # noqa: D205
     return deployments.serve(
         merged(
@@ -199,7 +201,23 @@ def _serve(
         runtime=runtime,
         host_gib=host_gib,
         calibration=calibration,
+        **package,
     )
+
+
+def _trial_controller(repository: Path, deployment: str) -> dict[str, Any]:
+    """The ``dependencies`` and ``main`` of a deployment whose root package
+    registers the trial controller with its own thresholds, as the test
+    deployment ``tests/deployments/<deployment>`` does.
+    """  # noqa: D205
+    main = repository / "tests" / "deployments" / deployment / "src"
+    return {
+        "dependencies": {
+            name: {"path": str(packages.package_dir(repository, name))}
+            for name in ("evoserve", "trial")
+        },
+        "main": (main / "main.rs").read_text(),
+    }
 
 
 def _request(name: str, prompt: str, tokens: int) -> dict[str, Any]:
@@ -1403,14 +1421,15 @@ def _replica_engine(server: Server, ordinal: int) -> dict[str, Any] | None:
 
 
 def test_a_part_share_splits_new_requests_and_its_lost_target_serves_again(
-    deployments: Deployments,
+    deployments: Deployments, repository: Path
 ):
     """An epoch update whose target takes half of the new requests at first.
 
     The target serves as a replica of its own beside the replica it
     replaces, and the new requests alternate between the two. The trial
-    controller reads the loss of the target's main process: with
-    ``rollback.target_lost = "relaunch"`` it lets the trial go on with the
+    controller reads the loss of the target's main process: registered by
+    the deployment's root package with ``target_lost: Relaunch``
+    (``tests/deployments/trial-relaunch``), it lets the trial go on with the
     target started again in its place, which serves its share again. A
     command that changes the share alone steers the update in flight rather
     than starting another: every new request then goes to the target, the
@@ -1425,11 +1444,11 @@ def test_a_part_share_splits_new_requests_and_its_lost_target_serves_again(
                 "previous_epoch": "parked",
                 "trial": SHARE_TRIAL,
                 "share": 0.5,
-                "rollback": {"target_lost": "relaunch"},
             }
         },
     )
-    with _serve(deployments, name, options=options) as server:
+    relaunching = _trial_controller(repository, "trial-relaunch")
+    with _serve(deployments, name, options=options, **relaunching) as server:
         revision = updates.epoch_change(1)
         response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
 
@@ -1929,9 +1948,9 @@ def test_step_options_change_with_no_new_process(deployments: Deployments):
 SPECULATED_DRAFTS = 3
 
 #: The largest relative difference a compared call may show: the documented
-#: default of ``worker_config.compare_tolerance``, which a kernel generation
-#: case's deployment states so that the case holds each pair to what it
-#: serves by.
+#: default of the built-in trial controller's ``compare_tolerance``, which a
+#: kernel generation case's deployment serves by, so that the case holds each
+#: pair to it.
 COMPARE_TOLERANCE = 1.6e-2
 
 #: The prompts of a kernel generation case's closed loop, one request in
@@ -2170,7 +2189,6 @@ def test_a_speculating_deployments_kernel_generation_pairs_its_verifications(
             "model": CHECKPOINTS["qwen3.6"].model,
             "served_model_name": name,
             "speculative_config": {"num_draft_tokens": SPECULATED_DRAFTS},
-            "worker_config": {"compare_tolerance": COMPARE_TOLERANCE},
         },
     )
     _, paired = _kernel_generation(deployments, repository, name, options)
@@ -2213,7 +2231,6 @@ def test_a_recurrent_deployments_kernel_generation_pairs_its_steps(
         {
             "model": CHECKPOINTS["qwen3.6"].model,
             "served_model_name": name,
-            "worker_config": {"compare_tolerance": COMPARE_TOLERANCE},
         },
     )
     _, paired = _kernel_generation(deployments, repository, name, options)

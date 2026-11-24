@@ -1,0 +1,14 @@
+[package]
+name = "deployment-trial-relaunch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A deployment whose trial controller lets a trial go on when a target engine is lost on it, which the end-to-end cases serve."
+
+[dependencies]
+evoserve.workspace = true
+trial = { path = "../../../packages/controllers/trial" }
+
+[lints]
+workspace = true

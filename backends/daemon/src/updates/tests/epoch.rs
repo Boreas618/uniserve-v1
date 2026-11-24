@@ -835,21 +835,16 @@ fn steps(step_us: u64, batches: u64) -> SchedulerStats {
     }
 }
 
-/// A trial begins only once the switch ended, and a threshold decides only
-/// an update on trial. Over the steps of an exploratory run, a serving epoch
-/// at 10666 us whose target averaged 29744 us over its warm-up while both
-/// epochs stepped: the switch's steps are not the trial's, and the target,
-/// at 9829 us on trial, stands. Once its average passes the regression it
-/// rolls back with the threshold as its failure, and the status keeps the
-/// rates that decided it, whatever the target computes after the decision.
+/// A trial begins only once the switch ended, and the trial's readings are published only for
+/// an update on trial. Over the steps of an exploratory run, a serving epoch at 10666 us whose
+/// target averaged 29744 us over its warm-up while both epochs stepped: the switch's steps are
+/// not the trial's, and the trial publishes the target's 9829 us beside the kept side's
+/// baseline. Once the trial controller rolls the update back, the status keeps the rates that
+/// decided it, whatever the target computes after the decision.
 #[test]
-fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inputs() {
-    let window = Duration::from_millis(40);
-    let thresholds = RollbackConfig {
-        step_time_regression: Some(0.05),
-        window: Some(window),
-        ..Default::default()
-    };
+fn a_trial_publishes_its_readings_from_the_switchs_end_and_the_status_keeps_them() {
+    use evoserve::controller::{TRIAL_KEPT_STEP_SECONDS, TRIAL_STEP_SECONDS};
+
     let test_opts = |side: Option<&str>| {
         let mut extra = std::collections::BTreeMap::new();
         if let Some(s) = side {
@@ -867,21 +862,29 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
         }
     };
     let observer = Arc::new(Observer::new(Duration::from_secs(60)));
+    let recorder = crate::test_support::recorder();
     let trial = |observer: &Arc<Observer>, switch: Instant| {
         let replica = Baseline::new(
             Arc::clone(observer),
             TARGET,
             Some(SERVING),
-            thresholds.window,
+            Duration::from_secs(60),
             switch,
         );
         Trial::begin(
-            thresholds.clone(),
             vec![replica],
             (0, 0),
             test_opts(None),
             test_opts(Some("kept")),
         )
+        .over(recorder.clone())
+    };
+    let read = |name: &str| {
+        recorder
+            .store()
+            .stats()
+            .series(name)
+            .window(Duration::from_secs(60))
     };
     let mut deployment = Deployment::new(Refusals::default());
     assert!(deployment.updater.sample_trial(1, (0, 0)).is_none(), "no update");
@@ -916,18 +919,21 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
             .updater
             .begin_trial(|switch| trial(&observer, switch))
     );
-    std::thread::sleep(window);
     observer.record(TARGET, 0, &steps(9_829, 400));
-    let sample = deployment
+    deployment
         .updater
         .sample_trial(1, (0, 0))
         .expect("trial sample available");
-    assert!(sample.series.iter().any(|s| s.name == "trial.step_us" && (s.quantile_p50 - 9_829.0).abs() < 1.0));
+    assert_eq!(read(TRIAL_STEP_SECONDS).count(), Some(1.0));
+    let step = read(TRIAL_STEP_SECONDS).sum().expect("a step");
+    assert!((step - 0.009_829).abs() < 1e-9, "{step}");
+    let kept = read(TRIAL_KEPT_STEP_SECONDS).sum().expect("a baseline");
+    assert!((kept - 0.010_666).abs() < 1e-9, "{kept}");
     let replica = &deployment.status()["trial"]["replicas"][0];
     assert_eq!(replica["rates"]["step_us"], 9_829.0);
     assert_eq!(replica["baseline"]["step_us"], 10_666.0);
 
-    // Steps of 15,000 us bring the window's average past 5% over the baseline; when the trial
+    // Steps of 15,000 us bring the trial's average past 5% over the baseline; when the trial
     // controller selects the kept options, the daemon rolls back and preserves the reading.
     observer.record(TARGET, 0, &steps(15_000, 400));
     let _ = deployment.updater.sample_trial(1, (0, 0));
@@ -942,10 +948,12 @@ fn a_threshold_reads_the_trial_from_the_switchs_end_and_the_status_keeps_its_inp
     assert_eq!(failure.kind, FailureKind::Decision);
     assert!(failure.reason.contains("trial"), "{failure:?}");
 
-    // The target drains beside the previous epoch, faster: what decided stays what the status states.
+    // The target drains beside the previous epoch, faster: what decided stays what the status
+    // states, and the trial publishes nothing more.
     deployment.run();
     observer.record(TARGET, 0, &steps(5_000, 4_000));
     assert!(deployment.updater.sample_trial(1, (0, 0)).is_none());
+    assert_eq!(read(TRIAL_STEP_SECONDS).count(), Some(2.0));
     let status = deployment.status();
     assert_eq!(status["phase"], "rolled_back");
     assert_eq!(status["failure"]["kind"], "decision");

@@ -9,8 +9,8 @@
 //! steps before the change:
 //!
 //! - **Step time** of one report is its host-observed batch time over its
-//!   batches (`batch_roundtrip_us / batch_count`), the step time the trial's
-//!   regression thresholds read.
+//!   batches (`batch_roundtrip_us / batch_count`), the step time a trial
+//!   publishes for its controllers (`evoserve::controller::TRIAL_STEP_SECONDS`).
 //! - **Baseline.** A step's length grows with the tokens it computes, and a
 //!   change of the load moves a scheduler between batch sizes, so a step is
 //!   compared only with steps of its own size: each report falls in the

@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::admin::{EpochState, Failure, FailureKind, PreviousEpoch, RollbackConfig};
+use proto::admin::{EpochState, Failure, FailureKind, PreviousEpoch};
 use proto::process::{self, report};
 use serde_json::Value;
 use testkit::process::Refusals;
@@ -482,10 +482,6 @@ impl Deployment {
                 ));
             }
             Input::BeginTrial => {
-                let thresholds = RollbackConfig {
-                    failure_rate: Some(0.25),
-                    ..Default::default()
-                };
                 let opts = evoserve::options::Options {
                     model: "model".to_owned(),
                     max_model_len: 1024,
@@ -496,9 +492,8 @@ impl Deployment {
                     data_parallel_size: 1,
                     extra: Default::default(),
                 };
-                self.updater.begin_trial(|_| {
-                    Trial::begin(thresholds, Vec::new(), (0, 0), opts.clone(), opts)
-                });
+                self.updater
+                    .begin_trial(|_| Trial::begin(Vec::new(), (0, 0), opts.clone(), opts));
             }
             Input::Threshold => {
                 let _ = self.updater.sample_trial(1, (10, 10));

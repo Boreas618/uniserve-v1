@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::device::{
-    CompileConfig, CudaGraphConfig, DEFAULT_COMPARE_TOLERANCE, DEFAULT_REPORT_PERIOD, DeviceConfig,
-    DeviceKind, GraphOptions, MoeConfig, Package, WorkerConfig, positive,
+    CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
+    MoeConfig, Package, WorkerConfig, positive,
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
@@ -569,7 +569,6 @@ impl EngineConfig {
             watchdog_timeout: _,
             join_timeout: _,
             compare_timeout: _,
-            compare_tolerance: _,
             standby,
             standby_storage,
             report_period: _,
@@ -999,9 +998,6 @@ pub struct Tuning {
     /// How long a generation update's shadow pass and a peer's own preparation are waited for
     /// (`worker_config.compare_timeout`).
     pub compare_timeout: Duration,
-    /// Relative tolerance for comparing candidate kernel outputs against the reference
-    /// (`worker_config.compare_tolerance`).
-    pub compare_tolerance: f32,
     /// Whether the processes emit their NVTX ranges (`profiling_config.nvtx_ranges`).
     pub nvtx_ranges: bool,
     /// Where and how the schedulers publish their KV events (`kv_events_config`).
@@ -1049,7 +1045,6 @@ impl Tuning {
             report_period: config.worker.report_period,
             watchdog_timeout: config.worker.watchdog_timeout,
             compare_timeout: config.worker.compare_timeout,
-            compare_tolerance: config.worker.compare_tolerance,
             nvtx_ranges: config.profiling.nvtx_ranges,
             kv_events: config.kv_events.clone(),
             starvation_timeout: config.scheduler.starvation_timeout,
@@ -1098,7 +1093,6 @@ impl Tuning {
             lease_ms: Some(millis(self.lease)),
             boundary_interval: Some(self.boundary_interval.get()),
             state_interval: Some(self.state_interval.get()),
-            compare_tolerance: Some(self.compare_tolerance),
         }
     }
 
@@ -1136,9 +1130,6 @@ impl Tuning {
             report_period: Duration::from_millis(command.report_period_ms),
             watchdog_timeout: Duration::from_millis(command.watchdog_timeout_ms),
             compare_timeout: Duration::from_millis(command.compare_timeout_ms),
-            compare_tolerance: command
-                .compare_tolerance
-                .unwrap_or(DEFAULT_COMPARE_TOLERANCE),
             nvtx_ranges: command.nvtx_ranges,
             kv_events: KvEventsConfig {
                 endpoint: command.kv_events_endpoint.clone(),
@@ -1254,14 +1245,13 @@ mod tests {
         assert!(!base.requires_epoch(&lower_mem));
         assert!(lower_mem.requires_epoch(&base));
 
-        // Worker group queue depth, compare_tolerance, schedule_fuel, and KV scheduling policies
+        // Worker group queue depth, schedule_fuel, and KV scheduling policies
         // are all Step values and leave BuildPart unchanged.
         let mut deeper = base.clone();
         deeper.parallel.worker_groups[0].queue_depth = 4;
         assert!(!base.requires_epoch(&deeper));
 
         let mut step_policies = base.clone();
-        step_policies.worker.compare_tolerance = 1e-3;
         step_policies.scheduler.schedule_fuel = NonZeroU64::new(50_000_000).unwrap();
         step_policies.scheduler.starvation_timeout = Duration::from_secs(12);
         step_policies.scheduler.prefetch_min_tokens = 512;

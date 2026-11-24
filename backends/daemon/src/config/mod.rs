@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use args::{Stated, parse, parse_table, printed};
-use proto::admin::{InFlight, PreviousEpoch, RollbackConfig};
+use proto::admin::{InFlight, PreviousEpoch};
 pub use proto::config::{
     ChatConfig, ChatTemplateContentFormat, CudaGraphConfig, DeviceConfig, KvCacheConfig,
     LoadConfig, LoggingConfig, MediaConfig, MigrationConfig, MoeConfig, ProfilingConfig,
@@ -498,12 +498,13 @@ pub const JOIN_PORT: u16 = 29700;
 
 /// How the deployment moves to a new configuration in a generation or another epoch
 /// (`update_config`): how long the trial lasts before it commits, what of the previous epoch it
-/// keeps for a rollback, when it rolls back by itself, how the transfers yield to the serving
-/// epoch, how long the switch lets the requests in flight run on, and how they continue.
+/// keeps for a rollback, how the transfers yield to the serving epoch, how long the switch lets
+/// the requests in flight run on, and how they continue. When a trial rolls back by itself is the
+/// deployment's `trial` controller's decision (`packages/controllers/trial`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateConfig {
-    /// How long a trial lasts: an update that no fault and no threshold rolled back by then
+    /// How long a trial lasts: an update that no fault and no controller rolled back by then
     /// commits, and the kept side is released.
     #[serde(with = "values::duration")]
     pub trial: Duration,
@@ -512,21 +513,18 @@ pub struct UpdateConfig {
     pub in_flight: InFlight,
     /// What the previous epoch keeps while the new one is on trial.
     pub previous_epoch: PreviousEpoch,
-    /// When a trial rolls back without the operator: a fatal worker error,
-    /// the engine process's exit, a stalled job and non-finite logits always
-    /// roll back; these thresholds, which have no default, add the rest.
-    pub rollback: RollbackConfig,
     /// How much longer than before the change a serving scheduler's step
     /// may take while the next image prepares, as a fraction (`0.1` for
     /// 10%), past which the leader halves the byte budgets of the links the
     /// change's transfers use, and restores them once the steps are back
     /// within it. Steps are compared within their batch-size range. Like the
-    /// rollback thresholds it has no default: it is measured on the target
+    /// trial controller's thresholds it has no default: it is measured on the target
     /// hardware and workload (`docs/configuration.md`); unset, the transfers
     /// take their links' whole budgets.
     pub transfer_slowdown: Option<f64>,
     /// The span of serving steps before a preparation that each scheduler's
-    /// baseline step times are read from (`transfer_slowdown`).
+    /// baseline step times are read from (`transfer_slowdown`), and before a
+    /// switch that a trial's baseline of the kept side is read from.
     #[serde(with = "values::duration")]
     pub baseline: Duration,
     /// The fewest batches of one batch-size range that make a scheduler's
@@ -552,7 +550,7 @@ pub struct UpdateConfig {
 }
 
 /// The default `update_config.trial`: half a minute of serving on the new, within which a fault
-/// or a threshold the operator set rolls it back.
+/// or a threshold of the deployment's trial controller rolls it back.
 pub const TRIAL: Duration = Duration::from_secs(30);
 
 /// The default `update_config.drain_s`: the seconds a switch lets the
@@ -573,7 +571,6 @@ impl Default for UpdateConfig {
             trial: TRIAL,
             in_flight: InFlight::Keep,
             previous_epoch: PreviousEpoch::Parked,
-            rollback: RollbackConfig::default(),
             transfer_slowdown: None,
             baseline: BASELINE,
             baseline_batches: BASELINE_BATCHES,
@@ -792,36 +789,6 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
         (0.0..=1.0).contains(&share),
         "invalid `update_config.share`: {share} must be in [0, 1]"
     );
-    let rollback = &config.update_config.rollback;
-    if let Some(rate) = rollback.failure_rate {
-        anyhow::ensure!(
-            rate.is_finite() && rate > 0.0 && rate <= 1.0,
-            "invalid `update_config.rollback.failure_rate`: {rate} must be in (0, 1]"
-        );
-    }
-    for (name, ratio) in [
-        ("step_time_regression", rollback.step_time_regression),
-        ("throughput_regression", rollback.throughput_regression),
-    ] {
-        if let Some(ratio) = ratio {
-            anyhow::ensure!(
-                ratio.is_finite() && ratio > 0.0,
-                "invalid `update_config.rollback.{name}`: {ratio} must be positive"
-            );
-            anyhow::ensure!(
-                rollback.window.is_some_and(|window| !window.is_zero()),
-                "`update_config.rollback.{name}` is measured over \
-                 `update_config.rollback.window`: set it"
-            );
-        }
-    }
-    for (name, bound) in &rollback.metrics {
-        anyhow::ensure!(
-            bound.is_finite() && *bound >= 0.0,
-            "invalid `update_config.rollback.metrics.{name}`: {bound} must be a number, zero \
-             or more"
-        );
-    }
     // The shorthand puts its ranks, in rank order, on the CUDA devices
     // the order names (the engine refuses two ranks of a host on one).
     let devices = &config.device_config.devices;

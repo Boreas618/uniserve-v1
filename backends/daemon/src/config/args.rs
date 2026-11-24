@@ -251,6 +251,23 @@ mod tests {
         }
     }
 
+    /// A trial's thresholds and the comparison tolerance are the `trial` controller's parameters,
+    /// which a deployment states by registering it in its `main`: a package that states them as
+    /// options is refused, naming the option, rather than served without them.
+    #[test]
+    fn trial_thresholds_stated_as_options_are_refused() {
+        for (text, named) in [
+            ("[update_config.rollback]\nfailure_rate = 0.1\n", "rollback"),
+            (
+                "[worker_config]\ncompare_tolerance = 0.01\n",
+                "compare_tolerance",
+            ),
+        ] {
+            let error = parse(&package(text)).unwrap_err();
+            assert!(format!("{error:#}").contains(named), "{text}: {error:#}");
+        }
+    }
+
     /// The stated paths are what the file named, tables and options alike, and nothing it left
     /// at its default.
     #[test]

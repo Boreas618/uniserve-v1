@@ -2664,7 +2664,7 @@ impl MainProcess {
                         .map_err(|error| anyhow::anyhow!("building package for controller: {error}"))?;
                     let mut host = controllers::ControllerHost::open(&built, pkg.as_ref())
                         .map_err(anyhow::Error::msg)?;
-                    let target_opts = controllers::engine_options(&judge_config, None);
+                    let target_opts = controllers::engine_options(&judge_config);
                     let mut kept_opts = target_opts.clone();
                     kept_opts
                         .extra
@@ -2936,7 +2936,7 @@ impl MainProcess {
     }
 
     /// `TuneControllers`: runs registered wasm `Controller` packages against `req.options`,
-    /// optional `req.trial`, and `req.series`, responding with `ControllerDecision`.
+    /// optional `req.trial` and `req.events`, responding with `ControllerDecision`.
     fn tune_controllers(&mut self, front: usize, req: wire::TuneControllers) {
         let id = req.id;
         let agreed = self.agreed;
@@ -2953,20 +2953,6 @@ impl MainProcess {
                     .map(evoserve::abi::decode)
                     .transpose()
                     .map_err(|error| anyhow::anyhow!("decoding controller trial: {error}"))?;
-                let mut series = BTreeMap::new();
-                for entry in req.series {
-                    series.insert(
-                        entry.name,
-                        controllers::SeriesReadings {
-                            p50: entry.quantile_p50,
-                            p99: entry.quantile_p99,
-                            rate: entry.rate,
-                            sum: entry.sum,
-                            max: entry.max,
-                            count: entry.count,
-                        },
-                    );
-                }
                 let events = req
                     .events
                     .into_iter()
@@ -2977,10 +2963,12 @@ impl MainProcess {
                         labels: event.labels.into_iter().collect(),
                     })
                     .collect();
+                // A trial's readings reach the controllers as the deployment's series, which the
+                // leader daemon publishes and hands every engine (`EngineCommand::series`).
                 let ctx = controllers::ControllerContext {
                     trial,
                     now_ns: req.now_ns,
-                    series,
+                    series: BTreeMap::new(),
                     events,
                 };
                 let mut guard = service::lock(&slot);
@@ -3820,7 +3808,6 @@ impl MainProcess {
         config.worker.watchdog_timeout = tuning.watchdog_timeout;
         config.worker.report_period = tuning.report_period;
         config.worker.compare_timeout = tuning.compare_timeout;
-        config.worker.compare_tolerance = tuning.compare_tolerance;
         config.worker.copy_budget = tuning.copy_budget;
         config.profiling.nvtx_ranges = tuning.nvtx_ranges;
         config.kv_events.clone_from(&tuning.kv_events);

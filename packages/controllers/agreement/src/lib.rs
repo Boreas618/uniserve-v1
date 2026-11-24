@@ -10,9 +10,10 @@
 //! side's token is among the other side's five most likely tokens at that position (the rule of
 //! vLLM's `check_logprobs_close`): a kernel that is not batch-invariant may move a token there.
 //!
-//! The deployment states the bound the trial rolls back at as a threshold on these metrics
-//! (`update_config.rollback.metrics`): `departed_tokens_total = 0` rolls back the update at the
-//! first token it departs on beyond a near tie.
+//! The deployment states the bound the trial rolls back at as a threshold on these metrics, the
+//! `trial` controller's `Thresholds::metrics` it registers in its `main`:
+//! `departed_tokens_total = 0` rolls back the update at the first token it departs on beyond a
+//! near tie.
 //!
 //! Register this standalone probe package in a deployment's `main` via [`register`].
 
