@@ -943,7 +943,7 @@ fn an_engine_on_a_device_shut_down_while_asleep_exits_in_order() {
         _ => None,
     });
     // The tensor group's two ranks are threads of the one process, whose communicators' proxies
-    // map NCCL's shared memory while they serve.
+    // map NCCL's shared memory while they serve, linked in `/dev/shm` or already unlinked.
     let shared = nccl_shared_memory(engine.child.id());
     assert!(
         !shared.is_empty(),
@@ -1059,7 +1059,7 @@ fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_dow
         _ => None,
     });
     // The union's two members are threads of the one process, whose exchange communicator's
-    // proxies map NCCL's shared memory while they serve.
+    // proxies map NCCL's shared memory while they serve, linked in `/dev/shm` or already unlinked.
     let shared = nccl_shared_memory(engine.child.id());
     assert!(
         !shared.is_empty(),
@@ -1083,18 +1083,19 @@ fn an_engine_of_a_dedicated_expert_group_releases_its_exchange_when_it_shuts_dow
     );
 }
 
-/// The files of NCCL's host shared memory (`/dev/shm/nccl-*`) that process `pid` maps and that
-/// are still linked: what its communicators' proxies exchange through, which NCCL removes when
-/// it destroys them.
+/// The files of NCCL's host shared memory (`/dev/shm/nccl-*`) that process `pid` maps: what its
+/// communicators' proxies exchange through. NCCL may unlink a segment's file as soon as every
+/// local peer mapped it (NCCL 2.30 does so for ranks that are threads of one process), so a
+/// mapping counts whether its file is still linked or not; the files still linked are released
+/// when NCCL destroys the communicators.
 fn nccl_shared_memory(pid: u32) -> std::collections::BTreeSet<PathBuf> {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
 
-    // A mapping's path is its line's last field; an unlinked file's ends with " (deleted)".
+    // A mapping's path is its line's sixth field; an unlinked file's is followed by "(deleted)".
     maps.lines()
         .filter_map(|line| line.split_whitespace().nth(5))
         .filter(|path| path.starts_with("/dev/shm/nccl-"))
         .map(PathBuf::from)
-        .filter(|path| path.exists())
         .collect()
 }
 
