@@ -653,6 +653,91 @@ fn an_arrival_maps_only_blocks_published_under_its_own_salt() {
     assert_eq!(mapped(&out, 9), Some(4));
 }
 
+/// A change of declaration is refused while a step is on the device. At the step boundary it
+/// preempts every running request; resumed, a request maps nothing published under the old
+/// declaration, computes its whole record again, and its commits follow the new declaration
+/// (its overwritten context is snapshotted at the block boundary).
+#[test]
+fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_before() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
+    let question = out;
+
+    let decls = vec![
+        ContextDecl::new("kv", Kind::Append, 0, false),
+        ContextDecl::new("state", Kind::Overwrite, 0, false),
+    ];
+    s.take(Input::Replace {
+        decls: Some(decls.clone()),
+        snapshots: Some(vec![1]),
+    });
+    assert!(settled(&mut s).is_empty());
+    assert_eq!(s.refused, 1);
+
+    let out = finish(&mut s, launch, &[&[10]]);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Publish(p) if p.blocks().len() == 1)
+    ));
+
+    // At the step boundary: preempted, its cells released, its client told nothing.
+    s.take(Input::Replace {
+        decls: Some(decls),
+        snapshots: Some(vec![1]),
+    });
+    let out = settled(&mut s);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Release(r) if r.request() == 7)
+    ));
+    assert!(told(&out).is_empty());
+    assert_eq!(s.preempted(), vec![7]);
+    let refused = s.refused;
+    let _ = answer_next(&mut s, question, 1);
+    assert_eq!(s.refused, refused + 1, "the old question is answered by nothing");
+
+    // Resumed: the block published under the old declaration is not mapped.
+    s.take(Input::Resume { request: 7 });
+    let out = settled(&mut s);
+    assert!(contains(&out, |o| matches!(
+        o,
+        Output::Map(m) if m.request() == 7 && m.prefix() == 0 && m.blocks().is_empty()
+    )));
+    let view = out.iter().find_map(|o| match o {
+        Output::Next(next) => Some(next.view()),
+        _ => None,
+    });
+    assert_eq!(
+        view,
+        Some(RequestView {
+            prompt: 6,
+            computed: 0,
+            in_flight: 0,
+            generated: 1
+        })
+    );
+    let _ = answer_next(&mut s, out, 6);
+    let out = decide(&mut s, &[(7, 6)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the recomputing step launches");
+    assert_eq!(launch.rows()[0].staged, Some((0, 6)));
+    let _ = answer_next(&mut s, out, 1);
+    let out = finish(&mut s, launch, &[&[11]]);
+    assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
+    assert!(contains(&out, |o| matches!(
+        o,
+        Output::Publish(p) if p.blocks().iter().any(|(context, _, _)| *context == 1)
+    )));
+}
+
 /// A request whose prompt was computed on one group moves to another with no step in flight:
 /// the pool copies what it holds, and its next steps launch on the new group only.
 #[test]

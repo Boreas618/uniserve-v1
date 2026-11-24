@@ -98,14 +98,7 @@ impl Machine for Contexts {
             Input::Learned { group, block, key } =>
                 spec_learned(pre, post, group, block, key.spec_view(), key.spec_digest()),
             Input::Fault => spec_fault(pre, post),
-            Input::Replace { decls } => spec_replace(
-                pre,
-                post,
-                match decls {
-                    Some(ds) => Some(ds@),
-                    None => None,
-                },
-            ),
+            Input::Replace { decls } => spec_replace(pre, post, decls_view(decls)),
             Input::MoveGroup { request, group } => spec_move(pre, post, request, group),
             Input::Forget { request } => spec_forget(pre, post, request),
         }

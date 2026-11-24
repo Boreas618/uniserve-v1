@@ -27,7 +27,7 @@ use crate::contexts::{
     spec_add_request, spec_admit, spec_commit, spec_discard, spec_discard_enabled, spec_forget,
     spec_forget_enabled, spec_forward, spec_learned, spec_pick, spec_pick_enabled, spec_placed,
     spec_reclaim, spec_short, spec_stutter, spec_upper, spec_withdraw, spec_withdraw_enabled,
-    spec_preempt, spec_move,
+    spec_preempt, spec_move, spec_replace, spec_replace_enabled, decls_view,
     spec_dev_n, spec_dev_rec, spec_ran_count, spec_placed_count, spec_trim, commit_rest,
 };
 #[cfg(verus_keep_ghost)]
@@ -252,6 +252,8 @@ impl Serving {
             final(self).contexts.max_len == old(self).contexts.max_len,
             final(self).contexts.max_bound == old(self).contexts.max_bound,
             final(self).contexts.max_in_flight == old(self).contexts.max_in_flight,
+            final(self).contexts.max_ahead == old(self).contexts.max_ahead,
+            final(self).contexts.ver == old(self).contexts.ver,
             final(self).requests == old(self).requests,
             final(self).scheduler == old(self).scheduler,
             final(self).pending == old(self).pending,
@@ -268,6 +270,8 @@ impl Serving {
                 self.contexts.max_len == old(self).contexts.max_len,
                 self.contexts.max_bound == old(self).contexts.max_bound,
                 self.contexts.max_in_flight == old(self).contexts.max_in_flight,
+                self.contexts.max_ahead == old(self).contexts.max_ahead,
+                self.contexts.ver == old(self).contexts.ver,
                 self.requests == old(self).requests,
                 self.scheduler == old(self).scheduler,
                 self.pending == old(self).pending,
@@ -592,6 +596,9 @@ impl Serving {
             assert(spec_live(r, c, e, before.spec_scheduled(request), 0));
             assert(spec_runs(r, c, e, before.spec_scheduled(request), 0));
             assert(self.spec_scheduled(request) is Some);
+            // `Demand` keeps the steps the scheduler counts in flight.
+            assert(spec_count(self.spec_scheduled(request)) == spec_count(before.spec_scheduled(request)));
+            lemma_runs_recounted(r, c, e, before.spec_scheduled(request), 0, self.spec_scheduled(request), 0);
             assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
             assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_conclude(before, *self, slot as int, request, Set::empty());
@@ -990,6 +997,49 @@ impl Serving {
             }
             return;
         }
+        self.preempt_slot(slot);
+    }
+
+    /// Preempts the running request in `slot`, which has no step in flight, no reservation of
+    /// the pending answer and no row on the device: `Contexts` preempts it (its cells are
+    /// released, [`Release`]) and it waits there with its record; `Requests` unmounts its record,
+    /// which reaches no position; the scheduler drops it, and an open question about it is
+    /// answered by nothing. Nothing of any other slot changes.
+    fn preempt_slot(&mut self, slot: usize)
+        requires
+            old(self).spec_inv(),
+            slot < old(self).entries@.len(),
+            slot < old(self).contexts.reqs@.len(),
+            old(self).entries@[slot as int] is Some,
+            !old(self).entries@[slot as int].unwrap().reserved,
+            old(self).entries@[slot as int].unwrap().rows == 0,
+            old(self).entries@[slot as int].unwrap().ended is None,
+            old(self).contexts.reqs@[slot as int].state == RequestState::Running,
+            old(self).contexts.reqs@[slot as int].steps@.len() == 0,
+        ensures
+            final(self).spec_inv(),
+            final(self).entries@.len() == old(self).entries@.len(),
+            final(self).contexts.reqs@.len() == old(self).contexts.reqs@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot
+                ==> #[trigger] final(self).entries@[s] == old(self).entries@[s],
+            forall|s: int| 0 <= s < old(self).contexts.reqs@.len() && s != slot
+                ==> #[trigger] final(self).contexts.reqs@[s] == old(self).contexts.reqs@[s],
+            final(self).entries@[slot as int] is Some,
+            final(self).entries@[slot as int].unwrap().id == old(self).entries@[slot as int].unwrap().id,
+            !final(self).entries@[slot as int].unwrap().reserved,
+            final(self).entries@[slot as int].unwrap().rows == 0,
+            final(self).entries@[slot as int].unwrap().ended is None,
+            final(self).contexts.reqs@[slot as int].state == RequestState::Waiting,
+            final(self).contexts.reqs@[slot as int].steps@.len() == 0,
+            final(self).pending == old(self).pending,
+            final(self).contexts.ver == old(self).contexts.ver,
+            final(self).contexts.max_ahead == old(self).contexts.max_ahead,
+    {
+        let ghost pre = *self;
+        let request = match &self.entries[slot] {
+            Some(e) => e.id,
+            None => return,
+        };
         proof {
             assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_except(pre, Set::empty(), slot as int);
@@ -1185,6 +1235,198 @@ impl Serving {
         }
         self.ask_next(slot);
     }
+}
+
+impl Serving {
+    // -----------------------------------------------------------------------
+    // A change of the deployment's declaration
+    // -----------------------------------------------------------------------
+
+    /// Whether no request `Serving` holds has a reservation of the pending answer or a row on
+    /// the device.
+    fn all_idle(&self) -> (res: bool)
+        ensures
+            res ==> forall|s: int| 0 <= s < self.entries@.len() && (#[trigger] self.entries@[s]) is Some
+                ==> !self.entries@[s].unwrap().reserved && self.entries@[s].unwrap().rows == 0,
+    {
+        let mut slot: usize = 0;
+        while slot < self.entries.len()
+            invariant
+                slot <= self.entries@.len(),
+                forall|s: int| 0 <= s < slot && (#[trigger] self.entries@[s]) is Some
+                    ==> !self.entries@[s].unwrap().reserved && self.entries@[s].unwrap().rows == 0,
+            decreases self.entries@.len() - slot,
+        {
+            match &self.entries[slot] {
+                Some(e) => {
+                    if e.reserved || e.rows > 0 {
+                        return false;
+                    }
+                },
+                None => {},
+            }
+            slot += 1;
+        }
+        true
+    }
+
+    /// The deployment's packages are replaced at a step boundary by ones whose context
+    /// declaration is `decls` (the same declaration when `None`) and whose commits snapshot the
+    /// overwritten contexts `snapshots` (the same when `None`): every running request is
+    /// preempted ([`Release`] of its cells; it waits with its record), then `Contexts` advances
+    /// its declaration version and takes the new declaration's tables for every slot, so a key
+    /// of the old version names no block a request maps again. The backend resumes the preempted
+    /// requests ([`Input::Resume`]). Refused, changing nothing, while an answer waits for its
+    /// placements, a request has a reservation or a row on the device, a step is in flight, the
+    /// version is exhausted, or a declaration is one the layer cannot run.
+    fn replace(&mut self, decls: Option<Vec<ContextDecl>>, snapshots: Option<Vec<usize>>)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let ghost arg = decls_view(decls);
+        if self.pending.is_some() || !self.all_idle() || !self.contexts.replaceable(&decls) {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+
+        // Every running request gives up its positions, as a preemption does.
+        let n = self.entries.len();
+        let mut slot: usize = 0;
+        while slot < n
+            invariant
+                self.spec_inv(),
+                slot <= n,
+                n == self.entries@.len(),
+                spec_replace_enabled(self.contexts, arg),
+                forall|s: int| 0 <= s < n && (#[trigger] self.entries@[s]) is Some
+                    ==> !self.entries@[s].unwrap().reserved && self.entries@[s].unwrap().rows == 0,
+                forall|s: int| 0 <= s < slot && s < self.contexts.reqs@.len()
+                    ==> (#[trigger] self.contexts.reqs@[s]).state != RequestState::Running,
+            decreases n - slot,
+        {
+            let ghost before = *self;
+            let live = match &self.entries[slot] {
+                Some(e) => e.ended.is_none(),
+                None => false,
+            };
+            let runs = live && slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {
+                RequestState::Running => true,
+                _ => false,
+            };
+            if runs {
+                self.preempt_slot(slot);
+                proof {
+                    assert forall|s: int| 0 <= s < n && (#[trigger] self.entries@[s]) is Some implies
+                        !self.entries@[s].unwrap().reserved && self.entries@[s].unwrap().rows == 0 by {
+                        if s != slot {
+                            assert(self.entries@[s] == before.entries@[s]);
+                        }
+                    };
+                    assert forall|r: int| 0 <= r < self.contexts.reqs@.len() implies
+                        (#[trigger] self.contexts.reqs@[r]).steps@.len() == 0 by {
+                        if r != slot {
+                            assert(self.contexts.reqs@[r] == before.contexts.reqs@[r]);
+                        }
+                    };
+                    match arg {
+                        Some(ds) => {
+                            assert forall|c: int| 0 <= c < ds.len() implies self.contexts.decl_ok(#[trigger] ds[c]) by {
+                                assert(before.contexts.decl_ok(ds[c]));
+                            };
+                        },
+                        None => {},
+                    }
+                }
+            } else {
+                proof {
+                    // A slot no running request holds: free, ended or preempted.
+                    if (slot as int) < self.contexts.reqs@.len() {
+                        assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+                    }
+                }
+            }
+            slot += 1;
+        }
+        proof {
+            assert forall|s: int| 0 <= s < self.contexts.reqs@.len() implies
+                (#[trigger] self.contexts.reqs@[s]).state != RequestState::Running by {
+                if s >= n {
+                    assert(self.contexts.reqs@[s].state == RequestState::Free);
+                }
+            };
+        }
+
+        // `Contexts` advances its version and takes the new declaration in every slot.
+        let ghost before = *self;
+        self.contexts.replace(decls);
+        let ghost replaced = self.contexts;
+        // `Replace` queues no output the backend performs: a waiting request holds no cell.
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
+        proof {
+            lemma_replaced(before, replaced, *self, arg);
+        }
+        match snapshots {
+            Some(snapshots) => {
+                let ghost unset = *self;
+                self.snapshots = snapshots;
+                proof {
+                    lemma_same_links(unset, *self, Set::empty());
+                }
+            },
+            None => {},
+        }
+    }
+}
+
+/// `Replace` with no running request: every slot keeps its agreements, a preempted request's
+/// link reading its context request with no position and no step, its record kept, under the
+/// new declaration's tables.
+proof fn lemma_replaced(pre: Serving, replaced: Contexts, post: Serving, decls: Option<Seq<ContextDecl>>)
+    requires
+        pre.spec_inv(),
+        spec_replace(pre.contexts, replaced, decls),
+        forall|s: int| 0 <= s < pre.contexts.reqs@.len()
+            ==> (#[trigger] pre.contexts.reqs@[s]).state != RequestState::Running,
+        post.wf(),
+        post.contexts.reqs@ == replaced.reqs@,
+        post.requests == pre.requests,
+        post.scheduler == pre.scheduler,
+        post.entries@ == pre.entries@,
+        post.ids == pre.ids,
+    ensures
+        post.spec_inv(),
+{
+    reveal(spec_replace);
+    assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(Set::empty(), s)) by {
+        assert(pre.spec_link(s, spec_lag(Set::empty(), s)));
+        let c0 = pre.contexts.reqs@[s];
+        let c = post.contexts.reqs@[s];
+        assert(c.state == c0.state);
+        match pre.entries@[s] {
+            None => {},
+            Some(e) => {
+                let r = pre.requests.records_spec()[e.id];
+                let sched = pre.spec_scheduled(e.id);
+                assert(post.spec_scheduled(e.id) == sched);
+                if e.ended is None {
+                    assert(spec_waits(r, c0, e, sched));
+                    assert(c.rec@ == c0.rec@);
+                    assert(spec_waits(r, c, e, sched));
+                }
+            },
+        }
+    };
+    assert forall|s: int| post.entries@.len() <= s < post.contexts.reqs@.len()
+        implies (#[trigger] post.contexts.reqs@[s]).state == RequestState::Free by {
+        assert(pre.contexts.reqs@[s].state == RequestState::Free);
+    };
 }
 
 impl Serving {
@@ -1488,6 +1730,8 @@ proof fn lemma_preempted(pre: Contexts, post: Contexts, slot: usize)
         post.reqs@[slot as int].rec@ == pre.reqs@[slot as int].rec@,
         post.reqs@[slot as int].n == 0,
         post.reqs@[slot as int].steps@.len() == 0,
+        post.ver == pre.ver,
+        post.max_ahead == pre.max_ahead,
 {
     reveal(spec_preempt);
 }
@@ -4015,6 +4259,7 @@ impl Machine for Serving {
             Input::Cancelled { request } => self.cancelled(request),
             Input::Preempt { request } => self.preempt(request),
             Input::Resume { request } => self.resume(request),
+            Input::Replace { decls, snapshots } => self.replace(decls, snapshots),
             Input::MoveGroup { request, group } => self.move_group(request, group),
             Input::Drain { deadline } => self.drain(deadline),
             Input::Uncordon => self.uncordon(),

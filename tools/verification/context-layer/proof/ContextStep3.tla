@@ -396,10 +396,12 @@ THEOREM StepReplace ==
   <1>0. TypeInv /\ CatalogInv
     BY DEF IndInv
   <1> DEFINE running == {x \in Requests : phase[x] = "running"}
+  <1>h. "ReplaceInFlight" \notin Hazards
+    BY Assumptions DEF Design
   <1>1. /\ ver < MaxVersions /\ ver' = ver + 1
         /\ \A x \in Requests : steps[x] = <<>>
         /\ UNCHANGED <<rec, grp, steps, shared, faults, moves, preempts, forgets, ever, pubs>>
-    BY DEF Replace
+    BY <1>h DEF Replace
   <1>2. /\ tab' = [x \in Requests |-> IF x \in running THEN Empty ELSE tab[x]]
         /\ live' = [x \in Requests |-> IF x \in running THEN NoLive ELSE live[x]]
         /\ pval' = [x \in Requests |-> IF x \in running THEN BlankTab ELSE pval[x]]

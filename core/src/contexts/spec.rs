@@ -1997,6 +1997,30 @@ pub open(crate) spec fn spec_replace(pre: Contexts, post: Contexts, decls: Optio
     }
 }
 
+/// The declarations a `Replace` states, as `spec_replace` takes them.
+pub open(crate) spec fn decls_view(decls: Option<Vec<ContextDecl>>) -> Option<Seq<ContextDecl>> {
+    match decls {
+        Some(ds) => Some(ds@),
+        None => None,
+    }
+}
+
+/// `Replace` is enabled: the version can advance, no step is in flight anywhere, and every
+/// declaration it states (`decls`, when given) is one the layer runs within its indices.
+pub open(crate) spec fn spec_replace_enabled(pre: Contexts, decls: Option<Seq<ContextDecl>>) -> bool {
+    &&& (pre.ver as int) < usize::MAX as int
+    &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> (#[trigger] pre.reqs@[r]).steps@.len() == 0
+    &&& match decls {
+        Some(ds) => spec_decls_ok(pre, ds),
+        None => true,
+    }
+}
+
+/// Every declaration of `ds` is one the layer runs within its indices.
+pub open(crate) spec fn spec_decls_ok(pre: Contexts, ds: Seq<ContextDecl>) -> bool {
+    forall|c: int| 0 <= c < ds.len() ==> pre.decl_ok(#[trigger] ds[c])
+}
+
 /// `Contexts.tla` `Move(r, g2)`: a request changes groups at a step boundary; a shared block it
 /// holds that the new group lacks is copied there under its key.
 #[verifier::opaque]

@@ -307,6 +307,7 @@ Admit(r) ==
     /\ lval' = [lval EXCEPT ![r] = [c \in Contexts |->
                    IF c \in Overwritten THEN StateAt(ver, c, rec[r], from(c)) ELSE Nothing]]
     /\ seen' = seen \cup (IF d > 0 THEN {"hit"} \cup (IF Overwritten # {} THEN {"snapshotHit"} ELSE {}) ELSE {})
+                     \cup (IF ("replaced" \o r) \in seen THEN {"replacedAdmitted"} ELSE {})
     /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
 
 (***************************************************************************)
@@ -629,16 +630,21 @@ Fault ==
 
 \* The deployment's packages are replaced at a step boundary by ones whose
 \* declaration changed: every context is dropped, and each running request
-\* looks its prefix up by the new declaration.
+\* looks its prefix up by the new declaration. A request that generated
+\* tokens under the old declaration is marked, so that its admission under
+\* the new one is reached (`replacedAdmitted`). `ReplaceInFlight` replaces
+\* while steps are in flight.
 Replace ==
-    LET running == {r \in Requests : phase[r] = "running"} IN
+    LET running == {r \in Requests : phase[r] = "running"}
+        held == {r \in Requests : phase[r] \in {"waiting", "running"} /\ rec[r] # Prompt[r]}
+    IN
     /\ ver < MaxVersions
-    /\ \A r \in Requests : steps[r] = <<>>
+    /\ \A r \in Requests : steps[r] = <<>> \/ "ReplaceInFlight" \in Hazards
     /\ ReleaseAll(running)
     /\ ver' = ver + 1
     /\ phase' = [r \in Requests |-> IF r \in running THEN "waiting" ELSE phase[r]]
     /\ n' = [r \in Requests |-> IF r \in running THEN 0 ELSE n[r]]
-    /\ seen' = seen \cup {"replaced"}
+    /\ seen' = seen \cup {"replaced"} \cup {("replaced" \o r) : r \in held}
     /\ UNCHANGED <<rec, grp, steps, shared, faults, moves, preempts, forgets, ever, pubs>>
 
 \* A request changes groups at a step boundary (the schedule returned it in

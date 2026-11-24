@@ -184,3 +184,14 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - TLC -> Rust: 2,000 behaviours per configuration, 8 configurations including `MC_Tenants` (19,329 steps), 0 mismatches. Rust -> TLC: 5/5 positive traces accepted (144 inputs), 9/9 tampered rejected.
   - Rust-side hazards: baseline holds (14 workloads); each of the 23 hazards breaks its stated property, `Saltless` by the `tenants` workload (`SaltIsolated`). The engine sibling guard of `KeepLive` reports 0 occurrences of its snippet in `backends/engine/src/runner/step/execute.rs`, as on `main` before this change.
   - Verus: the 11 modules of `core/src/contexts/` 368 verified, 0 errors; the whole crate 3,768 verified, 0 errors.
+
+## 16. A change of declaration from the serving machine (`Replace`), 2026-11-30
+
+- **Model and code:** `Replace` gains hazard `ReplaceInFlight` (a declaration changes while steps are in flight) and marks each waiting or running request whose record grew past its prompt (`"replaced" \o r`); `Admit` of a marked request is the witness `NoReplacedAdmitted` (a request that generated under the old declaration is admitted under the new one). Configuration `MC_Replace`: the hybrid declaration, two requests whose prompts share a block, one step in flight, one preemption and a second version. The shipped `Contexts::replace` is accepted whenever it is enabled (`spec_replace_enabled`, with the query `Contexts::replaceable`); the serving machine's `Input::Replace` refuses unless nothing is pending, reserved or on the device and `Contexts` takes the replacement, preempts every running request through its verified preemption, then replaces (`serving/ops.rs`, `lemma_replaced`: a preempted, ended or free slot keeps its agreements under the new declaration's tables). The other configurations declare one version (`Replace` disabled, and the new mark is reached only after it), so their searches are unchanged; `MC_Text`'s was not rerun.
+- **Prediction:** none recorded before the runs.
+- **Outcome:**
+  - TLAPS (`prove.sh`): 6,482/6,482 obligations proved (`ContextProof` 1,795, `ContextStep1` 1,623, `ContextStep2` 1,255, `ContextStep3` 1,343, `ContextStep` 466).
+  - TLC `MC_Replace` (8 workers): complete, 327,383,162 states generated, 41,068,957 distinct, depth 63, 35 min 3 s, no violation.
+  - Hazards on `MC_Replace`: `ReplaceInFlight` violates `Released` (a request replaced with a step in flight holds it while waiting), `Versionless` violates `Keyed`. Witnesses on `MC_Replace`: `NoReplaced`, `NoReplacedAdmitted` (`Admit`, two steps, `Replace`, `Admit` of the same request), `NoHit`, `NoSnapshotHit` reached.
+  - Verus (`--verify-module contexts::ops_basic contexts::machine serving::ops`): 156 verified, 0 errors.
+  - Logs: `artifacts/ownership/core-replace-fault/tlc/MC_Replace*`, `artifacts/ownership/core-replace-fault/tlaps/replace-prove.out`.
