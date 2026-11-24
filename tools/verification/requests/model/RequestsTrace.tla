@@ -6,7 +6,9 @@
 (* Every accepted `Requests::take` maps 1:1 to its `Requests.tla` action   *)
 (* and is checked against the recorded full post-state `View`; every       *)
 (* `Output::Rejected` maps to `Same` with the corresponding model action   *)
-(* disabled. TLC checks `Safety` (Q1, Q3, Q4), `Q2_TokensAppendOnly`, and  *)
+(* disabled. A `RecordCommitTokens` input is the model's                   *)
+(* `RecordCommitTokens` or, when a token meets a stop fact, `RecordStop`.  *)
+(* TLC checks `Safety` (Q1, Q3, Q4, Q5), `Q2_TokensAppendOnly`, and        *)
 (* postcondition `Accepted`.                                               *)
 (***************************************************************************)
 EXTENDS Requests, RequestsSafety, Sequences, TLC
@@ -32,11 +34,16 @@ View ==
      lossCount |-> lossCount,
      mounted |-> mounted,
      ctxCommitted |-> ctxCommitted,
-     step |-> step]
+     steps |-> steps]
 
 TraceInit == Init /\ k = 1 /\ View = Start
 
 Same == UNCHANGED vars
+
+\* The model's record commit of q handing the daemon toks.
+RecordInput(q, toks) ==
+    \/ RecordCommitTokens(q, toks)
+    \/ \E j \in 1..Len(toks) : RecordStop(q, toks, j)
 
 Act(m) ==
     CASE m.act = "Admit" -> Admit(m.q, m.prompt, m.s, m.stop)
@@ -56,24 +63,19 @@ Act(m) ==
       [] m.act = "Mount" -> Mount(m.q)
       [] m.act = "MountRefused" ->
             (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Mount(m.q)) /\ Same
-      [] m.act = "Launch" -> Launch(m.q, m.cnt)
+      [] m.act = "Launch" -> Launch(m.q, m.b)
       [] m.act = "LaunchRefused" ->
-            (IF m.q \notin Requests \/ m.cnt <= 0 \/ m.cnt > PromptLen[m.q] + MaxGen
-             THEN TRUE
-             ELSE ~ENABLED Launch(m.q, m.cnt)) /\ Same
+            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Launch(m.q, m.b)) /\ Same
       [] m.act = "RankFinish" -> RankFinish(m.q, m.r)
       [] m.act = "RankFinishRefused" ->
             (IF m.q \notin Requests \/ m.r \notin Ranks THEN TRUE
              ELSE ~ENABLED RankFinish(m.q, m.r)) /\ Same
-      [] m.act = "ContextCommit" -> ContextCommit(m.q)
+      [] m.act = "ContextCommit" -> ContextCommit(m.q, m.c)
       [] m.act = "ContextCommitRefused" ->
-            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED ContextCommit(m.q)) /\ Same
-      [] m.act = "RecordCommitPosOnly" -> RecordCommitPosOnly(m.q)
-      [] m.act = "RecordCommitPosOnlyRefused" ->
-            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED RecordCommitPosOnly(m.q)) /\ Same
-      [] m.act = "RecordCommitToken" -> RecordCommitToken(m.q, m.tok)
-      [] m.act = "RecordCommitTokenRefused" ->
-            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED RecordCommitToken(m.q, m.tok)) /\ Same
+            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED ContextCommit(m.q, m.c)) /\ Same
+      [] m.act = "RecordCommitTokens" -> RecordInput(m.q, m.toks)
+      [] m.act = "RecordCommitTokensRefused" ->
+            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED RecordInput(m.q, m.toks)) /\ Same
       [] m.act = "RecordFinish" -> RecordFinish(m.q)
       [] m.act = "RecordFinishRefused" ->
             (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED RecordFinish(m.q)) /\ Same

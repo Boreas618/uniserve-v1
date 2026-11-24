@@ -743,192 +743,241 @@ REGISTRY_MODEL = ModelSpec(
 REQUESTS_HARNESS_RS = r"""
 use std::collections::BTreeMap;
 use evoserve_core::machine::{Machine, drain};
-use evoserve_core::requests::{Input, Output, RecordState, Requests};
+use evoserve_core::requests::{Input, Output, RecordState, Requests, Stop, Token};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");
     std::process::exit(1);
 }
 
-fn check_q1_q3_q4(m: &Requests, expected_ranks: &[u32], expected_seeds: &[(u64, u64)], prev_tokens: &[(u64, Vec<u32>)]) {
-    // Check Q1: every committed token came from a completed step for that request on all ranks.
-    for (req, rec) in m.records().iter() {
+/// What Q2 and Q5_EndsOnce compare across one input: each record's tokens and state.
+struct Snapshot {
+    records: Vec<(u64, Vec<Token>, RecordState)>,
+}
+
+fn snapshot(m: &Requests) -> Snapshot {
+    Snapshot {
+        records: m
+            .records()
+            .iter()
+            .map(|(q, r)| (*q, r.generated.clone(), r.state))
+            .collect(),
+    }
+}
+
+/// Whether the `count`-th generated token (1-based) meets a stop fact (`spec_stop_fact`).
+fn meets_stop(stop: &Stop, count: usize, token: Token) -> bool {
+    count >= stop.max_tokens as usize
+        || (!stop.ignore_eos && stop.eos.contains(&token) && count >= stop.min_tokens as usize)
+}
+
+/// Checks Q1-Q5 on the state after one input, Q2 and Q5_EndsOnce against the state before it.
+fn check(m: &Requests, before: &Snapshot, ranks: &[u32], seeds: &[(u64, u64)]) {
+    for (q, rec) in m.records().iter() {
         if rec.generated.len() != rec.origins.len() {
             fail("Q1_TokenFromCompletedStep", "generated/origins length mismatch");
         }
         for orig in &rec.origins {
-            if orig.request != *req {
-                fail("Q1_TokenFromCompletedStep", "token origin attributed to wrong request");
+            if orig.request != *q {
+                fail("Q1_TokenFromCompletedStep", "token origin attributed to another request");
             }
             let rks: Vec<u32> = orig.ranks.iter().copied().collect();
-            if rks != expected_ranks {
-                fail("Q1_TokenFromCompletedStep", "token committed without all ranks completing");
+            if rks != ranks {
+                fail("Q1_TokenFromCompletedStep", "token committed without every rank finishing its step");
             }
         }
     }
-    // Check Q2: tokens are append-only (previous tokens are a strict prefix).
-    for (req, old_toks) in prev_tokens {
-        let rec = m.get(*req).expect("request record vanished");
-        if rec.generated.len() < old_toks.len() || &rec.generated[..old_toks.len()] != old_toks.as_slice() {
-            fail("Q2_TokensAppendOnly", "committed tokens were truncated or overwritten");
+    for (q, generated, _) in &before.records {
+        if let Some(rec) = m.get(*q) {
+            if rec.generated.len() < generated.len() || rec.generated[..generated.len()] != generated[..] {
+                fail("Q2_TokensAppendOnly", "committed tokens were truncated or overwritten");
+            }
         }
     }
-    // Check Q3: rec_pos <= durable_pos and (when mounted) rec_pos <= ctx_committed.
     for (_, rec) in m.records().iter() {
-        if rec.rec_pos > rec.durable_pos {
-            fail("Q3_PositionCommitted", "rec_pos exceeds durable_pos");
+        if rec.rec_pos > rec.durable_pos || rec.rec_pos > rec.total_len() {
+            fail("Q3_PositionCommitted", "rec_pos exceeds durable_pos or the record's length");
         }
-        if rec.mounted && rec.rec_pos > rec.ctx_committed {
-            fail("Q3_PositionCommitted", "rec_pos exceeds ctx_committed");
+        if rec.mounted {
+            if rec.rec_pos > rec.ctx_committed || rec.ctx_committed > rec.durable_pos {
+                fail("Q3_PositionCommitted", "ctx_committed outside [rec_pos, durable_pos]");
+            }
+            let head_pending = rec.steps.first().map_or(true, |s| !s.context_committed);
+            if head_pending && rec.rec_pos != rec.ctx_committed {
+                fail("Q3_PositionCommitted", "context ahead of the record with no committed oldest step");
+            }
         }
     }
-    // Check Q4: after loss (engine dead), running requests keep prompt, seed, tokens, durable_pos and no active step.
-    for (req, exp_seed) in expected_seeds {
-        let rec = m.get(*req).expect("request vanished");
-        if rec.state == RecordState::Running {
-            if rec.seed != *exp_seed {
-                fail("Q4_ResumableAfterLoss", "running request lost its RNG seed");
+    for (q, exp_seed) in seeds {
+        if let Some(rec) = m.get(*q) {
+            if rec.state == RecordState::Running {
+                if rec.seed != *exp_seed {
+                    fail("Q4_ResumableAfterLoss", "running request lost its RNG seed");
+                }
+                if !m.engine_alive() && (rec.mounted || !rec.steps.is_empty()) {
+                    fail("Q4_ResumableAfterLoss", "volatile mount or step survived LoseEngine");
+                }
             }
-            if !m.engine_alive() && rec.step.is_some() {
-                fail("Q4_ResumableAfterLoss", "volatile step survived LoseEngine");
+        }
+    }
+    for (_, rec) in m.records().iter() {
+        if rec.state == RecordState::Running
+            && rec.generated.iter().enumerate().any(|(i, &t)| meets_stop(&rec.stop, i + 1, t))
+        {
+            fail("Q5_RunningMeetsNoStop", "running record holds a token that meets a stop fact");
+        }
+    }
+    for (q, _, state) in &before.records {
+        match m.get(*q) {
+            Some(rec) if *state == RecordState::Done && rec.state != RecordState::Done => {
+                fail("Q5_EndsOnce", "an ended record runs again")
             }
-            if !m.engine_alive() && rec.rec_pos > rec.durable_pos {
-                fail("Q4_ResumableAfterLoss", "durable_pos dropped below rec_pos after LoseEngine");
-            }
+            None if *state != RecordState::Done => fail("Q5_EndsOnce", "a running record was forgotten"),
+            _ => {}
         }
     }
     if let Err(err) = m.check() {
-        if err.contains("Q1") {
-            fail("Q1_TokenFromCompletedStep", &err);
-        } else if err.contains("Q2") {
-            fail("Q2_TokensAppendOnly", &err);
-        } else if err.contains("Q3") {
-            fail("Q3_PositionCommitted", &err);
-        } else {
-            fail("Q4_ResumableAfterLoss", &err);
+        for prop in ["Q1_TokenFromCompletedStep", "Q2_TokensAppendOnly", "Q3_PositionCommitted", "Q5_RunningMeetsNoStop"] {
+            // `check` names the properties a violation breaks, e.g. "(Q1/Q3)".
+            if err.contains(&prop[..2]) {
+                fail(prop, &err);
+            }
         }
+        fail("Q4_ResumableAfterLoss", &err);
     }
 }
 
-fn snap_tokens(m: &Requests) -> Vec<(u64, Vec<u32>)> {
-    m.records().iter().map(|(q, r)| (*q, r.generated.clone())).collect()
+struct Run {
+    m: Requests,
+    ranks: Vec<u32>,
+    seeds: Vec<(u64, u64)>,
+}
+
+impl Run {
+    /// Takes one input, checks Q1-Q5 and returns whether it was refused.
+    fn take(&mut self, input: Input) -> bool {
+        let before = snapshot(&self.m);
+        self.m.take(input);
+        let outs = drain(&mut self.m);
+        check(&self.m, &before, &self.ranks, &self.seeds);
+        matches!(outs.as_slice(), [Output::Rejected { .. }])
+    }
+
+    /// Takes an input the design refuses; a hazard that accepts it is caught by the checks.
+    fn refused(&mut self, input: Input) {
+        let _ = self.take(input);
+    }
+
+    fn accepted(&mut self, input: Input) {
+        if self.take(input) {
+            println!("BASELINE: an input the design accepts was refused");
+            std::process::exit(2);
+        }
+    }
+
+    fn finish(&mut self, request: u64) {
+        for rank in self.ranks.clone() {
+            self.accepted(Input::RankFinish { request, rank });
+        }
+    }
+
+    fn record(&mut self, request: u64, tokens: Vec<Token>) {
+        self.accepted(Input::RecordCommitTokens { request, tokens, named_outputs: BTreeMap::new() });
+    }
+}
+
+fn open() -> Stop {
+    Stop { max_tokens: 64, min_tokens: 0, eos: Vec::new(), ignore_eos: false }
 }
 
 fn main() {
     let ranks = vec![0u32, 1u32];
-    let mut m = Requests::new(ranks.clone());
-    let seeds = vec![(1u64, 77u64), (2u64, 88u64)];
+    let mut run = Run { m: Requests::new(ranks.clone(), 2), ranks, seeds: vec![(1, 77), (2, 88)] };
+    let eos = Stop { max_tokens: 8, min_tokens: 0, eos: vec![99], ignore_eos: false };
 
-    // Admit two requests.
-    m.take(Input::Admit { request: 1, prompt: vec![10, 11], seed: 77 });
-    let _ = drain(&mut m);
-    m.take(Input::Admit { request: 2, prompt: vec![20], seed: 88 });
-    let _ = drain(&mut m);
-    m.take(Input::Mount { request: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::Mount { request: 2 });
-    let _ = drain(&mut m);
+    run.accepted(Input::Admit { request: 1, prompt: vec![10, 11], seed: 77, stop: eos });
+    run.accepted(Input::Admit { request: 2, prompt: vec![20], seed: 88, stop: open() });
+    run.accepted(Input::Mount { request: 1 });
+    run.accepted(Input::Mount { request: 2 });
 
-    // 1. Try unlaunched token commit (must be rejected; UnlaunchedToken breaks Q1).
-    let prev = snap_tokens(&m);
-    m.take(Input::RecordCommitToken { request: 1, token: 99, named_outputs: BTreeMap::new() });
-    let outs = drain(&mut m);
-    if !matches!(outs.as_slice(), [Output::Rejected { .. }]) {
-        fail("Q1_TokenFromCompletedStep", "unlaunched token commit was accepted");
-    }
-    check_q1_q3_q4(&m, &ranks, &seeds, &prev);
+    // UnlaunchedToken: a token for request 2, which has no step in flight.
+    run.refused(Input::RecordCommitTokens { request: 2, tokens: vec![5], named_outputs: BTreeMap::new() });
 
-    // 2. Launch req 1 (chunk 1 of 2), finish only rank 0, attempt ContextCommit (PartialRankCommit breaks Q1).
-    m.take(Input::Launch { request: 1, count: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::RankFinish { request: 1, rank: 0 });
-    let _ = drain(&mut m);
-    let prev = snap_tokens(&m);
-    m.take(Input::ContextCommit { request: 1 });
-    let outs = drain(&mut m);
-    // If PartialRankCommit succeeded, try finishing with RecordCommitPosOnly/Token to observe Q1 on token.
-    if !matches!(outs.as_slice(), [Output::Rejected { .. }]) {
-        // Complete chunk 1 pos commit, then chunk 2 partial rank -> token commit -> Q1 breaks!
-        m.take(Input::RecordCommitPosOnly { request: 1 });
-        let _ = drain(&mut m);
-        m.take(Input::Launch { request: 1, count: 1 });
-        let _ = drain(&mut m);
-        m.take(Input::RankFinish { request: 1, rank: 0 });
-        let _ = drain(&mut m);
-        m.take(Input::ContextCommit { request: 1 });
-        let _ = drain(&mut m);
-        m.take(Input::RecordCommitToken { request: 1, token: 101, named_outputs: BTreeMap::new() });
-        let _ = drain(&mut m);
-        check_q1_q3_q4(&m, &ranks, &seeds, &prev);
-        fail("Q1_TokenFromCompletedStep", "partial rank ContextCommit was accepted");
-    }
+    // PartialRankCommit: rank 1 has not finished request 1's step.
+    run.accepted(Input::Launch { request: 1, bound: 2 });
+    run.accepted(Input::RankFinish { request: 1, rank: 0 });
+    run.refused(Input::ContextCommit { request: 1, committed: 2 });
+    run.refused(Input::RecordCommitTokens { request: 1, tokens: vec![7], named_outputs: BTreeMap::new() });
+    run.accepted(Input::RankFinish { request: 1, rank: 1 });
 
-    // 3. Before ContextCommit completes, try RecordCommitPosOnly (RecordBeforeContext breaks Q3).
-    m.take(Input::RankFinish { request: 1, rank: 1 });
-    let _ = drain(&mut m);
-    let prev = snap_tokens(&m);
-    m.take(Input::RecordCommitPosOnly { request: 1 });
-    let outs = drain(&mut m);
-    if !matches!(outs.as_slice(), [Output::Rejected { .. }]) {
-        check_q1_q3_q4(&m, &ranks, &seeds, &prev);
-        fail("Q3_PositionCommitted", "RecordCommitPosOnly accepted before ContextCommit");
-    }
+    // CommitOutOfOrder: two finished steps in flight; the oldest commits first.
+    run.accepted(Input::Launch { request: 1, bound: 1 });
+    run.finish(1);
+    run.accepted(Input::ContextCommit { request: 1, committed: 1 });
+    run.accepted(Input::ContextCommit { request: 1, committed: 1 });
+    run.record(1, vec![]);
+    run.record(1, vec![7]);
 
-    // 4. Proper ContextCommit + RecordCommitPosOnly on chunk 1, then full chunk 2 + token 1 + token 2.
-    m.take(Input::ContextCommit { request: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::RecordCommitPosOnly { request: 1 });
-    let _ = drain(&mut m);
-    check_q1_q3_q4(&m, &ranks, &seeds, &prev);
+    // WrongRequestToken, OverwriteToken: two sampled tokens in one commit.
+    run.accepted(Input::Launch { request: 1, bound: 2 });
+    run.finish(1);
+    run.accepted(Input::ContextCommit { request: 1, committed: 2 });
+    run.record(1, vec![8, 9]);
 
-    // Emit token 101.
-    m.take(Input::Launch { request: 1, count: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::RankFinish { request: 1, rank: 0 });
-    let _ = drain(&mut m);
-    m.take(Input::RankFinish { request: 1, rank: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::ContextCommit { request: 1 });
-    let _ = drain(&mut m);
-    let prev = snap_tokens(&m);
-    m.take(Input::RecordCommitToken { request: 1, token: 101, named_outputs: BTreeMap::new() });
-    let _ = drain(&mut m);
-    check_q1_q3_q4(&m, &ranks, &seeds, &prev);
+    // IgnoreStop: the first of two sampled tokens is an end-of-sequence token.
+    run.accepted(Input::Launch { request: 1, bound: 2 });
+    run.finish(1);
+    run.accepted(Input::ContextCommit { request: 1, committed: 2 });
+    run.record(1, vec![99, 12]);
 
-    // Emit token 102 (tests OverwriteToken -> Q2 and WrongRequestToken -> Q1).
-    m.take(Input::Launch { request: 1, count: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::RankFinish { request: 1, rank: 0 });
-    let _ = drain(&mut m);
-    m.take(Input::RankFinish { request: 1, rank: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::ContextCommit { request: 1 });
-    let _ = drain(&mut m);
-    let prev = snap_tokens(&m);
-    m.take(Input::RecordCommitToken { request: 1, token: 102, named_outputs: BTreeMap::new() });
-    let _ = drain(&mut m);
-    check_q1_q3_q4(&m, &ranks, &seeds, &prev);
+    // ForgetRunning: request 2 runs.
+    run.refused(Input::Forget { request: 2 });
 
-    // Launch a step on req 2 and lose engine mid-step (tests DropSeedOnLoss, DropBlocksOnLoss, KeepStepOnLoss, TruncateTokensOnLoss).
-    m.take(Input::Launch { request: 2, count: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::RankFinish { request: 2, rank: 0 });
-    let _ = drain(&mut m);
-    let prev = snap_tokens(&m);
-    m.take(Input::LoseEngine);
-    let _ = drain(&mut m);
-    check_q1_q3_q4(&m, &ranks, &seeds, &prev);
+    // PreemptKeepsPos: request 2 reached position 1 before its preemption.
+    run.accepted(Input::Launch { request: 2, bound: 1 });
+    run.finish(2);
+    run.accepted(Input::ContextCommit { request: 2, committed: 1 });
+    run.record(2, vec![21]);
+    run.accepted(Input::Preempt { request: 2 });
+    run.accepted(Input::Mount { request: 2 });
 
-    // Restart and remount req 1 & req 2.
-    m.take(Input::RestartEngine);
-    let _ = drain(&mut m);
-    m.take(Input::Mount { request: 1 });
-    let _ = drain(&mut m);
-    m.take(Input::Mount { request: 2 });
-    let _ = drain(&mut m);
-    check_q1_q3_q4(&m, &ranks, &seeds, &prev);
+    // LoseDropsBlocks: request 2 committed positions 0 and 1 before its steps are lost.
+    run.accepted(Input::Launch { request: 2, bound: 2 });
+    run.finish(2);
+    run.accepted(Input::ContextCommit { request: 2, committed: 2 });
+    run.record(2, vec![22]);
+    run.accepted(Input::Lose { request: 2 });
+    run.accepted(Input::Mount { request: 2 });
+
+    // DropSeedOnLoss, DropBlocksOnLoss, KeepStepOnLoss, TruncateTokensOnLoss: the engine is lost
+    // with a step of request 2 in flight.
+    run.accepted(Input::Launch { request: 2, bound: 1 });
+    run.accepted(Input::RankFinish { request: 2, rank: 0 });
+    run.accepted(Input::LoseEngine);
+    run.accepted(Input::RestartEngine);
+    run.accepted(Input::Mount { request: 2 });
+    run.accepted(Input::Launch { request: 2, bound: 1 });
+    run.finish(2);
+    run.accepted(Input::ContextCommit { request: 2, committed: 1 });
+    run.accepted(Input::RecordFinish { request: 2, named_outputs: BTreeMap::new() });
+    run.accepted(Input::Forget { request: 2 });
+    run.accepted(Input::Forget { request: 1 });
 }
 """
+
+GUARD_COMMIT_TOKENS = """            || self.records.entries[pos].1.steps.is_empty()
+            || !self.records.entries[pos].1.steps[0].context_committed
+        {
+            self.reject("head step is not context-committed");"""
+
+LOSE_ENGINE_CLEAR = """            self.records.entries[i].1.mounted = false;
+            self.records.entries[i].1.ctx_committed = 0;
+            self.records.entries[i].1.steps = Vec::new();"""
+
+
+def _requests(old: str, new: str, count: int = 1) -> Mutation:
+    return Mutation(rel_path="core/src/requests.rs", old=old, new=new, count=count)
+
 
 REQUESTS_MODEL = ModelSpec(
     name="requests",
@@ -939,10 +988,9 @@ REQUESTS_MODEL = ModelSpec(
             name="PartialRankCommit",
             expected_prop="Q1_TokenFromCompletedStep",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="|| !all_ranks_done",
-                    new="|| false",
+                _requests(
+                    "if !all_ranks_done || committed > step_bound {",
+                    "if committed > step_bound {",
                 ),
             ),
         ),
@@ -950,42 +998,24 @@ REQUESTS_MODEL = ModelSpec(
             name="UnlaunchedToken",
             expected_prop="Q1_TokenFromCompletedStep",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="""        if !matches!(self.records.entries[pos].1.state, RecordState::Running)
-            || !self.records.entries[pos].1.mounted
-            || !step_committed
-            || ctx_pos != total
-            || total == usize::MAX
-        {
-            self.emit(Output::Rejected {
-                reason: "context not committed at total_len",
-            });
+                _requests(
+                    GUARD_COMMIT_TOKENS,
+                    """        {
+            self.reject("not running and mounted");
             return;
         }
-        let step = match self.records.entries[pos].1.step.take() {
-            Some(s) => s,
-            None => {
-                self.emit(Output::Rejected {
-                    reason: "missing active step",
-                });
-                return;
-            }
-        };""",
-                    new="""        if !matches!(self.records.entries[pos].1.state, RecordState::Running)
-            || total == usize::MAX
-        {
-            self.emit(Output::Rejected {
-                reason: "not running",
+        if self.records.entries[pos].1.steps.is_empty() {
+            self.records.entries[pos].1.steps.push(ActiveStep {
+                engine_gen: self.engine_gen,
+                bound: 1,
+                ranks_done: RankSet::new(),
+                context_committed: true,
+                committed: 1,
             });
-            return;
+            self.records.entries[pos].1.ctx_committed += 1;
         }
-        let step = self.records.entries[pos].1.step.take().unwrap_or(ActiveStep {
-            engine_gen: self.engine_gen,
-            count: 0,
-            ranks_done: RankSet::new(),
-            context_committed: false,
-        });""",
+        if !self.records.entries[pos].1.steps[0].context_committed {
+            self.reject("head step is not context-committed");""",
                 ),
             ),
         ),
@@ -993,18 +1023,13 @@ REQUESTS_MODEL = ModelSpec(
             name="WrongRequestToken",
             expected_prop="Q1_TokenFromCompletedStep",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="""        self.records.entries[pos].1.origins.push(TokenOrigin {
-            engine_gen: step.engine_gen,
-            request,
-            ranks: step.ranks_done,
-        });""",
-                    new="""        self.records.entries[pos].1.origins.push(TokenOrigin {
-            engine_gen: step.engine_gen,
-            request: request.wrapping_add(1),
-            ranks: step.ranks_done,
-        });""",
+                _requests(
+                    """                engine_gen: step.engine_gen,
+                request,
+                ranks: ranks_copy,""",
+                    """                engine_gen: step.engine_gen,
+                request: request.wrapping_add(1),
+                ranks: ranks_copy,""",
                 ),
             ),
         ),
@@ -1012,38 +1037,33 @@ REQUESTS_MODEL = ModelSpec(
             name="OverwriteToken",
             expected_prop="Q2_TokensAppendOnly",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="self.records.entries[pos].1.generated.push(token);",
-                    new="""if self.records.entries[pos].1.generated.is_empty() {
-            self.records.entries[pos].1.generated.push(token);
-        } else {
-            self.records.entries[pos].1.generated[0] = token;
-            self.records.entries[pos].1.origins.pop();
-        }""",
+                _requests(
+                    "self.records.entries[pos].1.generated.push(tok);",
+                    """if !self.records.entries[pos].1.generated.is_empty() {
+                self.records.entries[pos].1.generated[0] = tok;
+            }
+            self.records.entries[pos].1.generated.push(tok);""",
                 ),
             ),
         ),
         HazardSpec(
             name="RecordBeforeContext",
-            expected_prop="Q3_PositionCommitted",
+            expected_prop="Q1_TokenFromCompletedStep|Q3_PositionCommitted",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="""        if !matches!(self.records.entries[pos].1.state, RecordState::Running)
-            || !self.records.entries[pos].1.mounted
-            || !step_committed
-            || ctx_pos >= total
-        {""",
-                    new="""        let ctx_pos = if step_committed {
-            ctx_pos
+                _requests(
+                    GUARD_COMMIT_TOKENS,
+                    """            || self.records.entries[pos].1.steps.is_empty()
+        {
+            self.reject("head step is not context-committed");""",
+                ),
+                _requests(
+                    "let head_committed = self.records.entries[pos].1.steps[0].committed;",
+                    """let head_committed = if self.records.entries[pos].1.steps[0].context_committed {
+            self.records.entries[pos].1.steps[0].committed
         } else {
-            self.records.entries[pos].1.rec_pos + self.records.entries[pos].1.step.as_ref().map(|s| s.count).unwrap_or(0)
-        };
-        if !matches!(self.records.entries[pos].1.state, RecordState::Running)
-            || !self.records.entries[pos].1.mounted
-            || ctx_pos >= total
-        {""",
+            self.records.entries[pos].1.steps[0].bound
+        };""",
+                    count=2,
                 ),
             ),
         ),
@@ -1051,31 +1071,16 @@ REQUESTS_MODEL = ModelSpec(
             name="DropSeedOnLoss",
             expected_prop="Q4_ResumableAfterLoss",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="""            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.step = None;""",
-                    new="""            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.step = None;
-            self.records.entries[i].1.seed = 0;""",
-                ),
+                _requests(LOSE_ENGINE_CLEAR, LOSE_ENGINE_CLEAR + "\n            self.records.entries[i].1.seed = 0;"),
             ),
         ),
         HazardSpec(
             name="DropBlocksOnLoss",
             expected_prop="Q3_PositionCommitted|Q4_ResumableAfterLoss",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="""            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.step = None;""",
-                    new="""            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.step = None;
-            self.records.entries[i].1.durable_pos = 0;""",
+                _requests(
+                    LOSE_ENGINE_CLEAR,
+                    LOSE_ENGINE_CLEAR + "\n            self.records.entries[i].1.durable_pos = 0;",
                 ),
             ),
         ),
@@ -1083,12 +1088,9 @@ REQUESTS_MODEL = ModelSpec(
             name="KeepStepOnLoss",
             expected_prop="Q4_ResumableAfterLoss",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="""            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.step = None;""",
-                    new="""            self.records.entries[i].1.mounted = false;
+                _requests(
+                    LOSE_ENGINE_CLEAR,
+                    """            self.records.entries[i].1.mounted = false;
             self.records.entries[i].1.ctx_committed = 0;""",
                 ),
             ),
@@ -1097,16 +1099,65 @@ REQUESTS_MODEL = ModelSpec(
             name="TruncateTokensOnLoss",
             expected_prop="Q2_TokensAppendOnly|Q4_ResumableAfterLoss",
             mutations=(
-                Mutation(
-                    rel_path="core/src/requests.rs",
-                    old="""            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.step = None;""",
-                    new="""            self.records.entries[i].1.mounted = false;
-            self.records.entries[i].1.ctx_committed = 0;
-            self.records.entries[i].1.step = None;
+                _requests(
+                    LOSE_ENGINE_CLEAR,
+                    LOSE_ENGINE_CLEAR
+                    + """
             self.records.entries[i].1.generated.clear();
             self.records.entries[i].1.origins.clear();""",
+                ),
+            ),
+        ),
+        HazardSpec(
+            name="IgnoreStop",
+            expected_prop="Q5_RunningMeetsNoStop",
+            mutations=(
+                _requests(
+                    "let first = Self::first_stop(&self.records.entries[pos].1.stop, generated_len, &tokens);",
+                    "let first: Option<usize> = None;",
+                ),
+            ),
+        ),
+        HazardSpec(
+            name="ForgetRunning",
+            expected_prop="Q5_EndsOnce",
+            mutations=(
+                _requests(
+                    "if !matches!(self.records.entries[pos].1.state, RecordState::Done) {",
+                    "if false {",
+                ),
+            ),
+        ),
+        HazardSpec(
+            name="PreemptKeepsPos",
+            expected_prop="Q3_PositionCommitted",
+            mutations=(
+                _requests("        self.records.entries[pos].1.rec_pos = 0;\n", ""),
+            ),
+        ),
+        HazardSpec(
+            name="LoseDropsBlocks",
+            expected_prop="Q3_PositionCommitted",
+            mutations=(
+                _requests(
+                    "self.emit(Output::Lost { request, pos: rec_pos });",
+                    """self.records.entries[pos].1.durable_pos = 0;
+        self.emit(Output::Lost { request, pos: rec_pos });""",
+                ),
+            ),
+        ),
+        HazardSpec(
+            name="CommitOutOfOrder",
+            expected_prop="Q3_PositionCommitted",
+            mutations=(
+                _requests(
+                    """            if !self.records.entries[pos].1.steps[i].context_committed {
+                target = i;
+                break;
+            }""",
+                    """            if !self.records.entries[pos].1.steps[i].context_committed {
+                target = i;
+            }""",
                 ),
             ),
         ),

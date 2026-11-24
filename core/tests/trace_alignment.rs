@@ -2127,6 +2127,30 @@ fn export_connections_traces() {
 // 3. REQUESTS (evoserve_core::Requests)
 // ===========================================================================
 
+/// The stop facts of a record as `Requests.tla` states them (`StopRecs`).
+fn stop_json(stop: &Stop) -> Json {
+    Json::obj(vec![
+        ("max", Json::Uint(u64::from(stop.max_tokens))),
+        ("min", Json::Uint(u64::from(stop.min_tokens))),
+        (
+            "eos",
+            Json::Arr(stop.eos.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
+        ),
+        ("ignore", Json::Bool(stop.ignore_eos)),
+    ])
+}
+
+/// Stop facts that end none of an exported trace's records: no end-of-sequence token, and a
+/// length bound past every record's tokens that TLC's 32-bit integers still hold.
+fn trace_open_stop() -> Stop {
+    Stop {
+        max_tokens: 64,
+        min_tokens: 0,
+        eos: Vec::new(),
+        ignore_eos: false,
+    }
+}
+
 struct RequestsDriver {
     reqs: Vec<u64>,
     machine: Requests,
@@ -2182,6 +2206,7 @@ impl RequestsDriver {
         let mut rstate = Vec::new();
         let mut prompt = Vec::new();
         let mut seed = Vec::new();
+        let mut stop = Vec::new();
         let mut rec_tokens = Vec::new();
         let mut rec_pos = Vec::new();
         let mut durable_pos = Vec::new();
@@ -2197,6 +2222,7 @@ impl RequestsDriver {
                     rstate.push((k.clone(), Json::str("new")));
                     prompt.push((k.clone(), Json::Arr(vec![])));
                     seed.push((k.clone(), Json::Null));
+                    stop.push((k.clone(), Json::Null));
                     rec_tokens.push((k.clone(), Json::Arr(vec![])));
                     rec_pos.push((k.clone(), Json::usize(0)));
                     durable_pos.push((k.clone(), Json::usize(0)));
@@ -2216,6 +2242,7 @@ impl RequestsDriver {
                         Json::Arr(rec.prompt.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
                     ));
                     seed.push((k.clone(), Json::Uint(rec.seed)));
+                    stop.push((k.clone(), stop_json(&rec.stop)));
                     rec_tokens.push((
                         k.clone(),
                         Json::Arr(
@@ -2252,7 +2279,6 @@ impl RequestsDriver {
                             .map(|s| {
                                 Json::obj(vec![
                                     ("gen", Json::Uint(s.engine_gen)),
-                                    ("req", Json::Uint(q)),
                                     ("bound", Json::usize(s.bound)),
                                     ("committed", Json::usize(s.committed)),
                                     (
@@ -2278,6 +2304,7 @@ impl RequestsDriver {
             ("rstate", Json::Obj(rstate)),
             ("prompt", Json::Obj(prompt)),
             ("seed", Json::Obj(seed)),
+            ("stop", Json::Obj(stop)),
             ("rec_tokens", Json::Obj(rec_tokens)),
             ("rec_pos", Json::Obj(rec_pos)),
             ("durable_pos", Json::Obj(durable_pos)),
@@ -2297,7 +2324,7 @@ impl RequestsDriver {
                 request,
                 prompt,
                 seed,
-                ..
+                stop,
             } => (
                 "Admit",
                 Json::obj(vec![
@@ -2307,6 +2334,7 @@ impl RequestsDriver {
                         Json::Arr(prompt.iter().map(|&t| Json::Uint(u64::from(t))).collect()),
                     ),
                     ("s", Json::Uint(*seed)),
+                    ("stop", stop_json(stop)),
                 ]),
             ),
             ReqInput::Mount { request } => {
@@ -2403,12 +2431,7 @@ fn export_requests_traces() {
             request: 1,
             prompt: vec![10, 20, 30, 40],
             seed: 42,
-            stop: Stop {
-                max_tokens: u32::MAX,
-                min_tokens: 0,
-                eos: Vec::new(),
-                ignore_eos: false,
-            },
+            stop: trace_open_stop(),
         });
         // Refusal: duplicate admit.
         assert!(matches!(
@@ -2416,12 +2439,7 @@ fn export_requests_traces() {
                 request: 1,
                 prompt: vec![10, 20, 30, 40],
                 seed: 42,
-                stop: Stop {
-                    max_tokens: u32::MAX,
-                    min_tokens: 0,
-                    eos: Vec::new(),
-                    ignore_eos: false,
-                },
+                stop: trace_open_stop(),
             })
 .as_slice(),
             [ReqOutput::Rejected {.. }]
@@ -2617,23 +2635,13 @@ fn export_requests_traces() {
             request: 1,
             prompt: vec![1, 2],
             seed: 7,
-            stop: Stop {
-                max_tokens: u32::MAX,
-                min_tokens: 0,
-                eos: Vec::new(),
-                ignore_eos: false,
-            },
+            stop: trace_open_stop(),
         });
         drv.apply(ReqInput::Admit {
             request: 2,
             prompt: vec![3, 4],
             seed: 9,
-            stop: Stop {
-                max_tokens: u32::MAX,
-                min_tokens: 0,
-                eos: Vec::new(),
-                ignore_eos: false,
-            },
+            stop: trace_open_stop(),
         });
         drv.apply(ReqInput::Mount { request: 1 });
         drv.apply(ReqInput::Mount { request: 2 });
@@ -2793,34 +2801,19 @@ fn export_requests_traces() {
             request: 1,
             prompt: vec![5],
             seed: 1,
-            stop: Stop {
-                max_tokens: u32::MAX,
-                min_tokens: 0,
-                eos: Vec::new(),
-                ignore_eos: false,
-            },
+            stop: trace_open_stop(),
         });
         drv.apply(ReqInput::Admit {
             request: 2,
             prompt: vec![6, 7],
             seed: 2,
-            stop: Stop {
-                max_tokens: u32::MAX,
-                min_tokens: 0,
-                eos: Vec::new(),
-                ignore_eos: false,
-            },
+            stop: trace_open_stop(),
         });
         drv.apply(ReqInput::Admit {
             request: 3,
             prompt: vec![8, 9, 10],
             seed: 3,
-            stop: Stop {
-                max_tokens: u32::MAX,
-                min_tokens: 0,
-                eos: Vec::new(),
-                ignore_eos: false,
-            },
+            stop: trace_open_stop(),
         });
         for q in [1, 2, 3] {
             drv.apply(ReqInput::Mount { request: q });
@@ -2908,6 +2901,224 @@ fn export_requests_traces() {
         drv.lines
     };
     write_jsonl("requests", "pos_multi_req_isolation", &multi_trace);
+
+    // Positive 4: two steps of a request in flight, a cached prefix, a commit of two drafted
+    // positions, a stop at the first of two sampled tokens, forgetting and admission again, a
+    // discard, the loss of a request's steps with its group, and a preemption.
+    let pipelined_trace = {
+        let mut drv = RequestsDriver::new(
+            "pos_pipelined_speculative_stop",
+            vec![0, 1],
+            BTreeMap::from([(1, 3), (2, 2)]),
+        );
+        let eos_stop = Stop {
+            max_tokens: 8,
+            min_tokens: 0,
+            eos: vec![99],
+            ignore_eos: false,
+        };
+        drv.apply(ReqInput::Admit {
+            request: 1,
+            prompt: vec![1, 2, 3],
+            seed: 5,
+            stop: eos_stop.clone(),
+        });
+        drv.apply(ReqInput::Admit {
+            request: 2,
+            prompt: vec![4, 5],
+            seed: 6,
+            stop: trace_open_stop(),
+        });
+        drv.apply(ReqInput::Mount { request: 1 });
+        drv.apply(ReqInput::Mount { request: 2 });
+
+        // The contexts found request 1's first two positions cached.
+        drv.apply(ReqInput::Mapped {
+            request: 1,
+            prefix: 2,
+        });
+        // Refusal: a prefix that reaches the record's end leaves no position to compute.
+        assert!(matches!(
+            drv.apply(ReqInput::Mapped {
+                request: 2,
+                prefix: 2,
+            })
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
+        ));
+
+        // Two steps in flight; a third is refused past max_in_flight.
+        drv.apply(ReqInput::Launch {
+            request: 1,
+            bound: 1,
+        });
+        drv.apply(ReqInput::Launch {
+            request: 1,
+            bound: 3,
+        });
+        assert!(matches!(
+            drv.apply(ReqInput::Launch {
+                request: 1,
+                bound: 1,
+            })
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
+        ));
+        // Refusal: a request with steps in flight is not preempted.
+        assert!(matches!(
+            drv.apply(ReqInput::Preempt { request: 1 }).as_slice(),
+            [ReqOutput::Rejected { .. }]
+        ));
+        // Rank 0 finishes the oldest step, then the next; rank 1 the oldest.
+        drv.apply(ReqInput::RankFinish {
+            request: 1,
+            rank: 0,
+        });
+        drv.apply(ReqInput::RankFinish {
+            request: 1,
+            rank: 0,
+        });
+        drv.apply(ReqInput::RankFinish {
+            request: 1,
+            rank: 1,
+        });
+        drv.apply(ReqInput::ContextCommit {
+            request: 1,
+            committed: 1,
+        });
+        drv.apply(ReqInput::RankFinish {
+            request: 1,
+            rank: 1,
+        });
+        // Refusal: the second step reserved 3 positions.
+        assert!(matches!(
+            drv.apply(ReqInput::ContextCommit {
+                request: 1,
+                committed: 4,
+            })
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
+        ));
+        drv.apply(ReqInput::ContextCommit {
+            request: 1,
+            committed: 2,
+        });
+        // The oldest step reaches the record's end: one token.
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 1,
+            tokens: vec![7],
+            named_outputs: BTreeMap::new(),
+        });
+        // Refusal: the second step's two positions past the end sampled two tokens.
+        assert!(matches!(
+            drv.apply(ReqInput::RecordCommitTokens {
+                request: 1,
+                tokens: vec![8],
+                named_outputs: BTreeMap::new(),
+            })
+            .as_slice(),
+            [ReqOutput::Rejected { .. }]
+        ));
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 1,
+            tokens: vec![8, 9],
+            named_outputs: BTreeMap::new(),
+        });
+        // Two more sampled tokens, the first an end-of-sequence token: the record keeps it and
+        // ends there.
+        drv.apply(ReqInput::Launch {
+            request: 1,
+            bound: 2,
+        });
+        for r in [0, 1] {
+            drv.apply(ReqInput::RankFinish {
+                request: 1,
+                rank: r,
+            });
+        }
+        drv.apply(ReqInput::ContextCommit {
+            request: 1,
+            committed: 2,
+        });
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 1,
+            tokens: vec![99, 10],
+            named_outputs: BTreeMap::new(),
+        });
+        // An ended record leaves; its id is admitted again and discarded.
+        drv.apply(ReqInput::Forget { request: 1 });
+        drv.apply(ReqInput::Admit {
+            request: 1,
+            prompt: vec![1, 2, 3],
+            seed: 5,
+            stop: eos_stop,
+        });
+        assert!(matches!(
+            drv.apply(ReqInput::Forget { request: 1 }).as_slice(),
+            [ReqOutput::Rejected { .. }]
+        ));
+        drv.apply(ReqInput::Discard { request: 1 });
+        drv.apply(ReqInput::Forget { request: 1 });
+
+        // Request 2's committed step is lost with its group before the record takes it.
+        drv.apply(ReqInput::Launch {
+            request: 2,
+            bound: 2,
+        });
+        for r in [1, 0] {
+            drv.apply(ReqInput::RankFinish {
+                request: 2,
+                rank: r,
+            });
+        }
+        drv.apply(ReqInput::ContextCommit {
+            request: 2,
+            committed: 2,
+        });
+        drv.apply(ReqInput::Lose { request: 2 });
+        drv.apply(ReqInput::Mount { request: 2 });
+        drv.apply(ReqInput::Preempt { request: 2 });
+        drv.apply(ReqInput::Mount { request: 2 });
+        drv.apply(ReqInput::Launch {
+            request: 2,
+            bound: 2,
+        });
+        for r in [0, 1] {
+            drv.apply(ReqInput::RankFinish {
+                request: 2,
+                rank: r,
+            });
+        }
+        drv.apply(ReqInput::ContextCommit {
+            request: 2,
+            committed: 2,
+        });
+        drv.apply(ReqInput::RecordCommitTokens {
+            request: 2,
+            tokens: vec![11],
+            named_outputs: BTreeMap::new(),
+        });
+        drv.apply(ReqInput::Launch {
+            request: 2,
+            bound: 1,
+        });
+        for r in [1, 0] {
+            drv.apply(ReqInput::RankFinish {
+                request: 2,
+                rank: r,
+            });
+        }
+        drv.apply(ReqInput::ContextCommit {
+            request: 2,
+            committed: 1,
+        });
+        drv.apply(ReqInput::RecordFinish {
+            request: 2,
+            named_outputs: BTreeMap::new(),
+        });
+        drv.lines
+    };
+    write_jsonl("requests", "pos_pipelined_speculative_stop", &pipelined_trace);
 
     // Negative 1: partial-rank ContextCommit claimed accepted (violates Q1/barrier).
     let mut neg1 = prefill_decode_trace.clone();
