@@ -9,7 +9,10 @@ build-backend = "setuptools.build_meta"
 
 # The repository's Python environment. This project is what `uv sync` builds
 # and installs: the `evoserve` executable, onto the environment's `bin/`, with
-# the development and test tools beside it. Its Python packages are
+# the development and test tools beside it. A non-editable install of it (`pip
+# install`, `uv pip install`, a wheel) is EvoServe's installation: the
+# executables and, in `<prefix>/share/evoserve`, the sources they serve with
+# (`setup.py`). Its Python packages are
 # the workspace's members (`[tool.uv.workspace]`). The compile cache keeps its
 # own locked environment (`backends/compile/python`), the one place a compiler
 # runs Python.
@@ -126,13 +129,18 @@ cache-keys = [
 ]
 
 [tool.setuptools]
-# This distribution ships the executables alone; its Python packages are the
-# workspace's members.
+# This distribution ships the executables and their sysroot (`setup.py`); its
+# Python packages are the workspace's members.
 packages = []
 
 # The executables of an EvoServe deployment, installed onto PATH:
 # - `evoserve`: `serve` (node daemon), `stats` (probe series), `storage-server`,
-#   and hidden `engine` worker processes. Links zero FFmpeg and zero `hf-hub`.
+#   `sysroot`, and hidden `engine` worker processes. Links zero FFmpeg and zero
+#   `hf-hub`. It is built without its default `live-source` feature: an
+#   installed `evoserve` serves the sysroot installed beside it,
+#   `<prefix>/share/evoserve`, which `setup.py` installs, never the checkout it
+#   was built from. An editable install builds it with the feature
+#   (`setup.py`).
 # - `evoserve-download`: dedicated checkpoint resolution and download subprocess.
 #
 # The media component, the `evoserve-media` process that runs every FFmpeg call,
@@ -147,6 +155,7 @@ packages = []
 [[tool.setuptools-rust.bins]]
 target = "evoserve"
 path = "cli/Cargo.toml"
+args = ["--no-default-features"]
 debug = false
 
 [[tool.setuptools-rust.bins]]

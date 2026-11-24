@@ -125,12 +125,28 @@ impl PreparedModules {
     }
 }
 
-/// The source tree this executable was built from, when it holds a compile environment: what
-/// compiles a source the cache's roots lack. An installation without the tree serves what its
-/// roots hold.
-fn tree() -> Option<PathBuf> {
-    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    tree.join(compile::PROJECT).is_dir().then_some(tree)
+/// The executable's sysroot (`compile::sysroot`), when it holds a compile environment: what
+/// compiles a source the cache's roots lack. A process without one serves what the roots hold,
+/// and states why it compiles nothing.
+fn sysroot() -> Option<&'static Path> {
+    let located = compile::sysroot::locate().and_then(|sysroot| {
+        let project = sysroot.path().join(compile::PROJECT);
+        anyhow::ensure!(
+            project.is_dir(),
+            "the sysroot {} (named by {}) holds no compile environment at {}",
+            sysroot.path().display(),
+            sysroot.origin(),
+            project.display()
+        );
+        Ok(sysroot.path())
+    });
+    match located {
+        Ok(sysroot) => Some(sysroot),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "this host compiles no kernel");
+            None
+        }
+    }
 }
 
 /// What a module of a process that holds no device is keyed for: its keys only name the modules a
@@ -297,7 +313,7 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
         .join("compile-jobs");
     let jobs = Jobs::new(
         cache,
-        tree().as_deref(),
+        sysroot(),
         options,
         slots,
         directory.join("pins"),

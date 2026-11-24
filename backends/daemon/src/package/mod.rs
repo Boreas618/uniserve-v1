@@ -141,20 +141,25 @@ impl Package {
         address: &str,
     ) -> anyhow::Result<(Self, BTreeMap<PathBuf, Content>)> {
         let (address, directory, commit) = checkout(cache, address)?;
+        // The executable's sysroot holds the built-in packages the package is served with, and
+        // the lockfile whose registry versions a package outside it resolves to.
+        let sysroot = compile::sysroot::locate()?.path();
         // The built-in packages and the commit of the repository the directory lies in (a run of
         // git) are read on threads of their own while the package is: none reads what another
         // writes.
         let (read, files, commit, builtins) = std::thread::scope(|scope| {
-            let builtins =
-                scope.spawn(|| service::logging::timed("builtins", compile::package::builtins));
+            let builtins = scope.spawn(|| {
+                service::logging::timed("builtins", || compile::package::builtins(sysroot))
+            });
             let commit = match commit {
                 Some(commit) => scope.spawn(move || Some(commit)),
                 None => scope.spawn(|| head_commit(&directory)),
             };
             // Resolving writes the lockfile of a package that has none, which the files then
             // hold.
-            let read = service::logging::timed("source", || compile::package::source(&directory))
-                .with_context(|| format!("resolving the package in {}", directory.display()));
+            let read =
+                service::logging::timed("source", || compile::package::source(&directory, sysroot))
+                    .with_context(|| format!("resolving the package in {}", directory.display()));
             let files = read.as_ref().ok().map(|_| {
                 service::logging::timed("files", || compile::package::package_files(&directory))
             });
@@ -175,7 +180,7 @@ impl Package {
         };
         let mut package = Self::from_files(files, source)?;
         // A package read from its directory is served with the built-in packages of this
-        // executable's source tree as they are now; a revision restores the ones it recorded.
+        // executable's sysroot as they are now; a revision restores the ones it recorded.
         package.config.builtins = Some(builtins?);
         Ok((package, source_files))
     }
@@ -266,7 +271,9 @@ impl Package {
         package.config.package = config.package;
         package.config.builtins = match config.builtins {
             Some(builtins) => Some(builtins),
-            None => Some(compile::package::builtins()?),
+            None => Some(compile::package::builtins(
+                compile::sysroot::locate()?.path(),
+            )?),
         };
         Ok(package)
     }
@@ -715,7 +722,8 @@ mod tests {
         );
         let address = directory.to_string_lossy().into_owned();
         let first = Package::read(&address).unwrap();
-        let first_source = compile::package::source(&directory).unwrap();
+        let first_source =
+            compile::package::source(&directory, std::path::Path::new(proto::WORKSPACE)).unwrap();
         assert!(
             first_source
                 .files
@@ -741,7 +749,8 @@ mod tests {
             std::fs::write(path, contents).unwrap();
         }
         let read = Package::read(&address).unwrap();
-        let read_source = compile::package::source(&directory).unwrap();
+        let read_source =
+            compile::package::source(&directory, std::path::Path::new(proto::WORKSPACE)).unwrap();
         assert_eq!(read.source.digest, first.source.digest);
         assert_eq!(read_source.digest, first_source.digest);
         assert_eq!(
@@ -755,7 +764,9 @@ mod tests {
 
         std::fs::write(directory.join("python/build.py"), "import triton\n").unwrap();
         assert_ne!(
-            compile::package::source(&directory).unwrap().digest,
+            compile::package::source(&directory, std::path::Path::new(proto::WORKSPACE))
+                .unwrap()
+                .digest,
             first_source.digest
         );
     }

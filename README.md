@@ -45,7 +45,21 @@ For multi-host RDMA KV transfers, see [docs/nixl.md](docs/nixl.md) and [docs/moo
 
 ## Installation
 
-From the repository root:
+EvoServe installs into a Python environment, a prefix the serving user can write. From the repository root:
+
+```bash
+rustup toolchain install
+uv venv --python /usr/bin/python3.12 /opt/evoserve
+uv pip install --python /opt/evoserve/bin/python .
+export PATH=/opt/evoserve/bin:$PATH
+cargo fetch --manifest-path "$(evoserve sysroot)/Cargo.toml"
+# For video generation and media inputs, the media component beside it:
+# uv pip install --python /opt/evoserve/bin/python ./backends/media/package
+```
+
+The installation holds the executables in `/opt/evoserve/bin` and their sysroot in `/opt/evoserve/share/evoserve`: the built-in packages, the packages a deployment composes, and the compile environment's project, which the engines create on their first kernel compile. `evoserve sysroot` prints it. The installation depends on no checkout: the repository it was installed from can be moved, edited or removed. `cargo fetch` puts the registry crates the packages build with into Cargo's cache, from which the engines build every package module offline ([docs/configuration.md](docs/configuration.md#sysroot)).
+
+For development, from the repository root:
 
 ```bash
 rustup toolchain install
@@ -54,7 +68,7 @@ uv sync --locked --python /usr/bin/python3.12 --extra dev --extra test
 # Add --extra media for the media component (video generation, media inputs)
 ```
 
-`uv run evoserve ...` builds and runs the `evoserve` binary in `.venv`. Native libraries (NVIDIA driver, NCCL, CUPTI) are discovered through the standard loader paths; see [backends/compile/python/README.md](backends/compile/python/README.md) for the compile environment.
+`uv run evoserve ...` builds and runs the `evoserve` binary in `.venv`, an editable install: a development build, which serves this checkout as its live source, as every Cargo build of `evoserve` here does (`target/release/evoserve`). `EVOSERVE_SYSROOT=<directory>` names another sysroot for any build. Native libraries (NVIDIA driver, NCCL, CUPTI) are discovered through the standard loader paths; see [backends/compile/python/README.md](backends/compile/python/README.md) for the compile environment.
 
 EvoServe serves text without the media component. Video generation and requests with image, audio or video inputs need it: `evoserve-media`, a separate GPL-3.0-or-later package ([License](#license)) that `--extra media` builds and installs into the environment beside `evoserve` (or `uv pip install ./backends/media/package` into any environment). Without it, a video deployment's start is refused and a media input fails, each with an error naming the component and how to install it ([docs/configuration.md](docs/configuration.md#media-component)).
 
@@ -88,12 +102,40 @@ To update a running deployment (options, schedules, models, or a new `evoserve` 
 
 ### Serve FastH3 video generation
 
-Video generation needs the media component installed ([Installation](#installation)). Published multi-GPU layouts live under `configs/minimax_h3/` (see [docs/minimax_h3/minimax_h3.md](docs/minimax_h3/minimax_h3.md) for deployment sizing, precision, and two-host setup):
+Video generation needs the media component installed ([Installation](#installation)). A video deployment composes the MiniMax-H3 package, which the sysroot holds, by path: on four GPUs of one host, a Ulysses4 denoiser and a TP4 text encoder,
 
 ```bash
-cp -r configs/minimax_h3/ulysses4 fasth3
-# Set [package] name and admin_config in fasth3/Cargo.toml, then:
-evoserve serve fasth3
+cargo new fasth3 && cd fasth3
+sysroot=$(evoserve sysroot)
+cat >> Cargo.toml <<TOML
+evoserve = { path = "$sysroot/sdk/evoserve" }
+minimax-h3 = { path = "$sysroot/packages/models/minimax-h3" }
+
+[package.metadata.evoserve]
+model = "FastVideo/FastVideo-FastH3-8-Step-V2"
+served_model_name = "FastH3"
+admin_config = { host = "127.0.0.1", port = 8000 }
+
+[[package.metadata.evoserve.worker_groups]]
+id = "model"
+ranks = ["cuda:0-3"]
+queue_depth = 6
+
+[package.metadata.evoserve.worker_groups.blocks.transformer]
+sequence_parallel = { kind = "ulysses", ulysses_degree = 4 }
+
+[package.metadata.evoserve.worker_groups.blocks.text_encoder]
+tensor_parallel_size = 4
+
+[package.metadata.evoserve.worker_groups.blocks.video_decoder]
+distribution = "temporal_units"
+
+[package.metadata.evoserve.worker_groups.blocks.audio_decoder]
+distribution = "temporal_units"
+TOML
+echo 'fn main() { minimax_h3::register(); }' > src/main.rs
+
+evoserve serve .
 
 curl --fail-with-body --max-time 600 \
   http://127.0.0.1:8000/v1/videos/sync \
@@ -101,6 +143,8 @@ curl --fail-with-body --max-time 600 \
   -d '{"model":"FastH3","prompt":"A clear stream flows through a green forest while birds sing.","size":"1344x768","seconds":5,"seed":1000}' \
   --output forest.mp4
 ```
+
+The published multi-GPU layouts under `configs/minimax_h3/` (see [docs/minimax_h3/minimax_h3.md](docs/minimax_h3/minimax_h3.md) for deployment sizing, precision, and two-host setup) are packages of a checkout, which name the packages beside them by relative paths: serve one where it lies (`evoserve serve configs/minimax_h3/ulysses8`, with its `admin_config` set), or state its options in a package of your own as above.
 
 ## HTTP and Admin API
 

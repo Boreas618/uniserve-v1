@@ -5,7 +5,8 @@
 //! its own image, and `storage-server`, whose commands are its crate's own. A daemon that moves
 //! to a new image therefore starts its next engines from that image: what makes an engine of
 //! another build run is that the daemon's image changed. `stats` reads a serving deployment's
-//! time series from its daemon.
+//! time series from its daemon, and `sysroot` prints the directory of the sources every process
+//! of the executable serves with (`compile::sysroot`).
 //!
 //! `main` parses the command line and runs its command. `serve` installs tracing and builds the
 //! Tokio runtime; its module hands the policy package it reads to `daemon::serve` with a
@@ -73,6 +74,11 @@ fn main() -> Result<std::process::ExitCode> {
         }
         Command::StorageServer(args) => storage_server::command::run(*args, &cli.log.levels())
             .map(|()| std::process::ExitCode::SUCCESS),
+        Command::Sysroot => {
+            // The path alone on standard output, so a shell substitutes it as a directory.
+            println!("{}", compile::sysroot::locate()?.path().display());
+            Ok(std::process::ExitCode::SUCCESS)
+        }
     }
 }
 

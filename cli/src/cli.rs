@@ -10,7 +10,8 @@
 //! levels, are global; each command declares its own. `serve` takes the address
 //! of a package, a crate whose `Cargo.toml` states the deployment's options in
 //! `[package.metadata.evoserve]` (`daemon::package::Package`); no option comes
-//! from the command line.
+//! from the command line. `sysroot` prints the directory of the sources the
+//! executable serves with (`compile::sysroot`).
 
 use clap::{Args, Parser, Subcommand};
 use service::logging;
@@ -75,6 +76,11 @@ pub(crate) enum Command {
     /// The Storage Server of this host and the operator's commands against
     /// it.
     StorageServer(Box<storage_server::command::Args>),
+    /// Print the sysroot this executable serves with: the directory of the built-in packages,
+    /// the packages a deployment names by path and the compile environment. It is
+    /// `EVOSERVE_SYSROOT` when set, else the checkout of a development build, else
+    /// `<prefix>/share/evoserve` of the installation whose `<prefix>/bin` holds the executable.
+    Sysroot,
 }
 
 /// `evoserve serve`'s arguments: the package's address, and the descriptors a caller or the
@@ -184,6 +190,7 @@ mod tests {
                 Command::Stats(_) => "stats",
                 Command::Engine(_) => "engine",
                 Command::StorageServer(_) => "storage-server",
+                Command::Sysroot => "sysroot",
             };
             assert_eq!(name, expected);
         }

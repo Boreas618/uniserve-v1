@@ -46,10 +46,11 @@ jobs:
       - run: .venv/bin/python -m pytest -m "unit and not gpu"
 
   # The source release installed as a user receives it: the tracked files of the revision,
-  # unpacked apart from the checkout, installed into a fresh environment, its executables run and
-  # its license metadata read with the source removed (`tools/release/install_check.sh`). The
-  # optional `evoserve-media` needs FFmpeg 8.1 with libx264, which the runner lacks, so this
-  # installation holds the other executables.
+  # unpacked apart from the checkout, installed into a fresh environment, its executables run, its
+  # sysroot and the README's video quickstart package resolved, and its license metadata read with
+  # the source removed (`tools/release/install_check.sh`). The optional `evoserve-media` needs
+  # FFmpeg 8.1 with libx264, which the runner lacks, so this installation holds the other
+  # executables.
   install:
     runs-on: ubuntu-latest
     steps:
