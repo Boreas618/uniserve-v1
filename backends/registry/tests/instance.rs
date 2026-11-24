@@ -643,7 +643,7 @@ fn model_objects_with(
     objects.register_backend(TestTensor {
         launched: Arc::clone(&launched),
     });
-    objects.register_backend_service(TestDevice::default(), Access::Write);
+    objects.register_backend_service(TestDevice, Access::Write);
     objects.register_backend(TestModule { launched });
     objects.register_service::<dyn RequestStoreObject>(Box::new(TestRequests), Access::Read);
     objects

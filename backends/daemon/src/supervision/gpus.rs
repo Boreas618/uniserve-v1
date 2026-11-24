@@ -269,10 +269,10 @@ pub(crate) fn physical(ordinal: u32) -> Result<u32, String> {
     if let Ok(index) = entry.parse::<u32>() {
         return Ok(index);
     }
-    if entry.starts_with("GPU-") {
-        if let Some(minor) = nvidia_minor_for_uuid(Path::new("/proc/driver/nvidia/gpus"), entry) {
-            return Ok(minor);
-        }
+    if entry.starts_with("GPU-")
+        && let Some(minor) = nvidia_minor_for_uuid(Path::new("/proc/driver/nvidia/gpus"), entry)
+    {
+        return Ok(minor);
     }
     Err(format!(
         "CUDA_VISIBLE_DEVICES names device {entry}, which is neither an integer ordinal nor a \
