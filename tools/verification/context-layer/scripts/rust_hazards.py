@@ -68,13 +68,8 @@ tlc_drive = _load_module("_ctx_haz_tlc_drive", HERE / "tlc_drive.py")
 
 Mutation = shared_hazards.Mutation
 CONTEXTS = "core/src/contexts"
-MODEL = shared_hazards.ModelSpec(
-    name="context-layer",
-    core_modules=tlc_drive.CORE_MODULES,
-    core_dirs=("contexts",),
-    harness_rs="",
-    hazards=(),
-)
+# The machine the hazards change (`shared_hazards.copy_core_subset`).
+CORE_ROOTS = ("contexts",)
 
 # The device-side sibling of `KeepLive`: the fused commit operator names, for
 # a row of a step of a stride above one, the block holding the state after the
@@ -1149,7 +1144,7 @@ def build(
     `None`, or an error message as the second element on failure.
     """
     src = tmp / "src"
-    shared_hazards.copy_core_subset(MODEL, src)
+    shared_hazards.copy_core_subset(CORE_ROOTS, src)
     shared_hazards.apply_mutations(src, mutations)
 
     lib = tmp / "libevoserve_core.rlib"

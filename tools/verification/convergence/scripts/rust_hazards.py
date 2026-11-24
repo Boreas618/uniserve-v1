@@ -716,14 +716,7 @@ def run_case(
 
                 if core_muts:
                     src_dir = tmp_path / "src"
-                    dummy_model = shared_hazards.ModelSpec(
-                        name="convergence",
-                        core_modules=("collections", "machine"),
-                        core_dirs=("updater",),
-                        harness_rs="",
-                        hazards=(),
-                    )
-                    shared_hazards.copy_core_subset(dummy_model, src_dir)
+                    shared_hazards.copy_core_subset(("updater",), src_dir)
                     for mut in core_muts:
                         rel = mut.target[len("core:") :]
                         target_file = src_dir / rel
@@ -807,14 +800,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rust-haz-conv-base-") as base_tmp:
         base_path = Path(base_tmp)
         base_src = base_path / "src"
-        dummy_model = shared_hazards.ModelSpec(
-            name="convergence",
-            core_modules=("collections", "machine"),
-            core_dirs=("updater",),
-            harness_rs="",
-            hazards=(),
-        )
-        shared_hazards.copy_core_subset(dummy_model, base_src)
+        shared_hazards.copy_core_subset(("updater",), base_src)
         base_rlib = base_path / "libevoserve_core.rlib"
         res_base_lib = compile_core_rlib(base_src, base_rlib, deps_tuple)
         if res_base_lib.returncode != 0:

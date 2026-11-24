@@ -60,82 +60,44 @@ class ModelSpec:
     """Rust-side hazard verification spec for one `evoserve-core` model."""
 
     name: str
-    # Module filenames under core/src/ needed to compile the minimal lib.rs.
-    core_modules: tuple[str, ...]
-    # Extra top-level files/dirs under core/src/ (e.g. "updater", "buffer_pool").
-    core_dirs: tuple[str, ...]
+    # The top-level modules of `core/src/` the model's Rust code exercises; the crate built for
+    # it holds these and every module they reach (`copy_core_subset`).
+    roots: tuple[str, ...]
     # Rust safety harness source compiled as an executable linking `evoserve_core`.
     harness_rs: str
     hazards: tuple[HazardSpec, ...]
 
 
-def find_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path, Path]:
-    """Return `(deps_dir, vstd_rlib, verus_builtin_rlib, verus_macros_so)`."""
-    candidates: list[Path] = []
-    if explicit is not None:
-        candidates.append(explicit)
-    for sub in (
-        "target/rust-hazards/debug/deps",
-        "target/debug/deps",
-        "target/verus-hazards/debug/deps",
-        "target/trace-align/debug/deps",
-    ):
-        p = REPO / sub
-        if p.is_dir():
-            candidates.append(p)
+def find_compatible_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path, Path]:
+    """Find a `(deps_dir, vstd, verus_builtin, macros)` triple that rustc accepts.
 
-    for deps in candidates:
-        vstds = sorted(
-            deps.glob("libvstd-*.rlib"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        builtins = sorted(
-            deps.glob("libverus_builtin-*.rlib"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        macros = sorted(
-            deps.glob("libverus_builtin_macros-*.so"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if vstds and builtins and macros:
-            # Prefer a matching pair if multiple hashes exist by testing compile once.
-            for v in vstds:
-                for b in builtins:
-                    return deps, v, b, macros[0]
-
-    # Build once into target/rust-hazards if no pre-built Verus deps exist yet.
-    target_dir = REPO / "target" / "rust-hazards"
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
-    env = _tool_paths.cargo_env()
+    The candidates are `explicit`, then the debug dependencies of the workspace's target
+    directory (`$CARGO_TARGET_DIR`, by default `target/`), where `cargo build -p vstd` puts them
+    when no candidate holds a usable triple.
+    """
+    target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+    candidates = [p for p in (explicit, target / "debug" / "deps") if p is not None]
+    if found := _probe_verus_deps(candidates):
+        return found
     subprocess.run(
         ["cargo", "build", "-p", "vstd", "--offline"],
         cwd=REPO,
-        env=env,
+        env=_tool_paths.cargo_env(),
         check=True,
         capture_output=True,
         text=True,
     )
-    return find_verus_deps(target_dir / "debug" / "deps")
+    if found := _probe_verus_deps(candidates):
+        return found
+    raise RuntimeError(
+        "Could not locate compatible compiled vstd/verus_builtin/verus_builtin_macros rlibs "
+        f"in {', '.join(map(str, candidates))}; pass --deps-dir."
+    )
 
 
-def find_compatible_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path, Path]:
-    """Find a `(deps_dir, vstd, verus_builtin, macros)` triple that rustc accepts."""
-    candidates: list[Path] = []
-    if explicit is not None:
-        candidates.append(explicit)
-    for sub in (
-        "target/rust-hazards/debug/deps",
-        "target/debug/deps",
-        "target/verus-hazards/debug/deps",
-        "target/trace-align/debug/deps",
-    ):
-        p = REPO / sub
-        if p.is_dir():
-            candidates.append(p)
-
+def _probe_verus_deps(candidates: list[Path]) -> tuple[Path, Path, Path, Path] | None:
+    """The first triple of `candidates` with which rustc compiles a `verus!` probe."""
+    candidates = [p for p in candidates if p.is_dir()]
     rustc = _tool_paths.find_rustc()
     with tempfile.TemporaryDirectory(prefix="verus-dep-probe-") as tmp:
         probe = Path(tmp) / "probe.rs"
@@ -175,37 +137,107 @@ def find_compatible_verus_deps(explicit: Path | None) -> tuple[Path, Path, Path,
                         )
                         if res.returncode == 0:
                             return deps, v, b, m
-    raise RuntimeError(
-        "Could not locate compatible compiled vstd/verus_builtin/verus_builtin_macros rlibs. "
-        "Run `cargo check -p evoserve-core` first or pass --deps-dir."
-    )
+    return None
 
 
-def copy_core_subset(model: ModelSpec, dest_src: Path) -> None:
-    """Copy the shipped core files for `model` into `dest_src` and synthesize `lib.rs`."""
-    core_src = REPO / "core" / "src"
+CORE_SRC = REPO / "core" / "src"
+
+# `pub mod NAME;` and `pub use NAME::...;` of `core/src/lib.rs`, one statement per line.
+_LIB_MOD = re.compile(r"^pub mod (\w+);$")
+_LIB_USE = re.compile(r"^pub use (\w+)::(.*);$")
+
+
+def crate_paths(text: str, crate: str = "crate") -> set[str]:
+    """The first segments of every path below `crate` in Rust source `text`, groups included.
+
+    `crate::a::X`, `crate::{b, c::Y}` and, with `crate="evoserve_core"`, the same paths of a
+    program that links the core all name their first segments (`a`, `b`, `c`).
+    """
+    names = set(re.findall(rf"\b{crate}::(\w+)", text))
+    for group in re.finditer(rf"\b{crate}::\{{", text):
+        depth, item = 1, True
+        for token in re.finditer(r"[{},]|\w+", text[group.end() :]):
+            word = token.group()
+            if word == "{":
+                depth += 1
+            elif word == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif word == ",":
+                item = depth == 1
+            elif item:
+                names.add(word)
+                item = False
+    return names
+
+
+def core_modules(roots: tuple[str, ...]) -> list[str]:
+    """The top-level modules of `core/src/` that `roots` reach, in the order lib.rs declares them.
+
+    A module's files are `core/src/NAME.rs` and every file below `core/src/NAME/`; a module
+    reaches each module one of its files names by a `crate::` path, directly or through a name
+    lib.rs re-exports from it (`crate::Machine` reaches `machine`).
+    """
+    declared: list[str] = []
+    exported: dict[str, str] = {}
+    for line in (CORE_SRC / "lib.rs").read_text().splitlines():
+        if m := _LIB_MOD.match(line):
+            declared.append(m.group(1))
+        elif m := _LIB_USE.match(line):
+            for name in re.findall(r"\w+", m.group(2)):
+                exported[name] = m.group(1)
+
+    reached: set[str] = set()
+    pending: list[str] = []
+    for root in roots:
+        module = root if root in declared else exported.get(root)
+        if module is None:
+            raise ValueError(f"core/src/lib.rs declares or re-exports no {root!r}")
+        pending.append(module)
+    while pending:
+        module = pending.pop()
+        if module in reached:
+            continue
+        reached.add(module)
+        files = [CORE_SRC / f"{module}.rs", *sorted((CORE_SRC / module).rglob("*.rs"))]
+        for file in files:
+            if not file.is_file():
+                continue
+            for name in crate_paths(file.read_text()):
+                target = name if name in declared else exported.get(name)
+                if target is not None and target not in reached:
+                    pending.append(target)
+    return [module for module in declared if module in reached]
+
+
+def copy_core_subset(roots: tuple[str, ...], dest_src: Path, *programs: str) -> None:
+    """Copy into `dest_src` the crate `core/src/` restricted to what a build needs.
+
+    The modules are `roots`, the modules each Rust source of `programs` (a harness or a driver
+    linking the crate) names by an `evoserve_core::` path, and every module these reach
+    (`core_modules`); `lib.rs` is the crate's own with the declarations and re-exports of the
+    other modules left out.
+    """
+    used = {name for program in programs for name in crate_paths(program, "evoserve_core")}
+    modules = core_modules(tuple(roots) + tuple(sorted(used)))
     dest_src.mkdir(parents=True, exist_ok=True)
-    mods: list[str] = []
-    for mod in model.core_modules:
-        src_file = core_src / f"{mod}.rs"
-        if not src_file.is_file():
-            raise FileNotFoundError(f"missing core module {src_file}")
-        shutil.copy2(src_file, dest_src / f"{mod}.rs")
-        mods.append(mod)
-    for d in model.core_dirs:
-        src_dir = core_src / d
-        if not src_dir.is_dir():
-            raise FileNotFoundError(f"missing core dir {src_dir}")
-        shutil.copytree(src_dir, dest_src / d)
-        # A directory of a module copied above holds that module's submodules.
-        if d not in mods:
-            mods.append(d)
-    lib_lines = [
-        "#![allow(dead_code, unused_imports, unused_variables, unused_mut, unreachable_code)]",
-        "#![forbid(unsafe_code)]",
-        *[f"pub mod {m};" for m in mods],
-    ]
-    (dest_src / "lib.rs").write_text("\n".join(lib_lines) + "\n")
+    for module in modules:
+        if (CORE_SRC / f"{module}.rs").is_file():
+            shutil.copy2(CORE_SRC / f"{module}.rs", dest_src / f"{module}.rs")
+        if (CORE_SRC / module).is_dir():
+            shutil.copytree(CORE_SRC / module, dest_src / module)
+
+    kept: list[str] = []
+    for line in (CORE_SRC / "lib.rs").read_text().splitlines():
+        declared = _LIB_MOD.match(line) or _LIB_USE.match(line)
+        if declared and declared.group(1) not in modules:
+            # A module's attribute (its `#[cfg(...)]`) goes with it.
+            while kept and kept[-1].startswith("#["):
+                kept.pop()
+            continue
+        kept.append(line)
+    (dest_src / "lib.rs").write_text("\n".join(kept) + "\n")
 
 
 def apply_mutations(root: Path, mutations: tuple[Mutation, ...]) -> None:
@@ -245,7 +277,7 @@ def build_and_run_case(
     with tempfile.TemporaryDirectory(prefix=f"rust-haz-{model.name}-") as tmp:
         tmp_path = Path(tmp)
         src_dir = tmp_path / "src"
-        copy_core_subset(model, src_dir)
+        copy_core_subset(model.roots, src_dir, model.harness_rs)
         if hazard is not None:
             try:
                 apply_mutations(src_dir, hazard.mutations)
@@ -506,8 +538,7 @@ fn main() {
 
 REGISTRY_MODEL = ModelSpec(
     name="registry",
-    core_modules=("fault", "handles", "registry"),
-    core_dirs=(),
+    roots=("registry",),
     harness_rs=REGISTRY_HARNESS_RS,
     hazards=(
         HazardSpec(
@@ -866,8 +897,7 @@ fn main() {
 
 REQUESTS_MODEL = ModelSpec(
     name="requests",
-    core_modules=("collections", "handles", "fault", "machine", "requests"),
-    core_dirs=(),
+    roots=("requests",),
     harness_rs=REQUESTS_HARNESS_RS,
     hazards=(
         HazardSpec(

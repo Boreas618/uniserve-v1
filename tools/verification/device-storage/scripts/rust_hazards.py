@@ -88,14 +88,8 @@ sys.path.insert(0, str(VERIF_DIR))
 shared_hazards = _load_module("_ds_haz_shared", VERIF_DIR / "rust_hazards.py")
 tool_paths = _load_module("_ds_haz_tool_paths", VERIF_DIR / "tool_paths.py")
 
-CORE_MODULES = ("collections", "machine", "sha256", "key")
-CORE_MODEL = shared_hazards.ModelSpec(
-    name="device-storage",
-    core_modules=CORE_MODULES,
-    core_dirs=("device_storage",),
-    harness_rs="",
-    hazards=(),
-)
+# The machine the hazards change; its crate is built with what the harness and Verus need.
+CORE_ROOTS = ("device_storage",)
 
 # The server's guards of the three Transfer Server and restart hazards, checked verbatim
 # in `backends/storage-server/src/` so that a change to them is seen.
@@ -965,7 +959,7 @@ def run_case(
     with tempfile.TemporaryDirectory(prefix="rust-haz-ds-") as tmp:
         tmp_path = Path(tmp)
         src_dir = tmp_path / "src"
-        shared_hazards.copy_core_subset(CORE_MODEL, src_dir)
+        shared_hazards.copy_core_subset(CORE_ROOTS, src_dir, HARNESS_RS)
         if hazard is not None:
             try:
                 shared_hazards.apply_mutations(src_dir, hazard.mutations)
@@ -1059,7 +1053,7 @@ def run_spec_case(hazard: SpecHazard | None) -> tuple[bool, str]:
     )
     with tempfile.TemporaryDirectory(prefix="verus-ds-") as tmp:
         src_dir = Path(tmp) / "src"
-        shared_hazards.copy_core_subset(CORE_MODEL, src_dir)
+        shared_hazards.copy_core_subset(CORE_ROOTS, src_dir)
         if hazard is None:
             rc, out = run_verus(src_dir, function)
             verified = re.search(

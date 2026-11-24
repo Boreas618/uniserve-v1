@@ -57,8 +57,6 @@ def _load_shared_tlc_drive():
 
 shared_tlc_drive = _load_shared_tlc_drive()
 
-CORE_MODULES = ("collections", "handles", "fault", "machine", "scheduler")
-
 TRACE_EXPORTER_RS = r"""
 use std::collections::BTreeMap;
 use evoserve_core::fault::Fault;
@@ -475,8 +473,7 @@ def main() -> int:
         name="scheduler-trace",
         model_dir="tools/verification/scheduler",
         configs=(),
-        core_modules=CORE_MODULES,
-        core_dirs=(),
+        roots=("scheduler",),
         driver_rs=TRACE_EXPORTER_RS,
     )
 

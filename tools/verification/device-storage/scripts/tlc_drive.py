@@ -117,8 +117,6 @@ ALL_CONFIGS: tuple[str, ...] = (
 
 # The modules of `core/src/` the machine needs: the machine and its collections, and
 # the content address of a tensor's key with the digest it is built on.
-CORE_MODULES = ("collections", "machine", "sha256", "key")
-
 # ---------------------------------------------------------------------------
 # The simulated specification: `DeviceStorage`'s actions with the arguments the
 # machine's inputs state, each a named operator so that TLC prints it with its
@@ -751,14 +749,7 @@ def compile_executor(
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
     rustc = tool_paths.find_rustc()
     src_dir = tmp_path / "src"
-    model = shared_hazards.ModelSpec(
-        name="device-storage",
-        core_modules=CORE_MODULES,
-        core_dirs=("device_storage",),
-        harness_rs="",
-        hazards=(),
-    )
-    shared_hazards.copy_core_subset(model, src_dir)
+    shared_hazards.copy_core_subset(("device_storage",), src_dir, EXECUTOR_RS)
     externs = [
         "-L",
         f"dependency={deps}",

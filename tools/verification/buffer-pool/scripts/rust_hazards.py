@@ -1095,8 +1095,7 @@ fn main() {
 
 BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
     name="buffer-pool",
-    core_modules=("collections", "handles", "fault", "key", "sha256", "storage", "machine"),
-    core_dirs=("buffer_pool",),
+    roots=("buffer_pool",),
     harness_rs=BUFFER_POOL_HARNESS_RS,
     hazards=(
         shared_hazards.HazardSpec(

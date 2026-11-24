@@ -54,8 +54,6 @@ def _load_shared_tlc_drive():
 
 shared_tlc_drive = _load_shared_tlc_drive()
 
-CORE_MODULES = ("collections", "handles", "fault", "machine", "scheduler")
-
 # ---------------------------------------------------------------------------
 # Parse config constants (`Stall`, `Order`, `Prompt`, `Total`) from MC_*.{cfg,tla}
 # ---------------------------------------------------------------------------
@@ -1325,8 +1323,7 @@ def run_scheduler_replay(deps_tuple: tuple[Path, Path, Path, Path], seed: int) -
             ("MC_Step", 25, 35),
             ("MC_Starve", 25, 35),
         ),
-        core_modules=CORE_MODULES,
-        core_dirs=(),
+        roots=("scheduler",),
         driver_rs=SCHEDULER_DRIVER_RS,
     )
     with tempfile.TemporaryDirectory(prefix="tlc-drive-scheduler-") as tmp:
@@ -1359,8 +1356,7 @@ def run_executor_replay(deps_tuple: tuple[Path, Path, Path, Path], seed: int) ->
         name="executor",
         model_dir="tools/verification/scheduler",
         configs=(("MC_Executor", 30, 40),),
-        core_modules=CORE_MODULES,
-        core_dirs=(),
+        roots=("scheduler",),
         driver_rs=EXECUTOR_DRIVER_RS,
     )
     with tempfile.TemporaryDirectory(prefix="tlc-drive-executor-") as tmp:

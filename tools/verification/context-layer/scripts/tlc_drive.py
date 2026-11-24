@@ -78,10 +78,6 @@ shared_drive = _load_module(
 )
 tlc_sim = _load_module("_ctx_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
 
-# The core modules the contexts module depends on (`key` names the SHA-256
-# chain digests; `sha256` computes them).
-CORE_MODULES = ("collections", "machine", "key", "sha256")
-
 ALL_CONFIGS: tuple[str, ...] = (
     "MC_Text",
     "MC_Hybrid",
@@ -1439,16 +1435,7 @@ def compile_driver(
     """Compiles the isolated `evoserve_core` crate and the replay driver."""
     deps = deps_tuple[0]
     src_dir = tmp_path / "src"
-    shared_hazards.copy_core_subset(
-        shared_hazards.ModelSpec(
-            name="context-layer",
-            core_modules=CORE_MODULES,
-            core_dirs=("contexts",),
-            harness_rs="",
-            hazards=(),
-        ),
-        src_dir,
-    )
+    shared_hazards.copy_core_subset(("contexts",), src_dir)
 
     core_rlib = tmp_path / "libevoserve_core.rlib"
     res = subprocess.run(
