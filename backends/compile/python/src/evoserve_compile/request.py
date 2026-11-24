@@ -180,4 +180,6 @@ class Request:
                     for name, value in table.items()
                     if name != "constants"
                 }
-        raise SystemExit(f"the tuning data {data} has no configuration of {self.key}")
+        raise SystemExit(
+            f"the tuning data {data} has no configuration of {self.key}"
+        )

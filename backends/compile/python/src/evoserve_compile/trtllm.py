@@ -226,16 +226,16 @@ def build(
 ) -> None:
     """Compiles the package's entry unit and ``code`` into ``module.so``.
 
-    The entry unit ``unit`` is the source's file that defines its C entry. Every unit reads the
-    launch code's definitions and ``definitions``; the entry unit also reads
-    ``entry_definitions``, the constants it is compiled for. The
-    include path is what every native compile gets (:func:`cuda.includes`:
-    the kernel library's directory, which holds the generated ABI headers
-    and the shared C++ sources), ``includes`` (a staged library's headers)
-    and then the data tree's :data:`INCLUDES`; launch code with a cubin path
-    defines it as :data:`CUBINS`. Every unit is C++17 in the language its
-    file names, as FlashInfer's own build compiles it, and lets device code
-    call constexpr host functions, as CUTLASS's headers need.
+    The entry unit ``unit`` is the source's file that defines its C entry.
+    Every unit reads the launch code's definitions and ``definitions``; the
+    entry unit also reads ``entry_definitions``, the constants it is compiled
+    for. The include path is what every native compile gets
+    (:func:`cuda.includes`: the kernel library's directory, which holds the
+    generated ABI headers and the shared C++ sources), ``includes`` (a staged
+    library's headers) and then the data tree's :data:`INCLUDES`; launch code
+    with a cubin path defines it as :data:`CUBINS`. Every unit is C++17 in the
+    language its file names, as FlashInfer's own build compiles it, and lets
+    device code call constexpr host functions, as CUTLASS's headers need.
 
     The module links the driver API beside the CUDA runtime: trtllm-gen's
     launcher calls `cuModuleLoadData`, `cuModuleGetFunction` and
@@ -784,12 +784,12 @@ def build_routed_gemm(
         )
         enums = enumerations([declarations])
         options = {
-            name: resolve(value, enums)
-            for name, value in selected.items()
+            name: resolve(value, enums) for name, value in selected.items()
         }
-        # The MMA tile and the cluster are the module's constants. Under `mTransposeMmaOutput = 1`
-        # (used by every `PermuteGemm1` and `Gemm2` runner), `mTileM` is the weight output-row tile
-        # (`columns`) and `mTileN` is the token tile (`rows`).
+        # The MMA tile and the cluster are the module's constants. Under
+        # `mTransposeMmaOutput = 1` (used by every `PermuteGemm1` and `Gemm2`
+        # runner), `mTileM` is the weight output-row tile (`columns`) and
+        # `mTileN` is the token tile (`rows`).
         rows, columns = request.field("tile")
         cluster_m, cluster_n = request.field("cluster")
         options.update(
