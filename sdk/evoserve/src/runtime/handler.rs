@@ -163,6 +163,84 @@ pub mod http {
                 .map_err(|error| Error::new(format!("HTTP request line is not UTF-8: {error}")))?;
             request_line(line)?;
         }
+        let Some(message) = message(bytes, Framing::Request)? else {
+            return Ok(None);
+        };
+        let (method, path) = request_line(message.start)?;
+
+        Ok(Some((
+            message.consumed,
+            Request {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                headers: message.headers,
+                body: message.body,
+            },
+        )))
+    }
+
+    /// Parses one HTTP/1.1 response from the prefix of `bytes`, as an outbound client reads its
+    /// peer's answer: the status line `HTTP/1.x <status> <reason>`, the headers, and a body
+    /// framed by `Content-Length` or chunked transfer coding.
+    ///
+    /// Returns `Ok(None)` while the response is incomplete, and `Ok(Some((consumed, response)))`
+    /// once it occupies `bytes[..consumed]`.
+    ///
+    /// # Errors
+    ///
+    /// A malformed status line, header or framing, and a response that states no framing: a
+    /// response delimited only by the connection's close cannot be told complete from its bytes.
+    pub fn parse_response(bytes: &[u8]) -> Result<Option<(usize, Response)>> {
+        let Some(message) = message(bytes, Framing::Response)? else {
+            return Ok(None);
+        };
+        let start = message.start;
+        let mut parts = start.splitn(3, ' ');
+        let status = match (parts.next(), parts.next()) {
+            (Some("HTTP/1.0" | "HTTP/1.1"), Some(code)) if code.len() == 3 => code.parse().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| Error::new(format!("malformed HTTP status line {start:?}")))?;
+
+        Ok(Some((
+            message.consumed,
+            Response {
+                status,
+                headers: message.headers,
+                body: message.body,
+            },
+        )))
+    }
+
+    /// Which side's message [`message`] frames: a request without framing has no body; a
+    /// response without framing is refused, but for the statuses that have none.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Framing {
+        Request,
+        Response,
+    }
+
+    /// Whether the response of status line `start` has no body whatever its headers state: a
+    /// `1xx`, `204 No Content` or `304 Not Modified` (RFC 9112 §6.3).
+    fn bodiless(start: &str) -> bool {
+        let code = start.split(' ').nth(1).unwrap_or_default();
+        code.starts_with('1') || code == "204" || code == "304"
+    }
+
+    /// One HTTP/1.1 message (RFC 9112 §2.1) read from the prefix of a connection's bytes.
+    struct Message<'a> {
+        /// The bytes it occupies.
+        consumed: usize,
+        /// Its request line or status line.
+        start: &'a str,
+        /// Its headers, names lowercase.
+        headers: Vec<(String, String)>,
+        /// Its body, chunked transfer coding decoded.
+        body: Vec<u8>,
+    }
+
+    /// One HTTP/1.1 message from the prefix of `bytes`, or `None` while it is incomplete.
+    fn message(bytes: &[u8], framing: Framing) -> Result<Option<Message<'_>>> {
         let Some(head_len) = find_crlf_crlf(bytes) else {
             if bytes.len() > MAX_HEAD_BYTES {
                 return Err(Error::new("HTTP header block exceeds maximum size"));
@@ -173,10 +251,9 @@ pub mod http {
         let head = std::str::from_utf8(&bytes[..head_len])
             .map_err(|error| Error::new(format!("HTTP headers are not UTF-8: {error}")))?;
         let mut lines = head.split("\r\n");
-        let (method, path) = lines
+        let start = lines
             .next()
-            .ok_or_else(|| Error::new("empty HTTP request line"))
-            .and_then(request_line)?;
+            .ok_or_else(|| Error::new("empty HTTP start line"))?;
 
         let mut headers = Vec::new();
         let mut content_length: Option<usize> = None;
@@ -220,19 +297,20 @@ pub mod http {
                 return Ok(None);
             }
             (len, rest[..len].to_vec())
-        } else {
+        } else if framing == Framing::Request || bodiless(start) {
             (0, Vec::new())
+        } else {
+            return Err(Error::new(
+                "an HTTP response states neither Content-Length nor chunked transfer coding",
+            ));
         };
 
-        Ok(Some((
-            head_end + body_consumed,
-            Request {
-                method: method.to_owned(),
-                path: path.to_owned(),
-                headers,
-                body,
-            },
-        )))
+        Ok(Some(Message {
+            consumed: head_end + body_consumed,
+            start,
+            headers,
+            body,
+        }))
     }
 
     fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
@@ -687,4 +765,45 @@ pub fn capabilities() -> Vec<u8> {
 /// The checkpoint's `generation_config.json` bytes, or empty when absent.
 pub fn generation_config() -> Vec<u8> {
     crate::base::generation_config()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::http::{parse_request, parse_response};
+
+    #[test]
+    fn a_response_is_complete_once_its_framed_body_arrived() {
+        let whole = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        assert!(parse_response(&whole[..whole.len() - 1]).unwrap().is_none());
+        let (consumed, response) = parse_response(whole).unwrap().unwrap();
+        assert_eq!(consumed, whole.len());
+        assert_eq!((response.status(), response.bytes()), (200, &b"{}"[..]));
+
+        let chunked = b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\n\r\n\
+                        3\r\nbad\r\n0\r\n\r\n";
+        let (_, response) = parse_response(chunked).unwrap().unwrap();
+        assert_eq!((response.status(), response.bytes()), (503, &b"bad"[..]));
+    }
+
+    #[test]
+    fn a_response_without_framing_is_refused_unless_its_status_has_no_body() {
+        assert!(parse_response(b"HTTP/1.1 200 OK\r\n\r\nrest").is_err());
+        let (_, response) = parse_response(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        assert!(parse_response(b"HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn a_malformed_request_line_is_refused_before_the_head_completes() {
+        assert!(parse_request(b"GET /health HTTP/9.9\r\n").is_err());
+        assert!(parse_request(b"GET  /health HTTP/1.1\r\n").is_err());
+        assert!(
+            parse_request(b"GET /health HTTP/1.1\r\n")
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_request(b"GET / HTTP/1.1\r\nBad Header: x\r\n\r\n").is_err());
+    }
 }
