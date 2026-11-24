@@ -63,7 +63,7 @@ pub trait Machine: Sized {
 /// machine checks each against what it asked for, so a report of something it never asked for,
 /// or an answer to a question it never put, changes nothing.
 ///
-/// A backend must report truthfully what it saw (`specs/core.md` §6.4): a timeout or a peer that
+/// A backend must report truthfully what it saw: a timeout or a peer that
 /// disconnected is not the end of a task, and only the executor's end report or the exit of the
 /// process that ran it is.
 pub trait Backend<M: Machine> {
