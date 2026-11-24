@@ -1,6 +1,7 @@
 [build-system]
 requires = [
-    "setuptools>=70",
+    # PEP 639 license metadata (`license` as an SPDX expression, `license-files`).
+    "setuptools>=77",
     "wheel",
     "setuptools-rust>=1.7",
 ]
@@ -20,6 +21,9 @@ name = "evoserve"
 version = "2.0.0"
 description = "EvoServe: the Rust serving runtime."
 readme = "README.md"
+# The source's license; LICENSE and NOTICE travel in every distribution built from it.
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12,<3.13"
 dependencies = []
 
