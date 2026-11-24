@@ -12,7 +12,8 @@ page into blocks of its own, by a task of the Transfer Server, and the
 request decodes there. Each case compares the greedy tokens of fixed prompts,
 one of several pages with a partial last one, with an undivided deployment's
 on one GPU: a prefill replica generates the first token alone, so the tokens
-after it are the decode replica's, computed over the pages it imported. Each
+after it are the decode replica's, computed over the pages it imported, whose
+first call decodes the first token as the undivided deployment does. Each
 case also reads the decode replica's import counters in the observation store
 (``/admin/query``) once a report counts an import for every request it
 responded and states nothing running or waiting: no import failed.

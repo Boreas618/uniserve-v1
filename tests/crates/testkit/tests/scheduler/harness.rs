@@ -1402,15 +1402,15 @@ impl Harness {
         commits.collect()
     }
 
-    /// The first cache position request `id`'s first prefill after its `skip` earlier batches
-    /// wrote: where the computation of that life of it started, its prefix hit.
+    /// The first cache position request `id`'s first prefill or decode after its `skip` earlier
+    /// batches wrote: where the computation of that life of it started, its prefix hit.
     pub(crate) fn first_written(&self, id: RequestId, skip: usize) -> Option<i32> {
         let batches = self.batches_of(id).into_iter().skip(skip);
-        let prefill = batches
+        let first = batches
             .into_iter()
-            .find(|batch| batch.function == "prefill")?;
-        let row = prefill.requests.iter().position(|of| *of == id)?;
-        let rows = &prefill.columns.rows;
+            .find(|batch| batch.function == "prefill" || batch.function == "decode")?;
+        let row = first.requests.iter().position(|of| *of == id)?;
+        let rows = &first.columns.rows;
         let first = *rows
             .query_offsets
             .get(rows.calls.get(row)?.rows.start as usize)?;
