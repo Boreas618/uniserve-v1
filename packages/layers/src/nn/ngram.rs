@@ -198,6 +198,9 @@ impl NgramEmbedding {
             .iter()
             .map(|shard| (shard.clone(), &[][..]))
             .collect();
+        // The configuration states no shard's rows (each head's prime partition is a stored
+        // tensor), so the read states no extents and takes the shards' own; a dummy load reads
+        // no checkpoint and is given 64 rows a shard.
         let ngram_shape = match weights.format().as_str() {
             "dummy" => vec![held * 64, head_dim],
             _ => Vec::new(),
