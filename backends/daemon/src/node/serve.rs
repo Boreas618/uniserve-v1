@@ -1475,96 +1475,25 @@ impl Node {
         let held = submission.map(|submission| submission.held.clone());
         let ended = match applied {
             Ok(Convergence::Unchanged | Convergence::InPlace) => Ok(()),
-            Ok(Convergence::Update(_)) => loop {
-                phases.borrow_and_update();
-                match leader.update_phase(id) {
-                    Some(Phase::Committed) => {
-                        // A program update that committed in its program form swapped the
-                        // modules' host code alone: its revision's change is a program's.
-                        program = leader.update_status().is_some_and(|update| {
-                            update.update == id
-                                && update.change == proto::admin::ChangeForm::Program
-                        });
-                        break Ok(());
+            Ok(Convergence::Update(_)) => {
+                match Self::follow_update(leader, id, &mut phases, held.as_ref()).await {
+                    Ok(as_program) => {
+                        program = as_program;
+                        Ok(())
                     }
-                    Some(Phase::RolledBack | Phase::Abandoned) | None => {
-                        let reason = leader
-                            .update_status()
-                            .and_then(|update| update.failure)
-                            .map_or_else(
-                                || "the update did not commit".to_owned(),
-                                |failure| format!("{}: {}", failure.kind, failure.reason),
-                            );
-                        break Err(ChangeError::new(reason));
-                    }
-                    Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
+                    Err(refused) => Err(refused),
                 }
-                let interrupted = async {
-                    match &held {
-                        Some(held) => held.cancelled().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    changed = phases.changed() => if changed.is_err() {
-                        break Err(ChangeError::new("the updater ended before the update did"));
-                    },
-                    () = interrupted => {
-                        leader.rollback_update(proto::admin::Failure::new(
-                            proto::admin::FailureKind::Decision,
-                            INTERRUPTED.to_owned(),
-                        ));
-                        break Err(ChangeError::new(INTERRUPTED));
-                    }
-                }
-            },
+            }
             Ok(Convergence::Daemon { config }) => {
                 // The storage servers restart with the daemon's own image, which converges the
                 // revision once it goes on with the deployment.
-                let image = PathBuf::from(crate::supervision::RUNNING_IMAGE);
-                let connection = submission
-                    .and_then(|submission| submission.connection.as_ref())
-                    .map(OwnedFd::try_clone)
-                    .transpose();
-                let executed = match connection {
-                    Ok(connection) => {
-                        let prepared = std::fs::File::open(&image)
-                            .with_context(|| format!("opening the image {}", image.display()))
-                            .and_then(|image| {
-                                let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-                                    .context("opening this daemon's own image")?;
-                                let ctx = self.exec_context(live)?;
-                                Ok((ctx, OwnedFd::from(image), OwnedFd::from(own)))
-                            });
-                        match prepared {
-                            Ok((ctx, image, own)) => {
-                                Box::pin(handoff::exec(
-                                    ctx,
-                                    Some(*config),
-                                    Next::Converge(Change {
-                                        revision: number,
-                                        force,
-                                    }),
-                                    image,
-                                    Some(own),
-                                    connection,
-                                ))
-                                .await
-                            }
-                            Err(error) => Err(error),
-                        }
-                    }
-                    Err(error) => {
-                        Err(anyhow::Error::new(error)
-                            .context("duplicating the command's connection"))
-                    }
+                let change = Change {
+                    revision: number,
+                    force,
                 };
-                match executed {
-                    Ok(never) => match never {},
-                    Err(error) => Err(ChangeError::new(format!(
-                        "the daemon could not execute its next image: {error:#}"
-                    ))),
-                }
+                Err(self
+                    .exec_to_converge(live, *config, change, submission)
+                    .await)
             }
             Err(error) => Err(ChangeError::new(format!(
                 "{:#}",
@@ -1609,6 +1538,108 @@ impl Node {
         ended?;
         let revisions = Arc::clone(&self.revisions);
         revised(move || revisions.record(number)).await
+    }
+
+    /// Waits for the update `id` a change started to end, following its phases (`phases`): `Ok`
+    /// with whether it committed in its program form (a swap of the modules' host code alone), or
+    /// why it did not commit. When the command that submitted the change ends first (`held`), the
+    /// update rolls back.
+    async fn follow_update(
+        leader: &Leader,
+        id: u64,
+        phases: &mut tokio::sync::watch::Receiver<Option<(u64, Phase)>>,
+        held: Option<&CancellationToken>,
+    ) -> Result<bool, ChangeError> {
+        loop {
+            phases.borrow_and_update();
+            match leader.update_phase(id) {
+                Some(Phase::Committed) => {
+                    return Ok(leader.update_status().is_some_and(|update| {
+                        update.update == id && update.change == proto::admin::ChangeForm::Program
+                    }));
+                }
+                Some(Phase::RolledBack | Phase::Abandoned) | None => {
+                    let reason = leader
+                        .update_status()
+                        .and_then(|update| update.failure)
+                        .map_or_else(
+                            || "the update did not commit".to_owned(),
+                            |failure| format!("{}: {}", failure.kind, failure.reason),
+                        );
+                    return Err(ChangeError::new(reason));
+                }
+                Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
+            }
+            let interrupted = async {
+                match held {
+                    Some(held) => held.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                changed = phases.changed() => if changed.is_err() {
+                    return Err(ChangeError::new("the updater ended before the update did"));
+                },
+                () = interrupted => {
+                    leader.rollback_update(proto::admin::Failure::new(
+                        proto::admin::FailureKind::Decision,
+                        INTERRUPTED.to_owned(),
+                    ));
+                    return Err(ChangeError::new(INTERRUPTED));
+                }
+            }
+        }
+    }
+
+    /// Executes this daemon's own image with `config` to converge `change` there, handing it the
+    /// connection of the command that submitted the change; returns only why it could not.
+    async fn exec_to_converge(
+        &self,
+        live: &LiveDeployment,
+        config: Config,
+        change: Change,
+        submission: Option<&Submission>,
+    ) -> ChangeError {
+        let image = PathBuf::from(crate::supervision::RUNNING_IMAGE);
+        let connection = submission
+            .and_then(|submission| submission.connection.as_ref())
+            .map(OwnedFd::try_clone)
+            .transpose();
+        let executed = match connection {
+            Ok(connection) => {
+                let prepared = std::fs::File::open(&image)
+                    .with_context(|| format!("opening the image {}", image.display()))
+                    .and_then(|image| {
+                        let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
+                            .context("opening this daemon's own image")?;
+                        let ctx = self.exec_context(live)?;
+                        Ok((ctx, OwnedFd::from(image), OwnedFd::from(own)))
+                    });
+                match prepared {
+                    Ok((ctx, image, own)) => {
+                        Box::pin(handoff::exec(
+                            ctx,
+                            Some(config),
+                            Next::Converge(change),
+                            image,
+                            Some(own),
+                            connection,
+                        ))
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => {
+                Err(anyhow::Error::new(error).context("duplicating the command's connection"))
+            }
+        };
+        match executed {
+            Ok(never) => match never {},
+            Err(error) => ChangeError::new(format!(
+                "the daemon could not execute its next image: {error:#}"
+            )),
+        }
     }
 
     fn listeners(&self) -> anyhow::Result<[(ListenerHandoff, Vec<OwnedFd>); 3]> {
