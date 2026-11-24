@@ -687,7 +687,7 @@ Cached(h, key) == {k \in DOMAIN pages[h] : pages[h][k].key = key /\ pages[h][k].
 
 \* While an epoch update's targets take a part share (`Part`), the epoch of each engine the
 \* update moves of replica `r` serves the rest of the replica's new requests beside the routed
-\* target, which is a replica of its own beside it (`Replicas::offered`), until the share is whole.
+\* target, which is a replica of its own beside it (`Replicas::excluded`), until the share is whole.
 Beside(r) ==
     IF d.active /\ Part(d.u)
     THEN {Info[d.u.nodes[i].launch].epoch :

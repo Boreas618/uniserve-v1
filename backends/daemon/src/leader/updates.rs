@@ -2042,7 +2042,7 @@ impl Replicas {
 
         // With a part share each target serves as a replica of its own beside the replica it
         // replaces, which serves on in the previous epoch: the new requests of the moved replicas
-        // are split between the two sides (`Replicas::offered`) until the share is whole.
+        // are split between the two sides (`Replicas::excluded`) until the share is whole.
         let mut share = self.epochs().share();
         let mut beside: Vec<Arc<Replica>> = Vec::new();
         let mut routed: Vec<Arc<Replica>> = Vec::new();
