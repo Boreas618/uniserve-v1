@@ -1277,9 +1277,9 @@ mod tests {
     #[test]
     fn observation_snapshot_filters_stats_by_name_and_events_by_kind_id_limit() {
         let stats = br#"[
-            {"time":1,"name":"evoserve_requests_admitted_total","labels":{},"value":1.0,"revision":1},
-            {"time":2,"name":"evoserve_requests_running","labels":{},"value":0.0,"revision":1},
-            {"time":3,"name":"evoserve_requests_admitted_total","labels":{},"value":2.0,"revision":2}
+            {"time":1,"end_ns":1000000001,"name":"evoserve_requests_admitted_total","instrument":"counter","labels":{},"value":1.0,"histogram":null,"revision":1},
+            {"time":2,"end_ns":1000000002,"name":"evoserve_requests_running","instrument":"gauge","labels":{},"value":0.0,"histogram":null,"revision":1},
+            {"time":3,"end_ns":1000000003,"name":"evoserve_requests_admitted_total","instrument":"counter","labels":{},"value":2.0,"histogram":null,"revision":2}
         ]"#;
         let filtered_stats = filter_stats_json(stats, &["evoserve_requests_admitted_total".into()]);
         let parsed: Vec<serde_json::Value> = serde_json::from_slice(&filtered_stats).unwrap();
@@ -1369,7 +1369,7 @@ mod tests {
 
     #[test]
     fn request_policy_isolates_admin_enforces_api_key_limits_and_rejects_malformed_http() {
-        let stats = br#"[{"time":1,"name":"request_success_total","instrument":"counter","labels":{},"value":7.0,"histogram":null,"revision":1}]"#;
+        let stats = br#"[{"time":1,"end_ns":1000000001,"name":"request_success_total","instrument":"counter","labels":{},"value":7.0,"histogram":null,"revision":1}]"#;
         // The daemon's side of the admin statement's cursor: its first fetch reads the row, its
         // next none.
         let fetched = std::sync::atomic::AtomicBool::new(false);

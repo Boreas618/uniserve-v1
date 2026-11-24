@@ -814,7 +814,7 @@ fn a_statement_waiting_for_its_rows_delays_neither_metrics_nor_another_statement
 
     // A scrape and another statement are answered meanwhile. The scrape reads the exported
     // series through a cursor over `metrics`, which the daemon answers with its rows, then none.
-    let rows = br#"[{"time":1795678971000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
+    let rows = br#"[{"time":1795678971000000000,"end_ns":1795678972000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
     handle_bytes(
         &mut requests,
         2,
