@@ -93,7 +93,7 @@ pub(crate) struct Work {
     /// beside serving is instantiated here, on the capture thread, stating those bytes, so that
     /// the serving thread's first replay of it after the switch only launches it. Any other
     /// bucket's graph is instantiated at its first replay, if one ever comes.
-    pub(crate) working_set: BTreeMap<Key, u64>,
+    pub(crate) working_set: BTreeMap<Key, Option<u64>>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
 }

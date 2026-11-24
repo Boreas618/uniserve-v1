@@ -1514,7 +1514,7 @@ impl Thread {
 
         // The serving generation's working set: every bucket a runner replayed. Their graphs of
         // the generation are instantiated on the capture thread, before they serve.
-        let working_set: BTreeMap<Key, u64> = self
+        let working_set: BTreeMap<Key, Option<u64>> = self
             .runners
             .iter()
             .enumerate()

@@ -236,9 +236,12 @@ pub struct Costs {
     /// The host time of the instantiation of the captured segments, at the graph's first
     /// replay; zero before it.
     pub instantiate: Duration,
-    /// The device bytes the instantiation took, as the device's free memory fell across it at
-    /// the graph's first replay; zero before it and for graphs that hold no device.
-    pub bytes: u64,
+    /// The device bytes the instantiation took, as the device's free memory fell across the
+    /// bucket's first instantiation in the process (zero when it took no new 2 MiB chunk of the
+    /// driver's), or the figure of the bucket's graph a recaptured graph replaces
+    /// ([`Graph::instantiate`]); `None` while no instantiation of the bucket was measured, and
+    /// for graphs that hold no device.
+    pub bytes: Option<u64>,
     /// The segments of the graph: one more than its graph breaks.
     pub segments: usize,
     /// The kernel nodes one replay of the graph launches.
@@ -868,9 +871,9 @@ impl Graphs {
     /// The serving generation's working set (Denning 1968): every bucket it replayed at least
     /// once, each with the device bytes its serving graph's instantiation took
     /// ([`Costs::bytes`]), which a graph captured again for it states in its place.
-    pub(crate) fn working_set(&self) -> Vec<(Bucket, u64)> {
+    pub(crate) fn working_set(&self) -> Vec<(Bucket, Option<u64>)> {
         let state = self.state.borrow();
-        let mut buckets: Vec<(Bucket, u64)> = state
+        let mut buckets: Vec<(Bucket, Option<u64>)> = state
             .uses
             .iter()
             .filter(|(_, uses)| **uses > 0)
@@ -1433,7 +1436,7 @@ impl Graphs {
         costs: &mut Costs,
     ) -> Result<()> {
         let first = executable.renewed().is_none();
-        let measured = first && costs.bytes == 0;
+        let measured = first && costs.bytes.is_none();
         let free = match measured {
             true => device.memory_info()?.free,
             false => 0,
@@ -1442,7 +1445,7 @@ impl Graphs {
         if executable.refresh()? && first {
             costs.instantiate = began.elapsed();
             if measured {
-                costs.bytes = free.saturating_sub(device.memory_info()?.free);
+                costs.bytes = Some(free.saturating_sub(device.memory_info()?.free));
             }
         }
         Ok(())
@@ -1757,7 +1760,7 @@ impl Graphs {
         let costs = Costs {
             capture,
             instantiate: Duration::ZERO,
-            bytes: 0,
+            bytes: None,
             segments: executable.segments(),
             kernel_nodes: executable.kernel_nodes(),
         };
