@@ -831,7 +831,7 @@ mod tests {
             r#"
             [[worker_groups]]
             id = "media"
-            ranks = ["cpu*2", "rank-1/cpu", "rank-1/cuda:1"]
+            ranks = ["cpu*2", "host-1/cpu", "host-1/cuda:1"]
             queue_depth = 2
 
             [worker_groups.blocks.muxer]
@@ -846,8 +846,8 @@ mod tests {
             vec![
                 rank("engine", "cpu"),
                 rank("engine", "cpu"),
-                rank("rank-1", "cpu"),
-                rank("rank-1", "cuda:1"),
+                rank("host-1", "cpu"),
+                rank("host-1", "cuda:1"),
             ]
         );
     }
