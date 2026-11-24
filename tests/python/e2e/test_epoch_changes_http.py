@@ -1036,7 +1036,9 @@ def _rollback_reads_back_evicted_blocks(server: Server, prompt: str) -> None:
         _fill(server, 0)
         _fault(server, trial)
 
-    assert _executing(server) == previous
+    # The leader's last sample may be the failed target's, taken before the
+    # rollback promoted the previous epoch: read one taken after it.
+    assert _executing(server, after=admin.now(server)) == previous
     response, found = _found(server, lambda: _chat(server, prompt))
     assert response == original
     assert found["host_hits"] > 0, (
