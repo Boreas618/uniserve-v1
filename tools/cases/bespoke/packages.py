@@ -35,14 +35,22 @@ CONFIGURATIONS = {
     "qwen-tp4ep": {"ranks": "cuda:0-3", "tp": 4, "draft": 0, "experts": True},
 }
 
+# The directory of each package a deployment composes, in the repository.
+PACKAGE_DIRS = {
+    "qwen36": "packages/models/qwen36",
+    "f16-weights": "tests/packages/f16-weights",
+    "chunked-gated-delta": "tests/packages/chunked-gated-delta",
+    "deepseek-v41": "packages/models/deepseek-v41",
+    "minimax-h3": "packages/models/minimax-h3",
+    "latency": "packages/probes/latency",
+}
+
 # Module deployments for Engine (a): (base config, dependencies, main() calls).
+# Qwen3.6's MTP drafter is part of its model package, which drafts when the
+# configuration states draft tokens (`qwen-mtp-module`).
 MODULE: dict[str, tuple[str, list[str], list[str]]] = {
     "qwen-tp1-module": ("qwen-tp1", ["qwen36"], ["qwen36::register();"]),
-    "qwen-mtp-module": (
-        "qwen-mtp",
-        ["qwen36-mtp"],
-        ["qwen36_mtp::register();"],
-    ),
+    "qwen-mtp-module": ("qwen-mtp", ["qwen36"], ["qwen36::register();"]),
     "qwen-f16": (
         "qwen-tp1",
         ["qwen36", "f16-weights"],
@@ -60,13 +68,13 @@ def dependencies(packages: list[str]) -> list[str]:
     """The dependency lines of a deployment composed of `packages`."""
     if not packages:
         return []
-    lines = [f'{p} = {{ path = "{ROOT}/packages/{p}" }}' for p in packages]
+    lines = [f'{p} = {{ path = "{ROOT}/{PACKAGE_DIRS[p]}" }}' for p in packages]
     return lines + [f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}']
 
 
 def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
     lines = [
-        "# Case 4 (artifacts/cases/bespoke/protocol.md),",
+        "# Case 4 (artifacts/cases/bespoke/protocol.md, revision 1),",
         f"# engine (a), configuration {name}. Written by ../../packages.py.",
         "[package]",
         f'name = "bespoke-{name}"',
@@ -148,14 +156,18 @@ def dsv41() -> None:
             shutil.rmtree(directory)
         (directory / "src").mkdir(parents=True)
         deps = [
-            f'deepseek-v41 = {{ path = "{ROOT}/packages/deepseek-v41" }}',
+            "deepseek-v41 = "
+            f'{{ path = "{ROOT}/{PACKAGE_DIRS["deepseek-v41"]}" }}',
             f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}',
         ]
         if with_probes:
-            deps.insert(1, f'latency = {{ path = "{ROOT}/packages/latency" }}')
+            deps.insert(
+                1, f'latency = {{ path = "{ROOT}/{PACKAGE_DIRS["latency"]}" }}'
+            )
         head = "\n".join(
             [
-                f"# Case 4 engine (c) ({dirname}), written by packages.py.",
+                f"# Case 4 (revision 1) engine (c) ({dirname}),",
+                "# written by packages.py.",
                 "[package]",
                 'name = "deepseek-v41-flash"',
                 'version = "0.1.0"',
@@ -204,11 +216,7 @@ def video() -> None:
     """Writes engine (b)'s deployments from the tree's ulysses4 layout."""
     source = HERE.parents[2] / "configs" / "minimax_h3" / "ulysses4"
     toml = (source / "Cargo.toml").read_text()
-    groups = toml[
-        toml.index("[[package.metadata.evoserve.worker_groups]]") : toml.index(
-            "# A deployment is a repository"
-        )
-    ]
+    groups = toml[toml.index("[[package.metadata.evoserve.worker_groups]]") :]
     for name, c in VIDEO.items():
         directory = PACKAGES / name
         if directory.exists():
@@ -216,7 +224,7 @@ def video() -> None:
         (directory / "src").mkdir(parents=True)
         head = "\n".join(
             [
-                "# Case 4 (artifacts/cases/bespoke/protocol.md),",
+                "# Case 4 (artifacts/cases/bespoke/protocol.md, revision 1),",
                 f"# engine (b), {c['served']} on four GB200. "
                 "Written by ../../packages.py.",
                 "[package]",
@@ -226,7 +234,8 @@ def video() -> None:
                 "publish = false",
                 "",
                 "[dependencies]",
-                f'minimax-h3 = {{ path = "{ROOT}/packages/minimax-h3" }}',
+                "minimax-h3 = "
+                f'{{ path = "{ROOT}/{PACKAGE_DIRS["minimax-h3"]}" }}',
                 f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}',
                 "",
                 "[package.metadata.evoserve]",

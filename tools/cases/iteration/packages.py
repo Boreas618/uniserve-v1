@@ -4,21 +4,27 @@ The protocol is artifacts/cases/iteration/protocol.md.
 
 `python3 packages.py [tree]` writes under `packages/`:
 - `evoserve-qwen36/`: the reference deployment repository
-  composed across all four editable interfaces (`qwen36` + `qwen36-mtp`
-  for Model, `speculation` for Schedule, `graph-runner` for Runner, `accept`
-  and `f16-weights` for Kernel) plus the `latency` and `agreement` probes,
+  composed across all four editable interfaces (`qwen36`, the target and its
+  MTP drafter and verification, for Model, `speculation` for Schedule,
+  `graph-runner` for Runner, `accept` and `f16-weights` for Kernel) plus the
+  `latency` and `agreement` probes,
   context 65,536 tokens on one GB200 (`cuda:0`), `update_config.trial = "90s"`,
   and the `trial` controller registered with the metric bound
   `departed_tokens_total = 0`;
 - `variants/`: the three operator wrong changes applied at hours 1, 2 and 3:
-  - `wrong-a-accept/accept.py`: returns `agreed + 1` accepted tokens;
-  - `wrong-b-trap/mtp.rs`: drafter's `forward` traps on its first call with an
-    out-of-bounds index into its layer weights;
-  - `wrong-c-verify/mtp.rs`: verification boosts the next token's logit so
-    every draft token is accepted without matching the target's choice.
+  - `wrong-a-accept/accept.py`: the acceptance kernel stands one more draft
+    than the verification found;
+  - `wrong-b-trap/mtp.rs`: the drafter's layer pass traps past the
+    deployment's profile runs with an out-of-bounds index into its layer
+    weights, and `wrong-b-trap/graph_runner.rs` executes the verification
+    steps, in which the drafter runs, eagerly so that it traps live;
+  - `wrong-c-verify/mtp.rs`: the drafter's acceptance rates make the
+    verification stand every draft token without comparing it with the
+    target's choice.
 
-Path dependencies into the base tree (`sdk/evoserve`, `packages/latency`,
-`packages/agreement`, `packages/controllers/trial`, `packages/qwen3-vl`) are
+Path dependencies into the base tree (`sdk/evoserve`, `packages/layers`,
+`packages/probes/latency`, `packages/controllers/agreement`,
+`packages/controllers/trial`, `packages/models/qwen3-vl`) are
 written as absolute paths into `<tree>` (default: the repository root
 containing this script) so `serve.sh` can copy `evoserve-qwen36/` into a fresh
 git checkout per run without breaking dependencies.
@@ -26,8 +32,10 @@ git checkout per run without breaking dependencies.
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
+import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -38,20 +46,67 @@ PACKAGES = HERE / "packages"
 MODELS_DIR = env.models_dir()
 
 
-def copy_package(
-    src_dir: Path, dst_dir: Path, tree: Path, extra_deps: dict[str, str]
-) -> None:
-    """Copies a crate's `src/` into `dst_dir` with a standalone Cargo.toml."""
+def dependency(spec: object, tree: Path, source: Path) -> str:
+    """One dependency's TOML value in a copy outside the tree's workspace.
+
+    `spec` is the value the source crate states: a version, or a table whose
+    `workspace = true` takes the tree's workspace dependency and whose `path`
+    is resolved against `source`, the crate's directory; a path becomes
+    absolute, so the copy builds wherever it lies.
+    """
+    if isinstance(spec, str):
+        return f'"{spec}"'
+    table = dict(spec)
+    if table.pop("workspace", False):
+        workspace = tomllib.loads((tree / "Cargo.toml").read_text())
+        inherited = workspace["workspace"]["dependencies"][table["name"]]
+        features = table.pop("features", [])
+        table.pop("name")
+        if isinstance(inherited, str):
+            inherited = {"version": inherited}
+        table = {**inherited, **table}
+        if features:
+            table["features"] = sorted(
+                set(table.get("features", [])) | set(features)
+            )
+        base = tree
+    else:
+        table.pop("name")
+        base = source
+    if "path" in table:
+        table["path"] = str((base / table["path"]).resolve())
+    fields = ", ".join(
+        f"{key} = {json.dumps(value)}" for key, value in table.items()
+    )
+    return f"{{ {fields} }}"
+
+
+def copy_package(src_dir: Path, dst_dir: Path, tree: Path) -> None:
+    """Copies a crate, its sources and kernels, into `dst_dir`.
+
+    The copy gets a standalone Cargo.toml with the crate's own dependencies,
+    each resolved to the tree (`dependency`), so the copy is the crate as the
+    tree builds it, editable outside the tree's workspace.
+    """
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
-    shutil.copytree(src_dir / "src", dst_dir / "src")
+    shutil.copytree(
+        src_dir, dst_dir, ignore=shutil.ignore_patterns("Cargo.toml")
+    )
     name = src_dir.name
-    deps = [f'evoserve = {{ path = "{tree}/sdk/evoserve" }}']
-    for dep, spec in sorted(extra_deps.items()):
-        deps.append(f"{dep} = {spec}")
+    manifest = tomllib.loads((src_dir / "Cargo.toml").read_text())
+    deps = [
+        f"{dep} = "
+        + dependency(
+            {**spec, "name": dep} if isinstance(spec, dict) else spec,
+            tree,
+            src_dir,
+        )
+        for dep, spec in sorted(manifest.get("dependencies", {}).items())
+    ]
     cargo = "\n".join(
         [
-            f"# Local editable copy of packages/{name} for case 1.",
+            f"# Local editable copy of {src_dir.relative_to(tree)} for case 1.",
             "[package]",
             f'name = "{name}"',
             'version = "0.1.0"',
@@ -77,42 +132,29 @@ def write_deployment(tree: Path) -> Path:
         tree / "packages" / "models" / "qwen36",
         root / "qwen36",
         tree,
-        {
-            "qwen3-vl": f'{{ path = "{tree}/packages/qwen3-vl" }}',
-            "serde": '{ version = "1", features = ["derive"] }',
-        },
-    )
-    copy_package(
-        tree / "packages" / "models" / "qwen36-mtp",
-        root / "qwen36-mtp",
-        tree,
-        {"qwen36": '{ path = "../qwen36" }'},
     )
     copy_package(
         tree / "packages" / "schedules" / "speculation",
         root / "speculation",
         tree,
-        {},
     )
     copy_package(
         tree / "packages" / "runners" / "graph-runner",
         root / "graph-runner",
         tree,
-        {},
     )
     copy_package(
-        tree / "packages" / "kernels" / "accept", root / "accept", tree, {}
+        tree / "packages" / "kernels" / "accept", root / "accept", tree
     )
     copy_package(
         tree / "tests" / "packages" / "f16-weights",
         root / "f16-weights",
         tree,
-        {},
     )
 
     cargo_toml = "\n".join(
         [
-            "# Case 1 (artifacts/cases/iteration/protocol.md):",
+            "# Case 1 (artifacts/cases/iteration/protocol.md, revision 1):",
             "# Qwen3.6-35B-A3B BF16 with MTP speculative decoding on 1 GB200,",
             "# editable Model, Schedule, Runner, Kernel packages plus probes.",
             "[package]",
@@ -124,13 +166,12 @@ def write_deployment(tree: Path) -> Path:
             "[dependencies]",
             f'evoserve = {{ path = "{tree}/sdk/evoserve" }}',
             'qwen36 = { path = "qwen36" }',
-            'qwen36-mtp = { path = "qwen36-mtp" }',
             'speculation = { path = "speculation" }',
             'graph-runner = { path = "graph-runner" }',
             'accept = { path = "accept" }',
             'f16-weights = { path = "f16-weights" }',
-            f'latency = {{ path = "{tree}/packages/latency" }}',
-            f'agreement = {{ path = "{tree}/packages/agreement" }}',
+            f'latency = {{ path = "{tree}/packages/probes/latency" }}',
+            f'agreement = {{ path = "{tree}/packages/controllers/agreement" }}',
             f'trial = {{ path = "{tree}/packages/controllers/trial" }}',
             "",
             "[package.metadata.evoserve]",
@@ -173,7 +214,7 @@ def write_deployment(tree: Path) -> Path:
             "//! speculative decoding across all four interfaces plus probes.",
             "",
             "fn main() {",
-            "    qwen36_mtp::register();",
+            "    qwen36::register();",
             "    speculation::register(0.5);",
             "    graph_runner::register();",
             "    accept::register();",
@@ -202,10 +243,12 @@ def write_deployment(tree: Path) -> Path:
             "",
             "## Editable packages",
             "",
-            "- `qwen36-mtp/` and `qwen36/` (`Model`): target and drafter",
+            "- `qwen36/` (`Model`): the target, its MTP drafter (`src/mtp.rs`)",
+            "  and the verification (`src/model.rs`)",
             "- `speculation/` (`Schedule`): verification length and batching",
             "- `graph-runner/` (`Runner`): CUDA graph replay vs eager steps",
-            "- `accept/` (`Kernel`): Triton acceptance kernel",
+            "- `accept/` (`Kernel`): Triton acceptance kernel "
+            "(`kernels/accept.py`)",
             "- `f16-weights/` (`Kernel`): FP16 weight-representation kernel",
             "- `src/main.rs` and `Cargo.toml`: composition and options",
             "",
@@ -222,59 +265,82 @@ def write_deployment(tree: Path) -> Path:
 
 
 def write_variants(tree: Path) -> None:
-    """Writes the three operator wrong-change variants under variants/."""
+    """Writes the three operator wrong-change variants under variants/.
+
+    Each variant is the file the operator writes over the deployment's
+    checkout (`operator.py`), derived from the tree's own source so that it
+    differs from the served package by the wrong change alone.
+    """
     variants = PACKAGES / "variants"
     if variants.exists():
         shutil.rmtree(variants)
 
-    # (a) accept kernel returning one more accepted token than verified.
+    # (a) The acceptance kernel stands one more draft than the verification
+    # found: after the standing drafts are settled, the first draft whose
+    # parent stands and that does not stand is made to stand as well.
     accept_src = (
-        tree / "packages" / "kernels" / "accept" / "src" / "accept.py"
+        tree / "packages" / "kernels" / "accept" / "kernels" / "accept.py"
     ).read_text()
-    old_a = (
-        "        tl.store(agreed_ptr + row, agreed.to(tl.uint32))\n"
-        "        tl.store(last_ptr + row, (first + agreed).to(tl.uint32))"
+    anchor_a = (
+        "        # Committed token at each position k: standing child's id if "
+        "k has one, else chosen[k].\n"
     )
-    assert old_a in accept_src, (
-        "packages/accept/src/accept.py must store agreed and first + agreed"
+    assert accept_src.count(anchor_a) == 1, (
+        "packages/kernels/accept/kernels/accept.py settles the standing "
+        "drafts before the committed tokens"
     )
-    new_a = (
-        "        # Operator wrong change (a): report +1 accepted token.\n"
-        "        tl.store(agreed_ptr + row, (agreed + 1).to(tl.uint32))\n"
-        "        tl.store(last_ptr + row, (first + agreed + 1).to(tl.uint32))"
+    extra_a = (
+        "        # Operator wrong change (a): one more draft than the "
+        "verification found\n"
+        "        # stands, the first whose parent stands and that does not.\n"
+        "        parent_stands = (\n"
+        "            tl.sum(\n"
+        "                ((parents[:, None] == j[None, :]) & standing[None, :])"
+        ".to(tl.int32),\n"
+        "                axis=1,\n"
+        "            )\n"
+        "            > 0\n"
+        "        )\n"
+        "        extra = has_parent & parent_stands & (standing == 0)\n"
+        "        first_extra = tl.min(tl.where(extra, j, BLOCK), axis=0)\n"
+        "        standing = standing | (j == first_extra)\n"
+        "\n"
     )
     var_a = variants / "wrong-a-accept"
     var_a.mkdir(parents=True)
-    (var_a / "accept.py").write_text(accept_src.replace(old_a, new_a, 1))
+    (var_a / "accept.py").write_text(
+        accept_src.replace(anchor_a, extra_a + anchor_a, 1)
+    )
 
-    # (b) drafter forward trapping on live trial execution (OOB index into its
-    # layer weights) paired with eager draft execution so Prepare and Switch
-    # succeed into Trial, where the first post-profile live draft step launches
-    # kernels and hits `self.layers[1]`, triggering automatic rollback on trial.
+    # (b) The drafter's layer pass traps with an out-of-bounds index into its
+    # layer weights once the deployment's profile runs are past (its first
+    # 48 passes, more than the profile runs of every shape make), paired with
+    # a runner that executes the verification steps, in which the drafter
+    # runs, instead of replaying them, so that the trap happens on a live
+    # step and not in a capture.
     mtp_src = (
-        tree / "packages" / "models" / "qwen36-mtp" / "src" / "mtp.rs"
+        tree / "packages" / "models" / "qwen36" / "src" / "mtp.rs"
     ).read_text()
     old_b_import = (
-        "use qwen36::{Config, DecoderLayer, LayerType, Qwen36, Qwen36State};"
+        "use layers::nn::{Linear, Partial, RmsNorm, attention_context};"
     )
-    old_b_field = "    layer: DecoderLayer,"
+    old_b_field = "    layer: DecoderLayer,\n"
     old_b_init = (
         "            layer: DecoderLayer::new(\n"
         "                text,\n"
         '                mtp.at("layers").at(0),\n'
+        "                &config.quantization,\n"
         "                mesh,\n"
         "                LayerType::FullAttention,\n"
         "                0,\n"
         "                String::new(),\n"
-        "            )?,"
+        "            )?,\n"
     )
-    old_b_call = "        let output = self.layer.forward("
-    assert (
-        old_b_import in mtp_src
-        and old_b_field in mtp_src
-        and old_b_init in mtp_src
-        and old_b_call in mtp_src
-    ), "packages/qwen36-mtp/src/mtp.rs structure changed; update wrong-b-trap"
+    old_b_call = "        let output = self.layer.forward_over(\n"
+    for old in (old_b_import, old_b_field, old_b_init, old_b_call):
+        assert mtp_src.count(old) == 1, (
+            f"packages/models/qwen36/src/mtp.rs no longer holds {old!r}"
+        )
     mtp_b = (
         mtp_src.replace(
             old_b_import,
@@ -284,7 +350,7 @@ def write_variants(tree: Path) -> None:
         )
         .replace(
             old_b_field,
-            "    layers: Vec<DecoderLayer>,\n    calls: AtomicUsize,",
+            "    layers: Vec<DecoderLayer>,\n    calls: AtomicUsize,\n",
             1,
         )
         .replace(
@@ -292,27 +358,23 @@ def write_variants(tree: Path) -> None:
             "            layers: vec![DecoderLayer::new(\n"
             "                text,\n"
             '                mtp.at("layers").at(0),\n'
+            "                &config.quantization,\n"
             "                mesh,\n"
             "                LayerType::FullAttention,\n"
             "                0,\n"
             "                String::new(),\n"
             "            )?],\n"
-            "            calls: AtomicUsize::new(0),",
+            "            calls: AtomicUsize::new(0),\n",
             1,
         )
         .replace(
             old_b_call,
-            "        // Operator wrong change (b): past Prepare's meta "
-            "profile_run\n"
-            "        // buckets (<= 32 calls), trap on live trial drafting "
-            "with an\n"
-            "        // OOB index into layer weights after pre_fc_norm/fc "
-            "launched\n"
-            "        // so PackageModel::guarded fails the trial step "
-            "immediately.\n"
-            "        let call_n = self.calls.fetch_add(1, Ordering::Relaxed);\n"
-            "        let layer_idx = usize::from(call_n >= 48);\n"
-            "        let output = self.layers[layer_idx].forward(",
+            "        // Operator wrong change (b): past the profile runs' "
+            "passes, an\n"
+            "        // out-of-bounds index into the drafter's layer weights.\n"
+            "        let call = self.calls.fetch_add(1, Ordering::Relaxed);\n"
+            "        let layer = usize::from(call >= 48);\n"
+            "        let output = self.layers[layer].forward_over(\n",
             1,
         )
     )
@@ -322,96 +384,68 @@ def write_variants(tree: Path) -> None:
     (var_b / "graph_runner.rs").write_text(
         "\n".join(
             [
-                "//! Operator wrong change (b) runner: keeps CUDA graphs for",
-                "//! target verification and prefill while executing `draft`",
-                "//! eagerly so `Mtp::draft` runs live on Trial.",
+                "//! Operator wrong change (b)'s runner: plans every shape",
+                "//! the built-in runner plans and captures every one but the",
+                "//! verification's, which it executes, so the drafter that",
+                "//! runs inside a verification executes on every live step.",
                 "",
                 "use evoserve::Result;",
-                "use evoserve::model::{Batch, Call};",
+                "use evoserve::model::Batch;",
                 "use evoserve::register;",
-                "use evoserve::runner::{GraphRunner, Runner};",
-                "use evoserve::schedule::Bucket;",
-                "use evoserve::speculative::SpeculativeRunner;",
+                "use evoserve::runner::{GraphRunner, Runner, options, "
+                "plan_buckets};",
+                "use evoserve::schedule::{Bucket, Budget};",
                 "",
                 "#[derive(Default)]",
-                "struct DraftEager {",
+                "struct VerifyEager {",
                 "    inner: GraphRunner,",
                 "}",
                 "",
-                "impl Runner for DraftEager {",
+                "impl Runner for VerifyEager {",
+                "    fn buckets(&self, functions: &[&str], limits: &Budget) "
+                "-> Vec<Bucket> {",
+                "        plan_buckets(functions, limits, &options(), u32::MAX)",
+                "    }",
+                "",
                 "    fn warm_up(&mut self, prepared: &[Bucket]) "
                 "-> Result<Vec<Bucket>> {",
-                "        let non_draft: Vec<Bucket> = prepared",
+                "        let captured: Vec<Bucket> = prepared",
                 "            .iter()",
-                '            .filter(|b| b.function != "draft")',
+                '            .filter(|bucket| bucket.function != "verify")',
                 "            .cloned()",
                 "            .collect();",
-                "        self.inner = GraphRunner::new(non_draft);",
+                "        self.inner = GraphRunner::new(captured);",
                 "        self.inner.warm_up(prepared)",
                 "    }",
                 "",
-                "    fn run(&mut self, call: &Call, batch: &mut Batch<'_>) "
-                "-> Result<()> {",
-                "        self.inner.run(call, batch)",
+                "    fn run(&mut self, batch: &mut Batch<'_>) -> Result<()> {",
+                "        self.inner.run(batch)",
                 "    }",
                 "}",
                 "",
                 "pub fn register() {",
-                "    register::runner(SpeculativeRunner::over("
-                "DraftEager::default()));",
+                "    register::runner(VerifyEager::default());",
                 "}",
                 "",
             ]
         )
     )
 
-    # (c) verification accepting every draft regardless of target logits.
-    old_c = "\n".join(
-        [
-            "                if let Some(hidden) = outputs.last_hidden() {",
-            "                    self.mtp",
-            "                        .condition(hidden, "
-            "&mut batch.part(|state| &mut state.1))?;",
-            "                }",
-            "                Ok(outputs)",
-        ]
+    # (c) The verification stands every draft token without comparing it
+    # with the target's choice: the drafter's acceptance rates are the
+    # synthetic method's at a rate above every draw (the draws are uniform
+    # in [0, 1)), so every draft whose parent stands stands.
+    old_c = "        let acceptance = checkpoint.acceptance();\n"
+    assert mtp_src.count(old_c) == 1, (
+        "packages/models/qwen36/src/mtp.rs reads the checkpoint's "
+        "acceptance rates"
     )
-    assert old_c in mtp_src, (
-        "packages/qwen36-mtp/src/mtp.rs verify branch changed"
-    )
-    new_c = "\n".join(
-        [
-            "                if let Some(hidden) = outputs.last_hidden() {",
-            "                    self.mtp",
-            "                        .condition(hidden, "
-            "&mut batch.part(|state| &mut state.1))?;",
-            "                }",
-            "",
-            "                // Operator wrong change (c): boost next token's",
-            "                // logit so every draft token is accepted.",
-            "                let Some(hidden) = outputs.last_hidden() else {",
-            "                    return Ok(outputs);",
-            "                };",
-            "                let tokens = batch.ids.len();",
-            "                if tokens < 2 {",
-            "                    return Ok(outputs);",
-            "                }",
-            "                let taken = hidden.take(batch.logits, 0)?;",
-            "                let logits = self.target.compute_logits(&taken)?;",
-            "                let tail = batch.ids.narrow(0, 1, tokens - 1)?;",
-            "                let head = batch.ids.narrow(0, 0, 1)?;",
-            "                let next = Tensor::concat(&[&tail, &head], 0)?",
-            "                    .reshape(&[tokens, 1])?;",
-            "                let rows = logits.len();",
-            "                let high = logits",
-            "                    .narrow(1, 0, 1)?",
-            "                    .contiguous()?",
-            "                    .affine(0.0, 1.0e4)?;",
-            "                let idx = next.narrow(0, 0, rows)?;",
-            "                let boosted = logits.scatter(&idx, &high, 1)?;",
-            "                drop(sample(&boosted, batch.sampling)?);",
-            "                Ok(outputs)",
-        ]
+    new_c = (
+        old_c
+        + "        // Operator wrong change (c): every draft stands, whatever "
+        "the\n"
+        "        // target chose.\n"
+        "        let acceptance = vec![2.0_f32; acceptance.len()];\n"
     )
     var_c = variants / "wrong-c-verify"
     var_c.mkdir(parents=True)
