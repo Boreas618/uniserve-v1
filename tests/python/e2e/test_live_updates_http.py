@@ -1384,14 +1384,16 @@ SHARE_TRIAL = "240s"
 SPLIT_REQUESTS = 8
 
 
-def _target_engine(server: Server, epoch: int) -> dict[str, Any] | None:
-    """The main process of epoch `epoch` that serves, if one does."""
+def _replica_engine(server: Server, ordinal: int) -> dict[str, Any] | None:
+    """The main process replica `ordinal` serves with, if one serves."""
+    generation = admin.replica(server, ordinal).generation
+    if generation is None:
+        return None
     serving = [
         process
         for process in admin.processes(server, group="engine")
-        if process.get("epoch") == epoch and process.get("state") == "serving"
+        if process["generation"] == generation
     ]
-    assert len(serving) <= 1, serving
     return serving[0] if serving else None
 
 
@@ -1442,7 +1444,10 @@ def test_a_part_share_splits_new_requests_and_its_lost_target_serves_again(
                 server, "update", after=applying, phase="trial"
             )
             assert trial.fields["change"] == "epoch", trial.fields
-            target_epoch = int(trial.fields["epoch"])
+            # The target serves as a replica of its own, beside the one it
+            # replaces.
+            target_epoch = admin.replica(server, 1, after=trial.time).epoch
+            assert target_epoch != admin.replica(server, 0).epoch, target_epoch
 
             # Half of the new requests go to the target replica, beside the
             # one it replaces, which serves the rest in the previous epoch.
@@ -1460,7 +1465,9 @@ def test_a_part_share_splits_new_requests_and_its_lost_target_serves_again(
             # The target is lost on trial: the trial goes on, the target
             # started again in its place, and it takes its share again.
             lost_at = admin.now(server)
-            target = _target_engine(server, target_epoch)
+            # The target serves as replica 1, beside replica 0, which it
+            # replaces.
+            target = _replica_engine(server, 1)
             assert target is not None, "no main process serves the target"
             updates.terminate(target["pid"])
             lost = admin.wait_for_log(
@@ -1469,8 +1476,12 @@ def test_a_part_share_splits_new_requests_and_its_lost_target_serves_again(
             print("lost:", lost.fields)
 
             def relaunched() -> bool:
-                serving = _target_engine(server, target_epoch)
-                return serving is not None and serving["pid"] != target["pid"]
+                serving = _replica_engine(server, 1)
+                return (
+                    serving is not None
+                    and serving["pid"] != target["pid"]
+                    and admin.replica(server, 1).state == "serving"
+                )
 
             server.wait_until(
                 relaunched, ADMITTED_S, "the lost target did not serve again"
