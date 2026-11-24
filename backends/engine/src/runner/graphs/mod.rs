@@ -213,6 +213,14 @@ pub trait Forward: Send {
         Ok(())
     }
 
+    /// The graphs the forward computes under, given back once the forward is no longer needed: a
+    /// paired forward's instance returns the graphs beside the runner's it was made over to the
+    /// worker's free list of them (`Runner::reference`). `None` for a forward whose graphs are not
+    /// reused.
+    fn into_graphs(self: Box<Self>) -> Option<Graphs> {
+        None
+    }
+
     /// Writes into `columns`, the bytes of the runner's input tensors in the layout of their
     /// device block, the inputs of an idle step of `bucket`: rows that address no slot, page,
     /// token or request, so a forward over them reads and writes no request's state. A rehearsal
@@ -1913,7 +1921,8 @@ impl Graphs {
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
         cuda.done.record(&cuda.stream)?;
         outputs?;
-        let compared = ops::comparison::lock(&comparison).finish()?;
+        // The comparison reads every compared call's differences once, behind the forward.
+        let compared = ops::comparison::lock(&comparison).finish(&cuda.stream)?;
         Ok(Some(compared))
     }
 

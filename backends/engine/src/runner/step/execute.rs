@@ -446,6 +446,10 @@ impl StepRunner {
 }
 
 impl Forward for StepRunner {
+    fn into_graphs(self: Box<Self>) -> Option<Graphs> {
+        Some(self.graphs)
+    }
+
     fn buckets(&self) -> Vec<Bucket> {
         let policy = lock(&self.policy);
         self.buckets
@@ -970,7 +974,7 @@ impl Runner for StepRunner {
         outputs.get(TOP_IDS).cloned()
     }
 
-    fn kept(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+    fn kept(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
         let kept = match (&self.kept, &self.kept_model) {
             (Some((_, kept)), _) => &kept.model,
             (None, Some((_, kept))) => &kept.model,
@@ -979,14 +983,16 @@ impl Runner for StepRunner {
         if Arc::ptr_eq(kept, &self.model) {
             return Ok(None);
         }
-        Ok(Some(self.paired(Arc::clone(kept), graphs)?))
+        Ok(Some(
+            self.paired(Arc::clone(kept), self.free_graphs(free)?)?,
+        ))
     }
 
     fn packages(&self) -> Option<Arc<dyn ops::Packages>> {
         Some(self.model.packages())
     }
 
-    fn compared(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
+    fn compared(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
         let prepared = match (&self.prepared, &self.next_model) {
             (Some((_, prepared)), _) => &prepared.model,
             (None, Some((_, next))) => &next.model,
@@ -997,7 +1003,9 @@ impl Runner for StepRunner {
         }
         // The prepared model's compared calls take their references from the serving model.
         prepared.replaces(&self.model);
-        Ok(Some(self.paired(Arc::clone(prepared), graphs)?))
+        Ok(Some(
+            self.paired(Arc::clone(prepared), self.free_graphs(free)?)?,
+        ))
     }
 
     /// The capture and rehearsal instances of the serving shape computing with `model`, each
@@ -1083,8 +1091,11 @@ impl Runner for StepRunner {
         }
     }
 
-    fn reference(&self, graphs: Graphs) -> Result<Option<Box<dyn Forward>>> {
-        Ok(Some(self.paired(Arc::clone(&self.model), graphs)?))
+    fn reference(&self, free: &mut Vec<Graphs>) -> Result<Option<Box<dyn Forward>>> {
+        Ok(Some(self.paired(
+            Arc::clone(&self.model),
+            self.free_graphs(free)?,
+        )?))
     }
 
     fn switch_shape(&mut self, number: u64) -> Result<bool> {

@@ -52,6 +52,10 @@ pub(super) struct Thread {
     uncompared: Arc<Mutex<Vec<String>>>,
     comparison_diffs: Arc<Mutex<Vec<f64>>>,
     paired: Arc<AtomicU64>,
+    /// Each runner's free list of graphs beside its own for the instances of its paired forwards
+    /// (`Runner::reference`), made when the worker starts and refilled as each forward ends
+    /// (`Forward::into_graphs`), so a pair makes and destroys no stream or event on this thread.
+    free_lists: Vec<Vec<crate::runner::graphs::Graphs>>,
     /// The functions the generation being prepared changes ([`Reshape`]): what its paired
     /// forwards compare, when it changes the model.
     compared: Vec<String>,
@@ -101,6 +105,7 @@ impl Thread {
         uncompared: Arc<Mutex<Vec<String>>>,
         comparison_diffs: Arc<Mutex<Vec<f64>>>,
         paired: Arc<AtomicU64>,
+        free_lists: Vec<Vec<crate::runner::graphs::Graphs>>,
         fault: Arc<Fault>,
         tables: BlockTables,
         sequences: Arc<Sequences>,
@@ -119,6 +124,7 @@ impl Thread {
             uncompared,
             comparison_diffs,
             paired,
+            free_lists,
             compared: Vec::new(),
             sticky: None,
             fault,
@@ -1016,18 +1022,19 @@ impl Thread {
         // in place, so it is computed by the one paired forward that compares its calls, which
         // reads that state as the history left it.
         if crate::probes::attached(MODEL_FORWARD) {
-            let graphs = runner.graphs();
-            let serving = runner.reference(graphs.beside()?)?;
+            let free = &mut self.free_lists[index];
+            let serving = runner.reference(free)?;
             let sides = match trial {
-                true => runner.kept(graphs.beside()?)?.map(Some),
-                false => runner.compared(graphs.beside()?)?.map(Some),
+                true => runner.kept(free)?.map(Some),
+                false => runner.compared(free)?.map(Some),
             };
-            if let Some(serving) = serving {
-                let other = sides.flatten();
-                let (reference, candidate): (&dyn Forward, &dyn Forward) = match (trial, &other) {
-                    (true, Some(kept)) => (&**kept, &*serving),
-                    (false, Some(prepared)) => (&*serving, &**prepared),
-                    (_, None) => (&*serving, &*serving),
+            if let Some(serving) = &serving {
+                let graphs = runner.graphs();
+                let other = sides.as_ref().and_then(Option::as_ref);
+                let (reference, candidate): (&dyn Forward, &dyn Forward) = match (trial, other) {
+                    (true, Some(kept)) => (&**kept, &**serving),
+                    (false, Some(prepared)) => (&**serving, &**prepared),
+                    (_, None) => (&**serving, &**serving),
                 };
                 let read = |outputs: &[tensor::Tensor]| {
                     runner
@@ -1040,6 +1047,9 @@ impl Thread {
                     self.paired.fetch_add(1, Ordering::Relaxed);
                     close_pair(batch, start, candidate, reference);
                 }
+            }
+            for forward in [serving, sides.flatten()].into_iter().flatten() {
+                self.free_lists[index].extend(forward.into_graphs());
             }
             // The comparison of the changed functions takes inputs of its own.
             if !trial && !self.compared.is_empty() {
@@ -1057,21 +1067,24 @@ impl Thread {
         // them through the serving model itself, launching each changed call under the prepared
         // generation and then again under the kept generation (`ops::comparison::keep`).
         let runner = &self.runners[index];
-        let graphs = runner.graphs();
-        let forward = match runner.compared(graphs.beside()?)? {
+        let free = &mut self.free_lists[index];
+        let forward = match runner.compared(free)? {
             Some(forward) => forward,
-            None => match runner.reference(graphs.beside()?)? {
+            None => match runner.reference(free)? {
                 Some(forward) => forward,
                 None => return Ok(()),
             },
         };
-        // Each call was logged as it was compared; the forward's summary is its count and its
-        // largest difference.
         // Each pair is measured by the serving side's `difference` kernel.
         let judge = runner.packages().ok_or_else(|| {
             Error::Invariant("a runner of a compared forward computes with no packages".to_owned())
         })?;
-        let compared = graphs.compare((&*forward, judge), &bucket, &self.compared)?;
+        let compared = runner
+            .graphs()
+            .compare((&*forward, judge), &bucket, &self.compared);
+        self.free_lists[index].extend(forward.into_graphs());
+        let compared = compared?;
+
         if let Some((calls, largest)) = compared {
             self.paired.fetch_add(1, Ordering::Relaxed);
             if calls > 0 {
@@ -1678,7 +1691,8 @@ impl Thread {
             .ok_or_else(|| Error::Invariant(format!("the worker holds no runner {index}")))?;
         // A runner whose graphs committed and kept a model releases it, and the capture thread
         // captures later generations over instances of the model that serves.
-        if !runner.commit_shape(number)? {
+        let reshaped = runner.commit_shape(number)?;
+        if !reshaped {
             runner.graphs().commit(number)?;
             if !runner.commit_model(number) {
                 return Ok(());
@@ -1690,6 +1704,11 @@ impl Thread {
             runner.capturer(graphs.beside()?)?,
             runner.capturer(graphs.rehearsal()?)?,
         );
+        // Graphs beside a shape the commit replaced lie over that shape's region: the paired
+        // forwards of later generations take graphs beside the committed shape's.
+        if reshaped {
+            self.free_lists[index] = free_list(graphs)?;
+        }
         self.capturer.renew(index, instances)
     }
 
@@ -1836,4 +1855,17 @@ fn close_pair(
     closed.candidates = candidate.candidates;
     closed.reference = Some(Box::new(served));
     crate::probes::close(closed);
+}
+
+/// The free list a worker starts a runner with whose graphs are `graphs`: graphs beside them for
+/// the two instances a paired forward computes with at most at once (the reference and the
+/// candidate of an agreement), made before the runner serves.
+///
+/// # Errors
+///
+/// When a stream or a group's side stream cannot be created.
+pub(super) fn free_list(
+    graphs: &crate::runner::graphs::Graphs,
+) -> Result<Vec<crate::runner::graphs::Graphs>> {
+    Ok(vec![graphs.beside()?, graphs.beside()?])
 }

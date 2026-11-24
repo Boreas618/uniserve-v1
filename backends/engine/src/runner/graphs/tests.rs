@@ -666,21 +666,25 @@ impl Runner for Writes {
 #[test]
 fn a_forward_s_shadow_region_holds_its_largest_call_s_shadow_outputs() {
     // Four rows' fill writes 8192 bytes and each of their normalizations 512: the region holds
-    // the fill's shadow output and its difference's two FP32 numbers, in the bucket of four rows,
-    // not everything the forward writes.
+    // the area the forward's pending differences take (4096 pairs of two FP32 numbers) and the
+    // fill's shadow output, in the bucket of four rows, not everything the forward writes.
+    const DIFFERENCES: u64 = 4096 * 8;
     let writes = Writes::new(2);
     writes.graphs.profile_run(&writes).unwrap();
-    assert_eq!(writes.graphs.shadow_peak(0), 8192 + 8);
+    assert_eq!(writes.graphs.shadow_peak(0), DIFFERENCES + 8192);
 
     // A paired forward compares each call as both kernels ran it, so twenty normalizations of
     // four rows, 10240 bytes in all, take the region no more than one of them does.
     let writes = Writes::new(20);
     writes.graphs.profile_run(&writes).unwrap();
-    assert_eq!(writes.graphs.shadow_peak(0), 8192 + 8);
+    assert_eq!(writes.graphs.shadow_peak(0), DIFFERENCES + 8192);
 
     // What a paired forward's cache writes write in place beyond the profiled forward's is
     // held beside the largest call.
-    assert_eq!(writes.graphs.shadow_peak(12_000), 8192 + 8 + 12_000);
+    assert_eq!(
+        writes.graphs.shadow_peak(12_000),
+        DIFFERENCES + 8192 + 12_000
+    );
 }
 
 #[test]

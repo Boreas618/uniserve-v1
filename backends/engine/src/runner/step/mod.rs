@@ -1235,6 +1235,20 @@ impl StepRunner {
         Ok(bans + content)
     }
 
+    /// Graphs beside the runner's for an instance of a paired forward: the last of `free`, the
+    /// worker's free list of them made at its start, or new ones when it holds none. A paired
+    /// forward launches on the runner's own context and stream (`Graphs::compare`,
+    /// `Graphs::agreement`), so graphs beside them serve any number of paired forwards in turn,
+    /// and the worker returns them to its free list once the forward ended
+    /// (`Forward::into_graphs`): no stream or event is made or destroyed on the serving thread for
+    /// a pair.
+    fn free_graphs(&self, free: &mut Vec<Graphs>) -> Result<Graphs> {
+        match free.pop() {
+            Some(graphs) => Ok(graphs),
+            None => self.graphs.beside(),
+        }
+    }
+
     /// A runner of the serving shape that computes with `model` over `graphs`: one side of an
     /// update's paired forward, over the inputs the serving shape prepared for a batch it
     /// computed (`Runner::compared`, `Runner::reference`).
