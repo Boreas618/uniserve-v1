@@ -24,7 +24,7 @@ EXTENDS ConvergenceTypeInvariant
 (* and the target launches' `head`).                                        *)
 ASSUME HeadsAssumption == \A l \in Launches : Info[l].head \in Worlds
 
-EFields == {"life", "gst", "gen", "next", "numbered", "whole", "shrink", "helloed"}
+EFields == {"life", "gst", "gen", "next", "numbered", "whole", "shrink", "helloed", "update"}
 GStates == {"steady", "preparing", "prepared", "switching", "trial"}
 
 (* The graph table and the released generations after the first `k` items  *)
@@ -402,7 +402,7 @@ LEMMA StreamFrame ==
     BY <1>1, <1>2, <1>3, <1>4 DEF StreamInv, RanInv
 
 LEMMA SameGensLife ==
-  ASSUME NEW e, DOMAIN e = EFields, NEW f \in {"life", "shrink", "helloed"}, NEW v
+  ASSUME NEW e, DOMAIN e = EFields, NEW f \in {"life", "shrink", "helloed", "update"}, NEW v
   PROVE  SameGens(e, [e EXCEPT ![f] = v])
   BY DEF SameGens, EFields
 
@@ -1041,7 +1041,8 @@ LEMMA StepReceive ==
     <2>0. IsHead(l) <=> l \in Worlds
       BY DEF IsHead
     <2>1. CASE m.k = "prepare" /\ e.life = "serving" /\ e.gst = "steady"
-      <3> DEFINE e2 == [e EXCEPT !.gst = "preparing", !.next = e.numbered + 1, !.numbered = e.numbered + 1]
+      <3> DEFINE e2 == [e EXCEPT !.gst = "preparing", !.next = e.numbered + 1, !.numbered = e.numbered + 1,
+                                 !.update = m.n]
       <3>1. eng' = [eng EXCEPT ![l] = e2] /\ UNCHANGED <<stream, graph, released, switching>>
         BY <1>4, <2>1 DEF Receive
       <3>2. LaunchInv(l)'
