@@ -48,10 +48,14 @@ rules:
     cargo deny check bans
     cargo clippy -p evoserve-core --lib --no-deps -- -D warnings
 
+# The Python the repository maintains: the test suites and the tools' scripts (the formal
+# verification scripts keep their own style).
+python_sources := "tests tools/cases tools/ownership tools/naming tools/profile"
+
 [doc("Lint: fmt + clippy + ruff")]
 lint: fmt clippy
-    {{ uv_run }} ruff check tests
-    {{ uv_run }} ruff format --check tests
+    {{ uv_run }} ruff check {{ python_sources }}
+    {{ uv_run }} ruff format --check {{ python_sources }}
 
 [doc("Fast Python tests (CPU only); arguments go to pytest")]
 test-python-fast *pytest:

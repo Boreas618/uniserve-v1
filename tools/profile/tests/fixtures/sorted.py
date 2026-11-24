@@ -1,5 +1,7 @@
-"""Writes `sorted.pstats`: a cProfile capture of a Python function that sorts
-twice through the builtin `sorted`, whose key callback is Python.
+"""Writes `sorted.pstats`, a cProfile capture of a sorting function.
+
+The function sorts twice through the builtin `sorted`, whose key callback is
+Python.
 
 Run from this directory as
 `python3 -c "exec(compile(open('sorted.py').read(), 'sorted.py', 'exec'))"`,

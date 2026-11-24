@@ -1,3 +1,5 @@
+# The Rust sources this file writes follow rustfmt's 100-column lines.
+# ruff: noqa: E501
 """Writes the deployment packages of the composition experiment.
 
 `python3 packages.py TREE OUT` writes `OUT/single`, `OUT/role` and

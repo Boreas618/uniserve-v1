@@ -31,9 +31,7 @@ ENVS = CASES_WORK / "envs"
 # The host the deployment's supervisor and proxy run on.
 LOCAL, REMOTE = env.hosts()
 ADDRESS = {REMOTE: env.address(REMOTE), LOCAL: env.address(LOCAL)}
-SLOTS = [(LOCAL, gpu) for gpu in range(4)] + [
-    (REMOTE, gpu) for gpu in range(2)
-]
+SLOTS = [(LOCAL, gpu) for gpu in range(4)] + [(REMOTE, gpu) for gpu in range(2)]
 PORT = 18710
 SIDE_PORT = 5600
 BOOTSTRAP_PORT = 8998
