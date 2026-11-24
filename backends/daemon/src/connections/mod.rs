@@ -59,7 +59,7 @@ const ACCEPT_GRACE: Duration = Duration::from_secs(2);
 /// Inherited `(socket_fd, rx_memfd, tx_memfd)` triples passed across daemon `exec`.
 pub(crate) type HandoffFds = Vec<(OwnedFd, OwnedFd, OwnedFd)>;
 
-/// Log targets of the daemon's OS connection layer (`--log-level-http`).
+/// Log targets of the daemon's OS connection layer (`--log-level-connections`).
 pub const LOG_TARGETS: &[&str] = &["daemon::connections"];
 
 /// Synchronous callback supplied by a byte-stream consumer (for example a test harness) to react
