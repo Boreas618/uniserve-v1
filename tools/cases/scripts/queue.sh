@@ -31,8 +31,8 @@ $PRIMARY_HOST:0,1,2,3;$SECONDARY_HOST:0,1|$TREE/tools/cases/shape/profiles.toml|
 $PRIMARY_HOST:0,1,2,3;$SECONDARY_HOST:0,1|$TREE/tools/cases/shape/profiles.toml|evoserve-layout|$CASES/shape/runs|--launch-timeout-s 1800
 $PRIMARY_HOST:0,1,2,3;$SECONDARY_HOST:0,1|$TREE/tools/cases/shape/profiles.toml|evoserve-devices|$CASES/shape/runs|--launch-timeout-s 1800
 #
-# === Case 3: layers (protocol.md, 1 continuous 14-change run, ~2.5 h) ===
-$PRIMARY_HOST:0,1,2,3;$SECONDARY_HOST:0,1|$TREE/tools/cases/layers/profiles.toml|layers|$CASES/layers/runs|--launch-timeout-s 2400 --request-timeout-s 10800
+# === Case 3: layers (protocol.md revision 1, 1 continuous 14-change run, ~2.5 h) ===
+$PRIMARY_HOST:0,1,2,3;$SECONDARY_HOST:0,1|$TREE/tools/cases/layers/profiles.toml|layers|$CASES/layers/revision-1/runs|--launch-timeout-s 2400 --request-timeout-s 10800
 #
 # === Case 5: memory (protocol.md, 4 wrong-policy + 11 fault points, ~3.5 h) ===
 $SECONDARY_HOST:0,1;$PRIMARY_HOST:0,1|$TREE/tools/cases/memory/profiles.toml|wrong-schedule|$CASES/memory/runs|--launch-timeout-s 1200
@@ -51,21 +51,21 @@ $SECONDARY_HOST:0,1;$PRIMARY_HOST:0,1|$TREE/tools/cases/memory/profiles.toml|fau
 $SECONDARY_HOST:0,1;$PRIMARY_HOST:0,1|$TREE/tools/cases/memory/profiles.toml|fault-engine-stopped|$CASES/memory/runs|--launch-timeout-s 1200
 $SECONDARY_HOST:0,1;$PRIMARY_HOST:0,1|$TREE/tools/cases/memory/profiles.toml|fault-engine-killed|$CASES/memory/runs|--launch-timeout-s 1200
 #
-# === Case 4: bespoke (protocol.md, engines a/b/c, ~3.9 h; plus h3 inherited.sh ~0.25 h) ===
-$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-tp1|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-mtp|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-tp4ep|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-tp1-module|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-mtp-module|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 1800
-$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-f16|$CASES/bespoke/runs|--launch-timeout-s 1800
-$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-chunked-delta|$CASES/bespoke/runs|--launch-timeout-s 1800
-$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-h3-w1|$CASES/bespoke/runs|--launch-timeout-s 3600
-$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-fasth3|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 3600
-$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-dsv41-tp4|$CASES/bespoke/runs|--reuse-deployment --launch-timeout-s 2400
-$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-dsv41-tp4-c16|$CASES/bespoke/runs|--launch-timeout-s 2400
-$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-dsv41-inherited|$CASES/bespoke/runs|--launch-timeout-s 2400
+# === Case 4: bespoke (protocol.md revision 1, engines a/b/c, ~3.9 h; plus h3 inherited.sh ~0.25 h) ===
+$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-tp1|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 1800
+$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-mtp|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 1800
+$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-tp4ep|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 1800
+$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-tp1-module|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 1800
+$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-mtp-module|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 1800
+$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-f16|$CASES/bespoke/revision-1/runs|--launch-timeout-s 1800
+$PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-chunked-delta|$CASES/bespoke/revision-1/runs|--launch-timeout-s 1800
+$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-h3-w1|$CASES/bespoke/revision-1/runs|--launch-timeout-s 3600
+$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-fasth3|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 3600
+$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-dsv41-tp4|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 2400
+$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-dsv41-tp4-c16|$CASES/bespoke/revision-1/runs|--launch-timeout-s 2400
+$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-dsv41-inherited|$CASES/bespoke/revision-1/runs|--launch-timeout-s 2400
 #
-# === Case 1: iteration (protocol.md, 6-hour continuous run, ~6.2 h) ===
-$SECONDARY_HOST:0|$TREE/tools/cases/iteration/profiles.toml|iteration|$CASES/iteration/runs|--launch-timeout-s 1800 --request-timeout-s 25200
+# === Case 1: iteration (protocol.md revision 1, 6-hour continuous run, ~6.2 h) ===
+$SECONDARY_HOST:0|$TREE/tools/cases/iteration/profiles.toml|iteration|$CASES/iteration/revision-1/runs|--launch-timeout-s 1800 --request-timeout-s 25200
 EOF
 echo "Wrote $OUT ($(grep -cv '^#' "$OUT") queue entries)"

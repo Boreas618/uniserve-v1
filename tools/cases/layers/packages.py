@@ -88,7 +88,7 @@ CHANGES = [
             **s,
             "dependencies": {
                 **s["dependencies"],
-                "latency": f"{ROOT}/packages/latency",
+                "latency": f"{ROOT}/packages/probes/latency",
             },
             "main": s["main"] + ["latency::register();"],
         },
@@ -111,8 +111,10 @@ CHANGES = [
             **s,
             "dependencies": {
                 **s["dependencies"],
-                "qwen36": f"{ROOT}/packages/qwen36",
-                "chunked-gated-delta": f"{ROOT}/packages/chunked-gated-delta",
+                "qwen36": f"{ROOT}/packages/models/qwen36",
+                "chunked-gated-delta": (
+                    f"{ROOT}/tests/packages/chunked-gated-delta"
+                ),
             },
             "main": s["main"]
             + (
@@ -130,7 +132,7 @@ CHANGES = [
             **s,
             "dependencies": {
                 **s["dependencies"],
-                "pd-schedule": f"{ROOT}/packages/pd-schedule",
+                "pd-schedule": f"{ROOT}/packages/schedules/pd-schedule",
             },
             "main": s["main"] + [f"pd_schedule::register({TARGETS}, None);"],
         },
@@ -221,7 +223,7 @@ CHANGES = [
 
 def cargo_toml(name: str, what: str, s: dict) -> str:
     lines = [
-        "# Case 3 (artifacts/cases/layers/protocol.md),",
+        "# Case 3 (artifacts/cases/layers/protocol.md, revision 1),",
         f"# package {name}: {what}.",
         "# Written by ../../packages.py.",
         "[package]",
@@ -314,34 +316,68 @@ def write(name: str, what: str, s: dict) -> None:
     (directory / "src" / "main.rs").write_text(main_rs(what, s))
 
 
+# The routed experts' block of change 5's model: the same mathematics as
+# `layers::nn::SparseMoe` over the same fused input projection (`moe.rs`'s
+# `sparse_moe`), with the shared expert computed before the routed experts and
+# added to their sum by its gate, always on the unfused path: another order of
+# operations, the contexts unchanged.
 MOE_FORWARD = """
-/// The routed experts' block (`evoserve::nn::SparseMoe`'s mathematics), its
-/// shared expert computed
-/// before the routed experts and added to their sum by its gate.
+
+/// The routed experts' block of case 3's change 5 (`layers::nn::SparseMoe`'s
+/// mathematics): its shared expert computed before the routed experts and added
+/// to their sum by its gate.
 pub struct SparseMoe {
     experts: Moe,
-    shared_expert: Mlp,
-    shared_expert_gate: Linear,
+    projection: Linear,
+    gate_stride: usize,
+    local_intermediate: usize,
+    down: RowLinear,
 }
 
 impl SparseMoe {
-    pub fn new(
+    pub fn fused_with_shared(
         experts: Moe,
-        shared_expert: Mlp,
-        shared_expert_gate: Linear,
+        projection: Linear,
+        gate_stride: usize,
+        local_intermediate: usize,
+        down: RowLinear,
     ) -> Self {
-        Self { experts, shared_expert, shared_expert_gate }
+        Self { experts, projection, gate_stride, local_intermediate, down }
     }
 
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let update = self.shared_expert.forward(x)?;
-        let gate = self.shared_expert_gate.forward(x)?;
-        let mut routed = self.experts.forward(x)?;
-        use evoserve::ops::{SigmoidGatedAdd, SigmoidGatedAddArgs};
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
+        let experts = self.experts.experts();
+        let combined = self.projection.forward(x)?;
+        let scores = combined.narrow(1, 0, experts)?;
+        let gate = combined.narrow(1, experts, 1)?;
+        let shared = experts + self.gate_stride;
+        let width = self.local_intermediate;
+        let shared_gate = combined.narrow(1, shared, width)?;
+        let shared_up = combined.narrow(1, shared + width, width)?;
+
+        // The shared expert first.
+        let mut hidden = Tensor::temporary(&[x.len(), width], combined.dtype());
+        call::<SiluAndMul>(SiluAndMulArgs {
+            gate: &shared_gate,
+            up: &shared_up,
+            out: &mut hidden,
+        })?;
+        let update = self.down.forward(&hidden)?;
+        drop(hidden);
+
+        // Then the routed experts, and the gated sum of both.
+        let routed = self.experts.forward(x, &scores)?;
+        let (mut routed, update) = match routed.over() == update.over() {
+            true => (routed, update),
+            false => (
+                Partial::from(routed.reduce()?),
+                Partial::from(update.reduce()?),
+            ),
+        };
         call::<SigmoidGatedAdd>(SigmoidGatedAddArgs {
-            update: &update,
+            update: update.value(),
             gate: &gate,
-            target: &mut routed,
+            target: routed.addend(),
         })?;
         Ok(routed)
     }
@@ -350,38 +386,54 @@ impl SparseMoe {
 
 
 def model_copy(name: str) -> None:
-    """Writes packages/<name>: the tree's packages/qwen36 with MOE_FORWARD."""
+    """Writes packages/<name>, a copy of the tree's qwen36 package.
+
+    The copy's routed experts' block is MOE_FORWARD's.
+    """
     source = HERE.parents[2] / "packages" / "models" / "qwen36"
     directory = PACKAGES / name
     if directory.exists():
         shutil.rmtree(directory)
-    shutil.copytree(source / "src", directory / "src")
+    shutil.copytree(
+        source, directory, ignore=shutil.ignore_patterns("Cargo.toml")
+    )
     (directory / "Cargo.toml").write_text(
-        "# A copy of packages/qwen36 for case 3's change 5, written by "
+        "# A copy of packages/models/qwen36 for case 3's change 5, written by "
         "../../packages.py.\n"
         '[package]\nname = "qwen36"\nversion = "0.1.0"\n'
         'edition = "2024"\npublish = false\n\n'
-        f'[dependencies]\nqwen3-vl = {{ path = "{ROOT}/packages/qwen3-vl" }}\n'
+        "[dependencies]\n"
+        f'layers = {{ path = "{ROOT}/packages/layers" }}\n'
+        f'qwen3-vl = {{ path = "{ROOT}/packages/models/qwen3-vl" }}\n'
         'serde = { version = "1", features = ["derive"] }\n'
         f'evoserve = {{ path = "{ROOT}/sdk/evoserve" }}\n'
     )
     moe = directory / "src" / "moe.rs"
     text = moe.read_text()
-    old = "use evoserve::nn::{Linear, Mlp, Moe, Routing, SparseMoe};"
-    assert old in text, (
-        "packages/qwen36/src/moe.rs imports SparseMoe from evoserve::nn"
+    old = (
+        "use layers::nn::{Held, Linear, Moe, Routing, RowLinear, SparseMoe, "
+        "Stacks, expert_runs};\n"
     )
-    moe.write_text(
-        text.replace(old, "use evoserve::nn::{Linear, Mlp, Moe, Routing};")
-        + MOE_FORWARD
+    assert old in text, "packages/models/qwen36/src/moe.rs imports SparseMoe"
+    new = (
+        "use layers::nn::{\n"
+        "    Held, Linear, Moe, Partial, Routing, RowLinear, Stacks, "
+        "expert_runs,\n"
+        "};\n"
+        "use layers::ops::{\n"
+        "    SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul, "
+        "SiluAndMulArgs,\n"
+        "};\n"
     )
+    assert "SparseMoe::fused_with_shared(" in text, (
+        "packages/models/qwen36/src/moe.rs builds a fused SparseMoe"
+    )
+    moe.write_text(text.replace(old, new) + MOE_FORWARD)
     model = directory / "src" / "model.rs"
     text = model.read_text()
-    old = "Rotary, SparseMoe, sample,"
-    assert old in text, (
-        "packages/qwen36/src/model.rs imports SparseMoe from evoserve::nn"
-    )
-    text = text.replace(old, "Rotary, sample,").replace(
+    old = "    SparseMoe, attention_context, sample,\n"
+    assert old in text, "packages/models/qwen36/src/model.rs imports SparseMoe"
+    text = text.replace(old, "    attention_context, sample,\n").replace(
         "    mlp: SparseMoe,", "    mlp: crate::moe::SparseMoe,"
     )
     model.write_text(text)

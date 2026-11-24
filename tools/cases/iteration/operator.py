@@ -1,13 +1,15 @@
 """Applies one of case 1's three operator wrong changes to the live checkout.
 
 The protocol is artifacts/cases/iteration/protocol.md:
-- `wrong-a-accept`: edits `accept/src/accept.py` to return `agreed + 1`
-  (refused while preparing by function comparison);
-- `wrong-b-trap`: edits `qwen36-mtp/src/mtp.rs` so the drafter's forward traps
-  on its first call with an out-of-bounds index into its weights;
-- `wrong-c-verify`: edits `qwen36-mtp/src/mtp.rs` so verification accepts every
-  draft token regardless of the target's logits (rolled back by the `agreement`
-  probe's `departed_tokens_total = 0` threshold).
+- `wrong-a-accept`: edits `accept/kernels/accept.py` so one more draft than
+  the verification found stands (refused while preparing by function
+  comparison);
+- `wrong-b-trap`: edits `qwen36/src/mtp.rs` so the drafter's layer pass traps
+  past the profile runs with an out-of-bounds index into its weights, and
+  `graph-runner/src/lib.rs` so verification steps execute live;
+- `wrong-c-verify`: edits `qwen36/src/mtp.rs` so verification stands every
+  draft token regardless of the target's choice (rolled back by the
+  `agreement` probe's `departed_tokens_total = 0` threshold).
 
 Acquires `$WORK/update.lock` so the operator edit never races an in-flight
 harness update, saves the exact original file bytes, applies the variant, runs
@@ -41,12 +43,14 @@ CASES_WORK = env.cases_work()
 WORK = CASES_WORK / "iteration"
 
 TARGETS: dict[str, list[tuple[str, str]]] = {
-    "wrong-a-accept": [("accept/src/accept.py", "wrong-a-accept/accept.py")],
+    "wrong-a-accept": [
+        ("accept/kernels/accept.py", "wrong-a-accept/accept.py")
+    ],
     "wrong-b-trap": [
-        ("qwen36-mtp/src/mtp.rs", "wrong-b-trap/mtp.rs"),
+        ("qwen36/src/mtp.rs", "wrong-b-trap/mtp.rs"),
         ("graph-runner/src/lib.rs", "wrong-b-trap/graph_runner.rs"),
     ],
-    "wrong-c-verify": [("qwen36-mtp/src/mtp.rs", "wrong-c-verify/mtp.rs")],
+    "wrong-c-verify": [("qwen36/src/mtp.rs", "wrong-c-verify/mtp.rs")],
 }
 
 CONVERGED_RE = re.compile(r"^evoserve: revision \d+ converged", re.MULTILINE)
