@@ -15,9 +15,14 @@
 //!
 //! An answer equal to the kept side's options rolls the update on trial back; any other answer
 //! that differs from the options the controller read is a [`Proposal`], which the node submits as
-//! the next package with the controller as its submitter. While an update is in flight and not
-//! yet on trial (preparing, switching) no controller is called: the events recorded meanwhile are
-//! lent at the next call.
+//! the next package with the controller as its submitter. While an update prepares, the
+//! controllers are still called at their periods and lifecycle events, with the serving side's
+//! options and no trial: an update can prepare for minutes, and a controller that holds
+//! something outside the deployment (a lease in a discovery service) must renew it meanwhile.
+//! What they answer then is not submitted (the node steers the update in flight with an answer
+//! that changes its step options alone). While service switches to the target, which lasts a
+//! boundary, no controller is called: the events recorded meanwhile are lent at the next call,
+//! on the trial.
 //!
 //! The loop states the last event the controllers were lent (or that it passed over as no
 //! lifecycle event), so a node coming down waits until its controllers were lent its `stopping`
@@ -141,6 +146,11 @@ pub(crate) async fn run(
                     }
                 }
             }
+            // Preparing: the serving side serves unchanged, and the controllers are called with
+            // its options, as when no update is in flight.
+            Some((_, Phase::Preparing)) => None,
+            // Switching: service moves to the target, whose options are not yet on trial; the
+            // controllers are called again once the trial begins.
             Some(_) => {
                 due = Instant::now() + RETRY;
                 continue;

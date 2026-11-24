@@ -306,6 +306,54 @@ async fn a_node_coming_down_lends_its_controllers_the_stopping_event() {
     );
 }
 
+/// Options a controller proposes that the deployment refuses write no revision: the controllers
+/// are lent a `revision` event of kind `refused` naming the controller as its submitter and the
+/// refusal's reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_proposal_is_lent_to_the_controllers() {
+    // The scripted controller proposes other options at every call that lends events (the
+    // node's `serving` event first); this node runs no daemon, so their package cannot start.
+    let (client, engine) = scripted_client(1, |_| Vec::new());
+    let leader = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
+    let shutdown = CancellationToken::new();
+    let (_, node) = serve_node(leader, &shutdown).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let refused = loop {
+        let lent = engine
+            .tuned
+            .try_iter()
+            .flat_map(|call| call.events)
+            .find(|event| event.source == "revision" && event.kind == "refused");
+        if let Some(event) = lent {
+            break event;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no refusal was lent to the controllers"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        refused.labels.get("submitter").map(String::as_str),
+        Some("stepping")
+    );
+    assert!(
+        refused
+            .labels
+            .get("reason")
+            .is_some_and(|reason| !reason.is_empty()),
+        "{refused:?}"
+    );
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), node)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// A compute request whose handler delivers its response elsewhere (`Request::reply_to`): its
 /// connection receives the acknowledgement alone and takes the next request at once, while each
 /// response goes, after its preamble, to a connection the node dials to the address the handler

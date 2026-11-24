@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use proto::admin::Phase;
 use proto::checkpoint::Locks;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::bridge::{Bridge, InFlightTracker, service_unavailable};
 use super::handoff::{self, Change, ExecContext, Next, Resumed, StreamHandoff, Submitted};
@@ -1205,6 +1205,12 @@ impl Node {
             lent_to,
             stop.clone(),
         ));
+        // Each controller's last refused proposal, with the revision that served when it was
+        // refused.
+        let mut refused: std::collections::HashMap<
+            String,
+            (Option<u64>, evoserve::options::Options),
+        > = std::collections::HashMap::new();
         loop {
             let proposal = tokio::select! {
                 () = stop.cancelled() => return,
@@ -1234,8 +1240,33 @@ impl Node {
                 );
                 continue;
             }
-            self.submit_tuned(&proposal.controller, &proposal.read, &proposal.proposed)
-                .await;
+            // A proposal the deployment refused is not submitted again while the same revision
+            // serves: the controller was lent the refusal, and the same change would be refused
+            // again.
+            let serving = self.revisions.current().ok().flatten();
+            if refused
+                .get(&proposal.controller)
+                .is_some_and(|(revision, options)| {
+                    *revision == serving && *options == proposal.proposed
+                })
+            {
+                debug!(
+                    controller = proposal.controller,
+                    "a controller's refused options are not submitted again"
+                );
+                continue;
+            }
+            match self
+                .submit_tuned(&proposal.controller, &proposal.read, &proposal.proposed)
+                .await
+            {
+                Ok(()) => {
+                    refused.remove(&proposal.controller);
+                }
+                Err(()) => {
+                    refused.insert(proposal.controller, (serving, proposal.proposed));
+                }
+            }
         }
     }
 
@@ -1253,14 +1284,16 @@ impl Node {
     /// `read`, as the next package: the serving revision's package with the options the
     /// controller changed ([`tuned_config`]), on trial as any update, its revision naming the
     /// controller as its submitter. An answer the configuration cannot state, or a change the
-    /// deployment refuses, writes no revision and is logged; so is a revision applied meanwhile,
-    /// which the controller reads at its next call.
+    /// deployment refuses, writes no revision: it is logged and recorded as a `revision` event
+    /// of result `refused` naming the controller as its submitter and the refusal's `reason`,
+    /// which the controllers are lent, and `Err` is returned; a revision applied meanwhile,
+    /// which the controller reads at its next call, is logged.
     async fn submit_tuned(
         &self,
         controller: &str,
         read: &evoserve::options::Options,
         proposed: &evoserve::options::Options,
-    ) {
+    ) -> Result<(), ()> {
         let next = (|| -> Result<(u64, Package)> {
             let current = self
                 .revisions
@@ -1278,21 +1311,52 @@ impl Node {
                     controller,
                     "a controller's options are not submitted: {error:#}"
                 );
-                return;
+                self.observe_refusal(controller, &format!("{error:#}"));
+                return Err(());
             }
         };
         match Box::pin(self.apply(package, controller, Some(current), false, None)).await {
-            Ok(record) => info!(
-                controller,
-                revision = record.revision,
-                result = ?record.result,
-                "a controller's options were applied"
-            ),
-            Err(error) => warn!(
-                controller,
-                "a controller's options were not applied: {}", error.message
-            ),
+            Ok(record) => {
+                info!(
+                    controller,
+                    revision = record.revision,
+                    result = ?record.result,
+                    "a controller's options were applied"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                warn!(
+                    controller,
+                    "a controller's options were not applied: {}", error.message
+                );
+                self.observe_refusal(controller, &error.message);
+                Err(())
+            }
         }
+    }
+
+    /// Records that the deployment refused the options the controller `controller` proposed,
+    /// for `reason`: a `revision` event of result `refused`, under the serving revision, which
+    /// the controllers are lent (`controller::events()`, kind `refused`, labelled by `submitter`
+    /// and `reason`).
+    fn observe_refusal(&self, controller: &str, reason: &str) {
+        let serving = self.revisions.current().ok().flatten().unwrap_or(0);
+        let mut fields = crate::observation::Fields::new();
+        fields.insert("result".to_owned(), "refused".into());
+        fields.insert("reason".to_owned(), reason.into());
+        fields.insert(
+            "message".to_owned(),
+            format!("the options {controller} proposed were refused: {reason}").into(),
+        );
+        let labels = [(
+            crate::observation::SUBMITTER.to_owned(),
+            controller.to_owned(),
+        )]
+        .into();
+        self.recorder
+            .store()
+            .append(Kind::Revision, labels, fields, serving);
     }
 
     async fn apply(
