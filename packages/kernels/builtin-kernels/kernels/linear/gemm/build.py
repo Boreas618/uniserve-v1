@@ -5,7 +5,8 @@ One unit of host code, linked with cuBLASLt into a native module.
 Every constant the kernel's launch computes is a definition of the unit, by
 its own name (`triton.rs`): the cuBLASLt data types and compute type, the weight
 order and whether a bias is added. The FP8 operands' tensor scales are launch
-values, device pointers the call carries.
+values, device pointers the call carries, and so is the workspace, the
+caller's scratch of `workspace_bytes` bytes.
 """
 
 import json
@@ -29,12 +30,14 @@ def compile(request):
             "bias": "*u8",
             "weight_scale": "*fp32",
             "input_scale": "*fp32",
+            "workspace": "*u8",
             "m": "i64",
             "n": "i64",
             "k": "i64",
             "input_row_stride": "i64",
             "weight_row_stride": "i64",
             "out_row_stride": "i64",
+            "workspace_bytes": "i64",
             "alpha": "fp32",
         },
         "error_bytes": 512,

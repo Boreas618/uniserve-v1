@@ -438,7 +438,7 @@ fn cuda_build_py_metadata_sizes_match_c_abi_headers() {
         (
             "packages/kernels/builtin-kernels/kernels/linear/gemm/build.py",
             "packages/kernels/builtin-kernels/kernels/linear/gemm/gemm.h",
-            616,
+            632,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/linear/mxfp8/build.py",

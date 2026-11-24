@@ -19,10 +19,10 @@
 //!   ([`Graphs::first_uses`]). The forward runs eagerly over idle inputs, under a
 //!   rehearsal context ([`ops::Context::rehearsal`]), in device memory of its own, so it writes no
 //!   tensor a serving forward reads and meets no other rank. Its kernels are ordered on the
-//!   runner's stream, between the serving replays: a native library keeps scratch of its own per
-//!   shape (cuBLASLt's workspace of a matmul) that the graphs which call the same library use as
-//!   well, and a rehearsal running beside a replay on another stream writes it while the replay
-//!   reads it.
+//!   runner's stream, between the serving replays: a native library may keep scratch of its own
+//!   (the workspace of the MXFP8 block products, `mxfp8_gemm.cu`) that the graphs which call the
+//!   same library use as well, and a rehearsal running beside a replay on another stream writes
+//!   it while the replay reads it.
 //! - **Capture.** The forward is captured on a stream beside the serving one
 //!   ([`Graphs::capture`]), with its launch table, the fingerprint of each launch, its input
 //!   copies and its output tensors, in one forward of the bucket, and instantiated at its first
@@ -148,8 +148,8 @@ pub struct Profiles {
 }
 
 /// The device's native kernels whose first use ran ([`Graphs::rehearse`]), keyed by the image's
-/// address: a native entry's first use on a device (such as initializing its cuBLASLt handle and
-/// shared workspace, or building a trtllm-gen runner) is host work a capture cannot record, and
+/// address: a native entry's first use on a device (such as creating its cuBLASLt handle, or
+/// building a trtllm-gen runner) is host work a capture cannot record, and
 /// happens once per native image on a device, whichever bucket launches it first. The weak
 /// reference keeps the address of an image the process released from naming another, and states
 /// that it was released.

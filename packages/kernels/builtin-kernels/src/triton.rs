@@ -272,6 +272,13 @@ pub(crate) const GEMM_SOURCE: Source = Source::Cuda {
     module: "build",
 };
 
+/// The bytes of device scratch every cuBLASLt product is offered (`gemm.h`'s `workspace`), the
+/// most the algorithm its heuristic chooses may use: cuBLAS's recommended workspace for Hopper
+/// and Blackwell, 32 MiB. The product takes it as a temporary of the forward that launches it,
+/// so the workspace lies in that forward's memory (a runner's region, which its profile run
+/// sizes) and no two forwards share it.
+pub(crate) const CUBLAS_WORKSPACE: usize = 32 << 20;
+
 /// Blackwell PDL-enabled small-M BF16 Tensor-Core GEMM (`small_bf16.cu`).
 pub(crate) const SMALL_BF16_GEMM_SOURCE: Source = Source::Cuda {
     files: &[
@@ -371,6 +378,7 @@ pub(crate) fn launch_gemm(
 
     // An absent operand is a null pointer, which the module reads as none.
     let (weight_scale, input_scale) = scales.unzip();
+    let mut workspace = Tensor::temporary(&[CUBLAS_WORKSPACE], DType::U8);
     compute::launch(
         &program,
         Grid::linear(1),
@@ -381,12 +389,14 @@ pub(crate) fn launch_gemm(
             bias.map_or(Arg::from(0), Arg::Read),
             weight_scale.map_or(Arg::from(0), Arg::Read),
             input_scale.map_or(Arg::from(0), Arg::Read),
+            Arg::Write(&mut workspace),
             Arg::from(m),
             Arg::from(n),
             Arg::from(k),
             Arg::from(in_stride),
             Arg::from(w_stride),
             Arg::from(out_stride),
+            Arg::from(CUBLAS_WORKSPACE),
             Arg::from(alpha),
         ],
     )
