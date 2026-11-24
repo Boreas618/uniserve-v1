@@ -479,7 +479,8 @@ StartRead(q, i) ==
     /\ UNCHANGED <<device, tiers, known, env, phase, rp, rd, ps, ds, pstate, pf, df, via, moves,
                    nmoves, misread>>
 
-(* Head-range resharding (`crates/storage-server/src/handoff.rs`): a push   *)
+(* Head-range resharding (`backends/storage-server/src/server/sessions/`   *)
+(* `handoff.rs`): a push                                                    *)
 (* or a read writes each rank of the destination by spans of its own, the  *)
 (* rank's heads each read from a rank of the source that holds it, so the  *)
 (* ranks of the decode's layout together come to hold what the source's    *)

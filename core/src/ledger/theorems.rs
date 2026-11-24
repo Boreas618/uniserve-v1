@@ -1,4 +1,4 @@
-//! The five theorems of `specs/ownership.md` §4.10, proved over the ledger's specification.
+//! The five theorems the ledger guarantees, proved over its specification.
 //!
 //! - **Theorem 1 (plugin independence)**, [`theorem_plugin_independence`]: for any specification
 //!   `S` whose decision points admit every rearrangement built from the candidates they lend,
