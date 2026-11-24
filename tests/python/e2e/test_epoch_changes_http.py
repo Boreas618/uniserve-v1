@@ -270,7 +270,14 @@ class Streaming:
             )
         if len(self.tokens) < count:
             self.done.result()
-            raise AssertionError("the stream ended early")
+            # A count that read every token it asked for ended by its length:
+            # the change took longer than the whole count, which ends no
+            # stream early by itself.
+            raise AssertionError(
+                f"the stream ended early: {len(self.tokens)} of "
+                f"{count} tokens read, of the "
+                f"{COUNT['max_completion_tokens']} the count asks for"
+            )
 
     def mark(self) -> None:
         """Note how many tokens the stream read until now (``marked``)."""
