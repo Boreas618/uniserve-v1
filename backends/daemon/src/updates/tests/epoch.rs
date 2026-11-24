@@ -1397,6 +1397,29 @@ fn a_proven_stop_lets_the_commit_retire_the_previous_epoch() {
     assert!(report.storage_kept.is_empty());
 }
 
+/// An epoch update whose plan starts no target engine is abandoned at preparation: no engine
+/// would serve its epoch, so neither a share of the new requests nor its commit could route
+/// there. Nothing is routed to its epoch, the previous epoch serves on untouched, and the next
+/// update starts.
+#[test]
+fn an_epoch_update_with_no_target_is_abandoned_at_preparation() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let nodes = deployment.nodes(1);
+    let mut switch = deployment.switch(Vec::new());
+    switch.share = WHOLE / 2;
+    let empty = deployment.epoch_over(1, nodes, switch, LONG);
+    deployment.apply(empty);
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "abandoned");
+    assert_eq!(deployment.updater.in_flight(), None);
+    assert_ne!(*deployment.epochs.served().borrow(), TARGET);
+    assert!(names(&deployment.engines.received(PREVIOUS)).is_empty());
+
+    let update = deployment.epoch(2, PreviousEpoch::Parked, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+}
+
 /// An epoch update whose target takes half of the new requests at first.
 fn part_share(deployment: &mut Deployment) -> Update {
     let nodes = deployment.nodes(1);

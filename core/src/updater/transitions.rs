@@ -2571,9 +2571,6 @@ impl Phases {
         }
         proof {
             self.lemma_wf_implies_spec_inv();
-            if !is_gen {
-                assert(self.spec_view().records.contains_key(spec_target_epoch));
-            }
         }
     }
 
@@ -2668,17 +2665,24 @@ impl Phases {
             },
         ensures
             final(self).wf(),
-            final(self).active.is_some(),
-            final(self).active.unwrap().number == old(self).active.unwrap().number,
-            final(self).active.unwrap().stage == Stage::Preparing,
-            !final(self).active.unwrap().back,
-            match (&old(self).active.unwrap().form, &final(self).active.unwrap().form) {
-                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                _ => false,
+            // A plan with target launches starts spawning them.
+            Self::spec_plans_launches(old(self).active.unwrap()) ==> {
+                &&& final(self).active.is_some()
+                &&& final(self).active.unwrap().number == old(self).active.unwrap().number
+                &&& final(self).active.unwrap().stage == Stage::Preparing
+                &&& !final(self).active.unwrap().back
+                &&& match (&old(self).active.unwrap().form, &final(self).active.unwrap().form) {
+                    (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                    _ => false,
+                }
+                &&& final(self).records == old(self).records
+                &&& final(self).ended == old(self).ended
+                &&& final(self).trial_observing == old(self).trial_observing
             },
-            final(self).records == old(self).records,
-            final(self).ended == old(self).ended,
-            final(self).trial_observing == old(self).trial_observing,
+            // One with none has no engine to serve its epoch: it is abandoned at preparation
+            // (`Updater.tla` `PrepareEpoch`), so no route names an epoch nothing started.
+            !Self::spec_plans_launches(old(self).active.unwrap())
+                ==> spec_updater_abandon(old(self).spec_view(), final(self).spec_view()),
     {
         let (group, launches) = match &self.active {
             Some(u) => match &u.form {
@@ -2710,7 +2714,23 @@ impl Phases {
                 launch,
             }));
         } else {
-            self.claim_prepared_epoch(now_ns);
+            proof { self.lemma_wf_implies_spec_inv(); }
+            self.abandon(
+                Failure::new(
+                    FailureKind::PrepareFailed,
+                    "the epoch update has no target launch: no engine would serve its epoch"
+                        .to_owned(),
+                ),
+                now_ns,
+            );
+        }
+    }
+
+    /// Whether `u`, an epoch update, plans a target launch.
+    spec fn spec_plans_launches(u: ActiveUpdate) -> bool {
+        match u.form {
+            ActiveForm::Epoch(t) => t.plan.launches@.len() > 0,
+            _ => false,
         }
     }
 
