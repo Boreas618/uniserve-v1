@@ -333,6 +333,11 @@ GEMM = {
     "gemm.cpp": "linear/gemm/gemm.cpp",
     "gemm.h": "linear/gemm/gemm.h",
 }
+MXFP8_GEMM = {
+    "build.py": "linear/mxfp8/build.py",
+    "mxfp8_gemm.cu": "linear/mxfp8/mxfp8_gemm.cu",
+    "mxfp8_gemm.h": "linear/mxfp8/mxfp8_gemm.h",
+}
 DEQUANT_GEMM = {
     "dequant_gemm.py": "linear/dequant/dequant_gemm.py",
     "dequant_tile.py": "linear/dequant/dequant_tile.py",
@@ -533,6 +538,72 @@ def fp8_gemm(root, x, x_scale, weight, scale, bias):
         1.0,
     )
     return out
+
+
+def mxfp8_gemm(root, codes, a_scale, weight, w_scale, groups, dtype):
+    """The MXFP8 block-scaled product of ``codes`` (``[m, groups * k]`` E4M3,
+    UE8M0 ``a_scale`` per 32 of them) and ``weight`` (``[groups * n, k]``
+    E4M3, UE8M0 ``w_scale`` per 32 columns of 1 or 32 rows), launched as
+    ``src/core.rs`` launches it: with the swizzled scales' scratch and the
+    cuBLASLt workspace the caller's.
+    """  # noqa: D205
+    rows, total_k = codes.shape
+    total_n, k = weight.shape
+    n = total_n // groups
+    block_n = total_n // w_scale.shape[0]
+    output, size = {
+        torch.bfloat16: ("CUDA_R_16BF", 2),
+        torch.float32: ("CUDA_R_32F", 4),
+    }[dtype]
+    product = module(
+        root,
+        "cuda",
+        MXFP8_GEMM,
+        {"EVOSERVE_OUTPUT_TYPE": output, "EVOSERVE_OUTPUT_BYTES": size},
+        f"mxfp8-gemm-{output}",
+    )
+
+    # Each group's scales in the 128x4 swizzled layout.
+    a_extents = swizzled_extents(rows, k // 32)
+    w_extents = swizzled_extents(n, k // 32)
+    swizzled_a = torch.empty(
+        groups * a_extents[0] * a_extents[1], dtype=torch.uint8, device="cuda"
+    )
+    swizzled_w = torch.empty(
+        groups * w_extents[0] * w_extents[1], dtype=torch.uint8, device="cuda"
+    )
+    workspace_bytes = 32 << 20
+    workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device="cuda")
+
+    out = torch.empty(rows, total_n, dtype=dtype, device="cuda")
+    product.launch(
+        out,
+        codes,
+        a_scale,
+        weight,
+        w_scale,
+        swizzled_a,
+        swizzled_w,
+        workspace,
+        rows,
+        n,
+        k,
+        groups,
+        total_k,
+        a_scale.stride(0),
+        block_n,
+        total_n,
+        workspace_bytes,
+    )
+    return out
+
+
+def ue8m0(exponents: torch.Tensor, block: int, rows: int = 1) -> torch.Tensor:
+    """The factors UE8M0 ``exponents`` decode to (``2^(e - 127)``), each
+    repeated over the ``rows`` rows and ``block`` columns it scales.
+    """  # noqa: D205
+    factors = torch.exp2(exponents.float() - 127.0)
+    return factors.repeat_interleave(rows, 0).repeat_interleave(block, 1)
 
 
 def dequant_gemm(root, x, values, scales, scale, blocks, bias):
@@ -835,6 +906,47 @@ def test_fp8_gemm_is_the_product_of_the_two_encodings(workspace, dtype, biased):
             reference = reference + bias.float()
         torch.cuda.synchronize()
         assert_rounded(out, reference, spread, k)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "groups", "block_n"),
+    [(torch.float32, 1, 1), (torch.bfloat16, 2, 32)],
+)
+def test_mxfp8_gemm_is_the_product_of_the_block_scaled_encodings(
+    workspace, dtype, groups, block_n
+):
+    torch.manual_seed(5)
+    n, k = 256, 256
+    weight = e4m3(normal(groups * n, k, dtype=torch.float32, scale=100.0))
+    w_exponents = torch.randint(
+        120,
+        134,
+        (groups * n // block_n, k // 32),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    w_decoded = weight.float() * ue8m0(w_exponents, 32, block_n)
+
+    for rows in (1, 77):
+        codes = e4m3(normal(rows, groups * k, dtype=torch.float32, scale=100.0))
+        a_exponents = torch.randint(
+            120, 134, (rows, groups * k // 32), dtype=torch.uint8, device="cuda"
+        )
+        out = mxfp8_gemm(
+            workspace, codes, a_exponents, weight, w_exponents, groups, dtype
+        )
+
+        a_decoded = codes.float() * ue8m0(a_exponents, 32)
+        for group in range(groups):
+            a = a_decoded[:, group * k : (group + 1) * k]
+            w = w_decoded[group * n : (group + 1) * n]
+            torch.cuda.synchronize()
+            assert_rounded(
+                out[:, group * n : (group + 1) * n],
+                a @ w.T,
+                a.abs() @ w.abs().T,
+                k,
+            )
 
 
 @pytest.mark.parametrize("rows", [5, 40])

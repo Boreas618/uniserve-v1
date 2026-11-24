@@ -16,9 +16,9 @@ use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, base, compute, register};
 
 use crate::triton::{
-    F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG, activation_name, cols,
-    copy, extent, launch_gemm, launch_scaled_add, numel, ptr, ptr_unaligned, row_stride, row_tile,
-    row_warps, rows,
+    CUBLAS_WORKSPACE, F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
+    activation_name, cols, copy, extent, launch_gemm, launch_scaled_add, numel, ptr, ptr_unaligned,
+    row_stride, row_tile, row_warps, rows,
 };
 
 /// Whether the device executes the multimem instructions of a multicast all-reduce: compute
@@ -422,6 +422,21 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
         let a_row_stride = row_stride(a.codes);
         let a_scale_stride = row_stride(a.a_scale);
         let out_row_stride = row_stride(a.out);
+
+        // The module's device scratch is this forward's (`mxfp8_gemm.h`): both operands' scales
+        // in cuBLASLt's 128x4 `VEC32_UE8M0` layout, rows padded to tiles of 128 and scale
+        // columns to groups of 4, and the cuBLASLt workspace.
+        let scale_columns = (k / 32).next_multiple_of(4);
+        let mut swizzled_a_scale = Tensor::temporary(
+            &[a.groups * m.next_multiple_of(128) * scale_columns],
+            DType::U8,
+        );
+        let mut swizzled_w_scale = Tensor::temporary(
+            &[a.groups * n.next_multiple_of(128) * scale_columns],
+            DType::U8,
+        );
+        let mut workspace = Tensor::temporary(&[CUBLAS_WORKSPACE], DType::U8);
+
         let program = compute::module(MXFP8_GEMM_SOURCE, &constants)?;
         compute::launch(
             &program,
@@ -432,6 +447,9 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
                 Arg::Read(a.a_scale),
                 Arg::Read(a.weight),
                 Arg::Read(a.w_scale),
+                Arg::Write(&mut swizzled_a_scale),
+                Arg::Write(&mut swizzled_w_scale),
+                Arg::Write(&mut workspace),
                 Arg::from(m),
                 Arg::from(n),
                 Arg::from(k),
@@ -440,6 +458,7 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
                 Arg::from(a_scale_stride),
                 Arg::from(w_scale_block_n),
                 Arg::from(out_row_stride),
+                Arg::from(CUBLAS_WORKSPACE),
             ],
         )
     }
