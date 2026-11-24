@@ -365,7 +365,7 @@ async fn a_video_deployment_states_its_job_bounds_as_capabilities() {
         },
         ..Config::default()
     };
-    let video = leader_serving(options, vec![video]);
+    let video = leader_serving(options, crate::config::ModelKind::Video, vec![video]);
     let capabilities: serde_json::Value = serde_json::from_slice(&video.capabilities()).unwrap();
     assert_eq!(
         capabilities,

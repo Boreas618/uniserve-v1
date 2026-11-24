@@ -46,6 +46,9 @@ uuid.workspace = true
 # The tests read packages as a daemon of a development build does: with the checkout they are
 # compiled in as the sysroot (`compile::sysroot`), whose built-in packages they are served with.
 compile = { workspace = true, features = ["live-source"] }
+# The checkpoint resolution service `evoserve-download` runs, which the leader's resolution tests
+# resolve through over a socketpair, as the leader does through the child.
+download.workspace = true
 expect-test.workspace = true
 # The supervisor's stand-in rank process creates an interprocess event on a device.
 platform.workspace = true

@@ -27,9 +27,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use self::migration::{RequestEvents, Target};
-use self::prepare::{
-    detect_model_kind, epoch_hosts, epoch_launches, fetch_checkpoints, prepare_engine,
-};
+use self::prepare::{Checkpoints, epoch_hosts, epoch_launches, prepare_engine};
 use self::replica::{Replicas, Slot};
 use crate::config::{Config, ModelKind, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, SubmitError};
@@ -497,11 +495,12 @@ impl Leader {
     /// Starts the engine processes for the deployment described by `config`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "configuration, stated paths, daemon address, instance dir, updater, epochs, recorder and starting revision"
+        reason = "configuration, stated paths, resolved checkpoints, daemon address, instance dir, updater, epochs, recorder and starting revision"
     )]
     pub(crate) async fn start(
         config: &Config,
         stated: &Stated,
+        checkpoints: &Checkpoints,
         daemon: String,
         instance: &std::path::Path,
         updates: Arc<Updater>,
@@ -517,10 +516,9 @@ impl Leader {
             deployment,
         )?);
 
-        // Downloads run on the blocking pool, bounded and cancelled with this start; the
-        // preparation then reads the fetched checkpoints from the cache.
-        fetch_checkpoints(config, prepare::FETCH_DEADLINE).await?;
-        let engine_config = prepare_engine(config, stated)?;
+        // The revision's checkpoints were resolved before it began, and its launch carries what
+        // they resolved to: nothing is resolved again here.
+        let engine_config = prepare_engine(config, stated, checkpoints)?;
         let hosts = epoch_hosts(&engine_config)?;
         info!(parallel = ?engine_config.parallel, "starting the engine process");
 
@@ -625,9 +623,13 @@ impl Leader {
         epochs: Arc<Epochs>,
         recorder: Recorder,
     ) -> anyhow::Result<Self> {
+        // The served launch states the format its checkpoint was resolved to, whichever image
+        // resolved it.
+        let model_kind = ModelKind::of(served.engine_config.model.root);
         let engine = Self::new_optional(
             vec![client.map(Arc::new)],
             config,
+            model_kind,
             observer,
             recorder,
             updates,
@@ -639,10 +641,11 @@ impl Leader {
         Ok(engine)
     }
 
-    /// Serves over the independent engine clients in `clients`.
+    /// Serves a model of `model_kind` over the independent engine clients in `clients`.
     pub(crate) fn new(
         clients: Vec<Arc<EngineClient>>,
         options: &Config,
+        model_kind: ModelKind,
         observer: Arc<Observer>,
         recorder: Recorder,
         updates: Arc<Updater>,
@@ -651,6 +654,7 @@ impl Leader {
         Self::new_optional(
             clients.into_iter().map(Some).collect(),
             options,
+            model_kind,
             observer,
             recorder,
             updates,
@@ -658,17 +662,18 @@ impl Leader {
         )
     }
 
-    /// Serves over optional independent engine clients (supporting exec recovery of lost engines).
+    /// Serves a model of `model_kind`, the kind its resolved checkpoint's format serves, over
+    /// optional independent engine clients (supporting exec recovery of lost engines).
     pub(crate) fn new_optional(
         clients: Vec<Option<Arc<EngineClient>>>,
         options: &Config,
+        model_kind: ModelKind,
         observer: Arc<Observer>,
         recorder: Recorder,
         updates: Arc<Updater>,
         epochs: Arc<Epochs>,
     ) -> anyhow::Result<Self> {
         let served_model_name = crate::config::served_model_name(options).to_owned();
-        let model_kind = detect_model_kind(options);
         let logging = &options.logging_config;
         let stats_logger = logging
             .log_stats

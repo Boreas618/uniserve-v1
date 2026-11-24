@@ -31,8 +31,8 @@ use tracing::{info, warn};
 use super::Leader;
 use super::experts;
 use super::prepare::{
-    deployment, epoch_hosts, epoch_launches, prepare_engine, replica_configs, request_counts,
-    stats_sink,
+    Checkpoints, deployment, epoch_hosts, epoch_launches, prepare_engine, replica_configs,
+    request_counts, stats_sink,
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
 use crate::config::{Config, Stated};
@@ -473,11 +473,14 @@ fn launches(client: &EngineClient) -> Vec<u64> {
 }
 
 impl Leader {
-    /// Changes the deployment to `target`, whose package states `stated`, as operation `number`.
+    /// Changes the deployment to `target`, whose package states `stated` and whose checkpoints
+    /// resolved to `checkpoints`, as operation `number` of revision `revision`. Every engine the
+    /// change launches opens the resolved checkpoints: nothing is resolved again.
     pub(crate) async fn apply(
         &self,
         target: Config,
         stated: Stated,
+        checkpoints: &Checkpoints,
         force: bool,
         number: u64,
         revision: u64,
@@ -503,11 +506,13 @@ impl Leader {
                     config: Box::new(next),
                 });
             }
-            if Box::pin(
-                self.recover_closed_replicas(
-                    &replicas, &current, &target, &stated, number, revision,
-                ),
-            )
+            if Box::pin(self.recover_closed_replicas(
+                &replicas,
+                &current,
+                (&target, &stated, checkpoints),
+                number,
+                revision,
+            ))
             .await?
             {
                 return Ok(Convergence::InPlace);
@@ -515,18 +520,22 @@ impl Leader {
         }
         let named = crate::epoch::change(&deployment(&current)?, &deployment(&target)?);
         if named == Change::Host {
-            return self.apply_in_place(target, stated, revision).await;
+            return self
+                .apply_in_place(target, stated, checkpoints, revision)
+                .await;
         }
         let next = deployment(&target)?;
         let Some((serving, record)) = self.epochs.serving() else {
-            return self.apply_in_place(target, stated, revision).await;
+            return self
+                .apply_in_place(target, stated, checkpoints, revision)
+                .await;
         };
         let form = if named == Change::Epoch || record.config.executable != next.engine.executable {
             Effect::Epoch
         } else if takes_generation(&changes) || graphs_move(&record.config, &next.engine) {
             Effect::Generation
         } else {
-            return Box::pin(self.apply_in_place(target, stated, revision)).await;
+            return Box::pin(self.apply_in_place(target, stated, checkpoints, revision)).await;
         };
         if !force && let Some(mark) = self.updates.unavailable(&next) {
             return Err(UpdateError::Refused(format!(
@@ -581,7 +590,11 @@ impl Leader {
             if wedged {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if Box::pin(self.recover_closed_replicas(
-                    &replicas, &current, &target, &stated, number, revision,
+                    &replicas,
+                    &current,
+                    (&target, &stated, checkpoints),
+                    number,
+                    revision,
                 ))
                 .await?
                 {
@@ -595,12 +608,20 @@ impl Leader {
                     }
                 }
             }
-            Box::pin(self.epoch_update(number, &target, next, serving, &options, revision)).await
+            Box::pin(self.epoch_update(
+                number,
+                (&target, checkpoints),
+                next,
+                serving,
+                &options,
+                revision,
+            ))
+            .await
         } else {
             let mut lighter = target.clone();
             lighter.take(&current, Effect::Generation);
             if let applied @ Convergence::Daemon { .. } =
-                Box::pin(self.apply_in_place(lighter, stated, revision)).await?
+                Box::pin(self.apply_in_place(lighter, stated, checkpoints, revision)).await?
             {
                 return Ok(applied);
             }
@@ -631,12 +652,15 @@ impl Leader {
         &self,
         target: Config,
         stated: Stated,
+        checkpoints: &Checkpoints,
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
         let current = self.replicas()[0].config();
         let mut changed = false;
         for replica in self.replicas() {
-            match Box::pin(replica.apply(target.clone(), stated.clone(), revision)).await? {
+            match Box::pin(replica.apply(target.clone(), stated.clone(), checkpoints, revision))
+                .await?
+            {
                 applied @ (Convergence::Daemon { .. } | Convergence::Update(_)) => {
                     return Ok(applied);
                 }
@@ -679,14 +703,13 @@ impl Leader {
         &self,
         replicas: &[Arc<Replica>],
         current: &Config,
-        target: &Config,
-        stated: &Stated,
+        (target, stated, checkpoints): (&Config, &Stated, &Checkpoints),
         number: u64,
         revision: u64,
     ) -> Result<bool, UpdateError> {
         let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
         let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
-        let engine_config = prepare_engine(target, stated).map_err(refused)?;
+        let engine_config = prepare_engine(target, stated, checkpoints).map_err(refused)?;
         let hosts = epoch_hosts(&engine_config).map_err(refused)?;
 
         // Release private KV/state caches of epochs that no live replica serves anymore while
@@ -1031,7 +1054,7 @@ impl Leader {
     async fn epoch_update(
         &self,
         number: u64,
-        target: &Config,
+        (target, checkpoints): (&Config, &Checkpoints),
         next: Epoch,
         serving: crate::epoch::EpochId,
         options: &crate::config::UpdateConfig,
@@ -1057,7 +1080,8 @@ impl Leader {
             .unwrap_or(serving.number())
             + 1;
 
-        let engine = prepare_engine(target, &Stated::from_paths(Vec::new())).map_err(refused)?;
+        let engine = prepare_engine(target, &Stated::from_paths(Vec::new()), checkpoints)
+            .map_err(refused)?;
         let served = replicas[0].served();
         let processes_otherwise = served
             .as_ref()
@@ -1410,11 +1434,12 @@ impl Replica {
         self: &Arc<Self>,
         target: Config,
         stated: Stated,
+        checkpoints: &Checkpoints,
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
-        // The target's checkpoints are in the local cache already: a change fetches them before
-        // it takes the deployment's turn or any lock ([`super::prepare::fetch_checkpoints`]), so
-        // the resolution below reads them without downloading under this lock.
+        // The target's checkpoints were resolved before the change took the deployment's turn
+        // or any lock ([`super::prepare::resolve_checkpoints`]): nothing downloads under this
+        // lock.
         let _replacing = self
             .replacing
             .try_lock()
@@ -1435,7 +1460,7 @@ impl Replica {
         let served = service::lock(&self.served)
             .clone()
             .ok_or(UpdateError::NoEngine)?;
-        let engine = prepare_engine(&target, &stated)
+        let engine = prepare_engine(&target, &stated, checkpoints)
             .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
         let replicas =
             replica_configs(&engine).map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
@@ -2603,7 +2628,8 @@ mod tests {
 
     async fn apply(leader: &Leader, target: Config) -> Result<Convergence, UpdateError> {
         let stated = Stated::from_paths(Vec::new());
-        Box::pin(leader.apply(target, stated, false, 2, 2)).await
+        let checkpoints = Checkpoints::default();
+        Box::pin(leader.apply(target, stated, &checkpoints, false, 2, 2)).await
     }
 
     #[tokio::test(flavor = "multi_thread")]

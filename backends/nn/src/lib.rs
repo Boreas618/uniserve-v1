@@ -42,8 +42,8 @@ pub use load::{adapter, checkpoint, var_builder, weights};
 pub use adapter::{Adapter, Fusion};
 pub use capability::{ContentBatch, ExpertExchange, NO_SLOT, TokenBatch, spans};
 pub use checkpoint::{
-    Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, RootFile, Snapshot, Source,
-    Sources, TensorLocation,
+    Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,
+    TensorLocation,
 };
 pub use collective::Split;
 pub use error::{Error, ModelId, Refusal, Result};

@@ -23,7 +23,9 @@ use service::{Connection, Message};
 
 use crate::error::{Error, Result};
 use crate::hub::{HubAsset, HubSettings};
-use crate::source::{CheckpointResolver, CheckpointSource as _, HubSource, ResolvedCheckpoint};
+use crate::source::{
+    CheckpointResolver, CheckpointSource as _, HubSource, LocalSource, ResolvedCheckpoint,
+};
 
 /// Command-line option naming the inherited Unix socketpair descriptor.
 pub const CHANNEL_OPTION: &str = "--channel";
@@ -72,6 +74,11 @@ pub enum Response {
     Checkpoint {
         directory: PathBuf,
         files: Vec<String>,
+        /// The locator locked at the commit the resolution read
+        /// ([`ResolvedCheckpoint::locked`]): what resolves to `directory` whatever the requested
+        /// locator's revision names later.
+        #[serde(default)]
+        locked: Option<String>,
     },
     NotFound,
     Error {
@@ -103,21 +110,42 @@ impl Message for Response {
     }
 }
 
-/// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `evoserve-download`.
+/// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `evoserve-download`,
+/// and pinned requests against its Hugging Face Hub source.
 #[derive(Default)]
 pub struct Service {
     resolver: CheckpointResolver,
+    /// The Hub a pinned request resolves through when it names no settings of its own.
+    hub: HubSource,
 }
 
 impl Service {
-    /// Creates a service with the default checkpoint sources (`local` and `hf`).
+    /// Creates a service with the default checkpoint sources (`local` and `hf`), reading the Hub's
+    /// settings from the environment.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a service backed by a custom [`CheckpointResolver`].
+    /// Creates a service backed by a custom [`CheckpointResolver`], whose pinned requests read the
+    /// Hub's settings from the environment.
     pub fn with_resolver(resolver: CheckpointResolver) -> Self {
-        Self { resolver }
+        Self {
+            resolver,
+            hub: HubSource::from_env(),
+        }
+    }
+
+    /// Creates a service whose checkpoint sources are a local directory and the Hub of
+    /// `settings`, which its pinned requests resolve through too.
+    pub fn with_hub(settings: HubSettings) -> Self {
+        let resolver = CheckpointResolver::new(vec![
+            Box::new(LocalSource),
+            Box::new(HubSource::with_settings(settings.clone())),
+        ]);
+        Self {
+            resolver,
+            hub: HubSource::with_settings(settings),
+        }
     }
 
     /// Dispatches one typed request.
@@ -143,7 +171,7 @@ impl Service {
                 let asset = HubAsset::parse_pin(&locator)?;
                 let source = match settings {
                     Some(settings) => HubSource::with_settings(settings),
-                    None => HubSource::from_env(),
+                    None => self.hub.clone(),
                 };
                 let resolved = if cache_only {
                     source.cached(&asset)?
@@ -151,9 +179,15 @@ impl Service {
                     Some(source.fetch(&asset, files.as_deref()).await?)
                 };
                 Ok(match resolved {
-                    Some(ResolvedCheckpoint { directory, files }) => {
-                        Response::Checkpoint { directory, files }
-                    }
+                    Some(ResolvedCheckpoint {
+                        directory,
+                        files,
+                        locked,
+                    }) => Response::Checkpoint {
+                        directory,
+                        files,
+                        locked,
+                    },
                     None => Response::NotFound,
                 })
             }
@@ -177,9 +211,15 @@ impl Service {
                     None => Some(self.resolver.resolve(&locator, files.as_deref()).await?),
                 };
                 Ok(match resolved {
-                    Some(ResolvedCheckpoint { directory, files }) => {
-                        Response::Checkpoint { directory, files }
-                    }
+                    Some(ResolvedCheckpoint {
+                        directory,
+                        files,
+                        locked,
+                    }) => Response::Checkpoint {
+                        directory,
+                        files,
+                        locked,
+                    },
                     None => Response::NotFound,
                 })
             }
@@ -475,9 +515,15 @@ impl Client {
             cache_only,
             pinned: false,
         })? {
-            Response::Checkpoint { directory, files } => {
-                Ok(Some(ResolvedCheckpoint { directory, files }))
-            }
+            Response::Checkpoint {
+                directory,
+                files,
+                locked,
+            } => Ok(Some(ResolvedCheckpoint {
+                directory,
+                files,
+                locked,
+            })),
             Response::NotFound => Ok(None),
             Response::Error { message } => Err(Error::Protocol(message)),
             other => Err(Error::Protocol(format!(
@@ -550,6 +596,7 @@ mod tests {
             Response::Checkpoint {
                 directory: dir.path().to_path_buf(),
                 files: Vec::new(),
+                locked: None,
             }
         );
 
@@ -601,6 +648,83 @@ mod tests {
         }
     }
 
+    /// A Hugging Face repository `models--Org--Model` in the cache `hub` whose `refs/main` names
+    /// `commit`, a snapshot of it holding `sub/config.json`; returns that folder.
+    fn snapshot_of(hub: &Path, commit: &str) -> PathBuf {
+        let repository = hub.join("models--Org--Model");
+        let folder = repository.join("snapshots").join(commit).join("sub");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("config.json"), "{}").unwrap();
+        std::fs::create_dir_all(repository.join("refs")).unwrap();
+        std::fs::write(repository.join("refs/main"), commit).unwrap();
+        folder
+    }
+
+    /// The service's answer to resolving `locator` from the cache alone, `pinned` or not.
+    async fn resolved(service: &Service, locator: &str, pinned: bool) -> Response {
+        service
+            .dispatch(Request::ResolveCheckpoint {
+                locator: locator.to_owned(),
+                files: None,
+                settings: None,
+                cache_only: true,
+                pinned,
+            })
+            .await
+    }
+
+    /// A repository's folder resolves, at the commit its branch names, from the user's default
+    /// Hub cache when `XDG_CACHE_HOME` moves the primary one elsewhere, and the answer locks the
+    /// locator at that commit and folder. The lock resolves to the same snapshot after the branch
+    /// moves on, while the locator as stated follows the branch.
+    #[tokio::test]
+    async fn a_resolution_locks_the_commit_and_folder_it_read() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let variables = [
+            ("HOME", home.path().display().to_string()),
+            ("XDG_CACHE_HOME", xdg.path().display().to_string()),
+            ("HF_HUB_OFFLINE", "1".to_owned()),
+        ];
+        let settings = HubSettings::from_variables(|name| {
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| value.clone())
+        })
+        .unwrap();
+        assert_eq!(settings.cache, xdg.path().join("huggingface/hub"));
+        let fallback = home.path().join(".cache/huggingface/hub");
+        let first = "1111111111111111111111111111111111111111";
+        let read = snapshot_of(&fallback, first);
+        let service = Service::with_hub(settings);
+
+        let locked = format!("hf://Org/Model@{first}/sub");
+        assert_eq!(
+            resolved(&service, "Org/Model/sub", false).await,
+            Response::Checkpoint {
+                directory: read.clone(),
+                files: Vec::new(),
+                locked: Some(locked.clone()),
+            }
+        );
+
+        let second = "2222222222222222222222222222222222222222";
+        let moved = snapshot_of(&fallback, second);
+        assert!(matches!(
+            resolved(&service, "Org/Model/sub", false).await,
+            Response::Checkpoint { directory, .. } if directory == moved
+        ));
+        assert_eq!(
+            resolved(&service, &locked, true).await,
+            Response::Checkpoint {
+                directory: read,
+                files: Vec::new(),
+                locked: Some(locked.clone()),
+            }
+        );
+    }
+
     /// A source that takes `delay` to resolve any locator to `directory`.
     struct Slow {
         delay: Duration,
@@ -630,6 +754,7 @@ mod tests {
             Ok(ResolvedCheckpoint {
                 directory: self.directory.clone(),
                 files: Vec::new(),
+                locked: None,
             })
         }
     }
@@ -677,6 +802,7 @@ mod tests {
             Response::Checkpoint {
                 directory,
                 files: Vec::new(),
+                locked: None,
             }
         );
         assert_eq!(reports, 2, "one report per heartbeat while it resolved");
@@ -717,6 +843,7 @@ mod tests {
             Response::Checkpoint {
                 directory: dir.path().to_path_buf(),
                 files: Vec::new(),
+                locked: None,
             }
         );
 

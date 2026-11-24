@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use futures::future::BoxFuture;
 use proto::admin::Phase;
+use proto::checkpoint::Locks;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -946,23 +947,43 @@ impl Node {
                 "the package is the current revision, which starts as its apply fixed it"
             );
             self.revisions.started(record.revision);
-            return match Box::pin(self.bring(serving, record.revision, join)).await? {
-                Some(brought) => self.serve(brought, None).await,
-                None => Ok(()),
-            };
+            return Arc::clone(&self).restart(serving, record, join).await;
         }
 
+        // A new revision records the checkpoints its package resolves to, so its checkpoints
+        // resolve before it begins: a package that does not resolve writes no revision.
+        let checkpoints = match self.resolving(&package.config, &Locks::default()).await {
+            Ok(Some(checkpoints)) => checkpoints,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                let Some((serving, record)) = stored else {
+                    return Err(error);
+                };
+                warn!(
+                    revision = record.revision,
+                    "the package's checkpoints did not resolve ({error:#}); the current revision \
+                     starts"
+                );
+                self.revisions.started(record.revision);
+                return Arc::clone(&self).restart(&serving, &record, join).await;
+            }
+        };
         let previous = stored.as_ref().map(|(previous, _)| previous);
         let changes =
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
-        let number = self
-            .revisions
-            .begin(&package, START, previous, &changes, false)?;
+        let number = self.revisions.begin(
+            &package,
+            START,
+            previous,
+            &changes,
+            false,
+            &checkpoints.locks(),
+        )?;
         info!(
             revision = number,
             "the deployment starts with a new revision"
         );
-        match Box::pin(self.bring(&package, number, join)).await {
+        match Box::pin(self.bring(&package, &checkpoints, number, join)).await {
             Ok(Some(brought)) => {
                 self.revisions
                     .converged(number, began.elapsed().as_secs_f64(), false)?;
@@ -996,10 +1017,69 @@ impl Node {
                     "the package did not come up ({error:#}); the current revision starts"
                 );
                 self.revisions.started(record.revision);
-                match Box::pin(self.bring(&serving, record.revision, None)).await? {
-                    Some(brought) => self.serve(brought, None).await,
-                    None => Ok(()),
+                Arc::clone(&self).restart(&serving, &record, None).await
+            }
+        }
+    }
+
+    /// Starts the stored revision `record` of `package` again, from the checkpoints it resolved
+    /// to: each through the lock its record states, never through the reference its package
+    /// states, which may name other weights by now.
+    async fn restart(
+        self: Arc<Self>,
+        package: &Package,
+        record: &Record,
+        join: Option<(::service::Listener, ::service::Endpoint)>,
+    ) -> Result<()> {
+        let Some(checkpoints) = self.resolving(&package.config, &record.checkpoints).await? else {
+            return Ok(());
+        };
+        match Box::pin(self.bring(package, &checkpoints, record.revision, join)).await? {
+            Some(brought) => self.serve(brought, None).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The checkpoints `config` names, resolved through `locks` where they state one
+    /// (`leader::prepare::resolve_checkpoints`), while the node states that its deployment
+    /// starts; `None` when the node stopped first.
+    async fn resolving(
+        &self,
+        config: &Config,
+        locks: &Locks,
+    ) -> Result<Option<crate::leader::prepare::Checkpoints>> {
+        let name = crate::config::served_model_name(config).to_owned();
+        self.set(Serving::Starting);
+        status::node(&self.recorder, NodeState::Starting, &name, None);
+        let resolving = crate::leader::prepare::resolve_checkpoints(
+            config,
+            locks,
+            crate::leader::prepare::FETCH_DEADLINE,
+        );
+        tokio::select! {
+            resolved = resolving => match resolved {
+                Ok(checkpoints) => Ok(Some(checkpoints)),
+                Err(error) => {
+                    self.set(Serving::Idle);
+                    status::node(
+                        &self.recorder,
+                        NodeState::Idle,
+                        &name,
+                        Some(&format!("its checkpoints did not resolve: {error:#}")),
+                    );
+                    Err(error.context("resolving the deployment's checkpoints"))
                 }
+            },
+            () = self.shutdown.cancelled() => {
+                info!("the node stopped before the deployment's checkpoints resolved");
+                self.set(Serving::Idle);
+                status::node(
+                    &self.recorder,
+                    NodeState::Idle,
+                    &name,
+                    Some("the node stopped before it came up"),
+                );
+                Ok(None)
             }
         }
     }
@@ -1007,6 +1087,7 @@ impl Node {
     async fn bring(
         &self,
         package: &Package,
+        checkpoints: &crate::leader::prepare::Checkpoints,
         revision: u64,
         join: Option<(::service::Listener, ::service::Endpoint)>,
     ) -> Result<Option<Deployment>> {
@@ -1015,7 +1096,7 @@ impl Node {
         let name = crate::config::served_model_name(&config).to_owned();
         self.set(Serving::Starting);
         status::node(&self.recorder, NodeState::Starting, &name, None);
-        let brought = Box::pin(self.bring_up(config, stated, revision, join)).await;
+        let brought = Box::pin(self.bring_up(config, stated, checkpoints, revision, join)).await;
         match &brought {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -1048,6 +1129,7 @@ impl Node {
         &self,
         config: Config,
         stated: Stated,
+        checkpoints: &crate::leader::prepare::Checkpoints,
         revision: u64,
         join: Option<(::service::Listener, ::service::Endpoint)>,
     ) -> Result<Option<Deployment>> {
@@ -1092,6 +1174,7 @@ impl Node {
             leader = Leader::start(
                 &config,
                 &stated,
+                checkpoints,
                 address,
                 &self.instance,
                 updates,
@@ -1975,11 +2058,13 @@ impl Node {
         force: bool,
         submission: Option<&Submission>,
     ) -> Result<Record, ChangeError> {
-        // The package's checkpoints download before the change takes the deployment's turn, so
-        // no other change, and no replica's replacement, waits on a download; the fetch is
-        // bounded and cancelled with this future, and every resolution after it reads the cache.
-        crate::leader::prepare::fetch_checkpoints(
+        // The package's checkpoints resolve, downloading what the cache lacks, before the change
+        // takes the deployment's turn, so no other change, and no replica's replacement, waits on
+        // a download; the resolution is bounded and cancelled with this future. The revision
+        // records what they resolved to, and every engine the change launches opens it.
+        let checkpoints = crate::leader::prepare::resolve_checkpoints(
             &package.config,
+            &Locks::default(),
             crate::leader::prepare::FETCH_DEADLINE,
         )
         .await
@@ -2025,14 +2110,29 @@ impl Node {
             let revisions = Arc::clone(&self.revisions);
             let (begun, submitter, previous) =
                 (package.clone(), submitter.to_owned(), previous.cloned());
+            let locks = checkpoints.locks();
             revised(move || {
                 service::logging::timed("begin", || {
-                    revisions.begin(&begun, &submitter, previous.as_ref(), &changes, executed)
+                    revisions.begin(
+                        &begun,
+                        &submitter,
+                        previous.as_ref(),
+                        &changes,
+                        executed,
+                        &locks,
+                    )
                 })
             })
             .await?
         };
-        Box::pin(self.converge(&live, (number, began), package, force, submission)).await
+        Box::pin(self.converge(
+            &live,
+            (number, began),
+            (package, &checkpoints),
+            force,
+            submission,
+        ))
+        .await
     }
 
     /// Steers the epoch update in flight with `package` when it is the update's package but for
@@ -2117,13 +2217,13 @@ impl Node {
         Ok(Some(number))
     }
 
-    /// Converges the deployment to revision `number`, begun at `began`, of `package`, and records
-    /// how it ended.
+    /// Converges the deployment to revision `number`, begun at `began`, of `package`, whose
+    /// checkpoints resolved to `checkpoints`, and records how it ended.
     async fn converge(
         &self,
         live: &LiveDeployment,
         (number, began): (u64, Instant),
-        package: Package,
+        (package, checkpoints): (Package, &crate::leader::prepare::Checkpoints),
         force: bool,
         submission: Option<&Submission>,
     ) -> Result<Record, ChangeError> {
@@ -2158,6 +2258,7 @@ impl Node {
                 Box::pin(leader.apply(
                     package.config.clone(),
                     package.stated.clone(),
+                    checkpoints,
                     force,
                     id,
                     number,
@@ -2491,11 +2592,19 @@ impl Node {
             .live()
             .ok_or_else(|| ChangeError::new("the deployment does not serve"))?;
         live.leader.replicas()[0].start_standby();
-        // The revision is served with this image's built-in packages (`Revisions::load_for_image`).
-        let (stored, _) = self
+        // The revision is served with this image's built-in packages (`Revisions::load_for_image`),
+        // and from the checkpoints its begin resolved, through the locks it records.
+        let (stored, record) = self
             .revisions
             .load_for_image(number)
             .map_err(ChangeError::state)?;
+        let checkpoints = crate::leader::prepare::resolve_checkpoints(
+            &stored.config,
+            &record.checkpoints,
+            crate::leader::prepare::FETCH_DEADLINE,
+        )
+        .await
+        .map_err(ChangeError::state)?;
         let held = command.map_or_else(CancellationToken::new, command::Connection::held);
         let submission = Submission {
             held,
@@ -2505,7 +2614,7 @@ impl Node {
         Box::pin(self.converge(
             &live,
             (number, Instant::now()),
-            stored,
+            (stored, &checkpoints),
             force,
             Some(&submission),
         ))

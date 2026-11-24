@@ -158,6 +158,16 @@ pub enum ModelKind {
 type Kind = ModelKind;
 
 impl ModelKind {
+    /// The kind of model a checkpoint of the format `root` states serves: a modular pipeline
+    /// generates video, a transformers checkpoint chats. No root (a launch no checkpoint was
+    /// resolved for, a test's stand-in engine) chats.
+    pub fn of(root: Option<proto::checkpoint::RootFile>) -> Self {
+        match root {
+            Some(proto::checkpoint::RootFile::ModularIndex) => Self::Video,
+            Some(proto::checkpoint::RootFile::Config) | None => Self::Chat,
+        }
+    }
+
     /// The kind as the refusal names it.
     fn name(self) -> &'static str {
         match self {
@@ -598,8 +608,10 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         executable: proto::ENGINE_BUILD.to_owned(),
         model: proto::config::ModelConfig {
             // The stated sources; the leader resolves each to the directory its engines
-            // open when it reads the checkpoint (`Leader::prepare`).
+            // open when it resolves the checkpoint (`leader::prepare::prepare_engine`).
             model: model(config).to_owned(),
+            root: None,
+            locks: proto::checkpoint::Locks::default(),
             base: None,
             lora_path: stated(config.lora.as_deref(), config.lora_dir.as_deref())
                 .map(str::to_owned),

@@ -337,8 +337,20 @@ impl SchedulerConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
-    /// Local model directory or Hugging Face repository.
+    /// The local directory of the checkpoint the engines open: the leader resolves the
+    /// configured `model` or `model_dir` to it before it launches them. Until then (an options
+    /// table's engine configuration), the model as the options state it.
     pub model: String,
+    /// The root file the leader classified the checkpoint by
+    /// ([`crate::checkpoint::RootFile::of`]), which states its format; `None` until it resolved
+    /// the checkpoint.
+    #[serde(default)]
+    pub root: Option<crate::checkpoint::RootFile>,
+    /// The sources the checkpoint, its adapter and its base were resolved to, each locked at the
+    /// commit the resolution read ([`crate::checkpoint::Locks`]): the identity of the weights the
+    /// launch serves.
+    #[serde(default)]
+    pub locks: crate::checkpoint::Locks,
     /// The local snapshot of the base release the checkpoint continues, whose directories it
     /// omits; `None` for a checkpoint that holds every directory. The leader resolves it when it
     /// reads the checkpoint, and an engine opens the checkpoint and its base as one.
@@ -1167,6 +1179,8 @@ mod tests {
             executable: "1.0.0+0".to_owned(),
             model: ModelConfig {
                 model: "org/model".to_owned(),
+                root: None,
+                locks: crate::checkpoint::Locks::default(),
                 base: None,
                 lora_path: None,
                 max_model_len: 4096,

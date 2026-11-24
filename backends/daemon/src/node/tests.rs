@@ -29,7 +29,14 @@ async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
     let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
     let changes = proto::reload::changes(None, &package.config);
     let first = revisions
-        .begin(&package, START, None, &changes, false)
+        .begin(
+            &package,
+            START,
+            None,
+            &changes,
+            false,
+            &proto::checkpoint::Locks::default(),
+        )
         .unwrap();
     revisions.converged(first, 0.0, false).unwrap();
 
@@ -466,7 +473,11 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
         },
         ..Config::default()
     };
-    let leader = Arc::new(leader_serving(options, vec![Arc::new(client)]));
+    let leader = Arc::new(leader_serving(
+        options,
+        crate::config::ModelKind::Video,
+        vec![Arc::new(client)],
+    ));
     let config = leader.serving_config();
     let listener = Listener::bind(&AdminConfig {
         host: "127.0.0.1".to_owned(),

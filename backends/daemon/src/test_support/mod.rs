@@ -469,13 +469,18 @@ pub(crate) fn leader_over(model_name: String, clients: Vec<Arc<EngineClient>>) -
             model: Some(model_name),
             ..Config::default()
         },
+        crate::config::ModelKind::Chat,
         clients,
     )
 }
 
-/// Builds a [`Leader`] over `clients` serving the deployment `options` states, under
-/// [`SERVED_MODEL`] and logging nothing.
-pub(crate) fn leader_serving(options: Config, clients: Vec<Arc<EngineClient>>) -> Leader {
+/// Builds a [`Leader`] over `clients` serving the deployment `options` states, of a model of
+/// `kind` (the kind its checkpoint's format serves), under [`SERVED_MODEL`] and logging nothing.
+pub(crate) fn leader_serving(
+    options: Config,
+    kind: crate::config::ModelKind,
+    clients: Vec<Arc<EngineClient>>,
+) -> Leader {
     let options = Config {
         served_model_name: Some(SERVED_MODEL.to_owned()),
         logging_config: LoggingConfig {
@@ -489,7 +494,16 @@ pub(crate) fn leader_serving(options: Config, clients: Vec<Arc<EngineClient>>) -
         crate::updates::observe::span(&options.update_config),
     ));
     let (updater, epochs) = test_updater_with_epochs();
-    Leader::new(clients, &options, observer, recorder(), updater, epochs).unwrap()
+    Leader::new(
+        clients,
+        &options,
+        kind,
+        observer,
+        recorder(),
+        updater,
+        epochs,
+    )
+    .unwrap()
 }
 
 /// Builds a single-replica [`Leader`] backed by a [`scripted_client`].

@@ -73,6 +73,8 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         executable: proto::BUILD.to_owned(),
         model: proto::config::ModelConfig {
             model: name.to_owned(),
+            root: None,
+            locks: proto::checkpoint::Locks::default(),
             base: None,
             lora_path: None,
             max_model_len: MAX_MODEL_LEN,

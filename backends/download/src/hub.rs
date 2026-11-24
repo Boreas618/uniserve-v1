@@ -114,6 +114,13 @@ impl HubAsset {
         self.subfolder.as_deref()
     }
 
+    /// The asset locked at `commit`, the commit its revision resolved to:
+    /// `hf://<owner>/<name>@<commit>[/<folder>]`, which [`HubAsset::parse_pin`] reads back and
+    /// which names the same snapshot whatever its revision names later.
+    pub fn locked(&self, commit: &str) -> String {
+        format!("hf://{}", self.at_commit(commit))
+    }
+
     fn parsed(text: &str, pinned: bool) -> Result<Self> {
         let refused = || {
             Error::invalid(format!(
@@ -338,19 +345,17 @@ pub struct Hub {
     listing_timeout: Duration,
 }
 
-/// A snapshot directory with the files of it that were resolved.
+/// A snapshot directory with the commit it is of and the files of it that were resolved.
 pub struct Snapshot {
     directory: PathBuf,
+    commit: String,
     files: Vec<String>,
 }
 
 impl Snapshot {
-    /// Local checkpoint directory read in place.
-    pub fn local(directory: PathBuf) -> Self {
-        Self {
-            directory,
-            files: Vec::new(),
-        }
+    /// The commit the snapshot is of: the one the asset's revision resolved to.
+    pub fn commit(&self) -> &str {
+        &self.commit
     }
 
     /// Directory holding the checkpoint snapshot.
@@ -591,6 +596,7 @@ impl Hub {
                 }
                 return Ok(Snapshot {
                     directory: asset.within(root),
+                    commit,
                     files,
                 });
             }
@@ -614,6 +620,7 @@ impl Hub {
         }
         Ok(Snapshot {
             directory: asset.within(self.cache.repo(asset.at(&commit)).pointer_path(&commit)),
+            commit,
             files,
         })
     }
@@ -897,12 +904,14 @@ fn lookup(cache: &Cache, asset: &HubAsset) -> Result<Cached> {
         {
             Cached::Complete(Snapshot {
                 directory,
+                commit,
                 files: relative(asset, &record.files),
             })
         }
         Some(_) => Cached::Incomplete,
         None if directory.is_dir() => Cached::Unrecorded(Snapshot {
             directory,
+            commit,
             files: Vec::new(),
         }),
         None => Cached::Absent,
@@ -921,8 +930,8 @@ fn select(asset: &HubAsset, snapshot: Snapshot, selection: Option<&[String]>) ->
         return Err(Error::invalid(format!("{asset} lists no file {missing:?}")));
     }
     Ok(Snapshot {
-        directory: snapshot.directory,
         files: selection.to_vec(),
+        ..snapshot
     })
 }
 

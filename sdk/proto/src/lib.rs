@@ -12,6 +12,9 @@
 //! - [`report`]: the schedulers' statistics an engine reports to its daemon.
 //! - [`module`]: the package revisions an epoch fills its operators with, the phases
 //!   and slots they fill, and the operators a build has.
+//! - [`checkpoint`]: the root file that states a checkpoint's format and architecture, which
+//!   the leader classifies a launch by and its engines open it by, and the locks of the sources a
+//!   deployment's checkpoints resolved to, which a launch carries and a revision records.
 //! - [`admin`]: the fields of the observation rows a node's admin API responds, JSON, which
 //!   the daemon writes and its clients (an operator's tools, a harness) read.
 //!
@@ -31,6 +34,7 @@ extern crate self as proto;
 
 pub mod admin;
 pub mod buckets;
+pub mod checkpoint;
 pub mod config;
 pub mod histogram;
 pub mod media;

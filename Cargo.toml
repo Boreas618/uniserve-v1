@@ -125,6 +125,7 @@ storage = { path = "sdk/storage" }
 
 # ---- Layer 2: native backends ----
 daemon = { path = "backends/daemon" }
+download = { path = "backends/download" }
 engine = { path = "backends/engine" }
 registry = { path = "backends/registry" }
 storage-server = { path = "backends/storage-server" }

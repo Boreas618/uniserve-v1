@@ -245,6 +245,8 @@ pub fn launch() -> EngineArgs {
         executable: proto::BUILD.to_owned(),
         model: proto::config::ModelConfig {
             model: checkpoint,
+            root: None,
+            locks: proto::checkpoint::Locks::default(),
             base: None,
             lora_path: None,
             max_model_len: 64,
