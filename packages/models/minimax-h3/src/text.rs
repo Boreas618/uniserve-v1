@@ -21,6 +21,7 @@ use layers::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, Qk
 use layers::prelude::*;
 use layers::quantization::Quantization;
 use qwen3_vl::{VisionConfig, VisionTower, rope_index, vision_rows};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// The layers whose output the denoiser reads.
@@ -41,53 +42,61 @@ pub(crate) struct TextConfig {
     vocab_size: usize,
 }
 
+/// The fields of the text encoder's configuration, `text_encoder/config.json`: Hugging Face's
+/// Qwen3-VL language model, stated at the top level or under `text_config`.
+#[derive(Deserialize)]
+struct TextFile {
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    rms_norm_eps: f32,
+    rope_theta: Option<f32>,
+    /// The rotary parameters, under `rope_scaling` or, as Transformers 5 names them,
+    /// `rope_parameters`.
+    rope_scaling: Option<RopeFile>,
+    rope_parameters: Option<RopeFile>,
+    max_position_embeddings: usize,
+    vocab_size: usize,
+}
+
+/// The rotary parameters of [`TextFile`].
+#[derive(Deserialize)]
+struct RopeFile {
+    mrope_section: Vec<usize>,
+    rope_theta: Option<f32>,
+}
+
 impl TextConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
         let file = "text_encoder/config.json";
-        let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
-        let text = value.get("text_config").unwrap_or(&value);
-        let count = |name: &str| -> Result<usize> {
-            text.get(name)
-                .and_then(Value::as_u64)
-                .map(|count| count as usize)
-                .ok_or_else(|| Error::new(format!("{file} states no count `{name}`")))
-        };
-        let number = |name: &str| -> Result<f64> {
-            text.get(name)
-                .and_then(Value::as_f64)
-                .ok_or_else(|| Error::new(format!("{file} states no number `{name}`")))
-        };
-        let scaling = text
-            .get("rope_scaling")
-            .or_else(|| text.get("rope_parameters"));
-        let mrope_section = scaling
-            .and_then(|scaling| scaling.get("mrope_section"))
-            .and_then(Value::as_array)
-            .map(|widths| {
-                widths
-                    .iter()
-                    .filter_map(Value::as_u64)
-                    .map(|width| width as usize)
-                    .collect()
-            })
+        let mut stated: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
+        let text: TextFile = match stated.get_mut("text_config") {
+            Some(nested) => serde_json::from_value(nested.take()),
+            None => serde_json::from_value(stated),
+        }
+        .map_err(|error| Error::new(format!("{file}: {error}")))?;
+        let rope = text
+            .rope_scaling
+            .or(text.rope_parameters)
             .ok_or_else(|| Error::new(format!("{file} states no mrope_section")))?;
-        let theta = text
-            .get("rope_theta")
-            .or_else(|| scaling.and_then(|scaling| scaling.get("rope_theta")))
-            .and_then(Value::as_f64)
+        let rope_theta = text
+            .rope_theta
+            .or(rope.rope_theta)
             .ok_or_else(|| Error::new(format!("{file} states no rope_theta")))?;
 
         Ok(Self {
-            hidden_size: count("hidden_size")?,
-            intermediate_size: count("intermediate_size")?,
-            heads: count("num_attention_heads")?,
-            kv_heads: count("num_key_value_heads")?,
-            head_dim: count("head_dim")?,
-            eps: number("rms_norm_eps")? as f32,
-            rope_theta: theta as f32,
-            mrope_section,
-            max_position_embeddings: count("max_position_embeddings")?,
-            vocab_size: count("vocab_size")?,
+            hidden_size: text.hidden_size,
+            intermediate_size: text.intermediate_size,
+            heads: text.num_attention_heads,
+            kv_heads: text.num_key_value_heads,
+            head_dim: text.head_dim,
+            eps: text.rms_norm_eps,
+            rope_theta,
+            mrope_section: rope.mrope_section,
+            max_position_embeddings: text.max_position_embeddings,
+            vocab_size: text.vocab_size,
         })
     }
 }

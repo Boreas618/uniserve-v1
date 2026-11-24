@@ -1,8 +1,9 @@
 //! What the model reads of its checkpoint: the network's configuration, the schedule its
 //! schedulers and a student's contract state, and the pipeline's fixed rules.
 
-use serde_json::Value;
 use evoserve::prelude::*;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 /// Frames per second of every generated video.
 pub(crate) const FPS: u32 = 24;
@@ -73,33 +74,16 @@ impl FrameClips {
     }
 }
 
-/// A field of a sidecar, or the refusal that names it.
-fn field<'a>(value: &'a Value, file: &str, name: &str) -> Result<&'a Value> {
-    value
-        .get(name)
-        .ok_or_else(|| Error::new(format!("{file} states no `{name}`")))
-}
-
-fn count(value: &Value, file: &str, name: &str) -> Result<u32> {
-    field(value, file, name)?
-        .as_u64()
-        .and_then(|count| u32::try_from(count).ok())
-        .ok_or_else(|| Error::new(format!("{file}.{name} is not a count")))
-}
-
-fn number(value: &Value, file: &str, name: &str) -> Result<f64> {
-    field(value, file, name)?
-        .as_f64()
-        .ok_or_else(|| Error::new(format!("{file}.{name} is not a number")))
-}
-
-/// The JSON file `name` of the checkpoint.
-fn sidecar(checkpoint: &Checkpoint, name: &str) -> Result<Value> {
-    Ok(serde_json::from_slice(&checkpoint.file(name)?)?)
+/// The JSON file `name` of the checkpoint, read as its typed fields: a missing field, a value of
+/// another type, or a conversion's refusal names the file.
+pub(crate) fn sidecar<T: DeserializeOwned>(checkpoint: &Checkpoint, name: &str) -> Result<T> {
+    serde_json::from_slice(&checkpoint.file(name)?)
+        .map_err(|error| Error::new(format!("{name}: {error}")))
 }
 
 /// The diffusion transformer's configuration, `transformer/config.json`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "TransformerFile")]
 pub(crate) struct TransformerConfig {
     pub(crate) hidden_size: u32,
     pub(crate) num_attention_heads: u32,
@@ -122,54 +106,75 @@ pub(crate) struct TransformerConfig {
     pub(crate) output_heads: u32,
 }
 
-impl TransformerConfig {
-    fn read(value: &Value, file: &str) -> Result<Self> {
-        let patch: Vec<u64> = field(value, file, "patch_size")?
-            .as_array()
-            .map(|axes| axes.iter().filter_map(Value::as_u64).collect())
-            .unwrap_or_default();
-        if patch != [1, 2, 2] {
+/// The fields of `transformer/config.json`, as Diffusers' transformer states them.
+#[derive(Deserialize)]
+struct TransformerFile {
+    patch_size: Vec<u32>,
+    hidden_size: u32,
+    num_attention_heads: u32,
+    attention_head_dim: u32,
+    num_layers: u32,
+    num_refiner_layers: u32,
+    ffn_dim: u32,
+    in_channels: u32,
+    audio_in_channels: u32,
+    text_dim: u32,
+    freq_dim: u32,
+    time_embed_dim: u32,
+    /// The timestep MLP's hidden width, `time_embed_dim` where the file states none.
+    time_embed_hidden_dim: Option<u32>,
+    rope_freq_dim: u32,
+    rope_theta: f32,
+    norm_eps: f32,
+    qk_norm_eps: f32,
+    /// A parallel-decoding student's fine-grid intervals, one stacked head each.
+    pdd_steps: Option<u32>,
+}
+
+impl TryFrom<TransformerFile> for TransformerConfig {
+    type Error = Error;
+
+    fn try_from(file: TransformerFile) -> Result<Self> {
+        if file.patch_size != [1, 2, 2] {
             return Err(Error::new(format!(
-                "{file}.patch_size is {patch:?}: the packing is written for [1, 2, 2] patches"
+                "patch_size is {:?}: the packing is written for [1, 2, 2] patches",
+                file.patch_size
             )));
         }
-        let output_heads = match value.get("pdd_steps") {
+        let output_heads = match file.pdd_steps {
             None => 1,
-            Some(_) => match count(value, file, "pdd_steps")? {
-                heads @ 2.. => heads,
-                heads => {
-                    return Err(Error::new(format!(
-                        "{file}.pdd_steps is {heads}: a parallel-decoding student stacks a head \
-                         for each of at least two intervals"
-                    )));
-                }
-            },
+            Some(heads @ 2..) => heads,
+            Some(heads) => {
+                return Err(Error::new(format!(
+                    "pdd_steps is {heads}: a parallel-decoding student stacks a head for each of \
+                     at least two intervals"
+                )));
+            }
         };
 
         Ok(Self {
-            hidden_size: count(value, file, "hidden_size")?,
-            num_attention_heads: count(value, file, "num_attention_heads")?,
-            head_dim: count(value, file, "attention_head_dim")?,
-            num_hidden_layers: count(value, file, "num_layers")?,
-            num_refiner_layers: count(value, file, "num_refiner_layers")?,
-            intermediate_size: count(value, file, "ffn_dim")?,
-            video_channels: count(value, file, "in_channels")?,
-            audio_channels: count(value, file, "audio_in_channels")?,
-            text_dim: count(value, file, "text_dim")?,
-            frequency_dim: count(value, file, "freq_dim")?,
-            time_hidden_dim: match value.get("time_embed_hidden_dim") {
-                Some(_) => count(value, file, "time_embed_hidden_dim")?,
-                None => count(value, file, "time_embed_dim")?,
-            },
-            time_dim: count(value, file, "time_embed_dim")?,
-            rope_frequency_dim: count(value, file, "rope_freq_dim")?,
-            rope_theta: number(value, file, "rope_theta")? as f32,
-            norm_eps: number(value, file, "norm_eps")? as f32,
-            qk_norm_eps: number(value, file, "qk_norm_eps")? as f32,
+            hidden_size: file.hidden_size,
+            num_attention_heads: file.num_attention_heads,
+            head_dim: file.attention_head_dim,
+            num_hidden_layers: file.num_layers,
+            num_refiner_layers: file.num_refiner_layers,
+            intermediate_size: file.ffn_dim,
+            video_channels: file.in_channels,
+            audio_channels: file.audio_in_channels,
+            text_dim: file.text_dim,
+            frequency_dim: file.freq_dim,
+            time_hidden_dim: file.time_embed_hidden_dim.unwrap_or(file.time_embed_dim),
+            time_dim: file.time_embed_dim,
+            rope_frequency_dim: file.rope_freq_dim,
+            rope_theta: file.rope_theta,
+            norm_eps: file.norm_eps,
+            qk_norm_eps: file.qk_norm_eps,
             output_heads,
         })
     }
+}
 
+impl TransformerConfig {
     /// The leading channels of a head the rotation turns: `2 · rope_freq_dim` per axis of three.
     pub(crate) const fn rotated(&self) -> u32 {
         6 * self.rope_frequency_dim
@@ -450,18 +455,15 @@ impl DenoiserConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
         let shift = |name: &str| -> Result<f32> {
             let file = format!("{name}/scheduler_config.json");
-            Ok(number(&sidecar(checkpoint, &file)?, &file, "shift")? as f32)
+            Ok(sidecar::<SchedulerFile>(checkpoint, &file)?.shift)
         };
         let shifts = (shift("scheduler")?, shift("audio_scheduler")?);
 
-        let contract = checkpoint.file(CONTRACT).ok();
+        let stated = contract(checkpoint)?;
         let network = networks(checkpoint)?[0];
-        let stated = contract
-            .map(|bytes| serde_json::from_slice::<Value>(&bytes))
-            .transpose()?;
 
         let file = format!("{network}/config.json");
-        let transformer = TransformerConfig::read(&sidecar(checkpoint, &file)?, &file)?;
+        let transformer: TransformerConfig = sidecar(checkpoint, &file)?;
         let (schedule, vsa) = match &stated {
             None => (
                 ScheduleConfig::uniform(UNIFORM_GRID_POINTS, shifts.0, shifts.1),
@@ -499,9 +501,8 @@ impl DenoiserConfig {
 ///
 /// A contract that names no network, or a release that holds none.
 pub(crate) fn networks(checkpoint: &Checkpoint) -> Result<Vec<&'static str>> {
-    if let Ok(bytes) = checkpoint.file(CONTRACT) {
-        let contract: Value = serde_json::from_slice(&bytes)?;
-        return Ok(vec![student_network(&contract)?]);
+    if let Some(contract) = contract(checkpoint)? {
+        return Ok(vec![contract.network()?]);
     }
     let held: Vec<&'static str> = NETWORKS
         .into_iter()
@@ -515,42 +516,112 @@ pub(crate) fn networks(checkpoint: &Checkpoint) -> Result<Vec<&'static str>> {
     Ok(held)
 }
 
-/// The network a student's contract distils: a `t2av` student's `transformer` (`task`), or a
-/// `ref2va` student's `transformer_component` (`model_type`), which its task names.
-pub(crate) fn student_network(contract: &Value) -> Result<&'static str> {
-    let text = |name: &str| contract.get(name).and_then(Value::as_str);
+/// A scheduler's configuration, `scheduler/scheduler_config.json` and
+/// `audio_scheduler/scheduler_config.json`.
+#[derive(Deserialize)]
+struct SchedulerFile {
+    /// The flow-matching shift of the scheduler's levels.
+    shift: f32,
+}
 
-    match (text("task"), text("model_type")) {
-        (Some("t2av"), None) => Ok("transformer"),
-        (None, Some("ref2va")) => match text("transformer_component") {
-            None | Some("transformer_ref") => Ok("transformer_ref"),
-            Some(other) => Err(Error::new(format!(
-                "{CONTRACT} states a ref2va student of the network `{other}`; ref2va is \
-                 `transformer_ref`'s task"
+/// The attention a student's network computes (`attention_backend`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+enum AttentionBackend {
+    /// Dense attention over every token.
+    #[serde(rename = "DENSE")]
+    Dense,
+    /// The video sparse attention of [`VsaConfig`].
+    #[serde(rename = "VIDEO_SPARSE_ATTN_H3")]
+    VideoSparse,
+}
+
+/// A distilled student's contract, [`CONTRACT`]: the network it distils, its schedule and its
+/// attention.
+#[derive(Deserialize)]
+pub(crate) struct Contract {
+    /// A text-to-audio-video student's task, `t2av`.
+    task: Option<String>,
+    /// A reference-conditioned student's model type, `ref2va`, and the network it distils.
+    model_type: Option<String>,
+    transformer_component: Option<String>,
+    /// The shifts the student was trained under, equal to the schedulers' where stated.
+    video_scheduler_shift: Option<f32>,
+    audio_scheduler_shift: Option<f32>,
+    /// A DMD student's rungs of the training schedule.
+    dmd_denoising_steps: Option<Vec<u32>>,
+    /// A parallel-decoding student's block boundaries on its fine grid, and the grid's largest
+    /// time.
+    pdd_step_indices: Option<Vec<u32>>,
+    grid_max_t: Option<f32>,
+    attention_backend: Option<AttentionBackend>,
+    vsa_tile_size: Option<u32>,
+    vsa_sparsity: Option<f64>,
+    vsa_ref_keep_rate: Option<f64>,
+}
+
+/// The contract of `checkpoint`, where it is a student's: a checkpoint that holds no [`CONTRACT`] is a
+/// release.
+///
+/// # Errors
+///
+/// A contract whose fields are malformed.
+pub(crate) fn contract(checkpoint: &Checkpoint) -> Result<Option<Contract>> {
+    let Ok(bytes) = checkpoint.file(CONTRACT) else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| Error::new(format!("{CONTRACT}: {error}")))
+}
+
+impl Contract {
+    /// The network the contract distils: a `t2av` student's `transformer` (`task`), or a
+    /// `ref2va` student's `transformer_component` (`model_type`), which its task names.
+    pub(crate) fn network(&self) -> Result<&'static str> {
+        match (self.task.as_deref(), self.model_type.as_deref()) {
+            (Some("t2av"), None) => Ok("transformer"),
+            (None, Some("ref2va")) => match self.transformer_component.as_deref() {
+                None | Some("transformer_ref") => Ok("transformer_ref"),
+                Some(other) => Err(Error::new(format!(
+                    "{CONTRACT} states a ref2va student of the network `{other}`; ref2va is \
+                     `transformer_ref`'s task"
+                ))),
+            },
+            (task, model_type) => Err(Error::new(format!(
+                "{CONTRACT} states the task {task:?} and the model type {model_type:?}; this \
+                 package denoises t2av and ref2va students"
             ))),
-        },
-        (task, model_type) => Err(Error::new(format!(
-            "{CONTRACT} states the task {task:?} and the model type {model_type:?}; this package \
-             denoises t2av and ref2va students"
-        ))),
+        }
     }
+}
+
+/// The field `name` of the contract, or the refusal that names it.
+fn stated<T: Copy>(value: Option<T>, name: &str) -> Result<T> {
+    value.ok_or_else(|| Error::new(format!("{CONTRACT} states no `{name}`")))
 }
 
 /// A student's schedule and attention from its contract, over the schedulers' shifts: a DMD
 /// ladder of training-schedule rungs, or a parallel-decoding block grid over the network's
 /// stacked heads.
 fn student(
-    contract: &Value,
+    contract: &Contract,
     transformer: &TransformerConfig,
     shifts: (f32, f32),
 ) -> Result<(ScheduleConfig, Option<VsaConfig>)> {
-    let text = |name: &str| contract.get(name).and_then(Value::as_str);
-    for (key, shift) in [
-        ("video_scheduler_shift", shifts.0),
-        ("audio_scheduler_shift", shifts.1),
+    for (key, stated, shift) in [
+        (
+            "video_scheduler_shift",
+            contract.video_scheduler_shift,
+            shifts.0,
+        ),
+        (
+            "audio_scheduler_shift",
+            contract.audio_scheduler_shift,
+            shifts.1,
+        ),
     ] {
-        if let Some(stated) = contract.get(key).and_then(Value::as_f64)
-            && stated as f32 != shift
+        if let Some(stated) = stated
+            && stated != shift
         {
             return Err(Error::new(format!(
                 "{CONTRACT}.{key} is {stated} and its scheduler states {shift}"
@@ -558,22 +629,14 @@ fn student(
         }
     }
 
-    let indices = |name: &str| -> Option<Vec<u32>> {
-        contract.get(name).and_then(Value::as_array).map(|values| {
-            values
-                .iter()
-                .filter_map(|value| value.as_u64().map(|value| value as u32))
-                .collect()
-        })
-    };
-    let schedule = match (indices("dmd_denoising_steps"), indices("pdd_step_indices")) {
+    let schedule = match (&contract.dmd_denoising_steps, &contract.pdd_step_indices) {
         (Some(rungs), None) if !rungs.is_empty() => {
-            ScheduleConfig::ladder(&rungs, shifts.0, shifts.1)
+            ScheduleConfig::ladder(rungs, shifts.0, shifts.1)
         }
         (None, Some(nodes)) => ScheduleConfig::blocks(
             transformer.output_heads,
-            &nodes,
-            number(contract, CONTRACT, "grid_max_t")? as f32,
+            nodes,
+            stated(contract.grid_max_t, "grid_max_t")?,
             shifts,
         )?,
         _ => {
@@ -583,16 +646,16 @@ fn student(
         }
     };
 
-    let vsa = match text("attention_backend") {
-        Some("DENSE") => None,
-        Some("VIDEO_SPARSE_ATTN_H3") => Some(VsaConfig {
-            tile_rows: count(contract, CONTRACT, "vsa_tile_size")?,
-            sparsity: number(contract, CONTRACT, "vsa_sparsity")?,
-            reference_keep: contract.get("vsa_ref_keep_rate").and_then(Value::as_f64),
+    let vsa = match contract.attention_backend {
+        Some(AttentionBackend::Dense) => None,
+        Some(AttentionBackend::VideoSparse) => Some(VsaConfig {
+            tile_rows: stated(contract.vsa_tile_size, "vsa_tile_size")?,
+            sparsity: stated(contract.vsa_sparsity, "vsa_sparsity")?,
+            reference_keep: contract.vsa_ref_keep_rate,
         }),
-        other => {
+        None => {
             return Err(Error::new(format!(
-                "{CONTRACT} states the attention backend {other:?}"
+                "{CONTRACT} states no attention_backend"
             )));
         }
     };

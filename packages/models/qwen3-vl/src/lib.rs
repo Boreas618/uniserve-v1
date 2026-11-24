@@ -45,7 +45,7 @@ use layers::ops::{
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
-use serde_json::Value;
+use serde::Deserialize;
 
 /// The tower's normalizations' variance floor, and its rotary base.
 const LAYER_NORM_EPS: f32 = 1e-6;
@@ -87,6 +87,52 @@ pub struct VisionConfig {
     pub video_token: u32,
 }
 
+/// The fields of a configuration file [`VisionConfig::read`] reads: Hugging Face's
+/// `Qwen3VLConfig`, its tower under `vision_config`.
+#[derive(Deserialize)]
+struct ConfigFile {
+    vision_config: VisionFile,
+    image_token_id: u32,
+    video_token_id: u32,
+}
+
+/// `vision_config`: Hugging Face's `Qwen3VLVisionConfig`, whose defaults fill the fields a file
+/// leaves out.
+#[derive(Deserialize)]
+struct VisionFile {
+    depth: usize,
+    hidden_size: usize,
+    /// The MLP's width, four times the hidden width where the file states none.
+    intermediate_size: Option<usize>,
+    num_heads: usize,
+    spatial_merge_size: usize,
+    /// The learned position table's rows, a square grid of `side × side`.
+    num_position_embeddings: usize,
+    #[serde(default = "VisionFile::in_channels")]
+    in_channels: usize,
+    #[serde(default = "VisionFile::temporal_patch_size")]
+    temporal_patch_size: usize,
+    #[serde(default = "VisionFile::patch_size")]
+    patch_size: usize,
+    #[serde(default)]
+    deepstack_visual_indexes: Vec<usize>,
+    out_hidden_size: usize,
+}
+
+impl VisionFile {
+    const fn in_channels() -> usize {
+        3
+    }
+
+    const fn temporal_patch_size() -> usize {
+        2
+    }
+
+    const fn patch_size() -> usize {
+        16
+    }
+}
+
 impl VisionConfig {
     /// The tower the checkpoint's configuration file `file` states (`config.json` of a
     /// `*ForConditionalGeneration` checkpoint, a pipeline's `text_encoder/config.json`): its
@@ -96,51 +142,24 @@ impl VisionConfig {
     ///
     /// A file the checkpoint does not hold, or one that states no tower.
     pub fn read(checkpoint: &Checkpoint, file: &str) -> Result<Self> {
-        let value: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
-        let vision = value
-            .get("vision_config")
-            .ok_or_else(|| Error::new(format!("{file} states no vision_config")))?;
-        let count = |value: &Value, name: &str| -> Result<usize> {
-            value
-                .get(name)
-                .and_then(Value::as_u64)
-                .map(|count| count as usize)
-                .ok_or_else(|| Error::new(format!("{file} states no count `{name}`")))
-        };
-        let hidden = count(vision, "hidden_size")?;
-        let opt = |name: &str, default: usize| {
-            vision
-                .get(name)
-                .and_then(Value::as_u64)
-                .map_or(default, |count| count as usize)
-        };
+        let stated: ConfigFile = serde_json::from_slice(&checkpoint.file(file)?)
+            .map_err(|error| Error::new(format!("{file}: {error}")))?;
+        let vision = stated.vision_config;
 
         Ok(Self {
-            depth: count(vision, "depth")?,
-            hidden,
-            intermediate: opt("intermediate_size", hidden * 4),
-            heads: count(vision, "num_heads")?,
-            merge: count(vision, "spatial_merge_size")?,
-            side: (count(vision, "num_position_embeddings")? as f64)
-                .sqrt()
-                .round() as usize,
-            in_channels: opt("in_channels", 3),
-            temporal_patch_size: opt("temporal_patch_size", 2),
-            patch_size: opt("patch_size", 16),
-            deepstack: vision
-                .get("deepstack_visual_indexes")
-                .and_then(Value::as_array)
-                .map(|indexes| {
-                    indexes
-                        .iter()
-                        .filter_map(Value::as_u64)
-                        .map(|index| index as usize)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            out_hidden: count(vision, "out_hidden_size")?,
-            image_token: count(&value, "image_token_id")? as u32,
-            video_token: count(&value, "video_token_id")? as u32,
+            depth: vision.depth,
+            hidden: vision.hidden_size,
+            intermediate: vision.intermediate_size.unwrap_or(4 * vision.hidden_size),
+            heads: vision.num_heads,
+            merge: vision.spatial_merge_size,
+            side: (vision.num_position_embeddings as f64).sqrt().round() as usize,
+            in_channels: vision.in_channels,
+            temporal_patch_size: vision.temporal_patch_size,
+            patch_size: vision.patch_size,
+            deepstack: vision.deepstack_visual_indexes,
+            out_hidden: vision.out_hidden_size,
+            image_token: stated.image_token_id,
+            video_token: stated.video_token_id,
         })
     }
 
