@@ -1063,6 +1063,7 @@ impl Node {
             &self.connections,
             Arc::clone(&self.active_streams),
             Arc::clone(&in_flight),
+            egress_stop.clone(),
         );
         self.connections.set_consumer(bridge.consumer());
         let resume = bridge.resume();

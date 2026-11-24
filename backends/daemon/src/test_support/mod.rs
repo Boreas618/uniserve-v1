@@ -33,6 +33,10 @@ pub(crate) struct ScriptedEngine {
     pub(crate) tuned: Receiver<wire::TuneControllers>,
 }
 
+/// The line a scripted engine's handler takes for a compute request whose response it delivers
+/// elsewhere: `REPLY <address>\n` ([`scripted_client`]).
+pub(crate) const REPLY: &[u8] = b"REPLY ";
+
 /// How often the controllers a scripted engine stands for are due ([`scripted_client`]).
 pub(crate) const SCRIPTED_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -274,6 +278,72 @@ pub(crate) fn scripted_client_with(
                         let operated = wire::Operated {
                             id: handle.id,
                             reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // A line `REPLY <address>`: a compute request whose response the handler
+                    // delivers at `address` (`ComputeTask::reply_to`), opened there by
+                    // `PREAMBLE\n`, acknowledged on its own connection by `ACK\n`, as `dynamo`
+                    // answers a request-plane frame.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+                    })) if handle.input.starts_with(REPLY) => {
+                        let handled = match handle.input.iter().position(|&byte| byte == b'\n') {
+                            Some(end) => wire::HandledBytes {
+                                consumed: end as u64 + 1,
+                                response: b"ACK\n".to_vec(),
+                                compute: Some(wire::ComputeTask {
+                                    request: video_jobs::request().encode_wire(),
+                                    session: b"reply".to_vec(),
+                                    streamed: true,
+                                    reply_to: Some(wire::ReplyTo {
+                                        address: String::from_utf8_lossy(
+                                            &handle.input[REPLY.len()..end],
+                                        )
+                                        .into_owned(),
+                                        preamble: b"PREAMBLE\n".to_vec(),
+                                    }),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            None => wire::HandledBytes {
+                                need_more: true,
+                                ..Default::default()
+                            },
+                        };
+                        let operated = wire::Operated {
+                            id: handle.id,
+                            reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // A batch of a compute response's events, which the handler formats as one
+                    // line `EVENT` each, and `DONE` after a terminal one, which finishes it.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::FormatEvents(format)),
+                    })) => {
+                        let finished = format.events.iter().any(|timed| {
+                            timed.event.clone().is_some_and(|event| {
+                                Event::from_wire(event, None)
+                                    .is_ok_and(|(_, event)| event.is_terminal())
+                            })
+                        });
+                        let mut response = b"EVENT\n".repeat(format.events.len());
+                        if finished {
+                            response.extend_from_slice(b"DONE\n");
+                        }
+                        let formatted = wire::FormattedEvents {
+                            session: format.session,
+                            response,
+                            finished,
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: format.id,
+                            reports: Some(wire::operated::Reports::FormattedEvents(formatted)),
                             ..Default::default()
                         };
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
