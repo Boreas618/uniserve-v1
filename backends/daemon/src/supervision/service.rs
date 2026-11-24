@@ -1134,13 +1134,18 @@ impl LeaderService {
             );
         }
 
-        // A lost node is reached no more: requests for it fail from here on, and the requests it
-        // had not replied to fail now as lost, naming it, since whether it acted on them is
-        // unknown. The stops that awaited it get their reply without it: no process of the lost
-        // node is named as exited, and the reply's error says why.
-        if lost.is_empty() {
-            return;
+        if !lost.is_empty() {
+            self.lose_members(&lost);
         }
+    }
+
+    /// Fails what the members of node ranks `lost`, whose connections failed, owed.
+    ///
+    /// A lost node is reached no more: requests for it fail from here on, and the requests it
+    /// had not replied to fail now as lost, naming it, since whether it acted on them is
+    /// unknown. The stops that awaited it get their reply without it: no process of the lost
+    /// node is named as exited, and the reply's error says why.
+    fn lose_members(&mut self, lost: &[u32]) {
         let mut failures = Vec::new();
         let mut unknown = Vec::new();
         for member in self
@@ -1319,6 +1324,119 @@ impl LeaderService {
         };
     }
 
+    /// `request` as the leader states it to the node it goes to, or `None` when it goes as it
+    /// came; the failed reply when the leader cannot state it.
+    fn stated(&mut self, request: &Request) -> Result<Option<Request>, Reply> {
+        // A claim that states no Storage Server settings takes the deployment's, here or on the
+        // member it goes to: the server a node starts for the claim then serves with them. The
+        // settings a node's server serves with name the leader's server as the cluster
+        // directory's on every node but this one.
+        let stated = match &request.kind {
+            Some(request::Kind::Claim(claim)) => {
+                let mut claim = claim.clone();
+                let storage = claim
+                    .storage
+                    .get_or_insert_with(|| self.local.claims.default_storage_settings());
+                self.direct(&claim.host, storage);
+                // Every node's server admits the deployment's other hosts by the one secret the
+                // leader issues for the deployment.
+                if claim.peer_secret.is_empty() {
+                    match self.local.claims.peer_secret() {
+                        Ok(secret) => claim.peer_secret = secret.0.to_vec(),
+                        Err(error) => return Err(failed(request, format!("{error:#}"))),
+                    }
+                }
+                Request {
+                    id: request.id,
+                    kind: Some(request::Kind::Claim(claim)),
+                }
+            }
+            Some(request::Kind::ConfigureStorage(configure)) => {
+                let mut configure = configure.clone();
+                if let Some(storage) = &mut configure.storage {
+                    self.direct(&configure.host, storage);
+                }
+                Request {
+                    id: request.id,
+                    kind: Some(request::Kind::ConfigureStorage(configure)),
+                }
+            }
+            // Another node's copy of the module's source is the leader's own, which the request
+            // carries to it.
+            Some(request::Kind::CopySource(copy)) if copy.host != self.host => {
+                let mut copy = copy.clone();
+                if let Err(error) = crate::package::copy::fill(&mut copy) {
+                    return Err(failed(request, format!("{error:#}")));
+                }
+                Request {
+                    id: request.id,
+                    kind: Some(request::Kind::CopySource(copy)),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(stated))
+    }
+
+    /// Serves a request that names no node (a stop, or an empty request) on every node: forwards
+    /// it (`forwarded`) to every member and serves it here. The reply is this node's at once when
+    /// no member awaits it; otherwise it waits in `stops` until every member that received it
+    /// replied.
+    fn stop_everywhere(
+        &mut self,
+        owner: Owner,
+        asker: Asker,
+        request: &Request,
+        forwarded: &ToMember,
+    ) -> Option<Reply> {
+        // A member whose connection fails is lost, and the receive that follows removes
+        // it, failing what awaits it.
+        let awaiting: Vec<u32> = self
+            .members
+            .iter_mut()
+            .filter_map(|member| {
+                member
+                    .connection
+                    .deliver(forwarded)
+                    .is_ok()
+                    .then_some(member.node_rank)
+            })
+            .collect();
+        // Only a stop and an empty request name no node. An empty request is refused at
+        // once; a stop is replied to here once this node reaped what it ended.
+        let here = self.local.reply(owner, asker, request);
+        let doubt = self.doubt(request);
+        if awaiting.is_empty()
+            && let Some(mut reply) = here
+        {
+            if let Some(doubt) = doubt {
+                reply.error = if reply.error.is_empty() {
+                    doubt
+                } else {
+                    format!("{}; {doubt}", reply.error)
+                };
+            }
+            return Some(reply);
+        }
+        let mut stop = PendingStop {
+            reply: Reply {
+                id: request.id,
+                kind: Some(reply::Kind::Stopped(Stopped::default())),
+                ..Reply::default()
+            },
+            here: here.is_some(),
+            awaiting,
+        };
+        if let Some(reply) = &here {
+            stop.merge(reply);
+        }
+        if let Some(doubt) = doubt {
+            stop.fail(&doubt);
+        }
+        self.stops.insert((asker, request.id), stop);
+        None
+    }
+
     /// Routes one request, served for `owner` as `asker` asked: served here for this node,
     /// forwarded to the node's daemon otherwise, whose reply comes back later. A stop applies to
     /// every node and gets its reply once every node replied to it: it waits in `stops` for this
@@ -1333,71 +1451,12 @@ impl LeaderService {
                 ..Reply::default()
             });
         }
-        // A claim that states no Storage Server settings takes the deployment's, here or on the
-        // member it goes to: the server a node starts for the claim then serves with them. The
-        // settings a node's server serves with name the leader's server as the cluster
-        // directory's on every node but this one.
-        let stated;
-        let request = match &request.kind {
-            Some(request::Kind::Claim(claim)) => {
-                let mut claim = claim.clone();
-                let storage = claim
-                    .storage
-                    .get_or_insert_with(|| self.local.claims.default_storage_settings());
-                self.direct(&claim.host, storage);
-                // Every node's server admits the deployment's other hosts by the one secret the
-                // leader issues for the deployment.
-                if claim.peer_secret.is_empty() {
-                    match self.local.claims.peer_secret() {
-                        Ok(secret) => claim.peer_secret = secret.0.to_vec(),
-                        Err(error) => return Some(failed(request, format!("{error:#}"))),
-                    }
-                }
-                stated = Request {
-                    id: request.id,
-                    kind: Some(request::Kind::Claim(claim)),
-                };
-                &stated
-            }
-            Some(request::Kind::ConfigureStorage(configure)) => {
-                let mut configure = configure.clone();
-                if let Some(storage) = &mut configure.storage {
-                    self.direct(&configure.host, storage);
-                }
-                stated = Request {
-                    id: request.id,
-                    kind: Some(request::Kind::ConfigureStorage(configure)),
-                };
-                &stated
-            }
-            // Another node's copy of the module's source is the leader's own, which the request
-            // carries to it.
-            Some(request::Kind::CopySource(copy)) if copy.host != self.host => {
-                let mut copy = copy.clone();
-                if let Err(error) = crate::package::copy::fill(&mut copy) {
-                    return Some(failed(request, format!("{error:#}")));
-                }
-                stated = Request {
-                    id: request.id,
-                    kind: Some(request::Kind::CopySource(copy)),
-                };
-                &stated
-            }
-            _ => request,
+        let stated = match self.stated(request) {
+            Ok(stated) => stated,
+            Err(refused) => return Some(refused),
         };
-        let target = match &request.kind {
-            Some(request::Kind::Spawn(spawn)) => Some(spawn.host.as_str()),
-            Some(request::Kind::Reserve(reserve)) => Some(reserve.host.as_str()),
-            Some(request::Kind::Claim(claim)) => Some(claim.host.as_str()),
-            Some(request::Kind::Usage(query)) => Some(query.host.as_str()),
-            Some(request::Kind::KeepWeights(keep)) => Some(keep.host.as_str()),
-            Some(request::Kind::ThrottleTransfers(throttle)) => Some(throttle.host.as_str()),
-            Some(request::Kind::PublishEpochs(publish)) => Some(publish.host.as_str()),
-            Some(request::Kind::ConfigureStorage(configure)) => Some(configure.host.as_str()),
-            Some(request::Kind::Spans(query)) => Some(query.host.as_str()),
-            Some(request::Kind::CopySource(copy)) => Some(copy.host.as_str()),
-            Some(request::Kind::Stop(_) | request::Kind::Nodes(_)) | None => None,
-        };
+        let request = stated.as_ref().unwrap_or(request);
+        let target = target_host(request);
         let forwarded = ToMember {
             kind: Some(to_member::Kind::Forwarded(Forwarded {
                 connection: asker.wire(),
@@ -1406,54 +1465,7 @@ impl LeaderService {
             })),
         };
         match target {
-            None => {
-                // A member whose connection fails is lost, and the receive that follows removes
-                // it, failing what awaits it.
-                let awaiting: Vec<u32> = self
-                    .members
-                    .iter_mut()
-                    .filter_map(|member| {
-                        member
-                            .connection
-                            .deliver(&forwarded)
-                            .is_ok()
-                            .then_some(member.node_rank)
-                    })
-                    .collect();
-                // Only a stop and an empty request name no node. An empty request is refused at
-                // once; a stop is replied to here once this node reaped what it ended.
-                let here = self.local.reply(owner, asker, request);
-                let doubt = self.doubt(request);
-                if awaiting.is_empty()
-                    && let Some(mut reply) = here
-                {
-                    if let Some(doubt) = doubt {
-                        reply.error = if reply.error.is_empty() {
-                            doubt
-                        } else {
-                            format!("{}; {doubt}", reply.error)
-                        };
-                    }
-                    return Some(reply);
-                }
-                let mut stop = PendingStop {
-                    reply: Reply {
-                        id: request.id,
-                        kind: Some(reply::Kind::Stopped(Stopped::default())),
-                        ..Reply::default()
-                    },
-                    here: here.is_some(),
-                    awaiting,
-                };
-                if let Some(reply) = &here {
-                    stop.merge(reply);
-                }
-                if let Some(doubt) = doubt {
-                    stop.fail(&doubt);
-                }
-                self.stops.insert((asker, request.id), stop);
-                None
-            }
+            None => self.stop_everywhere(owner, asker, request, &forwarded),
             Some(target) if target == self.host => self.local.reply(owner, asker, request),
             Some(target) => match self.members.iter_mut().find(|member| member.host == target) {
                 Some(member) => {
@@ -1478,6 +1490,24 @@ impl LeaderService {
                 )),
             },
         }
+    }
+}
+
+/// The host whose node serves `request`; none for a request that names no node: a stop, which
+/// every node serves, the nodes' list, and an empty request.
+fn target_host(request: &Request) -> Option<&str> {
+    match &request.kind {
+        Some(request::Kind::Spawn(spawn)) => Some(spawn.host.as_str()),
+        Some(request::Kind::Reserve(reserve)) => Some(reserve.host.as_str()),
+        Some(request::Kind::Claim(claim)) => Some(claim.host.as_str()),
+        Some(request::Kind::Usage(query)) => Some(query.host.as_str()),
+        Some(request::Kind::KeepWeights(keep)) => Some(keep.host.as_str()),
+        Some(request::Kind::ThrottleTransfers(throttle)) => Some(throttle.host.as_str()),
+        Some(request::Kind::PublishEpochs(publish)) => Some(publish.host.as_str()),
+        Some(request::Kind::ConfigureStorage(configure)) => Some(configure.host.as_str()),
+        Some(request::Kind::Spans(query)) => Some(query.host.as_str()),
+        Some(request::Kind::CopySource(copy)) => Some(copy.host.as_str()),
+        Some(request::Kind::Stop(_) | request::Kind::Nodes(_)) | None => None,
     }
 }
 
