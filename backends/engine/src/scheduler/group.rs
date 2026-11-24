@@ -318,7 +318,7 @@ mod tests {
             kv_cache: None,
             cache_groups: Vec::new(),
             seeds: Vec::new(),
-            buckets,
+            buckets: buckets.into(),
             max_model_len: 4096,
             bos_token_id: 0,
             eos_token_ids: Vec::new(),
@@ -567,7 +567,8 @@ mod tests {
                 tokens: 1,
                 extent: Extent::None,
             },
-        ];
+        ]
+        .into();
 
         assert!(capacity.holds(&batch("decode", 2), "decode"));
         assert!(!capacity.holds(&batch("decode", 3), "decode"));

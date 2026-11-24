@@ -324,7 +324,7 @@ impl ModelRunner {
             kv_cache: Some(self.engine_config().kv_cache.clone()),
             cache_groups: layout.cache_groups(),
             seeds,
-            buckets,
+            buckets: buckets.into(),
             max_model_len: model.max_model_len,
             bos_token_id: model.bos,
             eos_token_ids: model.eos.clone(),

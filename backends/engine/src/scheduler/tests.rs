@@ -242,7 +242,7 @@ pub(super) fn serve_functions(capacity: &mut Capacity, functions: &[&str]) {
         .iter()
         .map(|name| ((*name).to_owned(), capacity.slots))
         .collect();
-    capacity.buckets = buckets_for(functions, rows);
+    capacity.buckets = buckets_for(functions, rows).into();
     capacity.encoders.clear();
     for &function in functions {
         match function {
@@ -268,7 +268,7 @@ pub(crate) fn capacity() -> Capacity {
         kv_cache: None,
         cache_groups: Vec::new(),
         seeds: Vec::new(),
-        buckets: Vec::new(),
+        buckets: Vec::new().into(),
         max_model_len: 4096,
         bos_token_id: 0,
         eos_token_ids: Vec::new(),
@@ -990,7 +990,7 @@ fn the_startup_checks_refuse_a_deployment_its_workers_cannot_serve() {
         }
         Capacity {
             functions: BTreeMap::from([(function.to_owned(), 16)]),
-            buckets,
+            buckets: buckets.into(),
             encoders,
             ..capacity()
         }
@@ -1042,7 +1042,7 @@ fn a_step_takes_the_step_values_it_began_with_within_the_workers_capture() {
     // Both groups prefill and captured one bucket of 8 rows and 512 tokens.
     let prefills = Capacity {
         functions: BTreeMap::from([("prefill".to_owned(), 16)]),
-        buckets: vec![Shape::prefill(8, 512, StepMode::PREFILL_WRITE)],
+        buckets: vec![Shape::prefill(8, 512, StepMode::PREFILL_WRITE)].into(),
         ..capacity()
     };
     let groups = configs()
@@ -1389,10 +1389,11 @@ fn a_generation_s_graphs_bound_the_steps_from_the_next_one_on() {
     scheduler.groups[0].capacity.buckets = vec![
         Shape::decode(8, true),
         Shape::prefill(8, 512, StepMode::PREFILL_GREEDY),
-    ];
+    ]
+    .into();
     let serving = Arc::new(super::GraphLimits {
         config: SchedulerConfig::default(),
-        buckets: vec![(A, scheduler.groups[0].capacity.buckets.clone())],
+        buckets: vec![(A, scheduler.groups[0].capacity.buckets.to_vec())],
         functions: Vec::new(),
         max_logprobs: 0,
     });
@@ -1474,7 +1475,8 @@ fn step_tuning_applies_immediately_on_retune() {
     scheduler.groups[0].capacity.buckets = vec![
         Shape::decode(8, true),
         Shape::prefill(8, 512, StepMode::PREFILL_GREEDY),
-    ];
+    ]
+    .into();
 
     let mut updated = Tuning::clone(&scheduler.tuning.load());
     updated.revision = 7;

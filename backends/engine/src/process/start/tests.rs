@@ -577,7 +577,7 @@ fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {
         kv_cache: None,
         cache_groups: Vec::new(),
         seeds: Vec::new(),
-        buckets,
+        buckets: buckets.into(),
         max_model_len: 4096,
         bos_token_id: 1,
         eos_token_ids: vec![2],
