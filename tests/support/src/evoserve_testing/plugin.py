@@ -19,6 +19,9 @@ Options:
   states.
 - ``--time-scale``: the factor every wait of an end-to-end case is stretched
   by, for a run whose processes run under a tool.
+- ``--compile-cache``: a directory of compile roots the run's sessions share
+  (:func:`evoserve_testing.deployments.compile_roots`): each session publishes
+  into a root of its own there and reads the others' read-only.
 - ``--peer-host``: the second host of a two-host case, an ssh destination
   whose host name this host resolves and which runs the run's executable at
   the path it lies at here.
@@ -77,6 +80,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type=float,
         default=1.0,
         help="the factor every wait of an end-to-end case is stretched by",
+    )
+    e2e.addoption(
+        "--compile-cache",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="a directory on this host's own storage whose compile roots the "
+        "run's sessions share: each publishes the kernels its deployments "
+        "compile into a root of its own there and reads every other root "
+        "there read-only; each deployment's own when unset",
     )
     e2e.addoption(
         "--peer-host",
@@ -198,6 +211,7 @@ def e2e_settings(pytestconfig: pytest.Config) -> Settings:
     return Settings(
         time_scale=pytestconfig.getoption("time_scale"),
         config=tomllib.loads(path.read_text()) if path is not None else {},
+        compile_cache=pytestconfig.getoption("compile_cache"),
     )
 
 

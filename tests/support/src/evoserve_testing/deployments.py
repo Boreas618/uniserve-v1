@@ -79,12 +79,40 @@ class Follower:
 @dataclasses.dataclass(frozen=True)
 class Settings:
     """What the run's options state for every deployment of the run: the
-    wait scale (``--time-scale``) and the options every package states over
-    its own (``--serve-config``).
+    wait scale (``--time-scale``), the options every package states over
+    its own (``--serve-config``), and the compile roots the run's sessions
+    share (``--compile-cache``, :func:`compile_roots`).
     """  # noqa: D205
 
     time_scale: float
     config: Mapping[str, Any]
+    compile_cache: Path | None = None
+
+
+def compile_roots(cache: Path) -> dict[str, Any]:
+    """The ``compile_config`` of a deployment of this session under the
+    run's shared compile cache `cache` (``--compile-cache``): a writable root
+    of the session's own there, named by this host and process, and every
+    other session's root there read-only.
+
+    A writable root's modules are sealed under the key of the cache directory
+    whose engines publish them, and a module that key does not verify is
+    compiled again and replaced (``docs/configuration.md``,
+    ``compile_config``). Every session has a cache directory of its own
+    (``XDG_CACHE_HOME``), so sessions that published into one root would
+    replace each other's modules, and each engine's start would compile what
+    the others replaced. A read-only root is read by its modules' content
+    instead, whoever sealed them, so each session publishes into its own
+    root alone and finds what the others compiled in theirs. A two-host
+    case's second host serves the same paths on its own storage, which is
+    why `cache` lies on this host's own storage.
+    """  # noqa: D205
+    own = cache / f"{os.uname().nodename}-{os.getpid()}"
+    own.mkdir(parents=True, exist_ok=True)
+    others = sorted(
+        str(root) for root in cache.iterdir() if root.is_dir() and root != own
+    )
+    return {"writable_root": str(own), "read_only_roots": others}
 
 
 def this_host() -> str:
@@ -231,10 +259,17 @@ class Deployments:
 
     def config(self, name: str, config: Config) -> dict[str, Any]:
         """The options of the deployment `name` of the run whose own
-        options are `config`: the run's :meth:`run_config` over `config`.
+        options are `config`: the run's :meth:`run_config` over `config`,
+        with the session's compile roots under the run's shared compile
+        cache (:func:`compile_roots`) unless they state compile roots of
+        their own.
         """  # noqa: D205
         del name
-        return merged(config, self.run_config())
+        stated = merged(config, self.run_config())
+        cache = self.settings.compile_cache
+        if cache is not None and "compile_config" not in stated:
+            stated["compile_config"] = compile_roots(cache)
+        return stated
 
     def package(
         self,
