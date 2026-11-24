@@ -1,7 +1,9 @@
 //! The rows of the deployment's observation store, as the base lends them to packages
 //! ([`crate::base::observation_stats`], [`crate::base::fetch_stats`],
 //! [`crate::base::observation_events`]): JSON arrays of the two tables' rows, which the leader
-//! daemon writes (`backends/daemon/src/observation`). Times are nanoseconds since the UNIX epoch.
+//! daemon writes (`backends/daemon/src/observation`, `write_stat_row_json` and `event_row` for
+//! every table and cursor). Every field without a default here is one the daemon states in every
+//! row, so a row without it is malformed and refused. Times are nanoseconds since the UNIX epoch.
 
 use std::collections::BTreeMap;
 
