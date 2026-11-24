@@ -621,6 +621,19 @@ message ComputeTask {
   // a completion of several prompts or samples. Sent on a connection whose agreed version is
   // `proto::CHOICES` or later.
   repeated ComputeChoice choices = 8;
+  // Where the response is delivered when the handler named a place other than the request's
+  // connection (`evoserve::request::Request::reply_to`): the daemon answers the request's
+  // connection with `HandledBytes.response` alone and leaves it free for its next request,
+  // dials `reply_to.address` (an entry of `server_config.egress`), writes `reply_to.preamble`
+  // and then every formatted response there, and closes it once the response finished.
+  optional ReplyTo reply_to = 9;
+}
+
+// Where a response is delivered: an address the daemon dials, and the bytes it writes there
+// before the response.
+message ReplyTo {
+  string address = 1;
+  bytes preamble = 2;
 }
 
 // A request the leader routes again: its route named no serving scheduler.

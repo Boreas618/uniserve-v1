@@ -1117,6 +1117,22 @@ impl ConnectionManager {
         }
     }
 
+    /// Ends the compute response written to `id`. A dialed connection carried a response the
+    /// handler delivered elsewhere (`Request::reply_to`): it is closed once the bytes queued
+    /// before are written. An accepted connection takes the bytes of its next request, as
+    /// [`Self::drive_if_pending`].
+    pub(crate) fn response_ended(self: &Arc<Self>, id: ConnId) {
+        let dialed = service::lock(&self.state)
+            .live
+            .get(&id)
+            .is_some_and(|conn| conn.dialed.is_some());
+        if dialed {
+            self.close_connection(id);
+        } else {
+            self.drive_if_pending(id);
+        }
+    }
+
     /// Number of currently tracked live connections.
     #[cfg(test)]
     pub(crate) fn open_count(&self) -> usize {

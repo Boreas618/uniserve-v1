@@ -1379,33 +1379,37 @@ impl MainProcess {
                              request: &evoserve::request::Request,
                              failure: evoserve::handler::Failure|
                              -> Result<wire::HandledBytes> {
-                                let response = if request.is_streamed() {
-                                    let head = host
-                                        .respond(key, request, &[])
-                                        .map_err(|err| anyhow::anyhow!("{err}"))?;
-                                    // The failure continues from what the head's call kept.
-                                    let mut request = request.clone();
-                                    request.keep(head.state);
-                                    let mut wire = head.bytes;
-                                    let body = host
-                                        .respond(
+                                // A request answered elsewhere (`Request::reply_to`) that is refused
+                                // before computing is answered once, on its own connection, with no
+                                // head: its head would accept it.
+                                let response =
+                                    if request.is_streamed() && request.replies_to().is_none() {
+                                        let head = host
+                                            .respond(key, request, &[])
+                                            .map_err(|err| anyhow::anyhow!("{err}"))?;
+                                        // The failure continues from what the head's call kept.
+                                        let mut request = request.clone();
+                                        request.keep(head.state);
+                                        let mut wire = head.bytes;
+                                        let body = host
+                                            .respond(
+                                                key,
+                                                &request,
+                                                &[evoserve::handler::Output::Failed(failure)],
+                                            )
+                                            .map_err(|err| anyhow::anyhow!("{err}"))?
+                                            .bytes;
+                                        wire.extend_from_slice(&body);
+                                        wire
+                                    } else {
+                                        host.respond(
                                             key,
-                                            &request,
+                                            request,
                                             &[evoserve::handler::Output::Failed(failure)],
                                         )
                                         .map_err(|err| anyhow::anyhow!("{err}"))?
-                                        .bytes;
-                                    wire.extend_from_slice(&body);
-                                    wire
-                                } else {
-                                    host.respond(
-                                        key,
-                                        request,
-                                        &[evoserve::handler::Output::Failed(failure)],
-                                    )
-                                    .map_err(|err| anyhow::anyhow!("{err}"))?
-                                    .bytes
-                                };
+                                        .bytes
+                                    };
                                 Ok(wire::HandledBytes {
                                     need_more: false,
                                     need_bytes: 0,
@@ -1485,6 +1489,10 @@ impl MainProcess {
                         };
 
                         let streamed = request.is_streamed();
+                        let reply_to = request.replies_to().map(|reply_to| wire::ReplyTo {
+                            address: reply_to.address.clone(),
+                            preamble: reply_to.preamble.clone(),
+                        });
                         // Strip the prompts immediately after lowering so neither the initial
                         // SSE head nor subsequent `FormatEvents` IPC calls copy or serialize
                         // large prompts through msgpack or wasm linear memory.
@@ -1561,6 +1569,7 @@ impl MainProcess {
                                 prefill_slot: first_task.prefill_slot,
                                 decode_slot: first_task.decode_slot,
                                 choices: tasks,
+                                reply_to,
                             }),
                             subscription: None,
                             job: None,

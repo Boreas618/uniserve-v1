@@ -217,12 +217,12 @@ async fn node_accepts_connections_through_shm_manager_and_stops_cleanly() {
     assert!(TcpStream::connect(&address).await.is_err());
 }
 
-/// A node coming down lends its controllers the node's `stopping` event before it stops its
-/// engines, so a controller can leave what it registered the deployment in (a discovery service).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_coming_down_lends_its_controllers_the_stopping_event() {
-    let (client, engine) = scripted_client(1, |_| Vec::new());
-    let leader = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
+/// A node serving `leader`'s deployment on a listener of the loopback interface, until
+/// `shutdown`: its client endpoint and its task.
+async fn serve_node(
+    leader: Arc<crate::leader::Leader>,
+    shutdown: &CancellationToken,
+) -> (String, tokio::task::JoinHandle<anyhow::Result<()>>) {
     let config = Config::default();
     let listener = Listener::bind(&AdminConfig {
         host: "127.0.0.1".to_owned(),
@@ -231,12 +231,12 @@ async fn a_node_coming_down_lends_its_controllers_the_stopping_event() {
     })
     .await
     .unwrap();
-    let runtime = tempfile::tempdir().unwrap();
-    let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();
+    let address = listener.endpoint().unwrap().to_string();
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = service::RuntimeDirectory::within(directory.path()).unwrap();
     let instance = service::Instance::create(&runtime, "daemon").unwrap();
     let state = tempfile::tempdir().unwrap();
     let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
-    let shutdown = CancellationToken::new();
     let recorder = leader.recorder().clone();
     let brought = Deployment {
         config: config.clone(),
@@ -261,12 +261,22 @@ async fn a_node_coming_down_lends_its_controllers_the_stopping_event() {
         shutdown: shutdown.clone(),
     };
     let command = command::Listener::bind(&crate::test_support::unique_deployment()).unwrap();
-    let node = tokio::spawn(run(
-        start,
-        listener,
-        command,
-        First::Serving(Box::new(brought)),
-    ));
+    let node = tokio::spawn(async move {
+        // The runtime and state directories live as long as the node.
+        let _kept = (directory, runtime, state);
+        run(start, listener, command, First::Serving(Box::new(brought))).await
+    });
+    (address, node)
+}
+
+/// A node coming down lends its controllers the node's `stopping` event before it stops its
+/// engines, so a controller can leave what it registered the deployment in (a discovery service).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_coming_down_lends_its_controllers_the_stopping_event() {
+    let (client, engine) = scripted_client(1, |_| Vec::new());
+    let leader = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
+    let shutdown = CancellationToken::new();
+    let (_, node) = serve_node(leader, &shutdown).await;
 
     // The controllers are called as the deployment serves; then the node comes down.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -294,6 +304,85 @@ async fn a_node_coming_down_lends_its_controllers_the_stopping_event() {
         lent.contains(&("node".to_owned(), "stopping".to_owned())),
         "{lent:?}"
     );
+}
+
+/// A compute request whose handler delivers its response elsewhere (`Request::reply_to`): its
+/// connection receives the acknowledgement alone and takes the next request at once, while each
+/// response goes, after its preamble, to a connection the node dials to the address the handler
+/// named, which closes once the response finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_delivered_elsewhere_goes_to_a_dialed_connection() {
+    use tokio::net::TcpListener;
+
+    let home = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home_address = home.local_addr().unwrap().to_string();
+    let (client, _engine) = scripted_client(1, |_| {
+        vec![proto::request::Event::Finished {
+            reason: proto::request::FinishReason::Stop,
+            stop_reason: None,
+            prompt_tokens: 4,
+            completion_tokens: 1,
+        }]
+    });
+    let mut config = Config {
+        model: Some(SERVED_MODEL.to_owned()),
+        ..Config::default()
+    };
+    config.server_config.egress = vec![home_address.clone()];
+    let leader = Arc::new(crate::test_support::leader_serving(
+        config,
+        crate::config::ModelKind::Chat,
+        vec![Arc::new(client)],
+    ));
+    let shutdown = CancellationToken::new();
+    let (address, node) = serve_node(leader, &shutdown).await;
+
+    // Two requests back to back on one connection: each is acknowledged there.
+    let mut requests = TcpStream::connect(&address).await.unwrap();
+    let line = format!("REPLY {home_address}\n");
+    requests
+        .write_all(format!("{line}{line}").as_bytes())
+        .await
+        .unwrap();
+    let mut read = Vec::new();
+    let acknowledged = tokio::time::timeout(Duration::from_secs(10), async {
+        while read.len() < b"ACK\nACK\n".len() {
+            let mut chunk = [0u8; 64];
+            let n = requests.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "the request connection closed");
+            read.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await;
+    assert!(acknowledged.is_ok(), "{:?}", String::from_utf8_lossy(&read));
+    assert_eq!(read, b"ACK\nACK\n");
+
+    // Each response arrives on a connection of its own, which closes after it.
+    for _ in 0..2 {
+        let (mut delivered, _) = tokio::time::timeout(Duration::from_secs(10), home.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            delivered.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&response),
+            "PREAMBLE\nEVENT\nDONE\n"
+        );
+    }
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), node)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 /// Reads from `client` into `read` until it holds `delimiter`; returns the bytes through it.

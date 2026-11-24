@@ -674,7 +674,7 @@ pub(super) async fn drive_compute_request(
     request_timeout: Option<Duration>,
     arrived: std::time::SystemTime,
 ) {
-    use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
+    use proto::request::{RejectionKind, Request as EngineRequest, wire};
 
     let Response {
         conn_id,
@@ -716,22 +716,8 @@ pub(super) async fn drive_compute_request(
     // A refusal fails the response as its first choice's event: the engine formats it as the
     // request's failure.
     let refuse = |session: Vec<u8>, kind: RejectionKind, message: String| {
-        let (ev, _) = Event::Rejected { kind, message }.to_wire(RequestId(0));
-        let leader = Arc::clone(&leader);
-        let recorder = recorder.clone();
-        let conns = Arc::clone(&conns);
-        async move {
-            let op = crate::engine::client::EngineOp::FormatEvents {
-                session,
-                events: vec![wire::TimedEvent {
-                    at_ns: clock::now_unix_nanos(),
-                    event: Some(ev),
-                    choice: 0,
-                }],
-            };
-            let _ = send_format(&leader, &recorder, &conns, conn_id, op).await;
-            recorder.requests().ended(true);
-        }
+        let (leader, recorder, conns) = (Arc::clone(&leader), recorder.clone(), Arc::clone(&conns));
+        refuse_compute(leader, recorder, conns, conn_id, session, kind, message)
     };
 
     let mut streams = Vec::with_capacity(1 + further.len());
@@ -797,6 +783,34 @@ pub(super) async fn drive_compute_request(
         arrived,
     )
     .await;
+}
+
+/// Fails the compute response of `session` on `conn_id` with a refusal of `kind`: its first
+/// choice's `Rejected` event, which the engine's handler formats as the request's failure. A
+/// response delivered elsewhere (`Request::reply_to`) closes its connection after it.
+pub(super) async fn refuse_compute(
+    leader: Arc<Leader>,
+    recorder: Recorder,
+    conns: Arc<ConnectionManager>,
+    conn_id: evoserve_core::connections::ConnId,
+    session: Vec<u8>,
+    kind: proto::request::RejectionKind,
+    message: String,
+) {
+    use proto::request::{Event, RequestId, wire};
+
+    let (ev, _) = Event::Rejected { kind, message }.to_wire(RequestId(0));
+    let op = crate::engine::client::EngineOp::FormatEvents {
+        session,
+        events: vec![wire::TimedEvent {
+            at_ns: clock::now_unix_nanos(),
+            event: Some(ev),
+            choice: 0,
+        }],
+    };
+    let _ = send_format(&leader, &recorder, &conns, conn_id, op).await;
+    recorder.requests().ended(true);
+    conns.response_ended(conn_id);
 }
 
 /// Resumes an in-flight compute response handed across daemon `exec` by taking over each of its
@@ -1063,7 +1077,7 @@ async fn run_compute_loop(
                 choices.finish(if formatted.failed { "error" } else { "stop" });
                 recorder.requests().ended(formatted.failed);
                 if formatted.live {
-                    conns.drive_if_pending(conn_id);
+                    conns.response_ended(conn_id);
                 }
                 return;
             }
@@ -1119,7 +1133,7 @@ async fn run_compute_loop(
         if let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await {
             recorder.requests().ended(formatted.failed);
             if formatted.live {
-                conns.drive_if_pending(conn_id);
+                conns.response_ended(conn_id);
             }
         } else {
             conns.close_connection(conn_id);

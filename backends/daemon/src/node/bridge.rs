@@ -22,7 +22,7 @@ use tracing::warn;
 use super::handoff::StreamHandoff;
 use super::responses::{
     ActiveStreams, Response, Resume, drive_compute_request, drive_subscription, end_unfinished,
-    response_head_deadline, resume_compute_request, serve_job,
+    refuse_compute, response_head_deadline, resume_compute_request, serve_job,
 };
 use crate::config::ServerConfig;
 use crate::connections::{ADMIN_LISTENER, ByteDecision, ConnectionManager, Consumer, StreamStart};
@@ -41,6 +41,9 @@ pub(super) struct Bridge {
     streams: Arc<ActiveStreams>,
     /// The compute responses in flight, bounded by `server_config.max_concurrent_requests`.
     in_flight: Arc<InFlightTracker>,
+    /// What ends the connections the bridge dials to deliver a response elsewhere
+    /// (`ComputeTask::reply_to`): the deployment's outbound connections' token.
+    dialed: CancellationToken,
 }
 
 /// What every handler call of one request states, whichever engine takes it.
@@ -83,6 +86,7 @@ impl Bridge {
         connections: &Arc<ConnectionManager>,
         streams: Arc<ActiveStreams>,
         in_flight: Arc<InFlightTracker>,
+        dialed: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
             leader,
@@ -90,6 +94,7 @@ impl Bridge {
             connections: Arc::downgrade(connections),
             streams,
             in_flight,
+            dialed,
         })
     }
 
@@ -281,6 +286,17 @@ impl Bridge {
                 subscription,
                 job,
             }) => {
+                if let Some(task) = compute.as_ref()
+                    && let Some(reply_to) = task.reply_to.clone()
+                    && let Some(task) = compute
+                {
+                    return self
+                        .reply_elsewhere(
+                            &call, &server, conns, slots, consumed, response, task, reply_to,
+                            arrived,
+                        )
+                        .await;
+                }
                 let handled = Handled {
                     consumed,
                     response,
@@ -556,6 +572,146 @@ impl Bridge {
         )
     }
 
+    /// The decision on a compute request whose response the handler delivers elsewhere
+    /// (`ComputeTask::reply_to`). The daemon dials `reply_to.address`, admitted by the live
+    /// `server_config.egress`, and writes `reply_to.preamble` there; then it commits the
+    /// request's `consumed` bytes with `ack` (the handler's first response) and leaves the
+    /// request's connection free for its next request, while the response is computed and
+    /// written to the dialed connection, which closes once it finished (`response_ended`).
+    ///
+    /// A dial that fails closes the request's connection with nothing written: the client learns
+    /// at once that the request was not taken, where an acknowledgement would leave it waiting
+    /// for a response that never comes. Beyond `server_config.max_concurrent_requests` the
+    /// response is the handler's refusal (`Rejected` of kind `Overloaded`), written where it is
+    /// delivered.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a request's call, its decision's inputs and where its response goes"
+    )]
+    async fn reply_elsewhere(
+        &self,
+        call: &Call,
+        server: &ServerConfig,
+        conns: Option<Arc<ConnectionManager>>,
+        slots: Vec<(u32, u32)>,
+        consumed: usize,
+        ack: Vec<u8>,
+        task: proto::request::wire::ComputeTask,
+        reply_to: proto::request::wire::ReplyTo,
+        arrived: SystemTime,
+    ) -> ByteDecision {
+        let Some(conns) = conns else {
+            return ByteDecision::NeedMore;
+        };
+        let dialed = match conns
+            .dial(
+                &reply_to.address,
+                &server.egress,
+                REPLY_DIAL_TIMEOUT,
+                self.dialed.clone(),
+            )
+            .await
+        {
+            Ok(dialed) => dialed,
+            Err(error) => {
+                warn!(
+                    conn_id = call.conn_id,
+                    address = reply_to.address,
+                    %error,
+                    "a response delivered elsewhere could not be dialed; the request is not taken"
+                );
+                self.unanswered(call);
+                return ByteDecision::Close {
+                    response: Vec::new(),
+                };
+            }
+        };
+        if let Err(error) = conns.send(dialed, reply_to.preamble) {
+            warn!(conn_id = call.conn_id, %error, "a response's preamble was not written");
+            conns.close_connection(dialed);
+            self.unanswered(call);
+            return ByteDecision::Close {
+                response: Vec::new(),
+            };
+        }
+
+        let max_in_flight = server.max_concurrent_requests.map_or(usize::MAX, |limit| {
+            usize::try_from(limit.get()).unwrap_or(usize::MAX)
+        });
+        let permit = self.in_flight.try_acquire(max_in_flight);
+        let target = |slot: Option<u32>| slot.and_then(|index| slots.get(index as usize).copied());
+        let routes = std::iter::once((task.prefill_slot, task.decode_slot))
+            .chain(
+                task.choices
+                    .iter()
+                    .map(|choice| (choice.prefill_slot, choice.decode_slot)),
+            )
+            .map(|(prefill, decode)| (target(prefill), target(decode)))
+            .collect();
+        let (leader, recorder) = (Arc::clone(&self.leader), self.recorder.clone());
+        let response_conns = Arc::clone(&conns);
+        let request_timeout = server.request_timeout;
+        let started = self
+            .streams
+            .spawn(dialed, task.streamed, |pause, registration| {
+                let response = Response {
+                    conn_id: dialed,
+                    leader,
+                    recorder,
+                    conns: response_conns,
+                    pause,
+                    registration,
+                };
+                async move {
+                    match permit {
+                        Some(permit) => {
+                            drive_compute_request(
+                                response,
+                                task,
+                                routes,
+                                permit,
+                                request_timeout,
+                                arrived,
+                            )
+                            .await;
+                        }
+                        None => {
+                            let Response {
+                                conn_id,
+                                leader,
+                                recorder,
+                                conns,
+                                ..
+                            } = response;
+                            refuse_compute(
+                                leader,
+                                recorder,
+                                conns,
+                                conn_id,
+                                task.session,
+                                proto::request::RejectionKind::Overloaded,
+                                "Too many concurrent requests".to_owned(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            });
+        if !started {
+            // An exec's pause keeps the response from starting: it ends at once.
+            conns.close_connection(dialed);
+            self.unanswered(call);
+            return ByteDecision::Close {
+                response: Vec::new(),
+            };
+        }
+        ByteDecision::Commit {
+            consumed,
+            response: ack,
+            close_after: false,
+        }
+    }
+
     /// A response the daemon drives on `conn_id`: `initial` (its head, when `streamed`) is
     /// written with the commit of `consumed` bytes, and `response` starts only once the machine
     /// committed them. It is registered then, within the handler call an exec waits for before it
@@ -609,6 +765,10 @@ impl Bridge {
         }
     }
 }
+
+/// How long the dial of a response's delivery address may take
+/// (`ComputeTask::reply_to`): the peer that sent the request listens for it.
+const REPLY_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Unconditional in-flight compute-task tracker enforcing optional concurrency limits and
 /// signalling graceful shutdown once all active responder tasks finish.

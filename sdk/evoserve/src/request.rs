@@ -508,10 +508,25 @@ pub struct Request {
     /// [`Response::state`]: crate::handler::Response::state
     #[serde(default)]
     pub(crate) state: Vec<u8>,
+    /// Where the base delivers the request's response, when not on the connection it arrived
+    /// on ([`Self::reply_to`]).
+    #[serde(default)]
+    pub(crate) reply_to: Option<ReplyTo>,
     /// Lazily populated immutable metadata (`priority`, `arrived_at`, `prompt`), omitted on the
     /// wire to preserve identical postcard/JSON layout.
     #[serde(skip)]
     cached: ImmutableFields,
+}
+
+/// Where a request's response is delivered when not on the connection it arrived on
+/// ([`Request::reply_to`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTo {
+    /// The `host:port` (or `unix:<path>`) the base dials, an entry of `server_config.egress`.
+    pub address: String,
+    /// The bytes the base writes on the dialed connection before the response: what the
+    /// protocol opens a response connection with (a handshake naming the request).
+    pub preamble: Vec<u8>,
 }
 
 impl PartialEq for Request {
@@ -523,6 +538,7 @@ impl PartialEq for Request {
             && self.background == other.background
             && self.extras == other.extras
             && self.state == other.state
+            && self.reply_to == other.reply_to
     }
 }
 
@@ -537,6 +553,7 @@ impl Request {
             background: false,
             extras: Vec::new(),
             state: Vec::new(),
+            reply_to: None,
             cached: ImmutableFields::default(),
         }
     }
@@ -614,6 +631,21 @@ impl Request {
         self
     }
 
+    /// The request, its response delivered at `reply_to` rather than on the connection it
+    /// arrived on, as a messaging protocol's reply-to address names (AMQP's `reply_to`, JMS's
+    /// `JMSReplyTo`): the base answers the request's connection with the handler's first
+    /// response alone (a streamed request's head: an acknowledgement), which leaves that
+    /// connection free for its next request at once; it dials `reply_to.address`, which the
+    /// deployment's `server_config.egress` lists, writes `reply_to.preamble`, then every later
+    /// response, and closes that connection once the response finished. A request the base
+    /// refuses before computing it is answered once, on the connection it arrived on, with no
+    /// head before the failure.
+    #[must_use]
+    pub fn reply_to(mut self, reply_to: ReplyTo) -> Self {
+        self.reply_to = Some(reply_to);
+        self
+    }
+
     /// The request with the extra field `name` set to `value`, which the handler reads back
     /// with [`Self::extra`] when it responds.
     #[must_use]
@@ -652,6 +684,12 @@ impl Request {
     /// Whether the handler responds to the request's outputs as each step produces them.
     pub fn is_streamed(&self) -> bool {
         self.streamed
+    }
+
+    /// Where the base delivers the request's response, when the handler named a place other than
+    /// the connection it arrived on ([`Self::reply_to`]).
+    pub fn replies_to(&self) -> Option<&ReplyTo> {
+        self.reply_to.as_ref()
     }
 
     /// The request without the body it stated (or, for a subscription, the head the base
