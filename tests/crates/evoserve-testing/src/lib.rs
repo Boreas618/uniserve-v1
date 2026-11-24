@@ -1,23 +1,27 @@
 //! A base for the unit tests of packages.
 //!
 //! [`Base`] implements the base-object `#[interface]` traits (`QueueObject`, `RequestStoreObject`,
-//! `AllocatorHostObject`, `StatsObject`, `SeriesObject`, `ClockObject`) directly over in-memory test
-//! records, and installs them safely on the test thread via [`evoserve::base::test_objects`] while
-//! a package's method runs.
+//! `AllocatorHostObject`, `StatsObject`, `SeriesObject`, `ClockObject`, `ControllerHostObject`,
+//! `ConnectionObject`, `LogObject`) directly over in-memory test records, and installs them
+//! safely on the test thread via [`evoserve::base::test_objects`] while a package's method runs.
+//! The outbound connections reach the network peers a test states ([`Base::serve`]), the
+//! boundary a package's clients cross.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use evoserve::allocator::{Arena, Page};
 use evoserve::base::test_objects::{Dispatcher, scope};
 use evoserve::controller::{Event, Trial};
+use evoserve::decision::Brand;
 use evoserve::interface::Interface;
 use evoserve::objects::{
-    AllocatorHostObject, ClockObject, ControllerHostObject, QueueObject, RequestStoreObject,
-    SeriesObject, StatsObject,
+    AllocatorHostObject, ClockObject, ConnectionObject, ControllerHostObject, LogObject,
+    QueueObject, RequestStoreObject, SeriesObject, StatsObject,
 };
 use evoserve::options::Options;
 use evoserve::request::{Request, RequestId};
-use evoserve::decision::Brand;
 use evoserve::schedule::{Block, Budget, Group, GroupId, Queue, Schedule, Shortage, Victim};
 use evoserve::time::Instant;
 use evoserve::{Error, Result};
@@ -53,6 +57,30 @@ pub struct Record {
     pub extras: Vec<(String, String)>,
 }
 
+/// A network peer a test states: given every byte a connection wrote to it so far, the bytes it
+/// answers once they form a whole request, or `None` while they do not.
+#[derive(Clone)]
+pub struct Peer(Arc<Mutex<Answer>>);
+
+/// What a [`Peer`] answers the bytes written to it.
+type Answer = dyn FnMut(&[u8]) -> Option<Vec<u8>> + Send;
+
+impl fmt::Debug for Peer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Peer")
+    }
+}
+
+/// An outbound connection a package dialed: its peer's address, what it wrote and what the peer
+/// answered that it has not read.
+#[derive(Clone, Debug, Default)]
+struct Dialed {
+    address: String,
+    written: Vec<u8>,
+    unread: Vec<u8>,
+    answered: bool,
+}
+
 /// The base of a test: request records by identifier, the serving options, each group's hit of
 /// each request, the arenas of the host and the pages held in them, the value each time series
 /// reads, and the instant of the step.
@@ -72,6 +100,12 @@ pub struct Base {
     trial: Option<Trial>,
     /// The lifecycle events `controller::events()` lends, oldest first.
     events: Vec<Event>,
+    /// The network peers the package's connections reach, by address.
+    peers: BTreeMap<String, Peer>,
+    /// The package's open connections, by handle.
+    connections: BTreeMap<u32, Dialed>,
+    /// The records the package logged, by level number and message, oldest first.
+    logged: Vec<(u32, String)>,
 }
 
 impl Default for Base {
@@ -103,7 +137,30 @@ impl Base {
             now: 0,
             trial: None,
             events: Vec::new(),
+            peers: BTreeMap::new(),
+            connections: BTreeMap::new(),
+            logged: Vec::new(),
         }
+    }
+
+    /// The messages the package logged, oldest first.
+    pub fn logged(&self) -> Vec<&str> {
+        self.logged
+            .iter()
+            .map(|(_, message)| message.as_str())
+            .collect()
+    }
+
+    /// States the network peer at `address`, which a package's connection to it reaches:
+    /// `answer` is handed every byte the connection wrote so far, and returns what the peer
+    /// sends back once those bytes form a whole request.
+    pub fn serve(
+        &mut self,
+        address: &str,
+        answer: impl FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+    ) {
+        self.peers
+            .insert(address.to_owned(), Peer(Arc::new(Mutex::new(answer))));
     }
 
     /// Sets the active update trial observed by `controller::trial()`.
@@ -327,6 +384,13 @@ struct SharedBase(std::sync::Arc<std::sync::Mutex<Base>>);
 
 impl Dispatcher for SharedBase {
     fn call(&mut self, handle: u32, interface: &str, method: u32, input: &[u8]) -> Result<Vec<u8>> {
+        if interface == "Connection" {
+            let mut connection = Connection {
+                base: Arc::clone(&self.0),
+                handle,
+            };
+            return <dyn ConnectionObject as Interface>::dispatch(&mut connection, method, input);
+        }
         let mut base = self
             .0
             .lock()
@@ -348,6 +412,7 @@ impl Dispatcher for SharedBase {
             "ControllerHost" => {
                 <dyn ControllerHostObject as Interface>::dispatch(&mut *base, method, input)
             }
+            "Log" => <dyn LogObject as Interface>::dispatch(&mut *base, method, input),
             other => Err(Error::new(format!(
                 "test base holds no handle for `{other}`"
             ))),
@@ -357,11 +422,97 @@ impl Dispatcher for SharedBase {
     fn startup(&mut self, interface: &str) -> Result<u32> {
         // Every service the test base serves is named by one handle, which no series has.
         match interface {
-            "Queue" | "RequestStore" | "AllocatorHost" | "Stats" | "Clock" | "ControllerHost" => {
-                Ok(u32::MAX)
-            }
+            "Queue" | "RequestStore" | "AllocatorHost" | "Stats" | "Clock" | "ControllerHost"
+            | "Connection" | "Log" => Ok(u32::MAX),
             other => Err(Error::new(format!("test base lends no `{other}`"))),
         }
+    }
+}
+
+/// The `Connection` service (handle `u32::MAX`) and the connections it dialed (their handles).
+struct Connection {
+    base: Arc<Mutex<Base>>,
+    handle: u32,
+}
+
+impl Connection {
+    fn base(&self) -> Result<std::sync::MutexGuard<'_, Base>> {
+        self.base
+            .lock()
+            .map_err(|_| Error::new("test base mutex poisoned"))
+    }
+
+    /// Runs `body` on the connection's state.
+    fn with<R>(&self, body: impl FnOnce(&mut Dialed) -> R) -> Result<R> {
+        let mut base = self.base()?;
+        base.connections
+            .get_mut(&self.handle)
+            .map(body)
+            .ok_or_else(|| Error::new(format!("connection {} is not open", self.handle)))
+    }
+}
+
+impl ConnectionObject for Connection {
+    fn connect(&mut self, address: &str) -> Result<u32> {
+        let mut base = self.base()?;
+        if !base.peers.contains_key(address) {
+            return Err(Error::new(format!("no peer listens at {address}")));
+        }
+        let handle = base
+            .connections
+            .keys()
+            .next_back()
+            .map_or(1, |last| last + 1);
+        base.connections.insert(
+            handle,
+            Dialed {
+                address: address.to_owned(),
+                ..Dialed::default()
+            },
+        );
+        Ok(handle)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.with(|dialed| dialed.written.extend_from_slice(bytes))
+    }
+
+    /// What the peer answered and was not read: its whole answer once the bytes written form a
+    /// request, nothing before.
+    fn read(&mut self, max_bytes: u32) -> Result<Vec<u8>> {
+        let (address, written, answered) = self.with(|dialed| {
+            (
+                dialed.address.clone(),
+                dialed.written.clone(),
+                dialed.answered,
+            )
+        })?;
+        if !answered {
+            // The peer runs without the base's lock, as a remote process would.
+            let peer = self.base()?.peers[&address].clone();
+            let answer = peer
+                .0
+                .lock()
+                .map_err(|_| Error::new("a test peer panicked"))?(&written);
+            if let Some(answer) = answer {
+                self.with(|dialed| {
+                    dialed.unread = answer;
+                    dialed.answered = true;
+                })?;
+            }
+        }
+        self.with(|dialed| {
+            let taken = dialed.unread.len().min(max_bytes as usize);
+            dialed.unread.drain(..taken).collect()
+        })
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.base()?
+            .connections
+            .remove(&self.handle)
+            .map(drop)
+            .ok_or_else(|| Error::new(format!("connection {} is not open", self.handle)))
     }
 }
 
@@ -486,6 +637,12 @@ impl StatsObject for Base {
     }
 
     fn metric(&mut self, _kind: u32, _message: &[u8], _value: f64) {}
+}
+
+impl LogObject for Base {
+    fn log(&mut self, level: u32, message: &str) {
+        self.logged.push((level, message.to_owned()));
+    }
 }
 
 impl ClockObject for Base {
