@@ -5,15 +5,18 @@
 // for `g in 0..groups`, accumulating in FP32 and rounding once into `EVOSERVE_OUTPUT_TYPE`
 // (`CUDA_R_16BF` or `CUDA_R_32F`).
 //
-// Scale layout adaptation:
-//   - Weight scales (`w_scale`, `[groups * (n / w_scale_block_n), k / 32]` U8 UE8M0) are
-//     static checkpoint tensors. On first encounter outside graph capture, we expand and
-//     swizzle them once into NVIDIA 128x4 `VEC32_UE8M0` layout and cache the device buffer
-//     keyed by `(device, w_scale_ptr, groups, n, k, w_scale_block_n)`.
-//   - Activation scales (`a_scale`, `[m, groups * k / 32]` U8 UE8M0) are swizzled per call
-//     on the caller's stream into a pre-allocated per-device scratch buffer (`~1.5 us`).
-//   - Matmul plans and workspace are cached per `(device, m, n, k, groups, strides)`, timing
-//     up to 8 cuBLASLt heuristics once outside capture to pick the fastest Blackwell kernel.
+// Scale layout adaptation: cuBLASLt reads block scales in NVIDIA's 128x4 `VEC32_UE8M0`
+// layout, so every call swizzles both operands' scales into that layout on the caller's stream:
+//   - weight scales (`w_scale`, `[groups * (n / w_scale_block_n), k / 32]` U8 UE8M0), expanded
+//     to one scale row per weight row, into `swizzled_w_scale`;
+//   - activation scales (`a_scale`, `[m, groups * k / 32]` U8 UE8M0) into `swizzled_a_scale`.
+//
+// Device memory is the caller's: the swizzled scales and the cuBLASLt workspace are scratch of
+// the forward that launches the product (`core.rs` sizes them), so they lie in the memory that
+// forward's profile sizes and no two forwards share them. The module keeps only its cuBLASLt
+// handle per device and the matmul plans per `(device, m, n, k, groups, strides, workspace)`,
+// whose first build, outside a capture, times up to 8 cuBLASLt heuristics to pick the fastest
+// Blackwell kernel.
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
@@ -36,9 +39,6 @@
 #endif
 
 namespace {
-
-constexpr size_t kWorkspaceCap = 32u * 1024u * 1024u;
-constexpr size_t kInitialAscaleScratch = 4u * 1024u * 1024u;
 
 int fail(EvoserveMxfp8GemmCall* call, const char* format, ...) {
   va_list args;
@@ -171,183 +171,46 @@ __global__ void swizzle_a_scale_u32_kernel(
   dst[out_off4] = val;
 }
 
-struct DeviceState {
-  cublasLtHandle_t handle = nullptr;
-  void* workspace = nullptr;
-  size_t workspace_bytes = 0;
-  void* a_scale_buf = nullptr;
-  size_t a_scale_bytes = 0;
-
-  ~DeviceState() {
-    if (a_scale_buf != nullptr) cudaFree(a_scale_buf);
-    if (workspace != nullptr) cudaFree(workspace);
-    if (handle != nullptr) cublasLtDestroy(handle);
-  }
-};
-
-class Devices {
+/// One cuBLASLt handle per device, created when the device is first used, outside a capture:
+/// creating it is host work a capture cannot record (the base's rehearsal makes the first use).
+class Handles {
  public:
-  DeviceState* ensure(int device, size_t needed_a_scale, cudaStream_t stream, bool capturing,
-                      std::string* error) {
+  cublasLtHandle_t of(int device, bool capturing, std::string* error) {
     std::lock_guard<std::mutex> guard(mutex_);
-    auto it = states_.find(device);
-    if (it != states_.end()) {
-      DeviceState* st = it->second.get();
-      if (needed_a_scale <= st->a_scale_bytes) {
-        return st;
-      }
-      if (capturing) {
-        *error = "mxfp8_gemm a_scale scratch needs growth during CUDA graph capture; run once eagerly first";
-        return nullptr;
-      }
-      cudaError_t sync_err = cudaStreamSynchronize(stream);
-      if (sync_err != cudaSuccess) {
-        *error = std::string("synchronizing stream before growing mxfp8_gemm scratch: ") +
-                 cudaGetErrorString(sync_err);
-        return nullptr;
-      }
-      void* next = nullptr;
-      size_t alloc = std::max(needed_a_scale, st->a_scale_bytes * 2);
-      cudaError_t err = cudaMalloc(&next, alloc);
-      if (err != cudaSuccess) {
-        *error = std::string("allocating mxfp8_gemm a_scale scratch: ") + cudaGetErrorString(err);
-        return nullptr;
-      }
-      if (st->a_scale_buf != nullptr) cudaFree(st->a_scale_buf);
-      st->a_scale_buf = next;
-      st->a_scale_bytes = alloc;
-      return st;
+    auto found = handles_.find(device);
+    if (found != handles_.end()) {
+      return found->second;
     }
-
     if (capturing) {
-      *error = "mxfp8_gemm device state has not been initialized before CUDA graph capture";
+      *error = "the cuBLASLt handle has not been created on this device yet; "
+               "run this module once outside a capture first";
       return nullptr;
     }
-    auto st = std::make_unique<DeviceState>();
-    cublasStatus_t status = cublasLtCreate(&st->handle);
-    if (status != CUBLAS_STATUS_SUCCESS) {
-      *error = std::string("creating cuBLASLt handle: ") + cublas_status(status);
+    cublasLtHandle_t handle = nullptr;
+    cublasStatus_t status = cublasLtCreate(&handle);
+    if (status != CUBLAS_STATUS_SUCCESS || handle == nullptr) {
+      *error = std::string("creating the cuBLASLt handle: ") + cublas_status(status);
       return nullptr;
     }
-    cudaError_t err = cudaMalloc(&st->workspace, kWorkspaceCap);
-    if (err != cudaSuccess) {
-      *error = std::string("allocating cuBLASLt workspace: ") + cudaGetErrorString(err);
-      return nullptr;
-    }
-    st->workspace_bytes = kWorkspaceCap;
-
-    size_t alloc = std::max(kInitialAscaleScratch, needed_a_scale);
-    err = cudaMalloc(&st->a_scale_buf, alloc);
-    if (err != cudaSuccess) {
-      *error = std::string("allocating mxfp8_gemm a_scale scratch: ") + cudaGetErrorString(err);
-      return nullptr;
-    }
-    st->a_scale_bytes = alloc;
-    DeviceState* ptr = st.get();
-    states_[device] = std::move(st);
-    return ptr;
+    handles_.emplace(device, handle);
+    return handle;
   }
 
  private:
   std::mutex mutex_;
-  std::unordered_map<int, std::unique_ptr<DeviceState>> states_;
+  std::unordered_map<int, cublasLtHandle_t> handles_;
 };
 
-Devices& devices() {
-  static Devices instance;
+Handles& handles() {
+  static Handles instance;
   return instance;
 }
 
-struct ScaleKey {
-  int device;
-  const void* w_scale;
-  int64_t groups;
-  int64_t n;
-  int64_t k;
-  int64_t block_n;
-
-  bool operator==(const ScaleKey& o) const {
-    return device == o.device && w_scale == o.w_scale && groups == o.groups &&
-           n == o.n && k == o.k && block_n == o.block_n;
-  }
+/// The call's scratch: the cuBLASLt workspace and its bytes.
+struct Workspace {
+  void* ptr;
+  size_t bytes;
 };
-
-struct ScaleKeyHash {
-  size_t operator()(const ScaleKey& k) const {
-    size_t h = static_cast<size_t>(k.device) ^ (reinterpret_cast<uintptr_t>(k.w_scale) * 11400714819323198485ULL);
-    const int64_t vals[] = {k.groups, k.n, k.k, k.block_n};
-    for (int64_t v : vals) {
-      h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-    }
-    return h;
-  }
-};
-
-struct CachedScale {
-  void* ptr = nullptr;
-  size_t per_group_bytes = 0;
-
-  ~CachedScale() {
-    if (ptr != nullptr) cudaFree(ptr);
-  }
-};
-
-class ScaleCache {
- public:
-  CachedScale* get_or_build(const ScaleKey& key, cudaStream_t stream, bool capturing, std::string* error) {
-    std::lock_guard<std::mutex> guard(mutex_);
-    auto it = entries_.find(key);
-    if (it != entries_.end()) {
-      return it->second.get();
-    }
-    if (capturing) {
-      *error = "mxfp8_gemm weight scale swizzle cache miss during CUDA graph capture; run once eagerly first";
-      return nullptr;
-    }
-    const int k_sf = static_cast<int>(key.k / 32);
-    const int n_pad = static_cast<int>(((key.n + 127) / 128) * 128);
-    const int k_sf_pad = ((k_sf + 3) / 4) * 4;
-    const size_t per_g = static_cast<size_t>(n_pad) * static_cast<size_t>(k_sf_pad);
-    const size_t total = static_cast<size_t>(key.groups) * per_g;
-
-    auto entry = std::make_unique<CachedScale>();
-    entry->per_group_bytes = per_g;
-    cudaError_t err = cudaMalloc(&entry->ptr, total);
-    if (err != cudaSuccess) {
-      *error = std::string("allocating swizzled weight scales: ") + cudaGetErrorString(err);
-      return nullptr;
-    }
-
-    const int threads = 256;
-    const int blocks = static_cast<int>((total + threads - 1) / threads);
-    expand_swizzle_w_scale_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(key.w_scale),
-        reinterpret_cast<uint8_t*>(entry->ptr),
-        static_cast<int>(key.groups),
-        static_cast<int>(key.n),
-        k_sf,
-        static_cast<int>(key.block_n),
-        n_pad,
-        k_sf_pad);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) {
-      *error = std::string("launching expand_swizzle_w_scale_kernel: ") + cudaGetErrorString(err);
-      return nullptr;
-    }
-    CachedScale* ptr = entry.get();
-    entries_[key] = std::move(entry);
-    return ptr;
-  }
-
- private:
-  std::mutex mutex_;
-  std::unordered_map<ScaleKey, std::unique_ptr<CachedScale>, ScaleKeyHash> entries_;
-};
-
-ScaleCache& scale_cache() {
-  static ScaleCache instance;
-  return instance;
-}
 
 struct PlanKey {
   int device;
@@ -357,17 +220,20 @@ struct PlanKey {
   int64_t k;
   int64_t a_row_stride;
   int64_t out_row_stride;
+  int64_t workspace_bytes;
 
   bool operator==(const PlanKey& o) const {
     return device == o.device && groups == o.groups && m == o.m && n == o.n && k == o.k &&
-           a_row_stride == o.a_row_stride && out_row_stride == o.out_row_stride;
+           a_row_stride == o.a_row_stride && out_row_stride == o.out_row_stride &&
+           workspace_bytes == o.workspace_bytes;
   }
 };
 
 struct PlanKeyHash {
   size_t operator()(const PlanKey& k) const {
     size_t h = static_cast<size_t>(k.device);
-    const int64_t vals[] = {k.groups, k.m, k.n, k.k, k.a_row_stride, k.out_row_stride};
+    const int64_t vals[] = {k.groups,         k.m, k.n, k.k, k.a_row_stride,
+                            k.out_row_stride, k.workspace_bytes};
     for (int64_t v : vals) {
       h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
     }
@@ -396,7 +262,8 @@ class PlanCache {
  public:
   Plan* get_or_build(
       const PlanKey& key,
-      DeviceState* dev,
+      cublasLtHandle_t handle,
+      Workspace workspace,
       const void* sample_w,
       const void* sample_a,
       void* sample_out,
@@ -489,14 +356,14 @@ class PlanCache {
     status = cublasLtMatmulPreferenceCreate(&pref);
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmulPreferenceSetAttribute(
-          pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &dev->workspace_bytes, sizeof(dev->workspace_bytes));
+          pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace.bytes, sizeof(workspace.bytes));
     }
     constexpr int kMaxHeur = 8;
     cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
     int returned = 0;
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmulAlgoGetHeuristic(
-          dev->handle, plan->desc, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
+          handle, plan->desc, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
     }
     // If cuBLASLt has no strided-batched algorithm for this shape, fall back cleanly to per-group.
     if (plan->batched && (status != CUBLAS_STATUS_SUCCESS || returned < 1)) {
@@ -511,7 +378,7 @@ class PlanCache {
       cublasLtMatrixLayoutSetAttribute(plan->ld, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &zero, sizeof(zero));
       returned = 0;
       status = cublasLtMatmulAlgoGetHeuristic(
-          dev->handle, plan->desc, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
+          handle, plan->desc, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
     }
     if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
     if (status != CUBLAS_STATUS_SUCCESS || returned < 1) {
@@ -523,7 +390,7 @@ class PlanCache {
     // Time returned heuristics briefly once during warmup to select the fastest Blackwell kernel.
     int best_idx = -1;
     for (int h = 0; h < returned; ++h) {
-      if (heur[h].state == CUBLAS_STATUS_SUCCESS && heur[h].workspaceSize <= dev->workspace_bytes) {
+      if (heur[h].state == CUBLAS_STATUS_SUCCESS && heur[h].workspaceSize <= workspace.bytes) {
         best_idx = h;
         break;
       }
@@ -541,20 +408,20 @@ class PlanCache {
       if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
         for (int h = 0; h < returned; ++h) {
           if (heur[h].state != CUBLAS_STATUS_SUCCESS ||
-              heur[h].workspaceSize > dev->workspace_bytes) {
+              heur[h].workspaceSize > workspace.bytes) {
             continue;
           }
           cublasStatus_t ws_ok = cublasLtMatmul(
-              dev->handle, plan->desc, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
-              sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, dev->workspace,
+              handle, plan->desc, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
+              sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
               heur[h].workspaceSize, stream);
           if (ws_ok != CUBLAS_STATUS_SUCCESS) continue;
           cudaEventRecord(e0, stream);
           cublasStatus_t run_ok = CUBLAS_STATUS_SUCCESS;
           for (int it = 0; it < 3; ++it) {
             run_ok = cublasLtMatmul(
-                dev->handle, plan->desc, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
-                sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, dev->workspace,
+                handle, plan->desc, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
+                sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
                 heur[h].workspaceSize, stream);
             if (run_ok != CUBLAS_STATUS_SUCCESS) break;
           }
@@ -617,22 +484,35 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   const bool capturing =
       (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture != cudaStreamCaptureStatusNone);
 
+  if (call->swizzled_a_scale == nullptr || call->swizzled_w_scale == nullptr ||
+      call->workspace_bytes < 0 || (call->workspace_bytes > 0 && call->workspace == nullptr)) {
+    return fail(call, "the call lends no swizzled scales or a workspace of %lld bytes at %p",
+                static_cast<long long>(call->workspace_bytes), call->workspace);
+  }
+
+  // The swizzled layouts pad rows to tiles of 128 and scale columns to groups of 4; the caller's
+  // `swizzled_a_scale` holds `groups * m_pad * k_sf_pad` bytes and `swizzled_w_scale`
+  // `groups * n_pad * k_sf_pad`.
   const int k_sf = static_cast<int>(call->k / 32);
   const int m_pad = static_cast<int>(((call->m + 127) / 128) * 128);
+  const int n_pad = static_cast<int>(((call->n + 127) / 128) * 128);
   const int k_sf_pad = ((k_sf + 3) / 4) * 4;
   const size_t a_sf_per_g = static_cast<size_t>(m_pad) * static_cast<size_t>(k_sf_pad);
   const size_t a_sf_total = static_cast<size_t>(call->groups) * a_sf_per_g;
+  const size_t w_sf_per_g = static_cast<size_t>(n_pad) * static_cast<size_t>(k_sf_pad);
+  const size_t w_sf_total = static_cast<size_t>(call->groups) * w_sf_per_g;
 
   std::string error;
-  DeviceState* dev = devices().ensure(device, a_sf_total, stream, capturing, &error);
-  if (dev == nullptr) {
+  cublasLtHandle_t handle = handles().of(device, capturing, &error);
+  if (handle == nullptr) {
     return fail(call, "%s", error.c_str());
   }
 
-  // Swizzle activation scales [m, groups * k_sf] -> [groups, m_pad * k_sf_pad] into scratch.
+  // Swizzle activation scales [m, groups * k_sf] -> [groups, m_pad * k_sf_pad].
   {
     const bool aligned4 = (k_sf % 4 == 0) && (call->a_scale_stride % 4 == 0) &&
-                          ((reinterpret_cast<uintptr_t>(call->a_scale) & 3u) == 0);
+                          ((reinterpret_cast<uintptr_t>(call->a_scale) & 3u) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(call->swizzled_a_scale) & 3u) == 0);
     const int threads = 256;
     if (aligned4) {
       const int k_sf4 = k_sf >> 2;
@@ -640,7 +520,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
       const int blocks = static_cast<int>((total4 + threads - 1) / threads);
       swizzle_a_scale_u32_kernel<<<blocks, threads, 0, stream>>>(
           reinterpret_cast<const uint32_t*>(call->a_scale),
-          reinterpret_cast<uint32_t*>(dev->a_scale_buf),
+          reinterpret_cast<uint32_t*>(call->swizzled_a_scale),
           static_cast<int>(call->groups),
           static_cast<int>(call->m),
           k_sf4,
@@ -650,7 +530,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
       const int blocks = static_cast<int>((a_sf_total + threads - 1) / threads);
       swizzle_a_scale_kernel<<<blocks, threads, 0, stream>>>(
           reinterpret_cast<const uint8_t*>(call->a_scale),
-          reinterpret_cast<uint8_t*>(dev->a_scale_buf),
+          reinterpret_cast<uint8_t*>(call->swizzled_a_scale),
           static_cast<int>(call->groups),
           static_cast<int>(call->m),
           k_sf,
@@ -664,15 +544,33 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
     }
   }
 
-  ScaleKey skey{device, call->w_scale, call->groups, call->n, call->k, call->w_scale_block_n};
-  CachedScale* w_sf = scale_cache().get_or_build(skey, stream, capturing, &error);
-  if (w_sf == nullptr) {
-    return fail(call, "%s", error.c_str());
+  // Expand and swizzle the weight scales [groups * (n / block_n), k_sf] ->
+  // [groups, n_pad * k_sf_pad], one scale row per weight row.
+  {
+    const int threads = 256;
+    const int blocks = static_cast<int>((w_sf_total + threads - 1) / threads);
+    expand_swizzle_w_scale_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(call->w_scale),
+        reinterpret_cast<uint8_t*>(call->swizzled_w_scale),
+        static_cast<int>(call->groups),
+        static_cast<int>(call->n),
+        k_sf,
+        static_cast<int>(call->w_scale_block_n),
+        n_pad,
+        k_sf_pad);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+      return fail(call, "launching expand_swizzle_w_scale_kernel: %s", cudaGetErrorString(err));
+    }
   }
 
-  PlanKey pkey{device, call->groups, call->m, call->n, call->k, call->a_row_stride, call->out_row_stride};
-  Plan* plan = plan_cache().get_or_build(
-      pkey, dev, call->weight, call->codes, call->out, w_sf->ptr, dev->a_scale_buf, stream, capturing, &error);
+  const Workspace workspace{call->workspace, static_cast<size_t>(call->workspace_bytes)};
+  PlanKey pkey{device,        call->groups,         call->m,
+               call->n,       call->k,              call->a_row_stride,
+               call->out_row_stride, call->workspace_bytes};
+  Plan* plan = plan_cache().get_or_build(pkey, handle, workspace, call->weight, call->codes,
+                                         call->out, call->swizzled_w_scale,
+                                         call->swizzled_a_scale, stream, capturing, &error);
   if (plan == nullptr) {
     return fail(call, "%s", error.c_str());
   }
@@ -680,8 +578,8 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   const float alpha = 1.0f;
   const float beta = 0.0f;
   if (plan->batched) {
-    const void* wsp = w_sf->ptr;
-    const void* asp = dev->a_scale_buf;
+    const void* wsp = call->swizzled_w_scale;
+    const void* asp = call->swizzled_a_scale;
     cublasStatus_t status =
         cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wsp, sizeof(wsp));
     if (status == CUBLAS_STATUS_SUCCESS) {
@@ -689,8 +587,8 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
     }
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmul(
-          dev->handle, plan->desc, &alpha, call->weight, plan->la, call->codes, plan->lb, &beta,
-          call->out, plan->ld, call->out, plan->ld, &plan->algo, dev->workspace,
+          handle, plan->desc, &alpha, call->weight, plan->la, call->codes, plan->lb, &beta,
+          call->out, plan->ld, call->out, plan->ld, &plan->algo, workspace.ptr,
           plan->workspace_bytes, stream);
     }
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -705,9 +603,11 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   for (int64_t g = 0; g < call->groups; ++g) {
     const void* wp = reinterpret_cast<const uint8_t*>(call->weight) +
                      static_cast<size_t>(g) * static_cast<size_t>(call->n) * static_cast<size_t>(call->k);
-    const void* wsp = reinterpret_cast<const uint8_t*>(w_sf->ptr) + static_cast<size_t>(g) * w_sf->per_group_bytes;
+    const void* wsp =
+        reinterpret_cast<const uint8_t*>(call->swizzled_w_scale) + static_cast<size_t>(g) * w_sf_per_g;
     const void* ap = reinterpret_cast<const uint8_t*>(call->codes) + static_cast<size_t>(g) * static_cast<size_t>(call->k);
-    const void* asp = reinterpret_cast<const uint8_t*>(dev->a_scale_buf) + static_cast<size_t>(g) * a_sf_per_g;
+    const void* asp =
+        reinterpret_cast<const uint8_t*>(call->swizzled_a_scale) + static_cast<size_t>(g) * a_sf_per_g;
     void* op = reinterpret_cast<uint8_t*>(call->out) +
                static_cast<size_t>(g) * static_cast<size_t>(call->n) * EVOSERVE_OUTPUT_BYTES;
 
@@ -718,8 +618,8 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
     }
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmul(
-          dev->handle, plan->desc, &alpha, wp, plan->la, ap, plan->lb, &beta, op, plan->ld, op, plan->ld,
-          &plan->algo, dev->workspace, plan->workspace_bytes, stream);
+          handle, plan->desc, &alpha, wp, plan->la, ap, plan->lb, &beta, op, plan->ld, op, plan->ld,
+          &plan->algo, workspace.ptr, plan->workspace_bytes, stream);
     }
     if (status != CUBLAS_STATUS_SUCCESS) {
       return fail(call, "cuBLASLt MXFP8 matmul failed for [%lld, %lld]x[%lld, %lld] g=%lld/%lld: %s",

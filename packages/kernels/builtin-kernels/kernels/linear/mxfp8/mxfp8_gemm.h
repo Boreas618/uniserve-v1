@@ -25,6 +25,16 @@ struct EvoserveMxfp8GemmCall {
   const void *weight;
   /// `[groups * (n / w_scale_block_n), k / 32]` row-major U8 UE8M0 weight scales.
   const void *w_scale;
+  /// `groups * m_pad * k_sf_pad` bytes of scratch (`m_pad` = `m` rounded up to 128, `k_sf_pad` =
+  /// `k / 32` rounded up to 4), the caller's: the activation scales in cuBLASLt's 128x4
+  /// `VEC32_UE8M0` layout, which every call writes before its products read them.
+  void *swizzled_a_scale;
+  /// `groups * n_pad * k_sf_pad` bytes of scratch (`n_pad` = `n` rounded up to 128), the
+  /// caller's: the weight scales, one row per weight row, in the same layout.
+  void *swizzled_w_scale;
+  /// `[workspace_bytes]` bytes of scratch the products may use, the caller's; null when it offers
+  /// none.
+  void *workspace;
   /// Rows of activations and output.
   int64_t m;
   /// Output columns per group.
@@ -41,22 +51,28 @@ struct EvoserveMxfp8GemmCall {
   int64_t w_scale_block_n;
   /// Elements between consecutive output rows.
   int64_t out_row_stride;
+  /// The bytes of `workspace`: the most the algorithm cuBLASLt chooses may use.
+  int64_t workspace_bytes;
   /// Failure message on non-zero return.
   char error[EVOSERVE_MESSAGE];
 };
 
-static_assert(sizeof(EvoserveMxfp8GemmCall) == 616, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(sizeof(EvoserveMxfp8GemmCall) == 648, "the package\'s packing of EvoserveMxfp8GemmCall");
 static_assert(offsetof(EvoserveMxfp8GemmCall, out) == 0, "the package\'s packing of EvoserveMxfp8GemmCall");
 static_assert(offsetof(EvoserveMxfp8GemmCall, codes) == 8, "the package\'s packing of EvoserveMxfp8GemmCall");
 static_assert(offsetof(EvoserveMxfp8GemmCall, a_scale) == 16, "the package\'s packing of EvoserveMxfp8GemmCall");
 static_assert(offsetof(EvoserveMxfp8GemmCall, weight) == 24, "the package\'s packing of EvoserveMxfp8GemmCall");
 static_assert(offsetof(EvoserveMxfp8GemmCall, w_scale) == 32, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, m) == 40, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, n) == 48, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, k) == 56, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, groups) == 64, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, a_row_stride) == 72, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, a_scale_stride) == 80, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, w_scale_block_n) == 88, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, out_row_stride) == 96, "the package\'s packing of EvoserveMxfp8GemmCall");
-static_assert(offsetof(EvoserveMxfp8GemmCall, error) == 104, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, swizzled_a_scale) == 40, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, swizzled_w_scale) == 48, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, workspace) == 56, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, m) == 64, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, n) == 72, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, k) == 80, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, groups) == 88, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, a_row_stride) == 96, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, a_scale_stride) == 104, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, w_scale_block_n) == 112, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, out_row_stride) == 120, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, workspace_bytes) == 128, "the package\'s packing of EvoserveMxfp8GemmCall");
+static_assert(offsetof(EvoserveMxfp8GemmCall, error) == 136, "the package\'s packing of EvoserveMxfp8GemmCall");
