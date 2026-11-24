@@ -409,6 +409,16 @@ impl ModelRunner {
         self.member.position
     }
 
+    /// Whether the rank is a member of a sequence split (Ulysses), of its whole model or of a
+    /// block of it: such a member computes its share of a batch's rows, which its place decides
+    /// (`layers::nn::ulysses::share`: a member past the batch's last row pads its share with
+    /// zero rows), so its forward launches other kernels than another member's.
+    pub(crate) fn sequence_parallel(&self) -> bool {
+        let splits =
+            |mesh: &evoserve::mesh::DeviceMesh| mesh.sequence.parts > 1 || mesh.gather.parts > 1;
+        self.member.sequence.split.size() > 1 || self.member.blocks.values().any(splits)
+    }
+
     /// The ranks of this rank's worker group on every host.
     pub(crate) fn world_size(&self) -> usize {
         self.world_size

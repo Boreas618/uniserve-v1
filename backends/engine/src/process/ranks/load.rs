@@ -494,14 +494,17 @@ pub(crate) fn load_ranks(
     let targets: Members = Arc::default();
     let meetings = meetings(&model_runners)?;
     let barriers = step_barriers(&model_runners)?;
-    // When all local ranks belong to one symmetric tensor-parallel text group (no pipeline split
-    // and no expert union), every rank has identical model, cache layout, buckets, and kernel
-    // keys. Profile once on rank 0 with bounded parallelism instead of duplicating 4x identical
-    // profile passes across all ranks.
+    // When all local ranks belong to one symmetric tensor-parallel text group (no pipeline split,
+    // no sequence split and no expert union), every rank has identical model, cache layout,
+    // buckets, and kernel keys. Profile once on rank 0 with bounded parallelism instead of
+    // duplicating 4x identical profile passes across all ranks. A member of a sequence split
+    // computes the rows its place gives it and launches by them, so its launch tables are its
+    // own: a capture of it checks against its own profile pass (`Graphs::capture`).
     let symmetric_tp = count > 1
         && model_runners.iter().all(|r| {
             r.union().is_none()
                 && r.pipeline_stages() == 1
+                && !r.sequence_parallel()
                 && r.group() == model_runners[0].group()
                 && r.world_size() == model_runners[0].world_size()
                 && r.slots() == model_runners[0].slots()
