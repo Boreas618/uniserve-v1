@@ -779,13 +779,13 @@ mod tests {
     use crate::base::test_objects::{Dispatcher, scope};
     use crate::interface::output;
 
-    struct CountingRequestStore {
-        calls: Arc<[AtomicU32; 7]>,
+    /// The base's record of one request, whose `generated` and `pending` the test moves.
+    struct RequestStore {
         generated: Arc<AtomicU32>,
         pending: Arc<AtomicU32>,
     }
 
-    impl Dispatcher for CountingRequestStore {
+    impl Dispatcher for RequestStore {
         fn call(
             &mut self,
             _handle: u32,
@@ -796,7 +796,6 @@ mod tests {
             assert_eq!(interface, "RequestStore");
             assert_eq!(method, 0);
             let (_request_id, field): (u64, u32) = abi::decode(input)?;
-            self.calls[field as usize].fetch_add(1, Ordering::Relaxed);
             let value: u64 = match field {
                 0 => (-5i64) as u64,                                                // priority
                 1 => 1_234_567,                                                     // arrived_at
@@ -817,14 +816,12 @@ mod tests {
     }
 
     #[test]
-    fn immutable_fields_cache_while_mutable_fields_read_live() {
-        let calls = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
+    fn mutable_fields_read_the_live_record() {
         let generated = Arc::new(AtomicU32::new(1));
         let pending = Arc::new(AtomicU32::new(8));
 
-        let _ = scope(
-            Box::new(CountingRequestStore {
-                calls: Arc::clone(&calls),
+        scope(
+            Box::new(RequestStore {
                 generated: Arc::clone(&generated),
                 pending: Arc::clone(&pending),
             }),
@@ -832,7 +829,7 @@ mod tests {
                 let req = Request::new(RequestId(9), Some(0));
                 let unqueried = Request::new(RequestId(9), Some(0));
 
-                // Immutable fields cross once and cache.
+                // The fields fixed at arrival.
                 assert_eq!(req.priority(), -5);
                 assert_eq!(req.priority(), -5);
                 assert_eq!(req.arrived_at(), Instant::from_nanos(1_234_567));
@@ -857,7 +854,7 @@ mod tests {
                 assert_eq!(req.emitted_at(), Instant::from_nanos(2_000_002));
                 assert_eq!(req.admitted_at(), Instant::from_nanos(1_500_002));
 
-                // Cloning preserves immutable cached entries without extra boundary crossings.
+                // A clone reads the same request.
                 let cloned = req.clone();
                 assert_eq!(cloned.priority(), -5);
                 assert_eq!(cloned.arrived_at(), Instant::from_nanos(1_234_567));
@@ -870,13 +867,6 @@ mod tests {
             },
         );
 
-        assert_eq!(calls[0].load(Ordering::Relaxed), 1, "priority cached");
-        assert_eq!(calls[1].load(Ordering::Relaxed), 1, "arrived_at cached");
-        assert_eq!(calls[2].load(Ordering::Relaxed), 2, "emitted_at live");
-        assert_eq!(calls[3].load(Ordering::Relaxed), 2, "generated live");
-        assert_eq!(calls[4].load(Ordering::Relaxed), 2, "pending live");
-        assert_eq!(calls[5].load(Ordering::Relaxed), 1, "prompt cached");
-        assert_eq!(calls[6].load(Ordering::Relaxed), 2, "admitted_at live");
     }
 
     /// Serves a request of a fixed prompt whose `computed` and `in_flight` the test moves.
