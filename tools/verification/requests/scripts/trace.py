@@ -69,23 +69,29 @@ def seed_id(s):
     return "none" if s is None else f"s{s}"
 
 
-def step_rec(raw):
+NO_STOP = {"max": 0, "min": 0, "eos": frozenset(), "ignore": True}
+
+
+def stop_rec(raw):
+    """The stop facts of a record (`StopRecs`; `NoStop` for no record)."""
     if raw is None:
-        return {
-            "active": False,
-            "gen": 0,
-            "req": "none",
-            "count": 0,
-            "ranks": frozenset(),
-            "ctxDone": False,
-        }
+        return NO_STOP
     return {
-        "active": True,
+        "max": int(raw["max"]),
+        "min": int(raw["min"]),
+        "eos": frozenset(int(t) for t in raw["eos"]),
+        "ignore": bool(raw["ignore"]),
+    }
+
+
+def step_rec(raw):
+    """One step in flight (`StepRecs`)."""
+    return {
         "gen": int(raw["gen"]),
-        "req": req_id(raw["req"]),
-        "count": int(raw["count"]),
+        "bound": int(raw["bound"]),
         "ranks": frozenset(int(r) for r in raw["ranks"]),
         "ctxDone": bool(raw["ctx_done"]),
+        "committed": int(raw["committed"]),
     }
 
 
@@ -102,6 +108,7 @@ def format_view(reqs, st):
         "rstate": Fn((req_id(q), st["rstate"][str(q)]) for q in reqs),
         "prompt": Fn((req_id(q), tuple(st["prompt"][str(q)])) for q in reqs),
         "seed": Fn((req_id(q), seed_id(st["seed"][str(q)])) for q in reqs),
+        "stopOf": Fn((req_id(q), stop_rec(st["stop"][str(q)])) for q in reqs),
         "recTokens": Fn(
             (req_id(q), tuple(st["rec_tokens"][str(q)])) for q in reqs
         ),
@@ -123,66 +130,63 @@ def format_view(reqs, st):
         "ctxCommitted": Fn(
             (req_id(q), int(st["ctx_committed"][str(q)])) for q in reqs
         ),
-        "step": Fn((req_id(q), step_rec(st["step"][str(q)])) for q in reqs),
+        "steps": Fn(
+            (req_id(q), tuple(step_rec(x) for x in st["steps"][str(q)]))
+            for q in reqs
+        ),
     }
 
 
 def step_action(rec, view):
+    """The `RequestsTrace` action record of one accepted or refused input."""
     act = rec["action"]
     args = rec.get("args", {})
     refused = bool(rec.get("refused", False))
-    base = {"check": True, "view": view}
+    base = {
+        "check": True,
+        "view": view,
+        "act": f"{act}Refused" if refused else act,
+    }
     if act == "Admit":
         base.update(
             {
-                "act": "AdmitRefused" if refused else "Admit",
                 "q": req_id(args["q"]),
                 "prompt": tuple(args["prompt"]),
                 "s": seed_id(args["s"]),
+                "stop": stop_rec(args["stop"]),
             }
         )
-        return base
-    if act in ("Mount", "ContextCommit", "RecordCommitPosOnly", "RecordFinish", "Preempt"):
-        base.update(
-            {"act": f"{act}Refused" if refused else act, "q": req_id(args["q"])}
-        )
-        return base
-    if act == "Launch":
-        base.update(
-            {
-                "act": "LaunchRefused" if refused else "Launch",
-                "q": req_id(args["q"]),
-                "cnt": args["cnt"],
-            }
-        )
-        return base
-    if act == "RankFinish":
-        base.update(
-            {
-                "act": "RankFinishRefused" if refused else "RankFinish",
-                "q": req_id(args["q"]),
-                "r": args["r"],
-            }
-        )
-        return base
-    if act == "RecordCommitToken":
+    elif act in (
+        "Mount",
+        "RecordFinish",
+        "Discard",
+        "Forget",
+        "Preempt",
+        "Lose",
+    ):
+        base["q"] = req_id(args["q"])
+    elif act == "Mapped":
+        base.update({"q": req_id(args["q"]), "n": int(args["prefix"])})
+    elif act == "Launch":
+        base.update({"q": req_id(args["q"]), "b": int(args["bound"])})
+    elif act == "RankFinish":
+        base.update({"q": req_id(args["q"]), "r": int(args["r"])})
+    elif act == "ContextCommit":
+        base.update({"q": req_id(args["q"]), "c": int(args["committed"])})
+    elif act == "RecordCommitTokens":
         base.update(
             {
-                "act": "RecordCommitTokenRefused"
-                if refused
-                else "RecordCommitToken",
                 "q": req_id(args["q"]),
-                "tok": args["tok"],
+                "toks": tuple(int(t) for t in args["tokens"]),
             }
         )
-        return base
-    if act in ("LoseEngine", "RestartEngine"):
-        base["act"] = f"{act}Refused" if refused else act
-        return base
-    if act == "Same":
+    elif act in ("LoseEngine", "RestartEngine"):
+        pass
+    elif act == "Same":
         base["act"] = "Same"
-        return base
-    raise ValueError(f"unknown Requests trace action: {act}")
+    else:
+        raise ValueError(f"unknown Requests trace action: {act}")
+    return base
 
 
 def build_module(cfg, lines):
@@ -192,29 +196,33 @@ def build_module(cfg, lines):
 
     tokens = set()
     seeds = set()
-    max_gen = 1
+    stops = set()
+    max_bound = 1
     max_losses = 0
     for rec in lines:
         st = rec["state"]
         for q in reqs:
             tokens.update(st["prompt"][str(q)])
             tokens.update(st["rec_tokens"][str(q)])
-            max_gen = max(max_gen, len(st["rec_tokens"][str(q)]) + 1)
             if st["seed"][str(q)] is not None:
                 seeds.add(seed_id(st["seed"][str(q)]))
         max_losses = max(max_losses, int(st["loss_count"]))
         if rec["kind"] == "step":
             a = rec.get("args", {})
-            if "prompt" in a:
-                tokens.update(a["prompt"])
-            if "tok" in a:
-                tokens.add(int(a["tok"]))
+            tokens.update(a.get("prompt", []))
+            tokens.update(a.get("tokens", []))
             if "s" in a:
                 seeds.add(seed_id(a["s"]))
+            if "stop" in a:
+                tokens.update(a["stop"]["eos"])
+                stops.add(json.dumps(a["stop"], sort_keys=True))
+            if "bound" in a:
+                max_bound = max(max_bound, int(a["bound"]))
     if not tokens:
         tokens.add(1)
     if not seeds:
         seeds.add("s0")
+    stop_choices = [stop_rec(json.loads(x)) for x in sorted(stops)]
 
     start = format_view(reqs, lines[0]["state"])
     steps = [
@@ -227,9 +235,12 @@ def build_module(cfg, lines):
         "TTokens": tla(frozenset(tokens)),
         "TSeeds": tla(frozenset(seeds)),
         "TPromptLen": prompt_len.tla(),
-        "TMaxGen": str(max_gen),
+        "TMaxGen": str(max([1] + [x["max"] for x in stop_choices])),
+        "TMaxBound": str(max_bound),
+        "TMaxInFlight": str(int(cfg["max_in_flight"])),
         "TMaxLosses": str(max_losses + 1),
         "TMaxPreempts": str(sum(1 for rec in lines[1:] if rec.get("action") == "Preempt")),
+        "TStopChoices": "{" + ", ".join(tla(x) for x in stop_choices) + "}",
         "THazards": "{}",
         "TStart": tla(start),
         "TRunLength": str(len(steps)),
@@ -255,8 +266,11 @@ def build_module(cfg, lines):
         ("Seeds", "TSeeds"),
         ("PromptLen", "TPromptLen"),
         ("MaxGen", "TMaxGen"),
+        ("MaxBound", "TMaxBound"),
+        ("MaxInFlight", "TMaxInFlight"),
         ("MaxLosses", "TMaxLosses"),
         ("MaxPreempts", "TMaxPreempts"),
+        ("StopChoices", "TStopChoices"),
         ("Hazards", "THazards"),
         ("RunAt", "TRunAt"),
         ("RunLength", "TRunLength"),
