@@ -117,7 +117,7 @@ impl Schedule for Deadline {
         if self.deadlines.is_empty() {
             return Vec::new();
         }
-        let chunk = schedule::options().chunked_prefill_size.max(1);
+        let chunk = schedule::chunk().get();
         let now = Instant::now();
 
         // The priority first: a request of an unbounded one reads nothing more.

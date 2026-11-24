@@ -23,7 +23,7 @@ use std::num::NonZeroU32;
 use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
 use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use evoserve::time::Instant;
 
 /// Priority, then least service, then arrival.
@@ -38,13 +38,6 @@ fn order(request: &Request) -> (i32, u32, Instant) {
     )
 }
 
-/// The index among the lent `groups` of the group that holds `request`; `None` for a waiting
-/// request or one whose group is not lent.
-fn holding(groups: &[Group], request: &Request) -> Option<usize> {
-    let group = request.group()?;
-    groups.iter().position(|candidate| candidate.id() == group)
-}
-
 impl Schedule for Priority {
     fn pick<'s>(
         &mut self,
@@ -54,14 +47,8 @@ impl Schedule for Priority {
     ) -> Vec<Batch<'s>> {
         let options = schedule::options();
         let chunk = NonZeroU32::new(options.chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
-        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
-            groups.split().into_iter().unzip();
-        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
+        let mut step = Packing::new(groups, &budget);
 
-        // What the step may still compute: tokens, and requests.
-        let mut tokens = budget.tokens;
-        let mut requests_left = budget.requests;
-        let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
         let running = requests.iter().filter(|request| request.group().is_some());
         let running_count = u32::try_from(running.count()).unwrap_or(u32::MAX);
         // Never spend step request budget admitting waiting requests when the deployment is
@@ -87,73 +74,47 @@ impl Schedule for Priority {
         ordered.sort_by_cached_key(|(_, request, _)| order(request));
 
         for (pick, request, pending) in ordered {
-            let Some(room) = NonZeroU32::new(tokens).filter(|_| requests_left > 0) else {
+            if step.room().is_none() {
                 break;
-            };
-            let take = pending.min(chunk).min(room);
+            }
+            let wanted = pending.min(chunk).get();
 
             match request.group() {
                 Some(_) => {
-                    let Some(index) = holding(&groups, &request) else {
-                        continue;
-                    };
-                    batches[index].push(pick, take);
-                    free[index] = free[index].saturating_sub(take.get());
+                    step.run(pick, &request, wanted);
                 }
                 None if !admitting || admission_slots == 0 => continue,
                 None => {
-                    let Some(index) =
-                        (0..free.len()).max_by_key(|&index| (free[index], Reverse(index)))
-                    else {
-                        continue;
-                    };
-                    if pending.get() > free[index] {
+                    // The first waiting request no group holds ends admission for the step.
+                    let Some(index) = step.worst_fit(0..step.groups().len(), pending.get()) else {
                         admitting = false;
                         continue;
-                    }
+                    };
 
-                    batches[index].push(pick, take);
-                    free[index] -= pending.get();
+                    step.admit(index, pick, wanted, pending.get());
                     admission_slots -= 1;
                 }
             }
-
-            tokens -= take.get();
-            requests_left -= 1;
         }
 
-        batches
+        step.finish()
     }
 
+    /// Unheld shared blocks, least recently read first; then the short group's running
+    /// requests in the reverse of the one order.
     fn preempt<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks
-            .split()
-            .into_iter()
-            .filter(|(_, block)| block.holders() == 0)
-            .collect();
-        blocks.sort_by_key(|(_, block)| block.used_at());
-
-        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
-            .split()
-            .into_iter()
-            .filter(|(_, request)| request.group() == Some(shortage.group()))
-            .collect();
-        requests.sort_by_cached_key(|(_, request)| Reverse(order(request)));
-
-        blocks
-            .into_iter()
-            .map(|(block, _)| Victim::Block(block))
-            .chain(
-                requests
-                    .into_iter()
-                    .map(|(request, _)| Victim::Request(request)),
-            )
-            .collect()
+        schedule::reclaim(
+            requests,
+            blocks,
+            shortage,
+            |block| (block.holders() == 0).then(|| block.used_at()),
+            |request| Reverse(order(request)),
+        )
     }
 
     fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {

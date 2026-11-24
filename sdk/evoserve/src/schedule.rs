@@ -43,7 +43,9 @@
 //! ```
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -149,6 +151,213 @@ pub enum Victim<'s> {
     Block(Pick<'s, Block>),
 }
 
+/// The accounting of one step's `pick` as a schedule fills it: the batch of each lent group, the
+/// tokens and requests the step's [`Budget`] has left, and each group's free positions and load
+/// after the work given so far.
+///
+/// It applies the base's resource rules, the same for every schedule: a running request computes
+/// on the group that holds it, and its tokens take positions there; an admission reserves the
+/// positions its prompt still needs on the group it goes to and adds one request to that group's
+/// load; neither takes more tokens or requests than the step has left. Which requests go first,
+/// to which group, and how many tokens each asks for stay the schedule's.
+///
+/// Groups are named by their index in the order they were lent, the order of [`Packing::groups`]
+/// and of the batches [`Packing::finish`] returns.
+pub struct Packing<'s> {
+    batches: Vec<Batch<'s>>,
+    groups: Vec<Group>,
+    /// Positions each group still holds: its free positions less the work given to it.
+    free: Vec<u32>,
+    /// Requests each group computes, admissions and handoffs of the step counted.
+    load: Vec<usize>,
+    /// Tokens and requests the step has left.
+    tokens: u32,
+    requests: u32,
+}
+
+impl<'s> Packing<'s> {
+    /// An empty step over the lent `groups`, within `budget`.
+    pub fn new(groups: Candidates<'s, Group>, budget: &Budget) -> Self {
+        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
+            groups.split().into_iter().unzip();
+        let free = groups.iter().map(Group::free).collect();
+        let load = groups.iter().map(Group::load).collect();
+
+        Self {
+            batches: picks.into_iter().map(Batch::new).collect(),
+            groups,
+            free,
+            load,
+            tokens: budget.tokens,
+            requests: budget.requests,
+        }
+    }
+
+    /// The lent groups' views, by index.
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    /// The positions group `index` still holds after the work given so far.
+    pub fn free(&self, index: usize) -> u32 {
+        self.free[index]
+    }
+
+    /// The requests group `index` computes, the step's admissions and handoffs counted.
+    pub fn load(&self, index: usize) -> usize {
+        self.load[index]
+    }
+
+    /// The tokens the step has left.
+    pub fn tokens(&self) -> u32 {
+        self.tokens
+    }
+
+    /// The requests the step has left.
+    pub fn requests(&self) -> u32 {
+        self.requests
+    }
+
+    /// The most tokens one more request may compute in the step: `None` once the step's tokens
+    /// or requests are spent.
+    pub fn room(&self) -> Option<NonZeroU32> {
+        NonZeroU32::new(self.tokens).filter(|_| self.requests > 0)
+    }
+
+    /// The index of the group that holds `request`; `None` for a waiting request or one whose
+    /// group is not lent.
+    pub fn holding(&self, request: &Request) -> Option<usize> {
+        let group = request.group()?;
+        self.groups
+            .iter()
+            .position(|candidate| candidate.id() == group)
+    }
+
+    /// The group of `range` with the most free positions, the lowest index among equals, when its
+    /// free positions hold `positions` (worst fit); `None` when it does not, or for an empty
+    /// range. Since it is the roomiest, no other group of the range holds them either.
+    pub fn worst_fit(&self, range: Range<usize>, positions: u32) -> Option<usize> {
+        let index = range.max_by_key(|&index| (self.free[index], Reverse(index)))?;
+        (positions <= self.free[index]).then_some(index)
+    }
+
+    /// Computes up to `wanted` tokens of the running request `pick` on group `index`, the one
+    /// that holds it or the one a handoff moves it to ([`Packing::handoff`]), within what the
+    /// step has left; its tokens take as many of the group's positions. Returns the tokens
+    /// given, `None` (and nothing given) when none are wanted or the step has none left.
+    pub fn place(
+        &mut self,
+        index: usize,
+        pick: Pick<'s, Request>,
+        wanted: u32,
+    ) -> Option<NonZeroU32> {
+        let tokens = self.charge(wanted)?;
+
+        self.batches[index].push(pick, tokens);
+        self.free[index] = self.free[index].saturating_sub(tokens.get());
+        Some(tokens)
+    }
+
+    /// Computes up to `wanted` tokens of the running `request` on the group that holds it
+    /// ([`Packing::place`]); `None` also when its group is not lent.
+    pub fn run(
+        &mut self,
+        pick: Pick<'s, Request>,
+        request: &Request,
+        wanted: u32,
+    ) -> Option<NonZeroU32> {
+        let index = self.holding(request)?;
+        self.place(index, pick, request.pending().min(wanted))
+    }
+
+    /// Admits the waiting request `pick` to group `index`, computing up to `wanted` tokens of it
+    /// in the step: it reserves `reserved` of the group's positions (what the request will
+    /// still add there, so its later chunks fit) and adds one request to the group's load.
+    /// Returns the tokens given, `None` (and nothing admitted) when none are wanted or the step
+    /// has none left.
+    pub fn admit(
+        &mut self,
+        index: usize,
+        pick: Pick<'s, Request>,
+        wanted: u32,
+        reserved: u32,
+    ) -> Option<NonZeroU32> {
+        let tokens = self.charge(wanted)?;
+
+        self.reserve(index, pick, tokens, reserved);
+        Some(tokens)
+    }
+
+    /// Starts the admission of the waiting request `pick` on group `index` with `tokens` tokens
+    /// out of the step's budget: for a schedule whose admissions compute nothing in the step that
+    /// starts them, so the budget bounds the running requests alone. It reserves `reserved` of
+    /// the group's positions and adds one request to the group's load, as [`Packing::admit`].
+    pub fn reserve(
+        &mut self,
+        index: usize,
+        pick: Pick<'s, Request>,
+        tokens: NonZeroU32,
+        reserved: u32,
+    ) {
+        self.batches[index].push(pick, tokens);
+        self.free[index] = self.free[index].saturating_sub(reserved);
+        self.load[index] += 1;
+    }
+
+    /// Counts a running request moving from group `from` to group `to` (a handoff): one request
+    /// less on the first, one more on the second. Its work is then given to `to`
+    /// ([`Packing::place`]).
+    pub fn handoff(&mut self, from: usize, to: usize) {
+        self.load[from] = self.load[from].saturating_sub(1);
+        self.load[to] += 1;
+    }
+
+    /// The batches of the step, one per lent group in the order they were lent.
+    pub fn finish(self) -> Vec<Batch<'s>> {
+        self.batches
+    }
+
+    /// Takes up to `wanted` tokens and one request out of what the step has left.
+    fn charge(&mut self, wanted: u32) -> Option<NonZeroU32> {
+        let tokens = NonZeroU32::new(wanted.min(self.tokens)).filter(|_| self.requests > 0)?;
+
+        self.tokens -= tokens.get();
+        self.requests -= 1;
+        Some(tokens)
+    }
+}
+
+/// The victims of a `shortage`, the shared blocks before the requests, built from the schedule's
+/// eviction policy: `block` orders the blocks it gives up (`None` keeps a block), `request` orders
+/// the short group's running requests. Both are taken smallest key first; a request of another
+/// group is never a victim of this shortage.
+pub fn reclaim<'s, B: Ord, R: Ord>(
+    requests: Candidates<'s, Request>,
+    blocks: Candidates<'s, Block>,
+    shortage: Shortage,
+    mut block: impl FnMut(&Block) -> Option<B>,
+    mut request: impl FnMut(&Request) -> R,
+) -> Vec<Victim<'s>> {
+    let mut blocks: Vec<(Pick<'s, Block>, B)> = blocks
+        .split()
+        .into_iter()
+        .filter_map(|(pick, view)| Some((pick, block(&view)?)))
+        .collect();
+    blocks.sort_by(|one, other| one.1.cmp(&other.1));
+
+    let mut requests: Vec<(Pick<'s, Request>, R)> = requests
+        .split()
+        .into_iter()
+        .filter(|(_, view)| view.group() == Some(shortage.group()))
+        .map(|(pick, view)| (pick, request(&view)))
+        .collect();
+    requests.sort_by(|one, other| one.1.cmp(&other.1));
+
+    let blocks = blocks.into_iter().map(|(pick, _)| Victim::Block(pick));
+    let requests = requests.into_iter().map(|(pick, _)| Victim::Request(pick));
+    blocks.chain(requests).collect()
+}
+
 /// The picks of one decision's candidates of one kind, by their position in the order the
 /// candidates crossed the module boundary: what a stub turns an answer's positions back into.
 type Lent<'s, T> = Vec<Option<Pick<'s, T>>>;
@@ -241,6 +450,12 @@ pub fn options() -> Options {
         Ok(options) => options,
         Err(error) => panic!("the base's options: {error}"),
     }
+}
+
+/// The most tokens of its prompt a request computes in one step, `chunked_prefill_size`; at
+/// least one.
+pub fn chunk() -> NonZeroU32 {
+    NonZeroU32::new(options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN)
 }
 
 /// The capacity of a step: the most tokens and the most requests of one batch, and the shapes

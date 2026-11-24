@@ -22,7 +22,7 @@ use std::num::NonZeroU32;
 use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
 use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 
 /// Decodes first; prefill bounded to `share` of the step's tokens.
 pub struct PrefillShare {
@@ -45,13 +45,6 @@ impl PrefillShare {
     }
 }
 
-/// The index among the lent `groups` of the group that holds `request`; `None` for a waiting
-/// request or one whose group is not lent.
-fn holding(groups: &[Group], request: &Request) -> Option<usize> {
-    let group = request.group()?;
-    groups.iter().position(|candidate| candidate.id() == group)
-}
-
 impl Schedule for PrefillShare {
     fn pick<'s>(
         &mut self,
@@ -59,51 +52,24 @@ impl Schedule for PrefillShare {
         groups: Candidates<'s, Group>,
         budget: Budget,
     ) -> Vec<Batch<'s>> {
-        let chunk =
-            NonZeroU32::new(schedule::options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
-        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
-            groups.split().into_iter().unzip();
-        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
-
-        // What the step may still compute: tokens, and requests.
-        let mut tokens = budget.tokens;
-        let mut requests_left = budget.requests;
-        let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
+        let chunk = schedule::chunk();
+        let mut step = Packing::new(groups, &budget);
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
         let (decodes, prompts) = running.partition(|request| request.generated() > 0);
 
         for (pick, request) in decodes.split() {
-            let Some(index) = holding(&groups, &request) else {
-                continue;
-            };
-            let take = request.pending().min(tokens);
-            let Some(take) = NonZeroU32::new(take).filter(|_| requests_left > 0) else {
-                continue;
-            };
-
-            batches[index].push(pick, take);
-            free[index] = free[index].saturating_sub(take.get());
-            tokens -= take.get();
-            requests_left -= 1;
+            step.run(pick, &request, u32::MAX);
         }
 
-        // Prefill's part of the step: its share, within what the decodes left.
-        let mut prefill = self.bound(budget.tokens).min(tokens);
+        // Prefill's part of the step: its share, within what the decodes left. Every token it
+        // gives is also taken from the step, so it never exceeds what the step has left.
+        let mut prefill = self.bound(budget.tokens).min(step.tokens());
 
         for (pick, request) in prompts.split() {
-            let Some(index) = holding(&groups, &request) else {
-                continue;
-            };
-            let take = request.pending().min(chunk.get()).min(prefill);
-            let Some(take) = NonZeroU32::new(take).filter(|_| requests_left > 0) else {
-                continue;
-            };
-
-            batches[index].push(pick, take);
-            free[index] = free[index].saturating_sub(take.get());
-            prefill -= take.get();
-            requests_left -= 1;
+            if let Some(take) = step.run(pick, &request, chunk.get().min(prefill)) {
+                prefill -= take.get();
+            }
         }
 
         for (pick, request) in waiting.split() {
@@ -112,58 +78,38 @@ impl Schedule for PrefillShare {
             };
             // Once prefill's part or the step's requests are spent, every later request waits
             // too.
-            let Some(room) = NonZeroU32::new(prefill).filter(|_| requests_left > 0) else {
-                break;
-            };
-
-            let Some(index) = (0..free.len()).max_by_key(|&index| (free[index], Reverse(index)))
-            else {
-                break;
-            };
-            if pending.get() > free[index] {
+            if prefill == 0 || step.room().is_none() {
                 break;
             }
 
-            let take = pending.min(chunk).min(room);
-            batches[index].push(pick, take);
-            free[index] -= pending.get();
-            prefill -= take.get();
-            requests_left -= 1;
+            let Some(index) = step.worst_fit(0..step.groups().len(), pending.get()) else {
+                break;
+            };
+
+            let wanted = pending.min(chunk).get().min(prefill);
+            if let Some(take) = step.admit(index, pick, wanted, pending.get()) {
+                prefill -= take.get();
+            }
         }
 
-        batches
+        step.finish()
     }
 
+    /// Unheld shared blocks, least recently read first; then the short group's requests in
+    /// prefill, the latest arrival first, and only then its decodes.
     fn preempt<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks
-            .split()
-            .into_iter()
-            .filter(|(_, block)| block.holders() == 0)
-            .collect();
-        blocks.sort_by_key(|(_, block)| block.used_at());
-
-        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
-            .split()
-            .into_iter()
-            .filter(|(_, request)| request.group() == Some(shortage.group()))
-            .collect();
-        requests
-            .sort_by_key(|(_, request)| (request.generated() > 0, Reverse(request.arrived_at())));
-
-        blocks
-            .into_iter()
-            .map(|(block, _)| Victim::Block(block))
-            .chain(
-                requests
-                    .into_iter()
-                    .map(|(request, _)| Victim::Request(request)),
-            )
-            .collect()
+        schedule::reclaim(
+            requests,
+            blocks,
+            shortage,
+            |block| (block.holders() == 0).then(|| block.used_at()),
+            |request| (request.generated() > 0, Reverse(request.arrived_at())),
+        )
     }
 
     fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {

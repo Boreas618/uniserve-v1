@@ -24,17 +24,10 @@ use std::num::NonZeroU32;
 use evoserve::decision::{Candidates, Pick};
 use evoserve::register;
 use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 
 /// Shared blocks first, least recently used; then the lowest-priority, latest requests.
 pub struct Reclaim;
-
-/// The index among the lent `groups` of the group that holds `request`; `None` for a waiting
-/// request or one whose group is not lent.
-fn holding(groups: &[Group], request: &Request) -> Option<usize> {
-    let group = request.group()?;
-    groups.iter().position(|candidate| candidate.id() == group)
-}
 
 impl Schedule for Reclaim {
     fn pick<'s>(
@@ -43,31 +36,12 @@ impl Schedule for Reclaim {
         groups: Candidates<'s, Group>,
         budget: Budget,
     ) -> Vec<Batch<'s>> {
-        let chunk =
-            NonZeroU32::new(schedule::options().chunked_prefill_size).unwrap_or(NonZeroU32::MIN);
-        let (picks, groups): (Vec<Pick<'s, Group>>, Vec<Group>) =
-            groups.split().into_iter().unzip();
-        let mut batches: Vec<Batch<'s>> = picks.into_iter().map(Batch::new).collect();
-
-        // What the step may still compute: tokens, and requests.
-        let mut tokens = budget.tokens;
-        let mut requests_left = budget.requests;
-        let mut free: Vec<u32> = groups.iter().map(Group::free).collect();
+        let chunk = schedule::chunk();
+        let mut step = Packing::new(groups, &budget);
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
         for (pick, request) in running.split() {
-            let Some(index) = holding(&groups, &request) else {
-                continue;
-            };
-            let take = request.pending().min(chunk.get()).min(tokens);
-            let Some(take) = NonZeroU32::new(take).filter(|_| requests_left > 0) else {
-                continue;
-            };
-
-            batches[index].push(pick, take);
-            free[index] = free[index].saturating_sub(take.get());
-            tokens -= take.get();
-            requests_left -= 1;
+            step.run(pick, &request, chunk.get());
         }
 
         let mut waiting: Vec<(Pick<'s, Request>, Request, NonZeroU32)> = waiting
@@ -82,55 +56,35 @@ impl Schedule for Reclaim {
 
         for (pick, _, pending) in waiting {
             // Once the step's tokens or requests are spent, every later request waits too.
-            let Some(room) = NonZeroU32::new(tokens).filter(|_| requests_left > 0) else {
-                break;
-            };
-
-            let Some(index) = (0..free.len()).max_by_key(|&index| (free[index], Reverse(index)))
-            else {
-                break;
-            };
-            if pending.get() > free[index] {
+            if step.room().is_none() {
                 break;
             }
 
-            let take = pending.min(chunk).min(room);
-            batches[index].push(pick, take);
-            free[index] -= pending.get();
-            tokens -= take.get();
-            requests_left -= 1;
+            let Some(index) = step.worst_fit(0..step.groups().len(), pending.get()) else {
+                break;
+            };
+
+            step.admit(index, pick, pending.min(chunk).get(), pending.get());
         }
 
-        batches
+        step.finish()
     }
 
+    /// Every shared block, the unheld before the held, each least recently read first; then the
+    /// short group's running requests, the lowest priority and the latest arrival first.
     fn preempt<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        let mut blocks: Vec<(Pick<'s, Block>, Block)> = blocks.split();
-        blocks.sort_by_key(|(_, block)| (block.holders() > 0, block.used_at()));
-
-        let mut requests: Vec<(Pick<'s, Request>, Request)> = requests
-            .split()
-            .into_iter()
-            .filter(|(_, request)| request.group() == Some(shortage.group()))
-            .collect();
-        requests.sort_by_key(|(_, request)| {
-            (Reverse(request.priority()), Reverse(request.arrived_at()))
-        });
-
-        blocks
-            .into_iter()
-            .map(|(block, _)| Victim::Block(block))
-            .chain(
-                requests
-                    .into_iter()
-                    .map(|(request, _)| Victim::Request(request)),
-            )
-            .collect()
+        schedule::reclaim(
+            requests,
+            blocks,
+            shortage,
+            |block| Some((block.holders() > 0, block.used_at())),
+            |request| (Reverse(request.priority()), Reverse(request.arrived_at())),
+        )
     }
 
     fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
