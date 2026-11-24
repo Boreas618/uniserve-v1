@@ -211,7 +211,10 @@ def parse_action_header(header: str) -> tuple[str, list[Any]]:
     return name, args
 
 
-ACTION_RE = re.compile(r"^\\\* <(.+?)\s+line\s+\d+,\s+col\s+\d+.*?\s+of module\s+[^>]+>\s*$")
+# `\* <Name line L, col C to line L2, col C2 of module M>`: TLC names a step by the definition
+# that holds it, so a step under a quantifier of `Next` is named `Next`; its line names the
+# disjunct.
+ACTION_RE = re.compile(r"^\\\* <(.+?)\s+line\s+(\d+),\s+col\s+\d+.*?\s+of module\s+([^>]+)>\s*$")
 STATE_RE = re.compile(r"^STATE_(\d+)\s*==\s*$")
 VAR_RE = re.compile(r"^/\\\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
@@ -220,12 +223,13 @@ def parse_trace_file(path: Path) -> list[dict[str, Any]]:
     lines = path.read_text().splitlines()
     steps: list[dict[str, Any]] = []
     cur_action: tuple[str, list[Any]] | None = None
+    cur_location: tuple[str, int] | None = None
     cur_state_num: int | None = None
     cur_vars: dict[str, list[str]] = {}
     cur_var: str | None = None
 
     def flush():
-        nonlocal cur_action, cur_state_num, cur_vars, cur_var
+        nonlocal cur_action, cur_location, cur_state_num, cur_vars, cur_var
         if cur_state_num is None:
             return
         parsed_state = {}
@@ -233,15 +237,19 @@ def parse_trace_file(path: Path) -> list[dict[str, Any]]:
             raw = "\n".join(chunks).strip()
             parsed_state[k] = parse_tla_value(raw)
         name, args = cur_action if cur_action is not None else ("Init", [])
+        module, line = cur_location if cur_location is not None else (None, None)
         steps.append(
             {
                 "index": cur_state_num,
                 "action": name,
                 "args": args,
+                "module": module,
+                "line": line,
                 "state": parsed_state,
             }
         )
         cur_action = None
+        cur_location = None
         cur_state_num = None
         cur_vars = {}
         cur_var = None
@@ -253,6 +261,7 @@ def parse_trace_file(path: Path) -> list[dict[str, Any]]:
         if m_act:
             flush()
             cur_action = parse_action_header(m_act.group(1))
+            cur_location = (m_act.group(3).strip(), int(m_act.group(2)))
             continue
         m_st = STATE_RE.match(line)
         if m_st:

@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
-"""Bidirectional TLC -> Rust cross-check driver for `Scheduler` and `Executor`.
+"""TLC -> Rust: behaviours of the models drive the shipped `Scheduler` and `Executor`.
 
-Generates genuine TLA+ behaviours via `tools/verification/tlc_sim.py`
-(`tla2tools.jar -simulate`):
-  - `KvScheduler.tla` (`MC_Step`: 25 traces, depth 35; `MC_Starve`: 25 traces, depth 35)
-    driven against shipped `evoserve_core::scheduler::Scheduler`
-  - `KvExecutor.tla` (`MC_Executor`: 30 traces, depth 40)
-    driven against shipped `evoserve_core::scheduler::Executor`
-
-Compiles ONLY `(collections, handles, fault, machine, scheduler)` via
-`rustc --edition=2024 -C panic=abort` against cached `vstd`/`verus_builtin`/
-`verus_builtin_macros` rlibs (reusing `tools/verification/tlc_drive.py` and
-`tools/verification/rust_hazards.py`) so it never blocks on sibling modules.
-
-Checks item-for-item outputs and full projected state at every step.
+- `model/Scheduler.tla` (`MC_Core`, `MC_Window`) against `evoserve_core::scheduler::Scheduler`:
+  each step of a TLC behaviour (`tlc_sim.simulate`) is read as the input it takes (`as_inputs`:
+  the action's parameters follow from the states before and after it, since TLC names only the
+  action), fed to the shipped scheduler, and the state it reaches is compared with the model's
+  (`known`, `pending`, `group`, `inflight`, `idle`, `queue`, `step`, `refused`, and `Ready`),
+  item for item with its outputs; in every state reached, `Scheduler::accepts` is compared with
+  the decision's judgment of the whole step (R4, `core_rs.incremental`).
+- `model/KvExecutor.tla` (`MC_Executor`) against `evoserve_core::scheduler::Executor`.
 
 Usage:
     tlc_drive.py [--seed S] [--deps-dir DIR] [scheduler|executor|all]
@@ -37,6 +32,8 @@ VERIF_DIR = MODEL_DIR.parent
 REPO = VERIF_DIR.parents[1]
 
 sys.path.insert(0, str(VERIF_DIR))
+sys.path.append(str(HERE))
+import core_rs  # noqa: E402
 import rust_hazards  # noqa: E402
 import tlc_sim  # noqa: E402
 
@@ -55,569 +52,469 @@ def _load_shared_tlc_drive():
 shared_tlc_drive = _load_shared_tlc_drive()
 
 # ---------------------------------------------------------------------------
-# Parse config constants (`Stall`, `Order`, `Prompt`, `Total`) from MC_*.{cfg,tla}
+# `Scheduler.tla` behaviours as the scheduler's inputs
 # ---------------------------------------------------------------------------
 
 
-def parse_scheduler_config_meta(config: str) -> dict[str, Any]:
-    cfg_text = (MODEL_DIR / "configs" / f"{config}.cfg").read_text()
-    tla_text = (MODEL_DIR / "configs" / f"{config}.tla").read_text()
+def config_constants(config: str) -> dict[str, Any]:
+    """The constants of `configs/<config>.cfg` the replay needs."""
+    text = (MODEL_DIR / "configs" / f"{config}.cfg").read_text()
 
-    m_stall = re.search(r"^\s*Stall\s*=\s*(\d+)", cfg_text, re.M)
-    if not m_stall:
-        raise ValueError(f"Could not find Stall constant in {config}.cfg")
-    stall = int(m_stall.group(1))
-
-    m_order = re.search(r"MCOrder\s*==\s*(<<.*?>>)", tla_text)
-    if not m_order:
-        raise ValueError(f"Could not find MCOrder in {config}.tla")
-    order: list[str] = tlc_sim.parse_tla_value(m_order.group(1))
-
-    def parse_req_nat_fn(op_name: str) -> dict[str, int]:
-        m = re.search(rf"{op_name}\s*==\s*\[r\s*\\in\s*\{{[^}}]+\}}\s*\|->\s*(.+)\]", tla_text)
-        if not m:
-            raise ValueError(f"Could not parse {op_name} in {config}.tla")
-        expr = m.group(1).strip()
-        if expr.isdigit():
-            return dict.fromkeys(order, int(expr))
-        m_if = re.match(r'IF\s+r\s*=\s*"([^"]+)"\s+THEN\s+(\d+)\s+ELSE\s+(\d+)', expr)
-        if m_if:
-            target, then_v, else_v = m_if.group(1), int(m_if.group(2)), int(m_if.group(3))
-            return {r: (then_v if r == target else else_v) for r in order}
-        raise ValueError(f"Unsupported {op_name} expression in {config}.tla: {expr}")
+    def value(name: str) -> Any:
+        found = re.search(rf"^\s*{name}\s*=\s*(.+)$", text, re.M)
+        if not found:
+            raise ValueError(f"{config}.cfg states no {name}")
+        return tlc_sim.parse_tla_value(found.group(1).strip())
 
     return {
-        "config": config,
-        "stall": stall,
-        "order": order,
-        "prompt": parse_req_nat_fn("MCPrompt"),
-        "total": parse_req_nat_fn("MCTotal"),
+        "requests": sorted(value("Requests")["$set"]),
+        "groups": sorted(value("Groups")["$set"]),
+        **{
+            key: value(name)
+            for key, name in (
+                ("queue_depth", "QueueDepth"),
+                ("call_window", "CallWindow"),
+                ("tokens", "TokenBudget"),
+                ("works", "RequestBudget"),
+                ("stall", "Stall"),
+                ("max_pending", "MaxPending"),
+                ("max_refused", "MaxRefused"),
+            )
+        },
     }
 
 
-# ---------------------------------------------------------------------------
-# Rust Driver 1: `KvScheduler.tla` (`MC_Step`, `MC_Starve`) -> `Scheduler`
-# ---------------------------------------------------------------------------
+def as_fn(value: Any) -> dict[Any, Any]:
+    """A TLA+ function as TLC prints it (`(k :> v @@ ...)`, a record, or a sequence)."""
+    if isinstance(value, dict) and "$fn" in value:
+        return dict(value["$fn"])
+    if isinstance(value, list):
+        return {i + 1: v for i, v in enumerate(value)}
+    return dict(value)
 
-SCHEDULER_DRIVER_RS = shared_tlc_drive.RUST_JSON_PARSER + r"""
-use std::collections::{BTreeMap, BTreeSet};
-use evoserve_core::fault::{Fault, GroupId, RequestId};
-use evoserve_core::machine::{Machine, drain};
-use evoserve_core::scheduler::{Batch, Budget, Input, Output, Scheduler, Work};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SnapReq {
-    pending: u32,
-    group: Option<GroupId>,
-    idle: u32,
-}
+class State:
+    """One state of a `Scheduler.tla` behaviour, its requests by name and its groups by id."""
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SchedDebugSnap {
-    requests: BTreeMap<RequestId, SnapReq>,
-    running: Vec<bool>,
-}
+    def __init__(self, raw: dict[str, Any], meta: dict[str, Any]):
+        self.meta = meta
+        self.known = set(raw["known"]["$set"])
+        self.pending = as_fn(raw["pending"])
+        self.group = as_fn(raw["group"])
+        self.inflight = as_fn(raw["inflight"])
+        self.idle = as_fn(raw["idle"])
+        self.fresh = as_fn(raw["fresh"])
+        self.queue = {g: list(q) for g, q in as_fn(raw["queue"]).items()}
+        self.step = raw["step"]
+        self.refused = raw["refused"]
 
-/// Parses `format!("{sched:?}")` to verify private fields (`idle`, `group`, `running`)
-/// alongside every public `Scheduler` getter without modifying `core/src/scheduler.rs`.
-fn parse_sched_debug(sched: &Scheduler) -> SchedDebugSnap {
-    let s = format!("{sched:?}");
-    let req_marker = "requests: [";
-    let run_marker = "], running: [";
-    let out_marker = "], outputs: ";
-    let req_start = s.find(req_marker).expect("requests marker") + req_marker.len();
-    let req_end = s[req_start..].find(run_marker).expect("running marker") + req_start;
-    let run_start = req_end + run_marker.len();
-    let run_end = s[run_start..].find(out_marker).expect("outputs marker") + run_start;
+    def free(self, g: int) -> bool:
+        return len(self.queue[g]) < self.meta["queue_depth"]
 
-    let req_str = &s[req_start..req_end];
-    let run_str = &s[run_start..run_end];
+    def ready(self, r: str) -> bool:
+        room = (
+            any(self.free(g) for g in self.queue)
+            if self.group[r] == -1
+            else self.free(self.group[r])
+        )
+        return (
+            r in self.known
+            and self.pending[r] > 0
+            and self.inflight[r] < self.meta["call_window"]
+            and room
+        )
 
-    let running: Vec<bool> = if run_str.trim().is_empty() {
-        Vec::new()
-    } else {
-        run_str
-            .split(',')
-            .map(|tok| match tok.trim() {
-                "true" => true,
-                "false" => false,
-                other => panic!("unexpected bool in running: {other:?}"),
-            })
-            .collect()
-    };
-
-    let mut requests = BTreeMap::new();
-    let mut rest = req_str.trim();
-    while !rest.is_empty() {
-        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
-        if rest.is_empty() {
-            break;
+    def expect(self, ids: dict[str, int]) -> dict[str, Any]:
+        """The state the shipped scheduler must reach: its requests ascending by id."""
+        requests = [
+            [
+                ids[r],
+                self.pending[r],
+                None if self.group[r] == -1 else self.group[r],
+                self.inflight[r],
+                self.idle[r],
+            ]
+            for r in sorted(self.known, key=ids.get)
+        ]
+        queues = [
+            [
+                [b["step"], sorted(ids[m] for m in b["members"]["$set"])]
+                for b in self.queue[g]
+            ]
+            for g in self.meta["groups"]
+        ]
+        ready = sorted(ids[r] for r in self.known if self.ready(r))
+        return {
+            "requests": requests,
+            "queues": queues,
+            "step": self.step,
+            "refused": self.refused,
+            "ready": ready,
         }
-        assert!(rest.starts_with('('), "expected '(' in {rest:?}");
-        rest = &rest[1..];
-        let comma = rest.find(", Request { ").expect("Request prefix");
-        let id: RequestId = rest[..comma].trim().parse().expect("request id");
-        rest = &rest[comma + ", Request { ".len()..];
-        let close = rest.find(" })").expect("Request close");
-        let body = &rest[..close];
-        rest = &rest[close + " })".len()..];
 
-        let mut pending: Option<u32> = None;
-        let mut group: Option<Option<GroupId>> = None;
-        let mut idle: Option<u32> = None;
-        for part in body.split(", ") {
-            let (k, v) = part.split_once(": ").expect("field: val");
-            match k {
-                "pending" => pending = Some(v.parse().expect("pending u32")),
-                "group" => {
-                    if v == "None" {
-                        group = Some(None);
-                    } else if let Some(inner) = v.strip_prefix("Some(").and_then(|x| x.strip_suffix(')')) {
-                        group = Some(Some(inner.parse().expect("group u32")));
-                    } else {
-                        panic!("unexpected group {v:?}");
-                    }
+
+def as_input(
+    action: str, pre: State, post: State, ids: dict[str, int]
+) -> dict[str, Any]:
+    """The scheduler's input a step of `action` from `pre` to `post` takes.
+
+    The input carries the outputs the scheduler must give for it.
+    """
+    names = pre.meta["requests"]
+    if action == "Demand":
+        changed = [
+            r
+            for r in names
+            if (r in pre.known) != (r in post.known)
+            or pre.pending[r] != post.pending[r]
+            or pre.fresh[r] != post.fresh[r]
+        ]
+        # A restatement of what a held request already has changes nothing.
+        r = changed[0] if changed else sorted(post.known)[0]
+        assert len(changed) <= 1, changed
+        return {"kind": "demand", "request": ids[r], "pending": post.pending[r]}
+    if action == "Dropped":
+        gone = [r for r in names if r in pre.known and r not in post.known]
+        # A drop of a request the scheduler does not hold changes nothing.
+        r = gone[0] if gone else next(r for r in names if r not in pre.known)
+        return {"kind": "dropped", "request": ids[r]}
+    if action == "Answer":
+        mentioned = [
+            r for r in names if post.inflight[r] == pre.inflight[r] + 1
+        ]
+        batches = {}
+        for r in mentioned:
+            batches.setdefault(post.group[r], []).append([ids[r], 1])
+        batches = [[g, batches[g]] for g in sorted(batches)]
+        stalled = [
+            r
+            for r in names
+            if pre.ready(r)
+            and r not in mentioned
+            and min(pre.idle[r] + 1, pre.meta["stall"] + 1) > pre.meta["stall"]
+        ]
+        return {
+            "kind": "decide",
+            "batches": batches,
+            "step": pre.step,
+            "stalled": ids[min(stalled, key=ids.get)] if stalled else None,
+        }
+    if action == "PickRefused":
+        # A lent answer the decision refuses: a request whose steps run on one group placed on
+        # another (`Pinned`), else one token more than its statement (`BeyondPending`).
+        ready = [r for r in names if pre.ready(r)]
+        for r in ready:
+            others = [
+                g
+                for g in pre.meta["groups"]
+                if g != pre.group[r] and pre.free(g)
+            ]
+            if pre.group[r] != -1 and others:
+                return {
+                    "kind": "refuse",
+                    "batches": [[others[0], [[ids[r], 1]]]],
+                    "fault": {
+                        "name": "Pinned",
+                        "request": ids[r],
+                        "group": others[0],
+                    },
                 }
-                "idle" => idle = Some(v.parse().expect("idle u32")),
-                other => panic!("unexpected Request field {other:?}"),
-            }
-        }
-        requests.insert(
-            id,
-            SnapReq {
-                pending: pending.expect("pending"),
-                group: group.expect("group"),
-                idle: idle.expect("idle"),
+        r = ready[0]
+        g = (
+            pre.group[r]
+            if pre.group[r] != -1
+            else next(g for g in pre.meta["groups"] if pre.free(g))
+        )
+        tokens = pre.pending[r] + 1
+        return {
+            "kind": "refuse",
+            "batches": [[g, [[ids[r], tokens]]]],
+            "fault": {
+                "name": "BeyondPending",
+                "request": ids[r],
+                "tokens": tokens,
+                "pending": pre.pending[r],
             },
-        );
-    }
-
-    SchedDebugSnap { requests, running }
-}
-
-fn tla_str_set(v: &JVal) -> BTreeSet<String> {
-    v.as_tla_set().iter().map(|x| x.as_str().to_owned()).collect()
-}
-
-fn tla_u32_set(v: &JVal) -> BTreeSet<u32> {
-    v.as_tla_set().iter().map(|x| x.as_u64() as u32).collect()
-}
-
-fn assert_scheduler_projected_state(
-    sched: &Scheduler,
-    sched_mode: &str,
-    st: &JVal,
-    order: &[String],
-    req_ids: &BTreeMap<String, RequestId>,
-    totals: &BTreeMap<String, u32>,
-    ctx: &str,
-) {
-    sched
-        .check_invariants()
-        .unwrap_or_else(|e| panic!("{ctx}: check_invariants failed: {e}"));
-    assert_eq!(sched.groups(), 1, "{ctx}: groups count");
-
-    let s = st.get("s");
-    let x = st.get("x");
-    let tla_sched = s.get("sched").as_str();
-    assert_eq!(sched_mode, tla_sched, "{ctx}: active schedule mode mismatch");
-
-    let batch = tla_str_set(x.get("batch"));
-    assert_eq!(
-        sched.is_group_free(0),
-        batch.is_empty(),
-        "{ctx}: group 0 free mismatch (batch={batch:?})"
-    );
-
-    let snap = parse_sched_debug(sched);
-    assert_eq!(snap.running, vec![!batch.is_empty()], "{ctx}: running bitmap mismatch");
-
-    for r_name in order {
-        let r_id = req_ids[r_name];
-        let total = totals[r_name];
-        let r_st = s.get("st").tla_fn_get(r_name).as_str();
-        let r_comp = s.get("comp").tla_fn_get(r_name).as_u64() as u32;
-        let r_shr = s.get("shr").tla_fn_get(r_name).as_u64() as u32;
-        let r_infl = s.get("infl").tla_fn_get(r_name).as_bool();
-        let r_know = tla_u32_set(s.get("know").tla_fn_get(r_name));
-        let r_idle = s.get("idle").tla_fn_get(r_name).as_u64() as u32;
-
-        if r_st == "run" {
-            let snap_r = snap
-                .requests
-                .get(&r_id)
-                .unwrap_or_else(|| panic!("{ctx}: running request {r_name} missing in Scheduler"));
-            let exp_rem = total - r_comp;
-            if r_infl {
-                assert!(batch.contains(r_name), "{ctx}: infl request {r_name} not in x.batch");
-                assert_eq!(snap_r.group, Some(0), "{ctx}: infl request {r_name} group");
-                assert!(!sched.is_ready(r_id), "{ctx}: infl request {r_name} must not be ready");
-                assert_eq!(sched.pending(r_id), Some(exp_rem), "{ctx}: infl pending[{r_name}]");
-            } else {
-                assert_eq!(snap_r.group, None, "{ctx}: idle request {r_name} group");
-                let block_ready = r_comp < total && r_know.contains(&r_comp) && r_comp >= r_shr;
-                let exp_pending = if block_ready { exp_rem } else { 0 };
-                assert_eq!(
-                    sched.pending(r_id),
-                    Some(exp_pending),
-                    "{ctx}: idle pending[{r_name}] (comp={r_comp}, know={r_know:?}, shr={r_shr})"
-                );
-                assert_eq!(
-                    sched.is_ready(r_id),
-                    block_ready,
-                    "{ctx}: is_ready[{r_name}]"
-                );
-            }
-            if tla_sched == "custom" {
-                assert_eq!(
-                    snap_r.idle, r_idle,
-                    "{ctx}: watchdog idle counter mismatch for {r_name}"
-                );
-            }
-        } else if r_st == "drop" {
-            // Preempted while in flight; still occupying group 0 until ApplyOutputs finishes.
-            let snap_r = snap
-                .requests
-                .get(&r_id)
-                .unwrap_or_else(|| panic!("{ctx}: drop request {r_name} missing"));
-            assert_eq!(snap_r.group, Some(0), "{ctx}: drop request group");
-        } else {
-            assert_eq!(
-                sched.pending(r_id),
-                None,
-                "{ctx}: non-running request {r_name} (st={r_st}) present in Scheduler"
-            );
-            assert!(!sched.is_ready(r_id), "{ctx}: non-running request ready");
-            assert!(!snap.requests.contains_key(&r_id));
         }
+    if action == "Finish":
+        g = next(
+            g
+            for g in pre.meta["groups"]
+            if len(post.queue[g]) == len(pre.queue[g]) - 1
+        )
+        return {"kind": "finish", "group": g, "step": pre.queue[g][0]["step"]}
+    if action == "FinishStale":
+        # A report of the step the next decision launches under: no batch of it is in flight.
+        return {
+            "kind": "stale",
+            "group": pre.meta["groups"][0],
+            "step": pre.step,
+        }
+    raise ValueError(f"unhandled Scheduler.tla action {action}")
+
+
+ACTIONS = (
+    "Demand",
+    "Dropped",
+    "Answer",
+    "PickRefused",
+    "Finish",
+    "FinishStale",
+)
+MODEL_LINES = (MODEL_DIR / "model" / "Scheduler.tla").read_text().splitlines()
+
+
+def action_of(step: dict[str, Any]) -> str:
+    """The action of a TLC step.
+
+    TLC names a step under a quantifier of `Next` by `Next`; its line in `Scheduler.tla` is the
+    disjunct that names the action.
+    """
+    if step["action"] != "Next":
+        return step["action"]
+    line = MODEL_LINES[step["line"] - 1]
+    named = [a for a in ACTIONS if re.search(rf"\b{a}\(", line)]
+    if len(named) != 1:
+        raise ValueError(
+            f"Scheduler.tla line {step['line']} names no single action: {line!r}"
+        )
+    return named[0]
+
+
+def as_inputs(
+    trace: list[dict[str, Any]], meta: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """A TLC behaviour as the scheduler's inputs, each with the state it must reach."""
+    ids = {r: i + 1 for i, r in enumerate(meta["requests"])}
+    states = [State(step["state"], meta) for step in trace]
+    steps = [
+        {
+            "action": "Init",
+            "input": {"kind": "init"},
+            "expect": states[0].expect(ids),
+        }
+    ]
+    for i in range(1, len(trace)):
+        action = action_of(trace[i])
+        steps.append(
+            {
+                "action": action,
+                "input": as_input(action, states[i - 1], states[i], ids),
+                "expect": states[i].expect(ids),
+            }
+        )
+    return steps
+
+
+SCHEDULER_DRIVER_RS = (
+    shared_tlc_drive.RUST_JSON_PARSER
+    + core_rs.COMMON_RS
+    + r"""
+fn batches_of(v: &JVal) -> Vec<Batch> {
+    v.as_arr()
+        .iter()
+        .map(|b| {
+            let b = b.as_arr();
+            Batch {
+                group: b[0].as_u64() as GroupId,
+                work: b[1]
+                    .as_arr()
+                    .iter()
+                    .map(|w| Work { request: w.as_arr()[0].as_u64(), tokens: w.as_arr()[1].as_u64() as u32 })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn fault_of(v: &JVal) -> Fault {
+    let request = v.get("request").as_u64();
+    match v.get("name").as_str() {
+        "Pinned" => Fault::Pinned { request, group: v.get("group").as_u64() as GroupId },
+        "BeyondPending" => Fault::BeyondPending {
+            request,
+            tokens: v.get("tokens").as_u64() as u32,
+            pending: v.get("pending").as_u64() as u32,
+        },
+        other => panic!("unexpected fault {other}"),
     }
+}
+
+/// The scheduler's state against the model's: `idle` capped at `Stall + 1` and `refused` at
+/// `MaxRefused`, as the model caps them.
+fn assert_state(s: &Scheduler, expect: &JVal, stall: u32, max_refused: u64, ctx: &str) {
+    s.check_invariants().unwrap_or_else(|e| panic!("{ctx}: check_invariants: {e}"));
+    let got = snapshot(s);
+    let requests: Vec<(RequestId, u32, Option<GroupId>, u32, u32)> = expect
+        .get("requests")
+        .as_arr()
+        .iter()
+        .map(|r| {
+            let r = r.as_arr();
+            let group = match &r[2] {
+                JVal::Null => None,
+                g => Some(g.as_u64() as GroupId),
+            };
+            (r[0].as_u64(), r[1].as_u64() as u32, group, r[3].as_u64() as u32, r[4].as_u64() as u32)
+        })
+        .collect();
+    let capped: Vec<_> = got.requests.iter().map(|&(id, p, g, f, idle)| (id, p, g, f, idle.min(stall + 1))).collect();
+    assert_eq!(capped, requests, "{ctx}: requests (id, pending, group, inflight, idle)");
+    let queues: Vec<Vec<(u64, Vec<RequestId>)>> = expect
+        .get("queues")
+        .as_arr()
+        .iter()
+        .map(|q| {
+            q.as_arr()
+                .iter()
+                .map(|b| {
+                    let b = b.as_arr();
+                    (b[0].as_u64(), b[1].as_arr().iter().map(|m| m.as_u64()).collect())
+                })
+                .collect()
+        })
+        .collect();
+    let sorted: Vec<Vec<(u64, Vec<RequestId>)>> = got
+        .queues
+        .iter()
+        .map(|q| q.iter().map(|(step, m)| { let mut m = m.clone(); m.sort(); (*step, m) }).collect())
+        .collect();
+    assert_eq!(sorted, queues, "{ctx}: queues");
+    assert_eq!(got.step, expect.get("step").as_u64(), "{ctx}: step");
+    assert_eq!(got.refused.min(max_refused), expect.get("refused").as_u64(), "{ctx}: refused");
+    let ready: Vec<RequestId> = expect.get("ready").as_arr().iter().map(|r| r.as_u64()).collect();
+    assert_eq!(got.ready, ready, "{ctx}: Ready");
 }
 
 fn main() {
     let path = std::env::args().nth(1).expect("JSON path");
     let raw = std::fs::read_to_string(&path).expect("read JSON");
     let root = JParser::new(&raw).parse();
-    let cfg_name = root.get("config").as_str();
+    let config = root.get("config").as_str().to_owned();
+    let groups = root.get("groups").as_u64() as u32;
+    let budget = Budget {
+        tokens: root.get("tokens").as_u64() as u32,
+        requests: root.get("works").as_u64() as u32,
+        queue_depth: root.get("queue_depth").as_u64() as u32,
+        call_window: root.get("call_window").as_u64() as u32,
+    };
     let stall = root.get("stall").as_u64() as u32;
-    let order: Vec<String> = root
-        .get("order")
-        .as_arr()
-        .iter()
-        .map(|v| v.as_str().to_owned())
-        .collect();
-    let mut req_ids: BTreeMap<String, RequestId> = BTreeMap::new();
-    for (idx, name) in order.iter().enumerate() {
-        req_ids.insert(name.clone(), (idx + 1) as RequestId);
-    }
-    let mut totals: BTreeMap<String, u32> = BTreeMap::new();
-    for r_name in &order {
-        totals.insert(
-            r_name.clone(),
-            root.get("total").get(r_name).as_u64() as u32,
-        );
-    }
+    let max_refused = root.get("max_refused").as_u64();
+    let max_tokens = root.get("max_pending").as_u64() as u32;
 
     let traces = root.get("traces").as_arr();
-    let mut total_steps = 0usize;
-    let mut actions_seen: BTreeSet<String> = BTreeSet::new();
+    let mut steps = 0usize;
     let mut launches = 0usize;
-    let mut ended_count = 0usize;
-    let mut refused_count = 0usize;
-    let mut stalled_count = 0usize;
+    let mut judged = 0usize;
+    let mut actions: BTreeMap<String, usize> = BTreeMap::new();
 
-    for (ti, tr) in traces.iter().enumerate() {
-        let steps = tr.as_arr();
-        let budget = Budget {
-            tokens: order.len() as u32,
-            requests: order.len() as u32,
-        };
-        let mut sched = Scheduler::new(1, budget, stall);
-        let mut sched_mode = "custom".to_owned();
+    for (ti, trace) in traces.iter().enumerate() {
+        let mut s = Scheduler::new(groups, budget, stall);
+        let mut launched: BTreeMap<GroupId, VecDeque<Launch>> = BTreeMap::new();
 
-        assert_scheduler_projected_state(
-            &sched,
-            &sched_mode,
-            steps[0].get("state"),
-            &order,
-            &req_ids,
-            &totals,
-            &format!("{cfg_name} trace#{ti} Init"),
-        );
+        for (si, step) in trace.as_arr().iter().enumerate() {
+            let action = step.get("action").as_str();
+            let input = step.get("input");
+            let ctx = format!("{config} trace#{ti} step#{si} {action}");
+            *actions.entry(action.to_owned()).or_default() += 1;
+            steps += 1;
 
-        for si in 1..steps.len() {
-            let prev_st = steps[si - 1].get("state");
-            let post_st = steps[si].get("state");
-            let act = steps[si].get("action").as_str();
-            let ctx = format!("{cfg_name} trace#{ti} step#{si} {act}");
-            actions_seen.insert(act.to_owned());
-            total_steps += 1;
+            let before = snapshot(&s);
+            let outputs = match input.get("kind").as_str() {
+                "init" => Vec::new(),
+                "demand" => {
+                    s.take(Input::Demand {
+                        request: input.get("request").as_u64(),
+                        pending: input.get("pending").as_u64() as u32,
+                    });
+                    drain(&mut s)
+                }
+                "dropped" => {
+                    s.take(Input::Dropped { request: input.get("request").as_u64() });
+                    drain(&mut s)
+                }
+                "decide" | "refuse" => {
+                    let batches = batches_of(input.get("batches"));
+                    assert!(lends(&s, &batches), "{ctx}: the decision lends no answer {batches:?}");
+                    let mut lent = true;
+                    s.decide(|requests, groups| picks(requests, groups, &batches, &mut lent));
+                    drain(&mut s)
+                }
+                "finish" => {
+                    let group = input.get("group").as_u64() as GroupId;
+                    let launch = launched
+                        .get_mut(&group)
+                        .and_then(|q| q.pop_front())
+                        .unwrap_or_else(|| panic!("{ctx}: no batch in flight on group {group}"));
+                    assert_eq!(launch.step(), input.get("step").as_u64(), "{ctx}: the oldest launch's step");
+                    s.take(launch.finished());
+                    drain(&mut s)
+                }
+                "stale" => {
+                    s.take(recorded::finished(input.get("step").as_u64(), input.get("group").as_u64() as GroupId));
+                    drain(&mut s)
+                }
+                other => panic!("{ctx}: unknown input {other}"),
+            };
 
-            match act {
-                "Step" => {
-                    let prev_s = prev_st.get("s");
-                    let prev_x = prev_st.get("x");
-                    let post_s = post_st.get("s");
-                    let post_x = post_st.get("x");
-                    let post_h = post_st.get("h");
-
-                    // 1. ApplyOutputs: if previous batch had finished on device, feed `Finished { group: 0 }`.
-                    let prev_finished = prev_x.get("finished").as_bool();
-                    let prev_batch = tla_str_set(prev_x.get("batch"));
-                    if prev_finished {
-                        let mut exp_ended: Vec<Output> = Vec::new();
-                        let mut to_drop: Vec<RequestId> = Vec::new();
-                        for r_name in &order {
-                            if !prev_batch.contains(r_name) {
-                                continue;
-                            }
-                            let r_id = req_ids[r_name];
-                            let p_st = prev_s.get("st").tla_fn_get(r_name).as_str();
-                            let p_comp = prev_s.get("comp").tla_fn_get(r_name).as_u64() as u32;
-                            if p_st == "drop" {
-                                to_drop.push(r_id);
-                            } else if p_comp == totals[r_name] {
-                                exp_ended.push(Output::Ended(r_id));
-                                ended_count += 1;
-                            }
-                        }
-                        sched.take(Input::Finished { group: 0 });
-                        let got_fin = drain(&mut sched);
-                        assert_eq!(got_fin, exp_ended, "{ctx}: Finished outputs mismatch");
-                        assert!(sched.is_group_free(0), "{ctx}: group 0 must be free after Finished");
-                        for r_id in to_drop {
-                            sched.take(Input::Dropped { request: r_id });
-                            assert!(drain(&mut sched).is_empty());
-                        }
+            // The outputs the model's step gives, item for item.
+            let mut expected: Vec<Out> = Vec::new();
+            match input.get("kind").as_str() {
+                "decide" => {
+                    if let JVal::Int(r) = input.get("stalled") {
+                        let id = *r as RequestId;
+                        let idle = before.request(id).map_or(0, |r| r.3);
+                        expected.push(Out::Fault(Fault::Stalled { request: id, steps: idle + 1 }));
                     }
-
-                    // Reconstruct exact `rows` launched in this `Step` from `x.launched` and `x.batch`.
-                    let prev_launched = prev_x.get("launched").as_u64();
-                    let post_launched = post_x.get("launched").as_u64();
-                    let rows: BTreeSet<String> = if post_launched > prev_launched {
-                        assert_eq!(post_launched, prev_launched + 1, "{ctx}: launched + 1");
-                        tla_str_set(post_x.get("batch"))
-                    } else {
-                        BTreeSet::new()
-                    };
-
-                    // 2. ApplyAnswers + Start: synchronize arrivals, drops, and ready-block demands at `s4`.
-                    let mut s4_ready: BTreeMap<RequestId, bool> = BTreeMap::new();
-                    for r_name in &order {
-                        let r_id = req_ids[r_name];
-                        let p_st = prev_s.get("st").tla_fn_get(r_name).as_str();
-                        let q_st = post_s.get("st").tla_fn_get(r_name).as_str();
-                        if q_st == "run" {
-                            let post_comp = post_s.get("comp").tla_fn_get(r_name).as_u64() as u32;
-                            let post_shr = post_s.get("shr").tla_fn_get(r_name).as_u64() as u32;
-                            let post_know = tla_u32_set(post_s.get("know").tla_fn_get(r_name));
-                            let in_rows = rows.contains(r_name);
-                            let s4_comp = if in_rows { post_comp - 1 } else { post_comp };
-                            let s4_infl = if prev_finished || p_st != "run" {
-                                false
-                            } else {
-                                prev_s.get("infl").tla_fn_get(r_name).as_bool()
-                            };
-                            let block_ready = s4_comp < totals[r_name]
-                                && post_know.contains(&s4_comp)
-                                && s4_comp >= post_shr;
-                            let s4_demand = if block_ready { totals[r_name] - s4_comp } else { 0 };
-                            if sched.pending(r_id).is_none() {
-                                sched.take(Input::Arrived {
-                                    request: r_id,
-                                    pending: s4_demand,
-                                });
-                                assert!(drain(&mut sched).is_empty(), "{ctx}: Arrived output");
-                            } else if !s4_infl {
-                                sched.take(Input::Demand {
-                                    request: r_id,
-                                    pending: s4_demand,
-                                });
-                                assert!(drain(&mut sched).is_empty(), "{ctx}: Demand output");
-                            }
-                            let is_rdy = !s4_infl && block_ready;
-                            assert_eq!(sched.is_ready(r_id), is_rdy, "{ctx}: s4 is_ready[{r_name}]");
-                            s4_ready.insert(r_id, is_rdy);
-                        } else if sched.pending(r_id).is_some() && q_st != "drop" {
-                            // Preempted idle request returning to `wait`.
-                            sched.take(Input::Dropped { request: r_id });
-                            assert!(drain(&mut sched).is_empty(), "{ctx}: Dropped output");
-                        }
-                    }
-
-                    // 3. Picked(batches): construct chosen batch and check item-for-item outputs.
-                    let mut work = Vec::new();
-                    for r_name in &order {
-                        if rows.contains(r_name) {
-                            work.push(Work {
-                                request: req_ids[r_name],
-                                tokens: 1,
-                            });
-                        }
-                    }
-                    let batches = if work.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![Batch { group: 0, work }]
-                    };
-
-                    let was_custom = prev_s.get("sched").as_str() == "custom";
-                    let tla_stalled = was_custom
-                        && post_s.get("sched").as_str() == "arrival"
-                        && post_h.get("fault").as_str() == "stalled";
-
-                    // Precompute expected Fault::Stalled (smallest ready skipped RequestId with idle+1 > stall).
-                    let mut exp_stalled_fault: Option<Fault> = None;
-                    if was_custom && sched.is_group_free(0) {
-                        for r_name in &order {
-                            let r_id = req_ids[r_name];
-                            if s4_ready.get(&r_id).copied().unwrap_or(false) && !rows.contains(r_name) {
-                                let prev_idle = prev_s.get("idle").tla_fn_get(r_name).as_u64() as u32;
-                                let next_idle = prev_idle.saturating_add(1);
-                                if next_idle > stall && exp_stalled_fault.is_none() {
-                                    exp_stalled_fault = Some(Fault::Stalled {
-                                        request: r_id,
-                                        steps: next_idle,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    if was_custom {
-                        assert_eq!(
-                            exp_stalled_fault.is_some(),
-                            tla_stalled,
-                            "{ctx}: stall watchdog trigger mismatch with TLA+"
-                        );
-                    }
-
-                    sched.take(Input::Picked(batches.clone()));
-                    let got_outs = drain(&mut sched);
-
-                    let mut exp_launches: Vec<Output> = Vec::new();
-                    if !batches.is_empty() {
-                        exp_launches.push(Output::Launch(batches[0].clone()));
-                        launches += 1;
-                    }
-
-                    if was_custom {
-                        let mut exp_outs: Vec<Output> = Vec::new();
-                        if let Some(f) = exp_stalled_fault {
-                            exp_outs.push(Output::Fault(f));
-                            sched_mode = "arrival".to_owned();
-                            stalled_count += 1;
-                        }
-                        exp_outs.extend(exp_launches);
-                        assert_eq!(got_outs, exp_outs, "{ctx}: custom Picked outputs mismatch");
-                    } else {
-                        // Already running built-in fallback `arrival`: verify ZERO validation faults
-                        // and exact Launch outputs. (Once unregistered, `arrival` is not further
-                        // unregistered by the custom-schedule watchdog.)
-                        let mut non_stall_outs = Vec::new();
-                        for o in got_outs {
-                            match o {
-                                Output::Fault(Fault::Stalled { .. }) => {}
-                                other => non_stall_outs.push(other),
-                            }
-                        }
-                        assert_eq!(
-                            non_stall_outs, exp_launches,
-                            "{ctx}: arrival Picked outputs mismatch"
-                        );
+                    for batch in batches_of(input.get("batches")) {
+                        expected.push(Out::Launch(input.get("step").as_u64(), batch));
                     }
                 }
-                "PickRefused" => {
-                    assert_eq!(sched_mode, "custom", "{ctx}: PickRefused requires custom schedule");
-                    let before = sched.clone();
-                    // Construct a state-grounded illegal answer matching `~Check(s, x, ans)`.
-                    let (bad_batches, exp_fault) = if !sched.is_group_free(0) {
-                        (
-                            vec![Batch {
-                                group: 0,
-                                work: vec![Work {
-                                    request: req_ids[&order[0]],
-                                    tokens: 1,
-                                }],
-                            }],
-                            Fault::NoGroup(0),
-                        )
-                    } else if let Some(&zero_id) = order
-                        .iter()
-                        .map(|n| &req_ids[n])
-                        .find(|&&id| sched.pending(id) == Some(0))
-                    {
-                        (
-                            vec![Batch {
-                                group: 0,
-                                work: vec![Work {
-                                    request: zero_id,
-                                    tokens: 1,
-                                }],
-                            }],
-                            Fault::BeyondPending {
-                                request: zero_id,
-                                tokens: 1,
-                                pending: 0,
-                            },
-                        )
-                    } else {
-                        (
-                            vec![Batch {
-                                group: 0,
-                                work: vec![Work {
-                                    request: 99,
-                                    tokens: 1,
-                                }],
-                            }],
-                            Fault::NoRequest(99),
-                        )
-                    };
-
-                    sched.take(Input::Picked(bad_batches));
-                    let got = drain(&mut sched);
-                    assert_eq!(got, vec![Output::Fault(exp_fault)], "{ctx}: PickRefused output");
-                    assert_eq!(sched, before, "{ctx}: PickRefused mutated Scheduler state");
-                    // Unregister faulty custom schedule -> fallback to built-in `arrival`.
-                    sched_mode = "arrival".to_owned();
-                    refused_count += 1;
-                }
-                // Buffer-pool / device / stamping / environment actions leave `Scheduler`'s
-                // projected state unchanged (Finish sets `x.finished`, consumed by next Step).
-                "PoolTake" | "PoolDue" | "Finish" | "Stamp" | "OtherCache" | "OtherPin"
-                | "OtherUnpin" | "OtherEvict" | "OtherTake" | "OtherGive" | "HostEvict" => {}
-                other => panic!("{ctx}: unhandled KvScheduler action {other:?}"),
+                "refuse" => expected.push(Out::Fault(fault_of(input.get("fault")))),
+                _ => {}
             }
+            let mut got: Vec<Out> = Vec::new();
+            for output in outputs {
+                match output {
+                    Output::Launch(launch) => {
+                        got.push(Out::Launch(launch.step(), launch.batch().clone()));
+                        launches += 1;
+                        launched.entry(launch.group()).or_default().push_back(launch);
+                    }
+                    Output::Fault(fault) => got.push(Out::Fault(fault)),
+                }
+            }
+            assert_eq!(got, expected, "{ctx}: outputs");
 
-            assert_scheduler_projected_state(
-                &sched,
-                &sched_mode,
-                post_st,
-                &order,
-                &req_ids,
-                &totals,
-                &ctx,
-            );
+            assert_state(&s, step.get("expect"), stall, max_refused, &ctx);
+            judged += incremental(&s, groups, max_tokens).unwrap_or_else(|e| panic!("{ctx}: R4: {e}"));
         }
     }
 
+    let actions: Vec<String> = actions.iter().map(|(a, n)| format!("{a} {n}")).collect();
     println!(
-        "ok    tlc->rust scheduler {cfg_name}: {} traces, {} steps, {} launches, {} ended, {} refused, {} stalled, {} actions ({}), 0 mismatches",
+        "ok    tlc->rust scheduler {config}: {} traces, {steps} steps ({}), {launches} launches, {judged} accepts judgments, 0 mismatches",
         traces.len(),
-        total_steps,
-        launches,
-        ended_count,
-        refused_count,
-        stalled_count,
-        actions_seen.len(),
-        actions_seen.into_iter().collect::<Vec<_>>().join(",")
+        actions.join(", ")
     );
 }
+
+/// An output as the replay compares it: a launch's step and batch, or a fault.
+#[derive(Debug, PartialEq)]
+enum Out {
+    Launch(u64, Batch),
+    Fault(Fault),
+}
 """
+)
 
 # ---------------------------------------------------------------------------
-# Rust Driver 2: `KvExecutor.tla` (`MC_Executor`) -> `Executor`
+# `KvExecutor.tla` behaviours against `Executor`
 # ---------------------------------------------------------------------------
 
-EXECUTOR_DRIVER_RS = shared_tlc_drive.RUST_JSON_PARSER + r"""
+EXECUTOR_DRIVER_RS = (
+    shared_tlc_drive.RUST_JSON_PARSER
+    + r"""
 use std::collections::{BTreeMap, BTreeSet};
 use evoserve_core::machine::{Machine, drain};
 use evoserve_core::scheduler::{
@@ -1313,78 +1210,68 @@ fn main() {
     );
 }
 """
+)
 
 
-def run_scheduler_replay(deps_tuple: tuple[Path, Path, Path, Path], seed: int) -> int:
-    spec = shared_tlc_drive.ReplaySpec(
-        name="scheduler",
-        model_dir="tools/verification/scheduler",
-        configs=(
-            ("MC_Step", 25, 35),
-            ("MC_Starve", 25, 35),
+# Each replay: its driver, the configurations it simulates (traces, depth), and the JSON a trace
+# set becomes.
+REPLAYS = {
+    "scheduler": (
+        SCHEDULER_DRIVER_RS,
+        (("MC_Core", 25, 30), ("MC_Window", 25, 30)),
+        lambda cfg, traces: dict(
+            config_constants(cfg),
+            config=cfg,
+            groups=len(config_constants(cfg)["groups"]),
+            traces=[as_inputs(t, config_constants(cfg)) for t in traces],
         ),
-        roots=("scheduler",),
-        driver_rs=SCHEDULER_DRIVER_RS,
-    )
-    with tempfile.TemporaryDirectory(prefix="tlc-drive-scheduler-") as tmp:
-        tmp_path = Path(tmp)
-        drv_bin = shared_tlc_drive.compile_driver(spec, deps_tuple, tmp_path)
-        rc = 0
-        for idx, (cfg, num, depth) in enumerate(spec.configs):
-            meta = parse_scheduler_config_meta(cfg)
-            traces = tlc_sim.simulate(
-                MODEL_DIR,
-                cfg,
-                num=num,
-                depth=depth,
-                seed=seed + idx,
-            )
-            payload = dict(meta, traces=traces)
-            sim_json = tmp_path / f"{cfg}.json"
-            sim_json.write_text(json.dumps(payload))
-            res = subprocess.run([str(drv_bin), str(sim_json)], capture_output=True, text=True)
-            if res.stdout.strip():
-                print(res.stdout.strip())
-            if res.returncode != 0:
-                print(f"FAIL  tlc->rust scheduler {cfg}:\n{res.stderr}", file=sys.stderr)
-                rc = 1
-        return rc
+    ),
+    "executor": (
+        EXECUTOR_DRIVER_RS,
+        (("MC_Executor", 30, 40),),
+        lambda cfg, traces: {"config": cfg, "traces": traces},
+    ),
+}
 
 
-def run_executor_replay(deps_tuple: tuple[Path, Path, Path, Path], seed: int) -> int:
+def run_replay(
+    name: str, deps_tuple: tuple[Path, Path, Path, Path], seed: int
+) -> int:
+    driver_rs, configs, payload = REPLAYS[name]
     spec = shared_tlc_drive.ReplaySpec(
-        name="executor",
+        name=name,
         model_dir="tools/verification/scheduler",
-        configs=(("MC_Executor", 30, 40),),
+        configs=configs,
         roots=("scheduler",),
-        driver_rs=EXECUTOR_DRIVER_RS,
+        driver_rs=driver_rs,
     )
-    with tempfile.TemporaryDirectory(prefix="tlc-drive-executor-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"tlc-drive-{name}-") as tmp:
         tmp_path = Path(tmp)
-        drv_bin = shared_tlc_drive.compile_driver(spec, deps_tuple, tmp_path)
+        driver = shared_tlc_drive.compile_driver(spec, deps_tuple, tmp_path)
         rc = 0
-        for idx, (cfg, num, depth) in enumerate(spec.configs):
+        for idx, (cfg, num, depth) in enumerate(configs):
             traces = tlc_sim.simulate(
-                MODEL_DIR,
-                cfg,
-                num=num,
-                depth=depth,
-                seed=seed + 100 + idx,
+                MODEL_DIR, cfg, num=num, depth=depth, seed=seed + idx
             )
             sim_json = tmp_path / f"{cfg}.json"
-            sim_json.write_text(json.dumps({"config": cfg, "traces": traces}))
-            res = subprocess.run([str(drv_bin), str(sim_json)], capture_output=True, text=True)
+            sim_json.write_text(json.dumps(payload(cfg, traces)))
+            res = subprocess.run(
+                [str(driver), str(sim_json)], capture_output=True, text=True
+            )
             if res.stdout.strip():
                 print(res.stdout.strip())
             if res.returncode != 0:
-                print(f"FAIL  tlc->rust executor {cfg}:\n{res.stderr}", file=sys.stderr)
+                print(
+                    f"FAIL  tlc->rust {name} {cfg}:\n{res.stderr}",
+                    file=sys.stderr,
+                )
                 rc = 1
         return rc
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Drive shipped Rust Scheduler & Executor machines from TLC behaviours."
+        description="Drive the shipped Scheduler and Executor from TLC behaviours."
     )
     ap.add_argument(
         "target",
@@ -1397,12 +1284,12 @@ def main() -> int:
     args = ap.parse_args()
 
     deps_tuple = rust_hazards.find_compatible_verus_deps(args.deps_dir)
+    targets = (
+        ("scheduler", "executor") if args.target == "all" else (args.target,)
+    )
     rc = 0
-    if args.target in ("scheduler", "all"):
-        if run_scheduler_replay(deps_tuple, args.seed) != 0:
-            rc = 1
-    if args.target in ("executor", "all"):
-        if run_executor_replay(deps_tuple, args.seed) != 0:
+    for name in targets:
+        if run_replay(name, deps_tuple, args.seed) != 0:
             rc = 1
     return rc
 
