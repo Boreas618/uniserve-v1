@@ -224,7 +224,8 @@ impl Executor for WorkerExecutor {
     /// for its `Message::Output`; the ranks take a copy.
     fn submit(&self, batch: Batch) {
         let group = batch.group;
-        let shadow = lock(&self.shadow).shadow(&batch);
+        let barren = |shape: &Shape| self.route.barren(group, shape);
+        let shadow = lock(&self.shadow).shadow(&batch, &barren);
         let before = batch.shape.mode.progress;
 
         // A decode's or a verification's shadow batch computes before the batch, on the state
@@ -508,12 +509,13 @@ impl Shadow {
         self.trial = None;
     }
 
-    /// The shadow batch of `batch` with the number of the open pass, when a pass is open and has
-    /// not shadowed a batch of its group and shape: the batch as it is, for the pass's
-    /// generation. It counts as in flight from here. Outside a pass, the trial's shadow batch of
+    /// The shadow batch of `batch` with the number of the open pass, when a pass is open, has not
+    /// shadowed a batch of its group and shape, and no rank's paired forward of a batch of the
+    /// shape compared no changed call (`barren`, `Worker::barren`): the batch as it is, for the
+    /// pass's generation. It counts as in flight from here. Outside a pass, the trial's shadow batch of
     /// a decode or a verification, numbered [`TRIAL_PASS`], when its group's last is
     /// [`TRIAL_PERIOD`] ago and a probe judges the trial.
-    fn shadow(&mut self, batch: &Batch) -> Option<(u64, Batch)> {
+    fn shadow(&mut self, batch: &Batch, barren: &dyn Fn(&Shape) -> bool) -> Option<(u64, Batch)> {
         self.progresses |= batch.shape.mode.progress;
         let pairs = self.pairs(batch);
 
@@ -534,7 +536,12 @@ impl Shadow {
 
         let (generation, _) = self.pass.as_ref()?;
         let generation = *generation;
-        if !pairs || !self.shadowed.insert((batch.group, batch.shape.clone())) {
+        // A shape whose paired forward reached no changed call of the generation reaches none
+        // again: the pass waits for a batch of another shape.
+        if !pairs
+            || barren(&batch.shape)
+            || !self.shadowed.insert((batch.group, batch.shape.clone()))
+        {
             return None;
         }
 

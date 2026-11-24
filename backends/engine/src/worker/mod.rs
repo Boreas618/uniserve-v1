@@ -179,7 +179,7 @@ pub(crate) mod watchdog;
 use self::thread::Thread;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -192,7 +192,7 @@ use platform::DeviceId;
 use service::lock;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
-use crate::batch::{Batch, BatchId};
+use crate::batch::{Batch, BatchId, Shape};
 
 use self::completion::{Status, Submission, Waker};
 
@@ -712,6 +712,9 @@ pub struct Worker {
     /// What the update in flight's paired forwards computed by both sides; see
     /// [`Worker::paired`].
     paired: Arc<AtomicU64>,
+    /// The shapes whose paired forward of the generation update in flight compared no call of a
+    /// function it changes; see [`Worker::barren`].
+    barren: Arc<Mutex<HashSet<Shape>>>,
     /// The device's fault, which the worker thread settles; see [`Worker::on_fault`].
     fault: Arc<Fault>,
     /// What a paired forward's rows may take of the scratch page set of the first runner that
@@ -796,6 +799,7 @@ impl Worker {
         let uncompared = Arc::new(Mutex::new(Vec::new()));
         let comparison_diffs = Arc::new(Mutex::new(Vec::new()));
         let paired = Arc::new(AtomicU64::new(0));
+        let barren = Arc::new(Mutex::new(HashSet::new()));
         let fault = Arc::new(Fault::default());
         let free_lists = runners
             .iter()
@@ -813,7 +817,7 @@ impl Worker {
             Arc::clone(&counters),
             Arc::clone(&uncompared),
             Arc::clone(&comparison_diffs),
-            Arc::clone(&paired),
+            (Arc::clone(&paired), Arc::clone(&barren)),
             free_lists,
             Arc::clone(&fault),
             tables,
@@ -840,6 +844,7 @@ impl Worker {
             uncompared,
             comparison_diffs,
             paired,
+            barren,
             fault,
             scratch,
             thread: Some(thread),
@@ -1390,10 +1395,19 @@ impl Worker {
         lock(&self.uncompared).clone()
     }
 
-    /// The paired forwards the generation update in flight computed since its preparation
-    /// began: the shadow batches whose changed functions were compared, and those a probe of
-    /// `Model::forward` judged. A shadow batch the runner cannot pair counts none; it starts at
-    /// zero with each preparation.
+    /// Whether the paired forward of a batch of `shape` compared no call of a function the
+    /// generation update in flight changes: a forward launches the same calls whatever the batch,
+    /// so no later batch of the shape compares one, and the shadow pass shadows it no more
+    /// (`crate::executor::Shadow`). Cleared when the next preparation begins.
+    pub(crate) fn barren(&self, shape: &Shape) -> bool {
+        lock(&self.barren).contains(shape)
+    }
+
+    /// The paired forwards of the generation update in flight that compared it since its
+    /// preparation began: those that compared at least one call of a function it changes, and,
+    /// for a generation that changes none, those a probe of `Model::forward` judged. A shadow
+    /// batch the runner cannot pair, and a paired forward that reached no changed call, count
+    /// none; it starts at zero with each preparation.
     pub(crate) fn paired(&self) -> u64 {
         self.paired.load(Ordering::Relaxed)
     }

@@ -1,6 +1,6 @@
 //! The worker thread loop and job execution state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, MODEL_FORWARD, PassGate, PassGuard,
     Profiled, Reshape, Result, Sequences, Started, admitted, alone, empty, forwards,
 };
-use crate::batch::{Batch, BatchOutput};
+use crate::batch::{Batch, BatchOutput, Shape};
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::profiling;
 use crate::runner::buckets::Bucket;
@@ -52,6 +52,10 @@ pub(super) struct Thread {
     uncompared: Arc<Mutex<Vec<String>>>,
     comparison_diffs: Arc<Mutex<Vec<f64>>>,
     paired: Arc<AtomicU64>,
+    /// The shapes whose paired forward of the generation being prepared compared no call of a
+    /// function it changes ([`Worker::barren`]): their forwards launch the same calls whatever the
+    /// batch, so the shadow pass shadows them no more.
+    barren: Arc<Mutex<HashSet<Shape>>>,
     /// Each runner's free list of graphs beside its own for the instances of its paired forwards
     /// (`Runner::reference`), made when the worker starts and refilled as each forward ends
     /// (`Forward::into_graphs`), so a pair makes and destroys no stream or event on this thread.
@@ -104,7 +108,7 @@ impl Thread {
         counters: Arc<Counters>,
         uncompared: Arc<Mutex<Vec<String>>>,
         comparison_diffs: Arc<Mutex<Vec<f64>>>,
-        paired: Arc<AtomicU64>,
+        (paired, barren): (Arc<AtomicU64>, Arc<Mutex<HashSet<Shape>>>),
         free_lists: Vec<Vec<crate::runner::graphs::Graphs>>,
         fault: Arc<Fault>,
         tables: BlockTables,
@@ -124,6 +128,7 @@ impl Thread {
             uncompared,
             comparison_diffs,
             paired,
+            barren,
             free_lists,
             compared: Vec::new(),
             sticky: None,
@@ -1044,7 +1049,12 @@ impl Thread {
                 let start = registry::clock::now();
                 let paired = graphs.agreement((reference, candidate), kernels, &bucket, &read)?;
                 if let Some((candidate, reference)) = paired {
-                    self.paired.fetch_add(1, Ordering::Relaxed);
+                    // The agreement of the two sides' whole steps is the update's comparison
+                    // only for a generation that changes no function: one that changes some is
+                    // compared call by call below.
+                    if self.compared.is_empty() {
+                        self.paired.fetch_add(1, Ordering::Relaxed);
+                    }
                     close_pair(batch, start, candidate, reference);
                 }
             }
@@ -1085,10 +1095,16 @@ impl Thread {
         self.free_lists[index].extend(forward.into_graphs());
         let compared = compared?;
 
+        // Only a paired forward that compared a call of a changed function is a comparison of
+        // the update: one that reached none compared nothing, and the shape it shadowed, whose
+        // forward launches the same calls whatever the batch, is shadowed no more while the
+        // generation is prepared ([`Worker::barren`]).
         if let Some((calls, largest)) = compared {
-            self.paired.fetch_add(1, Ordering::Relaxed);
             if calls > 0 {
+                self.paired.fetch_add(1, Ordering::Relaxed);
                 lock(&self.comparison_diffs).push(f64::from(largest));
+            } else {
+                lock(&self.barren).insert(batch.shape.clone());
             }
         }
         let (calls, largest) = compared.unwrap_or_default();
@@ -1238,6 +1254,7 @@ impl Thread {
         // The update's evidence starts empty.
         self.compared = compared;
         self.paired.store(0, Ordering::Relaxed);
+        lock(&self.barren).clear();
         lock(&self.comparison_diffs).clear();
         self.kernels.insert(number, Arc::clone(next));
         self.publish_uncompared();
@@ -1350,6 +1367,7 @@ impl Thread {
 
         self.compared = sources.compared.clone();
         self.paired.store(0, Ordering::Relaxed);
+        lock(&self.barren).clear();
         lock(&self.comparison_diffs).clear();
         self.kernels.insert(number, Arc::clone(next));
         self.publish_uncompared();
