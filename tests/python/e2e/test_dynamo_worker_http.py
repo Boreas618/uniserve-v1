@@ -8,6 +8,11 @@ publishes through Dynamo's own virtual connector, and Dynamo's frontend
 (``python -m dynamo.frontend`` of ``--dynamo-python``) discovers it. Without
 either option the cases are skipped.
 
+- **Serving.** A chat completion through the frontend, whole and streamed,
+  is computed by the worker: the frontend sends it on the worker's request
+  plane, which acknowledges the frame there, and the worker dials the
+  frontend's response server (pinned, and listed in the worker's egress) and
+  streams the response over that connection.
 - **Registration.** The worker's instance (``v1/instances/<ns>/backend/
   generate/<id>``, its request plane at the deployment's listener) and its
   model card (``v1/mdc/...``, with the checkpoint's files and their BLAKE3
@@ -17,7 +22,8 @@ either option the cases are skipped.
 - **Planner.** A decision that asks for the replicas the deployment serves is
   acknowledged (``scaled_decision_id``); on two GPUs, a decision for two
   decode workers becomes the deployment's ``data_parallel_size`` through an
-  update and is acknowledged once it serves.
+  update and is acknowledged once it serves; the worker's lease holds
+  throughout the update's preparation, and its card then states two ranks.
 - **Retirement.** As the deployment stops, the worker deletes its instance
   and then revokes its lease, which removes its card: discovery forgets it at
   once, not when its lease would have lapsed.
@@ -37,6 +43,7 @@ import time
 import urllib.request
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -68,6 +75,15 @@ BLOCK_SIZE = 64
 #: How long Dynamo's frontend may take to list a registered model, in
 #: seconds: it fetches and verifies the card's files first.
 DISCOVERED_S = 120
+
+#: The question the chat cases ask through Dynamo's frontend, and the
+#: tokens its answer may take: Qwen3 reasons briefly before it answers (about
+#: 120 tokens greedy), so the bound leaves it room to end its answer.
+QUESTION = "What is the capital of France? Answer with one word."
+MAX_TOKENS = 512
+
+#: How long one chat completion through the frontend may take, in seconds.
+ANSWERED_S = 120
 
 #: How long a planner decision that changes the replicas may take to be
 #: acknowledged, in seconds: an update that loads the model on the new
@@ -252,18 +268,27 @@ def card_files() -> dict[str, Any]:
 
 @contextmanager
 def frontend(
-    dynamo_python: Path, etcd: str, namespace: str, log: Path
+    dynamo_python: Path,
+    etcd: str,
+    namespace: str,
+    log: Path,
+    responses: str,
 ) -> Iterator[str]:
     """Dynamo's frontend over `etcd`, discovering the models of
-    `namespace`, until the block ends; its HTTP base URL.
+    `namespace`, until the block ends; its HTTP base URL. Its TCP response
+    server, which workers dial back with each response stream, listens at
+    `responses` (``host:port``), which the worker's egress lists.
     """  # noqa: D205
     port = free_port()
+    host, _, response_port = responses.rpartition(":")
     environment = {
         "PATH": os.environ["PATH"],
         "HOME": os.environ["HOME"],
         "ETCD_ENDPOINTS": f"http://{etcd}",
         "DYN_DISCOVERY_BACKEND": "etcd",
         "DYN_REQUEST_PLANE": "tcp",
+        "DYN_TCP_RESPONSE_STREAM_HOST": host,
+        "DYN_TCP_RESPONSE_STREAM_PORT": response_port,
     }
     with log.open("wb") as output:
         process = subprocess.Popen(
@@ -292,6 +317,44 @@ def frontend(
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+
+
+def chat(base_url: str, stream: bool) -> tuple[str, str | None]:
+    """The text and finish reason of a chat completion through the
+    frontend at `base_url` of :data:`QUESTION`, greedy, streamed or not.
+    """  # noqa: D205
+    body = {
+        "model": NAME,
+        "messages": [{"role": "user", "content": QUESTION}],
+        "max_tokens": MAX_TOKENS,
+        "temperature": 0,
+        "stream": stream,
+    }
+    request = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=ANSWERED_S) as response:
+        if not stream:
+            choice = json.loads(response.read())["choices"][0]
+            message = choice["message"]
+            text = (message.get("reasoning_content") or "") + (
+                message.get("content") or ""
+            )
+            return text, choice["finish_reason"]
+        text, reason = "", None
+        for line in response:
+            data = line.decode().strip().removeprefix("data:").strip()
+            if not data or data == "[DONE]":
+                continue
+            for choice in json.loads(data).get("choices", []):
+                delta = choice.get("delta", {})
+                text += (delta.get("reasoning_content") or "") + (
+                    delta.get("content") or ""
+                )
+                reason = choice.get("finish_reason") or reason
+        return text, reason
 
 
 def listed(base_url: str) -> list[str]:
@@ -341,12 +404,18 @@ def plan(
 
 @contextmanager
 def worker(
-    deployments: Deployments, repository: Path, etcd: str, namespace: str
+    deployments: Deployments,
+    repository: Path,
+    etcd: str,
+    namespace: str,
+    responses: str | None = None,
 ) -> Iterator[tuple[Server, str]]:
     """The deployment registered as a Dynamo worker in `namespace` of
     `etcd`, until the block ends, and the address frontends reach its request
     plane at: its client listener, at a port the case chooses, since the
-    address is part of its ``main``.
+    address is part of its ``main``. Its egress lists `etcd` and, when given,
+    `responses`, the frontend's response server it dials each response
+    stream to.
     """  # noqa: D205
     port = free_port()
     address = f"127.0.0.1:{port}"
@@ -364,7 +433,9 @@ def worker(
         "served_model_name": NAME,
         "max_model_len": 4096,
         "admin_config": {"host": "127.0.0.1", "port": port},
-        "server_config": {"egress": [etcd]},
+        "server_config": {
+            "egress": [etcd, *([responses] if responses else [])]
+        },
         "kv_cache_config": {"block_size": BLOCK_SIZE},
     }
     with deployments.serve(
@@ -412,9 +483,13 @@ def test_the_worker_registers_stays_registered_and_leaves_discovery(
     namespace = f"dynamo-{uuid.uuid4().hex[:8]}"
     store = Etcd(etcd)
     log = tmp_path / "frontend.log"
+    responses = f"127.0.0.1:{free_port()}"
     with (
-        frontend(dynamo_python, etcd, namespace, log) as url,
-        worker(deployments, repository, etcd, namespace) as (server, address),
+        frontend(dynamo_python, etcd, namespace, log, responses) as url,
+        worker(deployments, repository, etcd, namespace, responses) as (
+            server,
+            address,
+        ),
     ):
         server.wait_until(
             lambda: store.range(f"v1/instances/{namespace}/"),
@@ -441,6 +516,19 @@ def test_the_worker_registers_stays_registered_and_leaves_discovery(
             lambda: NAME in listed(url),
             DISCOVERED_S,
             f"the frontend did not list {NAME}",
+        )
+
+        # A chat completion through the frontend is computed by the worker
+        # and its response stream returns over the connection the worker
+        # dials back, whole and streamed alike: the same greedy answer,
+        # which names the capital and ends with the model's end of turn.
+        whole, whole_reason = chat(url, stream=False)
+        streamed, streamed_reason = chat(url, stream=True)
+        assert "Paris" in whole, whole
+        assert streamed == whole, (streamed, whole)
+        assert whole_reason == streamed_reason == "stop", (
+            whole_reason,
+            streamed_reason,
         )
 
         # The lease is renewed past its time to live, several times over.
@@ -492,11 +580,42 @@ def test_a_planner_decision_becomes_the_deployments_replicas(
             30,
             "the worker registered no instance",
         )
-        (decision,) = plan(
-            dynamo_python, etcd, namespace, [2], server.scaled(SCALED_S)
-        )
+        _, _, lease = registered(store, namespace)
+
+        # The update prepares the second replica for minutes: the worker
+        # keeps its registration throughout, under the one lease.
+        held: list[int | None] = []
+        with ThreadPoolExecutor(max_workers=1) as planner:
+            planned = planner.submit(
+                plan,
+                dynamo_python,
+                etcd,
+                namespace,
+                [2],
+                server.scaled(SCALED_S),
+            )
+            while not planned.done():
+                instances = store.range(f"v1/instances/{namespace}/")
+                held.append(
+                    next(iter(instances.values()))[1] if instances else None
+                )
+                time.sleep(1)
+            (decision,) = planned.result()
         assert decision["acknowledged"], decision
+        assert set(held) == {lease}, sorted(set(held), key=str)
+
         current = admin.current(server)
         assert current.config["data_parallel_size"] == 2, current
-        # The deployment stays registered as the one worker across the update.
-        registered(store, namespace)
+        # The card states the two ranks the deployment serves now, under the
+        # same lease.
+        server.wait_until(
+            lambda: (
+                registered(store, namespace)[1]["card_json"]["runtime_config"][
+                    "data_parallel_size"
+                ]
+                == 2
+            ),
+            server.scaled(30),
+            "the card did not state the two ranks",
+        )
+        assert registered(store, namespace)[2] == lease

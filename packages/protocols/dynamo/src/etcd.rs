@@ -151,6 +151,16 @@ impl Etcd {
         self.call::<Value>("/v3/kv/put", &body).map(drop)
     }
 
+    /// Sets `key` to `value`, held by `lease`.
+    pub fn put_leased(&self, key: &str, value: &[u8], lease: i64) -> Result<()> {
+        let body = json!({
+            "key": encode(key.as_bytes()),
+            "value": encode(value),
+            "lease": lease.to_string(),
+        });
+        self.call::<Value>("/v3/kv/put", &body).map(drop)
+    }
+
     /// Deletes `key`.
     pub fn delete(&self, key: &str) -> Result<()> {
         let body = json!({"key": encode(key.as_bytes())});

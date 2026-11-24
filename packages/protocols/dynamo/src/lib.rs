@@ -1,11 +1,12 @@
 //! Dynamo's protocols as a package: the deployment as one Dynamo worker.
 //!
-//! - [`DynamoHandler`] serves Dynamo's TCP request plane: a frontend or router sends the
-//!   worker's `generate` endpoint a frame of a control header and a token request, and the
-//!   handler acknowledges it and computes the request ([`plane`], [`wire`]). Dynamo reads the
-//!   response stream on a connection the worker dials back to the control header's
-//!   `connection_info`, which a handler cannot open yet; the handler writes the stream on the
-//!   request connection, where Dynamo's frontend does not read it.
+//! - [`DynamoHandler`] serves Dynamo's TCP request plane and its TCP response plane: a frontend
+//!   or router sends the worker's `generate` endpoint a frame of a control header and a token
+//!   request on a connection it keeps for many frames, and reads one acknowledgement per frame
+//!   there. The response stream goes over a connection the worker dials back to the frontend's
+//!   response server, which the control header's `connection_info` names: the handler asks the
+//!   base to deliver the response there (`Request::reply_to`), opened by Dynamo's handshake and
+//!   prologue, then each output, `complete_final` and the sentinel ([`plane`], [`wire`]).
 //! - [`Worker`], a controller, registers the worker in Dynamo's discovery through etcd (a lease,
 //!   its model card and its instance, renewed and revoked) and applies the decisions of Dynamo's
 //!   planner to the deployment's replicas ([`worker`]).
@@ -25,7 +26,7 @@ pub mod wire;
 pub mod worker;
 
 use evoserve::handler::{Handler, Output};
-use evoserve::request::{Action, Generate, Prompt, Request, SamplingParams, TokenBound};
+use evoserve::request::{Action, Generate, Prompt, ReplyTo, Request, SamplingParams, TokenBound};
 use serde_json::json;
 
 pub use plane::{Incoming, decode_request_frame, encode_ack, encode_two_part, parse_two_part};
@@ -33,6 +34,10 @@ pub use worker::{Settings, Worker};
 
 /// Extra field storing Dynamo control metadata across `Handler::accept` -> `Handler::respond`.
 const CONTROL_EXTRA: &str = "dynamo.control";
+
+/// The protocol state a request keeps once its acknowledgement left: its later outputs belong to
+/// the response stream.
+const ACKNOWLEDGED: &[u8] = b"acknowledged";
 
 /// Dynamo TCP request-plane [`Handler`].
 pub struct DynamoHandler;
@@ -126,6 +131,20 @@ impl Handler for DynamoHandler {
                 .unwrap_or(defaults.repetition_penalty),
             ..defaults
         };
+        // The response goes over the connection the worker dials back to the frontend's response
+        // server, opened by the handshake that names the stream and the prologue.
+        let reply_to = match control.connection_info.response_stream() {
+            Ok(stream) => ReplyTo {
+                address: stream.address.clone(),
+                preamble: plane::response_preamble(&stream.subject),
+            },
+            Err(message) => {
+                return Ok(Some((
+                    consumed,
+                    Request::reply(plane::encode_ack(Some(&message))),
+                )));
+            }
+        };
         let generate = Generate::new(vec![Prompt::Tokens(req_doc.token_ids.clone())], params);
         let meta = json!({
             "path": frame.path,
@@ -138,6 +157,7 @@ impl Handler for DynamoHandler {
         });
         let req = Request::generate(generate)
             .streamed()
+            .reply_to(reply_to)
             .with_extra(CONTROL_EXTRA, meta.to_string());
         Ok(Some((consumed, req)))
     }
@@ -146,9 +166,23 @@ impl Handler for DynamoHandler {
         if let Some(Action::Reply(bytes)) = request.action() {
             return evoserve::handler::Response::finished(bytes.clone());
         }
-        // First response on the request-plane socket acknowledges receipt (`0u32`).
+        // The first response, on the request-plane connection, acknowledges the frame (`0u32`);
+        // every later one goes to the response stream.
         if outputs.is_empty() {
-            return evoserve::handler::Response::more(plane::encode_ack(None));
+            return evoserve::handler::Response::more(plane::encode_ack(None))
+                .keeping(ACKNOWLEDGED.to_vec());
+        }
+        // A request the base refused before computing it is answered once, on the request-plane
+        // connection, before any acknowledgement: the frame is refused there.
+        if request.state() != ACKNOWLEDGED {
+            let message = outputs
+                .iter()
+                .find_map(|output| match output {
+                    Output::Failed(failure) => Some(failure.message.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("the request was refused");
+            return evoserve::handler::Response::finished(plane::encode_ack(Some(message)));
         }
         let mut wire_bytes = Vec::new();
         let mut finished = false;
@@ -197,7 +231,7 @@ impl Handler for DynamoHandler {
         if finished {
             evoserve::handler::Response::finished(wire_bytes)
         } else {
-            evoserve::handler::Response::more(wire_bytes)
+            evoserve::handler::Response::more(wire_bytes).keeping(ACKNOWLEDGED.to_vec())
         }
     }
 }
@@ -211,7 +245,7 @@ pub fn register() {
 /// deployment registered in Dynamo's discovery and applies its planner's decisions.
 pub fn register_with(settings: Settings) {
     register();
-    evoserve::register::controller("dynamo.worker", Worker::new(settings));
+    evoserve::register::controller(worker::CONTROLLER, Worker::new(settings));
 }
 
 #[cfg(test)]
@@ -256,10 +290,25 @@ mod tests {
         assert_eq!(generate.prompts, vec![Prompt::Tokens(vec![1, 2, 3])]);
         assert_eq!(generate.params.max_tokens, TokenBound::Stated(8));
 
-        // Initial respond emits 4-byte zero ACK.
+        // The response goes to the frontend's response server the control header names, opened
+        // by the call-home handshake for its subject and the prologue.
+        let reply_to = req.replies_to().expect("a response delivered elsewhere");
+        assert_eq!(reply_to.address, "127.0.0.1:9000");
+        let (handshake, rest) = two_parts(&reply_to.preamble);
+        assert_eq!(
+            handshake,
+            json!({"subject": "s", "stream_type": "response"})
+        );
+        let (prologue, rest) = two_parts(rest);
+        assert_eq!(prologue, json!({"error": null}));
+        assert!(rest.is_empty());
+
+        // The first response acknowledges the frame on its connection (4 zero bytes).
         let ack = DynamoHandler.respond(&req, &[]);
         assert!(!ack.finished);
         assert_eq!(ack.bytes, 0u32.to_be_bytes());
+        let mut req = req;
+        req.keep(ack.state);
 
         // Token + Finished respond emits two-part frames ending in sentinel.
         let out = DynamoHandler.respond(
@@ -293,6 +342,70 @@ mod tests {
             out.bytes
                 .windows(b"sentinel".len())
                 .any(|w| w == b"sentinel")
+        );
+    }
+
+    /// The JSON header of the header-only two-part message at the front of `bytes`, and the
+    /// bytes after it.
+    fn two_parts(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
+        let length = |at: usize| {
+            usize::try_from(u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap())).unwrap()
+        };
+        let (header, body) = (length(0), length(8));
+        assert_eq!(body, 0);
+        let header_bytes = &bytes[24..24 + header];
+        (
+            serde_json::from_slice(header_bytes).unwrap(),
+            &bytes[24 + header..],
+        )
+    }
+
+    /// A frame of a generation of `[1]` whose control header names `connection_info`.
+    fn frame(connection_info: serde_json::Value) -> Vec<u8> {
+        let control = json!({"id": "ctx", "connection_info": connection_info});
+        let body = json!({"token_ids": [1]});
+        let two_part = plane::encode_two_part(
+            &serde_json::to_vec(&control).unwrap(),
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        plane::encode_request_frame("1/dynamo/backend/generate", b"{}", &two_part)
+    }
+
+    #[test]
+    fn a_request_refused_before_its_acknowledgement_refuses_the_frame() {
+        let info = json!({"address": "127.0.0.1:9000", "subject": "s", "context": "ctx",
+                          "stream_type": "response"});
+        let wire = frame(json!({"transport": "tcp_server", "info": info.to_string()}));
+        let (_, request) = DynamoHandler.accept(&wire).unwrap().unwrap();
+
+        let refused = DynamoHandler.respond(
+            &request,
+            &[Output::Failed(evoserve::handler::Failure {
+                status: 400,
+                code: "invalid_request".to_owned(),
+                message: "the prompt exceeds the context".to_owned(),
+                param: None,
+            })],
+        );
+        assert!(refused.finished);
+        assert_eq!(
+            refused.bytes,
+            plane::encode_ack(Some("the prompt exceeds the context"))
+        );
+    }
+
+    #[test]
+    fn a_response_plane_other_than_tcp_is_refused_in_the_acknowledgement() {
+        let wire = frame(json!({"transport": "quic", "info": "{}"}));
+        let (_, request) = DynamoHandler.accept(&wire).unwrap().unwrap();
+        let Some(Action::Reply(ack)) = request.action() else {
+            panic!("expected the refusal as the acknowledgement");
+        };
+        assert_eq!(
+            ack,
+            &plane::encode_ack(Some(
+                "the worker answers on the `tcp_server` response plane, not `quic`"
+            ))
         );
     }
 

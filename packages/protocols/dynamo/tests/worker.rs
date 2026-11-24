@@ -89,7 +89,8 @@ impl Cluster {
             }
             "/v3/kv/put" => {
                 let value = STANDARD.decode(body["value"].as_str().unwrap()).unwrap();
-                self.keys.insert(text("key"), (value, None));
+                let held = body.get("lease").map(lease);
+                self.keys.insert(text("key"), (value, held));
                 json!({})
             }
             "/v3/kv/deleterange" => {
@@ -134,6 +135,22 @@ fn base(cluster: &Arc<Mutex<Cluster>>) -> Base {
 
 fn worker() -> Worker {
     Worker::new(Settings::new(ETCD, ADDRESS, 16))
+}
+
+/// The base's refusal of the options the worker proposed, as it lends it.
+fn refused() -> Event {
+    Event {
+        at: Instant::from_nanos(0),
+        source: "revision".to_owned(),
+        kind: "refused".to_owned(),
+        labels: BTreeMap::from([
+            (
+                "submitter".to_owned(),
+                dynamo::worker::CONTROLLER.to_owned(),
+            ),
+            ("reason".to_owned(), "no device of ordinal 1".to_owned()),
+        ]),
+    }
 }
 
 /// The node's lifecycle event of `state`.
@@ -364,6 +381,74 @@ fn a_decision_the_deployment_does_not_serve_is_proposed_again_once_a_period() {
     let again = base.run(|| worker.tune(&options)).unwrap();
     assert_eq!(again.data_parallel_size, 2);
     assert_eq!(acknowledged(&cluster), None);
+}
+
+#[test]
+fn a_decision_the_deployment_refused_is_not_proposed_again_until_the_planner_decides_again() {
+    let cluster = Arc::new(Mutex::new(Cluster::default()));
+    let mut base = base(&cluster);
+    let mut worker = worker();
+    let options = base.options_mut().clone();
+    let period = u64::try_from(worker.period().as_nanos()).unwrap();
+    decide(&cluster, 5, None, 2);
+
+    base.at(1_000);
+    assert!(base.run(|| worker.tune(&options)).is_some());
+
+    // The base refused the update and lends the refusal: a period later, nothing is proposed.
+    base.set_events(vec![refused()]);
+    base.at(1_000 + period);
+    assert_eq!(base.run(|| worker.tune(&options)), None);
+    base.set_events(Vec::new());
+    base.at(1_000 + 3 * period);
+    assert_eq!(base.run(|| worker.tune(&options)), None);
+    assert_eq!(acknowledged(&cluster), None);
+
+    // The planner decides again: its decision is proposed.
+    decide(&cluster, 6, None, 2);
+    let proposed = base.run(|| worker.tune(&options)).unwrap();
+    assert_eq!(proposed.data_parallel_size, 2);
+}
+
+#[test]
+fn the_card_states_the_ranks_the_deployment_serves_once_they_change() {
+    let cluster = Arc::new(Mutex::new(Cluster::default()));
+    let mut base = base(&cluster);
+    let mut worker = worker();
+    let options = base.options_mut().clone();
+    base.run(|| worker.tune(&options));
+    let (_, record) = instance(&cluster.lock().unwrap());
+    let id = record["instance_id"].as_u64().unwrap();
+    let card_key = format!("v1/mdc/dynamo/backend/generate/{id:x}");
+    let ranks = |cluster: &Arc<Mutex<Cluster>>| {
+        let cluster = cluster.lock().unwrap();
+        let card = cluster.record(&card_key).unwrap();
+        let lease = cluster.keys[&card_key].1;
+        (
+            card["card_json"]["runtime_config"]["data_parallel_size"].clone(),
+            lease,
+        )
+    };
+    assert_eq!(ranks(&cluster), (json!(1), Some(id as i64)));
+
+    // On an update's trial, whose options may roll back, the card stays.
+    let scaled = evoserve::options::Options {
+        data_parallel_size: 2,
+        ..options.clone()
+    };
+    base.set_trial(Some(Trial {
+        kept: options.clone(),
+        since: Instant::from_nanos(0),
+        phase: TrialPhase::Trial,
+    }));
+    base.run(|| worker.tune(&scaled));
+    assert_eq!(ranks(&cluster), (json!(1), Some(id as i64)));
+
+    // Once the update committed, the card states two ranks, under the same lease.
+    base.set_trial(None);
+    base.run(|| worker.tune(&scaled));
+    assert_eq!(ranks(&cluster), (json!(2), Some(id as i64)));
+    assert_eq!(cluster.lock().unwrap().granted, 1);
 }
 
 #[test]
