@@ -4,7 +4,7 @@
 # formulas that state it, what it rests on, the hazards that violate it, and its status: proved
 # (TLAPS, under the assumptions `assumes` names, `proof/SchedProof.tla` for S1 to S5,
 # `proof/ExecProof.tla` for X1 to X4, `log.md` entry 15, and `proof/CoreProof.tla` for the core
-# scheduler's C1 to C4, R1 to R3 and S2, `log.md` entry 17) or checked (model checking on stated
+# scheduler's C1 to C4, R1 to R4 and S2, `log.md` entry 18) or checked (model checking on stated
 # configurations, and for the step properties the step traces of the implementation).
 
 [[property]]
@@ -213,7 +213,7 @@ many batches, and it has a group exactly while it has a step in flight; a reques
 does not hold has nothing in flight and no statement of the positions of its next step."""
 formulas = ["Isolation"]
 assumptions = []
-violated_by = []
+violated_by = ["NoCheck"]
 status = "proved"
 assumes = ["CoreDesign", "CoreSizes"]
 proof = "proof/CoreProof.tla"
@@ -291,6 +291,23 @@ faulted the schedule (`Stalled`)."""
 formulas = ["Watchdog"]
 assumptions = []
 violated_by = ["NoWatchdog"]
+status = "proved"
+assumes = ["CoreDesign", "CoreSizes"]
+proof = "proof/CoreProof.tla"
+configurations = ["MC_Core", "MC_Window"]
+
+[[property]]
+id = "R4"
+file = "SchedulerCore.tla"
+name = "One more piece of work is judged as the whole step"
+kind = "safety"
+statement = """The judgment of one more piece of work against the step a package is forming \
+(`Scheduler::accepts`, `Accepts`) agrees with the decision's judgment of the whole step \
+(`Accepted`): work it refuses makes every step that holds it one the decision refuses, and work it \
+accepts beside a step the decision accepts gives a step the decision accepts."""
+formulas = ["Incremental"]
+assumptions = []
+violated_by = ["Twice"]
 status = "proved"
 assumes = ["CoreDesign", "CoreSizes"]
 proof = "proof/CoreProof.tla"

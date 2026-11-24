@@ -53,10 +53,12 @@ MC_Core NoDepth Depth|FromCandidates
 MC_Window NoWindow Window|FromCandidates
 MC_Core AnyFinish InOrder
 MC_Core KeepPending Stated
+MC_Core NoCheck Isolation
+MC_Core Twice Incremental
 MC_Window NoWatchdog Watchdog
 "
 core_witnesses="
-MC_Core NoLaunch NoRefusedAnswer NoRefusal NoPipelined NoDrop
+MC_Core NoLaunch NoRefusedAnswer NoRefusal NoPipelined NoDrop NoAccepted NoRefusedWork
 MC_Window NoStalled NoFullGroup
 "
 
