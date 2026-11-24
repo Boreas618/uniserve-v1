@@ -20,9 +20,15 @@
 //! message JSON ◀──parse── Completion { text, finished, reasoning, tools }
 //! ```
 //!
-//! A media model's processor also states the container of what its decoders generate
-//! ([`Processor::mux`]): once a request's last decode ran, the base hands it the frames and the
-//! soundtrack its decoders packed and writes the container it returns as the request's media.
+//! A media model's processor lowers a media generation request ([`Processor::process`]): the base
+//! parses the client's request into a [`Video`], its references' containers fetched, and the
+//! processor probes them, resolves what the request generates and how each reference conditions
+//! it, tokenizes the prompt its text encoder reads through the checkpoint's vocabulary
+//! (`base::vocabulary_encode`), and returns the request's record ([`Media`]), which the model
+//! reads in `next` and in every function (`Request::media`). It also states the container of
+//! what its decoders generate ([`Processor::mux`]): once a request's last decode ran, the base
+//! hands it the frames and the soundtrack its decoders packed and writes the container it returns
+//! as the request's media.
 //!
 //! The base keeps everything common to every model: the protocol, tokenization and
 //! detokenization, stop strings, sampling, the decoding of media containers and the assembly of
@@ -38,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::Checkpoint;
 use crate::interface::{self, Interface, output, unknown};
+use crate::request::Media;
 use crate::{Error, Result, abi};
 
 /// A model's request processing, registered at the model's architecture.
@@ -84,6 +91,77 @@ pub trait Processor: Sized + 'static {
         let _ = decoded;
         Err(Error::new("the model generates no media"))
     }
+
+    /// Lowers a media generation request into its record: what it generates, the prompt the
+    /// model's text encoder reads, each reference's role and how the base decodes it, and the
+    /// capacities the deployment `served` computes it in. The references' containers stay the
+    /// client's; the processor reads their facts through the base's media object
+    /// (`evoserve::media::probe`) and tokenizes through the checkpoint's vocabulary.
+    ///
+    /// # Errors
+    ///
+    /// A request the model or the deployment does not serve, naming the request's field at
+    /// fault; the default refuses every request, for a model that generates no media.
+    fn process(&self, video: &Video, served: &Served) -> std::result::Result<Media, Refusal> {
+        let _ = (video, served);
+        Err(Refusal::new("the model generates no media"))
+    }
+}
+
+// NAME-PENDING: `Video`, `Reference`, `ReferenceKind`, `Served`, `process`.
+/// A media generation request as the base parsed it from the client's body (OpenAI's video
+/// request: JSON, or a `multipart/form-data` form), its references' containers fetched.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Video {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    /// The size the client names, `(width, height)` in pixels.
+    pub size: Option<(u32, u32)>,
+    /// The length the client names, in seconds or in frames; at most one of them.
+    pub seconds: Option<f64>,
+    pub num_frames: Option<u32>,
+    pub fps: Option<u32>,
+    /// The seed: the client's, or one the base drew for a request that names none.
+    pub seed: u64,
+    pub num_inference_steps: Option<u32>,
+    pub guidance_scale: Option<f64>,
+    /// The reference media, in request order.
+    pub references: Vec<Reference>,
+    /// `extra_params`, a JSON object; empty when the client sent none.
+    pub extra_params: Vec<u8>,
+}
+
+/// One reference medium of a [`Video`] request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    pub kind: ReferenceKind,
+    /// The container as the client sent it.
+    pub bytes: Vec<u8>,
+    /// The generated frame the reference anchors (`0` the first, `-1` the last); `None` for a
+    /// reference of the whole generation.
+    pub frame_index: Option<i64>,
+    /// Where a video or audio reference starts, in seconds.
+    pub start_time_seconds: Option<f64>,
+}
+
+/// The kind of a reference medium, as the client names it (`type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReferenceKind {
+    Image,
+    Video,
+    Audio,
+}
+
+/// What the deployment serves media requests in, from its options (`video_config`): the sizes
+/// it prepared (the first is a request's that names none), its longest output, the prompt
+/// capacities it captured, and the most condition rows a request may take; `None` where the
+/// deployment states nothing and the model's own bound applies.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Served {
+    pub sizes: Vec<(u32, u32)>,
+    pub max_seconds: Option<f64>,
+    pub text_capacities: Vec<u32>,
+    pub max_condition_rows: Option<u32>,
 }
 
 /// What a media model's decoders generated for one request, packed into the formats the base
@@ -276,12 +354,21 @@ pub trait Processing {
 
     /// `Processor::mux` of the opened processor.
     fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Container>;
+
+    /// `Processor::process` of the opened processor.
+    fn process(
+        &self,
+        processor: &dyn Any,
+        video: &Video,
+        served: &Served,
+    ) -> Result<std::result::Result<Media, Refusal>>;
 }
 
 impl Interface for dyn Processing {
     const NAME: &'static str = "Processor";
-    const METHODS: &'static [&'static str] = &["open", "render", "parse", "mux"];
+    const METHODS: &'static [&'static str] = &["open", "render", "parse", "mux", "process"];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -317,6 +404,13 @@ impl Interface for dyn Processing {
                 let (processor, decoded): (u64, Decoded) = abi::decode(input)?;
 
                 output(&processing.mux(opened(processor), &decoded)?)
+            }
+
+            // process(processor, (video, served)) -> the media record, or why it is refused.
+            4 => {
+                let (processor, (video, served)): (u64, (Video, Served)) = abi::decode(input)?;
+
+                output(&processing.process(opened(processor), &video, &served)?)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -370,6 +464,15 @@ impl<P: Processor> Processing for Typed<P> {
 
     fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Container> {
         Self::processor(processor)?.mux(decoded)
+    }
+
+    fn process(
+        &self,
+        processor: &dyn Any,
+        video: &Video,
+        served: &Served,
+    ) -> Result<std::result::Result<Media, Refusal>> {
+        Ok(Self::processor(processor)?.process(video, served))
     }
 }
 

@@ -90,6 +90,146 @@ impl Forward {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub u64);
 
+// NAME-PENDING: `Media`, `Condition`, `Role`, `Decode`, `AudioDecode`, `Span`, `Vision`,
+// `Capacity`.
+/// A media generation request's record, as its model's processor lowered the client's request
+/// (`Processor::process`): what the request generates, its prompt and its conditions, and the
+/// capacities the deployment computes it in. The base states it to the model in `next` and in
+/// every function's batch ([`Request::media`]); nothing of it changes while the request lives.
+///
+/// The request's progress is not part of it: a media request's calls are its positions, so
+/// [`Request::computed`] counts the calls whose results reached the host and
+/// [`Request::in_flight`] the calls on the device, and the model's `next` maps that count to the
+/// function its next call runs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Media {
+    /// The generated video's width and height, in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The generated video's frames and its frame rate, in frames per second.
+    pub frames: u32,
+    pub fps: u32,
+    /// The seed every draw of the request's noise starts from.
+    pub seed: u64,
+    /// The denoising steps of the request's schedule: one call of the network each.
+    pub steps: u32,
+    /// The temporal units the video decodes in (a VAE's clips): one decode call each, which a
+    /// block of [`Partition::Units`](crate::model::Partition::Units) deals over its ranks.
+    pub units: u32,
+    /// The token ids of the prompt the model's text encoder reads, vision blocks included.
+    pub prompt: Vec<u32>,
+    /// The rows of [`Self::prompt`] that are vision blocks of the conditions, in prompt order.
+    pub vision_spans: Vec<Span>,
+    /// The conditions, in the order the processor lowered them. Their containers travel with the
+    /// request; the base decodes each as [`Condition::decode`] states before a function of it
+    /// runs.
+    pub conditions: Vec<Condition>,
+    /// The denoiser rows the request's conditions take.
+    pub condition_rows: u32,
+    /// The capacities the deployment computes the request in.
+    pub capacity: Capacity,
+}
+
+/// Rows `[first, first + rows)` of a prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub first: u32,
+    pub rows: u32,
+}
+
+/// One condition of a media request: its role, the extents it is read at, and how the base
+/// decodes its container.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Condition {
+    pub role: Role,
+    /// The frames, height and width, in pixels, the condition is read at: one frame for an image,
+    /// none for audio alone.
+    pub frames: u32,
+    pub height: u32,
+    pub width: u32,
+    /// The samples of its soundtrack, per channel, at the model's sample rate; zero without one.
+    pub audio_samples: u32,
+    /// How the base decodes the condition's container into what the model's denoiser reads.
+    pub decode: Decode,
+    /// What the model's text encoder reads of the condition, when the prompt presents it as a
+    /// vision block; `None` for a condition the prompt does not present.
+    pub vision: Option<Vision>,
+}
+
+/// A condition as a vision encoder reads it: the frames of the container at the generated
+/// video's frame rate (one for an image) at `width` by `height`, which the encoder patches into
+/// `grid` (`[time, rows, columns]` patches).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vision {
+    pub grid: [u32; 3],
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<u32>,
+}
+
+/// How a condition relates to the generated video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Role {
+    /// A keyframe anchoring the first generated frame.
+    FirstFrame,
+    /// A keyframe anchoring the last generated frame.
+    LastFrame,
+    /// A reference conditioning the generation as a whole.
+    Reference,
+}
+
+/// How the base decodes a condition's container, as its media object's decoders take it
+/// (`evoserve::media`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Decode {
+    /// An image resized with LANCZOS to `resized` (`(width, height)`), of which the window
+    /// `crop` (`(left, top, width, height)`) is kept: `[height, width, 3]` RGB.
+    Image {
+        resized: (u32, u32),
+        crop: (u32, u32, u32, u32),
+    },
+    /// A video's `frames` frames from `start_frame`, at `fps`, scaled to `width` by `height`:
+    /// `[frames, height, width, 3]` RGB; and its soundtrack, when the model reads one.
+    Video {
+        fps: u32,
+        width: u32,
+        height: u32,
+        start_frame: u32,
+        frames: u32,
+        soundtrack: Option<AudioDecode>,
+    },
+    /// An audio track.
+    Audio(AudioDecode),
+}
+
+/// An audio track's samples as the base decodes them: planar F32 stereo, resampled from
+/// `native_rate` to `target_rate` Hz, `samples` per channel from `start_sample`, of which
+/// `source_samples` are read from the container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDecode {
+    pub native_rate: u32,
+    pub target_rate: u32,
+    pub start_sample: u64,
+    pub source_samples: u64,
+    pub samples: u64,
+}
+
+/// The capacities a deployment computes a media request in: the shapes its graphs are captured
+/// at, which the base chooses from the deployment's options (`video_config`) and states with
+/// each request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capacity {
+    /// The prompt rows of the request's text capacity: the smallest of the deployment's text
+    /// capacities that holds its prompt.
+    pub text_rows: u32,
+    /// The condition rows of the request's rung.
+    pub condition_rows: u32,
+    /// The most condition rows any request of the deployment takes.
+    pub max_condition_rows: u32,
+    /// The most frames any request of the deployment generates.
+    pub max_frames: u32,
+}
+
 /// Lazy guest-side cache for request metadata that is immutable for the life of a request.
 ///
 /// Mutable per-step fields (`generated`, `pending`, `computed`, `in_flight`, `emitted_at`,
@@ -99,6 +239,7 @@ struct ImmutableFields {
     priority: OnceLock<i32>,
     arrived_at: OnceLock<Instant>,
     prompt: OnceLock<u32>,
+    media: OnceLock<Option<Media>>,
 }
 
 impl Clone for ImmutableFields {
@@ -112,6 +253,9 @@ impl Clone for ImmutableFields {
         }
         if let Some(&prompt) = self.prompt.get() {
             let _ = cloned.prompt.set(prompt);
+        }
+        if let Some(media) = self.media.get() {
+            let _ = cloned.media.set(media.clone());
         }
         cloned
     }
@@ -429,6 +573,15 @@ impl Request {
     /// with [`Outputs::with`](crate::model::Outputs::with); empty when the step stated none.
     pub fn output(&self, name: &str) -> Vec<f32> {
         base::request_output(self.id.0, name)
+    }
+
+    /// The record of a media generation request ([`Media`]); `None` for a token request. Served
+    /// in `Model::next`'s view and in every function's batch, read once and kept with the view.
+    pub fn media(&self) -> Option<&Media> {
+        self.cached
+            .media
+            .get_or_init(|| base::request_media(self.id.0))
+            .as_ref()
     }
 }
 

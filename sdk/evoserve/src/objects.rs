@@ -167,12 +167,19 @@ pub trait QueueObject: Send {
     fn group_hit(&self, group: u32, request: u64) -> u32;
 }
 
-/// Request record fields, named outputs, and handler extras read by schedules, models, and probes.
+/// Request record fields, named outputs, handler extras and the record of a media request, read
+/// by schedules, models, and probes.
 #[interface(name = "RequestStore")]
 pub trait RequestStoreObject: Send {
     fn field(&self, request: u64, field: u32) -> u64;
     fn output(&self, request: u64, name: &str) -> Vec<f32>;
     fn extra(&self, request: u64, name: &str) -> Option<String>;
+    /// The record of the media request `request` (`Request::media`); `None` for a token
+    /// request, and from a store that holds no media request (the default).
+    fn media(&self, request: u64) -> Option<crate::request::Media> {
+        let _ = request;
+        None
+    }
 }
 
 /// The arenas of the host and the pages the base holds in each, read by an allocator
@@ -276,7 +283,8 @@ pub trait ObservationObject: Send {
     fn events_snapshot(&self, kinds: &[String], after_id: u64, limit: u32) -> Result<Vec<u8>>;
 }
 
-/// Tokenizer vocabulary lent by the host to request processors that frame and tokenize prompts.
+/// The checkpoint tokenizer's vocabulary, a service the base lends request processors that frame
+/// and tokenize prompts of their own (`Processor::process`).
 #[interface(name = "Vocabulary")]
 pub trait VocabularyObject: Send {
     /// The token identifier whose text is exactly `token`, if present in the vocabulary.
