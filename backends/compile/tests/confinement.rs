@@ -397,6 +397,112 @@ fn a_compile_jobs_memory_bound_counts_its_own_processes_not_the_process_that_sta
     drop(heap);
 }
 
+/// J1, memory, from the program's start: between its fork and its `execve` the program is a copy
+/// of the process that started the child, whose resident pages (an engine's whole heap) it shares
+/// copy-on-write and `VmRSS` counts as its own. Those pages are the starting process's, so a
+/// child whose program holds almost nothing is never ended for them, however long its program
+/// takes to execute.
+///
+/// A loaded host can leave a forked program waiting for a CPU before it executes; the test holds
+/// each program it catches in that state with `SIGSTOP` for several of the base's memory reads.
+#[test]
+fn a_childs_memory_bound_counts_none_of_the_starting_processs_pages_before_its_program_runs() {
+    const CHILDREN: usize = 50;
+    const LIMIT: u64 = 256 << 20;
+
+    // Resident in this process while every child starts: four times the children's bound.
+    let heap = std::hint::black_box(vec![1_u8; 1 << 30]);
+
+    // SAFETY: `gettid` has no preconditions.
+    let starter = unsafe { libc::gettid() };
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let holder = {
+        let running = std::sync::Arc::clone(&running);
+        std::thread::spawn(move || hold_programs_before_execve(starter, &running))
+    };
+
+    let outcomes: Vec<Outcome> = (0..CHILDREN)
+        .map(|_| {
+            Child::new("true", Duration::from_secs(60), LIMIT)
+                .run()
+                .unwrap()
+                .outcome
+        })
+        .collect();
+
+    running.store(false, std::sync::atomic::Ordering::Relaxed);
+    let held = holder.join().unwrap();
+    drop(heap);
+
+    assert!(
+        held > 0,
+        "no program of {CHILDREN} children was caught before its execve"
+    );
+    let ended: Vec<&Outcome> = outcomes
+        .iter()
+        .filter(|outcome| !matches!(outcome, Outcome::Exited(status) if status.success()))
+        .collect();
+    assert!(
+        ended.is_empty(),
+        "{} of {CHILDREN} children ({held} held before their execve) that hold almost nothing \
+         did not run to their end: {ended:?}",
+        ended.len()
+    );
+}
+
+/// Until `running` clears, stops each program of a child the thread `starter` starts that is
+/// still this process's image (forked, not yet executed), keeps it stopped for 200 ms and
+/// continues it, once per program. Returns how many programs it held stopped before their
+/// `execve`.
+fn hold_programs_before_execve(
+    starter: libc::pid_t,
+    running: &std::sync::atomic::AtomicBool,
+) -> usize {
+    let listed = |path: String| -> Vec<libc::pid_t> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .collect()
+    };
+    let image = std::fs::read_link("/proc/self/exe").unwrap();
+    let unexecuted = |pid: libc::pid_t| {
+        std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == image)
+    };
+    let stopped = |pid: libc::pid_t| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, fields)| fields.trim_start().starts_with('T'))
+        })
+    };
+
+    let mut held = std::collections::BTreeSet::new();
+    while running.load(std::sync::atomic::Ordering::Relaxed) {
+        // Each child's reaper is a child of the starting thread, and its program the reaper's.
+        for reaper in listed(format!("/proc/self/task/{starter}/children")) {
+            for program in listed(format!("/proc/{reaper}/task/{reaper}/children")) {
+                if held.contains(&program) || !unexecuted(program) {
+                    continue;
+                }
+                // SAFETY: signals a process of this test's own child.
+                unsafe { libc::kill(program, libc::SIGSTOP) };
+                let began = Instant::now();
+                while !stopped(program) && began.elapsed() < Duration::from_millis(100) {
+                    std::thread::yield_now();
+                }
+                // Stopped while still this process's image: held before its `execve`.
+                if stopped(program) && unexecuted(program) {
+                    held.insert(program);
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                // SAFETY: as above.
+                unsafe { libc::kill(program, libc::SIGCONT) };
+            }
+        }
+    }
+    held.len()
+}
+
 /// A build module whose output holds a named pipe beside its module.
 const PIPE: &[File] = &[File {
     path: "build.py",
