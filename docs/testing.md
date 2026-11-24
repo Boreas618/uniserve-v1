@@ -17,6 +17,7 @@ The plugin's options:
 | `--serve-config FILE` | none | A TOML file of options every test deployment's package states over its own, in its `[package.metadata.evoserve]` |
 | `--time-scale` | `1` | The factor every wait of an end-to-end case is stretched by |
 | `--compile-cache DIR` | none | A directory on this host's own storage whose compile roots the run's sessions share ([Shared compile roots](#shared-compile-roots)); each deployment compiles into its own when unset |
+| `--peer-devices` | every GPU of the second host | The GPUs of a two-host case's second host its daemon runs on, as comma-separated device indices, which it sees as `cuda:0` onwards |
 | `--peer-host` | none | The second host of a two-host case, as an ssh destination, which runs the run's executable at the same path ([Two hosts](#two-hosts)) |
 | `--mooncake-master HOST:PORT` | none | A running Mooncake master, the remote store of the cases that keep host blocks in one; they are skipped without it |
 | `--etcd HOST:PORT` | none | A running etcd's client endpoint (its JSON gateway serves there too), the discovery store the Dynamo cases register their worker in; they are skipped without it |

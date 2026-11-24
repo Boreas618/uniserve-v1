@@ -473,8 +473,10 @@ class Deployments:
         The second host serves a copy of the leader's package, in a package
         directory of the same name, whose options it reads (its ``hosts``,
         join port and storage settings); its engines build the deployment's
-        module from the copy of the module's source the leader sends it. Its daemon runs on `devices` of the host (all of its
-        GPUs without them) under a runtime directory of its own there,
+        module from the copy of the module's source the leader sends it.
+        Its daemon runs on `devices` of the host (the run's ``--peer-devices``
+        without them, every GPU of the host without those) under a runtime
+        directory of its own there,
         which also holds its state directory. A deployment that names a
         transfer calibration names it on every host it serves on, so with
         `calibration` (the path the leader's package names, on this host's
@@ -505,6 +507,7 @@ class Deployments:
                 "XDG_RUNTIME_DIR": runtime,
                 "XDG_STATE_HOME": f"{runtime}/state",
             }
+            devices = host.devices if devices is None else devices
             if devices is not None:
                 declared["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, devices))
             if calibration is not None:

@@ -22,6 +22,8 @@ Options:
 - ``--compile-cache``: a directory of compile roots the run's sessions share
   (:func:`evoserve_testing.deployments.compile_roots`): each session publishes
   into a root of its own there and reads the others' read-only.
+- ``--peer-devices``: the GPUs of the second host its daemon runs on, as
+  device indices; every GPU of that host by default.
 - ``--peer-host``: the second host of a two-host case, an ssh destination
   whose host name this host resolves and which runs the run's executable at
   the path it lies at here.
@@ -98,6 +100,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "mounts the run's executable and this repository at the paths they "
         "lie at here, and whose host name this host resolves as it resolves "
         "this host's",
+    )
+    e2e.addoption(
+        "--peer-devices",
+        type=_device_indices,
+        default=None,
+        help="the GPUs of the second host a two-host case's daemon there runs "
+        "on, as comma-separated device indices, which it sees as cuda:0 "
+        "onwards; every GPU of that host when unset",
     )
     e2e.addoption(
         "--mooncake-master",
@@ -255,7 +265,9 @@ def peer_host(pytestconfig: pytest.Config, evoserve: Path) -> RemoteHost:
     destination = pytestconfig.getoption("peer_host")
     if not destination:
         pytest.skip("a two-host case needs --peer-host")
-    return RemoteHost.of(destination, evoserve)
+    return RemoteHost.of(
+        destination, evoserve, pytestconfig.getoption("peer_devices")
+    )
 
 
 @pytest.fixture(scope="session")

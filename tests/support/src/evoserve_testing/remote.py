@@ -49,17 +49,26 @@ class RemoteHost:
     name: str
     executable: str
     environment: tuple[tuple[str, str], ...] = ()
+    #: The GPUs of the host a two-host case's daemon there runs on, which
+    #: it sees as ``cuda:0`` onwards; every GPU of the host when `None`.
+    devices: tuple[int, ...] | None = None
 
     @classmethod
-    def of(cls, destination: str, executable: Path) -> RemoteHost:
+    def of(
+        cls,
+        destination: str,
+        executable: Path,
+        devices: tuple[int, ...] | None = None,
+    ) -> RemoteHost:
         """The host at the ssh destination `destination`, its name read
-        there (``uname -n``), which runs `executable`, the run's own, and
-        the variables of :data:`FORWARDED` this host's environment states.
+        there (``uname -n``), which runs `executable`, the run's own, on its
+        GPUs `devices`, with the variables of :data:`FORWARDED` this host's
+        environment states.
         """  # noqa: D205
         forwarded = tuple(
             (name, os.environ[name]) for name in FORWARDED if name in os.environ
         )
-        named = cls(destination, "", str(executable), forwarded)
+        named = cls(destination, "", str(executable), forwarded, devices)
         return dataclasses.replace(named, name=named.run("uname", "-n").strip())
 
     def evoserve(self, *argv: str) -> list[str]:
