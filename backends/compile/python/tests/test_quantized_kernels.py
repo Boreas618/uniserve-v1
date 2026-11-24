@@ -512,8 +512,25 @@ def fp8_gemm(root, x, x_scale, weight, scale, bias):
     )
     codes = fp8_quantize(root, x, x_scale)
     out = torch.empty(rows, n, dtype=x.dtype, device="cuda")
+    # The product's scratch is the caller's: the 32 MiB a forward offers it.
+    workspace_bytes = 32 << 20
+    workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device="cuda")
     product.launch(
-        out, codes, weight, bias, scale, x_scale, rows, n, k, k, k, n, 1.0
+        out,
+        codes,
+        weight,
+        bias,
+        scale,
+        x_scale,
+        workspace,
+        rows,
+        n,
+        k,
+        k,
+        k,
+        n,
+        workspace_bytes,
+        1.0,
     )
     return out
 
