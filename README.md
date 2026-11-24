@@ -205,6 +205,7 @@ packages/
   schedules/            Schedule packages (`arrival`, `cache-aware`, `chunked-prefill`, `deadline`, `disaggregation`, `hierarchical`, `pd-schedule`, `prefill-share`, `priority`, `reclaim`, `shortest-first`, `speculation`)
   allocators/           Allocator packages (`slab`, `bands`)
   runners/              Runner policy packages (`graph-runner`)
+  tiers/                Storage tier packages (`host-tier`)
   probes/               Built-in and reference probe packages (`latency`, `request-probes`, `step-probes`)
   controllers/          Controller and validation packages (`agreement`, `chunk`, `layout`, `trial`)
   kernels/              Kernel packages (`accept`, `builtin-kernels`)
