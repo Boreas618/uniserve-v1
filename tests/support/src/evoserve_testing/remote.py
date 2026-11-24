@@ -4,14 +4,18 @@ A two-host case runs a deployment across this host and another one, which
 ``--peer-host`` names as an ssh destination reachable without a password
 prompt. A deployment names its hosts by their host names (``uname -n``,
 the package's ``hosts``), and each host resolves the other's name. The other
-host runs the ``evoserve`` its login installs, with its own environment: a
-command is an argument vector of installed programs, run over ssh with no
-variable of this host's environment and no shell text.
+host runs the run's own ``evoserve`` executable, at the path it lies at on
+this host, as it mounts the repository at the same path: no program found on
+its login's search path stands in for the build under test. A command is an
+argument vector run over ssh with no shell text, and with no variable of
+this host's environment but the Hugging Face cache's (:data:`FORWARDED`), so
+that both hosts read the case's checkpoints from one cache.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import os
 import shlex
 import subprocess
 from collections.abc import Iterator, Mapping, Sequence
@@ -25,30 +29,53 @@ SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "LogLevel=ERROR")
 #: How long a short command on the other host may take, in seconds.
 COMMAND_S = 120.0
 
+#: The variables of this host's environment every program on the other host
+#: runs with, when this host states them: where the Hugging Face cache lies
+#: and whether it is read offline. A checkpoint the cases serve is too large
+#: for each host to fetch its own copy of; both hosts mount the cache at one
+#: path, as they mount the repository.
+FORWARDED = ("HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE")
+
 
 @dataclasses.dataclass(frozen=True)
 class RemoteHost:
     """The other host of a two-host case: its ssh destination, as the run's
-    options state it, and its host name, as it states it itself.
+    options state it; its host name, as it states it itself; the ``evoserve``
+    executable it runs; and the variables of this host's environment each
+    program there runs with (:data:`FORWARDED`).
     """  # noqa: D205
 
     destination: str
     name: str
+    executable: str
+    environment: tuple[tuple[str, str], ...] = ()
 
     @classmethod
-    def of(cls, destination: str) -> RemoteHost:
+    def of(cls, destination: str, executable: Path) -> RemoteHost:
         """The host at the ssh destination `destination`, its name read
-        there (``uname -n``).
+        there (``uname -n``), which runs `executable`, the run's own, and
+        the variables of :data:`FORWARDED` this host's environment states.
         """  # noqa: D205
-        named = cls(destination, "")
-        return cls(destination, named.run("uname", "-n").strip())
+        forwarded = tuple(
+            (name, os.environ[name]) for name in FORWARDED if name in os.environ
+        )
+        named = cls(destination, "", str(executable), forwarded)
+        return dataclasses.replace(named, name=named.run("uname", "-n").strip())
+
+    def evoserve(self, *argv: str) -> list[str]:
+        """The command line of the ``evoserve`` command `argv` there."""
+        return [self.executable, *argv]
 
     def _ssh(self, argv: Sequence[str]) -> list[str]:
-        """The ssh command that runs `argv` there.
+        """The ssh command that runs `argv` there, with the forwarded
+        variables.
 
         ssh hands the remote side one command line, so each argument is
         quoted as one word of it.
-        """
+        """  # noqa: D205
+        declared = [f"{name}={value}" for name, value in self.environment]
+        if declared:
+            argv = ["env", *declared, *argv]
         return ["ssh", *SSH_OPTIONS, self.destination, "--", shlex.join(argv)]
 
     def run(self, *argv: str, timeout_s: float = COMMAND_S) -> str:
