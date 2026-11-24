@@ -196,6 +196,8 @@ extend-exclude = [
     "refs",
     "target",
     ".venv",
+    # Upstream source kept as published (NOTICE).
+    "tools/cases/scripts/vendor",
 ]
 
 [tool.ruff.lint]

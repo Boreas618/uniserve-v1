@@ -1,4 +1,4 @@
-"""Lines up the update phases a point's processes logged with its token arrivals.
+"""Lines up the update phases of a point's processes with its token arrivals.
 
 `python3 phases.py BUNDLE SERVER_LOG [--gap-ms MS]` reads the harness bundle
 `BUNDLE` (its requests' token arrivals and each cycle's `E3-CYCLE` line) and
@@ -85,7 +85,9 @@ def commands_of(cycle: dict) -> list[tuple[str, int, int]]:
             commands.append((side, int(part["spawned"]), int(part["ended"])))
     command = cycle.get("command") or {}
     if "spawned" in command and "ended" in command:
-        commands.append(("command", int(command["spawned"]), int(command["ended"])))
+        commands.append(
+            ("command", int(command["spawned"]), int(command["ended"]))
+        )
     return commands
 
 
@@ -104,7 +106,8 @@ def main() -> None:
             for process, phase, began, ended in phases:
                 if began >= start - 1e9 and ended <= end + 1e9:
                     print(
-                        f"  {process:6} {phase:9} at {(began - start) / 1e6:9.1f} ms"
+                        f"  {process:6} {phase:9}"
+                        f" at {(began - start) / 1e6:9.1f} ms"
                         f"  for {(ended - began) / 1e6:9.1f} ms"
                     )
 
