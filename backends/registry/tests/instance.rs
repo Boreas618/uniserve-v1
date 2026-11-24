@@ -3,10 +3,11 @@
 //!   falling back to `evoserve-builtins`;
 //! - handle-table enforcement (`NoHandle`, `WrongInterface`, `ReadOnly`, `Aliased`) on weights,
 //!   `past`, and forbidden `launch` inside `Schedule::pick`;
-//! - custom operator execution with zero host operator fallback (`OperatorBackend::call` removed);
-//! - §5.4 dual registrations (`Tier` host vs mock, `Load` safetensors vs dummy, `Sample`, `Accept`);
-//! - W1 guarantees: WASI import rejection, fuel exhaustion (`Fault::OutOfFuel`), and wall-clock
-//!   epoch deadline (`Fault::EpochTimeout`);
+//! - custom operator execution, with no host operator to fall back on;
+//! - two registrations of one interface (`Tier` host vs mock, `Load` safetensors vs dummy,
+//!   `Sample`, `Accept`);
+//! - the sandbox's guarantees: WASI import rejection, fuel exhaustion (`Fault::OutOfFuel`), and
+//!   wall-clock epoch deadline (`Fault::EpochTimeout`);
 //! - probes, bytecode-rewritten function bracketing, and call spans.
 
 #![cfg(test)]
@@ -1186,8 +1187,8 @@ fn a_call_past_its_fuel_faults_with_out_of_fuel() {
 }
 
 #[test]
-fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
-    // 1. WASI import rejection (W1)
+fn infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
+    // 1. WASI import rejection
     let wasi_wat = format!(
         r#"
         (module
@@ -1204,7 +1205,7 @@ fn w1_infinite_loop_traps_within_epoch_deadline_and_wasi_import_is_rejected() {
         "expected WASI load rejection, got {load_err:?}"
     );
 
-    // 2. Wall-clock epoch deadline triggers even when fuel is huge (W1)
+    // 2. Wall-clock epoch deadline triggers even when fuel is huge
     let launched = Arc::default();
     let objects = model_objects(Arc::clone(&launched));
     let epoch_budget = Budget {

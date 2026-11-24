@@ -1,5 +1,5 @@
-//! The deployment's package: a Rust crate, the root package of the deployment (the architecture documentation
-//! §3.1, §3.2).
+//! The deployment's package: a Rust crate, the root package of the deployment
+//! (`docs/architecture.md`, "The deployment's module"; `docs/configuration.md`).
 //!
 //! `evoserve serve <address>` names one package, a local directory or a git address. Its
 //! `Cargo.toml` states the package's name, which is the deployment's, the packages the
