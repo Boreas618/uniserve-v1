@@ -36,10 +36,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      # The environment is synced without building the project: the `evoserve`
-      # executable's build needs FFmpeg 8.1, which the runner lacks, and the
-      # vendored FFmpeg serves builds that run from cargo's target directory
-      # alone.
+      # The environment is synced without building the project, whose
+      # executables the install job builds and checks.
       - run: uv sync --locked --no-install-project --extra dev --extra test
       - run: .venv/bin/python -m ruff check tests
       - run: .venv/bin/python -m ruff format --check tests
@@ -47,10 +45,9 @@ jobs:
 
   # The source release installed as a user receives it: the tracked files of the revision,
   # unpacked apart from the checkout, installed into a fresh environment, its executables run, its
-  # sysroot and the README's video quickstart package resolved, and its license metadata read with
-  # the source removed (`tools/release/install_check.sh`). The optional `evoserve-media` needs
-  # FFmpeg 8.1 with libx264, which the runner lacks, so this installation holds the other
-  # executables.
+  # sysroot and the README's video quickstart package resolved, its license metadata read, its
+  # contents checked to hold and link no GPL component, and a text deployment prepared without the
+  # media component, with the source removed (`tools/release/install_check.sh`).
   install:
     runs-on: ubuntu-latest
     steps:
@@ -64,4 +61,22 @@ jobs:
       - run: tools/release/install_check.sh HEAD "$RUNNER_TEMP/install"
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          PYTHON: "3.12"
+
+  # The media component, a GPL-3.0-or-later package of its own: its source release made
+  # (`tools/release/media_source.sh`), its package built from that release with Cargo offline and
+  # installed into a fresh environment, and the installed `evoserve-media` run with the FFmpeg and
+  # libx264 it installed, also from another prefix, and its license metadata read
+  # (`tools/release/media_check.sh`). The build compiles FFmpeg and libx264, whose x86-64 kernels
+  # nasm assembles.
+  media:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: astral-sh/setup-uv@v6
+      - run: sudo apt-get update && sudo apt-get install -y nasm
+      # The check builds in a target directory of its own, from the release alone.
+      - run: tools/release/media_check.sh HEAD "$RUNNER_TEMP/media"
+        env:
           PYTHON: "3.12"

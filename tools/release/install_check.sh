@@ -12,13 +12,18 @@
 #   - the README's video quickstart package, which names the interface crate and the MiniMax-H3
 #     package by their paths in that sysroot, to resolve to the sysroot's packages;
 #   - the installed distribution to state `License-Expression: Apache-2.0` and to carry LICENSE
-#     and NOTICE.
+#     and NOTICE;
+#   - the installed distribution to hold no GPL component: no media component (`evoserve-media`),
+#     no FFmpeg or libx264 library, and no installed executable that links one;
+#   - with no media component installed, the preparation of a text deployment (the quickstart's
+#     package, over the repository's tiny Qwen3-MoE checkpoint) to succeed and reach its engine's
+#     start, which a host with no visible device refuses, and a video deployment's start to be
+#     refused by the error that names the media component and how to install it.
 # The installation is left in WORK_DIR/env, which the GPU case of
-# tests/python/e2e/test_installation_http.py serves the README's chat quickstart from.
-# `evoserve-media` is an optional executable (it needs FFmpeg 8.1 with libx264 on the build host)
-# and is exercised only when the installation holds it.
+# tests/python/e2e/test_installation_http.py serves the README's chat quickstart from. The media
+# component is a package of its own, which tools/release/media_check.sh checks.
 #
-# Exits non-zero at the first step that fails.
+# Needs uv, cargo (rustup's) and readelf. Exits non-zero at the first step that fails.
 #   install_check.sh [REVISION] [WORK_DIR]
 set -euo pipefail
 
@@ -35,6 +40,10 @@ git -C "$root" archive "$revision" | tar -x -C "$source_dir"
 
 uv venv --python "$python" "$environment"
 VIRTUAL_ENV="$environment" uv pip install "$source_dir"
+
+# The checkpoint the deployments below serve, kept apart from the source.
+rm -rf "$work/checkpoint"
+cp -r "$source_dir/tests/crates/testkit/data/qwen3/qwen3_moe/bf16" "$work/checkpoint"
 
 # What the installation runs must not come from the unpacked source.
 rm -rf "$source_dir"
@@ -58,9 +67,6 @@ helper() {
     echo "ok    $program runs from the installation"
 }
 helper evoserve-download
-if [[ -e $environment/bin/evoserve-media ]]; then
-    helper evoserve-media
-fi
 
 # The installed executable serves the sysroot beside it, never the source it was built from,
 # which is gone.
@@ -97,8 +103,12 @@ for name in ("evoserve", "minimax-h3"):
         raise SystemExit(f"FAIL: {name} resolves to {manifests[name]}")
 ' "$sysroot"
 echo "ok    the video quickstart package resolves to the sysroot's packages"
+rm -rf "$quickstart"
+trap - EXIT
 
 "$environment/bin/python" -I - <<'PYTHON'
+import re
+import subprocess
 from importlib import metadata
 
 distribution = metadata.distribution("evoserve")
@@ -111,4 +121,89 @@ missing = {"LICENSE", "NOTICE"} - names
 if missing:
     raise SystemExit(f"FAIL: the distribution does not carry {sorted(missing)}")
 print("ok    the distribution states Apache-2.0 and carries LICENSE and NOTICE")
+
+# The GPL components: the media component, and FFmpeg's and libx264's libraries, by file and by
+# what an installed executable links.
+gpl = re.compile(r"^(evoserve-media|lib(av\w+|sw\w+|postproc|x264)\.so(\.\d+)*)$")
+held = [str(path) for path in distribution.files or [] if gpl.match(path.name)]
+if held:
+    raise SystemExit(f"FAIL: the distribution holds GPL components {held}")
+for path in distribution.files or []:
+    file = path.locate()
+    with open(file, "rb") as opened:
+        if opened.read(4) != b"\x7fELF":
+            continue
+    dynamic = subprocess.run(
+        ["readelf", "--dynamic", file], capture_output=True, text=True, check=True
+    ).stdout
+    needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dynamic)
+    linked = [library for library in needed if gpl.match(library)]
+    if linked:
+        raise SystemExit(f"FAIL: {path} links GPL components {linked}")
+print("ok    the distribution holds and links no GPL component")
 PYTHON
+
+# A deployment's package as a user writes it (README, Quickstart), serving `model`, in `$work/$1`.
+package() {
+    local name=$1 model=$2
+    rm -rf "${work:?}/$name"
+    mkdir -p "$work/$name/src"
+    echo 'fn main() {}' > "$work/$name/src/main.rs"
+    cat > "$work/$name/Cargo.toml" <<TOML
+[package]
+name = "$name"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata.evoserve]
+model = "$model"
+admin_config = { host = "127.0.0.1", port = 0 }
+
+[workspace]
+TOML
+}
+
+# `evoserve serve` of the package `$1` with no device visible and no media component reachable:
+# PATH holds the installation, the toolchain cargo reads the package with, and the system's
+# programs. Prints what it wrote; the start ends with an error, so the status is not checked.
+serve() {
+    local cargo
+    cargo=$(dirname "$(command -v cargo)")
+    env -u EVOSERVE_MEDIA_BIN \
+        PATH="$environment/bin:$cargo:/usr/bin:/bin" \
+        CUDA_VISIBLE_DEVICES= \
+        XDG_RUNTIME_DIR="$runtime" XDG_STATE_HOME="$runtime" \
+        timeout 300 "$environment/bin/evoserve" serve "$work/$1" 2>&1 || true
+}
+# The deployments' runtime directory, on a short path as a user's runtime directory is: the
+# sockets in it are bound by their paths, which a Unix socket address bounds to 107 bytes.
+runtime=$(mktemp -d /tmp/evoserve-install-check.XXXXXX)
+trap 'rm -rf "$runtime"' EXIT
+
+# The text quickstart: its preparation needs no media component, and its start goes on to the
+# engine's, which a host with no visible device refuses.
+package text "$work/checkpoint"
+output=$(serve text)
+if [[ $output != *"failed to start the EvoServe engine"* || $output == *evoserve-media* ]]; then
+    printf '%s\n' "$output" >&2
+    echo "FAIL: the text deployment's preparation did not reach its engine's start" >&2
+    exit 1
+fi
+echo "ok    a text deployment is prepared without the media component"
+
+# A video deployment (a pipeline checkpoint directory) is refused at its start, by the error that
+# names the media component and how to install it.
+mkdir -p "$work/pipeline"
+echo '{}' > "$work/pipeline/model_index.json"
+package video "$work/pipeline"
+output=$(serve video)
+for stated in "this host cannot serve a video deployment" "\`evoserve-media\` is not installed" \
+    "GPL-3.0-or-later" "--features vendored" "EVOSERVE_MEDIA_BIN"; do
+    if [[ $output != *"$stated"* ]]; then
+        printf '%s\n' "$output" >&2
+        echo "FAIL: a video deployment without the media component was not refused naming it" >&2
+        exit 1
+    fi
+done
+echo "ok    a video deployment without the media component is refused, naming how to install it"
