@@ -3,7 +3,7 @@
 (* TLAPS safety proof of the core scheduler (`model/Scheduler.tla`) for    *)
 (* every answer a package may give and every response a backend may send:  *)
 (*   THEOREM CoreInvariant == Spec => []CoreInv                            *)
-(*   THEOREM CoreSafe      == Spec => []Safety  (C1 to C4, R1 to R3, S2)   *)
+(*   THEOREM CoreSafe      == Spec => []Safety  (C1 to C4, R1 to R4, S2)   *)
 (* under `CoreDesign` (no hazard) and `CoreSizes`.                         *)
 (***************************************************************************)
 EXTENDS SchedulerCore, SeqOpsProof, TLAPS
@@ -18,6 +18,9 @@ CoreSizes ==
     /\ MaxPending \in Nat
     /\ MaxSteps \in Nat
     /\ MaxRefused \in Nat
+    /\ TokenBudget \in Nat
+    /\ RequestBudget \in Nat
+    /\ Answers \subseteq Seq(BatchRecs)
 
 ASSUME CoreAssumptions == CoreDesign /\ CoreSizes
 
@@ -215,8 +218,6 @@ LEMMA CoreInitInv == Init => CoreInv
     BY <1>1, <1>2 DEF Init, CoreInv, Depth, Window, Isolation, Order, Members, FreshInv, IdleInv,
                       Flags, None
 
-LEMMA CoreInvSafe == CoreInv => Safety
-  BY DEF CoreInv, Safety, FromCandidates, InOrder, Stated, Watchdog, IdleInv, Flags
 
 -----------------------------------------------------------------------------
 (* The inputs that change no request or batch.                             *)
@@ -487,7 +488,7 @@ LEMMA CoreFinish ==
 LEMMA LentFormed ==
   ASSUME NEW ans, Lent(ans)
   PROVE  Formed(ans)
-  BY DEF Lent, Formed
+  BY DEF Lent, Formed, Ready, ReadyIn
 
 \* The slot of a lent answer that names `r`, and what the decision and `Check` state of it.
 LEMMA AnswerSlot ==
@@ -757,6 +758,392 @@ LEMMA CoreAnswer ==
     <2> QED BY <1>0, <2>1, <2>2 DEF CoreInv, Flags
   <1> QED
     BY <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16 DEF CoreInv
+
+-----------------------------------------------------------------------------
+(* R4: one more piece of work judged against the step under formation      *)
+(* (`Accepts`) agrees with the decision's judgment of the whole step       *)
+(* (`Accepted`). It holds of every step and every piece of work, in every  *)
+(* state whose variables have their types.                                 *)
+
+\* Replacing one element of a sequence changes its sum by the difference of the two.
+LEMMA SumSeqExcept ==
+  ASSUME NEW S, NEW q \in Seq(S), NEW k \in 1..Len(q), NEW e \in S, NEW F(_),
+         \A x \in S : F(x) \in Nat
+  PROVE  SumSeq([q EXCEPT ![k] = e], F) + F(q[k]) = SumSeq(q, F) + F(e)
+  <1> DEFINE t == [q EXCEPT ![k] = e]
+             Gt(acc, i) == acc + F(t[i])
+             Gq(acc, i) == acc + F(q[i])
+             P(m) == m <= Len(q) =>
+                       /\ Fold(m, 0, Gt) \in Nat /\ Fold(m, 0, Gq) \in Nat
+                       /\ Fold(m, 0, Gt) + (IF k <= m THEN F(q[k]) ELSE 0)
+                          = Fold(m, 0, Gq) + (IF k <= m THEN F(e) ELSE 0)
+  <1>1. /\ Len(q) \in Nat /\ t \in Seq(S) /\ Len(t) = Len(q)
+        /\ \A j \in 1..Len(q) : t[j] = IF j = k THEN e ELSE q[j]
+    BY LenProperties, ExceptSeq
+  <1>2. P(0)
+    <2>1. Fold(0, 0, Gt) = 0 /\ Fold(0, 0, Gq) = 0 BY ONLY FoldZero
+    <2> QED BY <2>1 DEF P
+  <1>3. \A m \in Nat : P(m) => P(m + 1)
+    <2> SUFFICES ASSUME NEW m \in Nat, P(m), m + 1 <= Len(q)
+                 PROVE  /\ Fold(m + 1, 0, Gt) \in Nat /\ Fold(m + 1, 0, Gq) \in Nat
+                        /\ Fold(m + 1, 0, Gt) + (IF k <= m + 1 THEN F(q[k]) ELSE 0)
+                           = Fold(m + 1, 0, Gq) + (IF k <= m + 1 THEN F(e) ELSE 0)
+      BY DEF P
+    <2>1. m <= Len(q) /\ m + 1 \in 1..Len(q) BY <1>1
+    <2>2. /\ Fold(m, 0, Gt) \in Nat /\ Fold(m, 0, Gq) \in Nat
+          /\ Fold(m, 0, Gt) + (IF k <= m THEN F(q[k]) ELSE 0)
+             = Fold(m, 0, Gq) + (IF k <= m THEN F(e) ELSE 0)
+      BY <2>1 DEF P
+    <2>3. /\ Fold(m + 1, 0, Gt) = Fold(m, 0, Gt) + F(t[m + 1])
+          /\ Fold(m + 1, 0, Gq) = Fold(m, 0, Gq) + F(q[m + 1])
+      <3>1. HIDE DEF Gt, Gq
+      <3>2. Fold(m + 1, 0, Gt) = Gt(Fold(m, 0, Gt), m + 1) BY ONLY m \in Nat, FoldStep
+      <3>3. Fold(m + 1, 0, Gq) = Gq(Fold(m, 0, Gq), m + 1) BY ONLY m \in Nat, FoldStep
+      <3> QED BY <3>2, <3>3 DEF Gt, Gq
+    <2>4. q[m + 1] \in S /\ q[k] \in S BY <2>1, ElementOfSeq
+    <2>5. F(q[m + 1]) \in Nat /\ F(q[k]) \in Nat /\ F(e) \in Nat BY <2>4
+    <2>6. CASE m + 1 = k
+      <3>1. t[m + 1] = e BY <1>1, <2>1, <2>6
+      <3>2. ~(k <= m) /\ k <= m + 1 BY <2>6
+      <3> QED BY <2>2, <2>3, <2>5, <3>1, <3>2
+    <2>7. CASE m + 1 # k
+      <3>1. t[m + 1] = q[m + 1] BY <1>1, <2>1, <2>7
+      <3>2. (k <= m) <=> (k <= m + 1) BY <2>7
+      <3> QED BY <2>2, <2>3, <2>4, <2>5, <3>1, <3>2
+    <2> QED BY <2>6, <2>7
+  <1>4. HIDE DEF P
+  <1>5. \A m \in Nat : P(m) BY ONLY <1>2, <1>3, NatInduction
+  <1>6. P(Len(q)) BY <1>1, <1>5
+  <1>7. SumSeq(t, F) = Fold(Len(q), 0, Gt)
+    <2>1. \A i \in 1..Len(q) : \A v : v + F(t[i]) = Gt(v, i) BY DEF Gt
+    <2>2. HIDE DEF Gt
+    <2> QED BY <1>1, <2>1, FoldExt DEF SumSeq
+  <1>8. SumSeq(q, F) = Fold(Len(q), 0, Gq)
+    <2>1. \A i \in 1..Len(q) : \A v : v + F(q[i]) = Gq(v, i) BY DEF Gq
+    <2>2. HIDE DEF Gq
+    <2> QED BY <1>1, <2>1, FoldExt DEF SumSeq
+  <1>9. k <= Len(q) BY <1>1
+  <1> QED BY <1>6, <1>7, <1>8, <1>9 DEF P
+
+\* The tokens and the pieces of work of one batch, as `TotalTokens` and `TotalWorks` sum them.
+BatchTokens(b) == SumSeq(b.work, LAMBDA x : x.tokens)
+BatchWorks(b) == Len(b.work)
+
+LEMMA BatchSums ==
+  ASSUME NEW b \in BatchRecs
+  PROVE  BatchTokens(b) \in Nat /\ BatchWorks(b) \in Nat
+  <1>1. b.work \in Seq(Works) BY DEF BatchRecs
+  <1>2. \A x \in Works : x.tokens \in Nat BY DEF Works
+  <1>3. SumSeq(b.work, LAMBDA x : x.tokens) \in Nat BY <1>1, <1>2, SumSeqNat
+  <1> QED BY <1>1, <1>3, LenProperties DEF BatchTokens, BatchWorks
+
+LEMMA TotalsNat ==
+  ASSUME NEW ans \in Seq(BatchRecs)
+  PROVE  /\ TotalTokens(ans) = SumSeq(ans, BatchTokens) /\ TotalTokens(ans) \in Nat
+         /\ TotalWorks(ans) = SumSeq(ans, BatchWorks) /\ TotalWorks(ans) \in Nat
+  <1>1. TotalTokens(ans) = SumSeq(ans, BatchTokens) BY DEF TotalTokens, BatchTokens
+  <1>2. TotalWorks(ans) = SumSeq(ans, BatchWorks) BY DEF TotalWorks, BatchWorks
+  <1>3. /\ \A b \in BatchRecs : BatchTokens(b) \in Nat
+        /\ \A b \in BatchRecs : BatchWorks(b) \in Nat
+    BY BatchSums
+  <1>4. SumSeq(ans, BatchTokens) \in Nat
+    <2>1. HIDE DEF BatchTokens
+    <2> QED BY ONLY ans \in Seq(BatchRecs), <1>3, SumSeqNat
+  <1>5. SumSeq(ans, BatchWorks) \in Nat
+    <2>1. HIDE DEF BatchWorks
+    <2> QED BY ONLY ans \in Seq(BatchRecs), <1>3, SumSeqNat
+  <1> QED BY <1>1, <1>2, <1>4, <1>5
+
+\* The slots of an answer, unfolded.
+LEMMA SlotsDef ==
+  ASSUME NEW ans, NEW x
+  PROVE  x \in Slots(ans) <=> \E j \in 1..Len(ans) : \E k \in 1..Len(ans[j].work) : x = <<j, k>>
+  BY DEF Slots
+
+\* `trial` is the step `prop` with work `w` added on group `g` at slot `n`: its slots are those of
+\* `prop` holding the same work in batches of the same groups, and `n`; a batch beyond `prop`'s is
+\* `n`'s, of a group `prop` holds no batch of; its totals are `prop`'s and `w`'s.
+Grown(prop, trial, g, w, n) ==
+    /\ trial \in Seq(BatchRecs)
+    /\ n \in Slots(trial) /\ n \notin Slots(prop)
+    /\ WorkAt(trial, n[1], n[2]) = w /\ trial[n[1]].group = g
+    /\ \A x : x \in Slots(trial) <=> x \in Slots(prop) \/ x = n
+    /\ \A x \in Slots(prop) : WorkAt(trial, x[1], x[2]) = WorkAt(prop, x[1], x[2])
+    /\ \A i \in 1..Len(prop) : i \in 1..Len(trial) /\ trial[i].group = prop[i].group
+    /\ \A i \in 1..Len(trial) : i \in 1..Len(prop) \/ (i = n[1] /\ ~Holds(prop, g))
+    /\ TotalTokens(trial) = TotalTokens(prop) + w.tokens
+    /\ TotalWorks(trial) = TotalWorks(prop) + 1
+
+\* Work added to a batch the step holds.
+LEMMA TrialHeld ==
+  ASSUME NEW prop \in Seq(BatchRecs), NEW g \in Groups, NEW w \in Works,
+         NEW i \in 1..Len(prop), prop[i].group = g
+  PROVE  Grown(prop, [prop EXCEPT ![i] = [group |-> g, work |-> Append(prop[i].work, w)]], g, w,
+                <<i, Len(prop[i].work) + 1>>)
+  <1> DEFINE b == prop[i]
+             nb == [group |-> g, work |-> Append(b.work, w)]
+             trial == [prop EXCEPT ![i] = nb]
+             n == <<i, Len(b.work) + 1>>
+  <1>1. b \in BatchRecs /\ b.work \in Seq(Works) /\ Len(b.work) \in Nat
+    BY ElementOfSeq, LenProperties DEF BatchRecs
+  <1>2. /\ Append(b.work, w) \in Seq(Works) /\ Len(Append(b.work, w)) = Len(b.work) + 1
+        /\ \A k \in 1..Len(b.work) : Append(b.work, w)[k] = b.work[k]
+        /\ Append(b.work, w)[Len(b.work) + 1] = w
+    BY <1>1, AppendProperties
+  <1>3. nb \in BatchRecs BY <1>2 DEF BatchRecs
+  <1>4. /\ trial \in Seq(BatchRecs) /\ Len(trial) = Len(prop)
+        /\ \A j \in 1..Len(prop) : trial[j] = IF j = i THEN nb ELSE prop[j]
+    BY <1>3, ExceptSeq
+  <1>5. \A j \in 1..Len(prop) : trial[j].group = prop[j].group BY <1>4
+  <1>6. \A x : x \in Slots(trial) <=> x \in Slots(prop) \/ x = n
+    <2> SUFFICES ASSUME NEW x
+                 PROVE  (\E j \in 1..Len(trial) : \E k \in 1..Len(trial[j].work) : x = <<j, k>>)
+                        <=> (\E j \in 1..Len(prop) : \E k \in 1..Len(prop[j].work) : x = <<j, k>>)
+                            \/ x = n
+      BY SlotsDef
+    <2>1. \A j \in 1..Len(prop) : j # i => Len(trial[j].work) = Len(prop[j].work) BY <1>4
+    <2>2. Len(trial[i].work) = Len(b.work) + 1 BY <1>2, <1>4
+    <2>3. 1..Len(trial[i].work) = (1..Len(b.work)) \cup {Len(b.work) + 1} BY <1>1, <2>2
+    <2> QED BY <1>4, <2>1, <2>3
+  <1>7. n \in Slots(trial) /\ n \notin Slots(prop)
+    <2>1. n \in Slots(trial) BY <1>6
+    <2>2. ~\E k \in 1..Len(b.work) : n = <<i, k>> BY <1>1
+    <2>3. \A j \in 1..Len(prop) : \A k \in 1..Len(prop[j].work) : n = <<j, k>> => j = i
+      OBVIOUS
+    <2> QED BY <2>1, <2>2, <2>3, SlotsDef
+  <1>8. \A x \in Slots(prop) : WorkAt(trial, x[1], x[2]) = WorkAt(prop, x[1], x[2])
+    <2> SUFFICES ASSUME NEW j \in 1..Len(prop), NEW k \in 1..Len(prop[j].work)
+                 PROVE  trial[j].work[k] = prop[j].work[k]
+      BY SlotsDef DEF WorkAt
+    <2>1. CASE j = i BY <1>2, <1>4, <2>1
+    <2>2. CASE j # i BY <1>4, <2>2
+    <2> QED BY <2>1, <2>2
+  <1>9. WorkAt(trial, n[1], n[2]) = w /\ trial[n[1]].group = g
+    BY <1>2, <1>4 DEF WorkAt
+  <1>10. TotalTokens(trial) = TotalTokens(prop) + w.tokens
+    <2>1. TotalTokens(trial) = SumSeq(trial, BatchTokens) /\ TotalTokens(trial) \in Nat
+          /\ TotalTokens(prop) = SumSeq(prop, BatchTokens) /\ TotalTokens(prop) \in Nat
+      BY <1>4, TotalsNat
+    <2>2. BatchTokens(nb) = BatchTokens(b) + w.tokens /\ BatchTokens(b) \in Nat
+      <3>1. SumSeq(Append(b.work, w), LAMBDA x : x.tokens)
+            = SumSeq(b.work, LAMBDA x : x.tokens) + w.tokens
+        BY <1>1, SumSeqAppend
+      <3> QED BY <1>1, <3>1, BatchSums DEF BatchTokens
+    <2>3. SumSeq(trial, BatchTokens) + BatchTokens(b) = SumSeq(prop, BatchTokens) + BatchTokens(nb)
+      <3>1. \A x \in BatchRecs : BatchTokens(x) \in Nat BY BatchSums
+      <3>2. SumSeq([prop EXCEPT ![i] = nb], BatchTokens) + BatchTokens(prop[i])
+            = SumSeq(prop, BatchTokens) + BatchTokens(nb)
+        <4>1. HIDE DEF BatchTokens, nb
+        <4> QED BY ONLY prop \in Seq(BatchRecs), i \in 1..Len(prop), <1>3, <3>1, SumSeqExcept
+      <3> QED BY <3>2
+    <2>4. w.tokens \in Nat BY DEF Works
+    <2> QED BY <2>1, <2>2, <2>3, <2>4
+  <1>11. TotalWorks(trial) = TotalWorks(prop) + 1
+    <2>1. TotalWorks(trial) = SumSeq(trial, BatchWorks) /\ TotalWorks(trial) \in Nat
+          /\ TotalWorks(prop) = SumSeq(prop, BatchWorks) /\ TotalWorks(prop) \in Nat
+      BY <1>4, TotalsNat
+    <2>2. BatchWorks(nb) = BatchWorks(b) + 1 /\ BatchWorks(b) \in Nat
+      BY <1>1, <1>2 DEF BatchWorks
+    <2>3. SumSeq(trial, BatchWorks) + BatchWorks(b) = SumSeq(prop, BatchWorks) + BatchWorks(nb)
+      <3>1. \A x \in BatchRecs : BatchWorks(x) \in Nat BY BatchSums
+      <3>2. SumSeq([prop EXCEPT ![i] = nb], BatchWorks) + BatchWorks(prop[i])
+            = SumSeq(prop, BatchWorks) + BatchWorks(nb)
+        <4>1. HIDE DEF BatchWorks, nb
+        <4> QED BY ONLY prop \in Seq(BatchRecs), i \in 1..Len(prop), <1>3, <3>1, SumSeqExcept
+      <3> QED BY <3>2
+    <2> QED BY <2>1, <2>2, <2>3
+  <1>12. \A j \in 1..Len(trial) : j \in 1..Len(prop) BY <1>4
+  <1> QED BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Grown
+
+\* Work added as a batch of its own, of a group the step holds no batch of.
+LEMMA TrialNew ==
+  ASSUME NEW prop \in Seq(BatchRecs), NEW g \in Groups, NEW w \in Works, ~Holds(prop, g)
+  PROVE  Grown(prop, Append(prop, [group |-> g, work |-> <<w>>]), g, w, <<Len(prop) + 1, 1>>)
+  <1> DEFINE nb == [group |-> g, work |-> <<w>>]
+             trial == Append(prop, nb)
+             n == <<Len(prop) + 1, 1>>
+  <1>1. /\ <<w>> \in Seq(Works) /\ Len(<<w>>) = 1 /\ <<w>>[1] = w
+        /\ <<w>> = Append(<<>>, w)
+    <2>1. <<>> \in Seq(Works) BY EmptySeq
+    <2>2. Append(<<>>, w) \in Seq(Works) /\ Len(Append(<<>>, w)) = 1 /\ Append(<<>>, w)[1] = w
+      BY <2>1, AppendProperties, EmptySeq
+    <2>3. <<w>> = Append(<<>>, w)
+      BY <2>2
+    <2> QED BY <2>2, <2>3
+  <1>2. nb \in BatchRecs BY <1>1 DEF BatchRecs
+  <1>3. /\ Len(prop) \in Nat /\ trial \in Seq(BatchRecs) /\ Len(trial) = Len(prop) + 1
+        /\ \A j \in 1..Len(prop) : trial[j] = prop[j]
+        /\ trial[Len(prop) + 1] = nb
+    BY <1>2, AppendProperties, LenProperties
+  <1>4. \A x : x \in Slots(trial) <=> x \in Slots(prop) \/ x = n
+    <2> SUFFICES ASSUME NEW x
+                 PROVE  (\E j \in 1..Len(trial) : \E k \in 1..Len(trial[j].work) : x = <<j, k>>)
+                        <=> (\E j \in 1..Len(prop) : \E k \in 1..Len(prop[j].work) : x = <<j, k>>)
+                            \/ x = n
+      BY SlotsDef
+    <2>1. 1..Len(trial) = (1..Len(prop)) \cup {Len(prop) + 1} BY <1>3
+    <2>2. Len(trial[Len(prop) + 1].work) = 1 BY <1>1, <1>3
+    <2> QED BY <1>3, <2>1, <2>2
+  <1>5. n \in Slots(trial) /\ n \notin Slots(prop)
+    <2>1. n \in Slots(trial) BY <1>4
+    <2>2. \A j \in 1..Len(prop) : \A k \in 1..Len(prop[j].work) : n # <<j, k>> BY <1>3
+    <2> QED BY <2>1, <2>2, SlotsDef
+  <1>6. \A x \in Slots(prop) : WorkAt(trial, x[1], x[2]) = WorkAt(prop, x[1], x[2])
+    BY <1>3, SlotsDef DEF WorkAt
+  <1>7. WorkAt(trial, n[1], n[2]) = w /\ trial[n[1]].group = g
+    BY <1>1, <1>3 DEF WorkAt
+  <1>8. TotalTokens(trial) = TotalTokens(prop) + w.tokens
+    <2>1. TotalTokens(trial) = SumSeq(trial, BatchTokens)
+          /\ TotalTokens(prop) = SumSeq(prop, BatchTokens)
+      BY <1>3, TotalsNat
+    <2>2. SumSeq(trial, BatchTokens) = SumSeq(prop, BatchTokens) + BatchTokens(nb)
+      <3>1. HIDE DEF BatchTokens, nb
+      <3> QED BY <1>2, SumSeqAppend
+    <2>3. BatchTokens(nb) = w.tokens
+      <3>1. SumSeq(Append(<<>>, w), LAMBDA x : x.tokens)
+            = SumSeq(<<>>, LAMBDA x : x.tokens) + w.tokens
+        <4>1. <<>> \in Seq(Works) BY EmptySeq
+        <4> QED BY <4>1, SumSeqAppend
+      <3>2. SumSeq(<<>>, LAMBDA x : x.tokens) = 0 BY SumSeqEmpty
+      <3>3. w.tokens \in Nat BY DEF Works
+      <3> QED BY <1>1, <3>1, <3>2, <3>3 DEF BatchTokens
+    <2> QED BY <2>1, <2>2, <2>3
+  <1>9. TotalWorks(trial) = TotalWorks(prop) + 1
+    <2>1. TotalWorks(trial) = SumSeq(trial, BatchWorks)
+          /\ TotalWorks(prop) = SumSeq(prop, BatchWorks)
+      BY <1>3, TotalsNat
+    <2>2. SumSeq(trial, BatchWorks) = SumSeq(prop, BatchWorks) + BatchWorks(nb)
+      <3>1. HIDE DEF BatchWorks, nb
+      <3> QED BY <1>2, SumSeqAppend
+    <2>3. BatchWorks(nb) = 1 BY <1>1 DEF BatchWorks
+    <2> QED BY <2>1, <2>2, <2>3
+  <1>10. \A j \in 1..Len(trial) : j \in 1..Len(prop) \/ (j = n[1] /\ ~Holds(prop, g))
+    BY <1>3
+  <1> QED BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Grown
+
+LEMMA TrialGrown ==
+  ASSUME NEW prop \in Seq(BatchRecs), NEW g \in Groups, NEW w \in Works,
+         NEW trial \in Trials(prop, g, w)
+  PROVE  \E n : Grown(prop, trial, g, w, n)
+  <1>1. CASE Holds(prop, g)
+    <2>1. PICK i \in 1..Len(prop) :
+            /\ prop[i].group = g
+            /\ trial = [prop EXCEPT ![i] = [group |-> g, work |-> Append(prop[i].work, w)]]
+      BY <1>1 DEF Trials
+    <2> QED BY <2>1, TrialHeld
+  <1>2. CASE ~Holds(prop, g)
+    <2>1. trial = Append(prop, [group |-> g, work |-> <<w>>]) BY <1>2 DEF Trials
+    <2> QED BY <1>2, <2>1, TrialNew
+  <1> QED BY <1>1, <1>2
+
+\* `Accepts` agrees with `Accepted` on a grown step.
+LEMMA IncrementalTrial ==
+  ASSUME TypeOK, NEW prop \in Seq(BatchRecs), NEW g \in Groups, NEW w \in Works,
+         NEW trial, NEW n, Grown(prop, trial, g, w, n)
+  PROVE  /\ ~Accepts(prop, g, w) => ~Accepted(trial)
+         /\ Accepts(prop, g, w) /\ Accepted(prop) => Accepted(trial)
+  <1>0. /\ trial \in Seq(BatchRecs)
+        /\ n \in Slots(trial) /\ n \notin Slots(prop)
+        /\ WorkAt(trial, n[1], n[2]) = w /\ trial[n[1]].group = g
+        /\ \A x : x \in Slots(trial) <=> x \in Slots(prop) \/ x = n
+        /\ \A x \in Slots(prop) : WorkAt(trial, x[1], x[2]) = WorkAt(prop, x[1], x[2])
+        /\ \A i \in 1..Len(prop) : i \in 1..Len(trial) /\ trial[i].group = prop[i].group
+        /\ \A i \in 1..Len(trial) : i \in 1..Len(prop) \/ (i = n[1] /\ ~Holds(prop, g))
+        /\ TotalTokens(trial) = TotalTokens(prop) + w.tokens
+        /\ TotalWorks(trial) = TotalWorks(prop) + 1
+    BY DEF Grown
+  <1>a. /\ TotalTokens(prop) \in Nat /\ TotalWorks(prop) \in Nat
+        /\ w.tokens \in Nat /\ w.req \in Requests
+        /\ pending[w.req] \in Nat
+    BY TotalsNat DEF Works, TypeOK
+  <1>b. n[1] \in 1..Len(trial) BY <1>0, SlotsDef
+  <1>c. \A x \in Slots(prop) : x[1] \in 1..Len(prop) BY SlotsDef
+  <1>1. ASSUME Accepted(trial) PROVE Accepts(prop, g, w)
+    <2>0. Formed(trial) /\ Check(trial) BY <1>1 DEF Accepted
+    <2>1. Holds(prop, g) \/ FreeIn(queue, g)
+      BY <1>0, <1>b, <2>0 DEF Formed
+    <2>2. Ready(w.req) /\ 1 <= w.tokens
+      BY <1>0, <2>0 DEF Formed
+    <2>3. ~Mentioned(prop, w.req)
+      <3> SUFFICES ASSUME NEW x \in Slots(prop), WorkAt(prop, x[1], x[2]).req = w.req PROVE FALSE
+        BY DEF Mentioned
+      <3>1. x \in Slots(trial) /\ x # n /\ WorkAt(trial, x[1], x[2]).req = w.req BY <1>0
+      <3> QED BY <1>0, <2>0, <3>1 DEF Formed
+    <2>4. group[w.req] \in {None, g} /\ w.tokens <= pending[w.req]
+      BY <1>0, <2>0 DEF Check
+    <2>5. TotalTokens(prop) + w.tokens <= TokenBudget /\ TotalWorks(prop) + 1 <= RequestBudget
+      BY <1>0, <2>0 DEF Check
+    <2> QED BY <2>1, <2>2, <2>3, <2>4, <2>5 DEF Accepts
+  <1>2. ASSUME Accepts(prop, g, w), Accepted(prop) PROVE Accepted(trial)
+    <2>0. /\ Holds(prop, g) \/ FreeIn(queue, g)
+          /\ Ready(w.req) /\ ~Mentioned(prop, w.req) /\ 1 <= w.tokens
+          /\ group[w.req] \in {None, g} /\ w.tokens <= pending[w.req]
+          /\ TotalTokens(prop) + w.tokens <= TokenBudget /\ TotalWorks(prop) + 1 <= RequestBudget
+      BY <1>2 DEF Accepts
+    <2>p. Formed(prop) /\ Check(prop) BY <1>2 DEF Accepted
+    <2>1. \A i \in 1..Len(trial) : FreeIn(queue, trial[i].group)
+      <3> SUFFICES ASSUME NEW i \in 1..Len(trial) PROVE FreeIn(queue, trial[i].group) OBVIOUS
+      <3>1. CASE i \in 1..Len(prop) BY <1>0, <2>p, <3>1 DEF Formed
+      <3>2. CASE i = n[1] /\ ~Holds(prop, g) BY <1>0, <2>0, <3>2
+      <3> QED BY <1>0, <3>1, <3>2
+    <2>2. \A i, j \in 1..Len(trial) : i # j => trial[i].group # trial[j].group
+      <3> SUFFICES ASSUME NEW i \in 1..Len(trial), NEW j \in 1..Len(trial), i # j
+                   PROVE  trial[i].group # trial[j].group OBVIOUS
+      <3>1. CASE i \in 1..Len(prop) /\ j \in 1..Len(prop) BY <1>0, <2>p, <3>1 DEF Formed
+      <3>2. CASE i \in 1..Len(prop) /\ j = n[1] /\ ~Holds(prop, g) BY <1>0, <3>2 DEF Holds
+      <3>3. CASE j \in 1..Len(prop) /\ i = n[1] /\ ~Holds(prop, g) BY <1>0, <3>3 DEF Holds
+      <3> QED BY <1>0, <3>1, <3>2, <3>3
+    <2>3. \A x \in Slots(trial) : Ready(WorkAt(trial, x[1], x[2]).req)
+                                  /\ 1 <= WorkAt(trial, x[1], x[2]).tokens
+      <3> SUFFICES ASSUME NEW x \in Slots(trial)
+                   PROVE  Ready(WorkAt(trial, x[1], x[2]).req) /\ 1 <= WorkAt(trial, x[1], x[2]).tokens
+        OBVIOUS
+      <3>1. CASE x = n BY <1>0, <2>0, <3>1
+      <3>2. CASE x \in Slots(prop) BY <1>0, <2>p, <3>2 DEF Formed
+      <3> QED BY <1>0, <3>1, <3>2
+    <2>4. \A x, y \in Slots(trial) : x # y => WorkAt(trial, x[1], x[2]).req # WorkAt(trial, y[1], y[2]).req
+      <3> SUFFICES ASSUME NEW x \in Slots(trial), NEW y \in Slots(trial), x # y
+                   PROVE  WorkAt(trial, x[1], x[2]).req # WorkAt(trial, y[1], y[2]).req OBVIOUS
+      <3>1. CASE x \in Slots(prop) /\ y \in Slots(prop) BY <1>0, <2>p, <3>1 DEF Formed
+      <3>2. CASE x \in Slots(prop) /\ y = n BY <1>0, <2>0, <3>2 DEF Mentioned
+      <3>3. CASE y \in Slots(prop) /\ x = n BY <1>0, <2>0, <3>3 DEF Mentioned
+      <3> QED BY <1>0, <3>1, <3>2, <3>3
+    <2>5. Formed(trial) BY <1>0, <2>1, <2>2, <2>3, <2>4 DEF Formed
+    <2>6. \A x \in Slots(trial) :
+            LET u == WorkAt(trial, x[1], x[2]) IN
+            /\ group[u.req] \in {None, trial[x[1]].group}
+            /\ u.tokens <= pending[u.req]
+      <3> SUFFICES ASSUME NEW x \in Slots(trial)
+                   PROVE  /\ group[WorkAt(trial, x[1], x[2]).req] \in {None, trial[x[1]].group}
+                          /\ WorkAt(trial, x[1], x[2]).tokens <= pending[WorkAt(trial, x[1], x[2]).req]
+        OBVIOUS
+      <3>1. CASE x = n BY <1>0, <2>0, <3>1
+      <3>2. CASE x \in Slots(prop)
+        <4>1. trial[x[1]].group = prop[x[1]].group BY <1>0, <1>c, <3>2
+        <4> QED BY <1>0, <2>p, <3>2, <4>1 DEF Check
+      <3> QED BY <1>0, <3>1, <3>2
+    <2>7. TotalTokens(trial) <= TokenBudget /\ TotalWorks(trial) <= RequestBudget
+      BY <1>0, <2>0
+    <2>8. Check(trial) BY <2>6, <2>7 DEF Check
+    <2> QED BY <2>5, <2>8 DEF Accepted
+  <1> QED BY <1>1, <1>2
+
+\* R4 of every step and every piece of work, in every typed state.
+LEMMA IncrementalHolds ==
+  ASSUME TypeOK
+  PROVE  Incremental
+  <1> SUFFICES ASSUME NEW prop \in Answers, NEW g \in Groups, NEW w \in Probes,
+                      NEW trial \in Trials(prop, g, w)
+               PROVE  /\ ~Accepts(prop, g, w) => ~Accepted(trial)
+                      /\ Accepts(prop, g, w) /\ Accepted(prop) => Accepted(trial)
+    BY DEF Incremental, IncrementalAt
+  <1>1. prop \in Seq(BatchRecs) OBVIOUS
+  <1>2. w \in Works BY DEF Probes, Works
+  <1>3. PICK n : Grown(prop, trial, g, w, n) BY <1>1, <1>2, TrialGrown
+  <1> QED BY <1>1, <1>2, <1>3, IncrementalTrial
+
+LEMMA CoreInvSafe == CoreInv => Safety
+  BY IncrementalHolds DEF CoreInv, Safety, FromCandidates, InOrder, Stated, Watchdog, IdleInv, Flags
 
 -----------------------------------------------------------------------------
 (* Assembly.                                                               *)

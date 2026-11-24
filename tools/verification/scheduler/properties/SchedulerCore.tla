@@ -17,6 +17,11 @@
 (*   request's last launch.                                                *)
 (* - S2 `Watchdog`: a ready request passed over more than `Stall` steps in *)
 (*   a row faults the schedule (`Stalled`).                                *)
+(* - R4 `Incremental`: the judgment of one more piece of work against the  *)
+(*   step under formation (`Accepts`) agrees with the decision's judgment  *)
+(*   of the whole step: a refused piece makes every step holding it one    *)
+(*   the decision refuses, and an accepted piece added to a step the       *)
+(*   decision accepts gives a step it accepts.                             *)
 (***************************************************************************)
 EXTENDS Scheduler
 
@@ -59,6 +64,18 @@ Stated == ~h.restated
 
 Watchdog == (\E r \in Requests : idle[r] > Stall) => h.stalled
 
+\* R4 of one step `prop`, group `g` and work `w` (`Scheduler::accepts`' postcondition).
+IncrementalAt(prop, g, w) ==
+    \A trial \in Trials(prop, g, w) :
+        /\ ~Accepts(prop, g, w) => ~Accepted(trial)
+        /\ Accepts(prop, g, w) /\ Accepted(prop) => Accepted(trial)
+
+\* The pieces of work TLC asks about: every request, up to one token more than a statement holds.
+Probes == [req : Requests, tokens : 0..(MaxPending + 1)]
+
+\* R4 over the answers of the configuration, taken as the steps a package forms.
+Incremental == \A prop \in Answers, g \in Groups, w \in Probes : IncrementalAt(prop, g, w)
+
 Safety ==
     /\ Depth
     /\ Window
@@ -68,6 +85,7 @@ Safety ==
     /\ InOrder
     /\ Stated
     /\ Watchdog
+    /\ Incremental
 
 (***************************************************************************)
 (* Witnesses of reachability: each must be violated in a configuration.    *)
@@ -79,4 +97,14 @@ NoRefusal == refused = 0
 NoPipelined == \A r \in Requests : inflight[r] <= 1
 NoFullGroup == \A g \in Groups : Len(queue[g]) < QueueDepth
 NoDrop == ~h.dropped
+\* R4 is not vacuous: a piece of work is accepted beside a step the decision accepts, and work of
+\* a ready request is refused beside such a step for what the step already holds (the request,
+\* the budget) or for what no candidate states (`Pinned`, `BeyondPending`).
+NoAccepted ==
+    ~\E prop \in Answers, g \in Groups, w \in Probes : Accepted(prop) /\ Accepts(prop, g, w)
+NoRefusedWork ==
+    ~\E prop \in Answers, g \in Groups, w \in Probes :
+        /\ Accepted(prop)
+        /\ Ready(w.req) /\ 1 <= w.tokens /\ FreeIn(queue, g)
+        /\ ~Accepts(prop, g, w)
 =============================================================================

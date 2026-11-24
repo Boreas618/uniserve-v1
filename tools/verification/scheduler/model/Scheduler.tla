@@ -22,7 +22,14 @@
 (* took a timeout for an end, gives the reports that answer nothing        *)
 (* (`FinishStale`), which change nothing but the count of refusals. An     *)
 (* answer of another decision is no value of this one's type, so it is no  *)
-(* action here. Each hazard is switched on by its name in `Hazards`.       *)
+(* action here. `Tick` sets only the clock, which no judgment reads, so it *)
+(* is a stutter here. Each hazard is switched on by its name in `Hazards`. *)
+(*                                                                         *)
+(* While it forms a step, the package may ask whether the scheduler        *)
+(* accepts one more piece of work beside the work it holds so far         *)
+(* (`Scheduler::accepts`, `Accepts`). The query changes nothing, so it is  *)
+(* no action; `Incremental` (`SchedulerCore.tla`) states that it agrees    *)
+(* with the decision's judgment of the whole step (`Accepted`).            *)
 (*                                                                         *)
 (* The watchdog counts a step against a request only while it is `Ready`:  *)
 (* a request stated no positions, or not stated, is no schedule's fault.   *)
@@ -147,6 +154,7 @@ Lent(ans) ==
           /\ w.req \in known
           /\ pending[w.req] > 0
           /\ "NoWindow" \in Hazards \/ inflight[w.req] < CallWindow
+          /\ IF group[w.req] = None THEN AnyFreeIn(queue) ELSE FreeIn(queue, group[w.req])
           /\ 1 <= w.tokens
     /\ \A s, t \in Slots(ans) : s # t => WorkAt(ans, s[1], s[2]).req # WorkAt(ans, t[1], t[2]).req
 
@@ -157,9 +165,7 @@ Formed(ans) ==
     /\ \A i, j \in 1..Len(ans) : i # j => ans[i].group # ans[j].group
     /\ \A s \in Slots(ans) :
           LET w == WorkAt(ans, s[1], s[2]) IN
-          /\ w.req \in known
-          /\ pending[w.req] > 0
-          /\ inflight[w.req] < CallWindow
+          /\ Ready(w.req)
           /\ 1 <= w.tokens
     /\ \A s, t \in Slots(ans) : s # t => WorkAt(ans, s[1], s[2]).req # WorkAt(ans, t[1], t[2]).req
 
@@ -174,6 +180,39 @@ Check(ans) ==
     /\ TotalTokens(ans) <= TokenBudget
     /\ TotalWorks(ans) <= RequestBudget
 
+\* The decision accepts `ans` (`spec_accepted`): an answer of its candidates that `Check` passes,
+\* judged without any hazard.
+Accepted(ans) == Formed(ans) /\ Check(ans)
+
+(***************************************************************************)
+(* One more piece of work judged against the step under formation         *)
+(* (`Scheduler::accepts`, a pure query of the state).                      *)
+(***************************************************************************)
+\* The step `prop` holds a batch of group `g`.
+Holds(prop, g) == \E i \in 1..Len(prop) : prop[i].group = g
+
+\* The steps `prop` with work `w` added on group `g` (`spec_proposed`): appended to a batch of `g`
+\* the step holds, else a batch of its own after the others.
+Trials(prop, g, w) ==
+    IF Holds(prop, g)
+    THEN {[prop EXCEPT ![i] = [group |-> g, work |-> Append(prop[i].work, w)]] :
+             i \in {j \in 1..Len(prop) : prop[j].group = g}}
+    ELSE {Append(prop, [group |-> g, work |-> <<w>>])}
+
+\* Whether the scheduler accepts work `w` on group `g` beside the step `prop`, judged in the order
+\* `Scheduler::accepts` judges it: the group (held by the step, or lent), the request (lent and not
+\* named yet), the token count, `Pinned`, `BeyondPending`, and the budget over the step's totals.
+\* Hazard `Twice` leaves out whether the step names the request already.
+Accepts(prop, g, w) ==
+    /\ Holds(prop, g) \/ FreeIn(queue, g)
+    /\ Ready(w.req)
+    /\ "Twice" \in Hazards \/ ~Mentioned(prop, w.req)
+    /\ 1 <= w.tokens
+    /\ group[w.req] \in {None, g}
+    /\ w.tokens <= pending[w.req]
+    /\ TotalTokens(prop) + w.tokens <= TokenBudget
+    /\ TotalWorks(prop) + 1 <= RequestBudget
+
 \* The batch of an answer that names `r`, and the requests a group's batch names.
 GroupOf(ans, r) == ans[(CHOOSE s \in Slots(ans) : WorkAt(ans, s[1], s[2]).req = r)[1]].group
 LaunchesOn(ans, g) == \E i \in 1..Len(ans) : ans[i].group = g /\ Len(ans[i].work) > 0
@@ -185,11 +224,11 @@ IncIdle(n) == IF n <= Stall THEN n + 1 ELSE n
 
 \* An accepted answer of the step's decision, launching under `step`. Hazard `KeepPending` leaves
 \* the statement a launch used; hazard `NoWatchdog` never faults a schedule that passes a ready
-\* request over.
+\* request over; hazard `NoCheck` accepts every lent answer unjudged.
 Answer(ans) ==
     /\ step < MaxSteps
     /\ Lent(ans)
-    /\ Check(ans)
+    /\ "NoCheck" \in Hazards \/ Check(ans)
     /\ step' = step + 1
     /\ queue' = [g \in Groups |->
                     IF LaunchesOn(ans, g)
@@ -215,6 +254,7 @@ Answer(ans) ==
 \* A lent answer `Check` refuses: refused whole, no step spent.
 PickRefused(ans) ==
     /\ Lent(ans)
+    /\ "NoCheck" \notin Hazards
     /\ ~Check(ans)
     /\ h' = [h EXCEPT !.refusedAnswer = TRUE]
     /\ UNCHANGED <<known, pending, group, inflight, idle, queue, step, refused, fresh>>
