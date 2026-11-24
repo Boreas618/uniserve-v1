@@ -605,9 +605,10 @@ impl Compiler {
     ///
     /// A key the revision's record holds is found in the cache's roots by the key alone: no
     /// compile request is made for it and no compile job runs. Any other key, and a recorded one
-    /// no root holds any more (a root that was cleared), is found or compiled by the compile jobs
-    /// from the request `request` gives for it; each one no root holds is logged as it is
-    /// compiled.
+    /// no root holds any more (a root that was cleared, or a writable root whose module another
+    /// cache directory's compile jobs sealed under their key), is found or compiled by the
+    /// compile jobs from the request `request` gives for it; each one no root holds is logged as
+    /// it is compiled.
     fn directories(
         &self,
         device: DeviceId,
@@ -624,6 +625,25 @@ impl Compiler {
                 if let Some(directory) = cache.find(key) {
                     directories[index] = Some(directory);
                     by_record += 1;
+                    continue;
+                }
+                // A committed module at the key's place that `find` refused does not verify
+                // under this cache directory's sealing key: compile jobs of another cache
+                // directory, which share the writable root, sealed it under theirs (each
+                // side's publication then replaces the other's, and each start compiles what
+                // the other replaced), or its files were altered.
+                let place = cache.writable().join(key.as_str());
+                if place.join(compile::COMMITTED).is_file() {
+                    tracing::warn!(
+                        device = device.0,
+                        %key,
+                        root = %cache.writable().display(),
+                        "a module the revision records is in the writable root under a seal \
+                         this cache directory's key does not verify: another cache directory \
+                         sealed it, or it was altered"
+                    );
+                    requests.push(request(key)?);
+                    asked.push(index);
                     continue;
                 }
                 tracing::warn!(
