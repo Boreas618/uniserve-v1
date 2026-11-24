@@ -531,7 +531,6 @@ impl Bucket {
     /// cache slots and draws come from `prepare_inputs` ([`crate::progress`]), and each takes
     /// [`Self::stride`] tokens of the step.
     pub const PROGRESS: u8 = 1 << 0;
-    // Bit `1 << 1` is retired and not reused.
     /// Auxiliary expert-parallel union join bucket.
     pub const JOIN: u8 = 1 << 2;
     /// Host-side execution bucket outside device graph sizing.

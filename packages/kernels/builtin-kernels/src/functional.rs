@@ -968,7 +968,7 @@ impl Kernel<Sinusoidal> for BuiltinSinusoidal {
 struct BuiltinEulerStep;
 impl Kernel<EulerStep> for BuiltinEulerStep {
     fn launch(&self, a: EulerStepArgs<'_>) -> Result<()> {
-        // Flow-matching Euler step (`crates/nn/src/diffusion.rs`):
+        // The flow-matching Euler step:
         // `out = sample + velocity * (sigma - sigma_next)` accumulated in FP32.
         let mut out = Tensor::temporary(&a.sample.shape(), a.sample.dtype());
         copy(a.sample, &mut out)?;
@@ -981,7 +981,7 @@ impl Kernel<EulerStep> for BuiltinEulerStep {
 struct BuiltinScaleNoise;
 impl Kernel<ScaleNoise> for BuiltinScaleNoise {
     fn launch(&self, a: ScaleNoiseArgs<'_>) -> Result<()> {
-        // Flow-matching initial noise scaling (`crates/nn/src/diffusion.rs`):
+        // The flow-matching scaling of the initial noise:
         // `out = sample + sample * (sigma - 1.0)` accumulated in FP32.
         let mut out = Tensor::temporary(&a.sample.shape(), a.sample.dtype());
         copy(a.sample, &mut out)?;
@@ -994,7 +994,7 @@ impl Kernel<ScaleNoise> for BuiltinScaleNoise {
 struct BuiltinAddNoise;
 impl Kernel<AddNoise> for BuiltinAddNoise {
     fn launch(&self, a: AddNoiseArgs<'_>) -> Result<()> {
-        // Flow-matching noising (`crates/nn/src/diffusion.rs`):
+        // The flow-matching noising:
         // `out = t * sample + (1 - t) * noise` accumulated in FP32.
         let mut out = Tensor::temporary(&a.sample.shape(), a.sample.dtype());
         copy(a.sample, &mut out)?;
@@ -2344,7 +2344,8 @@ impl Kernel<FrameNormPad> for BuiltinFrameNormPad {
             let pixels = height * width;
             let channels_per_group = channels / a.groups;
             let has_affine = a.weight.handle() != 0 && a.bias.handle() != 0;
-            // `Normalization`: 0 = Fused, 1 = Centered, 2 = SinglePixel (`crates/kernels/src/frame/mod.rs`).
+            // The kernel's `Normalization` (`frame/norm_pad/norm_pad.h`): 0 fused, 1 centered, 2 a
+            // single pixel.
             let normalization = if pixels == 1 {
                 2usize
             } else if has_affine {

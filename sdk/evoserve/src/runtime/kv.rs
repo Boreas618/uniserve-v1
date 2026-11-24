@@ -26,7 +26,6 @@ mod serde_medium {
     enum Wire {
         Device,
         Host,
-        #[serde(alias = "store")]
         Remote,
     }
 

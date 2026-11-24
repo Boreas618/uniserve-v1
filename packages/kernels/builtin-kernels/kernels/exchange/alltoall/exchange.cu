@@ -21,7 +21,7 @@
 // the host detects it, as it detects any job that stops progressing: the worker's
 // watchdog reports the stalled job after half `worker_config.watchdog_timeout`,
 // which fails the rank's group, and the group is replaced
-// (`crates/engine/src/worker/watchdog.rs`).
+// (`backends/engine/src/worker/watchdog.rs`).
 //
 // Row safety across launches needs no further flag. A rank starts layer `L + 1`'s
 // dispatch only after its layer `L` combine saw every peer's flag, and a peer sets

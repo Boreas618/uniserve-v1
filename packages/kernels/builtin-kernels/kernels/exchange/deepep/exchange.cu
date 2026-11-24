@@ -85,7 +85,7 @@ static_assert(kSMs <= kFullSMs, "the exchange runs on the device's multiprocesso
 // that never arrives leaves the launch in flight, and the host detects it as it detects any job
 // that stops progressing (the worker's watchdog reports the stalled job after half
 // `worker_config.watchdog_timeout`, which fails the rank's group, and the group is replaced;
-// `crates/engine/src/worker/watchdog.rs`). The largest count is one no wait reaches.
+// `backends/engine/src/worker/watchdog.rs`). The largest count is one no wait reaches.
 constexpr int64_t kTimeoutCycles = std::numeric_limits<int64_t>::max();
 
 // What follows is DeepEP's derivation of its launches from the values above, which its host code

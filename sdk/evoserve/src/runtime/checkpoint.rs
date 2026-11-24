@@ -381,8 +381,7 @@ impl<'checkpoint> Weights<'checkpoint> {
     }
 }
 
-/// Brings one tensor of a model onto the device as the model computes with it (the architecture documentation
-/// §5.1).
+/// Brings one tensor of a model onto the device as the model computes with it.
 ///
 /// A call's key is `load/<load_format>/<element type>`. The first segment is the deployment's
 /// `load_format` option (`safetensors`, `dummy`, etc.): the built-in kernel at

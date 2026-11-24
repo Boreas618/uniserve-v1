@@ -10,8 +10,6 @@
 //! - [`request`]: what the leader daemon submits to an engine process and the
 //!   events it receives back, as the Rust values both ends work with.
 //! - [`report`]: the schedulers' statistics an engine reports to its daemon.
-//! - [`module`]: the package revisions an epoch fills its operators with, the phases
-//!   and slots they fill, and the operators a build has.
 //! - [`checkpoint`]: the root file that states a checkpoint's format and architecture, which
 //!   the leader classifies a launch by and its engines open it by, and the locks of the sources a
 //!   deployment's checkpoints resolved to, which a launch carries and a revision records.
@@ -89,31 +87,6 @@ pub mod process {
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
 pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, TRIAL_SERIES);
-
-/// The version of the engine interface whose records name no engine package: a daemon starts
-/// every engine from its own image, so an epoch's module set, its launch and the configuration it
-/// hands a successor state no `engine` and no `worker_config.engine` or `engine_revision`.
-pub const IMAGE: u32 = 16;
-
-/// The version of the engine interface in which a compute response has several choices, each an
-/// engine request of its own (`ComputeTask::choices`, `TimedEvent::choice`): a completion of
-/// several prompts or samples. An engine whose connection agreed on an earlier version computes
-/// one choice per response.
-pub const CHOICES: u32 = 17;
-
-/// The version of the engine interface in which a speculating deployment's rejection sampling
-/// (vLLM's `rejection_sample_method` and `synthetic_acceptance_length`) is a graph option
-/// (`common::GraphOptions::rejection_sample_method`, `synthetic_acceptance_length`) that a rank's
-/// model reads when it opens, so a change of it is a kernel generation, and `Tune` carries no
-/// acceptance rates (its field 29 reserved). An engine whose connection agreed on an earlier
-/// version reads the rates from every `Tune` and ignores the graph options' method.
-pub const REJECTION_SAMPLING: u32 = 18;
-
-/// The version of the engine interface in which a handler's response may be a subscription to
-/// the events the leader daemon's observation store appends (`HandledBytes::subscription`),
-/// which the daemon notifies of each batch of events (`EngineCommand::notify`). An engine whose
-/// connection agreed on an earlier version refuses a subscription.
-pub const SUBSCRIPTIONS: u32 = 19;
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the

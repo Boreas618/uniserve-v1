@@ -5,7 +5,7 @@ and sequence layout and linked with cuBLASLt into ``module.so``, whose entry
 ``evoserve_launch`` runs one call. The compile cache compiles it by calling
 :func:`compile` with the compile request.
 
-The constants are the kernel's (`crates/kernels/src/attention/dense.rs`):
+The constants are the kernel's (`DenseAttention` and `DenseAttentionVarlen` in `src/functional.rs`):
 
 - ``mask``: ``causal`` or ``dense``, compiled in as the ``evoserve_mask``
   enumerator of that name (``EVOSERVE_MASK``);
