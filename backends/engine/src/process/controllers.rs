@@ -549,9 +549,9 @@ mod tests {
         let options = sample_options(&[]);
         let start = 10_000_000_000;
 
-        // `dynamo.planner` (5 s), `stepping` and `trial` (1 s each), in key order.
+        // `stepping` and `trial` (1 s each), in key order.
         let first = host.tune(&options, periodic(start), Asked::Due(start));
-        assert_eq!(asked(&first), ["dynamo.planner", "stepping", "trial"]);
+        assert_eq!(asked(&first), ["stepping", "trial"]);
         assert_eq!(first.next_ns, Some(start + 1_000_000_000));
 
         let early = host.tune(&options, periodic(start + 1), Asked::Due(start + 1));
@@ -574,7 +574,7 @@ mod tests {
         let start = 10_000_000_000;
         let first = periodic(start);
         let first = host.tune(&options, first.clone(), Asked::of(&first, true));
-        assert_eq!(asked(&first), ["dynamo.planner", "stepping", "trial"]);
+        assert_eq!(asked(&first), ["stepping", "trial"]);
 
         // No controller is due a millisecond later, yet two events reach every one.
         let mut lending = periodic(start + 1_000_000);
@@ -583,7 +583,7 @@ mod tests {
             engine_event(start + 1, 0, "starting"),
         ];
         let tuned = host.tune(&options, lending.clone(), Asked::of(&lending, true));
-        assert_eq!(asked(&tuned), ["dynamo.planner", "stepping", "trial"]);
+        assert_eq!(asked(&tuned), ["stepping", "trial"]);
         let mut stepped = options.clone();
         stepped.max_running_requests += 3;
         assert!(

@@ -1,35 +1,32 @@
-//! Dynamo protocol package: replaces `crates/daemon/src/sidecar/`.
+//! Dynamo's protocols as a package: the deployment as one Dynamo worker.
 //!
-//! Splits Dynamo's three roles into standard EvoServe package interfaces that compile to
-//! `wasm32-unknown-unknown` with zero `reqwest`, `zeromq`, or `tokio` dependency:
-//! - [`DynamoHandler`] (`Handler`): TCP request-plane framing, acknowledgements, bootstrap rooms,
-//!   and response-stream encoding;
-//! - [`DynamoController`] (`Controller`): etcd v3 JSON discovery/planner client and minimal-churn
-//!   prefill/decode role assignment;
-//! - [`DynamoProbe`] (`Probe`): Dynamo `RouterEvent` (XXH3 block hashing) and `ActiveLoad`
-//!   MessagePack + ZMTP 3.0 event encoding.
+//! - [`DynamoHandler`] serves Dynamo's TCP request plane: a frontend or router sends the
+//!   worker's `generate` endpoint a frame of a control header and a token request, and reads back
+//!   the acknowledgement and the response stream ([`plane`], [`wire`]).
+//! - [`Worker`], a controller, registers the worker in Dynamo's discovery through etcd (a lease,
+//!   its model card and its instance, renewed and revoked) and applies the decisions of Dynamo's
+//!   planner to the deployment's replicas ([`worker`]).
+//!
+//! [`register`] registers the request plane alone. A deployment that registers itself in Dynamo
+//! calls [`register_with`] in its `main` with its [`Settings`]: the etcd gateway it reaches
+//! (an entry of its `server_config.egress`), the address frontends reach it at, and its page
+//! size.
+//!
+//! Dynamo's event plane (each worker's KV events and loads, which KV-aware routers subscribe
+//! to) is not published: its publishers listen for subscribers, which no package can.
+//! [`wire`] states its messages.
 
 pub mod etcd;
 pub mod plane;
-pub mod roles;
 pub mod wire;
+pub mod worker;
 
-use std::collections::BTreeMap;
-
-use serde_json::{Value, json};
-use evoserve::controller::Controller;
 use evoserve::handler::{Handler, Output};
-use evoserve::options::Options;
-use evoserve::probe::{Function, Probe, Span};
 use evoserve::request::{Action, Generate, Prompt, Request, SamplingParams, TokenBound};
-use evoserve::time::Duration;
+use serde_json::json;
 
 pub use plane::{Incoming, decode_request_frame, encode_ack, encode_two_part, parse_two_part};
-pub use roles::{Role, assign};
-pub use wire::{
-    BLOCK_SEED, Block, Card, Control, Envelope, Kind, KvData, KvEvent, Load, Removed, RouterEvent,
-    Stored, frames, tokens_hash,
-};
+pub use worker::{Settings, Worker};
 
 /// Extra field storing Dynamo control metadata across `Handler::accept` -> `Handler::respond`.
 const CONTROL_EXTRA: &str = "dynamo.control";
@@ -195,160 +192,16 @@ impl Handler for DynamoHandler {
     }
 }
 
-/// Dynamo planner role-assignment [`Controller`].
-pub struct DynamoController {
-    period: Duration,
-    roles: BTreeMap<u32, Role>,
-    last_decision: Option<i64>,
-}
-
-impl DynamoController {
-    /// Creates a planner controller reconciling every `period_secs` seconds.
-    pub fn new(period_secs: u64) -> Self {
-        Self {
-            period: Duration::from_secs(period_secs.max(1)),
-            roles: BTreeMap::new(),
-            last_decision: None,
-        }
-    }
-
-    /// Applies a planner decision `(decision_id, prefill_workers, decode_workers)` over `replicas`.
-    pub fn apply_decision(
-        &mut self,
-        replicas: &[u32],
-        decision_id: i64,
-        prefill: i64,
-        decode: i64,
-    ) -> Option<BTreeMap<u32, Role>> {
-        if decision_id < 0 || self.last_decision == Some(decision_id) {
-            return None;
-        }
-        self.last_decision = Some(decision_id);
-        let current: BTreeMap<u32, Role> = replicas
-            .iter()
-            .map(|&n| (n, self.roles.get(&n).copied().unwrap_or(Role::Mixed)))
-            .collect();
-        let next = roles::assign(&current, prefill, decode);
-        self.roles.clone_from(&next);
-        Some(next)
-    }
-
-    /// Returns the currently assigned roles.
-    pub fn roles(&self) -> &BTreeMap<u32, Role> {
-        &self.roles
-    }
-}
-
-impl Controller for DynamoController {
-    fn period(&self) -> Duration {
-        self.period
-    }
-
-    fn tune(&mut self, _options: &Options) -> Option<Options> {
-        // Role reconciliation updates discovery via etcd over dialed connections; no static
-        // serving option mutation is required on idle ticks.
-        None
-    }
-}
-
-/// Dynamo KV event & active-load [`Probe`].
-pub struct DynamoProbe {
-    worker_id: u64,
-    publisher_id: u64,
-    sequence: u64,
-    event_id: u64,
-}
-
-impl DynamoProbe {
-    /// Creates a new Dynamo event probe for `worker_id`.
-    pub fn new(worker_id: u64, publisher_id: u64) -> Self {
-        Self {
-            worker_id,
-            publisher_id,
-            sequence: 0,
-            event_id: 0,
-        }
-    }
-
-    /// Encodes a batch of [`RouterEvent`]s as Dynamo's 4-frame MessagePack envelope wrapped in
-    /// ZMTP 3.0 wire bytes.
-    pub fn encode_kv_events(
-        &mut self,
-        published_at_ms: u64,
-        events: &[RouterEvent],
-    ) -> Result<Vec<u8>, String> {
-        let payload = rmp_serde::to_vec_named(events).map_err(|e| e.to_string())?;
-        let env = Envelope {
-            publisher_id: self.publisher_id,
-            sequence: self.sequence,
-            published_at: published_at_ms,
-            topic: wire::KV_EVENTS,
-            payload,
-        };
-        self.sequence = self.sequence.saturating_add(1);
-        let parts = wire::frames(&env).map_err(|e| e.to_string())?;
-        Ok(kv_events::zmtp::encode_multipart(&parts))
-    }
-
-    /// Encodes active worker loads into Dynamo's `kv_metrics` ZMTP 3.0 wire bytes.
-    pub fn encode_loads(
-        &mut self,
-        published_at_ms: u64,
-        loads: &[Load],
-    ) -> Result<Vec<u8>, String> {
-        let payload = serde_json::to_vec(loads).map_err(|e| e.to_string())?;
-        let env = Envelope {
-            publisher_id: self.publisher_id,
-            sequence: self.sequence,
-            published_at: published_at_ms,
-            topic: wire::KV_METRICS,
-            payload,
-        };
-        self.sequence = self.sequence.saturating_add(1);
-        let parts = wire::frames(&env).map_err(|e| e.to_string())?;
-        Ok(kv_events::zmtp::encode_multipart(&parts))
-    }
-
-    /// Allocates the next monotonic Dynamo event identifier.
-    pub fn next_event_id(&mut self) -> u64 {
-        let id = self.event_id;
-        self.event_id = self.event_id.saturating_add(1);
-        id
-    }
-
-    /// Worker identifier advertised in emitted events.
-    pub fn worker_id(&self) -> u64 {
-        self.worker_id
-    }
-}
-
-impl Probe for DynamoProbe {
-    fn enabled(&self, function: &Function) -> bool {
-        function.is("kv.block_event")
-    }
-
-    fn on_close(&mut self, span: &Span) {
-        let record = span.record();
-        if !record.is_empty()
-            && let Ok(val) = serde_json::from_slice::<Value>(&record)
-            && val.get("op").and_then(Value::as_str) == Some("flush")
-        {
-            let _ = self.next_event_id();
-            evoserve::counter!("dynamo_kv_events_flushed_total").increment(1);
-        }
-    }
-}
-
-/// Computes a BLAKE3 hex checksum of a model-card file payload.
-pub fn file_checksum(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
-}
-
-/// Registers the Dynamo `Handler`, `Controller`, and `Probe`.
+/// Registers the request plane's handler at `/dynamo`.
 pub fn register() {
     evoserve::register::handler("/dynamo", DynamoHandler);
-    evoserve::register::controller("dynamo.planner", DynamoController::new(5));
-    evoserve::register::probe("dynamo.events", DynamoProbe::new(0, 1));
+}
+
+/// Registers the request plane and the deployment's Dynamo worker of `settings`, which keeps the
+/// deployment registered in Dynamo's discovery and applies its planner's decisions.
+pub fn register_with(settings: Settings) {
+    register();
+    evoserve::register::controller("dynamo.worker", Worker::new(settings));
 }
 
 #[cfg(test)]
@@ -426,39 +279,10 @@ mod tests {
             ],
         );
         assert!(out.finished);
-        assert!(out.bytes.windows(b"sentinel".len()).any(|w| w == b"sentinel"));
-    }
-
-    #[test]
-    fn dynamo_controller_and_probe_round_trip() {
-        let mut ctrl = DynamoController::new(5);
-        let assigned = ctrl.apply_decision(&[0, 1, 2, 3], 1, 1, 2).unwrap();
-        assert_eq!(assigned[&0], Role::Prefill);
-        assert_eq!(assigned[&1], Role::Decode);
-        assert_eq!(assigned[&2], Role::Decode);
-        assert_eq!(assigned[&3], Role::Mixed);
-        // Duplicate decision id is ignored.
-        assert!(ctrl.apply_decision(&[0, 1, 2, 3], 1, 2, 2).is_none());
-
-        let mut probe = DynamoProbe::new(7, 99);
-        let zmtp_bytes = probe
-            .encode_kv_events(
-                1234,
-                &[RouterEvent {
-                    worker_id: 7,
-                    storage_tier: "device",
-                    residency_domain: "worker",
-                    event: KvEvent {
-                        event_id: 0,
-                        data: KvData::Cleared,
-                        dp_rank: 0,
-                    },
-                }],
-            )
-            .unwrap();
-        let frames = kv_events::zmtp::decode_multipart(&zmtp_bytes).unwrap();
-        assert_eq!(frames.len(), 4);
-        assert_eq!(frames[0], b"kv-events");
-        assert_eq!(file_checksum(b"abc").len(), 64);
+        assert!(
+            out.bytes
+                .windows(b"sentinel".len())
+                .any(|w| w == b"sentinel")
+        );
     }
 }
