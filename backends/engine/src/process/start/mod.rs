@@ -1116,6 +1116,30 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
         elapsed_ms = began.elapsed().as_millis() as u64,
         "every worker captured its buckets"
     );
+
+    // Every graph is instantiated before the ranks serve, each worker on its own thread: no
+    // replay instantiates one on the serving thread, and the bytes of every serving graph are
+    // known when the ranks reserve their standing update rooms (`WeightBinding::reserve_serving`),
+    // which the warm measurement of each process counts the executables in.
+    let began = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let instantiations: Vec<_> = workers
+            .iter()
+            .map(|worker| scope.spawn(|| worker.instantiate()))
+            .collect();
+        instantiations
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(index, instantiation)| match instantiation.join() {
+                Ok(result) => result.with_context(|| format!("rank {index}'s graph instantiation")),
+                Err(_) => bail!("rank {index}'s graph instantiation panicked"),
+            })
+    })?;
+    tracing::info!(
+        workers = workers.len(),
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "every worker instantiated its graphs"
+    );
     Ok(())
 }
 

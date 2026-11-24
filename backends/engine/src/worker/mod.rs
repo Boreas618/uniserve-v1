@@ -999,6 +999,22 @@ impl Worker {
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
+    /// Instantiates every graph of the worker's runners that is not instantiated, each
+    /// measuring the device bytes its instantiation takes (`Graphs::instantiate`): what a start
+    /// does once the warm-up installed every graph, before the rank serves. Returns once the
+    /// worker thread instantiated them.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal of an instantiation, or the close of the queue.
+    pub(crate) fn instantiate(&self) -> Result<()> {
+        self.call("instantiating the warm-up's graphs", |runners| {
+            runners
+                .iter()
+                .try_for_each(|runner| runner.graphs().instantiate())
+        })
+    }
+
     /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every
     /// runner between two batches and hands the buckets to the capture thread, which captures
     /// them while the worker serves; [`Worker::ready`] states when they are installed. A

@@ -88,12 +88,13 @@ pub(crate) struct Work {
     /// Whether every bucket is captured again, whatever its examination finds: CUPTI samples
     /// the generation's graphs otherwise than the serving ones.
     pub(crate) recapture: bool,
-    /// The buckets the serving generation replayed (its working set, Denning 1968), each with
-    /// the device bytes its serving graph's instantiation took: a graph captured for one of them
-    /// beside serving is instantiated here, on the capture thread, stating those bytes, so that
-    /// the serving thread's first replay of it after the switch only launches it. Any other
-    /// bucket's graph is instantiated at its first replay, if one ever comes.
-    pub(crate) working_set: BTreeMap<Key, Option<u64>>,
+    /// The serving generation's resident set (`Graphs::resident`): every bucket whose serving
+    /// graph is instantiated, each with the device bytes its instantiation took. A graph captured
+    /// for one of them beside serving is instantiated here, on the capture thread, stating those
+    /// bytes, so that the serving thread's first replay of it after the switch only launches it.
+    /// Every serving graph is instantiated from the end of the warm-up on, so a generation
+    /// prepared beside serving instantiates every graph it captures here.
+    pub(crate) resident: BTreeMap<Key, u64>,
     /// Set once the generation was rolled back: the thread examines no further bucket of it.
     pub(crate) cancelled: Arc<AtomicBool>,
 }
@@ -501,11 +502,6 @@ fn capture(
             }
         }
     }
-
-    // A rehearsal's memory is held only while its generation is captured.
-    for (_, rehearsal) in instances.values().chain(work.instances.values()) {
-        rehearsal.graphs().release_rehearsal();
-    }
 }
 
 /// Records `bucket`'s CUDA graph on `capture` when the bucket is already examined and all native
@@ -565,12 +561,9 @@ fn capture_bucket(
     let began = Instant::now();
     let first = graphs.first_uses(bucket, serving, &work.kernels, used)?;
     if !first.is_empty() {
-        // At warm-up nothing serves beside the rehearsal, which then runs in the runner's own
-        // region rather than in a second one outside the quota.
-        let alone = work.serving.is_none();
         rehearsal
             .graphs()
-            .rehearse(rehearsal, bucket, &work.kernels, alone)?;
+            .rehearse(rehearsal, bucket, &work.kernels)?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
@@ -582,17 +575,17 @@ fn capture_bucket(
     registry::take_crossings();
     let mut graph = capture.graphs().capture(capture, bucket, &work.kernels)?;
     let crossings = registry::take_crossings();
-    // A graph of a bucket the serving generation replays is instantiated here, beside serving,
-    // so the switch replays it with its launch alone: neither `cuGraphInstantiate` nor a driver
-    // call that waits for the driver's resource lock runs on the serving thread at the switch.
-    // The device bytes it takes are those its serving graph's instantiation took, stated with no
-    // driver call. Any other graph is instantiated at its first replay, whose costs are its own
-    // (`Graphs::replay`).
+    // A graph of a bucket whose serving graph is instantiated is instantiated here, beside
+    // serving, so the switch replays it with its launch alone: neither `cuGraphInstantiate` nor
+    // a driver call that waits for the driver's resource lock runs on the serving thread at the
+    // switch. The device bytes it takes are those its serving graph's instantiation took, stated
+    // with no driver call; they lie in the rank's standing update room. A warm-up's graphs are
+    // instantiated by the worker once every one is installed (`Worker::instantiate`).
     let began = Instant::now();
-    let replayed = work.working_set.get(&(runner, bucket.clone())).copied();
-    let instantiated = match (work.serving.is_some(), device, replayed) {
+    let resident = work.resident.get(&(runner, bucket.clone())).copied();
+    let instantiated = match (work.serving.is_some(), device, resident) {
         (true, Some(device), Some(bytes)) => {
-            graph.instantiate(device, bytes)?;
+            graph.instantiate(device, Some(bytes))?;
             true
         }
         _ => false,

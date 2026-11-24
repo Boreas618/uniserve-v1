@@ -486,10 +486,9 @@ fn capture_examined(
     if rehearse {
         rehearsal
             .graphs()
-            .rehearse(rehearsal, bucket, kernels, false)?;
+            .rehearse(rehearsal, bucket, kernels)?;
     }
     let graph = capture.graphs().capture(capture, bucket, kernels)?;
-    rehearsal.graphs().release_rehearsal();
     Ok(Some(graph))
 }
 

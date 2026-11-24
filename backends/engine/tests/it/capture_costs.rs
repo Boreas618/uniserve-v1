@@ -272,7 +272,7 @@ fn capture_bucket(
     if rehearse {
         rehearsal
             .graphs()
-            .rehearse(rehearsal, bucket, kernels, false)?;
+            .rehearse(rehearsal, bucket, kernels)?;
     }
     let rehearsed = began.elapsed();
 
@@ -355,7 +355,6 @@ fn capture_costs_beside_serving_steps() -> TestResult {
         );
         runner.graphs.install(&bucket, 1, Some(graph))?;
     }
-    rehearsal.graphs().release_rehearsal();
 
     // The steps alone.
     let (_, served) = step(&mut runner, SERVED_ROWS)?;
@@ -444,7 +443,6 @@ fn update_beside(
                         graphs.push(graph);
                     }
                 }
-                rehearsal.graphs().release_rehearsal();
                 Ok((graphs, instances))
             });
 
@@ -493,12 +491,13 @@ fn print_steps(phase: &str, alone: &mut [Duration], beside: &mut [Duration]) {
     );
 }
 
-/// A warm-up's rehearsal runs in the runner's own region and adds no device memory beside it,
-/// so the warm-up's growth beside the storage a quota holds is the graphs' executables alone; a
-/// rehearsal beside a serving generation takes a region of its own as large as the runner's.
+/// A runner's rehearsals run in one region as large as the runner's, made with the first
+/// rehearsal's graphs and shared by every later one: neither a rehearsal nor the rehearsal's
+/// graphs a later generation makes allocate device memory beside the serving graphs (the rehearsal
+/// region of the standing update room).
 #[test]
 #[ignore = "requires a GPU"]
-fn a_warm_up_rehearses_in_the_runner_s_region_and_an_update_in_its_own() -> TestResult {
+fn a_runner_s_rehearsals_share_one_region_made_with_the_first() -> TestResult {
     let mut kernels = Kernels::open()?;
     let profiled = LayeredRunner {
         model: Arc::new(Layered::meta()),
@@ -527,32 +526,34 @@ fn a_warm_up_rehearses_in_the_runner_s_region_and_an_update_in_its_own() -> Test
         )?,
     };
     runner.graphs.profile_run(&runner)?;
-    let rehearsal = runner.capturer(runner.graphs.rehearsal()?)?;
     let bucket = runner.buckets()[0].clone();
     let free = || stream.device().memory_info().map(|memory| memory.free);
 
-    // At warm-up, nothing replays beside the rehearsal: it writes the runner's region.
+    // The first rehearsal's graphs make the region, and a rehearsal runs in it.
     let before = free()?;
-    rehearsal
-        .graphs()
-        .rehearse(&*rehearsal, &bucket, &serving, true)?;
-    let alone = before.saturating_sub(free()?);
+    let first = runner.capturer(runner.graphs.rehearsal()?)?;
+    let made = before.saturating_sub(free()?);
+    first.graphs().rehearse(&*first, &bucket, &serving)?;
 
-    // Beside a serving generation, its region is its own until it is released.
+    // A later generation's rehearsal graphs take what graphs beside the runner's take (their
+    // launching context and stream), and no region of their own.
     let before = free()?;
-    rehearsal
-        .graphs()
-        .rehearse(&*rehearsal, &bucket, &serving, false)?;
-    let beside = before.saturating_sub(free()?);
-    rehearsal.graphs().release_rehearsal();
+    let _beside = runner.capturer(runner.graphs.beside()?)?;
+    let context = before.saturating_sub(free()?);
+    let before = free()?;
+    let later = runner.capturer(runner.graphs.rehearsal()?)?;
+    later.graphs().rehearse(&*later, &bucket, &serving)?;
+    let shared = before.saturating_sub(free()?);
 
     assert!(
-        alone < bytes as u64,
-        "a warm-up rehearsal took {alone} bytes beside the runner's {bytes}-byte region"
+        made >= shared + bytes as u64,
+        "the first rehearsal's graphs took {made} bytes, a later one's {shared}, for a \
+         {bytes}-byte region"
     );
     assert!(
-        beside >= bytes as u64,
-        "a rehearsal beside serving took {beside} bytes for a {bytes}-byte region"
+        shared < context + bytes as u64,
+        "a later rehearsal's graphs took {shared} bytes beside {context} for graphs beside the \
+         runner's and a {bytes}-byte region"
     );
     Ok(())
 }
