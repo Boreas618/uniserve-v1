@@ -1,5 +1,5 @@
 //! The ledger's specification: its state, its invariant, and every transition as a closed form
-//! over the state (`specs/ownership.md` Part II §II.4).
+//! over the state.
 //!
 //! The state follows Atmosphere's flat permission layout: one map from resource to its
 //! authoritative record (the core's `●a`, Definition 2) and one map of fragments (`◯b`), each

@@ -1,5 +1,4 @@
-//! The ledger: the authoritative record of every resource and of every fragment lent out of it
-//! (`specs/ownership.md` §4.2 and Part II §II.4).
+//! The ledger: the authoritative record of every resource and of every fragment lent out of it.
 //!
 //! The core holds, for every resource, an authoritative element of the resource algebra
 //! ([`algebra`]): `Excl(c)` while the resource is whole, `Frac(WHOLE, Named(n))` while it is
@@ -31,7 +30,7 @@
 //!
 //! Every transition is proved in place with Verus to keep the invariant and to perform exactly the
 //! step of [`machine::step`], whose closed forms are in [`model`]; each single-fragment step is a
-//! frame-preserving update (Definition 3). [`theorems`] proves the five theorems of §4.10 over
+//! frame-preserving update (Definition 3). [`theorems`] proves its five theorems over
 //! that specification: plugin independence (generically over any specification with decision
 //! points, and for the ledger, whose decisions are answered with
 //! [`Pick`](crate::decision::Pick)s of the [`Candidates`](crate::decision::Candidates) a decision

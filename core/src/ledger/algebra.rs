@@ -1,4 +1,4 @@
-//! The resource algebra of the ledger (`specs/ownership.md` §4.2, Definition 2).
+//! The resource algebra of the ledger.
 //!
 //! Following Iris, ownership is a partial commutative monoid whose elements combine, with a
 //! validity predicate on the combinations. [`Element`] has three kinds of element besides the unit
