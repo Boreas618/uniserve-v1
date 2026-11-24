@@ -500,7 +500,7 @@ impl Router {
         let mut groups = Vec::with_capacity(slots.len());
         for (index, slot) in slots.iter().enumerate() {
             let mut held_here = Vec::new();
-            let mut load = u32::try_from(slot.running).unwrap_or(u32::MAX);
+            let mut load = slot.running;
             if held == Some(index) {
                 held_here.push(View::new(ViewId(id), Some(index)));
                 load = load.saturating_add(1);

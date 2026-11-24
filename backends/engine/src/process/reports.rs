@@ -611,10 +611,10 @@ impl MainProcess {
 
         // The program a swap replaced, kept ready since: it swaps at the next step, nothing
         // built, compared or instantiated. Any other program drops it.
-        if let Some(kept) = self.kept_program.take() {
-            if kept.target == target {
-                return self.install_program(front, id, kept);
-            }
+        if let Some(kept) = self.kept_program.take()
+            && kept.target == target
+        {
+            return self.install_program(front, id, kept);
         }
 
         self.work(Box::new(move || {
