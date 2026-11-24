@@ -52,6 +52,10 @@ pub struct ExpertShape {
     pub experts: u32,
     pub intermediate: u32,
     pub top: u32,
+    /// The width of a routed token's row, which the exchange moves between ranks: the hidden
+    /// state the experts read, which need not be the width of the model's forward output (a
+    /// hyper-connected model returns several streams of it).
+    pub hidden: u32,
 }
 
 /// A Ulysses sequence split.

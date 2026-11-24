@@ -52,6 +52,7 @@ pub fn sparse_moe(
         experts,
         top: config.num_experts_per_tok,
         renormalize: true,
+        hidden: config.hidden_size,
         block,
     };
 

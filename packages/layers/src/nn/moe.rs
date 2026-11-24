@@ -28,6 +28,9 @@ pub struct Routing {
     pub experts: usize,
     pub top: usize,
     pub renormalize: bool,
+    /// The width of the token rows the block routes: the hidden state its experts read and
+    /// write, which an expert exchange moves between ranks.
+    pub hidden: usize,
     /// The block's name among the deployment's routed blocks (`moe_config.expert_order`), empty
     /// for a block outside the decoder stack.
     pub block: String,
@@ -46,7 +49,8 @@ pub struct Held {
 }
 
 impl Routing {
-    /// Declares the block to the base, each expert `width` columns wide on this rank, and the
+    /// Declares the block to the base, each expert `width` columns wide on this rank over rows
+    /// [`Self::hidden`] wide, and the
     /// experts the rank `mesh` places holds: its window of the block's slots, which the
     /// deployment's expert order of the block fills, or the checkpoint's own order without one.
     ///
@@ -55,7 +59,8 @@ impl Routing {
     /// The base's refusal of the declaration, or an order that is no permutation of the block's
     /// experts.
     pub fn held(&self, mesh: &DeviceMesh, width: usize) -> Result<Held> {
-        let order = evoserve::base::routed(&self.block, self.experts, self.top, width)?;
+        let order =
+            evoserve::base::routed(&self.block, self.experts, self.top, width, self.hidden)?;
         let window = mesh.experts.range(self.experts);
         if order.is_empty() {
             return Ok(Held {

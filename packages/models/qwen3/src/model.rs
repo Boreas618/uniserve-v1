@@ -136,6 +136,7 @@ fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usiz
         experts,
         top: config.num_experts_per_tok,
         renormalize: config.norm_topk_prob,
+        hidden: config.hidden_size,
         block: format!("layers.{layer}.mlp.experts"),
     };
     let columns = width.range(intermediate);
