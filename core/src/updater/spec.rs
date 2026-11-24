@@ -353,7 +353,8 @@ pub open spec fn spec_updater_room_made(pre: SpecUpdater, post: SpecUpdater) -> 
 pub open spec fn spec_updater_relaunched(pre: SpecUpdater, post: SpecUpdater) -> bool {
     &&& spec_updater_inv(post)
     &&& match pre.active {
-        Some(u) if u.stage == Stage::Trial && !u.back => spec_updater_same_or_settled(pre, post),
+        Some(u) if (u.stage == Stage::Trial || u.stage == Stage::Switching) && !u.back =>
+            spec_updater_same_or_settled(pre, post),
         Some(u) if u.stage == Stage::Switching && u.back => {
             ||| {
                 &&& post.active.is_some()

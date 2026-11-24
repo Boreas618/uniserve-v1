@@ -665,8 +665,10 @@ ProgressSwitch(w) ==
               THEN DrainNodes(SetU(w, "draining", TRUE)) ELSE w
         u1 == U(w1)
         \* With a part share the switch ends once every target serves, the previous epoch serving.
-        done == IF Part(u) THEN u1.tserving = DOMAIN u1.targets
+        \* An epoch's switch ends once no target lost on the way is being started again.
+        done == IF Part(u) THEN u1.tserving = DOMAIN u1.targets /\ u1.trelaunchDue = {}
                 ELSE IF u.form = "epoch" THEN u1.draining /\ u1.drained = DOMAIN u1.nodes
+                                             /\ u1.trelaunchDue = {}
                 ELSE u1.acked = DOMAIN u1.nodes
     IN IF ~done THEN w1
        ELSE LET asked == u1.rollbackAsked
@@ -797,8 +799,8 @@ KeepWeights(w, i) ==
                        ELSE Ask(w2, [k |-> "keep", ticket |-> Ticket(w2), host |-> n.host, epoch |-> n.epoch,
                                      toHost |-> u.keeps = "host"])
 
-\* `relaunch_target`: a target engine lost on trial is started again at the target epoch in its
-\* place (a relaunch, whose end is an input); the loss is a notice the controllers read
+\* `relaunch_target`: a target engine lost once the switch began is started again at the target
+\* epoch in its place (a relaunch, whose end is an input); the loss is a notice the controllers read
 \* (`Output::TargetLost`, which the backend keeps, as every notice): whether the trial goes on is
 \* theirs to decide.
 RelaunchTarget(w, j, launch) ==
@@ -837,9 +839,11 @@ Exit(w, host, launch) ==
        ELSE IF at.target
             \* Its node reaped it: the target is proven ended.
             THEN LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
+                 \* Lost once the switch began, on its way to the trial or on it, a target is started
+                 \* again in its place: the controllers read the loss and decide.
                  IN IF u.phase = "preparing" THEN Abandon(w1)
-                    ELSE IF u.phase = "trial" THEN RelaunchTarget(w1, i, launch)
-                    ELSE IF u.phase = "switching" /\ ~u.back THEN RollBack(w1, i)
+                    ELSE IF u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back)
+                    THEN RelaunchTarget(w1, i, launch)
                     ELSE w1
        ELSE LET w1 == SetU(w, "prevExited", u.prevExited \cup {i})
                 \* A previous engine that exited serves no request: it counts as drained.
