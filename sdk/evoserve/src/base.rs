@@ -408,14 +408,15 @@ pub fn checkpoint_file(checkpoint: u32, name: &str) -> Result<Vec<u8>> {
     Proxy::<dyn CheckpointObject>::new(checkpoint).file(name)
 }
 
-/// The token identifier whose text is exactly `token` in `vocabulary`, if any.
-pub fn vocabulary_token_id(vocabulary: u32, token: &str) -> Option<u32> {
-    Proxy::<dyn VocabularyObject>::new(vocabulary).token_id(token)
+/// The token identifier whose text is exactly `token` in the checkpoint tokenizer's vocabulary,
+/// if any: a call of the `Vocabulary` service the base lends a request processor.
+pub fn vocabulary_token_id(token: &str) -> Option<u32> {
+    service::<dyn VocabularyObject>().token_id(token)
 }
 
-/// Encodes `text` through `vocabulary` without adding special tokens.
-pub fn vocabulary_encode(vocabulary: u32, text: &str) -> Result<Vec<u32>> {
-    Proxy::<dyn VocabularyObject>::new(vocabulary).encode(text)
+/// Encodes `text` through the checkpoint's tokenizer without adding special tokens.
+pub fn vocabulary_encode(text: &str) -> Result<Vec<u32>> {
+    service::<dyn VocabularyObject>().encode(text)
 }
 
 /// The parts of the checkpoint's tensors that `parts` names, concatenated along their first axis
@@ -795,6 +796,11 @@ pub fn request_output(request: u64, name: &str) -> Vec<f32> {
 /// The extra field `name` the handler stored with the request.
 pub fn request_extra(request: u64, name: &str) -> Option<String> {
     service::<dyn RequestStoreObject>().extra(request, name)
+}
+
+/// The record of the media request `request`; `None` for a token request.
+pub fn request_media(request: u64) -> Option<crate::request::Media> {
+    service::<dyn RequestStoreObject>().media(request)
 }
 
 /// Every arena of the host, by its number ([`crate::allocator::arenas`]).

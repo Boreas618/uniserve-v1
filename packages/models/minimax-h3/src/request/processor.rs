@@ -12,28 +12,35 @@ use qwen3_vl::ProcessorConfig;
 use serde_json::{Map, Value, json};
 use evoserve::checkpoint::Checkpoint;
 use evoserve::processor::{
-    Completion, Container, Decoded, Messages, Processor, Prompt as SdkPrompt, Refusal,
+    Completion, Container, Decoded, Messages, Processor, Prompt as SdkPrompt, Refusal, Served,
+    Video,
+};
+use evoserve::request::{
+    AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
 };
 use evoserve::{Error as SdkError, Result as SdkResult};
 
-use super::Vocabulary;
+use super::{Vocabulary, VocabularyError};
 use super::prompt::present;
 use super::rules::{
     Generation, KEYFRAME_ANCHORS, Preparation, PreparedCondition, REFERENCES, ReferenceSizing,
-    SIZE, Vision, audio_clip, check_media, check_references, frame_count, is_keyframe, reference,
-    reference_image_size, soundtrack, start_offset, task, unstated_length, video_reference,
+    SIZE, Vision, VisualRows, audio_clip, check_media, check_references, condition_tiles,
+    frame_count, is_keyframe, reference, reference_image_size, soundtrack, start_offset, task,
+    unstated_length, video_reference,
 };
 use super::video::{
-    AudioMetadata, ConditionRole, InputError, Length, MediaMetadata, Reference, ReferenceKind,
-    Resolution, VideoInput, VideoSpec,
+    AudioClip, AudioMetadata, ConditionInput, ConditionMedia, ConditionRole, FrameRate,
+    ImageMetadata, InputError, Length, MediaMetadata, Reference, ReferenceKind, Resolution,
+    VideoInput, VideoMetadata, VideoSpec,
 };
 use super::{
     AUDIO_SAMPLE_RATE, ConditionPacking, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS,
-    PROCESSOR_FILES, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions,
+    PROCESSOR_FILES, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions, patch_rows,
 };
 
 /// A deployment's MiniMax-H3 processor: what its placed denoiser serves and how it sizes
 /// references.
+#[derive(Clone)]
 pub struct H3Processor {
     /// What the placed denoiser serves, as its workers described it.
     denoiser: DenoiserInfo,
@@ -459,6 +466,303 @@ impl H3Processor {
     }
 }
 
+impl H3Processor {
+    /// The processor bound to what the deployment `served` serves: the sizes it prepared (a
+    /// subset of the resolutions MiniMax-H3 generates, the first a request's that names none),
+    /// its longest output and the condition rows one request may take.
+    ///
+    /// When the deployment states no condition capacity, a request may take the rows of two
+    /// keyframes at the largest resolution it serves: every `fl2va` request fits.
+    fn deployed(&self, served: &Served) -> Result<Self, InputError> {
+        let mut deployed = self.clone();
+        if !served.sizes.is_empty() {
+            deployed.denoiser.resolutions = served
+                .sizes
+                .iter()
+                .map(|&(width, height)| {
+                    let size = Resolution { width, height };
+                    self.denoiser
+                        .resolutions
+                        .iter()
+                        .find(|served| served.resolution == size)
+                        .cloned()
+                        .ok_or_else(|| {
+                            InputError::Internal(format!(
+                                "the deployment serves {width}x{height}, which MiniMax-H3 does \
+                                 not generate"
+                            ))
+                        })
+                })
+                .collect::<Result<_, _>>()?;
+            deployed.default_resolution = Resolution {
+                width: served.sizes[0].0,
+                height: served.sizes[0].1,
+            };
+        }
+
+        let max_seconds = served.max_seconds.unwrap_or(MAX_SECONDS);
+        if !(MIN_SECONDS..=MAX_SECONDS).contains(&max_seconds) {
+            return Err(InputError::Internal(format!(
+                "`video_config.max_seconds` must lie in [{MIN_SECONDS}, {MAX_SECONDS}] for \
+                 MiniMax-H3, got {max_seconds}"
+            )));
+        }
+        deployed.max_seconds = max_seconds;
+
+        let packing = &mut deployed.denoiser.condition_packing;
+        packing.capacity = match served.max_condition_rows {
+            Some(rows) => rows,
+            None => {
+                let largest = deployed
+                    .denoiser
+                    .resolutions
+                    .iter()
+                    .map(|served| patch_rows(served.resolution))
+                    .max()
+                    .unwrap_or(0);
+                let keyframe = condition_tiles(0, VisualRows::Patches(largest), packing);
+                2 * keyframe * packing.tile_rows.get()
+            }
+        };
+        Ok(deployed)
+    }
+
+    /// The record of a lowered request: what it generates, its prompt and conditions, and the
+    /// capacities the deployment `served` computes it in: the smallest of its prompt capacities
+    /// that holds the prompt (the prompt's own length when it states none), the request's own
+    /// condition rows as its rung, the deployment's condition capacity and the frames of its
+    /// longest output.
+    fn record(&self, input: VideoInput, served: &Served) -> Media {
+        let prompt = u32::try_from(input.prompt_token_ids.len()).unwrap_or(u32::MAX);
+        let text_rows = served
+            .text_capacities
+            .iter()
+            .copied()
+            .filter(|capacity| *capacity >= prompt)
+            .min()
+            .unwrap_or(prompt);
+        let max_frames = frame_count(self.max_seconds, self.max_seconds).unwrap_or(input.num_frames);
+
+        Media {
+            width: input.size.width,
+            height: input.size.height,
+            frames: input.num_frames,
+            fps: input.fps,
+            seed: input.seed,
+            steps: self.denoiser.denoise_steps(),
+            units: input.video_units,
+            prompt: input.prompt_token_ids,
+            vision_spans: input
+                .vision_spans
+                .iter()
+                .map(|&(first, rows)| Span { first, rows })
+                .collect(),
+            conditions: input
+                .conditions
+                .into_iter()
+                .map(|condition| self.condition(condition))
+                .collect(),
+            condition_rows: input.condition_rows,
+            capacity: Capacity {
+                text_rows,
+                condition_rows: input.condition_rows,
+                max_condition_rows: self.denoiser.condition_packing.capacity,
+                max_frames,
+            },
+        }
+    }
+
+    /// A prepared condition as its record states it: its role, the extents its pixels and
+    /// soundtrack are read at, how the base decodes its container, and what the conditioner
+    /// reads of it.
+    fn condition(&self, condition: ConditionInput) -> RecordCondition {
+        let role = match condition.role {
+            ConditionRole::FirstFrame => Role::FirstFrame,
+            ConditionRole::LastFrame => Role::LastFrame,
+            ConditionRole::Reference => Role::Reference,
+        };
+        let (frames, raster) = condition.media.pixels().unwrap_or((
+            0,
+            Resolution {
+                width: 0,
+                height: 0,
+            },
+        ));
+        let audio_samples = condition
+            .media
+            .audio()
+            .map_or(0, |clip| u32::try_from(clip.samples).unwrap_or(u32::MAX));
+        let decode = match condition.media {
+            ConditionMedia::Image(fit) => Decode::Image {
+                resized: (fit.resized.width, fit.resized.height),
+                crop: (fit.left, fit.top, fit.size.width, fit.size.height),
+            },
+            ConditionMedia::Video { clip, soundtrack } => Decode::Video {
+                fps: FPS,
+                width: clip.resolution.width,
+                height: clip.resolution.height,
+                start_frame: clip.start_frame,
+                frames: clip.frames,
+                soundtrack: soundtrack.map(audio_decode),
+            },
+            ConditionMedia::Audio(clip) => Decode::Audio(audio_decode(clip)),
+        };
+        let patch = self.vision.patch_size;
+        let vision = condition.vision.map(|vision| Seen {
+            grid: [vision.grid.t, vision.grid.h, vision.grid.w],
+            width: vision.grid.w * patch,
+            height: vision.grid.h * patch,
+            frames: vision.frame_indices,
+        });
+
+        RecordCondition {
+            role,
+            frames,
+            height: raster.height,
+            width: raster.width,
+            audio_samples,
+            decode,
+            vision,
+        }
+    }
+}
+
+/// How the base decodes a prepared soundtrack: resampled to the model's sample rate.
+fn audio_decode(clip: AudioClip) -> AudioDecode {
+    AudioDecode {
+        native_rate: clip.sample_rate,
+        target_rate: AUDIO_SAMPLE_RATE,
+        start_sample: clip.start_sample,
+        source_samples: clip.source_samples,
+        samples: clip.samples,
+    }
+}
+
+/// The request rules' form of a video request the base parsed.
+fn spec_of(video: &Video) -> VideoSpec {
+    let length = match (video.seconds, video.num_frames) {
+        (Some(seconds), _) => Some(Length::Seconds(seconds)),
+        (None, Some(frames)) => Some(Length::Frames(frames)),
+        (None, None) => None,
+    };
+    VideoSpec {
+        prompt: video.prompt.clone(),
+        negative_prompt: video.negative_prompt.clone(),
+        size: video.size.map(|(width, height)| Resolution { width, height }),
+        length,
+        fps: video.fps,
+        seed: video.seed,
+        num_inference_steps: video.num_inference_steps,
+        guidance_scale: video.guidance_scale,
+        references: video
+            .references
+            .iter()
+            .map(|reference_| Reference {
+                kind: match reference_.kind {
+                    evoserve::processor::ReferenceKind::Image => ReferenceKind::Image,
+                    evoserve::processor::ReferenceKind::Video => ReferenceKind::Video,
+                    evoserve::processor::ReferenceKind::Audio => ReferenceKind::Audio,
+                },
+                frame_index: reference_.frame_index,
+                start_time_seconds: reference_.start_time_seconds,
+            })
+            .collect(),
+        extra_params_json: video.extra_params.clone(),
+    }
+}
+
+/// The facts of reference `index`, which the base's media object probes from its container
+/// (`evoserve::media::probe`): an image's displayed size, a video's raster, frame rate, frames
+/// and soundtrack, an audio track's rate and samples.
+fn probed(
+    index: usize,
+    reference_: &evoserve::processor::Reference,
+) -> Result<MediaMetadata, InputError> {
+    let kind = match reference_.kind {
+        evoserve::processor::ReferenceKind::Image => "image",
+        evoserve::processor::ReferenceKind::Video => "video",
+        evoserve::processor::ReferenceKind::Audio => "audio",
+    };
+    let unreadable = |error: String| reference(index, format!("the {kind} cannot be read: {error}"));
+    let bytes = evoserve::media::probe(kind, &reference_.bytes)
+        .map_err(|error| unreadable(error.to_string()))?;
+    let facts: Value = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+    media_facts(&facts).map_err(unreadable)
+}
+
+/// The facts a probe states (`MediaObject::probe`'s JSON) as the request rules read them.
+fn media_facts(facts: &Value) -> Result<MediaMetadata, String> {
+    let number = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("the probe states no `{key}`"))
+    };
+    let narrow = |value: u64, key: &str| {
+        u32::try_from(value).map_err(|_| format!("the probe's `{key}` is too large"))
+    };
+    let track = |value: &Value| -> Result<AudioMetadata, String> {
+        Ok(AudioMetadata {
+            sample_rate: narrow(number(value, "sample_rate")?, "sample_rate")?,
+            samples: number(value, "samples")?,
+        })
+    };
+
+    match facts.get("kind").and_then(Value::as_str) {
+        Some("image") => Ok(MediaMetadata::Image(ImageMetadata {
+            width: narrow(number(facts, "width")?, "width")?,
+            height: narrow(number(facts, "height")?, "height")?,
+        })),
+        Some("audio") => Ok(MediaMetadata::Audio(track(facts)?)),
+        Some("video") => {
+            let rate = facts
+                .get("frame_rate")
+                .filter(|rate| !rate.is_null())
+                .ok_or("the video states no frame rate")?;
+            let soundtrack = match facts.get("soundtrack") {
+                Some(track_facts) if !track_facts.is_null() => Some(track(track_facts)?),
+                _ => None,
+            };
+            Ok(MediaMetadata::Video(VideoMetadata {
+                display_width: number(facts, "display_width")?,
+                display_height: number(facts, "display_height")?,
+                width: narrow(number(facts, "width")?, "width")?,
+                height: narrow(number(facts, "height")?, "height")?,
+                frame_rate: FrameRate {
+                    numerator: narrow(number(rate, "numerator")?, "numerator")?,
+                    denominator: narrow(number(rate, "denominator")?, "denominator")?,
+                },
+                frames: number(facts, "frames")?,
+                soundtrack,
+            }))
+        }
+        other => Err(format!("the probe states the kind {other:?}")),
+    }
+}
+
+/// The refusal a client reads of a request the rules refuse.
+fn refusal(error: InputError) -> Refusal {
+    match error {
+        InputError::Invalid { param, message } => Refusal::of(param, message),
+        InputError::Capacity { ref param, .. } => Refusal::of(param.clone(), error.to_string()),
+        InputError::Internal(message) => Refusal::new(message),
+    }
+}
+
+/// The checkpoint tokenizer's vocabulary, which the base lends the processor as a service
+/// (`evoserve::base::vocabulary_encode`).
+struct BaseVocabulary;
+
+impl Vocabulary for BaseVocabulary {
+    fn token_id(&self, token: &str) -> Option<u32> {
+        evoserve::base::vocabulary_token_id(token)
+    }
+
+    fn encode(&self, text: &str) -> Result<Vec<u32>, VocabularyError> {
+        evoserve::base::vocabulary_encode(text).map_err(|error| VocabularyError(error.to_string()))
+    }
+}
+
 #[cfg(test)]
 impl H3Processor {
     pub(super) fn from_parts(
@@ -647,34 +951,41 @@ impl Processor for H3Processor {
         })
     }
 
-    fn render(&self, messages: &Messages) -> std::result::Result<SdkPrompt, Refusal> {
-        let value: Value = serde_json::from_slice(messages.json())
-            .map_err(|error| Refusal::new(format!("invalid MiniMax-H3 request JSON: {error}")))?;
-        let prompt = value
-            .get("prompt")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                value
-                    .get("messages")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.last())
-                    .and_then(|msg| msg.get("content"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or_default()
-            .trim();
-        if prompt.is_empty() {
-            return Err(Refusal::of("prompt", "prompt must not be empty"));
-        }
-        Ok(SdkPrompt {
-            text: prompt.to_owned(),
-            inputs: Vec::new(),
-            reasoning: false,
-        })
+    /// MiniMax-H3 generates video from a video request ([`Processor::process`]); it renders no
+    /// conversation.
+    fn render(&self, _messages: &Messages) -> std::result::Result<SdkPrompt, Refusal> {
+        Err(Refusal::new(
+            "MiniMax-H3 generates video: its requests are video requests, not conversations",
+        ))
     }
 
-    fn parse(&self, completion: &Completion) -> SdkResult<Vec<u8>> {
-        serde_json::to_vec(&json!({ "content": completion.text() })).map_err(SdkError::from)
+    /// MiniMax-H3 generates no text to parse.
+    fn parse(&self, _completion: &Completion) -> SdkResult<Vec<u8>> {
+        Err(SdkError::new("MiniMax-H3 generates no text"))
+    }
+
+    /// Lowers a video request through the request rules: the deployment's served sizes,
+    /// longest output and condition capacity bound the processor; the references' facts are
+    /// probed through the base's media object; the generation is resolved and every condition
+    /// prepared ([`H3Processor::process_with`]); and the conditioner's prompt is tokenized
+    /// through the checkpoint's vocabulary. The record states each condition's decoding and
+    /// vision input and the capacities the deployment computes the request in.
+    fn process(&self, video: &Video, served: &Served) -> std::result::Result<Media, Refusal> {
+        let deployed = self.deployed(served).map_err(refusal)?;
+        let spec = spec_of(video);
+        deployed.check(&spec).map_err(refusal)?;
+
+        let media = video
+            .references
+            .iter()
+            .enumerate()
+            .map(|(index, reference_)| probed(index, reference_))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(refusal)?;
+        let input = deployed
+            .process_with(&spec, &media, &BaseVocabulary)
+            .map_err(refusal)?;
+        Ok(deployed.record(input, served))
     }
 
     /// The MP4 of a generated video: its frames, a count of the frame rule, encoded as one
@@ -1095,4 +1406,233 @@ mod tests {
             assert!(muxed(&refused).is_err(), "{} frames muxed", refused.frames);
         }
     }
+
+    /// The base's services a processor calls while it lowers a request, on the test thread: the
+    /// checkpoint's vocabulary, one token a character with the vision markers as special tokens
+    /// ([`CharacterTokenizer`]), and a media object whose probe states every image 1344x768.
+    struct Services;
+
+    impl evoserve::base::test_objects::Dispatcher for Services {
+        fn call(
+            &mut self,
+            _handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> SdkResult<Vec<u8>> {
+            use evoserve::interface::Interface;
+            match interface {
+                "Vocabulary" => {
+                    let mut vocabulary: Box<dyn evoserve::objects::VocabularyObject> =
+                        Box::new(Characters);
+                    <dyn evoserve::objects::VocabularyObject as Interface>::dispatch(
+                        &mut *vocabulary,
+                        method,
+                        input,
+                    )
+                }
+                "Media" => {
+                    let mut media: Box<dyn evoserve::objects::MediaObject> = Box::new(Probe);
+                    <dyn evoserve::objects::MediaObject as Interface>::dispatch(
+                        &mut *media,
+                        method,
+                        input,
+                    )
+                }
+                other => panic!("a processor lowering a request calls no {other}"),
+            }
+        }
+
+        fn startup(&mut self, _interface: &str) -> SdkResult<u32> {
+            Ok(1)
+        }
+    }
+
+    /// [`CharacterTokenizer`] as the base's vocabulary service.
+    struct Characters;
+
+    impl evoserve::objects::VocabularyObject for Characters {
+        fn token_id(&self, token: &str) -> Option<u32> {
+            CharacterTokenizer.token_id(token)
+        }
+
+        fn encode(&self, text: &str) -> SdkResult<Vec<u32>> {
+            CharacterTokenizer
+                .encode(text)
+                .map_err(|error| SdkError::new(error.0))
+        }
+    }
+
+    /// A media object that probes every image as 1344x768 and decodes nothing.
+    struct Probe;
+
+    impl evoserve::objects::MediaObject for Probe {
+        fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
+            Err(SdkError::new("a processor decodes no image"))
+        }
+
+        fn probe(&self, kind: &str, _bytes: &[u8]) -> SdkResult<Vec<u8>> {
+            assert_eq!(kind, "image");
+            Ok(json!({"kind": "image", "width": 1344, "height": 768})
+                .to_string()
+                .into_bytes())
+        }
+
+        fn resize_image(
+            &self,
+            _rgb: &[u8],
+            _src: (u32, u32),
+            _resized: (u32, u32),
+            _crop: (u32, u32, u32, u32),
+        ) -> SdkResult<Vec<u8>> {
+            Err(SdkError::new("a processor resizes no image"))
+        }
+
+        fn decode_video(
+            &self,
+            _bytes: &[u8],
+            _fps: u32,
+            _width: u32,
+            _height: u32,
+            _start_frame: u32,
+            _frames: u32,
+        ) -> SdkResult<Vec<u8>> {
+            Err(SdkError::new("a processor decodes no video"))
+        }
+
+        fn decode_audio(
+            &self,
+            _bytes: &[u8],
+            _native_rate: u32,
+            _target_rate: u32,
+            _start_sample: u64,
+            _source_samples: u64,
+            _samples: u64,
+        ) -> SdkResult<Vec<u8>> {
+            Err(SdkError::new("a processor decodes no audio"))
+        }
+
+        fn encode_video(
+            &self,
+            _rgb: &[u8],
+            _width: u32,
+            _height: u32,
+            _frames: u32,
+            _fps: u32,
+        ) -> SdkResult<Vec<u8>> {
+            Err(SdkError::new("a processor encodes no video"))
+        }
+
+        fn encode_audio(&self, _pcm: &[u8], _sample_rate: u32) -> SdkResult<Vec<u8>> {
+            Err(SdkError::new("a processor encodes no audio"))
+        }
+
+        fn mux_mp4(
+            &self,
+            _units: &[Vec<u8>],
+            _audio: &[u8],
+            _frame_rate: u32,
+            _audio_rate: u32,
+        ) -> SdkResult<Vec<u8>> {
+            Err(SdkError::new("a processor muxes nothing"))
+        }
+    }
+
+    /// `video` lowered by the processor of a deployment serving `tasks` for 15 seconds in
+    /// `served`.
+    fn lowered(
+        tasks: &[VideoTask],
+        video: &Video,
+        served: &Served,
+    ) -> std::result::Result<evoserve::request::Media, Refusal> {
+        let processor = processor(tasks, 15.0).unwrap();
+        let (_, result) = evoserve::base::test_objects::scope(Box::new(Services), || {
+            processor.process(video, served)
+        });
+        result
+    }
+
+    /// A text request lowers into its record: the resolved raster and aligned frames, the
+    /// deployment's schedule and the units of its timeline, the conditioner prompt's tokens and
+    /// the smallest prompt capacity that holds them.
+    #[test]
+    fn a_text_request_lowers_into_its_typed_record() {
+        let video = Video {
+            prompt: "a river".to_owned(),
+            seconds: Some(5.0),
+            seed: 7,
+            ..Video::default()
+        };
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            text_capacities: vec![4, 1024, 4096],
+            ..Served::default()
+        };
+        let media = lowered(&[VideoTask::TextToVideoAudio], &video, &served).unwrap();
+
+        assert_eq!((media.width, media.height), (1344, 768));
+        assert_eq!((media.frames, media.fps, media.seed), (124, 24, 7));
+        assert_eq!(media.steps, 8);
+        assert_eq!(media.units, FRAMES.units(124));
+        assert_eq!(media.prompt, "a river".chars().map(u32::from).collect::<Vec<_>>());
+        assert!(media.conditions.is_empty() && media.vision_spans.is_empty());
+        assert_eq!(media.capacity.text_rows, 1024);
+        assert_eq!(media.capacity.max_frames, 362, "360 frames align up to 22 + 17n");
+    }
+
+    /// A first-frame keyframe lowers into a condition the record decodes as an image fitted to
+    /// the raster, which the conditioner reads as a vision block of the prompt, within the
+    /// deployment's default capacity of two keyframes.
+    #[test]
+    fn a_keyframe_lowers_into_a_decoded_and_presented_condition() {
+        let video = Video {
+            prompt: "a river".to_owned(),
+            seconds: Some(5.0),
+            seed: 7,
+            references: vec![evoserve::processor::Reference {
+                kind: evoserve::processor::ReferenceKind::Image,
+                bytes: b"an image".to_vec(),
+                frame_index: Some(0),
+                start_time_seconds: None,
+            }],
+            ..Video::default()
+        };
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            ..Served::default()
+        };
+        let media = lowered(&[VideoTask::FirstLastToVideoAudio], &video, &served).unwrap();
+
+        let [condition] = &media.conditions[..] else {
+            panic!("one condition, not {:?}", media.conditions);
+        };
+        assert_eq!(condition.role, Role::FirstFrame);
+        assert_eq!((condition.frames, condition.width, condition.height), (1, 1344, 768));
+        assert!(matches!(condition.decode, Decode::Image { crop: (_, _, 1344, 768), .. }));
+        let vision = condition.vision.as_ref().expect("the keyframe is presented");
+        let [span] = &media.vision_spans[..] else {
+            panic!("one vision block, not {:?}", media.vision_spans);
+        };
+        assert_eq!(span.rows, vision.grid.iter().product::<u32>() / 4 + 2);
+        assert_eq!(media.condition_rows, 42 * 24);
+        assert_eq!(media.capacity.max_condition_rows, 2 * 42 * 24);
+    }
+
+    /// A request the deployment does not serve is refused by the parameter at fault.
+    #[test]
+    fn a_request_the_deployment_does_not_serve_names_its_parameter() {
+        let video = Video {
+            prompt: "a river".to_owned(),
+            size: Some((768, 1344)),
+            seconds: Some(5.0),
+            ..Video::default()
+        };
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            ..Served::default()
+        };
+        let refusal = lowered(&[VideoTask::TextToVideoAudio], &video, &served).unwrap_err();
+        assert_eq!(refusal.param.as_deref(), Some("size"));
+    }
+
 }

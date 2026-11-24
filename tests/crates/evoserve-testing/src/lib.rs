@@ -45,6 +45,8 @@ pub struct Record {
     pub group: Option<GroupId>,
     /// Whether the base has started the admission of the waiting request.
     pub admitting: bool,
+    /// The record of a media request (`Request::media`); `None` for a token request.
+    pub media: Option<evoserve::request::Media>,
     /// The named outputs of the request's last step.
     pub outputs: Vec<(String, Vec<f32>)>,
     /// The extra fields the handler stored.
@@ -450,6 +452,10 @@ impl RequestStoreObject for Base {
             .iter()
             .find(|(extra, _)| extra == name)
             .map(|(_, value)| value.clone())
+    }
+
+    fn media(&self, request: u64) -> Option<evoserve::request::Media> {
+        self.records.get(&request)?.media.clone()
     }
 }
 
