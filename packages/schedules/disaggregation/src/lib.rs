@@ -22,9 +22,8 @@
 //! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
-use std::num::NonZeroU32;
 
-use evoserve::decision::{Candidates, Pick};
+use evoserve::decision::Candidates;
 use evoserve::register;
 use evoserve::request::Request;
 use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
@@ -142,21 +141,7 @@ impl Schedule for Disaggregation {
         }
 
         // New prompts go to the prefill group with the most room, first come, first served.
-        for (pick, request) in waiting.split() {
-            let Some(pending) = NonZeroU32::new(request.pending()) else {
-                continue;
-            };
-            // Once the step's tokens or requests are spent, every later request waits too.
-            if step.room().is_none() {
-                break;
-            }
-
-            let Some(index) = step.worst_fit(0..split, pending.get()) else {
-                break;
-            };
-
-            step.admit(index, pick, pending.min(chunk).get(), pending.get());
-        }
+        step.admit_waiting(waiting.split(), 0..split, chunk);
 
         step.finish()
     }
@@ -169,17 +154,9 @@ impl Schedule for Disaggregation {
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        schedule::reclaim(
-            requests,
-            blocks,
-            shortage,
-            |block| (block.holders() == 0).then(|| block.used_at()),
-            |request| Reverse(request.arrived_at()),
-        )
-    }
-
-    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
-        Vec::new()
+        schedule::reclaim(requests, blocks, shortage, Block::lru, |request| {
+            Reverse(request.arrived_at())
+        })
     }
 }
 

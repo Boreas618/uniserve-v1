@@ -201,7 +201,8 @@ fn paid(budget: &Budget, certain: u32, survivals: &[f64]) -> Option<u32> {
     budget
         .buckets
         .iter()
-        .filter(|bucket| bucket.function == "verify" && bucket.micros > 0)
+        // A verify bucket is a progress bucket whose rows take more than one token each.
+        .filter(|bucket| bucket.stride() > 1 && bucket.micros > 0)
         .filter(|bucket| bucket.tokens >= certain && bucket.requests >= certain)
         .map(|bucket| {
             let drafts = ((bucket.tokens - certain) as usize).min(likely.len());
@@ -319,23 +320,8 @@ impl Schedule for Speculation {
                 .grant(take.get(), false);
         }
 
-        for (pick, request) in waiting.split() {
-            let Some(pending) = NonZeroU32::new(request.pending()) else {
-                continue;
-            };
-            // Once the step's tokens or requests are spent, every later request waits too.
-            if step.room().is_none() {
-                break;
-            }
-
-            let Some(index) = step.worst_fit(0..step.groups().len(), pending.get()) else {
-                break;
-            };
-            let Some(take) = step.admit(index, pick, pending.min(chunk).get(), pending.get())
-            else {
-                break;
-            };
-
+        let groups = 0..step.groups().len();
+        for (request, take) in step.admit_waiting(waiting.split(), groups, chunk) {
             self.measured
                 .entry(request.id())
                 .or_default()
@@ -353,17 +339,9 @@ impl Schedule for Speculation {
         blocks: Candidates<'s, Block>,
         shortage: Shortage,
     ) -> Vec<Victim<'s>> {
-        schedule::reclaim(
-            requests,
-            blocks,
-            shortage,
-            |block| (block.holders() == 0).then(|| block.used_at()),
-            |request| Reverse(request.arrived_at()),
-        )
-    }
-
-    fn reject<'s>(&mut self, _requests: Candidates<'s, Request>) -> Vec<Pick<'s, Request>> {
-        Vec::new()
+        schedule::reclaim(requests, blocks, shortage, Block::lru, |request| {
+            Reverse(request.arrived_at())
+        })
     }
 }
 
@@ -554,10 +532,12 @@ mod tests {
                 ..decoding(2, 4, 4)
             },
         );
+        // A verify bucket of the two decoding requests: two progress rows of `tokens / 2`
+        // tokens each, one certain and the rest drafts.
         let verify = |tokens, micros| Bucket {
             function: "verify".into(),
             tokens,
-            requests: tokens,
+            requests: 2,
             micros,
             capacity: 0,
             flags: Bucket::PROGRESS,
