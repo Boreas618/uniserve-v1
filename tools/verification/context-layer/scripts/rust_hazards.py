@@ -76,16 +76,32 @@ MODEL = shared_hazards.ModelSpec(
     hazards=(),
 )
 
-# The device-side sibling of `KeepLive`: the runner copies the recurrent states
-# by the indices the fused verification epilogue (`VerifyCommit`) derives from
-# each row's last accepted token.
+# The device-side sibling of `KeepLive`: the fused commit operator names, for
+# a row of a step of a stride above one, the block holding the state after the
+# row's last standing token (`at = first + last`) as the one its live state is
+# copied from, and the runner copies the recurrent states by those indices.
 ENGINE_SIBLING = (
     "KeepLive",
-    "backends/engine/src/runner/step/execute.rs",
-    """                    if held == 1 {
-                        columns::copy_rows(&group_views, &[], &into_first, &from_first)?;
-                    } else if held == frames {
-                        columns::copy_rows(&group_views, &[], &into_all, &from_frames)?;""",
+    (
+        (
+            "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.py",
+            """            at = first + last
+            chosen = tl.load(tokens + logits + last)""",
+        ),
+        (
+            "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.py",
+            """                    block = tl.load(token_blocks + at)
+                    live = tl.load(live_blocks + row)
+                    tl.store(state_from + row, block.to(tl.int32))
+                    tl.store(state_into + row, live.to(tl.int32))""",
+        ),
+        (
+            "backends/engine/src/runner/step/execute.rs",
+            """            if let Some(views) = self.state.as_ref() {
+                self.restore_state(views, (&state_into, &state_from))?;
+            }""",
+        ),
+    ),
 )
 
 
@@ -1239,19 +1255,21 @@ def run_hazard(
 
 
 def check_engine_sibling() -> tuple[bool, str]:
-    name, rel, snippet = ENGINE_SIBLING
-    path = REPO / rel
-    if not path.is_file():
-        return False, f"FAIL  engine-guard context-layer {name}: no {rel}"
-    count = path.read_text().count(snippet)
-    if count != 1:
-        return False, (
-            f"FAIL  engine-guard context-layer {name}: {count} occurrences of "
-            f"the state-frame settle in {rel}"
-        )
+    name, guards = ENGINE_SIBLING
+    for rel, snippet in guards:
+        path = REPO / rel
+        if not path.is_file():
+            return False, f"FAIL  engine-guard context-layer {name}: no {rel}"
+        count = path.read_text().count(snippet)
+        if count != 1:
+            return False, (
+                f"FAIL  engine-guard context-layer {name}: {count} occurrences of "
+                f"the state-frame settle in {rel}: {snippet.strip()[:60]!r}"
+            )
+    files = sorted({rel for rel, _ in guards})
     return True, (
         f"ok    engine-guard context-layer {name}: the state-frame settle of "
-        f"{rel} verified verbatim"
+        f"{', '.join(files)} verified verbatim"
     )
 
 
