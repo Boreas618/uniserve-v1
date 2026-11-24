@@ -41,6 +41,8 @@ LEMMA Frame ==
     BY <1>2 DEF Apply, OutsideDaemon, Kept
   <1>3. CASE \E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind)
     BY <1>3 DEF Decide, OutsideDaemon, Kept
+  <1>3a. CASE \E st \in Steers : Steer(st)
+    BY <1>3a DEF Steer, OutsideDaemon, Kept
   <1>4. CASE Wake
     BY <1>4 DEF Wake, OutsideDaemon, Kept
   <1>5. CASE TakeEnd
@@ -105,7 +107,7 @@ LEMMA Frame ==
   <1>12. CASE \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>12
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 -----------------------------------------------------------------------------
 (* The routes stay a function of the replicas.                              *)
