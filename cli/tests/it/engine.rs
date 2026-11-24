@@ -1154,10 +1154,10 @@ fn minimax_h3() -> PathBuf {
 type Deployment = (fn(&str) -> Vec<WorkerGroupConfig>, PathBuf);
 
 /// The launch of the main process of host `host` in an epoch that serves `checkpoint` as
-/// `layout`, a two-host layout of `testkit::layouts`, places it on hosts `rank-0` and `rank-1`,
+/// `layout`, a two-host layout of `testkit::layouts`, places it on hosts `host-0` and `host-1`,
 /// four devices each. The meta device, one scheduler, square videos of the shortest timeline and
-/// prompts of up to 256 tokens; engine 1 (the scheduler node, `rank-0`) or 2 (its peer,
-/// `rank-1`), each serving from the first rank its host holds. Both hosts are this one, each
+/// prompts of up to 256 tokens; engine 1 (the scheduler node, `host-0`) or 2 (its peer,
+/// `host-1`), each serving from the first rank its host holds. Both hosts are this one, each
 /// process with sockets of its own in `directory` and a Storage Server of its own.
 fn media_two_host_launch(
     directory: &Path,
@@ -1166,7 +1166,7 @@ fn media_two_host_launch(
     world: World,
 ) -> EngineArgs {
     let mut launch = launch(directory);
-    let groups = layout("rank-0");
+    let groups = layout("host-0");
     let hosts: Vec<&str> = groups
         .iter()
         .flat_map(|group| &group.ranks)
@@ -1179,7 +1179,7 @@ fn media_two_host_launch(
     config.model.model = checkpoint.to_string_lossy().into_owned();
     config.model.max_model_len = 256;
     config.package = Some(testkit::layouts::package());
-    config.parallel.engine_host = "rank-0".to_owned();
+    config.parallel.engine_host = "host-0".to_owned();
     config.parallel.worker_groups = groups;
     config.video = proto::config::VideoConfig {
         max_seconds: Some(4.0),
@@ -1187,7 +1187,7 @@ fn media_two_host_launch(
         ..proto::config::VideoConfig::default()
     };
 
-    let scheduler_node = host == "rank-0";
+    let scheduler_node = host == "host-0";
     launch.engine = if scheduler_node { 1 } else { 2 };
     launch.scheduler_node = scheduler_node;
     launch.host = host.to_owned();
@@ -1363,10 +1363,10 @@ fn an_epoch_of_two_processes_of_one_host_standing_for_two_hosts_serves_and_shuts
     both_shut_down(&mut a, &mut b, storage, head.epoch);
 }
 
-/// Starts an epoch of two processes of this host standing for hosts `rank-0` and `rank-1` that
+/// Starts an epoch of two processes of this host standing for hosts `host-0` and `host-1` that
 /// serves `deployment`, a two-host layout of `testkit::layouts` and the checkpoint it places,
 /// the scheduler node serving from rank 0 and its peer from `peer_rank`, the first rank of
-/// `rank-1`; reads both to `Serving`, each holding its session on its own host's Storage Server,
+/// `host-1`; reads both to `Serving`, each holding its session on its own host's Storage Server,
 /// and shuts the epoch down in order.
 fn media_epoch_serves_and_shuts_down(deployment: Deployment, peer_rank: u32) {
     let directory = tempfile::tempdir().unwrap();
@@ -1378,9 +1378,9 @@ fn media_epoch_serves_and_shuts_down(deployment: Deployment, peer_rank: u32) {
     let reserved = Reserved::new();
     let inherited = reserved.inherited();
     let world = reserved.world(Some(inherited));
-    let head = media_two_host_launch(&here, deployment.clone(), "rank-0", world);
+    let head = media_two_host_launch(&here, deployment.clone(), "host-0", world);
     let world = reserved.world(None);
-    let peer = media_two_host_launch(&there, deployment, "rank-1", world);
+    let peer = media_two_host_launch(&there, deployment, "host-1", world);
     assert_eq!((head.rank, peer.rank), (0, peer_rank));
 
     let mut a = started(&here, &head, &storage_a, &reserved.descriptors());
@@ -1414,7 +1414,7 @@ fn a_media_epoch_whose_replica_spans_two_hosts_serves_and_shuts_down() {
 }
 
 /// The two-host reference deployment, `testkit::layouts::ulysses8_reference_two_host`,
-/// whose text encoder lies on `rank-0`'s four devices: both processes start and serve.
+/// whose text encoder lies on `host-0`'s four devices: both processes start and serve.
 #[test]
 #[ignore = "reads the headers of the released MiniMax-H3 checkpoint, which the repository does not hold"]
 fn the_two_host_reference_epoch_serves_and_shuts_down() {

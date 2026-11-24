@@ -236,8 +236,8 @@ fn every_placing_label_separates_processes() {
         at(json!({"process": "worker", "replica": "0", "group": "0", "rank": "0"})),
         at(json!({"process": "worker", "replica": "0", "group": "1", "rank": "0"})),
         at(json!({"process": "scheduler", "replica": "0", "scheduler": "1"})),
-        at(json!({"process": "storage", "host": "rank-1"})),
-        at(json!({"process": "storage", "host": "rank-2"}))
+        at(json!({"process": "storage", "host": "host-1"})),
+        at(json!({"process": "storage", "host": "host-2"}))
     ]);
     let trace = timeline::convert(&spans(&rows)).expect("a trace");
 
@@ -246,8 +246,8 @@ fn every_placing_label_separates_processes() {
         names,
         [
             "scheduler (replica 0, scheduler 1)",
-            "storage (host rank-1)",
-            "storage (host rank-2)",
+            "storage (host host-1)",
+            "storage (host host-2)",
             "worker (replica 0, group 0, rank 0)",
             "worker (replica 0, group 1, rank 0)",
         ]

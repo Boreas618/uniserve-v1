@@ -3,7 +3,7 @@
 //!
 //! The tests state the layouts they exercise here instead of reading the example deployments a
 //! release ships, so an example may change without changing what a test covers. The two-host
-//! layouts name their hosts `rank-0` and `rank-1`, four devices each. Their blocks are the blocks
+//! layouts name their hosts `host-0` and `host-1`, four devices each. Their blocks are the blocks
 //! MiniMax-H3 declares (`Model::blocks`), and a media launch serves them with the deployment of
 //! the MiniMax-H3 package ([`package`]).
 
@@ -91,7 +91,7 @@ const FASTH3_ULYSSES4X2_TWO_HOST: &str = r#"
 [[worker_groups]]
 id = "text"
 copies = 2
-ranks = ["rank-0/cuda:0-3", "rank-1/cuda:0-3"]
+ranks = ["host-0/cuda:0-3", "host-1/cuda:0-3"]
 queue_depth = 6
 mem_fraction_static = 0.26
 
@@ -101,7 +101,7 @@ tensor_parallel_size = 4
 [[worker_groups]]
 id = "flow"
 copies = 2
-ranks = ["rank-0/cuda:0-3", "rank-1/cuda:0-3"]
+ranks = ["host-0/cuda:0-3", "host-1/cuda:0-3"]
 queue_depth = 6
 mem_fraction_static = 0.73
 
@@ -116,13 +116,13 @@ distribution = "temporal_units"
 "#;
 
 /// One Ulysses8 replica of `denoiser` over both hosts' ranks (the `model` group's ranks 0-3 on
-/// `rank-0`, 4-7 on `rank-1`). `text_encoder` is further lines of the text encoder's block.
+/// `host-0`, 4-7 on `host-1`). `text_encoder` is further lines of the text encoder's block.
 fn ulysses8(denoiser: &str, text_encoder: &str) -> String {
     format!(
         r#"
 [[worker_groups]]
 id = "model"
-ranks = ["rank-0/cuda:0-3", "rank-1/cuda:0-3"]
+ranks = ["host-0/cuda:0-3", "host-1/cuda:0-3"]
 queue_depth = 6
 
 [worker_groups.blocks.{denoiser}]
@@ -168,8 +168,8 @@ pub fn ulysses8_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     )
 }
 
-/// [`ulysses8_two_host`] with the reference denoiser, whose text encoder holds `rank-0`'s four
-/// ranks four-way tensor parallel (none of `rank-1`'s loads it); the leader is `engine_host`.
+/// [`ulysses8_two_host`] with the reference denoiser, whose text encoder holds `host-0`'s four
+/// ranks four-way tensor parallel (none of `host-1`'s loads it); the leader is `engine_host`.
 pub fn ulysses8_reference_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     parsed(
         &ulysses8("transformer_ref", "ranks = [0, 1, 2, 3]\ntensor_parallel_size = 4"),
