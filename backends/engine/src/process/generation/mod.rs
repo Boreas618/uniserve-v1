@@ -1184,8 +1184,11 @@ pub(crate) fn uncompared(workers: &[Arc<Worker>]) -> Vec<String> {
 /// its shadow batches ended and, for a scheduler that forms progress batches, one of them was a
 /// decode or a verification ([`Shadow::open`]). A pass still open at `bound` is closed on the
 /// batches it shadowed when they all ended ([`Shadow::close`]): its scheduler's running requests
-/// formed prompts alone meanwhile. Until this process's `workers` paired a batch
-/// (`Worker::paired`), a further pass is opened over the next batches until `bound` elapses.
+/// formed prompts alone meanwhile. Until a paired forward of this process's `workers` compared a
+/// call of a changed function (`Worker::paired`; for a generation that changes none, a probe's
+/// judgement of a whole step), a further pass is opened over the next batches until `bound`
+/// elapses: a paired forward that reached no changed call compared nothing, so it does not end
+/// the comparison, and its shape is shadowed no more (`Worker::barren`).
 pub(crate) fn shadow(
     shadows: &[Arc<Mutex<Shadow>>],
     workers: &[Arc<Worker>],
@@ -1259,7 +1262,7 @@ pub(crate) fn shadow(
         if Instant::now() >= deadline {
             end();
             return Err(nothing(format!(
-                "waited {}s: the served batches paired nothing",
+                "waited {}s: no paired forward of the served batches reached a changed call",
                 bound.as_secs()
             )));
         }

@@ -648,6 +648,28 @@ fn a_pass_shadows_no_batch_whose_first_call_outgrows_the_scratch_page_set() {
     assert_eq!(*lock(&shadowed), [3]);
 }
 
+/// A pass shadows no batch of a shape whose paired forward reached no changed call
+/// (`Worker::barren`): such a forward launches the same calls whatever the batch, so it would
+/// compare nothing again. The pass stays open over it and shadows the next batch of another
+/// shape, and a pass that has seen only barren batches has shadowed nothing.
+#[test]
+fn a_pass_shadows_no_batch_of_a_shape_that_compared_nothing() {
+    let mut shadow = Shadow::over(vec![GROUP], std::collections::HashMap::new());
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    shadow.open(2, reply);
+    let barren = |shape: &Shape| *shape == Shape::decode(4, true);
+
+    assert!(shadow.shadow(&decode(1, 4), &barren).is_none());
+    assert!(shadow.shadow(&decode(2, 4), &barren).is_none());
+    assert!(!shadow.started(), "the pass shadowed a barren batch");
+    assert!(matches!(replied.try_recv(), Err(TryRecvError::Empty)));
+
+    let (pass, paired) = shadow
+        .shadow(&decode(3, 2), &barren)
+        .expect("a decode of another shape is shadowed");
+    assert_eq!((pass, paired.id.0, paired.kernels), (1, 3, 2));
+}
+
 /// A pass ends for a scheduler that forms no progress batch while it is open: on a prompt's
 /// shadow batch for a scheduler that has never decoded, and once closed on the prompts it
 /// shadowed for one that has, as the control thread does at its bound. A pass that shadowed

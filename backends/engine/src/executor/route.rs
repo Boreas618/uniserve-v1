@@ -172,6 +172,14 @@ impl Route {
             })
     }
 
+    /// Whether a paired forward of a batch of `shape` on `group` compared no call of a function
+    /// the generation update in flight changes on a rank of `group` this node holds
+    /// (`Worker::barren`): the group's shadow pass shadows no more batches of the shape.
+    pub(crate) fn barren(&self, group: GroupId, shape: &crate::batch::Shape) -> bool {
+        self.group(group)
+            .is_ok_and(|route| route.workers.iter().any(|worker| worker.barren(shape)))
+    }
+
     /// What a paired forward's rows may take of the scratch page set on the ranks of `group`
     /// this node holds (`Worker::scratch`), which every rank of a group states alike: what the
     /// group's shadow pass decides the batches it shadows by (`crate::executor::Shadow`).
