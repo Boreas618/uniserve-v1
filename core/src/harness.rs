@@ -1,6 +1,5 @@
-//! One verification harness for every [`Machine`].
+//! One verification harness for every [`Machine`]: three operations over any [`Machine`].
 //!
-//! Replaces separate per-machine harnesses with three shared operations over any [`Machine`]:
 //! - [`enumerate`]: breadth-first exploration of small configurations with state deduplication,
 //!   depth bounds, invariant checking after every step, and transition reporting;
 //! - [`replay_checked`]: deterministic trace replay holding every step to recorded outputs and

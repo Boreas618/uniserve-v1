@@ -1,4 +1,3 @@
-//! Case 5:
 //! Faulty policies and fault injection across all core machines.
 //!
 //! Verifies that every illegal package decision, handle misuse, stall, stale claim, quota
@@ -95,7 +94,7 @@ fn two_requests(tokens: u32) -> Scheduler {
 }
 
 #[test]
-fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
+fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
     // A decision lends only what exists and may compute: a group of the deployment with room,
     // a request with a stated step and room in its window. A missing group or request, zero
     // tokens and a request twice are not answers a schedule can give.
@@ -176,7 +175,7 @@ fn case5_faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin()
 }
 
 #[test]
-fn case5_handle_boundary_blocks_readonly_wrong_interface_alias_and_dangling() {
+fn handle_boundary_blocks_readonly_wrong_interface_alias_and_dangling() {
     let mut handles: Handles<&'static str> = Handles::new();
     let mut lend = |interface, object, access, term| {
         handles
@@ -250,7 +249,7 @@ fn case5_handle_boundary_blocks_readonly_wrong_interface_alias_and_dangling() {
 }
 
 #[test]
-fn case5_trial_rollback_and_post_commit_unregister_preserve_registry_safety() {
+fn trial_rollback_and_post_commit_unregister_preserve_registry_safety() {
     let mut serving = Registry::new();
     serving.register("Model", "qwen36", "base").unwrap();
     serving.seal();
@@ -279,7 +278,7 @@ fn case5_trial_rollback_and_post_commit_unregister_preserve_registry_safety() {
 }
 
 #[test]
-fn case5_fault_injection_preserves_contexts_requests_connections_and_executor() {
+fn fault_injection_preserves_contexts_requests_connections_and_executor() {
     // 1. Contexts fault recovery preserves committed prefix and releases uncommitted private work.
     let mut ctx = Contexts::new(
         2,
@@ -619,7 +618,7 @@ fn placed(s: &mut Serving, outputs: Vec<ServOutput>) -> Vec<ServLaunch> {
 }
 
 #[test]
-fn case5_serving_refuses_what_it_did_not_ask_for() {
+fn serving_refuses_what_it_did_not_ask_for() {
     let mut s = serving(1000);
     let out = serve(&mut s, arrival(1, &[1, 2, 3]));
     let stale = out.into_iter().find_map(|o| match o {
@@ -655,7 +654,7 @@ fn case5_serving_refuses_what_it_did_not_ask_for() {
 }
 
 #[test]
-fn case5_serving_keeps_a_batch_reported_out_of_order_in_flight() {
+fn serving_keeps_a_batch_reported_out_of_order_in_flight() {
     let mut s = serving(1000);
     let out = serve(&mut s, arrival(1, &[1, 2, 3]));
     let _ = answered(&mut s, out, 3);
@@ -694,7 +693,7 @@ fn case5_serving_keeps_a_batch_reported_out_of_order_in_flight() {
 }
 
 #[test]
-fn case5_serving_ends_a_request_whose_row_failed_or_reported_an_impossible_result() {
+fn serving_ends_a_request_whose_row_failed_or_reported_an_impossible_result() {
     let mut s = serving(1000);
     for (request, outcome) in [
         (1, RowOutcome::Failed),
@@ -727,7 +726,7 @@ fn case5_serving_ends_a_request_whose_row_failed_or_reported_an_impossible_resul
 }
 
 #[test]
-fn case5_serving_faults_a_schedule_that_stalls_a_ready_request() {
+fn serving_faults_a_schedule_that_stalls_a_ready_request() {
     let mut s = serving(2);
     let out = serve(&mut s, arrival(1, &[1, 2, 3]));
     let _ = answered(&mut s, out, 3);
