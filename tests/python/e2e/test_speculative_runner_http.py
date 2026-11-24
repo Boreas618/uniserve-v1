@@ -193,20 +193,30 @@ def summed(server: Server, name: str) -> float:
     return found
 
 
-def accepted(server: Server) -> float:
-    """The drafts the deployment's verifications accepted, once a report
-    counts a verification that carried drafts.
+def reported(server: Server) -> dict[str, float]:
+    """The drafts the deployment's verifications accepted and the graphs it
+    replayed, once the reports of every step of the responses arrived.
 
-    The scheduler reports its statistics once a report period, and no event
-    announces a report, so the case reads the observation store until one
-    states a verification.
+    The scheduler reports its statistics once a report period, each report
+    the interval since the last, and no event announces a report: the case
+    waits for a report that counts a verification that carried drafts, and
+    then reads the counts until they stopped moving
+    (:func:`evoserve_testing.admin.settled`), since that first report can
+    hold the first steps alone.
     """  # noqa: D205
     server.wait_until(
         lambda: admin.counter(server, VERIFICATIONS) > 0,
         REPORTED_S,
         "no verification that carried drafts was reported",
     )
-    return admin.counter(server, ACCEPTED)
+    return admin.settled(
+        server,
+        lambda: {
+            "accepted": admin.counter(server, ACCEPTED),
+            "replays": summed(server, REPLAYS),
+        },
+        "the accepted drafts and the replays",
+    )
 
 
 def test_an_eager_runner_over_mtp_serves_the_tokens_the_graph_runner_serves(
@@ -224,10 +234,8 @@ def test_an_eager_runner_over_mtp_serves_the_tokens_the_graph_runner_serves(
             responses[name] = [
                 ranked(server.base_url, prompt) for prompt in PROMPTS
             ]
-            # The replays are read once a report counted the verifications,
-            # so both deployments' counts cover every response.
-            counted[name] = {"accepted": accepted(server)}
-            counted[name]["replays"] = summed(server, REPLAYS)
+            # The counts are read once every response's steps were reported.
+            counted[name] = reported(server)
 
     (deployments.directory / "responses.json").write_text(
         json.dumps(
@@ -285,7 +293,7 @@ def test_a_schedule_reads_the_step_time_measured_at_each_served_shape(
         for thread in threads:
             thread.join()
 
-        drafts = accepted(server)
+        drafts = reported(server)["accepted"]
         log = Path(server.log_path).read_text(errors="replace")
 
     # The log colours its fields; the lines are read without the escapes.

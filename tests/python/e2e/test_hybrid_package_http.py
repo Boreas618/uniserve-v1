@@ -236,19 +236,24 @@ def test_the_hybrid_package_responds_as_the_built_in_package(
 
 
 def _accepted(server: Server) -> float:
-    """The drafts the deployment's verifications accepted, once a report
-    counts a verification that carried drafts.
+    """The drafts the deployment's verifications accepted, once the reports
+    of every step of the responses arrived.
 
-    The scheduler reports its statistics once a report period, and no event
-    announces a report, so the case reads the observation store until one
-    states a verification.
+    The scheduler reports its statistics once a report period, each report
+    the interval since the last, and no event announces a report: the case
+    waits for a report that counts a verification that carried drafts, and
+    then reads the count until it stopped moving
+    (:func:`evoserve_testing.admin.settled`), since that first report can
+    hold the first steps alone.
     """  # noqa: D205
     server.wait_until(
         lambda: admin.counter(server, VERIFICATIONS) > 0,
         REPORTED_S,
         "no verification that carried drafts was reported",
     )
-    return admin.counter(server, ACCEPTED)
+    return admin.settled(
+        server, lambda: admin.counter(server, ACCEPTED), "the accepted drafts"
+    )
 
 
 def test_the_hybrid_package_drafts_as_the_built_in_package(
