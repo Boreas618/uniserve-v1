@@ -90,7 +90,7 @@ pub struct Card<'a> {
     pub context_length: u32,
     pub block_size: u32,
     pub total_blocks: Option<u64>,
-    pub max_num_seqs: u64,
+    pub max_num_seqs: Option<u64>,
     pub max_num_batched_tokens: Option<u64>,
     pub ranks: u32,
     pub bootstrap: Option<(&'a str, u16)>,

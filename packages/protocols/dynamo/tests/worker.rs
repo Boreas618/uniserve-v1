@@ -194,6 +194,33 @@ fn the_worker_registers_its_card_and_instance_under_one_lease_and_renews_it() {
 }
 
 #[test]
+fn the_card_states_no_bound_for_a_count_the_options_leave_unset() {
+    let cluster = Arc::new(Mutex::new(Cluster::default()));
+    let mut base = base(&cluster);
+    let mut worker = worker();
+    // The options read an unset count as 0.
+    let options = evoserve::options::Options {
+        max_num_batched_tokens: 0,
+        ..base.options_mut().clone()
+    };
+
+    base.run(|| worker.tune(&options));
+    let (_, record) = instance(&cluster.lock().unwrap());
+    let id = record["instance_id"].as_u64().unwrap();
+    let card = cluster
+        .lock()
+        .unwrap()
+        .record(&format!("v1/mdc/dynamo/backend/generate/{id:x}"))
+        .unwrap();
+    let runtime = &card["card_json"]["runtime_config"];
+    assert_eq!(runtime["max_num_batched_tokens"], Value::Null);
+    assert_eq!(
+        runtime["max_num_seqs"],
+        u64::from(options.max_running_requests)
+    );
+}
+
+#[test]
 fn a_lapsed_lease_is_replaced_by_a_new_registration() {
     let cluster = Arc::new(Mutex::new(Cluster::default()));
     let mut base = base(&cluster);
@@ -299,6 +326,33 @@ fn the_planners_decode_workers_become_the_replicas_and_are_acknowledged_once_the
     assert_eq!(base.run(|| worker.tune(&proposed)), None);
     assert_eq!(acknowledged(&cluster).as_deref(), Some("3"));
     assert_eq!(base.run(|| worker.tune(&proposed)), None);
+}
+
+#[test]
+fn a_decision_the_deployment_does_not_serve_is_proposed_again_once_a_period() {
+    let cluster = Arc::new(Mutex::new(Cluster::default()));
+    let mut base = base(&cluster);
+    let mut worker = worker();
+    let options = base.options_mut().clone();
+    let period = u64::try_from(worker.period().as_nanos()).unwrap();
+    decide(&cluster, 5, None, 2);
+
+    base.at(1_000);
+    assert!(base.run(|| worker.tune(&options)).is_some());
+
+    // The deployment refused the update: the events of the refusal call the worker again, still
+    // serving one replica, and it proposes nothing within the period.
+    base.set_events(vec![node("serving")]);
+    base.at(1_000 + period - 1);
+    assert_eq!(base.run(|| worker.tune(&options)), None);
+    assert_eq!(acknowledged(&cluster), None);
+
+    // A period after its proposal, the decision is proposed again.
+    base.set_events(Vec::new());
+    base.at(1_000 + period);
+    let again = base.run(|| worker.tune(&options)).unwrap();
+    assert_eq!(again.data_parallel_size, 2);
+    assert_eq!(acknowledged(&cluster), None);
 }
 
 #[test]

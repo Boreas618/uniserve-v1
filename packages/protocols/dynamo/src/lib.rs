@@ -1,8 +1,11 @@
 //! Dynamo's protocols as a package: the deployment as one Dynamo worker.
 //!
 //! - [`DynamoHandler`] serves Dynamo's TCP request plane: a frontend or router sends the
-//!   worker's `generate` endpoint a frame of a control header and a token request, and reads back
-//!   the acknowledgement and the response stream ([`plane`], [`wire`]).
+//!   worker's `generate` endpoint a frame of a control header and a token request, and the
+//!   handler acknowledges it and computes the request ([`plane`], [`wire`]). Dynamo reads the
+//!   response stream on a connection the worker dials back to the control header's
+//!   `connection_info`, which a handler cannot open yet; the handler writes the stream on the
+//!   request connection, where Dynamo's frontend does not read it.
 //! - [`Worker`], a controller, registers the worker in Dynamo's discovery through etcd (a lease,
 //!   its model card and its instance, renewed and revoked) and applies the decisions of Dynamo's
 //!   planner to the deployment's replicas ([`worker`]).
