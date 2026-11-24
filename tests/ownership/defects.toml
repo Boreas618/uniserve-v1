@@ -1,13 +1,13 @@
-# The defects of experiment E1 (`specs/ownership.md` Part II §II.11) and how each one fares when it
-# is written as plugin or base code against EvoServe's interfaces.
+# The defects of experiment E1 of the ownership design and how each one fares when it is
+# written as plugin or base code against EvoServe's interfaces.
 #
 # Fields of every `[[defect]]`:
 #
 # - `id`, `source`, `reference`, `class`: the defect, where it is stated, and its class. KVGuard's
 #   defects also carry `system`, `fix` (the fix pull request) and `check` (KVGuard's check), as
 #   the paper's Table 1 gives them; each fix pull request states the defect's mechanism.
-# - `rule`: the rule of `specs/ownership.md` §4.2 the defect breaks (Conservation, Shares, Terms) or
-#   Decision (§4.4).
+# - `rule`: the ownership rule the defect breaks (Conservation, Shares, Terms) or Decision (a
+#   decision lent to a plugin).
 # - `act`: what the code that commits the defect does, in EvoServe's terms.
 # - `baseline`: the outcome of that code on EvoServe before the ownership work (commit `caef3cf93d`):
 #   `silent` (it compiles and its effect happens), `refused` (a check stops it before any effect,
@@ -26,13 +26,13 @@
 # `summary.md` from this table and the tests' outcomes.
 
 # ---------------------------------------------------------------------------------------------
-# The EvoServe audit (`specs/core-audit.md` §4), counted as `specs/ownership.md` Table 1 counts it.
+# The EvoServe core audit's 17 findings.
 # ---------------------------------------------------------------------------------------------
 
 [[defect]]
 id = "U01"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.1 finding 1"
+reference = "EvoServe core audit §4.1, finding 1"
 class = "a refused step's progress advanced"
 rule = "Conservation"
 act = "Base code advances requests' progress and launches a step the core scheduler refused."
@@ -48,7 +48,7 @@ tests = ["doc:audit::u01", "test:audit::u01_a_step_the_core_refuses_launches_not
 [[defect]]
 id = "U02"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.1 finding 2"
+reference = "EvoServe core audit §4.1, finding 2"
 class = "blocks of a rolled-back kernel stay readable"
 rule = "Shares"
 act = "Base code names published blocks without the version of the kernels that wrote them, so blocks of a rolled-back version are read by later versions."
@@ -63,7 +63,7 @@ tests = ["test:audit::u02_a_replaced_version_s_blocks_are_never_mapped_again"]
 [[defect]]
 id = "U03"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.1 finding 3"
+reference = "EvoServe core audit §4.1, finding 3"
 class = "a view with more access, range or term than its source"
 rule = "Shares"
 act = "A model's code derives from a tensor lent for reading a view it writes, keeps after the call, or hands to another module instance."
@@ -77,7 +77,7 @@ tests = ["test:audit::u03_a_view_has_no_more_access_or_term_than_its_source_and_
 [[defect]]
 id = "U04"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.1 finding 4"
+reference = "EvoServe core audit §4.1, finding 4"
 class = "a timed-out remote copy treated as finished"
 rule = "Terms"
 act = "Base code reports a cross-host copy as ended when it timed out, so its pages are reused while the remote host can still write them."
@@ -92,7 +92,7 @@ tests = []
 [[defect]]
 id = "U05"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.1 finding 5"
+reference = "EvoServe core audit §4.1, finding 5"
 class = "a session opened or closed by a process that does not hold it"
 rule = "Conservation"
 act = "A local process that does not hold a deployment's claim opens or closes its buffer-pool session."
@@ -106,7 +106,7 @@ tests = []
 [[defect]]
 id = "U06"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.1 finding 6"
+reference = "EvoServe core audit §4.1, finding 6"
 class = "compiled plugin code replaced at build time"
 rule = "Conservation"
 act = "Native code run by a deployment's build writes the compiled module the engine loads."
@@ -114,13 +114,13 @@ baseline = "silent"
 baseline_evidence = "Deployment packages were built by plain `cargo build` with build scripts running as the same user (backends/registry/src/build.rs:263-289), and the engine deserialized any `.cwasm` named by digest and compatibility hash from the user's cache (backends/registry/src/instance.rs:102-134, :1508-1523)."
 now = "trusted-base"
 trusted = "Toolchain confinement and seals: toolchain children are confined and the artifacts the base writes are sealed (backends/compile/src/child.rs, backends/compile/src/seal.rs), and the registry runs only sealed compiled code (backends/registry/src/build.rs, instance.rs)"
-now_evidence = "c8b55454c, 1c9f0ed07, f82bdd5c1; `specs/ownership.md` §4.9 counts the toolchains in the trusted base."
+now_evidence = "c8b55454c, 1c9f0ed07, f82bdd5c1; the toolchains are part of the trusted base."
 tests = []
 
 [[defect]]
 id = "U07"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.1 finding 7"
+reference = "EvoServe core audit §4.1, finding 7"
 class = "positions no completed step wrote published"
 rule = "Shares"
 act = "Base code publishes as a shared prefix positions whose step failed or was discarded."
@@ -135,7 +135,7 @@ tests = ["doc:audit::u07", "test:audit::u07_positions_no_completed_step_wrote_ar
 [[defect]]
 id = "U08"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.1 finding 8"
+reference = "EvoServe core audit §4.1, finding 8"
 class = "a snapshot named for content it does not hold"
 rule = "Shares"
 act = "Base code publishes a recurrent-state snapshot under the key of a block boundary its content does not match (the state after 1,100 tokens as the state after 1,152)."
@@ -150,7 +150,7 @@ tests = ["doc:audit::u07"]
 [[defect]]
 id = "U09"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 9"
+reference = "EvoServe core audit §4.2, finding 9"
 class = "connection bytes read and written by two images"
 rule = "Conservation"
 act = "The old image's reader and writer go on reading and writing a connection's socket after the handover of an exec."
@@ -164,7 +164,7 @@ tests = []
 [[defect]]
 id = "U10"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 10"
+reference = "EvoServe core audit §4.2, finding 10"
 class = "a loan that never ends after a failed exec"
 rule = "Terms"
 act = "The daemon leaves the handover of an exec that failed unanswered, so the connection layer never resumes."
@@ -178,7 +178,7 @@ tests = []
 [[defect]]
 id = "U11"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 11"
+reference = "EvoServe core audit §4.2, finding 11"
 class = "a committed response dropped at an exec"
 rule = "Conservation"
 act = "The daemon leaves out of the handover a response stream that did not pause within a timeout, so no image writes its response."
@@ -192,7 +192,7 @@ tests = []
 [[defect]]
 id = "U12"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 12"
+reference = "EvoServe core audit §4.2, finding 12"
 class = "a refused commit carried out"
 rule = "Conservation"
 act = "The daemon consumes the received bytes of a commit the machine refused and starts their response stream."
@@ -206,7 +206,7 @@ tests = ["doc:audit::u12"]
 [[defect]]
 id = "U13"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 13"
+reference = "EvoServe core audit §4.2, finding 13"
 class = "a failed restart reported as a restart"
 rule = "Terms"
 act = "The daemon reports a relaunch under the previous instance's number when the start failed."
@@ -220,7 +220,7 @@ tests = ["doc:audit::u13"]
 [[defect]]
 id = "U14"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 14"
+reference = "EvoServe core audit §4.2, finding 14"
 class = "a program swap outside the update machine"
 rule = "Conservation"
 act = "Base code swaps a replica's host programs (schedule, handler, controller) without the update machine."
@@ -234,7 +234,7 @@ tests = ["doc:audit::u14"]
 [[defect]]
 id = "U15"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 15"
+reference = "EvoServe core audit §4.2, finding 15"
 class = "results of update commands never reported"
 rule = "Terms"
 act = "The backend that carries out the update machine's commands drops their results."
@@ -248,7 +248,7 @@ tests = ["doc:audit::u15"]
 [[defect]]
 id = "U16"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 16"
+reference = "EvoServe core audit §4.2, finding 16"
 class = "a lent block's entry written back to the device table"
 rule = "Shares"
 act = "Base code writes a device block-table entry for a block it lent for a P/D handoff after the lend."
@@ -264,7 +264,7 @@ tests = []
 [[defect]]
 id = "U17"
 source = "EvoServe audit"
-reference = "specs/core-audit.md §4.2 finding 17"
+reference = "EvoServe core audit §4.2, finding 17"
 class = "device block table diverges from the ledger"
 rule = "Conservation"
 act = "The backend that writes the device block table drops the batch's pending changes when a write fails."
@@ -330,7 +330,7 @@ baseline = "silent"
 baseline_evidence = "Write positions computed on the device were not checked against any writable bit (packages/kernels/builtin-kernels/kernels/sequence/progress/prepare_inputs.py:196-212, backends/engine/src/memory/pool/tables.rs:276-296)."
 now = "trusted-base"
 trusted = "GPU kernel bodies: the device block table's writable bit checked where write positions are computed (prepare_inputs.py:19-38, 29b652a94) and `kv_write` bounding its slots by the layer's blocks (a9460b89a)"
-now_evidence = "`specs/ownership.md` Table 4: the addresses a kernel touches are visible neither to types nor to the ledger."
+now_evidence = "The trusted base: the addresses a kernel touches are visible neither to types nor to the ledger."
 tests = []
 
 [[defect]]
@@ -419,7 +419,7 @@ baseline = "silent"
 baseline_evidence = "Device write positions unchecked (prepare_inputs.py:196-212, memory/pool/tables.rs:276-296)."
 now = "trusted-base"
 trusted = "GPU kernel bodies and graph replay buffers: the writable bit where write positions are computed (29b652a94) and `kv_write`'s slot bound (a9460b89a)"
-now_evidence = "`specs/ownership.md` Table 4."
+now_evidence = "The trusted base: the addresses a kernel touches are visible neither to types nor to the ledger."
 tests = []
 
 [[defect]]
@@ -470,7 +470,7 @@ baseline = "silent"
 baseline_evidence = "State columns address blocks by index on the device without a check of the holder (backends/engine/src/memory/pool/mod.rs `state_views`)."
 now = "trusted-base"
 trusted = "GPU kernel bodies and graph replay buffers (the MTP step and state kernels; writable checkpoint positions mirrored for the device, backends/engine/src/memory/pool/tables.rs:18)"
-now_evidence = "`specs/ownership.md` Table 4."
+now_evidence = "The trusted base: the addresses a kernel touches are visible neither to types nor to the ledger."
 tests = []
 
 [[defect]]
@@ -630,7 +630,7 @@ baseline = "silent"
 baseline_evidence = "Kernels translate table entries themselves; the device table is not bounds-checked per row (memory/pool/tables.rs:276-296)."
 now = "trusted-base"
 trusted = "GPU kernel bodies (attention's table reads)"
-now_evidence = "`specs/ownership.md` Table 4."
+now_evidence = "The trusted base: the addresses a kernel touches are visible neither to types nor to the ledger."
 tests = []
 
 [[defect]]
@@ -736,7 +736,7 @@ baseline = "silent"
 baseline_evidence = "Which table columns a kernel reads is the kernel's (memory/pool/tables.rs:276-296)."
 now = "trusted-base"
 trusted = "GPU kernel bodies and their planning (attention's window reads)"
-now_evidence = "`specs/ownership.md` Table 4."
+now_evidence = "The trusted base: the addresses a kernel touches are visible neither to types nor to the ledger."
 tests = []
 
 [[defect]]
@@ -753,7 +753,7 @@ baseline = "silent"
 baseline_evidence = "Which table columns a kernel reads is the kernel's (memory/pool/tables.rs:276-296)."
 now = "trusted-base"
 trusted = "GPU kernel bodies and graph replay metadata"
-now_evidence = "`specs/ownership.md` Table 4."
+now_evidence = "The trusted base: the addresses a kernel touches are visible neither to types nor to the ledger."
 tests = []
 
 [[defect]]
@@ -770,7 +770,7 @@ baseline = "silent"
 baseline_evidence = "Which table columns a kernel reads is the kernel's (memory/pool/tables.rs:276-296)."
 now = "trusted-base"
 trusted = "GPU kernel bodies and their planning (attention's window reads)"
-now_evidence = "`specs/ownership.md` Table 4."
+now_evidence = "The trusted base: the addresses a kernel touches are visible neither to types nor to the ledger."
 tests = []
 
 [[defect]]
