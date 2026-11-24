@@ -21,7 +21,7 @@ use evoserve::objects::{
 
 use crate::memory::context::StateField;
 
-use super::files::{Files, extents, holds, shard};
+use super::files::{Files, concatenated, extents, holds, shard, staged};
 use super::{
     FIELD, PAGES, Paged, Record, code, contiguous_strides, declared_fields, dtype, opened_key,
     record_field, selected_key,
@@ -769,8 +769,18 @@ impl ShapeHost {
         let (first, _) = parts.first().ok_or("a read of no parts")?;
         let (_, stored) = extents(&self.checkpoint, first)
             .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
-        nn::check_arrange(first, shape, layout).map_err(|error| error.to_string())?;
-        let read = MetaTensor::contiguous(layout.extents(shape), read_type(stored, dtype));
+
+        // A read that states no extents is viewed in its parts' own: their first axes summed,
+        // as the launching host reads it (`Weights::concat`).
+        let shape = match shape {
+            [] => {
+                let (stage, staged) = staged(&self.checkpoint, parts)?;
+                concatenated(&staged, |name| extents(stage, name).map(|(dims, _)| dims))?.0
+            }
+            stated => stated.to_vec(),
+        };
+        nn::check_arrange(first, &shape, layout).map_err(|error| error.to_string())?;
+        let read = MetaTensor::contiguous(layout.extents(&shape), read_type(stored, dtype));
         Ok(self.adopt_read(handles, read, Some(selected_key(parts))))
     }
 

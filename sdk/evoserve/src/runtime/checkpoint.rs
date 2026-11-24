@@ -333,6 +333,9 @@ impl<'checkpoint> Weights<'checkpoint> {
 
     /// Loads the concatenation of `parts` along axis 0 viewed with the extents `shape` through
     /// the [`Load`] operator, in the element type and the layout of the first part's position.
+    /// An empty `shape` views it in the parts' own extents as the checkpoint stores them: the
+    /// first axes of their selections summed, every later axis the parts' common one. A model
+    /// whose configuration does not state a stored table's rows reads it so.
     pub fn concat(shape: &[usize], parts: &[(Weights<'_>, Selection<'_>)]) -> Result<Tensor> {
         let Some((first, _)) = parts.first() else {
             return Err(Error::new("a concatenation of no tensors"));

@@ -378,10 +378,12 @@ impl TensorHost {
         if self.files.load_format() == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
         }
+        // A read that states no extents is viewed in its parts' own (`Weights::concat`).
+        let stated = Some(shape).filter(|shape| !shape.is_empty());
         self.adopt_read(
             handles,
             StoredRead::Select(parts.to_vec()),
-            (Some(shape), dtype),
+            (stated, dtype),
             layout,
         )
     }
