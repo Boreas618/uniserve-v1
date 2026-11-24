@@ -65,6 +65,14 @@ fn is_daemon_step(path: &str) -> bool {
     )
 }
 
+/// The thousandths of new requests `share` (`update_config.share`, a fraction in `[0, 1]`) gives
+/// an epoch update's targets, as the updater counts them ([`core::WHOLE`]: every one).
+pub(crate) fn share_thousandths(share: f64) -> u32 {
+    // The fraction is validated to lie in [0, 1], so the rounded product lies in 0..=WHOLE.
+    let whole = f64::from(core::WHOLE);
+    (share.clamp(0.0, 1.0) * whole).round() as u32
+}
+
 /// Whether `changes` change an option a generation takes.
 fn takes_generation(changes: &[proto::reload::Change]) -> bool {
     changes
@@ -553,6 +561,15 @@ impl Leader {
                 return Ok(applied);
             }
             let program = modules_alone(&changes, &record.config, &next.engine);
+            // A generation switches every request of an engine at once: no part of the new
+            // requests stays on the previous generation, so a part share cannot be served.
+            if !program && share_thousandths(options.share) != core::WHOLE {
+                return Err(UpdateError::Refused(format!(
+                    "`update_config.share` of {} applies to an epoch update; a generation's \
+                     update moves every request at once",
+                    options.share
+                )));
+            }
             self.generation_update(number, next, serving, &options, revision, program)
                 .await
         }
@@ -1152,7 +1169,7 @@ impl Leader {
                 recompute: options.in_flight == InFlight::Recompute,
                 drain: Duration::from_secs_f64(options.drain_s),
                 complete: processes_otherwise,
-                share: evoserve_core::updater::WHOLE,
+                share: share_thousandths(options.share),
                 target_layouts,
                 bystanders,
             },
@@ -1886,26 +1903,6 @@ impl Replicas {
             .map(|replica| (replica.client(), replica.served()))
             .collect();
         let config_before = first.config();
-        let mut routed = Vec::with_capacity(clients.len());
-        for (index, (client, (args, _))) in clients.iter().zip(&targets).enumerate() {
-            let replica = match previous.get(index) {
-                Some(replica) => Arc::clone(replica),
-                None => {
-                    let replica = self.create_replica(
-                        &config,
-                        Arc::clone(client),
-                        Arc::clone(&observers[index]),
-                        recorder.clone(),
-                        index,
-                    );
-                    replica.set_control(Arc::clone(&control));
-                    replica
-                }
-            };
-            replica.set_served(args.clone());
-            replica.set_config(config.clone());
-            routed.push(replica);
-        }
 
         let route = |replicas: &[Arc<Replica>],
                      serving: &[Arc<Replica>],
@@ -1920,18 +1917,92 @@ impl Replicas {
                 self.replace_serving(serving.to_vec());
             }
         };
-        let target_clients: Vec<_> = clients.iter().cloned().map(Some).collect();
-        let mut everyone = routed.clone();
-        everyone.extend(previous.iter().skip(routed.len()).cloned());
-        route(&everyone, &routed, &target_clients, keep);
-        for (replica, client) in routed.iter().zip(&clients) {
-            tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(client)));
+        // Every new request of the moved replicas goes to the targets: each moved replica's hold
+        // follows its target (a target beyond them is a replica of its own), and the requests the
+        // previous epoch's drain migrates follow the holds. Returns the replicas that route to the
+        // targets and every replica whose hold the update moved.
+        let make_whole = |clients: &[Arc<EngineClient>]| {
+            let mut routed: Vec<Arc<Replica>> = Vec::with_capacity(clients.len());
+            for (index, (client, (args, _))) in clients.iter().zip(&targets).enumerate() {
+                let replica = match previous.get(index) {
+                    Some(replica) => Arc::clone(replica),
+                    None => {
+                        let replica = self.create_replica(
+                            &config,
+                            Arc::clone(client),
+                            Arc::clone(&observers[index]),
+                            recorder.clone(),
+                            index,
+                        );
+                        replica.set_control(Arc::clone(&control));
+                        replica
+                    }
+                };
+                replica.set_served(args.clone());
+                replica.set_config(config.clone());
+                routed.push(replica);
+            }
+            let target_clients: Vec<_> = clients.iter().cloned().map(Some).collect();
+            let mut everyone = routed.clone();
+            everyone.extend(previous.iter().skip(routed.len()).cloned());
+            route(&everyone, &routed, &target_clients, keep);
+            for (replica, client) in routed.iter().zip(clients) {
+                tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(client)));
+            }
+            (routed, everyone)
+        };
+        // Once one side takes every new request again, the target replicas that served beside
+        // the moved ones take none: the requests they still hold migrate wherever the replica of
+        // their index sends its own. They stay under the update, so none recovers an engine.
+        let retire_beside = |beside: &[Arc<Replica>], leading: &[Arc<Replica>]| {
+            self.end_split();
+            for (index, replica) in beside.iter().enumerate() {
+                if let Some(spread) = index.checked_rem(leading.len()) {
+                    replica.follow_hold(&leading[spread]);
+                }
+            }
+        };
+
+        // With a part share each target serves as a replica of its own beside the replica it
+        // replaces, which serves on in the previous epoch: the new requests of the moved replicas
+        // are split between the two sides (`Replicas::offered`) until the share is whole.
+        let mut share = self.epochs().share();
+        let mut beside: Vec<Arc<Replica>> = Vec::new();
+        let mut routed: Vec<Arc<Replica>> = Vec::new();
+        if *share.borrow_and_update() < core::WHOLE {
+            for (index, (client, (args, _))) in clients.iter().zip(&targets).enumerate() {
+                let replica = self.create_replica(
+                    &config,
+                    Arc::clone(client),
+                    Arc::clone(&observers[index]),
+                    recorder.clone(),
+                    deployment.len() + index,
+                );
+                replica.set_control(Arc::clone(&control));
+                replica.set_served(args.clone());
+                replica.enter_update(None, false);
+                tokio::spawn(Arc::clone(&replica).watch_engine(Arc::downgrade(client)));
+                beside.push(replica);
+            }
+            let mut serving = deployment.clone();
+            serving.extend(beside.iter().cloned());
+            self.replace_serving(serving);
+            self.begin_split(previous.clone(), beside.clone());
+            info!(
+                epoch,
+                replicas = beside.len(),
+                share = *share.borrow(),
+                "the update's targets serve a part of the new requests beside the replicas they \
+                 replace"
+            );
+        } else {
+            (routed, _) = make_whole(&clients);
+            info!(
+                epoch,
+                replicas = routed.len(),
+                "the update's target serves the deployment"
+            );
         }
-        info!(
-            epoch,
-            replicas = routed.len(),
-            "the update's target serves the deployment"
-        );
 
         let previous_epoch = before
             .iter()
@@ -1945,15 +2016,15 @@ impl Replicas {
         let mut phase = updater.phase_of(number);
         while phase.is_some_and(|phase| !phase.ended()) {
             if phase == Some(Phase::Trial) && !began {
-                let judged = || routed.iter().take(previous.len());
+                let judged = || observers.iter().take(previous.len());
                 let target_opts = controller_options(&config, &options.rollback, None);
                 let kept_opts =
                     controller_options(&config_before, &options.rollback, Some("kept"));
                 let began_trial = updater.begin_trial(|switch| {
                     let baselines = judged()
-                        .map(|replica| {
+                        .map(|observer| {
                             Baseline::new(
-                                replica.observer(),
+                                Arc::clone(observer),
                                 epoch,
                                 previous_epoch,
                                 options.rollback.window,
@@ -2005,21 +2076,32 @@ impl Replicas {
                 }
                 for (index, relaunches) in lost {
                     let stopped = launches(&clients[index]);
-                    let started = routed[index]
+                    // The replica that routes to the target: its own while the targets take a
+                    // part share, else the moved replica.
+                    let holder = if routed.is_empty() {
+                        Arc::clone(&beside[index])
+                    } else {
+                        Arc::clone(&routed[index])
+                    };
+                    let started = holder
                         .relaunch_target(&control, targets[index].0.clone())
                         .await;
                     let outcome = match started {
                         Ok(started) => {
                             tokio::spawn(
-                                Arc::clone(&routed[index]).watch_engine(Arc::downgrade(&started)),
+                                Arc::clone(&holder).watch_engine(Arc::downgrade(&started)),
                             );
                             let launched = launches(&started);
                             clients[index] = started;
                             // The replica's hold follows the target's new world unless the
                             // update already went back.
-                            if !returned {
+                            if !returned && routed.is_empty() {
+                                holder.enter_update(Some(Arc::clone(&clients[index])), false);
+                            } else if !returned {
                                 let target_clients: Vec<_> =
                                     clients.iter().cloned().map(Some).collect();
+                                let mut everyone = routed.clone();
+                                everyone.extend(previous.iter().skip(routed.len()).cloned());
                                 route(&everyone, &routed, &target_clients, keep);
                             }
                             Ok(launched)
@@ -2109,9 +2191,23 @@ impl Replicas {
                 let mut everyone = previous.clone();
                 everyone.extend(routed.iter().skip(previous.len()).cloned());
                 route(&everyone, &previous, &serving_again, false);
+                if routed.is_empty() {
+                    retire_beside(&beside, &previous);
+                }
                 warn!(
                     epoch,
                     "the update returns the deployment to the previous epoch"
+                );
+            }
+            // A part share made whole (by a steer, or by the commit) sends every new request of
+            // the moved replicas to the targets, and the previous epoch drains.
+            if !returned && routed.is_empty() && *share.borrow_and_update() >= core::WHOLE {
+                (routed, _) = make_whole(&clients);
+                retire_beside(&beside, &routed);
+                info!(
+                    epoch,
+                    replicas = routed.len(),
+                    "the update's targets take every new request"
                 );
             }
             // A target whose stop ended without proof may serve on: the rollback revokes it once
@@ -2143,10 +2239,21 @@ impl Replicas {
                 }
                 () = updater.relaunch_wanted() => {}
                 () = updater.revocation_wanted() => {}
+                changed = share.changed(), if routed.is_empty() && !returned => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
                 next = Replica::next_phase(updater, number, &mut phases) => phase = next,
             }
         }
 
+        // A commit makes a part share whole before the update ends; should both reach this loop at
+        // once, the targets take every new request now.
+        if phase == Some(Phase::Committed) && !returned && routed.is_empty() {
+            (routed, _) = make_whole(&clients);
+            retire_beside(&beside, &routed);
+        }
         if phase != Some(Phase::Committed) && !returned {
             for (replica, (_, args)) in previous.iter().zip(&before) {
                 replica.replace_served(args.clone());
@@ -2155,6 +2262,9 @@ impl Replicas {
             let mut everyone = previous.clone();
             everyone.extend(routed.iter().skip(previous.len()).cloned());
             route(&everyone, &previous, &serving_again, false);
+            if routed.is_empty() {
+                retire_beside(&beside, &previous);
+            }
         }
         if phase != Some(Phase::Committed) {
             restore_fractions().await;
@@ -2449,7 +2559,7 @@ mod tests {
         );
         let applied = apply(&leader, current).await.unwrap();
         assert_eq!(applied, Convergence::Unchanged);
-        assert!(!leader.update_in_flight(), "no update started");
+        assert!(leader.updater().in_flight().is_none(), "no update started");
 
         let fewer = changed(&leader, |config| {
             config.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();

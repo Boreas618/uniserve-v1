@@ -685,13 +685,21 @@ RolledTargets == rolled
 Free(h, e) == {k \in DOMAIN pages[h] : e \in pages[h][k].owners /\ pages[h][k].holder = 0}
 Cached(h, key) == {k \in DOMAIN pages[h] : pages[h][k].key = key /\ pages[h][k].holder = 0}
 
-\* A request arrives at the replica's routed epoch: its prompt reuses a page cached under its
-\* key or is computed into a page of the epoch's storage. A request a drain migrated arrives
-\* again as a new request; with `in_flight = keep` it reads its committed page as it is and
-\* writes what follows into a page of its own.
-Arrive(q, r) ==
-    LET e == route[r]
-        keep == req[q].st = "migrating" /\ ~d.u.recompute
+\* While an epoch update's targets take a part share (`Part`), the epoch of each engine the
+\* update moves of replica `r` serves the rest of the replica's new requests beside the routed
+\* target, which is a replica of its own beside it (`Replicas::offered`), until the share is whole.
+Beside(r) ==
+    IF d.active /\ Part(d.u)
+    THEN {Info[d.u.nodes[i].launch].epoch :
+            i \in {j \in DOMAIN d.u.nodes : Info[d.u.nodes[j].launch].replica = r}}
+    ELSE {}
+
+\* A request arrives at the replica's routed epoch, or with a part share at the epoch beside it:
+\* its prompt reuses a page cached under its key or is computed into a page of the epoch's
+\* storage. A request a drain migrated arrives again as a new request; with `in_flight = keep` it
+\* reads its committed page as it is and writes what follows into a page of its own.
+ArriveAt(q, r, e) ==
+    LET keep == req[q].st = "migrating" /\ ~d.u.recompute
     IN /\ req[q].st \in {"idle", "migrating"}
        /\ \E l \in EnginesOf(r, e) :
              LET h == Info[l].host
@@ -717,6 +725,8 @@ Arrive(q, r) ==
                              /\ req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e, engine |-> l,
                                                            host |-> h, page |-> k, keep |-> FALSE, was |-> was]]
     /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, rolled>>
+
+Arrive(q, r) == \E e \in {route[r]} \cup Beside(r) : ArriveAt(q, r, e)
 
 Expected(q) == IF req[q].keep THEN Mixed ELSE Content(req[q].epoch)
 

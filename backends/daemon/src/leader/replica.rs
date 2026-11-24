@@ -260,6 +260,40 @@ pub(crate) struct Replicas {
     epochs: Arc<Epochs>,
     /// The new requests that wait for a replica to accept them.
     held: AtomicUsize,
+    /// The part share of the epoch update in flight, while its targets serve beside the replicas
+    /// they replace ([`Split`]).
+    split: std::sync::Mutex<Option<Split>>,
+}
+
+/// The two sides of an epoch update whose targets take a part of the new requests
+/// (`update_config.share`): each target is a replica of its own beside the replica it replaces,
+/// and each new request of the replicas the update moves goes to one side, the targets taking
+/// their share as the weighted clusters of a route do (Envoy). The side is chosen by smooth
+/// weighted round robin (nginx's upstream balancing): every request adds the targets' share to a
+/// credit, and a credit of [`evoserve_core::updater::WHOLE`] or more sends the request to the
+/// targets and pays it, so of any `WHOLE` consecutive requests the targets take their share
+/// exactly. Replicas the update does not move are on both sides.
+struct Split {
+    /// The replicas the update moves, serving the previous epoch.
+    previous: Vec<Arc<Replica>>,
+    /// The target replicas beside them.
+    targets: Vec<Arc<Replica>>,
+    /// The targets' credit, in thousandths of a request.
+    credit: u32,
+}
+
+impl Split {
+    /// Whether the next new request goes to the targets, when they take `share` thousandths.
+    fn to_targets(&mut self, share: u32) -> bool {
+        let whole = evoserve_core::updater::WHOLE;
+        self.credit = self.credit.saturating_add(share.min(whole));
+        if self.credit >= whole {
+            self.credit -= whole;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Replicas {
@@ -303,6 +337,7 @@ impl Replicas {
             updates,
             epochs,
             held: AtomicUsize::new(0),
+            split: std::sync::Mutex::new(None),
         })
     }
 
@@ -378,6 +413,49 @@ impl Replicas {
             .filter(|replica| replica.is_serving())
             .cloned()
             .collect()
+    }
+
+    /// The serving replicas a new request may go to: every one, but while an epoch update's
+    /// targets take a part of the new requests ([`Split`]), the replicas of the side this request
+    /// goes to and those the update does not move.
+    pub(super) fn offered(&self) -> Vec<Arc<Replica>> {
+        let serving = self.serving_now();
+        let mut split = service::lock(&self.split);
+        let Some(split) = split.as_mut() else {
+            return serving;
+        };
+        let (side, other) = if split.to_targets(self.epochs.routed_share()) {
+            (&split.targets, &split.previous)
+        } else {
+            (&split.previous, &split.targets)
+        };
+        let of = |replicas: &[Arc<Replica>], replica: &Arc<Replica>| {
+            replicas.iter().any(|member| Arc::ptr_eq(member, replica))
+        };
+        // A side none of whose replicas serves now leaves the request to the other: it is not
+        // held for a side that cannot take it.
+        if !serving.iter().any(|replica| of(side, replica)) {
+            return serving;
+        }
+        serving
+            .into_iter()
+            .filter(|replica| !of(other, replica))
+            .collect()
+    }
+
+    /// Splits the new requests of the replicas `previous` between them and the target replicas
+    /// `targets` beside them, the targets taking the routed share ([`Split`]).
+    pub(super) fn begin_split(&self, previous: Vec<Arc<Replica>>, targets: Vec<Arc<Replica>>) {
+        *service::lock(&self.split) = Some(Split {
+            previous,
+            targets,
+            credit: 0,
+        });
+    }
+
+    /// Ends the split of the epoch update in flight: one side alone takes the new requests.
+    pub(super) fn end_split(&self) {
+        *service::lock(&self.split) = None;
     }
 
     /// Whether any replica is currently serving.
@@ -730,6 +808,27 @@ impl Replica {
         if resume_standby {
             self.start_standby();
         }
+    }
+
+    /// Has this replica's hold direct its submissions wherever `leading`'s does, from now on and
+    /// as it changes, while both replicas live: a target replica that served beside the replica it
+    /// replaced and now serves no new request sends the requests it still holds, should they
+    /// migrate, where that replica sends its own, including to the engine a relaunch starts.
+    pub(super) fn follow_hold(&self, leading: &Replica) {
+        let mut targets = leading.hold.targets();
+        let hold = Arc::downgrade(&self.hold);
+        tokio::spawn(async move {
+            loop {
+                let target = targets.borrow_and_update().clone();
+                match hold.upgrade() {
+                    Some(hold) => hold.set_target(target),
+                    None => return,
+                }
+                if targets.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Closes this replica's hold with `reason`.

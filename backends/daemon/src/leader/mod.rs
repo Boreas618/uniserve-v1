@@ -118,9 +118,11 @@ impl Leader {
 
     /// Snapshots all serving `(replica, scheduler)` slots for engine-hosted `Schedule::pick`
     /// routing.
+    /// While an epoch update's targets take a part of the new requests, the slots are those of the
+    /// side this request goes to ([`Replicas::offered`]).
     pub(crate) fn routing_slots(&self) -> Vec<proto::request::wire::ReplicaSlot> {
         self.replicas
-            .serving_now()
+            .offered()
             .into_iter()
             .flat_map(|replica| {
                 replica
@@ -189,14 +191,23 @@ impl Leader {
         &self.updates
     }
 
-    /// Whether an update is currently in flight.
-    pub(crate) fn update_in_flight(&self) -> bool {
-        self.updates.in_flight().is_some()
-    }
-
     /// Requests rollback of the in-flight update with `failure`.
     pub(crate) fn rollback_update(&self, failure: proto::admin::Failure) {
         self.updates.rollback(failure);
+    }
+
+    /// Steers the epoch update in flight with the step options of `options`
+    /// ([`crate::updates::steer`]): what its previous epoch keeps, how the requests its drain
+    /// migrates continue, the drain's deadline and the share of new requests its targets take.
+    /// Returns the update's number, or `None` while no epoch update that has neither ended nor
+    /// turned back is in flight, which nothing then changes.
+    pub(crate) fn steer_update(&self, options: &crate::config::UpdateConfig) -> Option<u64> {
+        self.updates.steer(
+            options.previous_epoch,
+            options.in_flight == proto::admin::InFlight::Recompute,
+            std::time::Duration::from_secs_f64(options.drain_s),
+            self::updates::share_thousandths(options.share),
+        )
     }
 
     /// Attaches a convergence trace to the updater.
@@ -297,11 +308,8 @@ impl Leader {
         mut prefill_slot: Option<(u32, u32)>,
         mut decode_slot: Option<(u32, u32)>,
     ) -> Result<(Arc<Replica>, Target), SubmitError> {
-        loop {
-            self.replicas.wait_ready().await?;
-            let candidates: Vec<Candidate> = self
-                .replicas
-                .serving_now()
+        let candidates_of = |replicas: Vec<Arc<Replica>>| -> Vec<Candidate> {
+            replicas
                 .iter()
                 .flat_map(|replica| {
                     replica
@@ -313,7 +321,12 @@ impl Leader {
                             slot,
                         })
                 })
-                .collect();
+                .collect()
+        };
+        loop {
+            self.replicas.wait_ready().await?;
+            // A route the schedule chose names a serving scheduler of whichever side.
+            let candidates = candidates_of(self.replicas.serving_now());
             let find = |pair: (u32, u32)| {
                 candidates
                     .iter()
@@ -324,7 +337,9 @@ impl Leader {
                 return Ok(target(&candidates, (prefill, decode)));
             }
 
-            (prefill_slot, decode_slot) = self.routed(request, &candidates).await?;
+            // The schedule decides again over the side this request goes to.
+            let offered = candidates_of(self.replicas.offered());
+            (prefill_slot, decode_slot) = self.routed(request, &offered).await?;
             if prefill_slot.is_none() {
                 tokio::time::sleep(ROUTED_AGAIN).await;
             }

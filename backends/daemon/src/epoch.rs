@@ -102,6 +102,11 @@ impl Epochs {
         self.served.send_replace(epoch);
     }
 
+    /// The thousandths of the new requests the served epoch takes now.
+    pub fn routed_share(&self) -> u32 {
+        *self.share.borrow()
+    }
+
     /// The thousandths of the new requests the served epoch takes, as they change.
     pub fn share(&self) -> tokio::sync::watch::Receiver<u32> {
         self.share.subscribe()

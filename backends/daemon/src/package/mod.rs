@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, ensure};
-use compile::package::{Content, INTERFACE, MANIFEST, METADATA, Read};
+use compile::package::{Content, INTERFACE, METADATA, Read};
+pub(crate) use compile::package::MANIFEST;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 

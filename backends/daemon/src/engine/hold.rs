@@ -115,6 +115,11 @@ impl RequestHold {
         }
     }
 
+    /// Whom the hold directs submissions to, as it changes from now on.
+    pub(crate) fn targets(&self) -> watch::Receiver<HoldTarget> {
+        self.serving.subscribe()
+    }
+
     /// Whether the hold is paused.
     pub fn is_paused(&self) -> bool {
         *self.paused.borrow()

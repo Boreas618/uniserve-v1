@@ -12,6 +12,7 @@ pub(crate) mod controllers;
 mod effects;
 pub(crate) mod interference;
 pub(crate) mod observe;
+pub(crate) mod steer;
 pub(crate) mod update;
 
 use std::collections::BTreeMap;
@@ -917,23 +918,24 @@ impl Updater {
             .is_some_and(|update| update.number == number && update.program)
     }
 
-    /// Stops the engine of launch `launch` of `group`, which the deployment serves with no more
-    /// (a replica whose engine stopped answering): the stop is the machine's output, and its end
-    /// is the machine's input.
-    /// Changes the step options of the epoch update in flight while it has not ended or turned
-    /// back: what the previous epoch keeps, how migrated requests continue, the drain's deadline,
-    /// and the thousandths of new requests the targets take, which change until the previous
-    /// epoch drains. Any other update is left as it is. The leader's step changes during an update
-    /// are not wired to it yet: the enumeration and the tests drive it.
-    #[cfg(test)]
+    /// Steers the epoch update in flight while it has not ended or turned back (`Input::Steer`):
+    /// what the previous epoch keeps, how migrated requests continue, the drain's deadline, and
+    /// the thousandths of new requests the targets take, which change until the previous epoch
+    /// drains. Returns the update's number when it is such an update; any other update, and none,
+    /// is left as it is and gives `None`.
     pub(crate) fn steer(
         &self,
         keeps: proto::admin::PreviousEpoch,
         recompute: bool,
         drain: Duration,
         share: u32,
-    ) {
+    ) -> Option<u64> {
         let mut state = self.lock();
+        let steered = state
+            .core
+            .snapshot()
+            .filter(|update| update.is_epoch && !update.back && !update.stage.ended())
+            .map(|update| update.number)?;
         let now_ns = self.now_ns();
         let keeps = update::previous_to_keep(keeps);
         let driven = self.drive(
@@ -948,8 +950,12 @@ impl Updater {
             json!({"k": "steer", "keeps": keeps.name(), "recompute": recompute, "share": share}),
         );
         self.publish(&state, driven, now_ns);
+        Some(steered)
     }
 
+    /// Stops the engine of launch `launch` of `group`, which the deployment serves with no more
+    /// (a replica whose engine stopped answering), outside an update: the stop is the machine's
+    /// output, and its end is the machine's input.
     pub(crate) fn stop_engine(&self, group: &str, launch: u64) {
         let mut state = self.lock();
         let now_ns = self.now_ns();
