@@ -79,3 +79,14 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - TLAPS: `RequestsProof` 17/17, `RequestsStep` 394/394 obligations proved, 0 failed.
   - Verus (`--verify-only-module requests`): 120 verified, 0 errors.
   - Not run: `suite.sh trace bidirectional rust-hazards` (they do not compile against the multi-step `core/src/requests.rs`, entry 5).
+
+## 7. A record's steps lost with their group (`Lose`), 2026-11-30
+
+- **Model:** `Requests.tla` gains `Lose(q)`: a mounted running record's steps in flight are dropped with the group computing them while the engine lives on; the record is unmounted and keeps its tokens, `recPos` and `durablePos`, and `Mount` mounts it again at `recPos`. It is counted with the engine's losses (`lossCount < MaxLosses`), so `MC_Loss` and `MC_MultiReq` (one loss each) search it. Hazard `LoseDropsBlocks` (the record loses the durable blocks of the positions it committed); witness `NoLost`. `core/src/requests.rs` gains `Input::Lose`, `Output::Lost`, `spec_lose` and its guard (the count saturates at `u64::MAX` instead of refusing, so a live engine always takes it).
+- **Prediction:** none recorded before the runs.
+- **Outcome:**
+  - TLAPS (`prove.sh`): `RequestsProof` 17/17, `RequestsStep` 421/421 obligations proved.
+  - TLC (`suite.sh design hazards witnesses liveness`): `MC_Decode` 212, `MC_Loss` 1,319, `MC_MultiReq` 22,897, `MC_Preempt` 1,174 distinct states, no violation; under `FairSpec` 474, 2,939, 111,251 and 2,660, no violation; all 13 hazards violate their stated property (`LoseDropsBlocks` -> `Q3_PositionCommitted`); all 21 witnesses violated.
+  - Verus (`--verify-module requests`): verified, 0 errors.
+  - Logs: `artifacts/ownership/core-replace-fault/tlc/requests/`, `artifacts/ownership/core-replace-fault/tlaps/lose-requests.out`.
+  - Not run: `suite.sh trace bidirectional rust-hazards` (they do not compile against the multi-step `core/src/requests.rs`, entry 5).

@@ -698,7 +698,7 @@ impl Run {
         self.step += 1;
         let shown = format!("{input:?}");
         let pre: Vec<Request> = self.m.requests().to_vec();
-        let fault = matches!(input, Input::Fault);
+        let fault = matches!(input, Input::Fault { .. });
         self.m.take(input);
         let outs = drain(&mut self.m);
         let mut found = transition_violations(&pre, &self.m, &outs, fault);
@@ -891,7 +891,7 @@ fn fault() -> Run {
     if let Some(top) = run.pick(r, 1) {
         run.placed(r, top);
     }
-    run.take(Input::Fault);
+    run.take(Input::Fault { group: 0 });
     run
 }
 

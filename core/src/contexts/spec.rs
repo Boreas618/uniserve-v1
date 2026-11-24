@@ -1916,10 +1916,17 @@ pub open(crate) spec fn spec_learned(pre: Contexts, post: Contexts, group: usize
     }
 }
 
-/// `Contexts.tla` `Fault`: the steps in flight are lost. A request whose overwritten value a
-/// lost step settled starts again; another keeps its committed positions and loses the rest.
+/// `Fault(g)` is enabled: a running request of group `group` has steps in flight.
+pub open(crate) spec fn spec_fault_enabled(pre: Contexts, group: usize) -> bool {
+    exists|r: int| 0 <= r < pre.reqs@.len() && (#[trigger] pre.reqs@[r]).state == RequestState::Running
+        && pre.reqs@[r].steps@.len() > 0 && pre.reqs@[r].group == group
+}
+
+/// `Contexts.tla` `Fault(g)`: the steps in flight on group `group` are lost. A request of the
+/// group whose overwritten value a lost step settled starts again; another keeps its committed
+/// positions and loses the rest; a request of another group is untouched.
 #[verifier::opaque]
-pub open(crate) spec fn spec_fault(pre: Contexts, post: Contexts) -> bool {
+pub open(crate) spec fn spec_fault(pre: Contexts, post: Contexts, group: usize) -> bool {
     let b = pre.block_size as int;
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
@@ -1928,12 +1935,11 @@ pub open(crate) spec fn spec_fault(pre: Contexts, post: Contexts) -> bool {
     &&& post.ever@ == pre.ever@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@.len() == pre.reqs@.len()
-    &&& exists|r: int| 0 <= r < pre.reqs@.len() && (#[trigger] pre.reqs@[r]).state == RequestState::Running
-        && pre.reqs@[r].steps@.len() > 0
+    &&& spec_fault_enabled(pre, group)
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> {
         let p = #[trigger] pre.reqs@[r];
         let q = post.reqs@[r];
-        let lost = p.state == RequestState::Running && p.steps@.len() > 0;
+        let lost = p.state == RequestState::Running && p.steps@.len() > 0 && p.group == group;
         let invalid = lost && spec_ran_count(p.steps@) > 0 && pre.has_overwritten_spec();
         if !lost {
             q == p

@@ -72,6 +72,16 @@
 //!   group does not know there ([`Migrate`]), and states the identities of the copies
 //!   ([`Migrate::migrated`]). Its next steps run on that group: a prompt computed by a prefill
 //!   group is decoded by a decode group of the same engine.
+//! - **A lost batch** ([`Launch::lost`]): a rank of the batch's group was lost or a function
+//!   trapped in it, and the group's stream stopped. Every step in flight on the group is lost:
+//!   `Contexts` drops the steps of the group's running requests and the positions they were
+//!   given ([`Release`]), `Requests` drops them from the records, which are mounted again at the
+//!   positions they committed, and the scheduler counts every batch of the group out. A request
+//!   none of whose rows ran on the device, or whose contexts are all appended, continues from
+//!   its committed positions (the model is asked again); one with a row on the device and an
+//!   overwritten context, whose value the lost row may have overwritten in place, is preempted
+//!   and waits for [`Input::Resume`]. Its client is told nothing. A request that ended with a
+//!   row of the group on the device is forgotten.
 //! - **The end of a request**: a stop fact met, the record reaching the length limit, a
 //!   cancellation ([`Input::Cancelled`]), or a failed row ends it in all three machines. The
 //!   positions it held are released once no launched step of it still runs on the device, and
@@ -106,8 +116,10 @@
 //!
 //! The machine assumes three facts of its backend: H1 (chain digests do not
 //! collide), E1 (the executor applies the buffer pool's placement of a step's positions before
-//! the step's `Launch` runs), and E2 (`Launch::finished` is reported only after every rank of
-//! the group ended the batch).
+//! the step's `Launch` runs), E2 (`Launch::finished` is reported only after every rank of the
+//! group ended the batch), and E3 (`Launch::lost` is reported only once no rank of the group
+//! runs any batch launched there before it: a lost rank or a trapped function stops the group's
+//! stream, so the batches behind the lost one do not run).
 
 mod frames;
 mod links;
@@ -264,6 +276,12 @@ pub struct Finished {
     outcomes: Vec<RowOutcome>,
 }
 
+/// A launched batch that was lost. Only [`Launch::lost`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lost {
+    launch: SchedLaunch,
+}
+
 /// The pool's identities of the blocks a [`Publish`] named. Only [`Publish::learned`] constructs
 /// one.
 #[derive(Debug, PartialEq, Eq)]
@@ -318,6 +336,7 @@ pub enum Input {
     Nexted(Nexted),
     Grown(Grown),
     Finished(Finished),
+    Lost(Lost),
     Learned(Learned),
 }
 
@@ -516,6 +535,14 @@ impl Launch {
     /// [`Launch::rows`]; a row with no outcome failed).
     pub fn finished(self, outcomes: Vec<RowOutcome>) -> Input {
         Input::Finished(Finished { launch: self.launch, rows: self.rows, outcomes })
+    }
+
+    /// The batch was lost on its group (a rank was lost, or a function trapped in it) together
+    /// with every batch launched there after it, none of which ran or will run (assumption E3):
+    /// the backend reports it once no rank of the group runs any of them, and the later ones need
+    /// no report (one changes nothing). Every step in flight on the group is lost.
+    pub fn lost(self) -> Input {
+        Input::Lost(Lost { launch: self.launch })
     }
 }
 

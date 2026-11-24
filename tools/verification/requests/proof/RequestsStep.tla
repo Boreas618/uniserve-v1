@@ -309,6 +309,34 @@ LEMMA StepPreempt ==
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
 
+LEMMA StepLose ==
+  ASSUME IndInv, NEW q \in Requests, Lose(q)
+  PROVE  IndInv'
+  <1>0. "LoseDropsBlocks" \notin Hazards
+    BY Assumptions DEF Design
+  <1>a. /\ lossCount' = lossCount + 1
+        /\ mounted' = [mounted EXCEPT ![q] = FALSE]
+        /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = 0]
+        /\ step' = [step EXCEPT ![q] = NoStep]
+        /\ durablePos' = durablePos
+        /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, recPos, tokenOrigin,
+                       engineAlive, engineGen, preempts>>
+        /\ engineAlive /\ rstate[q] = "running" /\ mounted[q]
+    BY <1>0 DEF Lose
+  <1> HIDE DEF Lose
+  <1>1. TypeOK'
+    BY <1>a DEF IndInv, TypeOK, ReqStates, NoStep, StepRecs
+  <1>2. Q1_TokenFromCompletedStep' /\ RecordInv' /\ Q5_RunningMeetsNoStop'
+    BY <1>a DEF IndInv, TypeOK, Q1_TokenFromCompletedStep, RecordInv, Q5_RunningMeetsNoStop
+  <1>3. Q3_PositionCommitted'
+    BY <1>a DEF IndInv, TypeOK, Q3_PositionCommitted, NoStep, TotalLen
+  <1>4. Q4_ResumableAfterLoss'
+    BY <1>a DEF IndInv, TypeOK, Q4_ResumableAfterLoss, NoStep, TotalLen
+  <1>5. StepInv'
+    BY <1>a DEF IndInv, TypeOK, StepInv, NoStep, TotalLen
+  <1> QED
+    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF IndInv
+
 LEMMA StepLoseEngine ==
   ASSUME IndInv, LoseEngine
   PROVE  IndInv'
@@ -383,9 +411,11 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY <1>14, StepForget
   <1>15. CASE \E q \in Requests : Preempt(q)
     BY <1>15, StepPreempt
+  <1>16. CASE \E q \in Requests : Lose(q)
+    BY <1>16, StepLose
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14,
-       <1>15
+       <1>15, <1>16
     DEF Next
 
 THEOREM Invariant == Spec => []IndInv
@@ -426,6 +456,8 @@ LEMMA NextAppendOnly ==
     BY <1>2 DEF IndInv, TypeOK, Admit, Mount, Mapped, Launch, RankFinish, ContextCommit,
                 RecordCommitPosOnly, RecordFinish, Discard, Forget, Preempt, LoseEngine, RestartEngine,
                 daemonVars, AppendOnlyAction
+  <1>5. CASE \E q \in Requests : Lose(q)
+    BY <1>5 DEF IndInv, TypeOK, Lose, AppendOnlyAction
   <1>3. CASE (\E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok))
              \/ (\E q, q2 \in Requests, tok \in Tokens : HazardWrongRequestToken(q, q2, tok))
              \/ (\E q \in Requests : HazardOverwriteToken(q))
@@ -433,7 +465,7 @@ LEMMA NextAppendOnly ==
   <1>4. CASE UNCHANGED vars
     BY <1>4 DEF IndInv, TypeOK, vars, AppendOnlyAction
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF Next
 
 THEOREM AppendOnly == Spec => Q2_TokensAppendOnly
   <1>1. Spec => []IndInv
@@ -465,10 +497,11 @@ LEMMA NextEndsOnce ==
              \/ (\E q \in Requests : Discard(q))
              \/ (\E q \in Requests : Forget(q))
              \/ (\E q \in Requests : Preempt(q))
+             \/ (\E q \in Requests : Lose(q))
              \/ LoseEngine \/ RestartEngine
     BY <1>1 DEF IndInv, TypeOK, Admit, Mount, Mapped, Launch, RankFinish, ContextCommit,
                 RecordCommitPosOnly, RecordCommitToken, RecordFinish, Discard, Forget, Preempt,
-                LoseEngine, RestartEngine, daemonVars, EndsOnceAction
+                Lose, LoseEngine, RestartEngine, daemonVars, EndsOnceAction
   <1>2. CASE (\E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok))
              \/ (\E q, q2 \in Requests, tok \in Tokens : HazardWrongRequestToken(q, q2, tok))
              \/ (\E q \in Requests : HazardOverwriteToken(q))

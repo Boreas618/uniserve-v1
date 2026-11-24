@@ -97,7 +97,7 @@ impl Machine for Contexts {
             Input::Reclaim { block } => spec_reclaim(pre, post, block),
             Input::Learned { group, block, key } =>
                 spec_learned(pre, post, group, block, key.spec_view(), key.spec_digest()),
-            Input::Fault => spec_fault(pre, post),
+            Input::Fault { group } => spec_fault(pre, post, group),
             Input::Replace { decls } => spec_replace(pre, post, decls_view(decls)),
             Input::MoveGroup { request, group } => spec_move(pre, post, request, group),
             Input::Forget { request } => spec_forget(pre, post, request),
@@ -121,7 +121,7 @@ impl Machine for Contexts {
             Input::Preempt { request } => self.preempt(request),
             Input::Reclaim { block } => self.reclaim(block),
             Input::Learned { group, block, key } => self.learned(group, block, key),
-            Input::Fault => self.fault(),
+            Input::Fault { group } => self.fault(group),
             Input::Replace { decls } => self.replace(decls),
             Input::MoveGroup { request, group } => self.move_group(request, group),
             Input::Forget { request } => self.forget(request),

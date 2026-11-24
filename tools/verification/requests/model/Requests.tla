@@ -324,6 +324,29 @@ Preempt(q) ==
                    engineAlive, engineGen, lossCount, step>>
 
 (***************************************************************************)
+(* A lost step: the group computing a request's steps lost them (a rank    *)
+(* was lost or a function trapped) while the engine lives on.              *)
+(***************************************************************************)
+
+\* Mounted running request q loses its steps in flight: they are dropped and it is unmounted;
+\* its record keeps its tokens and the positions it committed, and a live engine mounts it again
+\* at them (`Mount`). Counted with the engine's losses (`MaxLosses`). Hazard `LoseDropsBlocks`
+\* drops the durable blocks of the positions the record committed.
+Lose(q) ==
+    /\ engineAlive
+    /\ rstate[q] = "running"
+    /\ mounted[q]
+    /\ lossCount < MaxLosses
+    /\ lossCount' = lossCount + 1
+    /\ mounted' = [mounted EXCEPT ![q] = FALSE]
+    /\ ctxCommitted' = [ctxCommitted EXCEPT ![q] = 0]
+    /\ step' = [step EXCEPT ![q] = NoStep]
+    /\ durablePos' = IF "LoseDropsBlocks" \in Hazards THEN [durablePos EXCEPT ![q] = 0] ELSE durablePos
+    /\ lastEvent' = "Lost"
+    /\ UNCHANGED <<rstate, prompt, seed, stopOf, recTokens, recPos, tokenOrigin,
+                   engineAlive, engineGen, preempts>>
+
+(***************************************************************************)
 (* Engine loss and recovery (Q4).                                          *)
 (***************************************************************************)
 
@@ -417,6 +440,7 @@ Next ==
     \/ \E q \in Requests : Discard(q)
     \/ \E q \in Requests : Forget(q)
     \/ \E q \in Requests : Preempt(q)
+    \/ \E q \in Requests : Lose(q)
     \/ LoseEngine
     \/ RestartEngine
     \/ \E q \in Requests, tok \in Tokens : HazardUnlaunchedToken(q, tok)

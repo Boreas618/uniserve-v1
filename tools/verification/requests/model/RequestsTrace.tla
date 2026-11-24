@@ -80,6 +80,9 @@ Act(m) ==
       [] m.act = "Preempt" -> Preempt(m.q)
       [] m.act = "PreemptRefused" ->
             (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Preempt(m.q)) /\ Same
+      [] m.act = "Lose" -> Lose(m.q)
+      [] m.act = "LoseRefused" ->
+            (IF m.q \notin Requests THEN TRUE ELSE ~ENABLED Lose(m.q)) /\ Same
       [] m.act = "LoseEngine" -> LoseEngine
       [] m.act = "LoseEngineRefused" -> ~ENABLED LoseEngine /\ Same
       [] m.act = "RestartEngine" -> RestartEngine

@@ -1680,6 +1680,24 @@ impl Scheduler {
         g < self.group_steps.len() && self.group_steps[g].len() > 0 && self.group_steps[g][0] == step
     }
 
+    /// The step of the oldest batch in flight on `group`, the one [`Input::Finished`] takes next;
+    /// `None` when nothing runs there.
+    pub(crate) fn oldest_step(&self, group: GroupId) -> (res: Option<u64>)
+        ensures
+            match res {
+                Some(step) => self.spec_finishes_oldest(step, group),
+                None => !((group as int) < self.spec_group_steps().len()
+                    && self.spec_group_steps()[group as int]@.len() > 0),
+            },
+    {
+        let g = group as usize;
+        if g < self.group_steps.len() && self.group_steps[g].len() > 0 {
+            Some(self.group_steps[g][0])
+        } else {
+            None
+        }
+    }
+
     /// The requests of the oldest batch in flight on `group` that still run (`Input::Dropped`
     /// takes a request out of every batch in flight); empty when nothing runs there.
     pub(crate) fn oldest_batch(&self, group: GroupId) -> (res: Vec<RequestId>)

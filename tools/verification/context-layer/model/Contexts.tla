@@ -594,13 +594,14 @@ Learned(g, key) ==
     /\ seen' = seen \cup {"learned"}
     /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs>>
 
-\* The steps in flight are lost: a package trapped in them, or the engine
-\* process computing them was lost. The positions they were given are
-\* dropped; a request whose overwritten value a lost step already settled in
-\* place has lost it and starts again from what it can map. `FaultKeep` keeps
-\* that value; `FaultReleases` makes every request with a step start again.
-Fault ==
-    LET lost == {r \in Requests : steps[r] # <<>> /\ phase[r] = "running"}
+\* The steps in flight on group g are lost: a function trapped in them, or a
+\* rank of the group computing them was lost. The positions they were given
+\* are dropped; a request whose overwritten value a lost step already settled
+\* in place has lost it and starts again from what it can map. A request of
+\* another group loses nothing. `FaultKeep` keeps that value;
+\* `FaultReleases` makes every request of the group with a step start again.
+Fault(g) ==
+    LET lost == {r \in Requests : steps[r] # <<>> /\ phase[r] = "running" /\ grp[r] = g}
         invalid == {r \in lost :
                        IF "FaultReleases" \in Hazards THEN TRUE
                        ELSE Ran(r) # {} /\ Overwritten # {} /\ "FaultKeep" \notin Hazards}
@@ -626,6 +627,8 @@ Fault ==
     /\ steps' = [r \in Requests |-> IF r \in lost THEN <<>> ELSE steps[r]]
     /\ faults' = faults + 1
     /\ seen' = seen \cup {("faultKept" \o r) : r \in {r \in kept : n[r] > 0}}
+                     \cup (IF \E r \in Requests : grp[r] # g /\ phase[r] = "running" /\ steps[r] # <<>>
+                           THEN {"faultSpared"} ELSE {})
     /\ UNCHANGED <<rec, grp, shared, ver, moves, preempts, forgets, ever, pubs>>
 
 \* The deployment's packages are replaced at a step boundary by ones whose
@@ -726,7 +729,7 @@ Next ==
           \/ \E g \in Groups : Move(r, g)
     \/ \E s \in shared : Reclaim(s[1], s[2])
     \/ \E g \in Groups, key \in pubs : Learned(g, key)
-    \/ Fault
+    \/ \E g \in Groups : Fault(g)
     \/ Replace
 
 Spec == Init /\ [][Next]_vars

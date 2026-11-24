@@ -290,9 +290,15 @@ proof fn lemma_block_order(k: int, k2: int, b: int)
 // Fault
 // ---------------------------------------------------------------------------
 
-/// Running request `p` has steps in flight, which the fault loses (`Fault`'s `lost`).
+/// Running request `p` has steps in flight.
 spec fn fault_lost(p: Request) -> bool {
     p.state == RequestState::Running && p.steps@.len() > 0
+}
+
+/// Running request `p` has steps in flight on `group`, which a fault of the group loses
+/// (`Fault(g)`'s `lost`).
+spec fn fault_hit(p: Request, group: usize) -> bool {
+    fault_lost(p) && p.group == group
 }
 
 /// A lost step of `p` that ran settled an overwritten value in place: `p` starts again
@@ -369,9 +375,9 @@ spec fn fault_kept_req(pre: Contexts, p: Request, q: Request) -> bool {
     }
 }
 
-/// What the fault makes of request `p`.
-spec fn fault_req(pre: Contexts, p: Request, q: Request) -> bool {
-    if !fault_lost(p) {
+/// What a fault of `group` makes of request `p`.
+spec fn fault_req(pre: Contexts, p: Request, q: Request, group: usize) -> bool {
+    if !fault_hit(p, group) {
         q == p
     } else if fault_invalid(pre, p) {
         fault_reset_req(pre, p, q)
@@ -380,14 +386,14 @@ spec fn fault_req(pre: Contexts, p: Request, q: Request) -> bool {
     }
 }
 
-/// `spec_fault` without its enabling condition.
-spec fn fault_post(pre: Contexts, post: Contexts) -> bool {
+/// `spec_fault` of `group` without its enabling condition.
+spec fn fault_post(pre: Contexts, post: Contexts, group: usize) -> bool {
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
     &&& spec_shared_same(pre, post)
     &&& post.reqs@.len() == pre.reqs@.len()
-    &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> fault_req(pre, #[trigger] pre.reqs@[r], post.reqs@[r])
+    &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> fault_req(pre, #[trigger] pre.reqs@[r], post.reqs@[r], group)
 }
 
 /// `cur` keeps `pre`'s configuration, catalogue, version, history, outputs and slot count.
@@ -428,24 +434,24 @@ spec fn fault_keep_upto(pre: Contexts, p: Request, q: Request, c: int, k: int) -
         }
 }
 
-proof fn lemma_fault_spec(pre: Contexts, post: Contexts)
+proof fn lemma_fault_spec(pre: Contexts, post: Contexts, group: usize)
     ensures
-        spec_fault(pre, post) <==> (fault_post(pre, post) && exists|r: int|
-            0 <= r < pre.reqs@.len() && fault_lost(#[trigger] pre.reqs@[r])),
+        spec_fault(pre, post, group) <==> (fault_post(pre, post, group) && exists|r: int|
+            0 <= r < pre.reqs@.len() && fault_hit(#[trigger] pre.reqs@[r], group)),
 {
     reveal(spec_fault);
 }
 
 /// A fault followed by a change of the output queue alone is a fault.
-proof fn lemma_fault_stutter(pre: Contexts, mid: Contexts, post: Contexts)
+proof fn lemma_fault_stutter(pre: Contexts, mid: Contexts, post: Contexts, group: usize)
     requires
-        spec_fault(pre, mid),
+        spec_fault(pre, mid, group),
         spec_stutter(mid, post),
     ensures
-        spec_fault(pre, post),
+        spec_fault(pre, post, group),
 {
-    lemma_fault_spec(pre, mid);
-    lemma_fault_spec(pre, post);
+    lemma_fault_spec(pre, mid, group);
+    lemma_fault_spec(pre, post, group);
     assert forall|g: int| 0 <= g < pre.shared@.len() implies #[trigger] spec_group_same(pre, post, g) by {
         assert(spec_group_same(pre, mid, g));
         assert(spec_group_same(mid, post, g));
@@ -761,16 +767,16 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
 
 /// Fault preserves the invariant, and it costs a running request only its own positions unless
 /// a step that ran overwrote a value in place (C8); no record changes (C11).
-proof fn lemma_fault_preserves(pre: Contexts, post: Contexts)
+proof fn lemma_fault_preserves(pre: Contexts, post: Contexts, group: usize)
     requires
         pre.state_wf(),
-        spec_fault(pre, post),
+        spec_fault(pre, post, group),
     ensures
         post.state_wf(),
         spec_fault_keeps(pre, post),
         spec_recorded(pre, post),
 {
-    lemma_fault_spec(pre, post);
+    lemma_fault_spec(pre, post, group);
     lemma_has_same(pre, post);
     lemma_shared_same_inv(pre, post);
     lemma_req_inv(pre);
@@ -793,10 +799,10 @@ proof fn lemma_fault_preserves(pre: Contexts, post: Contexts)
     } by {
         let p = pre.reqs@[r];
         let q = post.reqs@[r];
-        assert(fault_req(pre, p, q));
+        assert(fault_req(pre, p, q, group));
         assert(config_body(pre, p));
         assert(req_body(pre, p));
-        if fault_lost(p) && !fault_invalid(pre, p) {
+        if fault_hit(p, group) && !fault_invalid(pre, p) {
             lemma_fault_kept(pre, post, r);
         }
     };
@@ -809,7 +815,7 @@ proof fn lemma_fault_preserves(pre: Contexts, post: Contexts)
         && (spec_ran_count(pre.reqs@[r].steps@) == 0 || !pre.has_overwritten_spec()) implies
         post.reqs@[r].state == RequestState::Running && post.reqs@[r].n == pre.reqs@[r].n
     by {
-        assert(fault_req(pre, pre.reqs@[r], post.reqs@[r]));
+        assert(fault_req(pre, pre.reqs@[r], post.reqs@[r], group));
     };
     assert forall|r: int|
         0 <= r < pre.reqs@.len() && r < post.reqs@.len()
@@ -818,7 +824,7 @@ proof fn lemma_fault_preserves(pre: Contexts, post: Contexts)
         &&& post.reqs@[r].rec@.len() >= pre.reqs@[r].rec@.len()
         &&& post.reqs@[r].rec@.subrange(0, pre.reqs@[r].rec@.len() as int) =~= pre.reqs@[r].rec@
     } by {
-        assert(fault_req(pre, pre.reqs@[r], post.reqs@[r]));
+        assert(fault_req(pre, pre.reqs@[r], post.reqs@[r], group));
         assert(post.reqs@[r].rec@ == pre.reqs@[r].rec@);
     };
 }
@@ -1193,21 +1199,24 @@ impl Contexts {
     // Fault
     // -----------------------------------------------------------------------
 
-    /// `Input::Fault`: every step in flight is lost (a package trapped in it, or the engine
-    /// computing it was lost). When some context is overwritten in place, a request with a lost
-    /// step that ran has lost the value that step settled: it starts again and releases every
-    /// cell. Every other request that lost steps keeps running at its committed positions and
-    /// releases the appended blocks at or past them. Emits `FaultRecovered` listing both and
-    /// every `(request, context, index)` cell released, or `Rejected` when no step is in flight.
-    pub(crate) fn fault(&mut self)
+    /// `Input::Fault { group }`: every step in flight on `group` is lost (a function trapped in
+    /// it, or a rank of the group was lost). When some context is overwritten in place, a
+    /// request of the group with a lost step that ran has lost the value that step settled: it
+    /// starts again and releases every cell. Every other request of the group that lost steps
+    /// keeps running at its committed positions and releases the appended blocks at or past
+    /// them; a request of another group is untouched. Emits `FaultRecovered` listing both and
+    /// every `(request, context, index)` cell released, or `Rejected` when no step is in flight
+    /// on the group. Accepted whenever it is enabled.
+    pub(crate) fn fault(&mut self, group: usize)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_fault(*old(self), *final(self)) || spec_stutter(*old(self), *final(self)),
+            spec_fault(*old(self), *final(self), group) || spec_stutter(*old(self), *final(self)),
+            spec_fault_enabled(*old(self), group) ==> spec_fault(*old(self), *final(self), group),
     {
-        if !self.fault_any_lost() {
-            self.emit(Output::Rejected { reason: "no step in flight" });
+        if !self.fault_any_lost(group) {
+            self.emit(Output::Rejected { reason: "no step in flight on the group" });
             return;
         }
 
@@ -1226,11 +1235,12 @@ impl Contexts {
                 nr == pre.reqs@.len(),
                 0 <= r <= nr,
                 overwritten == pre.has_overwritten_spec(),
-                forall|rr: int| 0 <= rr < r ==> fault_req(pre, pre.reqs@[rr], #[trigger] self.reqs@[rr]),
+                forall|rr: int| 0 <= rr < r ==> fault_req(pre, pre.reqs@[rr], #[trigger] self.reqs@[rr], group),
                 forall|rr: int| r <= rr < nr ==> #[trigger] self.reqs@[rr] == pre.reqs@[rr],
             decreases nr - r,
         {
-            let lost = matches!(self.reqs[r].state, RequestState::Running) && self.reqs[r].steps.len() > 0;
+            let lost = matches!(self.reqs[r].state, RequestState::Running) && self.reqs[r].steps.len() > 0
+                && self.reqs[r].group == group;
             if lost {
                 proof {
                     lemma_fault_ran(pre, r as int);
@@ -1249,21 +1259,21 @@ impl Contexts {
 
         proof {
             assert forall|g: int| 0 <= g < pre.shared@.len() implies #[trigger] spec_group_same(pre, *self, g) by {};
-            assert(fault_post(pre, *self));
-            lemma_fault_spec(pre, *self);
-            lemma_fault_preserves(pre, *self);
+            assert(fault_post(pre, *self, group));
+            lemma_fault_spec(pre, *self, group);
+            lemma_fault_preserves(pre, *self, group);
         }
         let ghost mid = *self;
         self.emit(Output::FaultRecovered { reset, kept, released });
         proof {
-            lemma_fault_stutter(pre, mid, *self);
+            lemma_fault_stutter(pre, mid, *self, group);
         }
     }
 
-    /// Whether some running request has steps in flight.
-    fn fault_any_lost(&self) -> (res: bool)
+    /// Whether some running request has steps in flight on `group`.
+    fn fault_any_lost(&self, group: usize) -> (res: bool)
         ensures
-            res <==> exists|r: int| 0 <= r < self.reqs@.len() && fault_lost(#[trigger] self.reqs@[r]),
+            res <==> exists|r: int| 0 <= r < self.reqs@.len() && fault_hit(#[trigger] self.reqs@[r], group),
     {
         let nr = self.reqs.len();
         let mut r: usize = 0;
@@ -1271,10 +1281,12 @@ impl Contexts {
             invariant
                 0 <= r <= nr,
                 nr == self.reqs@.len(),
-                forall|rr: int| 0 <= rr < r ==> !fault_lost(#[trigger] self.reqs@[rr]),
+                forall|rr: int| 0 <= rr < r ==> !fault_hit(#[trigger] self.reqs@[rr], group),
             decreases nr - r,
         {
-            if matches!(self.reqs[r].state, RequestState::Running) && self.reqs[r].steps.len() > 0 {
+            if matches!(self.reqs[r].state, RequestState::Running) && self.reqs[r].steps.len() > 0
+                && self.reqs[r].group == group
+            {
                 return true;
             }
             r = r + 1;
