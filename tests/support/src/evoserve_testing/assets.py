@@ -93,12 +93,12 @@ CHECKPOINTS: dict[str, Checkpoint] = {
         "7b719225242aacd3dbd3f9407468c2ee9a9d2594",
     ),
     # The same model's files with other weight values, which a weight
-    # update moves a deployment to.
+    # update moves a deployment to: Qwen3-30B-A3B after GRPO reinforcement
+    # learning, whose configuration, generation configuration and tokenizer
+    # are the base release's byte for byte and whose weights alone differ.
     "qwen3-other-weights": Checkpoint(
-        None,
-        unpublished="no repository publishes a second Qwen3-30B-A3B "
-        "checkpoint with other weight values (the weight-update cases' "
-        "target): publish one, then name it here",
+        "HansBug/Qwen3-30B-A3B-OpenClaw-RL-iter335",
+        "ad15b6954da1778cdf9ba5d041aea9ac0587f5b5",
     ),
     # FastH3, the distilled MiniMax-H3 the video cases serve.
     "fasth3": Checkpoint(
