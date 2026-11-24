@@ -575,12 +575,14 @@ impl Deployment {
             }
             Input::Retain(reaped) => {
                 let ended = if *reaped { vec![4] } else { Vec::new() };
-                let _ = self.updater.retain(
+                // The retention's end is not awaited: the enumeration reads the updater's
+                // state after every input, which records it.
+                drop(self.updater.retain(
                     vec![("engine".to_owned(), 4)],
                     ended,
                     vec![SERVING],
                     vec![HOST.to_owned()],
-                );
+                ));
             }
             Input::StopEngine(launch) => {
                 self.updater.stop_engine("engine", *launch);
