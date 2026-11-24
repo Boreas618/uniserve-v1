@@ -483,7 +483,16 @@ pub(crate) fn load_with_format(
             "no model is registered for {architecture}"
         )));
     }
-    let contexts = forward_one_token(&mut shapes, &shape_host, architecture, mesh)?;
+    // A model of blocks computes functions of its blocks (a media pipeline's encode, denoise
+    // and decode), none of which is a text `forward` of hidden states and logits: its contexts
+    // are its declaration's, and no forward borrows pages of them. A whole model is probed by
+    // its forward of one token, which states its hidden rows, its vocabulary and its pages.
+    let placed_in_blocks = !blocks.is_empty();
+    let contexts = if placed_in_blocks {
+        declared_contexts(&mut shapes, architecture, mesh)?
+    } else {
+        forward_one_token(&mut shapes, &shape_host, architecture, mesh)?
+    };
     let model_from_deployment = shapes.resolves_in_deployment(MODEL, architecture);
     // Release the meta-device `Store` and its linear memory before instantiating the CUDA rank
     // `Store` and reading checkpoint weights.
@@ -491,12 +500,21 @@ pub(crate) fn load_with_format(
     let summary = lock(&shape_host).summary();
     drop(shape_host);
 
-    let (width, dtype) = summary
-        .hidden
-        .ok_or_else(|| refused("its forward outputs no hidden state"))?;
-    let vocabulary = summary
-        .vocabulary
-        .ok_or_else(|| refused("its forward computes no logits over a vocabulary"))?;
+    // A model of blocks keeps no hidden rows and computes no logits: width and vocabulary 0.
+    let (width, dtype) = match summary.hidden {
+        Some(hidden) => hidden,
+        None if placed_in_blocks => (0, DType::F32),
+        None => return Err(refused("its forward outputs no hidden state")),
+    };
+    let vocabulary = match summary.vocabulary {
+        Some(vocabulary) => vocabulary,
+        None if placed_in_blocks => 0,
+        None => {
+            return Err(refused(
+                "its forward computes no logits over a vocabulary",
+            ));
+        }
+    };
     let backings = layout(&summary.paged, &summary.rows, &contexts)?;
     let history = summary.history.map(|(width, fill)| TokenHistory {
         width: width as u32,
@@ -622,7 +640,7 @@ pub(crate) fn load_with_format(
         "{message}"
     );
 
-    if context::pages(&backings).is_none() {
+    if !placed_in_blocks && context::pages(&backings).is_none() {
         return Err(refused(
             "it declares no context of every layer's keys and values",
         ));
@@ -686,6 +704,23 @@ pub(crate) fn projection(projection: nn::family::Projection) -> evoserve::mesh::
         nn::family::Projection::Gather => evoserve::mesh::Projection::Gather,
         nn::family::Projection::Exchange => evoserve::mesh::Projection::Exchange,
     }
+}
+
+/// Opens the model of blocks in `registry` at the rank's place `mesh` (whole: it reads its place
+/// in each block from its checkpoint) over extents, and returns the contexts it declares.
+fn declared_contexts(
+    registry: &mut Registry,
+    architecture: &str,
+    mesh: DeviceMesh,
+) -> nn::Result<Vec<(String, Context)>> {
+    let checkpoint = lend_checkpoint(registry, architecture)?;
+    let model: u64 = registry
+        .call(MODEL, architecture, OPEN, &(checkpoint, mesh))
+        .map_err(refused)?;
+    registry.downgrade_owned(Objects::TENSOR_INTERFACE);
+    registry
+        .call(MODEL, architecture, STATE, &model)
+        .map_err(refused)
 }
 
 /// Opens the model in `instance` at the rank `mesh` places, over extents, and runs its forward
@@ -1432,6 +1467,14 @@ impl PackageModel {
             (batch, inputs, (pages, exchange), state),
             sampling,
         )
+    }
+
+    /// Partitions the forwards that follow along `axes`, in the order their collectives address
+    /// them (`TensorHost::position`): the axes of the block of the function they compute, which
+    /// the runner binds before each forward of it; `None` for a forward of one axis.
+    pub(crate) fn partition(&self, axes: Option<Vec<evoserve::mesh::Axis>>) {
+        let loaded = lock(&self.instance.0);
+        lock(&loaded.host).partition(axes);
     }
 
     pub fn hidden(&self) -> u32 {
