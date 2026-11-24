@@ -31,7 +31,7 @@ statement = """One batch runs one generation's graphs on every rank, on graphs t
 no batch runs a generation after a rollback of it, and no request computes on a rolled-back \
 target after the rollback ended; the earlier graphs are released only after the commit."""
 formulas = ["OneGeneration", "HeldGraphs", "NoNewAfterRollback", "ReleasedAfterCommit"]
-configurations = ["MC_Generation", "MC_GenerationWake", "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Generation", "MC_GenerationWake", "MC_GenerationUndeliver", "MC_GenerationTwice", "MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = ["PerRankSwitch", "RollbackPerRank", "UninstalledSwitch", "ReleaseAtSwitch", "EarlyRolledBack"]
 status = "checked"
 
@@ -45,7 +45,7 @@ epoch switches per replica, role switches, drains that migrate and give memory b
 retirement of an epoch's storage; a request under way holds its page in its epoch's storage, \
 and no claim or retention reclaims the storage of an engine whose stop ended without proof."""
 formulas = ["Faithful", "Holding"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush", "ReclaimUnproven", "RetainUnproven"]
 status = "checked"
 
@@ -57,7 +57,7 @@ kind = "action"
 statement = """Requests are routed only to an epoch an engine of which started: a target that \
 reported serving, a previous engine serving again, or a replica's engine a recovery started."""
 formulas = ["RoutedStarted"]
-configurations = ["MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Program", "MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = ["ServeUnstarted"]
 status = "checked"
 
@@ -84,7 +84,7 @@ kind = "action"
 statement = """A replica's switch to another epoch changes the epoch its new requests go to and \
 moves no page: the epochs of a replica share its pages through its Storage Server."""
 formulas = ["SwitchMovesNoBlock"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = []
 status = "proved"
 assumes = ["Design"]
@@ -97,7 +97,7 @@ name = "A request keeps its epochs"
 kind = "action"
 statement = "A request under way keeps the epoch it was routed to; one that migrates arrives again as a new request."
 formulas = ["KeptEpoch"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = ["Rebind"]
 status = "proved"
 assumes = ["Design", "ConstantsOK"]
@@ -111,7 +111,7 @@ kind = "action"
 statement = """Replicas switch one at a time, each following the routed epoch on its own, and no \
 switch waits for the data plane: replicas of two seeds serve together."""
 formulas = ["OneAtATime"]
-configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
+configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery"]
 violated_by = []
 status = "proved"
 assumes = ["Design"]
