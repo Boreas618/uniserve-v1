@@ -4196,7 +4196,9 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
         call_window: 2,
     };
     let decls = vec![ContextDecl::new("kv", CtxKind::Append, 0, false)];
-    let mut s = Serving::try_new(1, budget, 1_000, 4, 48, 8, decls, Vec::new()).unwrap();
+    let Some(mut s) = Serving::try_new(1, budget, 1_000, 4, 48, 8, decls, Vec::new()) else {
+        panic!("the serving configuration of the fault trace is valid");
+    };
     let mut choices = Choices(seed);
     let mut log = Vec::new();
     let mut inputs: VecDeque<ServInput> = VecDeque::new();
@@ -4289,12 +4291,12 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                 let mut budget = 32;
                 let mut work = Vec::new();
                 for (pick, id) in requests.split().into_iter().take(4) {
-                    let tokens = stated[&id].min(budget);
-                    if tokens == 0 {
+                    // A zero share (the budget spent, or nothing stated) ends the batch.
+                    let Some(tokens) = NonZeroU32::new(stated[&id].min(budget)) else {
                         break;
-                    }
-                    budget -= tokens;
-                    work.push((pick, NonZeroU32::new(tokens).unwrap()));
+                    };
+                    budget -= tokens.get();
+                    work.push((pick, tokens));
                 }
                 vec![(group, work)]
             });
