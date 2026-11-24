@@ -16,6 +16,7 @@ arrival.workspace = true
 builtin-kernels.workspace = true
 dynamo.workspace = true
 graph-runner.workspace = true
+host-tier.workspace = true
 http-api.workspace = true
 kv-events.workspace = true
 openai.workspace = true

@@ -81,6 +81,7 @@ members = [
     "packages/controllers/layout",
     "packages/controllers/trial",
     "packages/probes/latency",
+    "packages/tiers/host",
     "packages/probes/request-probes",
     "packages/probes/step-probes",
 
@@ -157,6 +158,7 @@ arrival = { path = "packages/schedules/arrival" }
 hierarchical = { path = "packages/schedules/hierarchical" }
 graph-runner = { path = "packages/runners/graph-runner" }
 latency = { path = "packages/probes/latency" }
+host-tier = { path = "packages/tiers/host" }
 request-probes = { path = "packages/probes/request-probes" }
 step-probes = { path = "packages/probes/step-probes" }
 trial = { path = "packages/controllers/trial" }
@@ -387,6 +389,7 @@ plugin = [
     "sql-query",
     "telemetry",
     "graph-runner",
+    "host-tier",
     "arrival",
     "cache-aware",
     "chunked-prefill",

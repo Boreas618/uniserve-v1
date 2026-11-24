@@ -9,6 +9,7 @@ fn main() {
     builtin_kernels::register();
     // Speculative decoding's acceptance, the kernel package a deployment may replace.
     accept::register();
+    host_tier::register();
     arrival::register();
     // The pages of every arena, with a recurrent state's copy kept every 256 positions.
     slab::register(256);

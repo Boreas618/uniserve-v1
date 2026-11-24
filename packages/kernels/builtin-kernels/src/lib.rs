@@ -19,7 +19,7 @@ mod sampling;
 mod tensor;
 mod triton;
 
-/// Registers every built-in kernel and the built-in `"host"` storage tier.
+/// Registers every built-in kernel.
 pub fn register() {
     load::register();
     primitives::register();

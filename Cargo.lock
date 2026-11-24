@@ -1526,6 +1526,7 @@ dependencies = [
  "dynamo",
  "evoserve",
  "graph-runner",
+ "host-tier",
  "http-api",
  "kv-events",
  "openai",
@@ -2162,6 +2163,13 @@ version = "2.0.0"
 dependencies = [
  "evoserve",
  "serde",
+]
+
+[[package]]
+name = "host-tier"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
 ]
 
 [[package]]
