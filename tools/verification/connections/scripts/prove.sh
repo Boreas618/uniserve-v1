@@ -11,7 +11,7 @@ status=0
 for module in $modules; do
     tlapm -I ../model -I ../properties --threads "${TLAPS_THREADS:-16}" --stretch 6 \
         --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1 || status=1
-    pkill -f "tlacache/$module.tlaps/" 2>/dev/null || true
+    reap_provers "$module" "$here"
     echo "$module: $(grep -E 'obligations (proved|failed)' "$module.log" | tail -1)"
 done
 exit $status

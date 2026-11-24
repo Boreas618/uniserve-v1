@@ -82,3 +82,17 @@ verus_verified() {
     fi
     printf '%s\n' "$results"
 }
+
+# Stops the solver processes TLAPS left behind for MODULE, but only those whose working directory
+# lies under DIR: provers of the same module name in another worktree or proof directory belong to
+# another run and are left alone.
+#   reap_provers MODULE DIR
+reap_provers() {
+    local module=$1 dir=$2 pid cwd
+    for pid in $(pgrep -f "[t]lacache/$module.tlaps/" || true); do
+        cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
+        case "$cwd/" in
+            "$dir"/*) kill "$pid" 2>/dev/null || true ;;
+        esac
+    done
+}

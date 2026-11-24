@@ -29,7 +29,7 @@ for module in $modules; do
         ${TLAPS_METHOD:+--method "$TLAPS_METHOD"} \
         --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1
     rc=$?
-    pkill -f "[t]lacache/$module.tlaps/" 2>/dev/null || true
+    reap_provers "$module" "$here"
     [ $rc -ne 0 ] && status=1
     echo "$module: $(grep -E 'obligations (proved|failed)' "$module.log" | tail -1)"
 done
