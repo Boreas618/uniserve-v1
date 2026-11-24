@@ -432,7 +432,9 @@ async fn document(address: &str, method: &str, path: &str) -> serde_json::Value 
 /// completes apart from its connection, is listed and retrieved by its identifier on other
 /// connections, and its video is downloaded whole, twice alike; the records refuse a creation
 /// beyond `max_jobs`, which the capabilities state with the records' other bounds; a cancelled
-/// job's record and video are gone.
+/// job's record and video are gone. Of these requests, the deployment counts as its inference
+/// requests, which an update's trial reads, only the creations: a refused one as failed, and
+/// none of the capabilities, retrievals, downloads, listings or cancellations.
 #[tokio::test(flavor = "multi_thread")]
 async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
     use crate::test_support::{SERVED_MODEL, leader_serving, scripted_client, video_jobs};
@@ -494,6 +496,7 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
     let revisions = Arc::new(Revisions::open(state.path().join("sim")).unwrap());
     let shutdown = CancellationToken::new();
     let recorder = leader.recorder().clone();
+    let counted = recorder.clone();
     let brought = Deployment {
         config: config.clone(),
         stated: crate::config::Stated::default(),
@@ -578,6 +581,14 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
     }
     // The cancelled record's place is free again.
     document(&address, "POST", "/v1/videos").await;
+
+    // Three creations ended, the refused one failed; a creation is counted once its response
+    // was written, which its client may read first.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while counted.requests().counts() != (3, 1) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(counted.requests().counts(), (3, 1));
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(10), server)

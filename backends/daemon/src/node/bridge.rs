@@ -28,7 +28,7 @@ use crate::config::ServerConfig;
 use crate::connections::{ADMIN_LISTENER, ByteDecision, ConnectionManager, Consumer, StreamStart};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply};
 use crate::leader::Leader;
-use crate::observation::record::{REQUESTS, Recorder};
+use crate::observation::record::Recorder;
 
 /// The consumer of a serving deployment's connections ([`Bridge::consumer`]).
 pub(super) struct Bridge {
@@ -119,6 +119,7 @@ impl Bridge {
             let (conn_id, streamed) = (stream.conn_id, stream.streamed);
             let response_conns = Arc::clone(&conns);
             let leader = Arc::clone(&leader);
+            let unfinished = recorder.clone();
             let recorder = recorder.clone();
             let permit = in_flight.acquire_unbounded();
             let request_timeout = leader.server_config().request_timeout;
@@ -135,6 +136,7 @@ impl Bridge {
             });
             if !started {
                 end_unfinished(&conns, conn_id, streamed);
+                unfinished.requests().ended(true);
             }
         })
     }
@@ -194,6 +196,16 @@ impl Bridge {
         })
     }
 
+    /// Counts a request of `call` its handler failed to answer (it timed out, or the engine's
+    /// call failed or answered otherwise) as a failed inference request when it arrived on the
+    /// client listener: what it asked is unknown, and the API failed it. The admin listener's
+    /// requests are never inference requests.
+    fn unanswered(&self, call: &Call) {
+        if !call.admin {
+            self.recorder.requests().ended(true);
+        }
+    }
+
     /// Decides what happens to `bytes`, the unread bytes of connection `conn_id`.
     async fn handle(&self, conn_id: ConnId, bytes: Vec<u8>) -> ByteDecision {
         // When the request arrived, as the `request` events of the engine requests it lowers to
@@ -238,7 +250,7 @@ impl Bridge {
         };
         let Ok(reply) = reply else {
             warn!(conn_id, "HandleBytes timed out before response head");
-            REQUESTS.record_completed(true);
+            self.unanswered(&call);
             return ByteDecision::Close {
                 response: http_error_response(
                     504,
@@ -281,7 +293,7 @@ impl Bridge {
             }
             Ok(other) => {
                 warn!(?other, conn_id, "unexpected engine reply to HandleBytes");
-                REQUESTS.record_completed(true);
+                self.unanswered(&call);
                 ByteDecision::Close {
                     response: http_error_response(
                         500,
@@ -304,7 +316,7 @@ impl Bridge {
                 if engine_lost {
                     ByteDecision::NeedMore
                 } else {
-                    REQUESTS.record_completed(true);
+                    self.unanswered(&call);
                     ByteDecision::Close {
                         response: http_error_response(
                             500,
@@ -453,19 +465,31 @@ impl Bridge {
             let Some(conns) = conns else {
                 return ByteDecision::NeedMore;
             };
-            return self.stream(conns, conn_id, true, consumed, response, move |response| {
-                drive_subscription(response, subscription)
-            });
+            return self.stream(
+                conns,
+                conn_id,
+                true,
+                false,
+                consumed,
+                response,
+                move |response| drive_subscription(response, subscription),
+            );
         }
 
         if let Some(job) = job {
             let Some(conns) = conns else {
                 return ByteDecision::NeedMore;
             };
+            // Only a job's creation is an inference request.
+            let creates = matches!(
+                job.kind,
+                Some(proto::request::wire::job_request::Kind::Create(_))
+            );
             return self.stream(
                 conns,
                 conn_id,
                 false,
+                creates,
                 consumed,
                 Vec::new(),
                 move |response| serve_job(response, job, slots),
@@ -473,8 +497,8 @@ impl Bridge {
         }
 
         let Some(task) = compute else {
-            // The handler answered by itself.
-            REQUESTS.record_http_reply(&response);
+            // The handler answered by itself without computing (the metrics, the model list, a
+            // client error): no inference request, and not counted.
             return if consumed == 0 && close_after {
                 ByteDecision::Close { response }
             } else {
@@ -490,7 +514,7 @@ impl Bridge {
             usize::try_from(limit.get()).unwrap_or(usize::MAX)
         });
         let Some(permit) = self.in_flight.try_acquire(max_in_flight) else {
-            REQUESTS.record_completed(true);
+            self.recorder.requests().ended(true);
             return ByteDecision::Commit {
                 consumed,
                 response: http_error_response(
@@ -523,6 +547,7 @@ impl Bridge {
             conns,
             conn_id,
             task.streamed,
+            true,
             consumed,
             response,
             move |response| {
@@ -535,12 +560,18 @@ impl Bridge {
     /// written with the commit of `consumed` bytes, and `response` starts only once the machine
     /// committed them. It is registered then, within the handler call an exec waits for before it
     /// pauses the responses, so the pause reaches every response whose bytes were committed; one
-    /// an exec's pause keeps from starting is ended at once ([`end_unfinished`]).
+    /// an exec's pause keeps from starting is ended at once ([`end_unfinished`]), and counted as
+    /// a failed inference request when `inference` states it is one.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a response's connection, its commit and the response that follows it"
+    )]
     fn stream<F, Fut>(
         &self,
         conns: Arc<ConnectionManager>,
         conn_id: ConnId,
         streamed: bool,
+        inference: bool,
         consumed: usize,
         initial: Vec<u8>,
         response: F,
@@ -551,6 +582,7 @@ impl Bridge {
     {
         let streams = Arc::clone(&self.streams);
         let (leader, recorder) = (Arc::clone(&self.leader), self.recorder.clone());
+        let unfinished = self.recorder.clone();
         let start: StreamStart = Box::new(move |_delivered| {
             let response_conns = Arc::clone(&conns);
             let started = streams.spawn(conn_id, streamed, |pause, registration| {
@@ -565,6 +597,9 @@ impl Bridge {
             });
             if !started {
                 end_unfinished(&conns, conn_id, streamed);
+                if inference {
+                    unfinished.requests().ended(true);
+                }
             }
         });
         ByteDecision::Stream {

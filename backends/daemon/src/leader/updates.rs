@@ -32,7 +32,7 @@ use super::Leader;
 use super::experts;
 use super::prepare::{
     Checkpoints, deployment, epoch_hosts, epoch_launches, prepare_engine, replica_configs,
-    request_counts, stats_sink,
+    stats_sink,
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
 use crate::config::{Config, Stated};
@@ -1722,7 +1722,7 @@ impl Replica {
                                 })
                                 .into_iter()
                                 .collect(),
-                            request_counts(),
+                            self.recorder.requests().counts(),
                             target_opts,
                             kept_opts,
                         )
@@ -2154,8 +2154,13 @@ impl Replicas {
                             )
                         })
                         .collect();
-                    Trial::begin(baselines, request_counts(), target_opts, kept_opts)
-                        .over(recorder.clone())
+                    Trial::begin(
+                        baselines,
+                        recorder.requests().counts(),
+                        target_opts,
+                        kept_opts,
+                    )
+                    .over(recorder.clone())
                 });
                 began = began_trial;
             }

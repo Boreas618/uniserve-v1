@@ -710,8 +710,7 @@ impl Leader {
         })
     }
 
-    /// The deployment's writer of the observation store (tests only).
-    #[cfg(test)]
+    /// The deployment's writer of the observation store, which counts its inference requests.
     pub(crate) fn recorder(&self) -> &Recorder {
         &self.recorder
     }
