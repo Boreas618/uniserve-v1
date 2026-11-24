@@ -86,15 +86,21 @@ def expected(reference: torch.Tensor, candidate: torch.Tensor) -> tuple[float, f
     return largest, peak
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.int32])
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.bfloat16, torch.float16, torch.float32, torch.int32, torch.float8_e4m3fn],
+)
 def test_a_pair_of_many_blocks_differs_by_its_largest_gap_relative_to_its_peak(
     kernel: ModuleType, dtype: torch.dtype
 ) -> None:
     generator = torch.Generator(device="cuda").manual_seed(0)
     reference = (torch.randn(5 * BLOCK + 17, device="cuda", generator=generator) * 8).to(dtype)
-    candidate = reference.clone()
-    candidate[3 * BLOCK + 5] += 3
-    candidate[11] -= 1
+    # The candidate is changed in FP32, which every element type converts
+    # from, FP8 included.
+    shifted = reference.float()
+    shifted[3 * BLOCK + 5] += 3
+    shifted[11] -= 1
+    candidate = shifted.to(dtype)
 
     largest, peak = measured(kernel, reference, candidate)
     want = expected(reference, candidate)

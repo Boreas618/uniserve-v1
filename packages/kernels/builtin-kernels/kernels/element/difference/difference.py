@@ -62,8 +62,13 @@ def _difference_kernel(
     candidate_at = strided.offsets(
         index, d1, d2, d3, d4, d5, t0, t1, t2, t3, t4, t5, RANK
     )
-    real = tl.load(reference + reference_at, mask=live, other=0).to(tl.float32)
-    shadow = tl.load(candidate + candidate_at, mask=live, other=0).to(tl.float32)
+    # The lanes past the end read nothing and count as zero once in FP32: a
+    # fill value of the element type would cast a constant into it, which
+    # Triton refuses for FP8.
+    real = tl.load(reference + reference_at, mask=live).to(tl.float32)
+    shadow = tl.load(candidate + candidate_at, mask=live).to(tl.float32)
+    real = tl.where(live, real, 0.0)
+    shadow = tl.where(live, shadow, 0.0)
 
     # Two NaN agree as two equal numbers do; any other pair differs by the
     # magnitude of its difference, NaN where exactly one of them is NaN.
