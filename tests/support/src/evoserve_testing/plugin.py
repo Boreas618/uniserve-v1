@@ -20,7 +20,8 @@ Options:
 - ``--time-scale``: the factor every wait of an end-to-end case is stretched
   by, for a run whose processes run under a tool.
 - ``--peer-host``: the second host of a two-host case, an ssh destination
-  that has ``evoserve`` installed and whose host name this host resolves.
+  whose host name this host resolves and which runs the run's executable at
+  the path it lies at here.
 
 With pytest-xdist, ``-n auto`` starts one worker per GPU the run may lease
 (:func:`pytest_xdist_auto_num_workers`).
@@ -76,9 +77,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     e2e.addoption(
         "--peer-host",
         default=None,
-        help="the second host of a two-host case: an ssh destination whose "
-        "login has `evoserve` installed, and whose host name this host "
-        "resolves as it resolves this host's",
+        help="the second host of a two-host case: an ssh destination that "
+        "mounts the run's executable and this repository at the paths they "
+        "lie at here, and whose host name this host resolves as it resolves "
+        "this host's",
     )
     e2e.addoption(
         "--mooncake-master",
@@ -211,14 +213,15 @@ def pytest_xdist_auto_num_workers(config: pytest.Config) -> int:
 
 
 @pytest.fixture(scope="session")
-def peer_host(pytestconfig: pytest.Config) -> RemoteHost:
-    """The second host of a two-host case; the case is skipped when the run
-    names none (``--peer-host``).
+def peer_host(pytestconfig: pytest.Config, evoserve: Path) -> RemoteHost:
+    """The second host of a two-host case, which runs the run's executable
+    `evoserve` at the same path; the case is skipped when the run names none
+    (``--peer-host``).
     """  # noqa: D205
     destination = pytestconfig.getoption("peer_host")
     if not destination:
         pytest.skip("a two-host case needs --peer-host")
-    return RemoteHost.of(destination)
+    return RemoteHost.of(destination, evoserve)
 
 
 @pytest.fixture(scope="session")

@@ -477,18 +477,19 @@ class Deployments:
                 host.run(
                     "env",
                     *(f"{key}={value}" for key, value in declared.items()),
-                    "evoserve",
-                    "storage-server",
-                    "calibrate",
-                    "--output",
-                    str(calibration),
-                    *(["--reads"] if reads else []),
+                    *host.evoserve(
+                        "storage-server",
+                        "calibrate",
+                        "--output",
+                        str(calibration),
+                        *(["--reads"] if reads else []),
+                    ),
                     timeout_s=CALIBRATION_S,
                 )
                 owned.callback(host.run, "rm", "-rf", str(calibration.parent))
             log = self.directory / f"{name}.log"
             member = host.start(
-                ["evoserve", "serve", package],
+                host.evoserve("serve", package),
                 log,
                 environment=declared,
             )
@@ -553,8 +554,7 @@ def stop_remote_servers(
     under = (
         "env",
         f"XDG_RUNTIME_DIR={runtime}",
-        "evoserve",
-        "storage-server",
+        *host.evoserve("storage-server"),
     )
     try:
         host.run(*under, "status", "--deployment", deployment)
