@@ -238,6 +238,15 @@ pub(crate) struct Rank {
     /// The device bytes of the rank's communicators that NVML attributes to no process, as their
     /// owner states them: what a measurement of the process adds to NVML's figure.
     pub unattributed: u64,
+    /// The graphs part of the rank's standing update room: the device bytes the instantiations
+    /// of every graph its runners serve take (`Graphs::update_bytes`), measured once the start
+    /// instantiated them. A generation update that keeps the runners' shapes instantiates its
+    /// graphs beside the serving ones in it. The rank's process reserves it in its GPU's quota
+    /// beside what it holds, so the KV cache never grows into it and an update finds it
+    /// without giving back a segment ([`Self::update_rooms`]). The room's other part, the
+    /// rehearsal region, is device memory the process holds from the worker's start
+    /// (`Graphs::rehearsal`), which the measurement of the process counts.
+    pub update_reserve: u64,
     /// How the rank loads its model.
     pub model: Arc<dyn ModelLoad>,
     /// The weights the rank serves, in its load's order, each with whether the model writes it
@@ -313,23 +322,56 @@ pub(crate) struct Room {
 }
 
 /// What a generation update that replaces kernels asks of one rank's device until its commit
-/// (`crate::process::generation::update_room`): the bytes its graphs and rehearsal take beside
-/// the serving graphs, the room the device has, and the KV units the rank's cache gives up while
-/// the update holds both generations' graphs when the room does not hold them.
+/// (`crate::process::generation::update_room`): the bytes its graphs take beside the serving
+/// graphs, the room the device has for them (the standing update room the rank reserved and what
+/// the quota leaves beside it), and the KV units the rank's cache gives up while the update holds
+/// both generations' graphs when the room does not hold them: none for a generation that keeps
+/// the runners' shapes, whose graphs the standing room holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UpdateRoom {
     /// The identity of the rank's GPU.
     pub gpu: [u8; 16],
     /// The device bytes the update takes beside what serves: the instantiations of the graphs
-    /// it captures again, and a rehearsal's memory when it rehearses (`Graphs::update_bytes`).
+    /// it captures again (`Graphs::update_bytes`), and for a runner the generation reshapes,
+    /// what its shape measured.
     pub extra: u64,
-    /// What the device holds of them now: the lesser of the quota's room and the device's free
-    /// bytes.
+    /// What the device holds of them now: the lesser of the device's free bytes and the
+    /// quota's room with the standing update rooms of the device's ranks
+    /// (`Rank::update_reserve`).
     pub room: u64,
     /// The KV units whose device memory covers what the room lacks, rounded up: what the rank's
     /// cache demotes and gives back by its segments before the update captures, and creates
     /// again once it committed. Zero when the room holds the update.
     pub kv_units: u64,
+}
+
+impl UpdateRoom {
+    /// What an update that takes `extra` bytes beside what serves asks of the device of GPU
+    /// `gpu`, whose room is `room` and whose ranks reserved `reserve` bytes of standing update
+    /// room in its quota beside their processes (`Rank::update_reserve`), from a cache of
+    /// `unit_bytes` a unit: the reserve is the quota's for the update, so the room is the
+    /// quota's room with it, within what the device has free, and the cache gives up the fewest
+    /// units that cover what the room lacks. A cache of no unit gives up none.
+    pub(crate) fn of(
+        gpu: [u8; 16],
+        extra: u64,
+        (room, reserve): (&Room, u64),
+        unit_bytes: u64,
+    ) -> Self {
+        let room = room.quota.saturating_add(reserve).min(room.free);
+        let lacking = extra.saturating_sub(room);
+        let kv_units = match unit_bytes {
+            0 => 0,
+            unit_bytes => lacking.div_ceil(unit_bytes),
+        };
+
+        Self {
+            gpu,
+            extra,
+            room,
+            kv_units,
+        }
+    }
 }
 
 impl Room {
@@ -595,8 +637,10 @@ fn room_of(rank: &Rank) -> Result<Room> {
     Ok(Room::of(&quota, free, rank.client.epoch()))
 }
 
-/// The pools of a process's ranks on one device, and the bytes of those ranks' communicators that
-/// NVML attributes to no process.
+/// The pools of a process's ranks on one device, and the bytes a measurement of the process adds
+/// to NVML's figure there: those ranks' communicators' that NVML attributes to no process, their
+/// process-owned writable tables and their standing update rooms' graphs part
+/// (`Rank::update_reserve`).
 type DevicePools = (Vec<Arc<Mutex<GraphPool>>>, u64);
 
 /// The bytes this process holds on `device` beside `pools`, those of every rank of the process
@@ -888,31 +932,31 @@ impl WeightBinding {
         &self,
         extra: impl Fn(DeviceId) -> u64,
     ) -> Result<Vec<UpdateRoom>> {
+        // The standing update rooms of each device's ranks, which their process reserves in the
+        // GPU's quota and holds free on the device: an update's graphs take them first.
+        let mut reserves: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            *reserves.entry(rank.device).or_default() += rank.update_reserve;
+        }
+
         let mut rooms = Vec::with_capacity(self.ranks.len());
         for rank in &self.ranks {
             let rank = lock(rank);
             let room = room_of(&rank)?;
-            let room = room.quota.min(room.free);
-            let extra = extra(rank.device);
-
+            let reserve = reserves.get(&rank.device).copied().unwrap_or(0);
             // A rank without a cache has no unit to give up: its room stands as it is.
             let unit_bytes = rank
                 .cache
                 .as_ref()
                 .map_or(0, |cache| lock(cache).unit_bytes());
-            let lacking = extra.saturating_sub(room);
-            let kv_units = if unit_bytes == 0 {
-                0
-            } else {
-                lacking.div_ceil(unit_bytes)
-            };
 
-            rooms.push(UpdateRoom {
-                gpu: rank.device.uuid()?.0,
-                extra,
-                room,
-                kv_units,
-            });
+            rooms.push(UpdateRoom::of(
+                rank.device.uuid()?.0,
+                extra(rank.device),
+                (&room, reserve),
+                unit_bytes,
+            ));
         }
         Ok(rooms)
     }
@@ -1038,10 +1082,12 @@ impl WeightBinding {
     }
 
     /// The pools of this process's ranks on each of their devices, with the bytes of those
-    /// ranks' communicators that NVML attributes to no process and their process-owned writable
+    /// ranks' communicators that NVML attributes to no process, their process-owned writable
     /// tables (which `Storage::retainable` includes in `platform::created_bytes` even though they
-    /// are not published to the Storage Server): what every measurement of the process on the
-    /// device takes out of NVML's figure and adds back to it ([`measure`]).
+    /// are not published to the Storage Server) and their standing update rooms' graphs part
+    /// (`Rank::update_reserve`), which the process reserves before an update instantiates into
+    /// it: what every measurement of the process on the device takes out of NVML's figure and
+    /// adds back to it ([`measure`]).
     fn device_pools(&self) -> BTreeMap<DeviceId, DevicePools> {
         let mut devices: BTreeMap<DeviceId, DevicePools> = BTreeMap::new();
         for rank in &self.ranks {
@@ -1050,7 +1096,8 @@ impl WeightBinding {
             pools.push(Arc::clone(&rank.graphs));
             *unattributed = unattributed
                 .saturating_add(rank.unattributed)
-                .saturating_add(rank.weights.table_bytes());
+                .saturating_add(rank.weights.table_bytes())
+                .saturating_add(rank.update_reserve);
         }
         devices
     }

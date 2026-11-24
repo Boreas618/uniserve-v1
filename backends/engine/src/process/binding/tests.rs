@@ -87,6 +87,37 @@ fn table(held: u32) -> CacheTable {
     }
 }
 
+/// An update's graphs take the standing update room its device's ranks reserved before any KV
+/// unit: a generation whose graphs fit the reserve and the quota's room beside it gives up no
+/// unit, and one that outgrows them gives up the fewest units that cover the rest, never more
+/// than the device has free allows for.
+#[test]
+fn an_update_takes_its_standing_room_before_any_kv_unit() {
+    const MIB: u64 = 1 << 20;
+    let room = Room {
+        quota: 30 * MIB,
+        quota_deficit: 0,
+        free: 8 * 1024 * MIB,
+        elsewhere: 0,
+    };
+
+    // 40 MiB of graphs in a 40 MiB reserve beside 30 MiB of quota room: no unit.
+    let fits = UpdateRoom::of([0; 16], 40 * MIB, (&room, 40 * MIB), 2 * MIB);
+    assert_eq!((fits.room, fits.kv_units), (70 * MIB, 0));
+
+    // With no reserve, the 10 MiB the quota's room lacks are five units of 2 MiB.
+    let lacks = UpdateRoom::of([0; 16], 40 * MIB, (&room, 0), 2 * MIB);
+    assert_eq!((lacks.room, lacks.kv_units), (30 * MIB, 5));
+
+    // A device with less free than the reserve holds the update to what it has.
+    let tight = Room {
+        free: 50 * MIB,
+        ..room
+    };
+    let bounded = UpdateRoom::of([0; 16], 60 * MIB, (&tight, 40 * MIB), 2 * MIB);
+    assert_eq!((bounded.room, bounded.kv_units), (50 * MIB, 5));
+}
+
 /// The room a grow creates segments in leaves the Transfer Server's context, which the server
 /// reserves again before its next task on the GPU, whether it holds it now or not: segments of
 /// one allocation granularity a column fill the quota to within one of them, so a room that counted an idle

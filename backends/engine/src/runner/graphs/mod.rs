@@ -41,9 +41,10 @@
 //! (`Runner::capturer`): graphs **beside** the runner's ([`Graphs::beside`]), whose context
 //! launches on a capture stream with an allocator over the runner's region, so a capture records
 //! the addresses a capture of the runner would; and a **rehearsal**'s ([`Graphs::rehearsal`]),
-//! whose input tensors and allocator region are, beside a serving generation, a device
-//! allocation of its own, held while a generation is rehearsed ([`Graphs::release_rehearsal`]),
-//! and at warm-up, when nothing replays, the runner's own region.
+//! whose input tensors and allocator region are a device allocation as large as the runner's
+//! region, made once and shared by every rehearsal's graphs of the runner: the rehearsal region
+//! of the standing update room, so no generation allocates or releases it beside the serving
+//! graphs.
 //!
 //! ## Memory
 //!
@@ -89,9 +90,9 @@ pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::input_bound;
 pub(crate) use self::update::{Chosen, RetargetPlan, Retargeted};
 use self::update::{
-    Cuda, Prepared, Read, State, Update, acquire_rehearsal_memory, backend, begin_preparing,
-    bracket, check_prepared_copies, check_steady_for_next, first_uses, host_rows, host_tokens,
-    needs_generation_capture, same_launches, shadowed, split_region,
+    Cuda, Prepared, Read, State, Update, backend, begin_preparing, bracket, check_prepared_copies,
+    check_steady_for_next, first_uses, host_rows, host_tokens, needs_generation_capture,
+    same_launches, shadowed, split_region,
 };
 pub use self::update::{Graph, Launches};
 
@@ -105,7 +106,7 @@ use ops::Generation;
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::{Context, ContextGuard};
-use platform::{DeviceRange, Event, EventFlags, Stream};
+use platform::{DeviceAllocation, DeviceRange, Event, EventFlags, Stream};
 use proto::report::KernelLaunch;
 use tensor::{DType, Device, Shape, Tensor};
 
@@ -391,16 +392,18 @@ impl Graphs {
 
     /// Graphs of a rehearsal, for the rehearsal instance of the runner's forward
     /// (`Runner::capturer`): their input tensors and allocator region are a device allocation as
-    /// large as the runner's region, made at the first rehearsal and held until
-    /// [`Graphs::release_rehearsal`], and each rehearsal runs under a rehearsal context
+    /// large as the runner's region, which the first rehearsal's graphs of these graphs make and
+    /// every later one shares, held for as long as any of them (the rehearsal region of the
+    /// standing update room, `docs/configuration.md`), and each rehearsal runs under a rehearsal
+    /// context
     /// ([`ops::Context::rehearsal`]) on the runner's stream, between its replays (module
     /// documentation). Graphs that hold no device give graphs that hold none, whose rehearsals
     /// run nothing.
     ///
     /// # Errors
     ///
-    /// When the stream, a group's side stream or the page-locked input buffer cannot be
-    /// created.
+    /// When the stream, a group's side stream, the page-locked input buffer or the rehearsal's
+    /// device memory cannot be created.
     pub fn rehearsal(&self) -> Result<Self> {
         let Some(cuda) = &self.device else {
             return self.beside();
@@ -412,13 +415,33 @@ impl Graphs {
         let stream = cuda.stream.clone();
         let buffer = InputBuffer::pinned(cuda.stream.device(), self.inputs, values, 1)?;
 
+        // The rehearsals' memory is made once, by the first rehearsal's graphs of these graphs
+        // (the worker's, before its warm-up), and every later one shares it: no generation
+        // allocates or releases it beside the serving graphs (the standing update room's
+        // rehearsal region, `docs/configuration.md`).
+        let memory = {
+            let mut held = cuda.rehearsal.borrow_mut();
+            match held.as_ref() {
+                Some(memory) => Arc::clone(memory),
+                None => {
+                    let memory = Arc::new(DeviceAllocation::linear(
+                        stream.device(),
+                        cuda.region.bytes(),
+                    )?);
+                    *held = Some(Arc::clone(&memory));
+                    memory
+                }
+            }
+        };
+        let rehearsing = Self::build_cuda(
+            cuda.launching.beside(stream.clone())?,
+            stream,
+            cuda.replays_on.clone(),
+            cuda.region,
+        );
+        *rehearsing.rehearsal.borrow_mut() = Some(memory);
         let graphs = Self {
-            device: Some(Self::build_cuda(
-                cuda.launching.beside(stream.clone())?,
-                stream,
-                cuda.replays_on.clone(),
-                cuda.region,
-            )),
+            device: Some(rehearsing),
             profile: Context::meta(None),
             preparing: Context::meta(None),
             inputs: self.inputs,
@@ -868,22 +891,50 @@ impl Graphs {
             .collect()
     }
 
-    /// The serving generation's working set (Denning 1968): every bucket it replayed at least
-    /// once, each with the device bytes its serving graph's instantiation took
-    /// ([`Costs::bytes`]), which a graph captured again for it states in its place.
-    pub(crate) fn working_set(&self) -> Vec<(Bucket, Option<u64>)> {
+    /// The serving generation's resident set: every bucket whose serving graph is instantiated,
+    /// each with the device bytes its instantiation took ([`Costs::bytes`]), which a graph
+    /// captured again for it states in its place. Every graph is instantiated by the end of the
+    /// warm-up ([`Graphs::instantiate`]), and a generation's graphs of these buckets are
+    /// instantiated beside serving, so the set is every bucket the runner serves a graph of.
+    pub(crate) fn resident(&self) -> Vec<(Bucket, u64)> {
         let state = self.state.borrow();
-        let mut buckets: Vec<(Bucket, Option<u64>)> = state
-            .uses
-            .iter()
-            .filter(|(_, uses)| **uses > 0)
+        let mut buckets: Vec<(Bucket, u64)> = state
+            .graphs
+            .keys()
             .filter_map(|(bucket, _)| {
                 let (_, graph) = state.served(bucket)?;
-                Some((bucket.clone(), graph.costs.bytes))
+                Some((bucket.clone(), graph.costs.bytes?))
             })
             .collect();
         buckets.sort_by(|a, b| a.0.cmp(&b.0));
+        buckets.dedup_by(|a, b| a.0 == b.0);
         buckets
+    }
+
+    /// Instantiates every graph these graphs hold that is not instantiated, each measuring the
+    /// device bytes its instantiation takes ([`Costs::bytes`]): what a worker does at the end of
+    /// its warm-up, before it serves (`Worker::instantiate`). No replay then instantiates a
+    /// graph on the serving thread, and the bytes of every serving graph are known when the rank
+    /// reserves its standing update room. A graph's executable costs about three times its
+    /// template's host memory (6.2 against 1.9 KiB a kernel node on GB200), for every bucket
+    /// whether a workload replays it or not. Graphs that hold no device instantiate nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses an instantiation or the device's memory cannot be read.
+    pub fn instantiate(&self) -> Result<()> {
+        let Some(cuda) = &self.device else {
+            return Ok(());
+        };
+        let device = cuda.stream.device();
+
+        let mut state = self.state.borrow_mut();
+        for graph in state.graphs.values_mut() {
+            if let Some(executable) = graph.executable.as_mut() {
+                Self::refresh_executable(device, executable, &mut graph.costs)?;
+            }
+        }
+        Ok(())
     }
 
     /// The launches of the graph the serving generation serves `bucket` from ([`Launches`]):
@@ -1588,14 +1639,10 @@ impl Graphs {
     /// work here. Returns once the stream ran the forward. Graphs that hold no device run
     /// nothing.
     ///
-    /// The memory is a region as large as the runner's. Beside a serving generation (`alone`
-    /// false) it is an allocation of its own, made at the first rehearsal and kept for the next
-    /// ones until [`Graphs::release_rehearsal`], so a rehearsal writes no tensor a replay reads.
-    /// At warm-up (`alone`), when nothing replays on the device, it is the runner's own region:
-    /// the warm-up's growth beside the storage the quota holds is then the graphs' executables and
-    /// the libraries' state alone, and no second region as large as the runner's lies outside the
-    /// quota. It is zeroed before each rehearsal, so a value a collective would have written reads
-    /// as zero, which every index a kernel reads keeps within its bounds.
+    /// The memory is the allocation these graphs hold ([`Graphs::rehearsal`]), a region as large
+    /// as the runner's, so a rehearsal writes no tensor a replay reads. It is zeroed before each
+    /// rehearsal, so a value a collective would have written reads as zero, which every index a
+    /// kernel reads keeps within its bounds.
     ///
     /// # Errors
     ///
@@ -1606,19 +1653,24 @@ impl Graphs {
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
-        alone: bool,
     ) -> Result<()> {
         let Some(cuda) = &self.device else {
             return Ok(());
         };
 
-        let (memory, bytes) = acquire_rehearsal_memory(cuda, alone)?;
+        let (memory, bytes) = cuda
+            .rehearsal
+            .borrow()
+            .as_ref()
+            .map(|held| (held.address(), held.len()))
+            .ok_or(Error::State(
+                "the graphs are not a rehearsal's and hold no memory to rehearse in",
+            ))?;
         let region = DeviceRange::new(platform::DevicePtr::from_address(memory), bytes);
         let (base, allocator) = split_region(region, self.inputs)?;
         self.inputs_at.set(base);
 
-        // SAFETY: the range is the allocation these graphs hold, which nothing else addresses, or
-        // at warm-up the runner's region, which nothing replays from until the warm-up ends.
+        // SAFETY: the range is the allocation these graphs hold, which nothing else addresses.
         unsafe { platform::memset_d8(memory, 0, bytes, &cuda.stream) }?;
 
         let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
@@ -1646,21 +1698,14 @@ impl Graphs {
         Ok(())
     }
 
-    /// Releases the memory of the rehearsals, once the generation they served is captured.
-    pub fn release_rehearsal(&self) {
-        if let Some(cuda) = &self.device {
-            cuda.rehearsal.borrow_mut().take();
-        }
-    }
-
     /// Captures `bucket`'s forward under `kernels` on these graphs' stream, checking the
     /// capture's launches against the bucket's profile ([`Graphs::profile_run`], the start's one
     /// pass, or [`Graphs::examine`]). The capture is the bucket's one forward: it records the
     /// launch table, each entry's fingerprint and the input copies a replay issues, so no meta
     /// forward precedes it; a replay that computes host values checks that they land where the
     /// capture's copies read them ([`Graphs::prepare_inputs`]). Nothing runs: the graph is
-    /// replayed by the runner's graphs once installed ([`Graphs::install`]), and instantiated at
-    /// its first replay.
+    /// replayed by the runner's graphs once installed ([`Graphs::install`]), instantiated by the
+    /// start's [`Graphs::instantiate`] at a warm-up and by the capture thread beside serving.
     ///
     /// Graphs that hold no device record the launch table and the input copies of a meta
     /// forward and no executable.

@@ -35,9 +35,12 @@ pub(super) struct Cuda {
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
     pub(super) done: Event,
-    /// The device memory of a rehearsal's graphs, while a generation is rehearsed: a region as
-    /// large as the runner's.
-    pub(super) rehearsal: RefCell<Option<DeviceAllocation>>,
+    /// The device memory rehearsals of these graphs' buckets run in, a region as large as the
+    /// runner's: made by the first [`Graphs::rehearsal`] of the graphs and shared by every
+    /// rehearsal's graphs made from them, which rehearse one at a time on the capture thread.
+    /// Held for as long as any of them, so no generation allocates or releases it beside the
+    /// serving graphs. `None` until the first rehearsal's graphs are made.
+    pub(super) rehearsal: RefCell<Option<Arc<DeviceAllocation>>>,
     /// The runner's expert load, which the launching context lends its forwards, once it was
     /// given its routed layers ([`Graphs::set_expert_load`]).
     pub(super) load: RefCell<Option<Counters>>,
@@ -853,29 +856,25 @@ impl Graphs {
 
     /// The device bytes a generation that captures `buckets` again (every bucket when `None`)
     /// takes beside the serving graphs until its commit: the instantiations of their serving
-    /// graphs, each captured again for it, and, when it captures any, a rehearsal's memory, a
-    /// region as large as the runner's. Each graph's figure is what its capture measured
-    /// ([`Costs::bytes`]).
+    /// graphs, each captured again for it and instantiated beside serving. Each graph's figure is
+    /// what its instantiation measured ([`Costs::bytes`]). The rehearsals' memory is not counted:
+    /// it is held from the worker's start ([`Graphs::rehearsal`]). With `None`, the graphs part
+    /// of the standing update room a rank reserves once its graphs are instantiated
+    /// (`WeightBinding::reserve_serving`).
     pub(crate) fn update_bytes(&self, buckets: Option<&BTreeSet<Bucket>>) -> u64 {
         let state = self.state.borrow();
         let serving = state.serving.number();
 
-        let mut graphs = 0;
-        let mut any = false;
-        for ((bucket, generation), graph) in &state.graphs {
-            let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
-            let captured = buckets.is_none_or(|buckets| buckets.contains(bucket));
-            if served == Some(*generation) && captured {
-                graphs += graph.costs.bytes.unwrap_or(0);
-                any = true;
-            }
-        }
-
-        let rehearsal = match &self.device {
-            Some(cuda) if any => cuda.region.bytes() as u64,
-            _ => 0,
-        };
-        graphs + rehearsal
+        state
+            .graphs
+            .iter()
+            .filter(|((bucket, generation), _)| {
+                let served = served(&state.graphs, serving, bucket).map(|(newest, _)| newest);
+                served == Some(*generation)
+                    && buckets.is_none_or(|buckets| buckets.contains(bucket))
+            })
+            .map(|(_, graph)| graph.costs.bytes.unwrap_or(0))
+            .sum()
     }
 
     /// The device bytes the instantiations of the graphs that launch a module of a key of
@@ -1092,23 +1091,6 @@ pub(super) fn first_uses(
         }
     }
     first
-}
-
-/// Returns the device address and byte length to rehearse in: the runner's region when `alone`,
-/// or a dedicated rehearsal allocation lazily created on `cuda`.
-pub(super) fn acquire_rehearsal_memory(cuda: &Cuda, alone: bool) -> Result<(u64, usize)> {
-    let bytes = cuda.region.bytes();
-    let memory = match alone {
-        true => cuda.region.ptr().address(),
-        false => {
-            let mut held = cuda.rehearsal.borrow_mut();
-            if held.is_none() {
-                *held = Some(DeviceAllocation::linear(cuda.stream.device(), bytes)?);
-            }
-            held.as_ref().map(DeviceAllocation::address).unwrap_or(0)
-        }
-    };
-    Ok((memory, bytes))
 }
 
 /// Checks that the host-to-device copies `prepared`, which the meta forward before a replay of
