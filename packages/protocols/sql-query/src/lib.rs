@@ -39,45 +39,12 @@ fn error_response(status: u16, code: &str, message: impl Into<String>) -> http::
         .body(body.to_string().into_bytes())
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    out.push(((h << 4) | l) as u8);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
+/// The value of the field `key` of the form-encoded `query` (`application/x-www-form-urlencoded`,
+/// as the WHATWG URL standard parses it).
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && percent_decode(k) == key
-        {
-            return Some(percent_decode(v));
-        }
-    }
-    None
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
 }
 
 /// Extracts the SQL string from an HTTP `GET` or `POST` `/admin/query` request.
@@ -105,11 +72,18 @@ pub fn extract_sql(req: &http::Request) -> Result<String, http::Response> {
                     .filter(|q| !q.trim().is_empty())
                     .ok_or_else(|| error_response(400, "invalid_query", "missing form field `q`"));
             }
-            if ct.starts_with("application/json")
-                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw)
-                && let Some(q) = map.get("q").and_then(Value::as_str)
-            {
-                return Ok(q.to_owned());
+            if ct.starts_with("application/json") {
+                return serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|document| document.get("q")?.as_str().map(str::to_owned))
+                    .filter(|q| !q.trim().is_empty())
+                    .ok_or_else(|| {
+                        error_response(
+                            400,
+                            "invalid_query",
+                            "a JSON body is an object whose string `q` is the statement",
+                        )
+                    });
             }
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -561,6 +535,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ev, vec![json!({"kind": "request", "reason": "stop"})]);
+    }
+
+    #[test]
+    fn a_statement_is_read_from_the_query_a_form_or_a_json_object() {
+        let post = |content_type: &str, body: &str| {
+            http::Request::new(
+                "POST",
+                "/admin/query",
+                vec![("content-type".to_owned(), content_type.to_owned())],
+                body.as_bytes().to_vec(),
+            )
+        };
+
+        let get = http::Request::new("GET", "/admin/query?q=SELECT%201+%2B+1", vec![], vec![]);
+        assert_eq!(extract_sql(&get).unwrap(), "SELECT 1 + 1");
+        let form = post("application/x-www-form-urlencoded", "q=SELECT+name+FROM+stats");
+        assert_eq!(extract_sql(&form).unwrap(), "SELECT name FROM stats");
+        let json = post("application/json", r#"{"q": "SELECT 1"}"#);
+        assert_eq!(extract_sql(&json).unwrap(), "SELECT 1");
+
+        // A JSON body that is no object with a string `q` is refused, never run as SQL.
+        for body in [r#"{"query": "SELECT 1"}"#, "SELECT 1", r#"{"q": 1}"#] {
+            let refused = extract_sql(&post("application/json", body)).unwrap_err();
+            assert_eq!(refused.status(), 400, "{body}");
+        }
     }
 
     #[test]

@@ -4798,6 +4798,7 @@ version = "2.0.0"
 dependencies = [
  "evoserve",
  "evoserve-testing",
+ "form_urlencoded",
  "serde",
  "serde_json",
 ]
