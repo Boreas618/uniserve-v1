@@ -27,6 +27,9 @@
 //! A process finds a program it starts that is installed apart from it, such as the media
 //! component, by one rule ([`program`]).
 //!
+//! A supervisor resolves and downloads checkpoints through the `evoserve-download` helper
+//! process, whose interface and client are [`download`].
+//!
 //! A process maps the files it reads in place, such as a checkpoint's shards, read-only
 //! ([`Mapping`]).
 //!
@@ -39,6 +42,7 @@
 
 mod connection;
 mod directories;
+pub mod download;
 mod endpoint;
 pub mod exit_reason;
 pub mod frame;
