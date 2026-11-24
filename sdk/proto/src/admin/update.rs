@@ -371,7 +371,7 @@ impl<'de> Deserialize<'de> for FailureKind {
 
 /// Why an engine failed or an update did not stand: a fault an engine observed, a stalled job,
 /// non-finite logits, a scheduling policy the engine had to roll back, a failed step of the
-/// update, a threshold, the deadline or the operator's decision.
+/// update, the deadline, or a decision of the operator or of a controller (a trial's threshold).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     /// What failed.
