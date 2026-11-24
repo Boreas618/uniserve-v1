@@ -22,6 +22,10 @@ Options:
 - ``--peer-host``: the second host of a two-host case, an ssh destination
   whose host name this host resolves and which runs the run's executable at
   the path it lies at here.
+- ``--etcd`` and ``--dynamo-python``: a running etcd's client endpoint and
+  the Python interpreter of an environment that installs NVIDIA Dynamo
+  (``ai-dynamo``), which the Dynamo cases register their worker with and run
+  Dynamo's frontend and planner connector by.
 
 With pytest-xdist, ``-n auto`` starts one worker per GPU the run may lease
 (:func:`pytest_xdist_auto_num_workers`).
@@ -88,6 +92,22 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         metavar="HOST:PORT",
         help="a running Mooncake master, the remote store of the cases that "
         "keep host blocks in one",
+    )
+    e2e.addoption(
+        "--etcd",
+        default=None,
+        metavar="HOST:PORT",
+        help="a running etcd's client endpoint, which serves its JSON gateway: "
+        "the discovery store of the Dynamo cases",
+    )
+    e2e.addoption(
+        "--dynamo-python",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="the Python interpreter of an environment that installs NVIDIA "
+        "Dynamo (`ai-dynamo`), which runs the Dynamo cases' frontend and "
+        "planner connector",
     )
 
 
@@ -237,3 +257,27 @@ def mooncake_master(pytestconfig: pytest.Config) -> str:
     if master is None:
         pytest.skip("a remote store case needs --mooncake-master")
     return master
+
+
+@pytest.fixture(scope="session")
+def etcd(pytestconfig: pytest.Config) -> str:
+    """The etcd a Dynamo case registers its worker in, ``host:port`` of its
+    client endpoint, where its JSON gateway serves too: a service of the host
+    the run names with ``--etcd``; the case is skipped without one.
+    """  # noqa: D205
+    endpoint = pytestconfig.getoption("etcd")
+    if endpoint is None:
+        pytest.skip("a Dynamo case needs --etcd")
+    return endpoint
+
+
+@pytest.fixture(scope="session")
+def dynamo_python(pytestconfig: pytest.Config) -> Path:
+    """The interpreter a Dynamo case runs Dynamo's frontend
+    (``python -m dynamo.frontend``) and planner connector with
+    (``--dynamo-python``); the case is skipped without one.
+    """  # noqa: D205
+    interpreter = pytestconfig.getoption("dynamo_python")
+    if interpreter is None:
+        pytest.skip("a Dynamo case needs --dynamo-python")
+    return interpreter

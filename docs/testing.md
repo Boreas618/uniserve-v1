@@ -18,6 +18,8 @@ The plugin's options:
 | `--time-scale` | `1` | The factor every wait of an end-to-end case is stretched by |
 | `--peer-host` | none | The second host of a two-host case, as an ssh destination, which runs the run's executable at the same path ([Two hosts](#two-hosts)) |
 | `--mooncake-master HOST:PORT` | none | A running Mooncake master, the remote store of the cases that keep host blocks in one; they are skipped without it |
+| `--etcd HOST:PORT` | none | A running etcd's client endpoint (its JSON gateway serves there too), the discovery store the Dynamo cases register their worker in; they are skipped without it |
+| `--dynamo-python PATH` | none | The Python interpreter of an environment that installs NVIDIA Dynamo (`ai-dynamo`), which runs the Dynamo cases' frontend and planner connector; they are skipped without it |
 
 ## Kernel checks
 
