@@ -525,6 +525,14 @@ pub trait Runner: Forward {
         None
     }
 
+    /// What a paired forward's rows may take of the scratch page set the runner was lent
+    /// ([`step::Scratch`]): what decides which calls of a shadow batch
+    /// [`Runner::prepare_shadow_inputs`] computes. `None` for a runner that states no scratch
+    /// memory, which shadows nothing.
+    fn scratch(&self) -> Option<step::Scratch> {
+        None
+    }
+
     /// As [`Runner::prepare_inputs`], for a shadow batch of the generation being prepared: the
     /// inputs of a paired forward ([`Graphs::shadow`]), which must write no state a serving
     /// request reads, so the runner redirects what the forward writes to scratch memory.

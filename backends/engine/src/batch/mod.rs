@@ -1051,6 +1051,92 @@ impl Batch {
         self.check_new_slots()
     }
 
+    /// The batch of this token batch's first `calls` calls: their requests, the rows they own
+    /// and those rows' tokens, with every column cut to those counts, the restores and new
+    /// slots of their slots, and the image blocks within their tokens. The shape, the page size,
+    /// the key bound and the generations stay the batch's own, so a runner chooses the bucket
+    /// that serves the whole batch for it, and the rows past the prefix are that bucket's
+    /// padding. What a paired forward computes of a batch whose rows' contexts outgrow the
+    /// scratch page set (`runner::step::Scratch`).
+    ///
+    /// The rows kept are those up to the end of the last call kept: the caller passes a count of
+    /// calls that own the batch's first rows in row order, as the scheduler writes them
+    /// (`runner::step::Scratch::calls`). `calls` past the batch's calls is the whole batch.
+    pub fn prefix(&self, calls: usize) -> Batch {
+        let source = &self.columns;
+        let calls = calls.min(source.calls());
+        let kept = &source.rows.calls[..calls];
+        let rows = kept.last().map_or(0, |call| call.rows.end as usize);
+        let tokens = source
+            .rows
+            .query_offsets
+            .get(rows)
+            .map_or(0, |end| *end as usize);
+        let slots: HashSet<u32> = kept.iter().map(|call| call.slot).collect();
+
+        // A `[rows]` or `[tokens]` column that a batch may leave empty stays empty.
+        let cut = |column: &[i32], count: usize| column[..count.min(column.len())].to_vec();
+        let cut_rows = |count: usize| count.min(rows);
+        let parameters = evoserve::sampling::parameters::PARAMETER_COLUMNS as usize * rows;
+
+        let columns = Columns {
+            rows: Rows {
+                calls: kept.to_vec(),
+                positions: cut(&source.rows.positions, tokens),
+                cache_positions: cut(&source.rows.cache_positions, tokens),
+                seq_lens: cut(&source.rows.seq_lens, rows),
+                query_offsets: cut(&source.rows.query_offsets, rows + 1),
+                logits_rows: cut(&source.rows.logits_rows, rows),
+            },
+            input_ids: cut(&source.input_ids, tokens),
+            slots: cut(&source.slots, rows),
+            parameters: source.parameters[..parameters.min(source.parameters.len())].to_vec(),
+            draws: source.draws[..cut_rows(source.draws.len())].to_vec(),
+            page_size: source.page_size,
+            max_kv_len: source.max_kv_len,
+            checkpoints: cut(&source.checkpoints, rows),
+            state_flags: source.state_flags[..cut_rows(source.state_flags.len())].to_vec(),
+            state_interval: source.state_interval,
+            state_copies: source
+                .state_copies
+                .iter()
+                .filter(|copy| slots.contains(&copy.slot))
+                .cloned()
+                .collect(),
+            vision: source
+                .vision
+                .iter()
+                .filter(|block| (block.token + block.rows) as usize <= tokens)
+                .cloned()
+                .collect(),
+            biased: source.biased[..cut_rows(source.biased.len())].to_vec(),
+            penalties: source.penalties[..cut_rows(source.penalties.len())].to_vec(),
+            banned: source.banned[..cut_rows(source.banned.len())].to_vec(),
+            following: cut(&source.following, rows),
+            targets: cut(&source.targets, tokens),
+        };
+
+        Batch {
+            id: self.id,
+            group: self.group,
+            function: self.function.clone(),
+            kernels: self.kernels,
+            schedule: self.schedule,
+            revision: self.revision,
+            copy_budget: self.copy_budget,
+            shape: self.shape.clone(),
+            requests: self.requests[..calls.min(self.requests.len())].to_vec(),
+            columns,
+            media: Vec::new(),
+            new_slots: self
+                .new_slots
+                .iter()
+                .filter(|slot| slots.contains(&slot.slot))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// The rules of a token batch: no media rows, one call row per request on distinct slots,
     /// consistent column lengths, and valid state copies.
     fn check_tokens(&self) -> ValidationResult<()> {
@@ -1401,6 +1487,36 @@ mod tests {
     #[test]
     fn a_batch_whose_three_counts_agree_is_accepted() {
         verification().check().unwrap();
+    }
+
+    /// A prefix keeps its calls' requests, the rows they own and those rows' tokens, with
+    /// every column cut to those counts, and states the whole batch's shape, so it is a batch the
+    /// checks accept and the bucket of the whole batch holds; a prefix of every call is the batch.
+    #[test]
+    fn a_prefix_keeps_the_rows_and_tokens_of_its_calls() {
+        let batch = verification();
+        let prefix = batch.prefix(1);
+
+        prefix.check().unwrap();
+        assert_eq!(prefix.requests, [RequestId(7)]);
+        assert_eq!(prefix.shape, batch.shape);
+        let rows = &prefix.columns.rows;
+        assert_eq!(rows.calls, batch.columns.rows.calls[..1]);
+        assert_eq!(rows.positions, [10, 11, 12, 13]);
+        assert_eq!(rows.cache_positions, [10, 11, 12, 13]);
+        assert_eq!(rows.seq_lens, [12, 14]);
+        assert_eq!(rows.query_offsets, [0, 2, 4]);
+        assert_eq!(rows.logits_rows, [1, 3]);
+        assert_eq!(prefix.columns.input_ids, [5; 4]);
+        assert_eq!(prefix.columns.slots, [1, 1]);
+        assert_eq!(
+            prefix.columns.parameters.len(),
+            2 * PARAMETER_COLUMNS as usize
+        );
+        assert_eq!(prefix.columns.draws.len(), 2);
+
+        assert_eq!(batch.prefix(2), batch);
+        assert_eq!(batch.prefix(3), batch);
     }
 
     /// Each count is checked against the columns that follow it: a token column, a row column

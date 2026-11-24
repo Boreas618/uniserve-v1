@@ -50,6 +50,7 @@ use std::sync::{Arc, Mutex};
 
 use super::messages::MainProcessRequest;
 use crate::batch::Batch;
+use crate::runner::step::Scratch;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
 use super::peers::Remote;
@@ -169,6 +170,15 @@ impl Route {
                     group.0
                 ))
             })
+    }
+
+    /// What a paired forward's rows may take of the scratch page set on the ranks of `group`
+    /// this node holds (`Worker::scratch`), which every rank of a group states alike: what the
+    /// group's shadow pass decides the batches it shadows by (`crate::executor::Shadow`).
+    /// `None` for a group whose ranks all lie on peers, or whose runners were lent no set.
+    pub(crate) fn scratch(&self, group: GroupId) -> Option<Scratch> {
+        let route = self.group(group).ok()?;
+        route.workers.iter().find_map(|worker| worker.scratch())
     }
 
     /// Hands `batch` to every rank of its group under the group's next number: the ranks that

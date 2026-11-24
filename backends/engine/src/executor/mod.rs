@@ -41,7 +41,10 @@
 //! scheduler serves (`worker::Worker::shadow`). The scheduler does not know of it: the engine's
 //! control thread opens a pass of the prepared generation on a [`Shadow`], and while the pass is
 //! open `submit` also hands the route each batch whose group and shape the pass has not shadowed
-//! yet as a shadow batch of that generation. The pass responds once every shadow batch it started
+//! yet as a shadow batch of that generation, when its paired forward computes some of its calls:
+//! those whose rows' contexts the group's scratch page set holds, from the first on
+//! (`runner::step::Scratch`). A batch whose first call alone outgrows the set is served with no
+//! shadow job, so the pass waits for one it can compare without slowing the steps it cannot. The pass responds once every shadow batch it started
 //! has ended and it has paired a progress batch (a decode or a verification) of a scheduler that
 //! forms them, so that the steps a scheduler serves most are compared even when the first
 //! batches after the pass opens are prompts.
@@ -85,6 +88,7 @@ use storage::runtime::{self, Completion, GroupId};
 pub use self::route::Route;
 pub use self::upstream::{Operate, Upstream};
 use crate::batch::{Batch, BatchOutput, Shape};
+use crate::runner::step::Scratch;
 pub use crate::scheduler::Executor;
 use crate::scheduler::{Error, Message};
 use crate::worker::completion::{Status, Submission};
@@ -377,7 +381,8 @@ fn returned(
 /// executor, which shadows batches while it is open, and the group waiters, which report how
 /// each shadow batch ended.
 ///
-/// A pass shadows the batches passed while it is open, each group and shape once, and closes
+/// A pass shadows the batches passed while it is open whose paired forward computes some of
+/// their calls ([`Shadow::pairs`]), each group and shape once, and closes
 /// once its shadow batches have all ended and one of them was a progress batch, when the
 /// scheduler forms progress batches at all ([`Shadow::open`]). A shadow batch ends only after the
 /// batch it shadows and its own paired forwards, so the batches the scheduler hands one after
@@ -387,6 +392,11 @@ pub struct Shadow {
     /// The worker groups of the scheduler whose batches the pass shadows: where the engine runs
     /// its own steps when the scheduler hands none (`process::generation::shadow`).
     groups: Vec<GroupId>,
+    /// What a paired forward's rows may take of the scratch page set on each group's ranks
+    /// (`Route::scratch`): a token batch none of whose calls a paired forward computes is not
+    /// shadowed ([`Shadow::pairs`]). A group not named here has every batch shadowed, and its
+    /// ranks report what they cannot pair.
+    scratch: HashMap<GroupId, Scratch>,
     /// The generation on trial whose batches are paired ([`Shadow::trial`]), and when each group
     /// last had one shadowed; `None` outside such a trial.
     trial: Option<(u64, HashMap<GroupId, Instant>)>,
@@ -412,12 +422,27 @@ pub struct Shadow {
 }
 
 impl Shadow {
-    /// The shadow pass over the batches of a scheduler of the worker groups `groups`, with no pass
-    /// open.
-    pub fn over(groups: Vec<GroupId>) -> Self {
+    /// The shadow pass over the batches of a scheduler of the worker groups `groups`, whose ranks'
+    /// paired forwards take at most `scratch` of their scratch page sets, with no pass open.
+    pub fn over(groups: Vec<GroupId>, scratch: HashMap<GroupId, Scratch>) -> Self {
         Self {
             groups,
+            scratch,
             ..Self::default()
+        }
+    }
+
+    /// Whether a paired forward of `batch` computes any of its calls: a token batch whose first
+    /// call's rows' contexts its group's scratch page set holds, which is paired on its leading
+    /// calls that the set holds together ([`Scratch::calls`]). A batch that does not pair is
+    /// served by its graph replay alone, with no shadow job on its ranks, so a pass waits for a
+    /// batch it can compare at no cost to the steps it cannot. Every other batch pairs as its
+    /// runner decides.
+    fn pairs(&self, batch: &Batch) -> bool {
+        let token = !batch.shape.mode.host && !batch.shape.mode.join;
+        match (token, self.scratch.get(&batch.group)) {
+            (true, Some(scratch)) => scratch.calls(batch).is_ok_and(|calls| calls > 0),
+            _ => true,
         }
     }
 
@@ -490,6 +515,7 @@ impl Shadow {
     /// [`TRIAL_PERIOD`] ago and a probe judges the trial.
     fn shadow(&mut self, batch: &Batch) -> Option<(u64, Batch)> {
         self.progresses |= batch.shape.mode.progress;
+        let pairs = self.pairs(batch);
 
         if self.pass.is_none() {
             let (generation, last) = self.trial.as_mut()?;
@@ -499,7 +525,7 @@ impl Shadow {
             let due = last
                 .get(&batch.group)
                 .is_none_or(|at| at.elapsed() >= TRIAL_PERIOD);
-            if !(judged && due) {
+            if !(judged && due && pairs) {
                 return None;
             }
             last.insert(batch.group, Instant::now());
@@ -508,7 +534,7 @@ impl Shadow {
 
         let (generation, _) = self.pass.as_ref()?;
         let generation = *generation;
-        if !self.shadowed.insert((batch.group, batch.shape.clone())) {
+        if !pairs || !self.shadowed.insert((batch.group, batch.shape.clone())) {
             return None;
         }
 

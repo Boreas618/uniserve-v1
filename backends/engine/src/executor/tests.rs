@@ -10,6 +10,7 @@ use crate::executor::Route;
 use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
+use crate::runner::step::Scratch;
 use crate::runner::{Forward, Runner};
 use crate::worker::Sequences;
 use crate::worker::completion::Status;
@@ -51,6 +52,8 @@ struct Stub {
 #[derive(Clone, Default)]
 pub(crate) struct Behaviour {
     pub(crate) refused_rows: Option<u32>,
+    /// What the rank's paired forwards may take of a scratch page set, when it was lent one.
+    pub(crate) scratch: Option<Scratch>,
 }
 
 impl Forward for Stub {
@@ -84,6 +87,10 @@ impl Runner for Stub {
 
     fn prepare_inputs(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<Bucket> {
         Ok(Bucket::decode(batch.shape.rows, batch.shape.mode.greedy))
+    }
+
+    fn scratch(&self) -> Option<Scratch> {
+        self.behaviour.scratch
     }
 
     fn prepare_shadow_inputs(
@@ -224,6 +231,33 @@ pub(crate) fn decode(id: u64, rows: u32) -> Batch {
         media: Vec::new(),
         new_slots: Vec::new(),
     }
+}
+
+/// Batch `id` of `GROUP`: a greedy decode of a request per entry of `keys`, row `r` on slot `r`
+/// reading `keys[r]` keys of pages of 16 tokens.
+fn decode_reading(id: u64, keys: &[i32]) -> Batch {
+    let rows = keys.len();
+    let mut batch = decode(id, rows as u32);
+    batch.columns = Columns {
+        rows: crate::batch::Rows {
+            calls: (0..rows as u32)
+                .map(|row| crate::batch::Row {
+                    slot: row,
+                    function: Cow::Borrowed("decode"),
+                    cache_group: 0,
+                    rows: row..row + 1,
+                })
+                .collect(),
+            positions: keys.iter().map(|keys| keys - 1).collect(),
+            cache_positions: keys.iter().map(|keys| keys - 1).collect(),
+            seq_lens: keys.to_vec(),
+            query_offsets: (0..=rows as i32).collect(),
+            logits_rows: (0..rows as i32).collect(),
+        },
+        page_size: 16,
+        ..Columns::default()
+    };
+    batch
 }
 
 /// Batch `id` of `GROUP`: a greedy prompt of `rows` requests, one token each, of the function the
@@ -575,6 +609,43 @@ fn a_pass_of_a_decoding_scheduler_closes_once_a_progress_batch_it_shadowed_ended
     groups.submit(decode(4, 1));
     assert!(matches!(replied.recv_timeout(LONG), Ok(Ok(()))));
     assert_eq!(*lock(&shadowed), [2, 4]);
+}
+
+/// A pass shadows only a batch whose paired forward computes some of its calls: a decode whose
+/// first request's context alone outgrows the scratch page set's context pages is served with no
+/// shadow job and leaves the pass open, and the next decode whose first request fits is
+/// shadowed, its paired forward computing its leading calls, and closes the pass.
+#[test]
+fn a_pass_shadows_no_batch_whose_first_call_outgrows_the_scratch_page_set() {
+    let shadowed = Arc::default();
+    let (route, ranks) = behaving(1, &shadowed, |_| Behaviour {
+        scratch: Some(Scratch {
+            pages: 4,
+            page_size: 16,
+            ahead: 0,
+        }),
+        ..Behaviour::default()
+    });
+    let scratch = std::collections::HashMap::from([(GROUP, route.scratch(GROUP).unwrap())]);
+    let shadow = Arc::new(Mutex::new(Shadow::over(vec![GROUP], scratch)));
+    let (groups, messages) = groups(&route, &shadow);
+    prepared(&ranks);
+
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    lock(&shadow).open(2, reply);
+
+    // 100 keys take 7 pages of 16 tokens, past the 4 the set keeps for contexts.
+    groups.submit(decode_reading(1, &[100, 10]));
+    settled(&groups, &messages, 2);
+    assert!(
+        matches!(replied.try_recv(), Err(TryRecvError::Empty)),
+        "the pass closed on a decode it could not pair"
+    );
+
+    // The first request's 40 keys take 3 pages; the second's do not fit beside them.
+    groups.submit(decode_reading(3, &[40, 100]));
+    assert!(matches!(replied.recv_timeout(LONG), Ok(Ok(()))));
+    assert_eq!(*lock(&shadowed), [3]);
 }
 
 /// A pass ends for a scheduler that forms no progress batch while it is open: on a prompt's

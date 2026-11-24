@@ -130,8 +130,8 @@
 //! A paired forward computes a served batch again beside the kernels of another generation,
 //! and must write nothing a serving request reads. Its rows share one scratch page set, which
 //! hands them its pages in row order, each row the pages of the context it reads
-//! ([`scratch_spans`]); a batch whose rows need more pages than the set holds has no paired
-//! forward. Its columns are the batch's with two differences ([`fill`] of a paired forward):
+//! ([`scratch_spans`]); a batch whose rows need more pages than the set holds is paired on its
+//! leading calls that the set holds together (`Scratch::calls`). Its columns are the batch's with two differences ([`fill`] of a paired forward):
 //! the staged tokens write their rows' scratch pages ([`scratch_column`]), and each row gathers
 //! the row of the set's page table that begins at its first page, which a row continued from
 //! the device places its tokens through. The forward commits nothing (`StepRunner::forward`).
@@ -1755,5 +1755,47 @@ mod tests {
             progress[PROGRESS_FIELDS], 16,
             "the refused row lies on the padding row"
         );
+    }
+
+    /// A paired forward computes the leading calls whose rows' contexts the scratch page set
+    /// holds together: each row takes the pages of the keys it reads and of the positions a step
+    /// writes past its last one, and a call is kept with every row it owns or not at all.
+    #[test]
+    fn a_paired_forward_computes_the_leading_calls_the_scratch_page_set_holds() {
+        let columns = progress(&[1, 1, 1]);
+        let batch = crate::batch::Batch {
+            id: crate::batch::BatchId(1),
+            group: GroupId(0),
+            function: Cow::Borrowed("decode"),
+            kernels: 0,
+            schedule: 0,
+            revision: 0,
+            copy_budget: 0,
+            shape: crate::batch::Shape::decode(3, true),
+            requests: (0..3).map(proto::request::RequestId).collect(),
+            columns,
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        };
+        let scratch = |pages, ahead| crate::runner::step::Scratch {
+            pages,
+            page_size: 16,
+            ahead,
+        };
+
+        // Every row reads 10 keys, one page of 16 tokens.
+        assert_eq!(scratch(3, 0).calls(&batch).unwrap(), 3);
+        assert_eq!(scratch(2, 0).calls(&batch).unwrap(), 2);
+        assert_eq!(scratch(0, 0).calls(&batch).unwrap(), 0);
+        // Seven positions ahead take each row past its first page.
+        assert_eq!(scratch(3, 7).calls(&batch).unwrap(), 1);
+
+        // The first call owns the first two rows: it is kept whole or not at all.
+        let mut owning = batch.clone();
+        owning.requests.pop();
+        owning.columns.rows.calls = vec![call("decode", 1, 0), call("decode", 3, 2)];
+        owning.columns.rows.calls[0].rows = 0..2;
+        assert_eq!(scratch(1, 0).calls(&owning).unwrap(), 0);
+        assert_eq!(scratch(2, 0).calls(&owning).unwrap(), 1);
     }
 }
