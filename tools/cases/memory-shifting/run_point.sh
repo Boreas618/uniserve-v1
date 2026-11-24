@@ -21,6 +21,12 @@ if [ -e "$out" ]; then
   exit 1
 fi
 
+# The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends; a caller
+# that holds it already (`flock -x LOCK run_point.sh ...`) passes its descriptor, and the
+# evaluator takes it through the descriptor it inherits.
+source "$REPO/tools/cases/scripts/measure_lock.sh"
+hold_measure_lock || exit 1
+
 # Host memory floor: the server's loading peak (~70 GB of weights through the
 # page cache plus its processes) with a reserve for the host's other work.
 available_gb=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)

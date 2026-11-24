@@ -7,9 +7,10 @@
 # deployment's start included; at the limit the harness is stopped and the point is
 # invalid. The point's bundle must not exist yet: earlier evidence is moved out of
 # the canonical path by hand, never overwritten. Whatever the outcome, every process
-# of the point's deployment is stopped before the script returns. A formal point is
-# run under the measure lock by its caller:
-#   flock -x specs/gpu-locks/rank-2-measure.lock tools/cases/updates/run_point.sh ...
+# of the point's deployment is stopped before the script returns. The point holds the
+# host's measurement lock, the file EVOSERVE_MEASURE_LOCK names, for its whole run
+# (tools/cases/scripts/measure_lock.sh):
+#   EVOSERVE_MEASURE_LOCK=<the host's measurement lock> tools/cases/updates/run_point.sh ...
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
@@ -33,6 +34,12 @@ if ! echo "4df00392c6b7ca488698f4cb31fb5dce29b948ad4d5cff00893e6a28caca0e83  $E3
   echo "run_point.sh: $E3_PROMPTS is not the protocol's prompt set" >&2
   exit 1
 fi
+
+# The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends; a caller
+# that holds it already (`flock -x LOCK run_point.sh ...`) passes its descriptor, and the
+# evaluator takes it through the descriptor it inherits.
+source "$REPO/tools/cases/scripts/measure_lock.sh"
+hold_measure_lock || exit 1
 
 # Host memory floor (protocol.md section 9): the weights' load through the page
 # cache, the host tier and the compile jobs, with a reserve for the host's other work.

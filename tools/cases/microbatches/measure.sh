@@ -42,6 +42,10 @@ for point in "${points[@]}"; do
   "$eval_bin" plan --config "$profile" "$point" > "$run/$point.plan.json"
 done
 
+# The host's measurement lock (EVOSERVE_MEASURE_LOCK), held across the points; each harness takes
+# it through the descriptor it inherits.
+source "$REPO/tools/cases/scripts/measure_lock.sh"
+hold_measure_lock
 for point in "${points[@]}"; do
   echo "measure.sh: $point" >&2
   "$eval_bin" run --config "$profile" "$point" --output-root "$run" --launch-timeout-s 2400
