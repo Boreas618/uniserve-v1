@@ -37,7 +37,7 @@ use layers::quantization::Quantization;
 
 use crate::audio::{AudioVaeConfig, Convolution};
 use crate::config::AUDIO_CHANNELS;
-use crate::network::made;
+use layers::ops::made;
 
 /// The residual units' dilations, in the order the checkpoint names the units.
 const DILATIONS: [usize; 3] = [1, 3, 9];

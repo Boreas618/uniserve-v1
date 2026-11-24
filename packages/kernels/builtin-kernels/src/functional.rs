@@ -1,35 +1,32 @@
 //! Functional operators: projections, norms, dense/sparse attention, rotary factors,
 //! convolutions, video/audio processing, noise, and diffusion solver steps.
 
-use layers::ops::{
-    Activation1d, Activation1dArgs, AdaptiveAvgPool, AdaptiveAvgPoolArgs, AddNoise, AddNoiseArgs,
-    Affine, AffineArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, Blend, BlendArgs, CausalPad,
-    CausalPadArgs, Clamp, ClampArgs, Conv1d, Conv1dArgs, Conv3d, Conv3dArgs, ConvTranspose1d,
-    ConvTranspose1dArgs, DenseAttention, DenseAttentionArgs, DenseAttentionVarlen,
-    DenseAttentionVarlenArgs, EulerStep, EulerStepArgs, Exp, ExpArgs, FrameNormPad,
-    FrameNormPadArgs, Gelu, GeluArgs, GeluTanh, GeluTanhArgs, GridPositions, GridPositionsArgs,
-    LayerNorm, LayerNormArgs, Linear, LinearArgs, ModulatedRmsNorm, ModulatedRmsNormArgs,
-    ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, PhiloxNormalLike, PhiloxNormalLikeArgs,
-    QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, RopeFrequencies, RopeFrequenciesArgs,
-    RotaryFactors, RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs, ScaledResidualLayerNorm,
-    ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, Silu, SiluArgs,
-    Sinusoidal, SinusoidalArgs, Snake, SnakeArgs, SparseAttention, SparseAttentionArgs,
-    StitchTiles, StitchTilesArgs, TensorExt, ValueFirstSwiglu, ValueFirstSwigluArgs,
-    VsaAddGatedTiles, VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs,
-    VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores,
-    VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
-    precision,
-};
 use evoserve::compute::{Arg, Constant, File, Grid, Source, Value};
 use evoserve::kernel::Kernel;
-use evoserve::primitives::{self, Conv, ConvArgs, ProductPrecision};
+use evoserve::primitives::{Conv, ConvArgs, ProductPrecision};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, base, compute, register};
+use layers::ops::{
+    Activation1d, Activation1dArgs, AdaptiveAvgPool, AdaptiveAvgPoolArgs, AddNoise, AddNoiseArgs,
+    ApplyRotaryEmb, ApplyRotaryEmbArgs, Blend, BlendArgs, CausalPad, CausalPadArgs, DenseAttention,
+    DenseAttentionArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, EulerStep, EulerStepArgs,
+    FrameNormPad, FrameNormPadArgs, GridPositions, GridPositionsArgs, LayerNorm, LayerNormArgs,
+    Linear, LinearArgs, ModulatedRmsNorm, ModulatedRmsNormArgs, ModulatedRmsNormResidual,
+    ModulatedRmsNormResidualArgs, PhiloxNormalLike, PhiloxNormalLikeArgs, QkRmsRope, QkRmsRopeArgs,
+    RmsNormAs, RmsNormAsArgs, RopeFrequencies, RopeFrequenciesArgs, RotaryFactors,
+    RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs, ScaledResidualLayerNorm,
+    ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, Sinusoidal,
+    SinusoidalArgs, Snake, SnakeArgs, SparseAttention, SparseAttentionArgs, StitchTiles,
+    StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, VsaAddGatedTiles,
+    VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs, VsaCompressPooled,
+    VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores, VsaScoresArgs,
+    VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
+};
 
 use crate::triton::{
     F32_ARG, F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG,
     I64_PTR_UNALIGNED, ROTARY_FACTORS_SECTIONED_SOURCE, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
-    abi_dtype_name, cols, copy, dtype_of, extent, fill, launch_gemm, launch_scaled_add,
+    abi_dtype_name, cols, copy, dtype_of, extent, launch_gemm, launch_scaled_add,
     native_dtype_code, numel, parse_extents, parse_ranges, ptr, ptr_unaligned, row_stride,
     row_tile, row_warps, rows,
 };
@@ -305,22 +302,6 @@ const VSA_COMPOSE_SOURCE: Source = Source::Triton {
 /// Row block size shared by all VSA Triton kernels (`ops::vsa::BLOCK_ROWS`).
 const VSA_BLOCK_ROWS: usize = 16;
 
-/// `f(x)` with the function's scalars `a` and `b`, the `elementwise_unary` primitive into a new
-/// tensor.
-fn mapped(x: &Tensor, function: primitives::Unary, (a, b): (f32, f32)) -> Result<Tensor> {
-    let mut out = Tensor::temporary(&x.shape(), x.dtype());
-    if !x.shape().contains(&0) {
-        evoserve::kernel::call::<primitives::ElementwiseUnary>(primitives::ElementwiseUnaryArgs {
-            x,
-            out: &mut out,
-            function,
-            a: f64::from(a),
-            b: f64::from(b),
-        })?;
-    }
-    Ok(out)
-}
-
 fn cudnn_data_type(dtype: DType) -> Result<&'static str> {
     match dtype {
         DType::Bf16 => Ok("CUDNN_DATA_BFLOAT16"),
@@ -543,12 +524,13 @@ fn launch_dense_attention(
     )
 }
 
-/// Launches cuDNN convolution (`evoserve_conv_call`, 35 positional fields) for 1D or 3D ops.
+/// Launches the cuDNN convolution (`evoserve_conv_call`, 35 positional fields) of a 1-D or 3-D
+/// input.
 #[allow(clippy::too_many_arguments)]
 fn launch_conv(
     input: &Tensor,
     weight: &Tensor,
-    bias: &Tensor,
+    bias: Option<&Tensor>,
     out: &mut Tensor,
     kernel: [usize; 3],
     stride: [usize; 3],
@@ -593,12 +575,10 @@ fn launch_conv(
         ),
     ];
     let program = compute::module(CONV_SOURCE, &constants)?;
-    let has_bias = bias.handle() != 0;
     let mut args = vec![Arg::Write(out), Arg::Read(input), Arg::Read(weight)];
-    if has_bias {
-        args.push(Arg::Read(bias));
-    } else {
-        args.push(Arg::from(0));
+    match bias {
+        Some(bias) => args.push(Arg::Read(bias)),
+        None => args.push(Arg::from(0)),
     }
     for dim in in5 {
         args.push(Arg::from(dim));
@@ -639,61 +619,6 @@ impl Kernel<Linear> for BuiltinLinear {
         let bias = (a.bias.handle() != 0).then_some(a.bias);
         launch_gemm(a.x, a.weight, bias, None, &mut out, false, 1.0)?;
         *a.out = out;
-        Ok(())
-    }
-}
-
-struct BuiltinSilu;
-impl Kernel<Silu> for BuiltinSilu {
-    fn launch(&self, a: SiluArgs<'_>) -> Result<()> {
-        *a.out = mapped(a.x, primitives::Unary::Silu, (0.0, 0.0))?;
-        Ok(())
-    }
-}
-
-struct BuiltinExp;
-impl Kernel<Exp> for BuiltinExp {
-    fn launch(&self, a: ExpArgs<'_>) -> Result<()> {
-        *a.out = mapped(a.x, primitives::Unary::Exp, (0.0, 0.0))?;
-        Ok(())
-    }
-}
-
-struct BuiltinGelu;
-impl Kernel<Gelu> for BuiltinGelu {
-    fn launch(&self, a: GeluArgs<'_>) -> Result<()> {
-        // The primitive's `Gelu` is the tanh approximation and `GeluErf` the exact function.
-        *a.out = mapped(a.x, primitives::Unary::GeluErf, (0.0, 0.0))?;
-        Ok(())
-    }
-}
-
-struct BuiltinGeluTanh;
-impl Kernel<GeluTanh> for BuiltinGeluTanh {
-    fn launch(&self, a: GeluTanhArgs<'_>) -> Result<()> {
-        *a.out = mapped(a.x, primitives::Unary::Gelu, (0.0, 0.0))?;
-        Ok(())
-    }
-}
-
-struct BuiltinClamp;
-impl Kernel<Clamp> for BuiltinClamp {
-    fn launch(&self, a: ClampArgs<'_>) -> Result<()> {
-        let dtype = a.x.dtype();
-        let mut low_t = Tensor::temporary(&[1], dtype);
-        fill(&mut low_t, a.low)?;
-        let clamped_low = a.x.binary(&low_t, primitives::Binary::Maximum)?;
-        let mut high_t = Tensor::temporary(&[1], dtype);
-        fill(&mut high_t, a.high)?;
-        *a.out = clamped_low.binary(&high_t, primitives::Binary::Minimum)?;
-        Ok(())
-    }
-}
-
-struct BuiltinAffine;
-impl Kernel<Affine> for BuiltinAffine {
-    fn launch(&self, a: AffineArgs<'_>) -> Result<()> {
-        *a.out = mapped(a.x, primitives::Unary::Affine, (a.mul, a.add))?;
         Ok(())
     }
 }
@@ -1953,11 +1878,10 @@ impl Kernel<Conv> for BuiltinConv {
             *tap = extent;
         }
         let window = |values: [u32; 3]| values.map(|value| value as usize);
-        let unbound = Tensor::unbound();
         launch_conv(
             a.input,
             a.weight,
-            a.bias.unwrap_or(&unbound),
+            a.bias,
             a.out,
             taps,
             window(a.stride),
@@ -1967,79 +1891,6 @@ impl Kernel<Conv> for BuiltinConv {
             a.transposed,
             a.precision == ProductPrecision::Tf32,
         )
-    }
-}
-
-struct BuiltinConv1d;
-impl Kernel<Conv1d> for BuiltinConv1d {
-    fn launch(&self, a: Conv1dArgs<'_>) -> Result<()> {
-        let x_shape = a.x.shape();
-        let w_shape = a.weight.shape();
-        if x_shape.len() != 3 || w_shape.len() != 3 {
-            return Err(Error::new(format!(
-                "conv1d expects 3D input and weight, got {x_shape:?} and {w_shape:?}"
-            )));
-        }
-        let (batch, _in_c, length) = (x_shape[0], x_shape[1], x_shape[2]);
-        let (out_c, _k_in, k_len) = (w_shape[0], w_shape[1], w_shape[2]);
-        let out_len = (length + 2 * a.padding).saturating_sub(a.dilation * (k_len - 1) + 1)
-            / a.stride.max(1)
-            + 1;
-        let mut out = Tensor::temporary(&[batch, out_c, out_len], a.x.dtype());
-        if batch > 0 && out_len > 0 {
-            launch_conv(
-                a.x,
-                a.weight,
-                a.bias,
-                &mut out,
-                [k_len, 1, 1],
-                [a.stride, 1, 1],
-                [a.padding, 0, 0],
-                [a.dilation, 1, 1],
-                a.groups,
-                false,
-                false,
-            )?;
-        }
-        *a.out = out;
-        Ok(())
-    }
-}
-
-struct BuiltinConvTranspose1d;
-impl Kernel<ConvTranspose1d> for BuiltinConvTranspose1d {
-    fn launch(&self, a: ConvTranspose1dArgs<'_>) -> Result<()> {
-        let x_shape = a.x.shape();
-        let w_shape = a.weight.shape();
-        if x_shape.len() != 3 || w_shape.len() != 3 {
-            return Err(Error::new(format!(
-                "conv_transpose1d expects 3D input and weight, got {x_shape:?} and {w_shape:?}"
-            )));
-        }
-        let (batch, _in_c, length) = (x_shape[0], x_shape[1], x_shape[2]);
-        let out_c = w_shape[1] * a.groups;
-        let k_len = w_shape[2];
-        let out_len =
-            (length.saturating_sub(1)) * a.stride + a.dilation * (k_len.saturating_sub(1)) + 1;
-        let out_len = out_len.saturating_sub(2 * a.padding);
-        let mut out = Tensor::temporary(&[batch, out_c, out_len], a.x.dtype());
-        if batch > 0 && out_len > 0 {
-            launch_conv(
-                a.x,
-                a.weight,
-                a.bias,
-                &mut out,
-                [k_len, 1, 1],
-                [a.stride, 1, 1],
-                [a.padding, 0, 0],
-                [a.dilation, 1, 1],
-                a.groups,
-                true,
-                false,
-            )?;
-        }
-        *a.out = out;
-        Ok(())
     }
 }
 
@@ -2335,57 +2186,6 @@ impl Kernel<Blend> for BuiltinBlend {
                     Arg::from(os[2]),
                     Arg::from(BLOCK),
                 ],
-            )?;
-        }
-        *a.out = out;
-        Ok(())
-    }
-}
-
-struct BuiltinConv3d;
-impl Kernel<Conv3d> for BuiltinConv3d {
-    fn launch(&self, a: Conv3dArgs<'_>) -> Result<()> {
-        let x_shape = a.x.shape();
-        let w_shape = a.weight.shape();
-        if x_shape.len() != 5 || w_shape.len() != 5 {
-            return Err(Error::new(format!(
-                "conv3d expects 5D input and weight, got {x_shape:?} and {w_shape:?}"
-            )));
-        }
-        let cfg = parse_extents(a.config)?;
-        let (st, sh, sw) = (
-            cfg.first().copied().unwrap_or(1).max(1),
-            cfg.get(1).copied().unwrap_or(1).max(1),
-            cfg.get(2).copied().unwrap_or(1).max(1),
-        );
-        let (pt, ph, pw) = (
-            cfg.get(3).copied().unwrap_or(0),
-            cfg.get(4).copied().unwrap_or(0),
-            cfg.get(5).copied().unwrap_or(0),
-        );
-        let (dt, dh, dw) = (
-            cfg.get(6).copied().unwrap_or(1).max(1),
-            cfg.get(7).copied().unwrap_or(1).max(1),
-            cfg.get(8).copied().unwrap_or(1).max(1),
-        );
-        let out_t = (x_shape[2] + 2 * pt).saturating_sub(dt * (w_shape[2] - 1) + 1) / st + 1;
-        let out_h = (x_shape[3] + 2 * ph).saturating_sub(dh * (w_shape[3] - 1) + 1) / sh + 1;
-        let out_w = (x_shape[4] + 2 * pw).saturating_sub(dw * (w_shape[4] - 1) + 1) / sw + 1;
-        let mut out =
-            Tensor::temporary(&[x_shape[0], w_shape[0], out_t, out_h, out_w], a.x.dtype());
-        if x_shape[0] > 0 && out_t > 0 && out_h > 0 && out_w > 0 {
-            launch_conv(
-                a.x,
-                a.weight,
-                a.bias,
-                &mut out,
-                [w_shape[2], w_shape[3], w_shape[4]],
-                [st, sh, sw],
-                [pt, ph, pw],
-                [dt, dh, dw],
-                a.groups,
-                false,
-                a.precision == precision::TF32,
             )?;
         }
         *a.out = out;
@@ -2755,7 +2555,6 @@ impl Kernel<ApplyRotaryEmb> for BuiltinApplyRotaryEmb {
 
 pub(crate) fn register() {
     register::kernel::<Linear>("", BuiltinLinear);
-    register::kernel::<Silu>("", BuiltinSilu);
     register::kernel::<ModulatedRmsNorm>("", BuiltinModulatedRmsNorm);
     register::kernel::<ModulatedRmsNormResidual>("", BuiltinModulatedRmsNormResidual);
     register::kernel::<DenseAttentionVarlen>("", BuiltinDenseAttentionVarlen);
@@ -2782,21 +2581,13 @@ pub(crate) fn register() {
     register::kernel::<GridPositions>("", BuiltinGridPositions);
     register::kernel::<StitchTiles>("", BuiltinStitchTiles);
     register::kernel::<Conv>("", BuiltinConv);
-    register::kernel::<Conv1d>("", BuiltinConv1d);
-    register::kernel::<ConvTranspose1d>("", BuiltinConvTranspose1d);
     register::kernel::<Snake>("", BuiltinSnake);
     register::kernel::<AdaptiveAvgPool>("", BuiltinAdaptiveAvgPool);
     register::kernel::<Activation1d>("", BuiltinActivation1d);
     register::kernel::<Blend>("", BuiltinBlend);
-    register::kernel::<Conv3d>("", BuiltinConv3d);
     register::kernel::<CausalPad>("", BuiltinCausalPad);
     register::kernel::<FrameNormPad>("", BuiltinFrameNormPad);
     register::kernel::<PhiloxNormalLike>("", BuiltinPhiloxNormalLike);
-    register::kernel::<Clamp>("", BuiltinClamp);
-    register::kernel::<Exp>("", BuiltinExp);
-    register::kernel::<Affine>("", BuiltinAffine);
     register::kernel::<LayerNorm>("", BuiltinLayerNorm);
-    register::kernel::<Gelu>("", BuiltinGelu);
-    register::kernel::<GeluTanh>("", BuiltinGeluTanh);
     register::kernel::<ApplyRotaryEmb>("", BuiltinApplyRotaryEmb);
 }

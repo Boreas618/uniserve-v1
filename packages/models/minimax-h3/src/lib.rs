@@ -44,7 +44,9 @@ mod text;
 mod vae;
 
 use layers::nn::Mt19937;
-use layers::ops::{AddNoise, AddNoiseArgs, EulerStep, EulerStepArgs, ScaleNoise, ScaleNoiseArgs};
+use layers::ops::{
+    AddNoise, AddNoiseArgs, EulerStep, EulerStepArgs, ScaleNoise, ScaleNoiseArgs, made,
+};
 use evoserve::request::Media;
 use layers::prelude::*;
 use qwen3_vl::VisionConfig;
@@ -53,7 +55,7 @@ use crate::audio::{AudioDecoder, AudioVaeConfig};
 use crate::audio_encoder::AudioEncoder;
 use crate::config::{AUDIO_CHANNELS, DenoiserConfig, FRAMES, LATENT_COMPRESSION, VsaConfig};
 use crate::encoder::{EncoderConfig, VideoEncoder};
-use crate::network::{Modulation, Refiner, Transformer, levels, made};
+use crate::network::{Modulation, Refiner, Transformer, levels};
 use crate::packing::{Condition, Layout, Role, VideoRequest};
 use crate::text::{TextConfig, TextEncoder};
 use crate::vae::{VideoDecoder, VideoVaeConfig};

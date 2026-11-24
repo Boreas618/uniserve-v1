@@ -36,14 +36,15 @@ pub use processor::{
     block_coordinates, position_span, render, sample_frames,
 };
 
-use layers::quantization::Quantization;
+use evoserve::primitives::Unary;
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
-    ApplyRotaryEmb, ApplyRotaryEmbArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, Gelu,
-    GeluArgs, GeluTanh, GeluTanhArgs, LayerNorm as LayerNormOp, LayerNormArgs, Linear as LinearOp,
-    LinearArgs, Patchify, PatchifyArgs, ResizeBicubic, ResizeBicubicArgs,
+    ApplyRotaryEmb, ApplyRotaryEmbArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs,
+    LayerNorm as LayerNormOp, LayerNormArgs, Linear as LinearOp, LinearArgs, Patchify,
+    PatchifyArgs, ResizeBicubic, ResizeBicubicArgs, made,
 };
 use layers::prelude::*;
+use layers::quantization::Quantization;
 use serde_json::Value;
 
 /// The tower's normalizations' variance floor, and its rotary base.
@@ -64,13 +65,6 @@ pub const IMAGE_MARKUP: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// The channels of a decoded frame: 8-bit RGB.
 const CHANNELS: usize = 3;
-
-/// A tensor the operator `launch` binds.
-fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
-    let mut out = Tensor::unbound();
-    launch(&mut out)?;
-    Ok(out)
-}
 
 /// What the tower reads of a configuration's `vision_config`, and the placeholder ids the
 /// configuration states beside it.
@@ -389,7 +383,8 @@ impl PatchMerger {
             false => self.norm.forward(hidden)?.reshape(&[rows, width])?,
         };
         let projected = self.fc1.forward(&normalized)?;
-        let activated = made(|out| call::<Gelu>(GeluArgs { x: &projected, out }))?;
+        // The mergers apply the exact GELU (`nn.GELU()`).
+        let activated = projected.unary(Unary::GeluErf)?;
         self.fc2.forward(&activated)
     }
 }
@@ -646,7 +641,8 @@ impl VisionTower {
             drop(attended);
 
             let projected = block.fc1.forward(&block.norm2.forward(&hidden)?)?;
-            let activated = made(|out| call::<GeluTanh>(GeluTanhArgs { x: &projected, out }))?;
+            // The blocks' MLP applies the tanh approximation (`gelu_pytorch_tanh`).
+            let activated = projected.unary(Unary::Gelu)?;
             drop(projected);
             hidden = hidden.broadcast_add(&block.fc2.forward(&activated)?)?;
 

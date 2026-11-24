@@ -17,7 +17,7 @@ use layers::ops::{
     DenseAttentionVarlen, DenseAttentionVarlenArgs, Gemm, GemmArgs, GridPositions,
     GridPositionsArgs, QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, ScaledResidualLayerNorm,
     ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, StitchTiles,
-    StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
+    StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, made,
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
@@ -30,13 +30,6 @@ const STREAM: DType = DType::F32;
 /// The tiles a raster is decoded in: 256-pixel tiles whose neighbours share at least 64 pixels.
 const TILE: usize = 256;
 const TILE_OVERLAP: usize = 64;
-
-/// A tensor the operator `launch` binds.
-fn made(launch: impl FnOnce(&mut Tensor) -> Result<()>) -> Result<Tensor> {
-    let mut out = Tensor::unbound();
-    launch(&mut out)?;
-    Ok(out)
-}
 
 /// The video VAE's configuration, `vae/config.json`: what the decoder reads of it.
 #[derive(Clone, Debug, PartialEq)]

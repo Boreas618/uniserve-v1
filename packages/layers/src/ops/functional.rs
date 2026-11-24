@@ -10,11 +10,6 @@ operator! {
 }
 
 operator! {
-    /// `out = x · sigmoid(x)`.
-    Silu, SiluArgs = "silu" { x: read, out: output }
-}
-
-operator! {
     /// `out = rms_norm(x) · weight · (1 + scale[rows]) + shift[rows]`.
     ModulatedRmsNorm, ModulatedRmsNormArgs = "modulated_rms_norm" {
         x: read,
@@ -382,102 +377,6 @@ impl Op for StitchTiles {
     }
 }
 
-/// One-dimensional convolution of `x` (`[batch, channels, length]`).
-pub struct Conv1d;
-
-pub struct Conv1dArgs<'a> {
-    pub x: &'a Tensor,
-    pub weight: &'a Tensor,
-    pub bias: &'a Tensor,
-    pub stride: usize,
-    pub padding: usize,
-    pub dilation: usize,
-    pub groups: usize,
-    pub out: &'a mut Tensor,
-}
-
-impl Op for Conv1d {
-    const NAME: &'static str = "conv1d";
-    type Args<'a> = Conv1dArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut Conv1dArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.x),
-            Arg::Read(arguments.weight),
-            Arg::read_bound(arguments.bias),
-            Arg::from(arguments.stride),
-            Arg::from(arguments.padding),
-            Arg::from(arguments.dilation),
-            Arg::from(arguments.groups),
-            Arg::Output(arguments.out),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Conv1dArgs<'a>> {
-        let [x, weight, bias, stride, padding, dilation, groups, out] =
-            listed(Self::NAME, arguments)?;
-        let bias = bias.bound()?;
-        Ok(Conv1dArgs {
-            x: x.read()?,
-            weight: weight.read()?,
-            bias,
-            stride: stride.integer()?,
-            padding: padding.integer()?,
-            dilation: dilation.integer()?,
-            groups: groups.integer()?,
-            out: out.output()?,
-        })
-    }
-}
-
-/// Transposed one-dimensional convolution.
-pub struct ConvTranspose1d;
-
-pub struct ConvTranspose1dArgs<'a> {
-    pub x: &'a Tensor,
-    pub weight: &'a Tensor,
-    pub bias: &'a Tensor,
-    pub stride: usize,
-    pub padding: usize,
-    pub dilation: usize,
-    pub groups: usize,
-    pub out: &'a mut Tensor,
-}
-
-impl Op for ConvTranspose1d {
-    const NAME: &'static str = "conv_transpose1d";
-    type Args<'a> = ConvTranspose1dArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut ConvTranspose1dArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.x),
-            Arg::Read(arguments.weight),
-            Arg::read_bound(arguments.bias),
-            Arg::from(arguments.stride),
-            Arg::from(arguments.padding),
-            Arg::from(arguments.dilation),
-            Arg::from(arguments.groups),
-            Arg::Output(arguments.out),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<ConvTranspose1dArgs<'a>> {
-        let [x, weight, bias, stride, padding, dilation, groups, out] =
-            listed(Self::NAME, arguments)?;
-        let bias = bias.bound()?;
-        Ok(ConvTranspose1dArgs {
-            x: x.read()?,
-            weight: weight.read()?,
-            bias,
-            stride: stride.integer()?,
-            padding: padding.integer()?,
-            dilation: dilation.integer()?,
-            groups: groups.integer()?,
-            out: out.output()?,
-        })
-    }
-}
-
 operator! {
     /// DAC Snake activation.
     Snake, SnakeArgs = "snake" { x: read, alpha: read, out: output }
@@ -520,56 +419,6 @@ operator! {
 pub mod padding {
     pub const REFLECT: usize = 0;
     pub const REPLICATE: usize = 1;
-}
-
-/// Product precision for [`Conv3d`].
-pub mod precision {
-    pub const EXACT: usize = 0;
-    pub const TF32: usize = 1;
-}
-
-/// Three-dimensional convolution of `x` (`[batch, channels, frames, rows, columns]`).
-pub struct Conv3d;
-
-pub struct Conv3dArgs<'a> {
-    pub x: &'a Tensor,
-    pub weight: &'a Tensor,
-    pub bias: &'a Tensor,
-    pub config: &'a str,
-    pub groups: usize,
-    pub precision: usize,
-    pub out: &'a mut Tensor,
-}
-
-impl Op for Conv3d {
-    const NAME: &'static str = "conv3d";
-    type Args<'a> = Conv3dArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut Conv3dArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.x),
-            Arg::Read(arguments.weight),
-            Arg::read_bound(arguments.bias),
-            Arg::Text(arguments.config),
-            Arg::from(arguments.groups),
-            Arg::from(arguments.precision),
-            Arg::Output(arguments.out),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Conv3dArgs<'a>> {
-        let [x, weight, bias, config, groups, precision, out] = listed(Self::NAME, arguments)?;
-        let bias = bias.bound()?;
-        Ok(Conv3dArgs {
-            x: x.read()?,
-            weight: weight.read()?,
-            bias,
-            config: config.text()?,
-            groups: groups.integer()?,
-            precision: precision.integer()?,
-            out: out.output()?,
-        })
-    }
 }
 
 /// Causal padding of `[batch, channels, frames, rows, columns]`.
@@ -671,33 +520,8 @@ operator! {
 }
 
 operator! {
-    /// `out = min(max(x, low), high)`.
-    Clamp, ClampArgs = "clamp" { x: read, low: float, high: float, out: output }
-}
-
-operator! {
-    /// `out = e^x`.
-    Exp, ExpArgs = "exp" { x: read, out: output }
-}
-
-operator! {
-    /// `out = x · mul + add`.
-    Affine, AffineArgs = "affine" { x: read, mul: float, add: float, out: output }
-}
-
-operator! {
     /// `out = (x − mean) / sqrt(var + eps) · weight + bias`.
     LayerNorm, LayerNormArgs = "layer_norm" { x: read, weight: read, bias: read, eps: float, out: output }
-}
-
-operator! {
-    /// Exact GELU.
-    Gelu, GeluArgs = "gelu" { x: read, out: output }
-}
-
-operator! {
-    /// GELU tanh approximation.
-    GeluTanh, GeluTanhArgs = "gelu_tanh" { x: read, out: output }
 }
 
 operator! {

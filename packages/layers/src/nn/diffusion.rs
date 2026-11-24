@@ -6,23 +6,19 @@ use evoserve::checkpoint::Weights;
 use evoserve::compute::collective;
 use evoserve::kernel::call;
 use evoserve::mesh::{Axis, Parallel, Split};
+use evoserve::primitives::Unary;
 use evoserve::tensor::{DType, Tensor};
 
 use super::layers::{Linear, Partial, RmsNorm, RowLinear};
-use crate::quantization::Quantization;
 use crate::ops::{
     ActAndMul, ActAndMulArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, ModulatedRmsNorm,
-    ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, Silu, SiluArgs,
-    SparseAttention, SparseAttentionArgs, TensorExt, VsaAddGatedTiles, VsaAddGatedTilesArgs,
-    VsaComposeGatedRows, VsaComposeGatedRowsArgs, VsaCompressPooled, VsaCompressPooledArgs,
-    VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores, VsaScoresArgs, VsaSelectTiles,
-    VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, activation, made,
+    ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, SparseAttention,
+    SparseAttentionArgs, TensorExt, VsaAddGatedTiles, VsaAddGatedTilesArgs, VsaComposeGatedRows,
+    VsaComposeGatedRowsArgs, VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles,
+    VsaPrepareTilesArgs, VsaScores, VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs,
+    VsaZeroPadding, VsaZeroPaddingArgs, activation, made,
 };
-
-/// `x · sigmoid(x)`.
-pub fn silu(x: &Tensor) -> Result<Tensor> {
-    made(|out| call::<Silu>(SiluArgs { x, out }))
-}
+use crate::quantization::Quantization;
 
 fn vector(table: &Tensor, width: usize, index: usize) -> Result<Tensor> {
     table.narrow(1, index * width, width)
@@ -230,7 +226,7 @@ impl TimestepEmbedding {
 
     pub fn forward(&self, sinusoid: &Tensor) -> Result<Tensor> {
         let hidden = self.first.forward(sinusoid)?;
-        self.second.forward(&silu(&hidden)?)
+        self.second.forward(&hidden.unary(Unary::Silu)?)
     }
 }
 
