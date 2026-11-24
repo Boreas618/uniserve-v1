@@ -419,6 +419,50 @@ fn routed_client(clients: &[Option<Arc<EngineClient>>], index: usize) -> Option<
         .flatten()
 }
 
+/// Starts the world of a target lost on its way to the trial or on it again behind `holder`, from
+/// `args`, in place of `lost`'s, and reports each of `relaunches` (the engines of that world the
+/// updater asked to start again) as started at the launch of its place in the new world, or as
+/// failed with why. Returns the started world's client, whose loss `holder` watches.
+async fn restart_target(
+    updater: &crate::updates::Updater,
+    holder: &Arc<Replica>,
+    control: &Arc<EngineControl>,
+    lost: &EngineClient,
+    args: proto::config::EngineArgs,
+    relaunches: Vec<core::Relaunch>,
+) -> Option<Arc<EngineClient>> {
+    let stopped = launches(lost);
+    let started = match holder.relaunch_target(control, args).await {
+        Ok(started) => {
+            tokio::spawn(Arc::clone(holder).watch_engine(Arc::downgrade(&started)));
+            Ok(started)
+        }
+        Err(error) => {
+            let reason = format!("the lost target did not start again: {error:#}");
+            warn!(%reason);
+            Err(reason)
+        }
+    };
+    let launched: Result<Vec<u64>, &String> = started.as_ref().map(|started| launches(started));
+    for relaunch in relaunches {
+        // The world starts again rank for rank, as a previous epoch's does.
+        let place = stopped
+            .iter()
+            .position(|launch| *launch == relaunch.launch());
+        let ended = match &launched {
+            Ok(launched) => place
+                .and_then(|place| launched.get(place).copied())
+                .ok_or_else(|| "the started world has no engine in its place".to_owned()),
+            Err(reason) => Err((*reason).clone()),
+        };
+        updater.done(|now_ns| match ended {
+            Ok(launch) => relaunch.started(launch, now_ns),
+            Err(reason) => relaunch.failed(reason, now_ns),
+        });
+    }
+    started.ok()
+}
+
 /// The launch generations of `client`'s world, the scheduler node's first.
 fn launches(client: &EngineClient) -> Vec<u64> {
     client
@@ -1877,13 +1921,45 @@ impl Replicas {
 
         let mut served = self.epochs().served();
         let mut phase = updater.phase_of(number);
+        // The relaunches asked before any target serves, of engines that are no target: the loop
+        // after the switch starts them, as it starts those it is asked for.
+        let mut deferred: Vec<core::Relaunch> = Vec::new();
         loop {
             if *served.borrow_and_update() >= epoch {
                 break;
             }
             if phase.is_none_or(Phase::ended) {
+                for relaunch in deferred {
+                    updater.done(|now_ns| {
+                        relaunch.failed("the update ended before it was started".to_owned(), now_ns)
+                    });
+                }
                 restore_fractions().await;
                 return;
+            }
+            // A target lost on the way to serving starts again in its place before any request
+            // reaches it; the world it started is the one the switch routes to.
+            for relaunch in updater.relaunches() {
+                let lost = clients
+                    .iter()
+                    .position(|client| launches(client).contains(&relaunch.launch()));
+                let Some(index) = lost else {
+                    deferred.push(relaunch);
+                    continue;
+                };
+                let holder = previous.get(index).unwrap_or(first);
+                let started = restart_target(
+                    updater,
+                    holder,
+                    &control,
+                    &clients[index],
+                    targets[index].0.clone(),
+                    vec![relaunch],
+                )
+                .await;
+                if let Some(started) = started {
+                    clients[index] = started;
+                }
             }
             tokio::select! {
                 changed = served.changed() => {
@@ -1891,6 +1967,7 @@ impl Replicas {
                         return;
                     }
                 }
+                () = updater.relaunch_wanted() => {}
                 next = Replica::next_phase(updater, number, &mut phases) => {
                     phase = next;
                 }
@@ -2017,9 +2094,15 @@ impl Replicas {
         while phase.is_some_and(|phase| !phase.ended()) {
             if phase == Some(Phase::Trial) && !began {
                 let judged = || observers.iter().take(previous.len());
-                let target_opts = controller_options(&config, &options.rollback, None);
-                let kept_opts =
+                // Both sides name the update, whose events (a target `lost` on its way to the
+                // trial or on it) the trial controller reads by its number.
+                let mut target_opts = controller_options(&config, &options.rollback, None);
+                let mut kept_opts =
                     controller_options(&config_before, &options.rollback, Some("kept"));
+                for opts in [&mut target_opts, &mut kept_opts] {
+                    opts.extra
+                        .insert("trial.update".to_owned(), number.to_string());
+                }
                 let began_trial = updater.begin_trial(|switch| {
                     let baselines = judged()
                         .map(|observer| {
@@ -2045,7 +2128,8 @@ impl Replicas {
             }
             // The engines of the previous epoch the rollback starts again, by replica: a replica's
             // world starts once, and each engine's start is reported by consuming its relaunch.
-            let asked = updater.relaunches();
+            let mut asked = std::mem::take(&mut deferred);
+            asked.extend(updater.relaunches());
             if !asked.is_empty() {
                 let mut wanted: BTreeMap<usize, Vec<core::Relaunch>> = BTreeMap::new();
                 let mut lost: BTreeMap<usize, Vec<core::Relaunch>> = BTreeMap::new();
@@ -2075,7 +2159,6 @@ impl Replicas {
                     }
                 }
                 for (index, relaunches) in lost {
-                    let stopped = launches(&clients[index]);
                     // The replica that routes to the target: its own while the targets take a
                     // part share, else the moved replica.
                     let holder = if routed.is_empty() {
@@ -2083,52 +2166,28 @@ impl Replicas {
                     } else {
                         Arc::clone(&routed[index])
                     };
-                    let started = holder
-                        .relaunch_target(&control, targets[index].0.clone())
-                        .await;
-                    let outcome = match started {
-                        Ok(started) => {
-                            tokio::spawn(
-                                Arc::clone(&holder).watch_engine(Arc::downgrade(&started)),
-                            );
-                            let launched = launches(&started);
-                            clients[index] = started;
-                            // The replica's hold follows the target's new world unless the
-                            // update already went back.
-                            if !returned && routed.is_empty() {
-                                holder.enter_update(Some(Arc::clone(&clients[index])), false);
-                            } else if !returned {
-                                let target_clients: Vec<_> =
-                                    clients.iter().cloned().map(Some).collect();
-                                let mut everyone = routed.clone();
-                                everyone.extend(previous.iter().skip(routed.len()).cloned());
-                                route(&everyone, &routed, &target_clients, keep);
-                            }
-                            Ok(launched)
+                    let started = restart_target(
+                        updater,
+                        &holder,
+                        &control,
+                        &clients[index],
+                        targets[index].0.clone(),
+                        relaunches,
+                    )
+                    .await;
+                    if let Some(started) = started {
+                        clients[index] = started;
+                        // The replica's hold follows the target's new world unless the update
+                        // already went back.
+                        if !returned && routed.is_empty() {
+                            holder.enter_update(Some(Arc::clone(&clients[index])), false);
+                        } else if !returned {
+                            let target_clients: Vec<_> =
+                                clients.iter().cloned().map(Some).collect();
+                            let mut everyone = routed.clone();
+                            everyone.extend(previous.iter().skip(routed.len()).cloned());
+                            route(&everyone, &routed, &target_clients, keep);
                         }
-                        Err(error) => {
-                            let reason = format!("the lost target did not start again: {error:#}");
-                            warn!(epoch, %reason);
-                            Err(reason)
-                        }
-                    };
-                    for relaunch in relaunches {
-                        // The world starts again rank for rank, as a previous epoch's does.
-                        let place = stopped
-                            .iter()
-                            .position(|launch| *launch == relaunch.launch());
-                        let ended = match &outcome {
-                            Ok(launched) => place
-                                .and_then(|place| launched.get(place).copied())
-                                .ok_or_else(|| {
-                                    "the started world has no engine in its place".to_owned()
-                                }),
-                            Err(reason) => Err(reason.clone()),
-                        };
-                        updater.done(|now_ns| match ended {
-                            Ok(launch) => relaunch.started(launch, now_ns),
-                            Err(reason) => relaunch.failed(reason, now_ns),
-                        });
                     }
                 }
                 for (index, relaunches) in wanted {

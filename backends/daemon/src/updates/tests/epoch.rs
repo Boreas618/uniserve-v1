@@ -1030,6 +1030,36 @@ fn a_target_lost_on_trial_that_does_not_start_again_rolls_the_update_back() {
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
 }
 
+/// A target lost while the switch runs, before it served, is started again in its place and the
+/// update goes on: the serving engine still serves, and the switch ends once the target started
+/// again serves.
+#[test]
+fn a_target_lost_while_switching_starts_again_and_the_switch_goes_on() {
+    const STARTED: u64 = 22;
+
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment
+        .updater
+        .apply(update)
+        .expect("no update is in flight");
+    deployment.settle();
+    deployment.engines.start_spawned(BUILD);
+    deployment.engines.engine(SPAWNED).withhold();
+    deployment.run();
+
+    deployment.engines.exit(HOST, SPAWNED, "signal: 9");
+    deployment.run();
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Switching)));
+    assert_ne!(*deployment.epochs.served().borrow(), TARGET);
+
+    deployment.relaunch(SPAWNED, Ok(STARTED));
+    deployment.engines.serve(STARTED);
+    deployment.run();
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+}
+
 /// A target that fails while the switch runs, before the serving engine was
 /// drained, rolls back at once: the serving engine still serves, the
 /// target is stopped, and the serving engine grows into what its release freed.

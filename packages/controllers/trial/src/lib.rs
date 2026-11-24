@@ -11,7 +11,8 @@
 //!   Any breach returns `Some(trial.kept)`, telling the base to switch directly back to the kept
 //!   side without starting a new update.
 //! - A target engine lost on trial (an `update` event of kind `lost`) is started again in its
-//!   place by the base; unless `rollback.target_lost` is `relaunch`, the trial rolls back.
+//!   place by the base; unless `rollback.target_lost` is `relaunch`, the trial rolls back. A
+//!   target of the update (`trial.update`) lost while it switched counts as one lost on trial.
 
 use evoserve::controller::{self, Controller, Event, Trial, TrialPhase};
 use evoserve::options::Options;
@@ -59,6 +60,9 @@ pub const OPT_WINDOW_NS: &str = "rollback.window_ns";
 /// default) rolls it back, `relaunch` lets it go on with the target started again in its place.
 pub const OPT_TARGET_LOST: &str = "rollback.target_lost";
 
+/// Option key naming the update on trial by its number, which its `update` events carry.
+pub const OPT_UPDATE: &str = "trial.update";
+
 /// Option key prefix for per-metric trial sum bounds (`rollback.metric.<name>`).
 pub const OPT_METRIC_PREFIX: &str = "rollback.metric.";
 
@@ -96,12 +100,18 @@ impl TrialJudge {
         None
     }
 
-    /// Whether `event` states the loss of a target engine since the trial began.
-    fn target_lost(event: &Event, trial: &Trial) -> bool {
+    /// Whether `event` states the loss of a target engine of the update on trial: one lost on
+    /// its way to the trial (while it switched) or on it, the update named by its number
+    /// ([`OPT_UPDATE`]); with no number stated, one lost since the trial began.
+    fn target_lost(event: &Event, options: &Options, trial: &Trial) -> bool {
+        let of_update = match options.extra(OPT_UPDATE) {
+            Some(update) => event.label("update") == Some(update),
+            None => event.at >= trial.since,
+        };
         event.source == "update"
             && event.kind == "lost"
             && event.label("side") == Some("target")
-            && event.at >= trial.since
+            && of_update
     }
 
     fn judge_trial(&self, options: &Options, trial: &Trial, elapsed: Duration) -> Option<Options> {
@@ -109,7 +119,7 @@ impl TrialJudge {
         if !relaunches
             && controller::events()
                 .iter()
-                .any(|event| Self::target_lost(event, trial))
+                .any(|event| Self::target_lost(event, options, trial))
         {
             return Some(trial.kept.clone());
         }
@@ -293,6 +303,37 @@ mod tests {
         base.set_events(vec![lost]);
         let relaunching = options(&[(OPT_TARGET_LOST, "relaunch")]);
         assert_eq!(base.run(|| TrialJudge.tune(&relaunching)), None);
+    }
+
+    /// A target of the update on trial lost while it switched, before the trial began, rolls the
+    /// trial back as one lost on it does; a loss of another update's target does not.
+    #[test]
+    fn trial_rolls_back_on_its_own_target_lost_before_it_began() {
+        let kept = options(&[(OPT_UPDATE, "7")]);
+        let target = options(&[(OPT_UPDATE, "7")]);
+        let lost = |update: &str| evoserve::controller::Event {
+            at: Instant::from_nanos(500_000_000),
+            source: "update".to_owned(),
+            kind: "lost".to_owned(),
+            labels: [
+                ("side".to_owned(), "target".to_owned()),
+                ("update".to_owned(), update.to_owned()),
+            ]
+            .into(),
+        };
+        let mut base = Base::default();
+        base.at(2_000_000_000);
+        base.set_trial(Some(Trial {
+            kept: kept.clone(),
+            since: Instant::from_nanos(1_000_000_000),
+            phase: TrialPhase::Trial,
+        }));
+
+        base.set_events(vec![lost("6")]);
+        assert_eq!(base.run(|| TrialJudge.tune(&target)), None);
+
+        base.set_events(vec![lost("7")]);
+        assert_eq!(base.run(|| TrialJudge.tune(&target)), Some(kept));
     }
 
     #[test]

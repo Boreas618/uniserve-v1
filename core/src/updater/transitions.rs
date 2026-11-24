@@ -4666,12 +4666,10 @@ impl Phases {
             }
             match (stage, back) {
                 (Stage::Preparing, _) => self.abandon(failure, now_ns),
-                // Lost on trial: it is started again in its place and the trial goes on; the
-                // deployment's controllers read the loss and decide.
-                (Stage::Trial, _) => self.relaunch_target(index, launch),
-                (Stage::Switching, false) => {
-                    self.roll_back(failure, Some(index), now_ns);
-                }
+                // Lost once the switch began, on the way to the trial or on it: it is started again
+                // in its place and the update goes on; the deployment's controllers read the loss
+                // and decide.
+                (Stage::Trial, _) | (Stage::Switching, false) => self.relaunch_target(index, launch),
                 _ => {}
             }
             proof { self.lemma_wf_implies_spec_inv(); }
@@ -4919,7 +4917,7 @@ impl Phases {
             old(self).wf(),
             old(self).active.is_some(),
             old(self).active.unwrap().stage == Stage::Trial
-                || (old(self).active.unwrap().stage == Stage::Switching && old(self).active.unwrap().back),
+                || old(self).active.unwrap().stage == Stage::Switching,
         ensures
             final(self).wf(),
             spec_updater_relaunched(old(self).spec_view(), final(self).spec_view()),
@@ -5009,7 +5007,7 @@ impl Phases {
         let target = match &self.active {
             Some(u) => match &u.form {
                 ActiveForm::Epoch(t) if u64_vec_contains(&t.relaunching, previous)
-                    && (stage_eq(u.stage, Stage::Trial) || (stage_eq(u.stage, Stage::Switching) && u.back)) => {
+                    && (stage_eq(u.stage, Stage::Trial) || stage_eq(u.stage, Stage::Switching)) => {
                     let mut found: Option<usize> = None;
                     let mut j: usize = 0;
                     while j < t.targets.len()
@@ -7420,7 +7418,8 @@ impl Phases {
                             index = index + 1;
                         }
                     }
-                    done = if part {
+                    // The switch ends once no target lost on the way is being started again.
+                    done = t.relaunching.len() == 0 && if part {
                         t.serving.len() == t.targets.len()
                     } else {
                         t.draining && t.drained.len() == u.nodes.len()
