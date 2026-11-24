@@ -993,41 +993,19 @@ async fn run_compute_loop(
             }
             let (choice, at_ns, ev) = match lookahead.take() {
                 Some(next) => next,
-                None => {
-                    let next = match head_deadline {
-                        Some(deadline) => {
-                            tokio::select! {
-                                biased;
-                                Ok(reply_tx) = &mut pause_rx => {
-                                    let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
-                                    return;
-                                }
-                                next = tokio::time::timeout_at(deadline, choices.recv()) => match next {
-                                    Ok(next) => next,
-                                    Err(_) => {
-                                        choices.cancel();
-                                        send_timeout_504(&conns);
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            tokio::select! {
-                                biased;
-                                Ok(reply_tx) = &mut pause_rx => {
-                                    let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
-                                    return;
-                                }
-                                next = choices.recv() => next,
-                            }
-                        }
-                    };
-                    match next {
-                        Some((choice, ev)) => (choice, clock::now_unix_nanos(), ev),
-                        None => return,
+                None => match next_event(&mut choices, &mut pause_rx, head_deadline).await {
+                    NextEvent::Event(Some((choice, ev))) => (choice, clock::now_unix_nanos(), ev),
+                    NextEvent::Event(None) => return,
+                    NextEvent::Paused(reply_tx) => {
+                        let _ = reply_tx.send(build_handoff(&mut choices, session, Vec::new()));
+                        return;
                     }
-                }
+                    NextEvent::Expired => {
+                        choices.cancel();
+                        send_timeout_504(&conns);
+                        return;
+                    }
+                },
             };
             // A batch holds events of one choice, which a stop string or an acknowledgement then
             // concerns.
@@ -1092,37 +1070,18 @@ async fn run_compute_loop(
         // Every choice's events, until every choice ended or one failed.
         let mut collected = buffered;
         loop {
-            let next = match head_deadline {
-                Some(deadline) => {
-                    tokio::select! {
-                        biased;
-                        Ok(reply_tx) = &mut pause_rx => {
-                            let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
-                            return;
-                        }
-                        next = tokio::time::timeout_at(deadline, choices.recv()) => match next {
-                            Ok(next) => next,
-                            Err(_) => {
-                                choices.cancel();
-                                send_timeout_504(&conns);
-                                return;
-                            }
-                        }
-                    }
+            let (choice, ev) = match next_event(&mut choices, &mut pause_rx, head_deadline).await {
+                NextEvent::Event(Some(next)) => next,
+                NextEvent::Event(None) => break,
+                NextEvent::Paused(reply_tx) => {
+                    let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
+                    return;
                 }
-                None => {
-                    tokio::select! {
-                        biased;
-                        Ok(reply_tx) = &mut pause_rx => {
-                            let _ = reply_tx.send(build_handoff(&mut choices, session, collected));
-                            return;
-                        }
-                        next = choices.recv() => next,
-                    }
+                NextEvent::Expired => {
+                    choices.cancel();
+                    send_timeout_504(&conns);
+                    return;
                 }
-            };
-            let Some((choice, ev)) = next else {
-                break;
             };
             if !conns.is_live(conn_id) {
                 choices.cancel();
@@ -1160,6 +1119,40 @@ async fn run_compute_loop(
             conns.close_connection(conn_id);
             crate::observation::record::REQUESTS.record_completed(true);
         }
+    }
+}
+
+/// What waiting for a compute response's next event ended with ([`next_event`]).
+enum NextEvent {
+    /// A choice's next event, or `None` once every choice ended.
+    Event(Option<(u32, proto::request::Event)>),
+    /// An exec's pause asks for the response's handoff, which it receives on this sender.
+    Paused(tokio::sync::oneshot::Sender<Option<StreamHandoff>>),
+    /// The response head's deadline passed first.
+    Expired,
+}
+
+/// Waits for the next event of `choices` until the response head's `deadline` (none once the
+/// head left), unless an exec's pause (`pause`) comes first: a pause is answered before any event
+/// already waiting, so the response stops at the boundary it reached.
+async fn next_event(
+    choices: &mut Choices,
+    pause: &mut PauseRx,
+    deadline: Option<tokio::time::Instant>,
+) -> NextEvent {
+    let event = async {
+        match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, choices.recv()).await {
+                Ok(next) => NextEvent::Event(next),
+                Err(_) => NextEvent::Expired,
+            },
+            None => NextEvent::Event(choices.recv().await),
+        }
+    };
+    tokio::select! {
+        biased;
+        Ok(reply) = &mut *pause => NextEvent::Paused(reply),
+        next = event => next,
     }
 }
 
