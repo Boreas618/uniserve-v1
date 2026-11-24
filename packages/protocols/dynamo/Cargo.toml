@@ -1,6 +1,6 @@
 [package]
 name = "dynamo"
-description = "Dynamo protocol package implementing Handler (TCP request plane), Controller (planner roles), and Probe (KV/load events)"
+description = "The deployment as a Dynamo worker: its TCP request plane, its etcd registration and its planner's decisions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,14 +8,15 @@ publish = false
 
 [dependencies]
 base64.workspace = true
-blake3.workspace = true
-kv-events = { path = "../kv-events" }
 rmp-serde.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
 evoserve.workspace = true
 xxhash-rust.workspace = true
+
+[dev-dependencies]
+evoserve-testing.workspace = true
 
 [lints]
 workspace = true

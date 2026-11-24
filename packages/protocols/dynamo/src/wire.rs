@@ -1,5 +1,8 @@
-//! Dynamo wire types: discovery records, request/response envelopes, XXH3 block hashing, and
-//! MessagePack event frames.
+//! What a worker writes and reads on Dynamo's planes, as Dynamo's own types state them
+//! (`lib/runtime` and `lib/llm` of `ai-dynamo/dynamo`): its discovery records
+//! (`DiscoveryInstance::{Endpoint, Model}`, `ModelDeploymentCard`), the request a frontend sends
+//! and the stream a worker answers, the keys of the planner's virtual connector, and the
+//! messages of the event plane (KV events, loads), XXH3 block hashing and MessagePack frames.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
