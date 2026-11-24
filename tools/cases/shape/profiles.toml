@@ -1,64 +1,64 @@
-# Case 2's EvoServe points under protocol 2 (artifacts/cases/shape/protocol-2.md), on rank-4 GPUs 0 to 3
-# and rank-0 GPUs 0 and 1. Each server is tools/cases/shape/serve.sh serving one package of
-# packages/ from the export of the tree under test (target/agents/cases-shape/tree, whose copy of
-# this directory the paths name); a change is the next package, applied by running serve.sh serve
-# <package> beside it.
+# Case 2's EvoServe points under its protocol 2, on the leader's GPUs 0 to 3 and the follower's GPUs 0
+# and 1. Each server is tools/cases/shape/serve.sh of the export of the tree under test
+# (EVOSERVE_TREE) serving one package of its packages/; a change is the next package, applied by
+# running serve.sh serve <package> beside it. EVOSERVE_TREE and EVOSERVE_ARTIFACTS_DIR, the prompts'
+# root, are the host inventory's, expanded when the evaluator runs.
 root = "."
 
 [servers.shape-one-host]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/host-removed"]
+command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/host-removed"]
 
 [servers.shape-pd]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp1dp6"]
+command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"]
 
 [servers.shape-1p5d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/1p5d"]
+command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/1p5d"]
 
 [servers.shape-2p4d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/2p4d"]
+command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/2p4d"]
 
 [servers.shape-3p3d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/3p3d"]
+command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/3p3d"]
 
 [servers.shape-4p2d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/4p2d"]
+command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/4p2d"]
 
 [servers.shape-5p1d]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/5p1d"]
+command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/5p1d"]
 
 [servers.shape-dep6]
 host = "127.0.0.1"
 port = 18792
 ready_fd = true
-command = ["/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/serve.sh", "serve", "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/dep6"]
+command = ["${EVOSERVE_TREE}/tools/cases/shape/serve.sh", "serve", "${EVOSERVE_TREE}/tools/cases/shape/packages/dep6"]
 
 [benchmarks.evoserve-pd]
 server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.evoserve-pd.load]
 num_prompts = 256
@@ -111,7 +111,7 @@ server = "shape-1p5d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.evoserve-1p5d.load]
 num_prompts = 256
@@ -164,7 +164,7 @@ server = "shape-2p4d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.evoserve-2p4d.load]
 num_prompts = 256
@@ -217,7 +217,7 @@ server = "shape-3p3d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.evoserve-3p3d.load]
 num_prompts = 256
@@ -270,7 +270,7 @@ server = "shape-4p2d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.evoserve-4p2d.load]
 num_prompts = 256
@@ -323,7 +323,7 @@ server = "shape-5p1d"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.evoserve-5p1d.load]
 num_prompts = 256
@@ -376,7 +376,7 @@ server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.evoserve-layout.load]
 num_prompts = 256
@@ -428,32 +428,32 @@ output_throughput = "higher"
 [[benchmarks.evoserve-layout.changes]]
 name = "tp2dp3"
 at_s = 300.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp2dp3"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp2dp3"
 
 [[benchmarks.evoserve-layout.changes]]
 name = "tep4-tp2"
 after = "tp2dp3"
 delay_s = 300.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tep4-tp2"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tep4-tp2"
 
 [[benchmarks.evoserve-layout.changes]]
 name = "dep6"
 after = "tep4-tp2"
 delay_s = 300.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/dep6"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/dep6"
 
 [[benchmarks.evoserve-layout.changes]]
 name = "tp1dp6"
 after = "dep6"
 delay_s = 300.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp1dp6"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"
 
 [benchmarks.evoserve-devices]
 server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.evoserve-devices.load]
 num_prompts = 256
@@ -505,32 +505,32 @@ output_throughput = "higher"
 [[benchmarks.evoserve-devices.changes]]
 name = "gpu-removed"
 at_s = 300.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/gpu-removed"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/gpu-removed"
 
 [[benchmarks.evoserve-devices.changes]]
 name = "gpu-added"
 after = "gpu-removed"
 delay_s = 300.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp1dp6"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"
 
 [[benchmarks.evoserve-devices.changes]]
 name = "host-removed"
 after = "gpu-added"
 delay_s = 300.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/host-removed"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/host-removed"
 
 [[benchmarks.evoserve-devices.changes]]
 name = "host-added"
 after = "host-removed"
 delay_s = 300.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp1dp6"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"
 
 [benchmarks.slice-one-host]
 server = "shape-one-host"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.slice-one-host.load]
 num_prompts = 256
@@ -583,7 +583,7 @@ server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.slice-pd.load]
 num_prompts = 256
@@ -636,7 +636,7 @@ server = "shape-pd"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "/workspace/dev/uniserve-v1/artifacts/cases/prompts/shifting-mix.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 [benchmarks.slice-changes.load]
 num_prompts = 256
@@ -688,34 +688,34 @@ output_throughput = "higher"
 [[benchmarks.slice-changes.changes]]
 name = "tp2dp3"
 at_s = 60.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp2dp3"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp2dp3"
 
 [[benchmarks.slice-changes.changes]]
 name = "tep4-tp2"
 after = "tp2dp3"
 delay_s = 30.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tep4-tp2"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tep4-tp2"
 
 [[benchmarks.slice-changes.changes]]
 name = "dep6"
 after = "tep4-tp2"
 delay_s = 30.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/dep6"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/dep6"
 
 [[benchmarks.slice-changes.changes]]
 name = "gpu-removed"
 after = "dep6"
 delay_s = 30.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/gpu-removed"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/gpu-removed"
 
 [[benchmarks.slice-changes.changes]]
 name = "host-removed"
 after = "gpu-removed"
 delay_s = 30.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/host-removed"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/host-removed"
 
 [[benchmarks.slice-changes.changes]]
 name = "tp1dp6"
 after = "host-removed"
 delay_s = 30.0
-package = "/workspace/dev/uniserve-v1/target/agents/cases-shape/tree/tools/cases/shape/packages/tp1dp6"
+package = "${EVOSERVE_TREE}/tools/cases/shape/packages/tp1dp6"

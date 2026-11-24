@@ -1,21 +1,22 @@
-"""Writes profiles.toml: case 2's EvoServe points under protocol 2 for `<tree>`.
+"""Writes profiles.toml: case 2's EvoServe points under its protocol 2.
 
-The protocol is artifacts/cases/shape/protocol-2.md. Run
-`python3 profiles.py <tree>` to write `profiles.toml` beside this script so
-every server command, environment (`EVOSERVE_TREE`), and change package path
-points into the export `<tree>` under test.
+Run `python3 profiles.py <tree>` to write `profiles.toml` beside this script.
+The profile names no host path: every server command, change package and the
+prompts are references the evaluator expands when it runs, `${EVOSERVE_TREE}`
+(the export of the tree under test) and `${EVOSERVE_ARTIFACTS_DIR}`, so the
+same profile runs on any host whose inventory sets them; `<tree>` gives only
+the tree's name, which each point records as its provenance.
 """
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
-ARTIFACTS = Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", REPO / "artifacts"))
-PROMPTS = str(ARTIFACTS / "cases/prompts/shifting-mix.jsonl")
+# The tree under test and the prompts, expanded at run time.
+CASE = "${EVOSERVE_TREE}/tools/cases/shape"
+PROMPTS = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 SERVERS = [
     ("shape-one-host", "host-removed"),
@@ -50,13 +51,12 @@ def mix_block(point: str, interval_s: float) -> list[str]:
 def benchmark(
     point: str,
     server: str,
-    tree: Path,
+    tree: str,
     duration_s: float = 1200.0,
     interval_s: float = 300.0,
     settle_s: float | None = None,
     changes: list[tuple[str, float, str | None, str]] | None = None,
 ) -> list[str]:
-    case = f"{tree}/tools/cases/shape"
     lines = [
         f"[benchmarks.{point}]",
         f'server = "{server}"',
@@ -97,7 +97,7 @@ def benchmark(
         'output_throughput = "higher"',
         "",
         f"[benchmarks.{point}.provenance]",
-        f'tree = "{tree.name}"',
+        f'tree = "{tree}"',
         "",
     ]
     for name, time_s, after, pkg in changes or []:
@@ -108,18 +108,17 @@ def benchmark(
         else:
             lines.append(f'after = "{after}"')
             lines.append(f"delay_s = {time_s}")
-        lines.append(f'package = "{case}/packages/{pkg}"')
+        lines.append(f'package = "{CASE}/packages/{pkg}"')
         lines.append("")
     return lines
 
 
 def main() -> None:
-    tree = Path(sys.argv[1]).resolve()
-    case = f"{tree}/tools/cases/shape"
+    tree = Path(sys.argv[1]).resolve().name
     lines = [
-        "# Case 2's EvoServe points under protocol 2 "
-        "(artifacts/cases/shape/protocol-2.md),",
-        f"# written by profiles.py for the tree {tree}.",
+        "# Case 2's EvoServe points under its protocol 2, written by",
+        f"# profiles.py for the tree {tree}; EVOSERVE_TREE and",
+        "# EVOSERVE_ARTIFACTS_DIR name its export and the prompts' root.",
         'root = "."',
         "",
     ]
@@ -129,10 +128,10 @@ def main() -> None:
             'host = "127.0.0.1"',
             "port = 18792",
             "ready_fd = true",
-            f'command = ["{case}/serve.sh", "serve", "{case}/packages/{pkg}"]',
+            f'command = ["{CASE}/serve.sh", "serve", "{CASE}/packages/{pkg}"]',
             "",
             f"[servers.{server}.environment]",
-            f'EVOSERVE_TREE = "{tree}"',
+            'EVOSERVE_TREE = "${EVOSERVE_TREE}"',
             "",
         ]
 
