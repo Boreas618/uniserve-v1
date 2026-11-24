@@ -51,6 +51,9 @@ enum Source {
         until: u64,
         spans: std::vec::IntoIter<Event>,
     },
+    /// The series the deployment exports at `/metrics` (`Store::prometheus_snapshot_json`), read
+    /// whole at the first read; `true` once read.
+    Metrics(bool),
 }
 
 impl std::fmt::Debug for Cursor {
@@ -58,6 +61,7 @@ impl std::fmt::Debug for Cursor {
         let table = match &self.source {
             Source::Stats(_) => "stats",
             Source::Events { .. } => "events",
+            Source::Metrics(_) => "metrics",
         };
         f.debug_struct("Cursor")
             .field("table", &table)
@@ -93,6 +97,11 @@ impl Cursor {
                 spans: spans.into_iter(),
             },
         )
+    }
+
+    /// A cursor over the series `core` exports at `/metrics`.
+    pub(super) fn metrics(core: Arc<Core>) -> Self {
+        Self::over(core, Source::Metrics(false))
     }
 
     fn over(core: Arc<Core>, source: Source) -> Self {
@@ -143,7 +152,7 @@ impl Cursor {
     }
 
     /// Reads the next rows into `rest`: one `stats` series whole, or the next stored events, or
-    /// the spans. Returns `false` once nothing is left.
+    /// the spans, or the exported series. Returns `false` once nothing is left.
     fn read(&mut self) -> bool {
         let (rest, ends) = (&mut self.rest, &mut self.ends);
         match &mut self.source {
@@ -160,6 +169,21 @@ impl Cursor {
                         );
                         ends.push_back(rest.len());
                     });
+                true
+            }
+            Source::Metrics(read) => {
+                if std::mem::replace(read, true) {
+                    return false;
+                }
+                self.core.read_stats_current(|table| {
+                    table.prometheus_rows(|name, instrument, labels, revision, bucket| {
+                        let mut alone = true;
+                        write_stat_row_json(
+                            rest, &mut alone, name, instrument, labels, revision, bucket,
+                        );
+                        ends.push_back(rest.len());
+                    });
+                });
                 true
             }
             Source::Events {

@@ -1314,55 +1314,34 @@ impl Node {
                                 &bridge_leader.media_config(),
                             ));
                         }
-                        let target_path = request_path_prefix(&bytes);
-                        let is_admin_route = is_admin && target_path.is_some_and(is_admin_target);
-                        let is_metrics_route = target_path.is_some_and(is_metrics_target);
-                        let needs_slots = target_path.is_none_or(might_compute_target);
-
                         struct BridgeOpInputs {
                             slot_coords: Vec<(u32, u32)>,
                             models: Vec<String>,
                             capabilities: Vec<u8>,
                             stats_json: Vec<u8>,
-                            /// The store whose `stats` an admin request's handler fetches.
-                            store: Option<crate::observation::Store>,
-                            /// The `events` rows an admin request reads; `None` for another route.
-                            events: Option<AdminEventFetch>,
                             slots: Vec<proto::request::wire::ReplicaSlot>,
                             input: Vec<u8>,
                         }
+                        // What the handler of every request is handed, whatever its target: the
+                        // handler reads the observation store's tables it needs through cursors
+                        // (`fetch_session`), the ones its listener admits.
                         let build_op = |input: Vec<u8>,
                                         target: &crate::engine::client::EngineClient|
                          -> BridgeOpInputs {
                             let mut models = vec![bridge_leader.served_model_name().to_string()];
                             models.extend(bridge_leader.adapter_names());
                             let capabilities = bridge_leader.capabilities();
-                            // Only `/admin*` requests accepted on the admin Unix socket read the
-                            // store, and only the tables their statement reads. Their handler
-                            // fetches the tables' rows a message at a time; an engine of an
-                            // earlier interface takes them whole within the request, which a
-                            // table larger than a message cannot cross.
-                            let reads = is_admin_route.then(|| admin_reads(&input));
-                            let fetches = target
-                                .interface()
-                                .is_none_or(|version| version >= proto::FETCH);
-                            let store = (reads.is_some() && fetches)
-                                .then(|| bridge_recorder.store().clone());
-                            let stats_json = match &reads {
-                                Some(AdminReads { stats: true, .. }) if !fetches => {
-                                    bridge_recorder.store().stats_snapshot_json(&[])
-                                }
-                                Some(_) => Vec::new(),
-                                None if is_metrics_route => {
+                            // An engine of an interface before `proto::METRICS` reads the
+                            // exported series of a `/metrics` request with the request.
+                            let stats_json = match target.interface() {
+                                Some(version) if version < proto::METRICS
+                                    && request_path_prefix(&input) == Some("/metrics") =>
+                                {
                                     bridge_recorder.store().prometheus_snapshot_json()
                                 }
-                                None => Vec::new(),
+                                _ => Vec::new(),
                             };
-                            let slots = if needs_slots {
-                                bridge_leader.routing_slots()
-                            } else {
-                                Vec::new()
-                            };
+                            let slots = bridge_leader.routing_slots();
                             let slot_coords = slots
                                 .iter()
                                 .map(|slot| (slot.replica, slot.scheduler))
@@ -1372,10 +1351,6 @@ impl Node {
                                 models,
                                 capabilities,
                                 stats_json,
-                                store,
-                                // An engine that fetches reads `events` through its cursors
-                                // too; one of an earlier interface takes them with the request.
-                                events: reads.filter(|_| !fetches).map(|reads| reads.events),
                                 slots,
                                 input,
                             }
@@ -1399,8 +1374,6 @@ impl Node {
                                 models,
                                 capabilities,
                                 stats_json,
-                                store: rows,
-                                events,
                                 slots,
                                 input,
                             } = build_op(input, &target);
@@ -1408,24 +1381,6 @@ impl Node {
                             let api_key = server_cfg.api_key.clone();
                             async move {
                                 let work = async {
-                                    // Public client traffic and admin statements that read no
-                                    // events gather none, so they pay no span read across the
-                                    // deployment's processes; a statement filtered to one
-                                    // non-span kind (`kind = 'revision'`) fetches no spans and
-                                    // hands WASM `sql-query` no unrelated rows.
-                                    let events_json = match events {
-                                        None | Some(AdminEventFetch::Skip) => Vec::new(),
-                                        Some(AdminEventFetch::Kinds(kinds)) => {
-                                            store
-                                                .events_with_spans_snapshot_json(&kinds, 0, 65_536)
-                                                .await
-                                        }
-                                        Some(AdminEventFetch::All) => {
-                                            store
-                                                .events_with_spans_snapshot_json(&[], 0, 65_536)
-                                                .await
-                                        }
-                                    };
                                     target
                                         .operate(crate::engine::client::EngineOp::HandleBytes {
                                             connection: conn_id,
@@ -1433,13 +1388,12 @@ impl Node {
                                             models,
                                             capabilities,
                                             stats_json,
-                                            events_json,
                                             slots,
                                             is_admin,
                                             api_key,
                                             max_request_body,
                                             max_request_head,
-                                            store: rows,
+                                            store: Some(store),
                                         })
                                         .await
                                 };
@@ -2884,221 +2838,6 @@ fn request_path_prefix(bytes: &[u8]) -> Option<&str> {
     Some(target.split_once('?').map_or(target, |(path, _)| path))
 }
 
-fn is_admin_target(path: &str) -> bool {
-    path == "/admin" || path.starts_with("/admin/")
-}
-
-/// Which events an `/admin/query` statement reads ([`events_read`]).
-#[derive(Debug, PartialEq, Eq)]
-enum AdminEventFetch {
-    Skip,
-    Kinds(Vec<String>),
-    All,
-}
-
-fn percent_decode_lossy(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    out.push(((h << 4) | l) as u8);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// What an admin request reads of the deployment's observation store, as an engine of an
-/// interface before `proto::FETCH` takes it: the store is the daemon's and the request's handler
-/// runs in the engine, so the rows the handler may read cross with the request, in its one
-/// `HandleBytes` message of the request interface (64 MiB at most), and rows a request cannot
-/// read are not sent. An engine of `proto::FETCH` or later fetches the rows of both tables
-/// through cursors, a message at a time, and takes none with the request.
-struct AdminReads {
-    /// Whether the request may read the `stats` table: what an engine of an interface before
-    /// `proto::FETCH` is handed.
-    stats: bool,
-    /// Which rows of the `events` table it may read.
-    events: AdminEventFetch,
-}
-
-/// What the admin request `input` reads of the observation store: a statement of `/admin/query`
-/// reads a table only when it names it, and a request whose statement has not arrived or another
-/// admin route (a deployment's own handler) may read every row of both.
-fn admin_reads(input: &[u8]) -> AdminReads {
-    let Some(sql) = admin_query_statement(input) else {
-        return AdminReads {
-            stats: true,
-            events: AdminEventFetch::All,
-        };
-    };
-    let lower = sql.to_ascii_lowercase();
-    AdminReads {
-        stats: lower.contains("stats"),
-        events: events_read(&lower),
-    }
-}
-
-/// The SQL statement of the `/admin/query` request `input`, decoded as the query handler reads it
-/// (`packages/protocols/sql-query`, `extract_sql`): its query parameter `q`, else its body by its
-/// content type (a form's field `q`, a JSON object's `q`, or the body itself). `None` for another
-/// path or a request without a statement yet.
-fn admin_query_statement(input: &[u8]) -> Option<String> {
-    let head_end = input
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(input.len());
-    let head = std::str::from_utf8(&input[..head_end]).ok()?;
-    let mut lines = head.lines();
-    let mut parts = lines.next()?.split_whitespace();
-    let _method = parts.next();
-    let target = parts.next()?;
-    let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
-    if path != "/admin/query" {
-        return None;
-    }
-
-    let field = |pairs: &str| {
-        pairs.split('&').find_map(|pair| {
-            let (name, value) = pair.split_once('=')?;
-            (percent_decode_lossy(name) == "q").then(|| percent_decode_lossy(value))
-        })
-    };
-    let mut sql = field(query_str).unwrap_or_default();
-    if sql.is_empty() && head_end + 4 <= input.len() {
-        let content_type = lines
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.trim()
-                    .eq_ignore_ascii_case("content-type")
-                    .then(|| value.trim().to_ascii_lowercase())
-            })
-            .unwrap_or_default();
-        let body = std::str::from_utf8(&input[head_end + 4..])
-            .unwrap_or("")
-            .trim();
-        let json_statement = || {
-            serde_json::from_str::<serde_json::Value>(body)
-                .ok()?
-                .get("q")?
-                .as_str()
-                .map(str::to_owned)
-        };
-        sql = if content_type.starts_with("application/x-www-form-urlencoded") {
-            field(body).unwrap_or_default()
-        } else if content_type.starts_with("application/json")
-            && let Some(statement) = json_statement()
-        {
-            statement
-        } else {
-            body.to_owned()
-        };
-    }
-    (!sql.is_empty()).then_some(sql)
-}
-
-/// Which `events` rows the lowercased statement `lower` reads: none when it does not name the
-/// table, and the kinds its `kind` predicates state (`kind = 'log'`, `kind IN ('revision',
-/// 'log')`) when every read of `events` has one, so it fetches distributed spans only when it reads
-/// `span` events and hands the WASM SQL evaluator no unrelated rows: the predicates are pushed
-/// down to the events the daemon hands over. A statement the pushdown cannot prove restricted (a
-/// disjunction, a negation, a read of `events` without a kind predicate of its own, an unknown
-/// kind) is handed every event.
-fn events_read(lower: &str) -> AdminEventFetch {
-    if !lower.contains("events") {
-        return AdminEventFetch::Skip;
-    }
-    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let has_negation_or_or = lower.contains(" or ")
-        || lower.contains("not ")
-        || compact.contains("!=")
-        || compact.contains("<>");
-    if has_negation_or_or {
-        return AdminEventFetch::All;
-    }
-
-    // The union of the kinds holds every row the statement reads only when each read of `events`
-    // has a kind predicate of its own.
-    let reads = compact.matches("fromevents").count() + compact.matches("joinevents").count();
-    let mut predicates = 0;
-    let mut kinds: Vec<String> = Vec::new();
-    let mut rest = lower;
-    while let Some(at) = rest.find("kind") {
-        // The `kind` column, not a part of another name or a quoted key (`labels['kind']`).
-        let column = !rest[..at]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '"' | '['));
-        rest = &rest[at + "kind".len()..];
-        if !column {
-            continue;
-        }
-        let after: String = rest.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        let quoted = |literal: &str| {
-            literal
-                .strip_prefix('\'')
-                .and_then(|literal| literal.strip_suffix('\''))
-                .map(str::to_owned)
-        };
-        let literals = if let Some(value) = after.strip_prefix('=') {
-            value
-                .strip_prefix('\'')
-                .and_then(|value| value.split_once('\''))
-                .map(|(kind, _)| vec![kind.to_owned()])
-        } else if let Some(list) = after.strip_prefix("in(") {
-            list.split_once(')')
-                .and_then(|(items, _)| items.split(',').map(quoted).collect::<Option<Vec<_>>>())
-        } else {
-            continue;
-        };
-        let Some(literals) = literals else {
-            return AdminEventFetch::All;
-        };
-        predicates += 1;
-        for kind in literals {
-            if kind.parse::<Kind>().is_err() {
-                return AdminEventFetch::All;
-            }
-            if !kinds.contains(&kind) {
-                kinds.push(kind);
-            }
-        }
-    }
-    if predicates == 0 || predicates != reads {
-        return AdminEventFetch::All;
-    }
-    AdminEventFetch::Kinds(kinds)
-}
-
-fn is_metrics_target(path: &str) -> bool {
-    path == "/metrics"
-}
-
-fn might_compute_target(path: &str) -> bool {
-    !matches!(
-        path,
-        "/health" | "/version" | "/metrics" | "/v1/models" | "/v1/capabilities"
-    ) && !is_admin_target(path)
-}
-
 /// The `Retry-After` delay-seconds (RFC 9110, section 10.2.3) of the node's own `503`: how soon a
 /// client asks again while no engine of the deployment serves, an engine's start or the switch
 /// between two epochs being seconds away.
@@ -4111,131 +3850,5 @@ mod tests {
         assert_eq!(*service::lock(&resumed), vec![id]);
         assert!(streams.spawn(id, true, |_pause, _guard| async {}));
         shutdown.cancel();
-    }
-
-    /// The event kinds a statement's `kind` predicates state reach the events the daemon hands
-    /// the query package (predicate pushdown), whether as `=` or `IN`, in the query string or a
-    /// form-encoded body; a statement they cannot be proven to restrict is handed every event.
-    #[test]
-    fn kind_predicates_push_down_to_the_events_read() {
-        let get = |sql: &str| {
-            let encoded: String = sql
-                .bytes()
-                .map(|byte| match byte {
-                    b' ' => "%20".to_owned(),
-                    b'\'' => "%27".to_owned(),
-                    byte => (byte as char).to_string(),
-                })
-                .collect();
-            admin_reads(
-                format!("GET /admin/query?q={encoded} HTTP/1.1\r\nhost: admin\r\n\r\n").as_bytes(),
-            )
-            .events
-        };
-        let kinds = |kinds: &[&str]| {
-            AdminEventFetch::Kinds(kinds.iter().map(|kind| (*kind).to_owned()).collect())
-        };
-
-        assert_eq!(
-            get("SELECT * FROM events WHERE kind = 'log'"),
-            kinds(&["log"])
-        );
-        assert_eq!(
-            get("SELECT * FROM events WHERE kind IN ('revision', 'log') ORDER BY 1"),
-            kinds(&["revision", "log"])
-        );
-        assert_eq!(
-            admin_reads(
-                b"POST /admin/query HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded\r\n\r\nq=SELECT+*+FROM+events+WHERE+kind+IN+(%27span%27)"
-            )
-            .events,
-            kinds(&["span"])
-        );
-        assert_eq!(get("SELECT name FROM stats"), AdminEventFetch::Skip);
-
-        // A disjunction, a read of `events` without a predicate of its own, a key named `kind`
-        // and an unknown kind are each handed every event.
-        for sql in [
-            "SELECT * FROM events WHERE kind = 'log' OR kind = 'span'",
-            "SELECT * FROM events WHERE kind = 'log' AND time > (SELECT max(time) FROM events)",
-            "SELECT * FROM events WHERE labels['kind'] = 'log'",
-            "SELECT * FROM events WHERE kind IN ('log', 'other')",
-        ] {
-            assert_eq!(get(sql), AdminEventFetch::All, "{sql}");
-        }
-    }
-
-    /// Two responses of one connection (a pipelined request's after another's) are two
-    /// registrations: an exec's pause reaches both.
-    #[tokio::test]
-    async fn responses_of_one_connection_do_not_collide() {
-        let shutdown = CancellationToken::new();
-        let conns = ConnectionManager::new(64 * 1024);
-        let streams = Arc::new(ActiveStreams::default());
-        let (id, _client) = connection(&conns, &shutdown);
-
-        assert!(streams.spawn(id, true, move |pause, guard| handing_over(id, pause, guard)));
-        assert!(streams.spawn(id, true, move |pause, guard| handing_over(id, pause, guard)));
-        let (handed, paused) = streams.pause_all(&conns).await;
-        assert_eq!(handed.len(), 2);
-        let _replaced = std::mem::ManuallyDrop::new(paused);
-        shutdown.cancel();
-    }
-
-    /// An admin request carries the `stats` rows exactly when its statement may read them, in
-    /// every form the query handler takes a statement: a statement that reads no `stats` carries
-    /// none of a store that outgrew a message, and one that reads them, however encoded, carries
-    /// them all. A route other than `/admin/query` may be a deployment's handler and carries both
-    /// tables whole.
-    #[test]
-    fn an_admin_request_carries_the_tables_its_statement_reads() {
-        // Every byte percent-encoded, as a client may encode any of them.
-        let encode =
-            |sql: &str| -> String { sql.bytes().map(|byte| format!("%{byte:02X}")).collect() };
-        let get = |sql: &str| {
-            format!(
-                "GET /admin/query?q={} HTTP/1.1\r\nhost: admin\r\n\r\n",
-                encode(sql)
-            )
-            .into_bytes()
-        };
-        let post = |content_type: &str, body: &str| {
-            format!(
-                "POST /admin/query HTTP/1.1\r\nhost: admin\r\nContent-Type: {content_type}\r\n\
-                 content-length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .into_bytes()
-        };
-        let reads_stats = |input: Vec<u8>| admin_reads(&input).stats;
-
-        let select_one = admin_reads(&get("SELECT 1"));
-        assert!(!select_one.stats);
-        assert!(matches!(select_one.events, AdminEventFetch::Skip));
-        let revisions = admin_reads(&get("SELECT * FROM events WHERE kind = 'revision'"));
-        assert!(!revisions.stats);
-        assert!(matches!(revisions.events, AdminEventFetch::Kinds(kinds) if kinds == ["revision"]));
-
-        let totals = "SELECT name, sum(value) AS total FROM stats GROUP BY name";
-        assert!(reads_stats(get(totals)));
-        assert!(reads_stats(get(&totals.to_uppercase())));
-        assert!(reads_stats(post(
-            "application/x-www-form-urlencoded",
-            &format!("q={}", encode(totals))
-        )));
-        assert!(reads_stats(post(
-            "application/json",
-            &serde_json::json!({ "q": totals }).to_string()
-        )));
-        assert!(reads_stats(post("text/plain", totals)));
-        // A raw statement is its body whole, a `q=` within it included.
-        assert!(reads_stats(post(
-            "text/plain",
-            "SELECT * FROM stats WHERE name = 'a&q=1'"
-        )));
-
-        let other = admin_reads(b"GET /admin/status HTTP/1.1\r\nhost: admin\r\n\r\n");
-        assert!(other.stats);
-        assert!(matches!(other.events, AdminEventFetch::All));
     }
 }

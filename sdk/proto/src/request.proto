@@ -658,7 +658,10 @@ message Fetch {
   // The metrics (`stats`) or event kinds (`events`) whose rows the cursor
   // reads; every row when empty.
   repeated string names = 2;
-  // The table the cursor reads: `stats` or `events`.
+  // The table the cursor reads: `stats` or `events`, which a request on the
+  // admin socket reads, or `metrics` (the series the deployment exports at
+  // `/metrics`, on a connection whose agreed version is `proto::METRICS` or
+  // later), which every request reads.
   string table = 3;
 }
 
@@ -690,17 +693,19 @@ message ResponsePart {
 }
 
 // Raw client connection bytes handed from the daemon's shared-memory buffer to
-// the engine's wasm protocol `Handler`. On a connection whose agreed version is
-// `proto::FETCH` or later, an admin request's handler reads the observation
-// tables through `Fetch`es instead of `stats_json` and `events_json`.
+// the engine's wasm protocol `Handler`, whose handler reads the observation
+// tables through `Fetch`es.
 message HandleBytes {
+  reserved 7;
   uint64 id = 1;
   uint64 connection = 2;
   bytes input = 3;
   repeated string models = 4;
   bytes capabilities = 5;
+  // The series the deployment exports at `/metrics`, for a request whose target
+  // is `/metrics` on a connection whose agreed version is before
+  // `proto::METRICS`; empty otherwise.
   bytes stats_json = 6;
-  bytes events_json = 7;
   repeated ReplicaSlot slots = 8;
   bool is_admin = 9;
   optional string api_key = 10;
@@ -844,7 +849,7 @@ message Subscription {
 }
 
 // One batch of the events a subscription reads, in append order, as the JSON
-// rows of the `events` table (`HandleBytes.events_json`).
+// rows of the `events` table, as a cursor over it reads them (`Fetch`).
 message Notify {
   uint64 id = 1;
   bytes session = 2;

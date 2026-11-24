@@ -260,9 +260,10 @@ pub trait ConnectionObject: Send {
 /// JSON rows for protocol packages (`sql-query`, `telemetry`, `dynamo`).
 #[interface(name = "Observation")]
 pub trait ObservationObject: Send {
-    /// Returns a JSON snapshot of `stats` rows filtered by metric `names` (empty means all): the
-    /// rows the request was handed, which on an admin request are none (it fetches them,
-    /// [`Self::fetch_stats`]).
+    /// Returns a JSON snapshot of the series the deployment exports at `/metrics`, filtered by
+    /// metric `names` (empty means all), in the schema of the `stats` rows; the base reads them
+    /// from the daemon for the call. The `stats` table itself is read through cursors
+    /// ([`Self::fetch_stats`]).
     fn stats_snapshot(&self, names: &[String]) -> Result<Vec<u8>>;
     // NAME-PENDING: `fetch_stats`.
     /// Returns the next rows of the `stats` cursor `cursor` as a JSON array, an empty one once the

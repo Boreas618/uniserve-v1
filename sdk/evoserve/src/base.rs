@@ -967,7 +967,8 @@ pub fn connection_close(connection: u32) -> Result<()> {
     Proxy::<dyn ConnectionObject>::new(connection).close()
 }
 
-/// Reads a JSON snapshot of the daemon's `stats` observation table.
+/// Reads a JSON snapshot of the series the deployment exports at `/metrics`, in the schema of
+/// the daemon's `stats` observation table.
 pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::startup()?.stats_snapshot(names)
 }

@@ -457,8 +457,7 @@ impl MainProcess {
                 }
             }
             Ok(Some(wire::operated::Reports::HandledBytes(mut handled)))
-                if handled.response.len() > proto::FETCH_MAX_BYTES
-                    && self.agreed.0 >= proto::FETCH =>
+                if handled.response.len() > proto::FETCH_MAX_BYTES =>
             {
                 // A response longer than a message crosses in parts, each written whole before
                 // the next, its last part within the `Operated` itself.
