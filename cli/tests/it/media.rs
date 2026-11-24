@@ -87,10 +87,16 @@ fn a_video_deployment_needs_the_media_component() {
     let search = runtime.path().join("bin");
     std::fs::create_dir(&search).unwrap();
 
-    // A video model's checkpoint is a pipeline directory; the start is refused before it is read.
+    // A video model's checkpoint is a diffusers modular pipeline, whose root states its format
+    // and class by `modular_model_index.json`; the start is refused before any component is read,
+    // so the index alone suffices.
     let checkpoint = runtime.path().join("checkpoint");
     std::fs::create_dir(&checkpoint).unwrap();
-    std::fs::write(checkpoint.join("model_index.json"), "{}").unwrap();
+    std::fs::write(
+        checkpoint.join("modular_model_index.json"),
+        r#"{"_class_name": "MiniMaxH3ModularPipeline"}"#,
+    )
+    .unwrap();
     let package = runtime.path().join("model");
     std::fs::create_dir_all(package.join("src")).unwrap();
     std::fs::write(package.join("src/main.rs"), "fn main() {}\n").unwrap();

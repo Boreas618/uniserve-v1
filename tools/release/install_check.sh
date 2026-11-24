@@ -192,10 +192,12 @@ if [[ $output != *"failed to start the EvoServe engine"* || $output == *evoserve
 fi
 echo "ok    a text deployment is prepared without the media component"
 
-# A video deployment (a pipeline checkpoint directory) is refused at its start, by the error that
-# names the media component and how to install it.
+# A video deployment (a pipeline checkpoint directory: a diffusers modular pipeline, whose root
+# states its format and class by `modular_model_index.json`) is refused at its start, by the error
+# that names the media component and how to install it; the refusal precedes reading any of the
+# pipeline's components, so the index alone suffices.
 mkdir -p "$work/pipeline"
-echo '{}' > "$work/pipeline/model_index.json"
+echo '{"_class_name": "MiniMaxH3ModularPipeline"}' > "$work/pipeline/modular_model_index.json"
 package video "$work/pipeline"
 output=$(serve video)
 for stated in "this host cannot serve a video deployment" "\`evoserve-media\` is not installed" \
