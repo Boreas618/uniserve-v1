@@ -40,6 +40,7 @@ impl From<&storage::Settings> for StorageSettings {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
             directory_period_ms: server.directory_period_ms,
+            peer_hosts: server.peer_hosts,
             handoff_transports: server
                 .handoff_transports
                 .iter()
@@ -148,6 +149,7 @@ impl TryFrom<&StorageSettings> for storage::Settings {
                 child_restart_max_s: message.child_restart_max_s,
                 shoot_down_s: message.shoot_down_s,
                 directory: endpoint(&message.directory)?,
+                peer_hosts: message.peer_hosts,
                 directory_period_ms: message.directory_period_ms,
                 handoff_transports,
             },
@@ -169,6 +171,7 @@ mod tests {
                 transfer_calibration: Some("transfer.json".into()),
                 nixl_transports: storage::settings::Transports::Rdma,
                 directory: Some("10.0.0.1:7100".parse().unwrap()),
+                peer_hosts: 1,
                 directory_period_ms: 250,
                 handoff_transports: vec![
                     evoserve::kv::Transport::Mooncake,

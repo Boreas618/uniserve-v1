@@ -619,8 +619,8 @@ mod tests {
     }
 
     /// A deployment states the settings of its Storage Servers: its `storage_config`, with the
-    /// Mooncake connector `kv_cache_config.mooncake` states, and a TCP endpoint on every
-    /// interface when it spans several nodes and states none.
+    /// Mooncake connector `kv_cache_config.mooncake` states, a TCP endpoint on every interface
+    /// when it spans several nodes and states none, and the other hosts it spans.
     #[test]
     fn a_deployment_states_its_storage_servers_settings() {
         let (plain, _) = parse(&package("")).unwrap();
@@ -644,6 +644,7 @@ mod tests {
             settings.server.tcp.map(|tcp| tcp.to_string()).as_deref(),
             Some("0.0.0.0:0")
         );
+        assert_eq!(settings.server.peer_hosts, 1);
 
         // A library location is no setting: Mooncake is opened from the loader's search path.
         assert!(

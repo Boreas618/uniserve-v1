@@ -67,9 +67,11 @@ pub fn request_socket(instance: &std::path::Path) -> PathBuf {
 /// `storage_config`, with the Mooncake connector `kv_cache_config.mooncake` states. A
 /// deployment of several nodes has its servers accept other hosts on every interface, on a
 /// port each picks, unless `storage_config.tcp` states an endpoint: the other nodes'
-/// Transfer Servers read their storage.
+/// Transfer Servers read their storage. Each server keeps a staging for each of the other
+/// hosts (`peer_hosts`), whose room every GPU's quota states.
 pub fn storage_settings(config: &crate::config::Config) -> storage::Settings {
     let mut server = config.storage_config.clone();
+    server.peer_hosts = u32::try_from(config.hosts.len().saturating_sub(1)).unwrap_or(u32::MAX);
     if server.tcp.is_none() && config.hosts.len() > 1 {
         server.tcp = Some(::service::Endpoint::Tcp {
             host: std::net::Ipv4Addr::UNSPECIFIED.to_string(),

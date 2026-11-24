@@ -305,12 +305,14 @@ pub(crate) struct Replacement {
 /// The room one device has beside what it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Room {
-    /// Bytes the deployment's quota of the GPU leaves, the Transfer Server's context counted
-    /// whether the server holds it now or not (`division::unheld_context`).
+    /// Bytes the deployment's quota of the GPU leaves, the Transfer Server's headroom counted:
+    /// its context whether the server holds it now or not, and the stagings it may still keep
+    /// for the deployment's other hosts (`division::transfer_headroom`).
     pub quota: u64,
-    /// Bytes by which `quota.usage() + unheld_context` currently exceeds `quota.limit` (zero when
-    /// usage is within the limit). Preserved so [`Self::holds`] requires `given_back` to cover
-    /// both this overhang and the requested `bytes` rather than losing the deficit to saturation.
+    /// Bytes by which `quota.usage()` and the Transfer Server's headroom currently exceed
+    /// `quota.limit` (zero when they are within the limit). Preserved so [`Self::holds`] requires
+    /// `given_back` to cover both this overhang and the requested `bytes` rather than losing the
+    /// deficit to saturation.
     #[serde(default)]
     pub quota_deficit: u64,
     /// Bytes the device has free.
@@ -379,11 +381,12 @@ impl Room {
     /// for a rank of `epoch`: what the quota leaves, what the device has free, and what other
     /// epochs of the deployment hold of the quota. A quota of no limit leaves what the device has.
     pub(crate) fn of(quota: &storage::Quota, free: u64, epoch: u64) -> Self {
-        // The Transfer Server's context is counted whether it holds it now or not: a storage that
-        // took its room would have the quota refuse the context, and the task that needs it.
+        // The Transfer Server's context is counted whether it holds it now or not, and so are the
+        // stagings it may still keep for other hosts: a storage that took their room would have
+        // the quota refuse them, and the task that needs them.
         let reserved = quota
             .usage()
-            .saturating_add(division::unheld_context(quota));
+            .saturating_add(division::transfer_headroom(quota));
 
         Self {
             quota: quota

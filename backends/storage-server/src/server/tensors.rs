@@ -301,7 +301,7 @@ impl Server {
                 }
                 Ok(Handling::Response(
                     Response::Usage(Usage {
-                        quotas: self.quotas_of(&[gpu], deployment.as_deref()),
+                        quotas: self.quotas_for(Some(id), &[gpu], deployment.as_deref()),
                         host: self.host_storage().map_err(resource)?,
                         tasks: Vec::new(),
                     }),

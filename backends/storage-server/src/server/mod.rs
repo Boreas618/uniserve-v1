@@ -1163,7 +1163,7 @@ impl Server {
                     Role::Worker { scope, .. } => Some(scope.deployment.clone()),
                     Role::Transfer | Role::Peer { .. } | Role::Operator | Role::Connector => None,
                 };
-                let quotas = self.quotas_of(gpus, deployment.as_deref());
+                let quotas = self.quotas_for(Some(id), gpus, deployment.as_deref());
                 let tasks = deployment
                     .as_deref()
                     .map(|deployment| self.transfers.totals(deployment))
