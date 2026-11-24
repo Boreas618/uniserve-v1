@@ -163,7 +163,7 @@ mod tests {
             Endpoint::tcp("127.0.0.1:8000".parse().unwrap()),
             Endpoint::tcp("[::1]:0".parse().unwrap()),
             Endpoint::Tcp {
-                host: "rank-0".to_owned(),
+                host: "host-0".to_owned(),
                 port: 41000,
             },
         ] {

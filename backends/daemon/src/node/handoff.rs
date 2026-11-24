@@ -1428,7 +1428,7 @@ mod tests {
             generation: None,
             unserved: vec!["launch generation 4: the engine did not start again".to_owned()],
             storage_kept: vec!["epoch 1: the stop was not proven".to_owned()],
-            publish_failed: vec!["rank-1: no claim of the deployment".to_owned()],
+            publish_failed: vec!["host-1: no claim of the deployment".to_owned()],
             epoch_form: None,
             trial: None,
             transfers: None,

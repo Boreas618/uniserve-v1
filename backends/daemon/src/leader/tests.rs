@@ -159,10 +159,10 @@ fn independent_replicas_keep_their_assigned_tensor_parallel_ranks() {
 fn replicas_on_another_host_run_their_engine_there() {
     let mut options = crate::config::Config {
         data_parallel_size: std::num::NonZeroUsize::new(4).unwrap(),
-        hosts: vec!["rank-1".to_owned()],
+        hosts: vec!["host-1".to_owned()],
         ..Default::default()
     };
-    options.device_config.worker_hosts = vec!["rank-2".to_owned()];
+    options.device_config.worker_hosts = vec!["host-2".to_owned()];
     let config = crate::config::engine_config(&options).expect("the configuration resolves");
 
     let replicas = replica_configs(&config).unwrap();
@@ -170,13 +170,13 @@ fn replicas_on_another_host_run_their_engine_there() {
         .iter()
         .map(|replica| replica.parallel.engine_host.as_str())
         .collect();
-    assert_eq!(hosts, ["rank-1", "rank-1", "rank-2", "rank-2"]);
+    assert_eq!(hosts, ["host-1", "host-1", "host-2", "host-2"]);
     for replica in &replicas {
         let world = crate::engine::control::world_hosts(replica).expect("the replica places");
         assert_eq!(world.len(), 1);
         assert_eq!(world[0].host, replica.parallel.engine_host);
     }
-    assert_eq!(epoch_hosts(&config).unwrap(), ["rank-1", "rank-2"]);
+    assert_eq!(epoch_hosts(&config).unwrap(), ["host-1", "host-2"]);
 }
 
 #[test]

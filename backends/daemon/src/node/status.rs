@@ -422,7 +422,7 @@ mod tests {
             rank: 0,
         };
         let node = NodeUsage {
-            host: "rank-0".to_owned(),
+            host: "host-0".to_owned(),
             quotas: vec![Quota {
                 gpu: [0; 16],
                 deployment: Some("model".to_owned()),

@@ -105,7 +105,7 @@ mod tests {
             revision: 3,
             replica: 1,
             predecessor: Some(Predecessor { epoch: 11 }),
-            host: "rank-0".to_owned(),
+            host: "host-0".to_owned(),
             // The interfaces are data the engine reads; no socket is opened here.
             requests: "unix:requests.sock".to_owned(),
             processes: "unix:processes.sock".to_owned(),

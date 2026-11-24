@@ -217,7 +217,7 @@ mod tests {
         );
 
         let mut next = config.clone();
-        next.compile_config.writable_root = Some("/scratch/modules".into());
+        next.compile_config.writable_root = Some("/srv/evoserve/modules".into());
         let changes = proto::reload::changes(Some(&config), &next);
         assert_eq!(
             changes,
@@ -243,7 +243,7 @@ mod tests {
                 "[quantization.modules]\nmlp = \"int4\"\n",
                 "quantization.modules.mlp",
             ),
-            ("host_identity = \"rank-0\"\n", "host_identity"),
+            ("host_identity = \"host-0\"\n", "host_identity"),
             ("model = \n", "parsing the options"),
         ] {
             let error = parse(text).unwrap_err();
@@ -296,7 +296,7 @@ mod tests {
         use crate::config::ModelKind;
 
         let (config, _) = parse(&package(
-            "served_model_name = \"served\"\nhosts = [\"rank-0\", \"rank-1\"]\n\
+            "served_model_name = \"served\"\nhosts = [\"host-0\", \"host-1\"]\n\
              tensor_parallel_size = 2\ndata_parallel_size = 2\nmax_model_len = 4096\n\
              mem_fraction_static = 0.5\n\
              [quantization]\nmode = \"quality\"\nmodules = { mlp = \"bf16\" }\n",
@@ -410,8 +410,8 @@ mod tests {
     #[test]
     fn a_deployment_places_unnamed_ranks_on_the_leaders_host() {
         let (_, engine) = lowered(&package(
-            "hosts = [\"rank-0\", \"rank-1\"]\n\
-             [[worker_groups]]\nid = \"model\"\nranks = [\"cpu\", \"rank-1/cpu\"]\nqueue_depth = 2\n\
+            "hosts = [\"host-0\", \"host-1\"]\n\
+             [[worker_groups]]\nid = \"model\"\nranks = [\"cpu\", \"host-1/cpu\"]\nqueue_depth = 2\n\
              [worker_groups.blocks.model]\ntensor_parallel_size = 2\n",
         ))
         .unwrap();
@@ -420,7 +420,7 @@ mod tests {
             .iter()
             .map(|rank| rank.host.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(hosts, ["rank-0", "rank-1"]);
+        assert_eq!(hosts, ["host-0", "host-1"]);
         let (config, _) = parse(&package("worker_groups = []\n")).unwrap();
         assert!(
             engine_config(&config).is_err(),
@@ -630,7 +630,7 @@ mod tests {
         );
 
         let (config, _) = parse(&package(
-            "hosts = [\"rank-0\", \"rank-1\"]\n\
+            "hosts = [\"host-0\", \"host-1\"]\n\
              [kv_cache_config.mooncake]\nmaster = \"10.0.0.1:50051\"\nsegment_gib = 4\n\
              [storage_config]\nhost_reserve_gib = 4\n",
         ))
@@ -660,19 +660,19 @@ mod tests {
     fn a_node_finds_its_place_in_the_hosts() {
         use super::super::Identity;
 
-        let hosts = ["rank-0".to_owned(), "rank-1".to_owned()];
-        let leader = Identity::of(&hosts, "rank-0", 7000).unwrap();
+        let hosts = ["host-0".to_owned(), "host-1".to_owned()];
+        let leader = Identity::of(&hosts, "host-0", 7000).unwrap();
         assert!(leader.leads());
         assert_eq!((leader.rank, leader.nodes), (0, 2));
         assert_eq!(
             leader.join.map(|join| join.to_string()).as_deref(),
-            Some("rank-0:7000")
+            Some("host-0:7000")
         );
-        let member = Identity::of(&hosts, "rank-1", 7000).unwrap();
+        let member = Identity::of(&hosts, "host-1", 7000).unwrap();
         assert!(!member.leads());
-        assert_eq!((member.rank, member.host.as_str()), (1, "rank-1"));
-        let error = Identity::of(&hosts, "rank-9", 7000).unwrap_err();
-        assert!(error.to_string().contains("rank-9"), "{error}");
+        assert_eq!((member.rank, member.host.as_str()), (1, "host-1"));
+        let error = Identity::of(&hosts, "host-9", 7000).unwrap_err();
+        assert!(error.to_string().contains("host-9"), "{error}");
 
         let alone = Identity::of(&[], "anywhere", 7000).unwrap();
         assert!(alone.leads());

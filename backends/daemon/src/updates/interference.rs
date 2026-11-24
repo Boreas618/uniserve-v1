@@ -375,7 +375,7 @@ mod tests {
     impl Throttle for Recorded {
         fn throttle(&self, halve: bool) -> Result<Vec<String>, String> {
             self.0.send(halve).map_err(|error| error.to_string())?;
-            Ok(vec!["rank-0".to_owned()])
+            Ok(vec!["host-0".to_owned()])
         }
     }
 
