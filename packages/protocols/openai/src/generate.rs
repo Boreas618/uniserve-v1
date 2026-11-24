@@ -375,15 +375,8 @@ fn sampling(fields: &SamplingFields) -> Result<SamplingParams, Failure> {
         logit_bias.sort_by_key(|(token, _)| *token);
     }
 
-    let top_k = match fields.top_k {
-        None | Some(-1) => 0,
-        Some(count) => u32::try_from(count).map_err(|_| {
-            invalid_request(
-                Some("top_k"),
-                format!("top_k must be -1 (disable), or at least 1, got {count}."),
-            )
-        })?,
-    };
+    let top_k = SamplingParams::top_k_of(fields.top_k)
+        .map_err(|message| invalid_request(Some("top_k"), message))?;
 
     let defaults = SamplingParams::default();
     Ok(SamplingParams {

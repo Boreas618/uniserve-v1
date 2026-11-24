@@ -89,6 +89,16 @@ impl Handler for DynamoHandler {
         // takes the room the context leaves.
         let stops = &req_doc.stop_conditions;
         let sampling = &req_doc.sampling_options;
+        // Dynamo's `top_k`, as vLLM's: -1 keeps every candidate, and a count below it is refused.
+        let top_k = match SamplingParams::top_k_of(sampling.top_k) {
+            Ok(top_k) => top_k,
+            Err(message) => {
+                return Ok(Some((
+                    consumed,
+                    Request::reply(plane::encode_ack(Some(&message))),
+                )));
+            }
+        };
         let defaults = SamplingParams::default();
         let params = SamplingParams {
             max_tokens: stops
@@ -98,10 +108,7 @@ impl Handler for DynamoHandler {
             ignore_eos: stops.ignore_eos.unwrap_or(false),
             temperature: sampling.temperature.unwrap_or(defaults.temperature),
             top_p: sampling.top_p.unwrap_or(defaults.top_p),
-            // Dynamo's -1, as vLLM's, keeps every candidate.
-            top_k: sampling
-                .top_k
-                .map_or(0, |count| u32::try_from(count).unwrap_or(0)),
+            top_k,
             min_p: sampling.min_p.unwrap_or(defaults.min_p),
             // A seed is an integer of 64 bits, its sign reinterpreted.
             seed: sampling.seed.map(|seed| seed as u64),
@@ -283,6 +290,29 @@ mod tests {
             out.bytes
                 .windows(b"sentinel".len())
                 .any(|w| w == b"sentinel")
+        );
+    }
+
+    #[test]
+    fn a_top_k_below_minus_one_is_refused_in_the_acknowledgement() {
+        let control = json!({
+            "id": "ctx-2",
+            "connection_info": {"transport": "tcp_server", "info": "{}"}
+        });
+        let body = json!({"token_ids": [1], "sampling_options": {"top_k": -2}});
+        let two_part = plane::encode_two_part(
+            &serde_json::to_vec(&control).unwrap(),
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        let wire = plane::encode_request_frame("1/dynamo/backend/generate", b"{}", &two_part);
+
+        let (_, request) = DynamoHandler.accept(&wire).unwrap().unwrap();
+        let Some(Action::Reply(ack)) = request.action() else {
+            panic!("expected the refusal as the acknowledgement");
+        };
+        assert_eq!(
+            ack,
+            &plane::encode_ack(Some("top_k must be -1 (disable), or at least 1, got -2."))
         );
     }
 }

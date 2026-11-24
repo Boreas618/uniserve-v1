@@ -251,6 +251,22 @@ impl Default for SamplingParams {
     }
 }
 
+impl SamplingParams {
+    /// The `top_k` of a request that states vLLM's `top_k` as `stated`: none, `-1` or `0` keeps
+    /// every candidate (`0` here), and a positive count keeps that many.
+    ///
+    /// # Errors
+    ///
+    /// A count below `-1`, with vLLM's message, which a protocol answers as its invalid request.
+    pub fn top_k_of(stated: Option<i32>) -> std::result::Result<u32, String> {
+        match stated {
+            None | Some(-1) => Ok(0),
+            Some(count) => u32::try_from(count)
+                .map_err(|_| format!("top_k must be -1 (disable), or at least 1, got {count}.")),
+        }
+    }
+}
+
 /// The most tokens a choice generates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TokenBound {
