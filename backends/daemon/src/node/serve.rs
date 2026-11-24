@@ -1301,8 +1301,12 @@ impl Node {
                             u64::try_from(server_cfg.max_request_body).unwrap_or(u64::MAX);
                         let max_request_head =
                             u64::try_from(server_cfg.max_request_head).unwrap_or(u64::MAX);
-                        let accept_timeout =
-                            (!is_admin).then_some(server_cfg.request_timeout).flatten();
+                        // One deadline bounds the request until its response head: acceptance,
+                        // a retry on a replacement engine, and the compute after it all spend
+                        // the same `request_timeout`, counted from the request's arrival.
+                        let accept_deadline = (!is_admin)
+                            .then(|| response_head_deadline(arrived, server_cfg.request_timeout))
+                            .flatten();
 
                         let run_once = |target: Arc<crate::engine::client::EngineClient>,
                                         input: Vec<u8>| {
@@ -1355,13 +1359,10 @@ impl Node {
                                         })
                                         .await
                                 };
-                                let result = match accept_timeout {
-                                    Some(timeout) => {
-                                        match tokio::time::timeout(timeout, work).await {
-                                            Ok(res) => Ok(res),
-                                            Err(_) => Err(()),
-                                        }
-                                    }
+                                let result = match accept_deadline {
+                                    Some(deadline) => tokio::time::timeout_at(deadline, work)
+                                        .await
+                                        .map_err(|_| ()),
                                     None => Ok(work.await),
                                 };
                                 (slot_coords, result)
@@ -3251,12 +3252,12 @@ async fn drive_compute_request(
 ) {
     use proto::request::{Event, RejectionKind, Request as EngineRequest, RequestId, wire};
 
-    // Per `ServerConfig::request_timeout`, timeout bounds time until response head is sent;
-    // streamed requests have already sent their HTTP response head during `HandleBytes`.
+    // Per `ServerConfig::request_timeout`, timeout bounds time until response head is sent,
+    // counted from the request's arrival, so the time its acceptance took is spent; streamed
+    // requests have already sent their HTTP response head during `HandleBytes`.
     let head_deadline = (!task.streamed)
-        .then_some(request_timeout)
-        .flatten()
-        .map(|timeout| tokio::time::Instant::now() + timeout);
+        .then(|| response_head_deadline(arrived, request_timeout))
+        .flatten();
     let send_timeout_504 = |conns: &ConnectionManager| {
         let response = http_error_response(
             504,
@@ -3436,10 +3437,11 @@ async fn resume_compute_request(
         .iter()
         .filter_map(|bytes| prost::Message::decode(&bytes[..]).ok())
         .collect();
+    // The previous image's deadline goes on: the time the request spent before the exec is
+    // spent.
     let head_deadline = (!stream.streamed)
-        .then_some(request_timeout)
-        .flatten()
-        .map(|timeout| tokio::time::Instant::now() + timeout);
+        .then(|| response_head_deadline(arrived, request_timeout))
+        .flatten();
 
     run_compute_loop(
         conn_id,
@@ -3729,6 +3731,23 @@ async fn run_compute_loop(
     }
 }
 
+/// When the response head of a request that `arrived` is due under `request_timeout`
+/// (`server_config.request_timeout`): the timeout after the arrival, on the runtime's clock, so
+/// every stage until the head (acceptance, compute, a resumption after an exec) spends one
+/// deadline; now when the timeout already elapsed. `None` when the deployment states no timeout.
+fn response_head_deadline(
+    arrived: std::time::SystemTime,
+    request_timeout: Option<Duration>,
+) -> Option<tokio::time::Instant> {
+    let timeout = request_timeout?;
+    // The arrival is wall-clock time, which a successor image reads from the handoff; a clock
+    // set back counts no time as elapsed.
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(arrived)
+        .unwrap_or_default();
+    Some(tokio::time::Instant::now() + timeout.saturating_sub(elapsed))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -3738,6 +3757,27 @@ mod tests {
     use tokio_util::either::Either;
 
     use super::*;
+
+    /// A request's response head is due `request_timeout` after its arrival whichever stage
+    /// asks: what its acceptance (or the image before an exec) spent is spent, and a request
+    /// past its timeout is due at once.
+    #[tokio::test]
+    async fn the_response_head_deadline_counts_from_the_arrival() {
+        let timeout = Some(Duration::from_secs(5));
+        let now = std::time::SystemTime::now();
+
+        let accepted_late =
+            response_head_deadline(now - Duration::from_secs(3), timeout).expect("a deadline");
+        let left = accepted_late - tokio::time::Instant::now();
+        assert!(left <= Duration::from_secs(2), "{left:?}");
+        assert!(left > Duration::from_millis(1500), "{left:?}");
+
+        let expired =
+            response_head_deadline(now - Duration::from_secs(10), timeout).expect("a deadline");
+        assert!(expired <= tokio::time::Instant::now());
+
+        assert_eq!(response_head_deadline(now, None), None);
+    }
 
     /// The handoff of a response on `conn_id`.
     fn handoff(conn_id: evoserve_core::connections::ConnId) -> StreamHandoff {
