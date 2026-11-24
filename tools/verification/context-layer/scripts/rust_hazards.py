@@ -488,6 +488,22 @@ HAZARDS: tuple[Hazard, ...] = (
         workload="tier",
     ),
     Hazard(
+        name="ImportStated",
+        prop="Snapshotted|Keyed",
+        # What a request imports is named by the layer at its commit: the snapshot of the state
+        # after the positions that stood is taken at the deepest block boundary they reach,
+        # never at a boundary past them (the state after 1,100 tokens named as the one after
+        # 1,152).
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="        let crossed = (kept / b) * b;",
+                new="        let crossed = (kept / b) * b + if kept % b == 0 { 0 } else { b };",
+            ),
+        ),
+        verus=("contexts::ops_commit", "*Contexts::commit"),
+    ),
+    Hazard(
         name="WindowLate",
         prop="Windowed",
         # A commit drops the blocks its window passed.
@@ -1035,6 +1051,28 @@ fn tier() -> Run {
     run
 }
 
+/// P/D disaggregation: a hybrid request imports its whole prompt, which another host computed,
+/// as one step past the step bound; the step lands with the token that host sampled, publishing
+/// the block and the snapshot it filled; a request of the same first block maps both.
+fn import() -> Run {
+    let mut run = Run::new("import", vec![kv(), gdn()], 1);
+    let r0 = run.add(0, &[A, B, A]);
+    let r1 = run.add(0, &[A, B, B]);
+    run.admit(r0);
+    let outs = run.take(Input::Import { request: r0, through: 3 });
+    let top = outs.iter().find_map(|o| match o {
+        Output::Picked { top, .. } => Some(*top),
+        _ => None,
+    });
+    if let Some(top) = top {
+        run.placed(r0, top);
+    }
+    run.forward(r0, &[B]);
+    run.commit(r0, &[1]);
+    run.admit(r1);
+    run
+}
+
 fn main() {
     let workloads: Vec<(&str, fn() -> Run)> = vec![
         ("commit", commit),
@@ -1053,6 +1091,7 @@ fn main() {
         ("ahead", ahead),
         ("tenants", tenants),
         ("tier", tier),
+        ("import", import),
     ];
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     for w in &wanted {

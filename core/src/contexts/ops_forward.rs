@@ -592,7 +592,7 @@ proof fn lemma_forward_step(pre: Contexts, post: Contexts, r: usize, tokens: Seq
         &&& forall|j: int| 0 <= j < req.steps@.len() ==> {
             let s = #[trigger] req.steps@[j];
             let prev_rec = spec_prev_record(req, j);
-            &&& 1 <= s.bound <= post.max_bound
+            &&& 1 <= s.bound <= post.max_len
             &&& s.forwarded ==> s.placed
             &&& !s.forwarded ==> s.out@.len() == 0
             &&& s.forwarded ==> {
@@ -634,7 +634,7 @@ proof fn lemma_forward_step(pre: Contexts, post: Contexts, r: usize, tokens: Seq
             assert forall|j: int| 0 <= j < q.steps@.len() implies {
                 let s = #[trigger] q.steps@[j];
                 let prev_rec = spec_prev_record(q, j);
-                &&& 1 <= s.bound <= post.max_bound
+                &&& 1 <= s.bound <= post.max_len
                 &&& s.forwarded ==> s.placed
                 &&& !s.forwarded ==> s.out@.len() == 0
                 &&& s.forwarded ==> {
@@ -655,7 +655,7 @@ proof fn lemma_forward_step(pre: Contexts, post: Contexts, r: usize, tokens: Seq
                         assert(q.steps@[j - 1] == p.steps@[j - 1]);
                     }
                 } else {
-                    assert(p.steps@[i].bound <= pre.max_bound);
+                    assert(p.steps@[i].bound <= pre.max_len);
                 }
             };
         }

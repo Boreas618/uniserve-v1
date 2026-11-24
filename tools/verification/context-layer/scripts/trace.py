@@ -245,6 +245,8 @@ def build_module(cfg, lines):
         "TMaxPreempts": bound("preempts"),
         "TMaxForgets": bound("forgets"),
         "TMaxTier": str(max(len(rec["state"]["tier"]) for rec in lines) + 1),
+        # Every request of a run may import: the runs state which do.
+        "TImports": tla(frozenset(req_name(r) for r in range(len(reqs)))),
         "THazards": "{}",
         "TStart": tla(view(cfg, lines[0]["state"])),
         "TRunLength": str(len(steps)),
@@ -273,7 +275,7 @@ def build_module(cfg, lines):
         for c in (
             "Requests Prompt Salt Vocab B MaxLen MaxBound MaxInFlight Contexts "
             "Kind Window ByContent Ahead After Groups Home MaxVersions "
-            "MaxFaults MaxMoves MaxPreempts MaxForgets MaxTier Hazards "
+            "MaxFaults MaxMoves MaxPreempts MaxForgets MaxTier Imports Hazards "
             "RunLength"
         ).split()
     ]

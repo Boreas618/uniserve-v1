@@ -97,9 +97,16 @@ LEMMA LayerTier ==
     BY <1>8, NoAdmitHit
   <1>9. CASE UNCHANGED vars
     BY <1>0, <1>9 DEF vars
+  <1>10. CASE \E r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+    <2>1. PICK r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+      BY <1>10
+    <2>2. Import(r, d)
+      BY <2>1, NoImportStated
+    <2> QED
+      BY <1>0, <2>2 DEF Import
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i, <1>1j,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Next
 
 (* The steps of the layer's own actions keep IndInv.                       *)
 LEMMA LayerStep ==
@@ -142,9 +149,16 @@ LEMMA LayerStep ==
     BY <1>16, StepReplace
   <1>17. CASE UNCHANGED vars
     BY <1>17, Stutter
+  <1>18. CASE \E r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+    <2>1. PICK r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+      BY <1>18
+    <2>2. Import(r, d)
+      BY <2>1, NoImportStated
+    <2> QED
+      BY <2>2, StepImport
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12,
-       <1>13, <1>14, <1>15, <1>16, <1>17 DEF Next
+       <1>13, <1>14, <1>15, <1>16, <1>17, <1>18 DEF Next
 
 THEOREM Step == Inv /\ [Next]_vars => Inv'
   <1> SUFFICES ASSUME IndInv, TierKeyed, [Next]_vars PROVE IndInv' /\ TierKeyed'
@@ -258,9 +272,16 @@ LEMMA NextHandoff == IndInv /\ [Next]_vars => [HandoffStep]_vars
     BY <1>0, <1>10 DEF Load
   <1>11. CASE \E r \in Requests : AdmitHit(r)
     BY <1>11, NoAdmitHit
+  <1>12. CASE \E r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+    <2>1. PICK r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+      BY <1>12
+    <2>2. Import(r, d)
+      BY <2>1, NoImportStated
+    <2> QED
+      BY <1>0, <2>2 DEF Import
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM HandoffSafe == Spec => HandoffKeeps
   <1>1. [][Next]_vars /\ []IndInv => [][HandoffStep]_vars
@@ -335,9 +356,16 @@ LEMMA NextFault == IndInv /\ [Next]_vars => [FaultStep]_vars
     BY <1>0, <1>10 DEF Load
   <1>11. CASE \E r \in Requests : AdmitHit(r)
     BY <1>11, NoAdmitHit
+  <1>12. CASE \E r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+    <2>1. PICK r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+      BY <1>12
+    <2>2. Import(r, d)
+      BY <2>1, NoImportStated
+    <2> QED
+      BY <1>0, <2>2 DEF Import
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i, <1>1j,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM FaultSafe == Spec => FaultKeeps
   <1>1. [][Next]_vars /\ []IndInv => [][FaultStep]_vars
@@ -521,9 +549,18 @@ LEMMA NextRecorded == IndInv /\ [Next]_vars => [RecordedStep]_vars
       BY <1>0, <2>1, RecUnchangedRecorded
   <1>12. CASE \E r \in Requests : AdmitHit(r)
     BY <1>12, NoAdmitHit
+  <1>13. CASE \E r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+    <2>1. PICK r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
+      BY <1>13
+    <2>2. Import(r, d)
+      BY <2>1, NoImportStated
+    <2>3. UNCHANGED rec
+      BY <2>2 DEF Import
+    <2> QED
+      BY <1>0, <2>3, RecUnchangedRecorded
   <1> QED
     BY <1>1a, <1>1b, <1>1c, <1>1d, <1>1e, <1>1f, <1>1g, <1>1h, <1>1i,
-       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+       <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13 DEF Next
 
 THEOREM RecordedSafe == Spec => Recorded
   <1>1. [][Next]_vars /\ []IndInv => [][RecordedStep]_vars

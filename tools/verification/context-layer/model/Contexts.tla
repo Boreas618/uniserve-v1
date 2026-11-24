@@ -18,7 +18,9 @@
 (* snapshot of overwritten contexts at a block boundary, drops positions   *)
 (* outside a window, and releases a request's private positions and its    *)
 (* references when it ends, is preempted, its declaration changes, or the  *)
-(* step it was computing is lost.                                          *)
+(* step it was computing is lost. A request a decode host admits imports  *)
+(* the positions a prefill host computed as one step of its own, which     *)
+(* the ordinary commit lands (P/D disaggregation).                         *)
 (*                                                                         *)
 (* The layer speaks positions only. The buffer pool below it owns pages,   *)
 (* frames, capacity and the identities of the blocks it names; the layer   *)
@@ -78,6 +80,7 @@ CONSTANTS
     MaxPreempts, \* preemptions (a bound)
     MaxForgets,  \* slots of ended requests made reusable (a bound)
     MaxTier,     \* blocks the host tier holds at most (a bound; 0 for no tier)
+    Imports,     \* the requests a decode host admits with a prompt a prefill host computed
     Hazards      \* the hazards switched on
 
 \* A position cell: no position, a private one of the request, or one of the
@@ -336,24 +339,70 @@ Admit(r) ==
 \* The indices of an appended context positions base+1 .. top lie in.
 StepIndices(base, top) == {k \in Indices : (k - 1) * B < top /\ k * B > base}
 
-\* `ReserveLanded` reserves a step's positions past the committed ones alone,
-\* as if the steps in flight committed nothing; `AheadUnreserved` reserves its
-\* bound alone, not the positions its drafter's chain writes past it.
+\* The reservation of a step of bound k: private positions for k positions
+\* past every step in flight and each context's `ahead` past them, and the
+\* step queued. `ReserveLanded` reserves a step's positions past the committed
+\* ones alone, as if the steps in flight committed nothing; `AheadUnreserved`
+\* reserves its bound alone, not the positions its drafter's chain writes past
+\* it.
+Reserve(r, k) ==
+    LET from == IF "ReserveLanded" \in Hazards THEN n[r] ELSE Upper(r)
+        top == from + k
+        reach(c) == top + (IF "AheadUnreserved" \in Hazards THEN 0 ELSE Ahead[c])
+    IN
+    /\ top <= MaxLen
+    /\ tab' = [tab EXCEPT ![r] = [c \in Contexts |-> [i \in Indices |->
+                 IF c \in Appended /\ i \in StepIndices(from, reach(c)) /\ tab[r][c][i] = None
+                 THEN Own ELSE tab[r][c][i]]]]
+    /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+
+\* The schedule gives a running request a step of at most `MaxBound` positions.
 Pick(r) ==
     /\ phase[r] = "running"
     /\ Len(steps[r]) < MaxInFlight
-    /\ \E k \in 1 .. MaxBound :
-        LET from == IF "ReserveLanded" \in Hazards THEN n[r] ELSE Upper(r)
-            top == from + k
-            reach(c) == top + (IF "AheadUnreserved" \in Hazards THEN 0 ELSE Ahead[c])
-        IN
-        /\ top <= MaxLen
-        /\ tab' = [tab EXCEPT ![r] = [c \in Contexts |-> [i \in Indices |->
-                     IF c \in Appended /\ i \in StepIndices(from, reach(c)) /\ tab[r][c][i] = None
-                     THEN Own ELSE tab[r][c][i]]]]
-        /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+    /\ \E k \in 1 .. MaxBound : Reserve(r, k)
     /\ seen' = seen \cup (IF steps[r] # <<>> THEN {"overlapped"} ELSE {})
     /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+
+\* P/D disaggregation: a decode host imports the positions [n, d) of a request
+\* whose prompt a prefill host computed. The request, admitted at the prefix
+\* it maps, reserves them as one step of bound d - n, past the bound a step of
+\* the schedule takes (the record's positions alone: d is within the record);
+\* the pool places it, the prefill host computes it (its `Forward`: the
+\* positions' contents, the value of each overwritten context after them,
+\* and past the record the token the prefill sampled), and the ordinary
+\* `Commit` publishes the blocks and the snapshot it filled under the layer's
+\* own keys: the base never names what the request imports.
+Import(r, d) ==
+    /\ r \in Imports
+    /\ phase[r] = "running"
+    /\ steps[r] = <<>>
+    /\ Len(steps[r]) < MaxInFlight
+    /\ n[r] < d
+    /\ d <= Len(rec[r])
+    /\ Reserve(r, d - n[r])
+    /\ seen' = seen \cup {"imported"}
+    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+
+\* `ImportStated`: the base names what a request imports, publishing the state
+\* after the d positions the prefill host computed as the snapshot at the
+\* block boundary below d (the state after 1,100 tokens as the one after
+\* 1,088). Not an action of the design.
+ImportStated(r, d) ==
+    LET bnd == (d \div B) * B IN
+    /\ "ImportStated" \in Hazards
+    /\ r \in Imports
+    /\ phase[r] = "running"
+    /\ steps[r] = <<>>
+    /\ n[r] < d
+    /\ d <= Len(rec[r])
+    /\ bnd > 0
+    /\ Reserve(r, d - n[r])
+    /\ shared' = shared \cup {<<grp[r], SnapKey(ver, c, Salt[r], rec[r], bnd),
+                               [j \in Slots |-> IF j = 1 THEN StateAt(ver, c, rec[r], d) ELSE Nothing]>> :
+                               c \in Overwritten}
+    /\ seen' = seen \cup {"imported"}
+    /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The pool placed the oldest reservation it was asked for: it answers in the
 \* order it was asked.
@@ -523,6 +572,8 @@ Commit(r) ==
               \cup (IF \E c \in Appended, k \in Indices : dup(c, k) THEN {"deduplicated"} ELSE {})
               \cup (IF ("moved" \o r) \in seen THEN {"movedCommit"} ELSE {})
               \cup (IF ("faultKept" \o r) \in seen THEN {"faultCommit"} ELSE {})
+              \* A step past the bound the schedule gives: an import's.
+              \cup (IF s.bound > MaxBound THEN {"importCommit"} ELSE {})
     /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets, tier>>
 
 \* A waiting or running request ends, whatever steps it has in flight (a stop
@@ -718,6 +769,9 @@ Fault(g) ==
     /\ seen' = seen \cup {("faultKept" \o r) : r \in {r \in kept : n[r] > 0}}
                      \cup (IF \E r \in Requests : grp[r] # g /\ phase[r] = "running" /\ steps[r] # <<>>
                            THEN {"faultSpared"} ELSE {})
+                     \* An import's step is lost (a step past the bound the schedule gives).
+                     \cup (IF \E r \in lost : \E j \in 1 .. Len(steps[r]) : steps[r][j].bound > MaxBound
+                           THEN {"importLost"} ELSE {})
     /\ UNCHANGED <<rec, grp, shared, ver, moves, preempts, forgets, ever, pubs, tier>>
 
 \* The deployment's packages are replaced at a step boundary by ones whose
@@ -824,6 +878,7 @@ Next ==
     \/ \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
     \/ \E g \in Groups, t \in tier : Load(g, t[1])
     \/ \E r \in Requests : AdmitHit(r)
+    \/ \E r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
 
 Spec == Init /\ [][Next]_vars
 

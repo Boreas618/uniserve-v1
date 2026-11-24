@@ -92,6 +92,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Mtp",
     "MC_Tenants",
     "MC_Tier",
+    "MC_Disagg",
 )
 
 # The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
@@ -154,6 +155,11 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "contexts": [("kv", _KV), ("gdn", _GDN)],
         "prompts": {"r1": "aba", "r2": "abb"},
         "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_Disagg": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g2"},
     },
 }
 
@@ -1118,6 +1124,21 @@ impl Driver {
                 let got = self.expect(Input::Pick { request: s, bound }, vec![Output::Picked { request: s, base, top, reserve }], ctx);
                 let Output::Picked { top, .. } = got[0] else { unreachable!() };
                 self.asked[r].push(top);
+            }
+            "Import" => {
+                // The positions another host computed, through `top`, as one step.
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let bound = post.steps[r].last().expect("an imported step").bound;
+                let base = pre.n[r];
+                let top = base + bound;
+                let reserve = (0..self.decls.len())
+                    .filter(|&c| self.decls[c].kind == Kind::Append)
+                    .map(|c| (c, top + self.decls[c].ahead))
+                    .collect();
+                let got = self.expect(Input::Import { request: s, through: top }, vec![Output::Picked { request: s, base, top, reserve }], ctx);
+                let Output::Picked { top, .. } = got[0] else { unreachable!() };
+                self.asked[r].push(top);
+                self.note("imported", true);
             }
             "Placed" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
