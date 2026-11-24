@@ -21,7 +21,7 @@ from pathlib import Path
 
 ARENA_BYTES = 8_523_776_000
 
-# The lines of SGLang's log this report reads (refs/sglang 505120f0c3:
+# The lines of SGLang's log this report reads (SGLang 505120f0c3:
 # mem_cache/kv/memory/arena.py, mem_cache/kv/alloc/band.py,
 # managers/scheduler.py, the server-argument dump).
 ARENA = re.compile(r"KVArena ([a-zA-Z ]+): total_bytes=[\d.]+ GB \(=(\d+) B\)")
@@ -157,7 +157,7 @@ def sampled(path: Path, begin: float, end: float) -> dict:
             value(s, "sglang:num_running_reqs") for s in window
         ),
         "queue_peak": max(value(s, "sglang:num_queue_reqs") for s in window),
-        # The host's one-minute load average (144 CPUs on rank-3).
+        # The host's one-minute load average.
         "host_load_mean": (
             sum(s["load"] * h for s, h in zip(window, holds)) / covered
             if all("load" in s for s in window)

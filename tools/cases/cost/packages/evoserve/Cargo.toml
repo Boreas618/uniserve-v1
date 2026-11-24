@@ -11,7 +11,8 @@ publish = false
 [dependencies]
 
 [package.metadata.evoserve]
-model_dir = "/workspace/dev/uniserve-v1/target/agents/u8/hf-cache-ac981e/models--Qwen--Qwen3.6-35B-A3B/snapshots/345d467b117d1fd5eda9b879a5988de9ae5f47a7"
+# The pinned snapshot, resolved in the Hugging Face cache (HF_HUB_CACHE, offline).
+model = "Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7"
 served_model_name = "Qwen3.6-35B-A3B"
 max_model_len = 8192
 mem_fraction_static = 0.85

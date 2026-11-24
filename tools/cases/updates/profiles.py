@@ -20,11 +20,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-#: The shared work tree of the case studies on the cluster's file system.
-DEV = "/workspace/dev/uniserve-v1"
-WORK = "${E3_WORK:-" + DEV + "/target/agents/cases/updates}"
-PROMPTS = "${E3_PROMPTS:-" + DEV + "/artifacts/cases/prompts/fixed-512.jsonl}"
-HF_HUB_CACHE = DEV + "/target/agents/u8/hf-cache-ac981e"
+WORK = "${E3_WORK}"
+PROMPTS = "${E3_PROMPTS}"
 EVOSERVE = "target/release/evoserve"
 PORT = 18797
 
@@ -62,7 +59,7 @@ def server(name: str, package: str) -> list[str]:
         f"[servers.{name}.environment]",
         'CUDA_DEVICE_ORDER = "PCI_BUS_ID"',
         'CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"',
-        f'HF_HUB_CACHE = "{HF_HUB_CACHE}"',
+        'HF_HUB_CACHE = "${HF_HUB_CACHE}"',
         'HF_HUB_OFFLINE = "1"',
         f'XDG_CACHE_HOME = "{WORK}/cache"',
         'XDG_STATE_HOME = "${E3_STATE}"',

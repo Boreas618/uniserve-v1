@@ -13,7 +13,7 @@ qwen36 = { path = "../../../../../packages/models/qwen36" }
 evoserve = { path = "../../../../../sdk/evoserve" }
 
 [package.metadata.evoserve]
-model_dir = "/workspace/models/Qwen3.6-35B-A3B"
+model = "Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7"
 served_model_name = "Qwen3.6-35B-A3B"
 max_model_len = 4096
 mem_fraction_static = 0.85

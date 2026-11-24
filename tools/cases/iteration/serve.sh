@@ -1,21 +1,20 @@
 #!/bin/bash
-# Serves case 1's deployment (artifacts/cases/iteration/protocol.md) on one GB200 (rank-0 GPU 0):
+# Serves case 1's deployment (artifacts/cases/iteration/protocol.md) on one GPU of this host (GPU):
 #   serve.sh serve <package> [--ready-fd N]
 #   serve.sh stats [package] [evoserve stats args...]
 #
 # On a fresh start (`--ready-fd`), copies `<package>` into a fresh git checkout at
 # `$WORK/checkout`, installs `$WORK/bin/evoserve` so the harness and operator run literal
-# `evoserve stats` / `evoserve serve` commands with the deployment's Lustre caches and update
+# `evoserve stats` / `evoserve serve` commands with the deployment's shared caches and update
 # serialization lock, archives any earlier buffer-pool trace, and starts the daemon.
 set -uo pipefail
 
-REPO=${EVOSERVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
-CASES_WORK=${EVOSERVE_CASES_WORK:-$REPO/target/agents/cases}
-TOOLS_BIN=${EVOSERVE_TOOLS_BIN:-/root/.cargo/bin:/workspace/tools/uv}
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/env.sh"
 TREE=${EVOSERVE_TREE:?the export of the tree under test}
 BIN=${EVOSERVE_BIN:-$TREE/target/release/evoserve}
-WORK=$CASES_WORK/iteration
-RUNTIME=/tmp/cases-iteration-run
+WORK=$EVOSERVE_CASES_WORK/iteration
+STATE=$EVOSERVE_CASES_STATE/iteration
+RUNTIME=/tmp/evoserve-cases-iteration-run
 GPU=${GPU:-0}
 
 cmd=${1:-}
@@ -28,7 +27,7 @@ shift
 mkdir -p "$WORK/tmp" "$WORK/cache" "$WORK/bin" "$RUNTIME"
 
 run_env() {
-  env PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin" \
+  env PATH="$PATH" \
     TMPDIR="$WORK/tmp" \
     XDG_RUNTIME_DIR="$RUNTIME" \
     XDG_STATE_HOME="$WORK/state" \
@@ -59,7 +58,7 @@ done
 
 if [ $start = 1 ]; then
   # Stop any prior case-1 daemon on this host before starting fresh.
-  pkill -TERM -f 'evoserve serve .*/target/agents/cases/iteration/' 2>/dev/null || true
+  pkill -TERM -f "^$BIN serve $WORK/" 2>/dev/null || true
   sleep 3
   for p in $(pgrep -f 'evoserve|/proc/self/exe' 2>/dev/null || true); do
     grep -qaF "$WORK/state" "/proc/$p/environ" 2>/dev/null && kill -9 "$p" 2>/dev/null || true
@@ -71,17 +70,18 @@ if [ $start = 1 ]; then
     "$WORK/runs/$stamp/operator" "$RUNTIME"
   ln -sfn "$WORK/runs/$stamp" "$WORK/run"
 
-  # Archive previous buffer-pool traces to Lustre and create a fresh trace dir for this run.
-  if [ -d /var/tmp/cases-iteration/traces ]; then
-    for old in $(ls /var/tmp/cases-iteration/traces 2>/dev/null); do
+  # Archive previous buffer-pool traces to the shared work tree and create a fresh trace dir for
+  # this run.
+  if [ -d "$STATE/traces" ]; then
+    for old in $(ls "$STATE/traces" 2>/dev/null); do
       mkdir -p "$WORK/traces/$old/$(uname -n)"
-      cp -r "/var/tmp/cases-iteration/traces/$old/." "$WORK/traces/$old/$(uname -n)/"
-      rm -rf "/var/tmp/cases-iteration/traces/$old"
+      cp -r "$STATE/traces/$old/." "$WORK/traces/$old/$(uname -n)/"
+      rm -rf "$STATE/traces/$old"
     done
   fi
-  mkdir -p "/var/tmp/cases-iteration/traces/$stamp"
-  ln -sfn "/var/tmp/cases-iteration/traces/$stamp" /var/tmp/cases-iteration/trace
-  echo "serve.sh: buffer pool trace /var/tmp/cases-iteration/traces/$stamp" >&2
+  mkdir -p "$STATE/traces/$stamp"
+  ln -sfn "$STATE/traces/$stamp" "$STATE/trace"
+  echo "serve.sh: buffer pool trace $STATE/traces/$stamp" >&2
 
   # Fresh git checkout for Qwen Code and operator edits.
   cp -a "$package" "$WORK/checkout"
@@ -92,11 +92,11 @@ if [ $start = 1 ]; then
   git -C "$WORK/checkout" commit -q -m "Initial evoserve-qwen36 reference deployment"
 
   # Wrapper placed first on Qwen Code's PATH so `evoserve stats` and `evoserve serve`
-  # target this deployment with serialized updates and shared Lustre compile caches.
+  # target this deployment with serialized updates and the shared compile caches.
   cat > "$WORK/bin/evoserve" <<WRAPPER
 #!/bin/bash
 set -uo pipefail
-export PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin"
+export PATH="$PATH"
 export TMPDIR="$WORK/tmp"
 export XDG_RUNTIME_DIR="$RUNTIME"
 export XDG_STATE_HOME="$WORK/state"
@@ -128,7 +128,7 @@ fi
 cd /tmp
 for attempt in $(seq 1 30); do
   output=$(flock "$WORK/update.lock" env \
-    PATH="$TOOLS_BIN:/usr/local/bin:/usr/bin:/bin" \
+    PATH="$PATH" \
     TMPDIR="$WORK/tmp" \
     XDG_RUNTIME_DIR="$RUNTIME" \
     XDG_STATE_HOME="$WORK/state" \

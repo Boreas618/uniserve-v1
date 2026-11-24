@@ -16,15 +16,18 @@ Run from anywhere: `python3 packages.py`.
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 PACKAGES = HERE / "packages"
 ROOT = "../../../../.."
-MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
+MODELS_DIR = env.models_dir()
 
 CONFIGURATIONS = {
     "qwen-tp1": {"ranks": "cuda:0", "tp": 1, "draft": 0, "experts": False},
@@ -63,8 +66,7 @@ def dependencies(packages: list[str]) -> list[str]:
 
 def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
     lines = [
-        "# Case 4 of specs/design.md §13.4 "
-        "(artifacts/cases/bespoke/protocol.md),",
+        "# Case 4 (artifacts/cases/bespoke/protocol.md),",
         f"# engine (a), configuration {name}. Written by ../../packages.py.",
         "[package]",
         f'name = "bespoke-{name}"',
@@ -86,7 +88,7 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
         "port = 18795",
         "",
         "[package.metadata.evoserve.storage_config]",
-        'buffer_pool_trace = "/var/tmp/cases-bespoke/trace"',
+        f'buffer_pool_trace = "{env.cases_state()}/bespoke/trace"',
     ]
     if c["draft"]:
         lines += [
@@ -116,7 +118,7 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
 
 def with_trace_storage(options: str) -> str:
     """Adds `buffer_pool_trace` to `storage_config` in copied metadata."""
-    trace = 'buffer_pool_trace = "/var/tmp/cases-bespoke/trace"'
+    trace = f'buffer_pool_trace = "{env.cases_state()}/bespoke/trace"'
     if "buffer_pool_trace" in options:
         return options
     m = re.search(r"storage_config\s*=\s*\{([^}]*)\}", options)
@@ -214,8 +216,7 @@ def video() -> None:
         (directory / "src").mkdir(parents=True)
         head = "\n".join(
             [
-                "# Case 4 of specs/design.md §13.4 "
-                "(artifacts/cases/bespoke/protocol.md),",
+                "# Case 4 (artifacts/cases/bespoke/protocol.md),",
                 f"# engine (b), {c['served']} on four GB200. "
                 "Written by ../../packages.py.",
                 "[package]",

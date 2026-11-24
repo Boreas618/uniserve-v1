@@ -18,7 +18,7 @@ command = ["target/release/evoserve", "serve", "tools/cases/cost/packages/evoser
 [servers.evoserve.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
-HF_HUB_CACHE = "${HF_HUB_CACHE:-/workspace/dev/uniserve-v1/target/agents/u8/hf-cache-ac981e}"
+HF_HUB_CACHE = "${HF_HUB_CACHE}"
 HF_HUB_OFFLINE = "1"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
@@ -46,10 +46,10 @@ command = [
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
 EVOSERVE_CASES_ENV = "tools/cases/cost/env.sh"
-EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK:-/workspace/dev/uniserve-v1/target/agents/cases}"
+EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK}"
 MAX_MODEL_LEN = "8192"
 
-# SGLang at refs/sglang 505120f0c3 (envs/sglang-ref) through sglang-serve.sh, which adds the
+# SGLang at 505120f0c3 (envs/sglang-ref) through sglang-serve.sh, which adds the
 # served name, the context length (MAX_MODEL_LEN), --mem-fraction-static 0.85 and Qwen3.6's
 # reasoning and tool-call parsers.
 [servers.sglang]
@@ -69,7 +69,7 @@ command = [
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
 EVOSERVE_CASES_ENV = "tools/cases/cost/env.sh"
-EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK:-/workspace/dev/uniserve-v1/target/agents/cases}"
+EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK}"
 MAX_MODEL_LEN = "8192"
 
 # EvoServe.

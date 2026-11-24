@@ -15,12 +15,14 @@ set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 point=$1; group=$2; limit=$3
-out=$REPO/artifacts/ownership/e3/$group
 port=18797
 
-export PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH
-export E3_WORK=${E3_WORK:-/workspace/dev/uniserve-v1/target/agents/cases/updates}
-export E3_PROMPTS=${E3_PROMPTS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/fixed-512.jsonl}
+# The cases' configuration (../scripts/env.sh); the profile reads these variables.
+source "$REPO/tools/cases/scripts/env.sh"
+export PATH
+out=$EVOSERVE_ARTIFACTS_DIR/ownership/e3/$group
+export E3_WORK=${E3_WORK:-$EVOSERVE_CASES_WORK/updates}
+export E3_PROMPTS=${E3_PROMPTS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
 export MAX_JOBS=8 CARGO_BUILD_JOBS=16
 gpu=${CUDA_VISIBLE_DEVICES:-0}
 export CUDA_VISIBLE_DEVICES=$gpu

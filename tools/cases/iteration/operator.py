@@ -27,18 +27,17 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
-CASES_WORK = Path(
-    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
-)
-TOOLS_BIN = os.environ.get(
-    "EVOSERVE_TOOLS_BIN", "/root/.cargo/bin:/workspace/tools/uv"
-)
+REPO = env.ROOT
+CASES_WORK = env.cases_work()
 WORK = CASES_WORK / "iteration"
 
 TARGETS: dict[str, list[tuple[str, str]]] = {
@@ -111,12 +110,12 @@ def main() -> int:
     # Read the real binary and environment from the wrapper created by serve.sh,
     # running without nested flock because this process holds update.lock.
     wrapper = WORK / "bin" / "evoserve"
-    env = os.environ.copy()
-    env.update(
+    environment = os.environ.copy()
+    environment.update(
         {
-            "PATH": f"{TOOLS_BIN}:/usr/local/bin:/usr/bin:/bin",
+            "PATH": env.tools_path(),
             "TMPDIR": str(WORK / "tmp"),
-            "XDG_RUNTIME_DIR": "/tmp/cases-iteration-run",
+            "XDG_RUNTIME_DIR": "/tmp/evoserve-cases-iteration-run",
             "XDG_STATE_HOME": str(WORK / "state"),
             "XDG_CACHE_HOME": str(WORK / "cache"),
             "CARGO_BUILD_JOBS": "48",
@@ -155,7 +154,7 @@ def main() -> int:
                 proc = subprocess.run(
                     [bin_path, "serve", str(args.checkout)],
                     cwd="/tmp",
-                    env=env,
+                    env=environment,
                     capture_output=True,
                     text=True,
                     timeout=args.timeout_s,

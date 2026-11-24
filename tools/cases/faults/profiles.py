@@ -29,16 +29,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-DEV = "/workspace/dev/uniserve-v1"
-WORK = "${E5_WORK:-" + DEV + "/target/agents/e4e5/faults}"
-PROMPTS = "${E5_PROMPTS:-" + DEV + "/artifacts/cases/prompts/fixed-512.jsonl}"
+WORK = "${E5_WORK}"
+PROMPTS = "${E5_PROMPTS}"
 EVOSERVE = "${E5_BIN}/evoserve"
 PORT = 18812
 
 #: The deployment's caches (its compile environment and modules, the module
-#: builds), on the serving host's own disk: the shared file system refuses
-#: the compile environment's large files.
-CACHE = "/var/tmp/evoserve-e4e5"
+#: builds), on the serving host's own disk (`EVOSERVE_CASES_STATE`): a shared
+#: file system may refuse the compile environment's large files.
+CACHE = "${EVOSERVE_CASES_STATE}"
 
 #: The first cycle's start after the load's, and the steady serving between
 #: two cycles, in seconds.

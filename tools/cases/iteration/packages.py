@@ -3,8 +3,8 @@
 The protocol is artifacts/cases/iteration/protocol.md.
 
 `python3 packages.py [tree]` writes under `packages/`:
-- `evoserve-qwen36/`: the reference deployment repository of specs/design.md
-  §17.2 composed across all four editable interfaces (`qwen36` + `qwen36-mtp`
+- `evoserve-qwen36/`: the reference deployment repository
+  composed across all four editable interfaces (`qwen36` + `qwen36-mtp`
   for Model, `speculation` for Schedule, `graph-runner` for Runner, `accept`
   and `f16-weights` for Kernel) plus the `latency` and `agreement` probes,
   context 65,536 tokens on one GB200 (`cuda:0`), `update_config.trial = "90s"`,
@@ -26,14 +26,16 @@ git checkout per run without breaking dependencies.
 
 from __future__ import annotations
 
-import os
 import shutil
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 PACKAGES = HERE / "packages"
-MODELS_DIR = Path(os.environ.get("EVOSERVE_MODELS_DIR", "/workspace/models"))
+MODELS_DIR = env.models_dir()
 
 
 def copy_package(
@@ -110,8 +112,7 @@ def write_deployment(tree: Path) -> Path:
 
     cargo_toml = "\n".join(
         [
-            "# Case 1 of specs/design.md §13.1 "
-            "(artifacts/cases/iteration/protocol.md):",
+            "# Case 1 (artifacts/cases/iteration/protocol.md):",
             "# Qwen3.6-35B-A3B BF16 with MTP speculative decoding on 1 GB200,",
             "# editable Model, Schedule, Runner, Kernel packages plus probes.",
             "[package]",
@@ -151,7 +152,7 @@ def write_deployment(tree: Path) -> Path:
             'trial = "90s"',
             "",
             "[package.metadata.evoserve.storage_config]",
-            'buffer_pool_trace = "/var/tmp/cases-iteration/trace"',
+            f'buffer_pool_trace = "{env.cases_state()}/iteration/trace"',
             "",
             "[[package.metadata.evoserve.worker_groups]]",
             'id = "model"',

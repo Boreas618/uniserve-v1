@@ -405,7 +405,7 @@ def main() -> None:
         "# Composed schedules (E4)",
         "",
         "Protocol: `tools/cases/composition/protocol.md`. Qwen3.6-35B-A3B on "
-        "two GB200 (rank-2, one replica each), two tenants under Poisson "
+        "two GB200 of one host (one replica each), two tenants under Poisson "
         "arrivals. A cell is the median of the valid repetitions, their "
         "minimum and maximum in brackets. Written by "
         "`tools/cases/composition/report.py` from `results.json`.",

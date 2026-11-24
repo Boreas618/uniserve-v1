@@ -3,8 +3,8 @@
 The protocol is artifacts/cases/iteration/protocol.md and the task prompt is
 artifacts/cases/iteration/harness-task.md.
 
-Launched on rank-0 by `evoserve-eval` as a timeline change (or standalone)
-while the chat load runs against http://127.0.0.1:18791. Records:
+Launched on the serving host by `evoserve-eval` as a timeline change (or
+standalone) while the chat load runs against http://127.0.0.1:18791. Records:
 - `harness/session-NN.jsonl`: Qwen Code stream-json transcript (every turn,
   tool call, file edit timestamp, and API error if any);
 - `harness/openai-logs/`: Qwen Code's raw OpenAI API request/response logs
@@ -23,19 +23,18 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
-ARTIFACTS = Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", REPO / "artifacts"))
-CASES_WORK = Path(
-    os.environ.get("EVOSERVE_CASES_WORK", REPO / "target/agents/cases")
-)
-TOOLS_BIN = os.environ.get(
-    "EVOSERVE_TOOLS_BIN", "/root/.cargo/bin:/workspace/tools/uv"
-)
+REPO = env.ROOT
+ARTIFACTS = env.artifacts_dir()
+CASES_WORK = env.cases_work()
 WORK = CASES_WORK / "iteration"
 NODE = Path(os.environ.get("NODE_BIN", "/usr/local/bin/node"))
 QWEN = (
@@ -140,13 +139,11 @@ def main() -> int:
     )
     poller.start()
 
-    env = os.environ.copy()
-    env.update(
+    environment = os.environ.copy()
+    environment.update(
         {
             "HOME": str(qwen_home),
-            "PATH": (
-                f"{WORK / 'bin'}:/usr/local/bin:{TOOLS_BIN}:/usr/bin:/bin"
-            ),
+            "PATH": f"{WORK / 'bin'}:{env.tools_path()}",
             "OPENAI_BASE_URL": args.base_url,
             "OPENAI_API_KEY": "evoserve-local",
             "OPENAI_MODEL": args.model,
@@ -211,7 +208,7 @@ def main() -> int:
                 active_proc = subprocess.Popen(
                     cmd,
                     cwd=str(args.checkout),
-                    env=env,
+                    env=environment,
                     stdout=out_fh,
                     stderr=err_fh,
                     start_new_session=True,

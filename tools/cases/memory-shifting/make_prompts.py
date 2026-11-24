@@ -24,7 +24,7 @@ SHA-256 of every trace and output file.
 Usage (an interpreter with `transformers`, such as the SGLang reference
 environment):
 
-    python make_prompts.py --model /workspace/models/Qwen3.6-35B-A3B \
+    python make_prompts.py --model "$EVOSERVE_MODELS_DIR/Qwen3.6-35B-A3B" \
         --out-dir artifacts/memory-design/e2e/prompts \
         artifacts/memory-design/shifting.jsonl ...
 """

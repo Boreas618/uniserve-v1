@@ -17,24 +17,18 @@ sampling, on a fresh deployment:
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import env  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
-REPO = Path(os.environ.get("EVOSERVE_ROOT", HERE.parents[2]))
-ARTIFACTS = Path(os.environ.get("EVOSERVE_ARTIFACTS_DIR", REPO / "artifacts"))
+REPO = env.ROOT
+ARTIFACTS = env.artifacts_dir()
 PROMPTS = str(ARTIFACTS / "cases/prompts/fixed-512.jsonl")
 
-_hosts = [
-    h.strip()
-    for h in os.environ.get("EVOSERVE_HOSTS", "").split(",")
-    if h.strip()
-]
-PRIMARY_HOST = os.environ.get("RANK4", _hosts[0] if _hosts else "rank-4")
-LEADER_HOST = os.environ.get(
-    "RANK0", _hosts[1] if len(_hosts) > 1 else "rank-0"
-)
+PRIMARY_HOST, LEADER_HOST = env.hosts()
 
 WRONG = ["wrong-schedule", "wrong-reclaim", "wrong-route", "wrong-all"]
 
@@ -167,7 +161,8 @@ def main() -> None:
     lines += benchmark("slice", tree, "wrong-schedule", 180.0)
     for name, (kind, arguments) in FAULTS.items():
         point = f"fault-{name}"
-        # The transfer's faults are the handoff points' (rank-0's two groups).
+        # The transfer's faults are the handoff points' (the leader's two
+        # groups).
         on = "handoff" if name in HANDOFF_FAULTS else "reference"
         lines += benchmark(point, tree, on)
         lines += faults(point, kind, arguments, tree)

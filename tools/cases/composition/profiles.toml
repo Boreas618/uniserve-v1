@@ -6,13 +6,13 @@ root = "../../.."
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/composition}/packages/single"]
+command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK}/packages/single"]
 
 [servers.single.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
-XDG_CACHE_HOME = "/var/tmp/evoserve-e4e5/cache"
+XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
 XDG_STATE_HOME = "${E4_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
@@ -21,13 +21,13 @@ CARGO_BUILD_JOBS = "16"
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/composition}/packages/role"]
+command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK}/packages/role"]
 
 [servers.role.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
-XDG_CACHE_HOME = "/var/tmp/evoserve-e4e5/cache"
+XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
 XDG_STATE_HOME = "${E4_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
@@ -36,13 +36,13 @@ CARGO_BUILD_JOBS = "16"
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK:-/workspace/dev/uniserve-v1/target/agents/e4e5/composition}/packages/tenant"]
+command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK}/packages/tenant"]
 
 [servers.tenant.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
-XDG_CACHE_HOME = "/var/tmp/evoserve-e4e5/cache"
+XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
 XDG_STATE_HOME = "${E4_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
@@ -52,7 +52,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/alone.jsonl"
+dataset_path = "${E4_ROWS}/alone.jsonl"
 
 [benchmarks.alone.load]
 num_prompts = 16
@@ -81,7 +81,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.calibration.load]
 num_prompts = 2400
@@ -110,7 +110,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.slice-single.load]
 num_prompts = 200
@@ -138,7 +138,7 @@ server = "role"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.slice-role.load]
 num_prompts = 200
@@ -166,7 +166,7 @@ server = "tenant"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.slice-tenant.load]
 num_prompts = 200
@@ -194,7 +194,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.single-low.load]
 num_prompts = 2400
@@ -222,7 +222,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.single-high.load]
 num_prompts = 2400
@@ -250,7 +250,7 @@ server = "role"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.role-low.load]
 num_prompts = 2400
@@ -278,7 +278,7 @@ server = "role"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.role-high.load]
 num_prompts = 2400
@@ -306,7 +306,7 @@ server = "tenant"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.tenant-low.load]
 num_prompts = 2400
@@ -334,7 +334,7 @@ server = "tenant"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS:-/workspace/dev/uniserve-v1/artifacts/cases/prompts/composition}/tenants.jsonl"
+dataset_path = "${E4_ROWS}/tenants.jsonl"
 
 [benchmarks.tenant-high.load]
 num_prompts = 2400
