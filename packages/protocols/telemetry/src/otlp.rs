@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use evoserve::time::Duration;
 use evoserve::{Error, Result};
 
-use crate::{EventRecord, HistogramPoint, Instrument, MetricPoint};
+use crate::{EventRow, Histogram, Instrument, StatRow};
 
 /// Where and how often the deployment pushes its series and events to an OTLP collector.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,15 +76,11 @@ pub struct ExportCursor {
 }
 
 impl ExportCursor {
-    /// Selects unpushed points (`start_ns >= from_ns`) and events (`id > after_event_id`).
-    pub fn select(
-        &self,
-        points: &[MetricPoint],
-        events: &[EventRecord],
-    ) -> (Vec<MetricPoint>, Vec<EventRecord>) {
+    /// Selects unpushed points (`time >= from_ns`) and events (`id > after_event_id`).
+    pub fn select(&self, points: &[StatRow], events: &[EventRow]) -> (Vec<StatRow>, Vec<EventRow>) {
         let p = points
             .iter()
-            .filter(|pt| pt.start_ns >= self.from_ns)
+            .filter(|pt| pt.time >= self.from_ns)
             .cloned()
             .collect();
         let e = events
@@ -96,7 +92,7 @@ impl ExportCursor {
     }
 
     /// Advances the cursor past the pushed batch.
-    pub fn advance(&mut self, points: &[MetricPoint], events: &[EventRecord]) {
+    pub fn advance(&mut self, points: &[StatRow], events: &[EventRow]) {
         if let Some(max_end) = points.iter().map(|pt| pt.end_ns).max() {
             self.from_ns = self.from_ns.max(max_end);
         }
@@ -107,8 +103,8 @@ impl ExportCursor {
 }
 
 /// Encodes `points` into an OTLP `ExportMetricsServiceRequest` protobuf message.
-pub fn encode_metrics_request(deployment: &str, points: &[MetricPoint]) -> Vec<u8> {
-    let mut by_name: BTreeMap<&str, Vec<&MetricPoint>> = BTreeMap::new();
+pub fn encode_metrics_request(deployment: &str, points: &[StatRow]) -> Vec<u8> {
+    let mut by_name: BTreeMap<&str, Vec<&StatRow>> = BTreeMap::new();
     for pt in points {
         by_name.entry(pt.name.as_str()).or_default().push(pt);
     }
@@ -136,7 +132,7 @@ pub fn encode_metrics_request(deployment: &str, points: &[MetricPoint]) -> Vec<u
 }
 
 /// Encodes `events` into an OTLP `ExportLogsServiceRequest` protobuf message.
-pub fn encode_logs_request(deployment: &str, events: &[EventRecord]) -> Vec<u8> {
+pub fn encode_logs_request(deployment: &str, events: &[EventRow]) -> Vec<u8> {
     let mut scope_logs = Vec::new();
     // ScopeLogs.scope = field 1
     write_msg(&mut scope_logs, 1, &encode_scope());
@@ -195,7 +191,7 @@ fn encode_kv_int(key: &str, value: i64) -> Vec<u8> {
     kv
 }
 
-fn encode_metric(name: &str, instrument: Instrument, points: &[&MetricPoint]) -> Vec<u8> {
+fn encode_metric(name: &str, instrument: Instrument, points: &[&StatRow]) -> Vec<u8> {
     let mut out = Vec::new();
     // Metric.name = field 1
     write_str(&mut out, 1, name);
@@ -236,10 +232,10 @@ fn encode_metric(name: &str, instrument: Instrument, points: &[&MetricPoint]) ->
     out
 }
 
-fn encode_number_point(pt: &MetricPoint) -> Vec<u8> {
+fn encode_number_point(pt: &StatRow) -> Vec<u8> {
     let mut out = Vec::new();
     // NumberDataPoint.start_time_unix_nano = field 2 (fixed64)
-    write_fixed64(&mut out, 2, u64::try_from(pt.start_ns).unwrap_or(0));
+    write_fixed64(&mut out, 2, u64::try_from(pt.time).unwrap_or(0));
     // NumberDataPoint.time_unix_nano = field 3 (fixed64)
     write_fixed64(&mut out, 3, u64::try_from(pt.end_ns).unwrap_or(0));
     // NumberDataPoint.as_double = field 4 (fixed64)
@@ -271,7 +267,7 @@ fn encode_exp_buckets(offset: i32, counts: &[u64]) -> Vec<u8> {
     out
 }
 
-fn encode_exp_histogram_point(pt: &MetricPoint, hist: &HistogramPoint) -> Vec<u8> {
+fn encode_exp_histogram_point(pt: &StatRow, hist: &Histogram) -> Vec<u8> {
     let mut out = Vec::new();
     for (k, v) in &pt.labels {
         write_msg(&mut out, 1, &encode_kv_str(k, v));
@@ -281,7 +277,7 @@ fn encode_exp_histogram_point(pt: &MetricPoint, hist: &HistogramPoint) -> Vec<u8
         1,
         &encode_kv_int("revision", i64::try_from(pt.revision).unwrap_or(i64::MAX)),
     );
-    write_fixed64(&mut out, 2, u64::try_from(pt.start_ns).unwrap_or(0));
+    write_fixed64(&mut out, 2, u64::try_from(pt.time).unwrap_or(0));
     write_fixed64(&mut out, 3, u64::try_from(pt.end_ns).unwrap_or(0));
     write_fixed64(&mut out, 4, hist.count);
     write_fixed64(&mut out, 5, hist.sum.to_bits());
@@ -306,9 +302,9 @@ fn encode_exp_histogram_point(pt: &MetricPoint, hist: &HistogramPoint) -> Vec<u8
     out
 }
 
-fn encode_log_record(event: &EventRecord) -> Vec<u8> {
+fn encode_log_record(event: &EventRow) -> Vec<u8> {
     let mut out = Vec::new();
-    let ts = u64::try_from(event.time_ns).unwrap_or(0);
+    let ts = u64::try_from(event.time).unwrap_or(0);
     // LogRecord.time_unix_nano = field 1 (fixed64)
     write_fixed64(&mut out, 1, ts);
     // LogRecord.body = field 5 (AnyValue string)

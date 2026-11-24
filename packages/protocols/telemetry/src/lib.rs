@@ -7,9 +7,6 @@
 pub mod otlp;
 pub mod prometheus;
 
-use std::collections::BTreeMap;
-
-use serde::{Deserialize, Serialize};
 use evoserve::handler::{Handler, Output, http};
 use evoserve::probe::{Function, Probe, Span};
 use evoserve::request::{Action, Request};
@@ -17,80 +14,15 @@ use evoserve::request::{Action, Request};
 pub use otlp::{ExportCursor, OtlpConfig, encode_logs_request, encode_metrics_request};
 pub use prometheus::exposition;
 
-/// Metric instrument kind stored in the observation table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Instrument {
-    Counter,
-    Gauge,
-    Histogram,
-}
-
-/// One bucket of a histogram snapshot (`(lower, upper, count)`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Bucket {
-    pub lower: f64,
-    pub upper: f64,
-    pub count: u64,
-}
-
-/// Histogram snapshot attached to a metric point.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HistogramPoint {
-    pub count: u64,
-    pub sum: f64,
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-    #[serde(default)]
-    pub scale: i32,
-    #[serde(default)]
-    pub zero_count: u64,
-    #[serde(default)]
-    pub positive_offset: i32,
-    #[serde(default)]
-    pub positive_counts: Vec<u64>,
-    #[serde(default)]
-    pub negative_offset: i32,
-    #[serde(default)]
-    pub negative_counts: Vec<u64>,
-    #[serde(default)]
-    pub buckets: Vec<Bucket>,
-}
-
-/// One row read from the daemon's `stats` observation table.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MetricPoint {
-    #[serde(alias = "time")]
-    pub start_ns: i64,
-    #[serde(default)]
-    pub end_ns: i64,
-    pub name: String,
-    pub instrument: Instrument,
-    pub labels: BTreeMap<String, String>,
-    pub value: f64,
-    #[serde(default)]
-    pub histogram: Option<HistogramPoint>,
-    pub revision: u64,
-}
-
-/// One row read from the daemon's `events` observation table.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EventRecord {
-    pub id: u64,
-    #[serde(alias = "time")]
-    pub time_ns: i64,
-    pub kind: String,
-    pub labels: BTreeMap<String, String>,
-    pub fields: BTreeMap<String, String>,
-    pub revision: u64,
-}
+/// The observation store's rows this package reads, as the base lends them.
+pub use evoserve::observation::{Bucket, EventRow, Histogram, Instrument, StatRow};
 
 /// The `/metrics` Prometheus exposition handler.
 pub struct Prometheus;
 
 impl Prometheus {
     /// Builds the Prometheus 0.0.4 HTTP response from `points`.
-    pub fn handle_http(&self, req: &http::Request, points: &[MetricPoint]) -> http::Response {
+    pub fn handle_http(&self, req: &http::Request, points: &[StatRow]) -> http::Response {
         if req.method() != "GET" {
             return http::Response::new(405)
                 .header("content-type", "text/plain")
@@ -109,9 +41,11 @@ impl Prometheus {
         if req.method() != "GET" {
             return http::Response::new(405)
                 .header("content-type", "text/plain")
-                .body(format!("{} {} is not served\n", req.method(), req.path_only()).into_bytes());
+                .body(
+                    format!("{} {} is not served\n", req.method(), req.path_only()).into_bytes(),
+                );
         }
-        match serde_json::from_slice::<Vec<MetricPoint>>(raw) {
+        match serde_json::from_slice::<Vec<StatRow>>(raw) {
             Ok(points) => self.handle_http(req, &points),
             Err(error) => http::Response::new(500)
                 .header("content-type", "text/plain; charset=utf-8")
@@ -167,7 +101,7 @@ impl OtlpProbe {
     /// Pushes the `points` and `events` the collector has not taken once `period_ns` passed
     /// since the last push. The cursor advances past them only once the collector accepted
     /// both (a 2xx answer), so a refused or failed push is sent again at the next.
-    pub fn push_if_due(&mut self, now_ns: u64, points: &[MetricPoint], events: &[EventRecord]) {
+    pub fn push_if_due(&mut self, now_ns: u64, points: &[StatRow], events: &[EventRow]) {
         if now_ns.saturating_sub(self.last_push_ns) < self.config.period_ns {
             return;
         }
@@ -233,7 +167,7 @@ impl Probe for OtlpProbe {
     }
 
     fn on_close(&mut self, span: &Span) {
-        let points: Vec<MetricPoint> = match evoserve::base::observation_stats(&[]) {
+        let points: Vec<StatRow> = match evoserve::base::observation_stats(&[]) {
             Ok(raw) => match serde_json::from_slice(&raw) {
                 Ok(points) => points,
                 Err(error) => {
@@ -252,7 +186,7 @@ impl Probe for OtlpProbe {
                 return;
             }
         };
-        let events: Vec<EventRecord> =
+        let events: Vec<EventRow> =
             match evoserve::base::observation_events(&[], self.cursor.after_event_id, 65_536) {
                 Ok(raw) => match serde_json::from_slice(&raw) {
                     Ok(events) => events,
@@ -290,14 +224,16 @@ pub fn register_with(config: OtlpConfig) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
     fn prometheus_exposition_formats_counter_gauge_and_cumulative_histogram() {
         let labels = BTreeMap::from([("kernel".to_owned(), "kernel::gemm".to_owned())]);
         let points = vec![
-            MetricPoint {
-                start_ns: 1_000,
+            StatRow {
+                time: 1_000,
                 end_ns: 2_000,
                 name: "generation_tokens_total".to_owned(),
                 instrument: Instrument::Counter,
@@ -306,8 +242,8 @@ mod tests {
                 histogram: None,
                 revision: 1,
             },
-            MetricPoint {
-                start_ns: 2_000,
+            StatRow {
+                time: 2_000,
                 end_ns: 3_000,
                 name: "generation_tokens_total".to_owned(),
                 instrument: Instrument::Counter,
@@ -316,8 +252,8 @@ mod tests {
                 histogram: None,
                 revision: 1,
             },
-            MetricPoint {
-                start_ns: 1_000,
+            StatRow {
+                time: 1_000,
                 end_ns: 2_000,
                 name: "num_requests_running".to_owned(),
                 instrument: Instrument::Gauge,
@@ -326,8 +262,8 @@ mod tests {
                 histogram: None,
                 revision: 1,
             },
-            MetricPoint {
-                start_ns: 2_000,
+            StatRow {
+                time: 2_000,
                 end_ns: 3_000,
                 name: "num_requests_running".to_owned(),
                 instrument: Instrument::Gauge,
@@ -336,14 +272,14 @@ mod tests {
                 histogram: None,
                 revision: 1,
             },
-            MetricPoint {
-                start_ns: 1_000,
+            StatRow {
+                time: 1_000,
                 end_ns: 2_000,
                 name: "kernel_seconds".to_owned(),
                 instrument: Instrument::Histogram,
                 labels,
                 value: 0.006,
-                histogram: Some(HistogramPoint {
+                histogram: Some(Histogram {
                     count: 2,
                     sum: 0.006,
                     min: Some(0.002),
@@ -383,8 +319,8 @@ mod tests {
 
     #[test]
     fn otlp_protobuf_and_http_post_encoding_are_nonempty_and_cursor_advances() {
-        let points = vec![MetricPoint {
-            start_ns: 1_000_000_000,
+        let points = vec![StatRow {
+            time: 1_000_000_000,
             end_ns: 2_000_000_000,
             name: "evoserve_requests_total".to_owned(),
             instrument: Instrument::Counter,
@@ -393,9 +329,9 @@ mod tests {
             histogram: None,
             revision: 4,
         }];
-        let events = vec![EventRecord {
+        let events = vec![EventRow {
             id: 7,
-            time_ns: 1_500_000_000,
+            time: 1_500_000_000,
             kind: "request".to_owned(),
             labels: BTreeMap::new(),
             fields: BTreeMap::from([("finish_reason".to_owned(), "stop".to_owned())]),
@@ -426,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn metric_point_and_event_record_deserialize_daemon_snapshot_time_field() {
+    fn the_daemons_stat_and_event_rows_decode() {
         let stats_json = br#"[{"time":1700000000000000000,"end_ns":1700000001000000000,"name":"request_success_total","instrument":"counter","labels":{},"value":12.0,"histogram":null,"revision":1}]"#;
         let req = http::Request::new("GET", "/metrics", vec![], vec![]);
         let resp = Prometheus.handle_http_raw(&req, stats_json);
@@ -434,10 +370,10 @@ mod tests {
         let body = std::str::from_utf8(resp.bytes()).unwrap();
         assert!(body.contains("request_success_total 12\n"), "{body}");
 
-        let points: Vec<MetricPoint> =
+        let points: Vec<StatRow> =
             serde_json::from_slice(stats_json).expect("deserialize stats snapshot");
         assert_eq!(points.len(), 1);
-        assert_eq!(points[0].start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(points[0].time, 1_700_000_000_000_000_000);
         assert_eq!(points[0].end_ns, 1_700_000_001_000_000_000);
         assert_eq!(points[0].name, "request_success_total");
         assert_eq!(points[0].value, 12.0);
@@ -450,10 +386,10 @@ mod tests {
         assert!(after.is_empty(), "ExportCursor must advance past end_ns");
 
         let events_json = br#"[{"id":1,"time":1700000000000000000,"kind":"revision","labels":{},"fields":{"status":"ok"},"revision":1}]"#;
-        let events: Vec<EventRecord> =
+        let events: Vec<EventRow> =
             serde_json::from_slice(events_json).expect("deserialize events snapshot");
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].time_ns, 1_700_000_000_000_000_000);
+        assert_eq!(events[0].time, 1_700_000_000_000_000_000);
     }
 
     #[test]
@@ -484,11 +420,11 @@ mod tests {
         assert!(OtlpConfig::parse_endpoint("https://collector:4318", "dev", 1_000).is_err());
     }
 
-    /// The series of one counter at `start_ns`, and one event `id`.
-    fn observations(start_ns: i64, id: u64) -> (Vec<MetricPoint>, Vec<EventRecord>) {
-        let point = MetricPoint {
-            start_ns,
-            end_ns: start_ns + 1,
+    /// The series of one counter at `time`, and one event `id`.
+    fn observations(time: i64, id: u64) -> (Vec<StatRow>, Vec<EventRow>) {
+        let point = StatRow {
+            time,
+            end_ns: time + 1,
             name: "request_success_total".to_owned(),
             instrument: Instrument::Counter,
             labels: BTreeMap::new(),
@@ -496,9 +432,9 @@ mod tests {
             histogram: None,
             revision: 1,
         };
-        let event = EventRecord {
+        let event = EventRow {
             id,
-            time_ns: start_ns,
+            time,
             kind: "revision".to_owned(),
             labels: BTreeMap::new(),
             fields: BTreeMap::new(),

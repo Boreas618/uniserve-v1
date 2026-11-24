@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::{Bucket, Instrument, MetricPoint};
+use crate::{Bucket, Instrument, StatRow};
 
 enum Combined {
     Number(f64),
@@ -17,7 +17,7 @@ enum Combined {
 type MetricSeries = BTreeMap<BTreeMap<String, String>, Combined>;
 
 /// Formats `points` in Prometheus text exposition format (version 0.0.4).
-pub fn exposition(points: &[MetricPoint]) -> String {
+pub fn exposition(points: &[StatRow]) -> String {
     let mut metrics: BTreeMap<String, (Instrument, MetricSeries)> = BTreeMap::new();
 
     for point in points {

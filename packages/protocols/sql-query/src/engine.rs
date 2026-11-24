@@ -9,49 +9,8 @@ use serde_json::{Map, Value, json};
 
 use crate::parser::{BinaryOp, Expr, SelectItem, SelectStmt, Statement, UnaryOp, parse};
 
-/// One histogram bucket (`[lower, upper]` count).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HistogramBucket {
-    pub lower: f64,
-    pub upper: f64,
-    pub count: u64,
-}
-
-/// Histogram struct column on a `stats` row.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HistogramValue {
-    pub count: u64,
-    pub sum: f64,
-    pub min: f64,
-    pub max: f64,
-    pub buckets: Vec<HistogramBucket>,
-}
-
-/// One row of the `stats` observation table.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StatRow {
-    #[serde(alias = "start_ns")]
-    pub time: i64,
-    pub name: String,
-    pub labels: BTreeMap<String, String>,
-    pub value: f64,
-    #[serde(default)]
-    pub histogram: Option<HistogramValue>,
-    pub revision: u64,
-}
-
-/// One row of the `events` observation table.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EventRow {
-    #[serde(default)]
-    pub id: u64,
-    #[serde(alias = "time_ns")]
-    pub time: i64,
-    pub kind: String,
-    pub labels: BTreeMap<String, String>,
-    pub fields: BTreeMap<String, String>,
-    pub revision: u64,
-}
+/// The observation store's rows a statement reads, as the base lends them.
+pub use evoserve::observation::{EventRow, Histogram, StatRow};
 
 /// Snapshot of both observation tables.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -94,11 +53,11 @@ impl TableProvider for Snapshot {
             "stats" => self
                 .stats
                 .iter()
-                .try_for_each(|row| visit(row.clone().columns())),
+                .try_for_each(|row| visit(stat_columns(row))),
             "events" => self
                 .events
                 .iter()
-                .try_for_each(|row| visit(row.clone().columns())),
+                .try_for_each(|row| visit(event_columns(row))),
             other => Err(format!(
                 "unknown table `{other}` (expected `stats` or `events`)"
             )),
@@ -106,40 +65,54 @@ impl TableProvider for Snapshot {
     }
 }
 
-impl StatRow {
-    // NAME-PENDING: `StatRow::columns`.
-    /// The row's columns as a statement reads them.
-    pub fn columns(self) -> Map<String, Value> {
-        let mut m = Map::new();
-        m.insert("time".to_owned(), json!(self.time));
-        m.insert("name".to_owned(), Value::String(self.name));
-        m.insert("labels".to_owned(), json!(self.labels));
-        m.insert("value".to_owned(), json!(self.value));
-        m.insert("histogram".to_owned(), json!(self.histogram));
-        m.insert("revision".to_owned(), json!(self.revision));
-        m
-    }
+/// The `histogram` column of a `stats` row: its distribution as the statements read it
+/// (`count`, `sum`, `min`, `max` and `buckets`, each with its `lower`, `upper` and `count`), null
+/// for a counter's and a gauge's row.
+fn histogram_column(histogram: Option<&Histogram>) -> Value {
+    histogram.map_or(Value::Null, |histogram| {
+        json!({
+            "count": histogram.count,
+            "sum": histogram.sum,
+            "min": histogram.min,
+            "max": histogram.max,
+            "buckets": histogram.buckets,
+        })
+    })
 }
 
-impl EventRow {
-    // NAME-PENDING: `EventRow::columns`.
-    /// The row's columns as a statement reads them.
-    pub fn columns(self) -> Map<String, Value> {
-        let mut m = Map::new();
-        m.insert("id".to_owned(), json!(self.id));
-        m.insert("time".to_owned(), json!(self.time));
-        m.insert("kind".to_owned(), Value::String(self.kind));
-        m.insert("labels".to_owned(), json!(self.labels));
-        m.insert("fields".to_owned(), json!(self.fields));
-        m.insert("revision".to_owned(), json!(self.revision));
-        m
-    }
+// NAME-PENDING: `stat_columns`.
+/// The columns of the `stats` row `row` as a statement reads them.
+pub fn stat_columns(row: &StatRow) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("time".to_owned(), json!(row.time));
+    m.insert("name".to_owned(), Value::String(row.name.clone()));
+    m.insert("labels".to_owned(), json!(row.labels));
+    m.insert("value".to_owned(), json!(row.value));
+    m.insert(
+        "histogram".to_owned(),
+        histogram_column(row.histogram.as_ref()),
+    );
+    m.insert("revision".to_owned(), json!(row.revision));
+    m
+}
+
+// NAME-PENDING: `event_columns`.
+/// The columns of the `events` row `row` as a statement reads them.
+pub fn event_columns(row: &EventRow) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("id".to_owned(), json!(row.id));
+    m.insert("time".to_owned(), json!(row.time));
+    m.insert("kind".to_owned(), Value::String(row.kind.clone()));
+    m.insert("labels".to_owned(), json!(row.labels));
+    m.insert("fields".to_owned(), json!(row.fields));
+    m.insert("revision".to_owned(), json!(row.revision));
+    m
 }
 
 // NAME-PENDING: `decode_rows`.
 /// Decodes the JSON array `bytes` of rows of `table` (`stats` or `events`, in the schema of
-/// [`StatRow`] or [`EventRow`]) and visits each row's columns, as [`StatRow::columns`] or
-/// [`EventRow::columns`] give them, as soon as the row is decoded. A row is decoded straight
+/// [`StatRow`] or [`EventRow`]) and visits each row's columns, as [`stat_columns`] or
+/// [`event_columns`] give them, as soon as the row is decoded. A row is decoded straight
 /// into its columns and is not kept once visited, so a batch costs its rows' decoding and what
 /// the statement does with each, with no intermediate copy of the batch. Returns how many rows
 /// it visited.
@@ -253,8 +226,8 @@ impl<'de> serde::de::Visitor<'de> for RowSchema {
         formatter.write_str("a row of an observation table")
     }
 
-    /// The row's columns, in the order and representation [`StatRow::columns`] and
-    /// [`EventRow::columns`] give them; a field of the other table's rows, or of neither, is
+    /// The row's columns, in the order and representation [`stat_columns`] and
+    /// [`event_columns`] give them; a field of the other table's rows, or of neither, is
     /// skipped.
     fn visit_map<A: serde::de::MapAccess<'de>>(
         self,
@@ -286,7 +259,7 @@ impl<'de> serde::de::Visitor<'de> for RowSchema {
                 }
                 (RowSchema::Stats, RowField::Value) => value = Some(fields.next_value::<f64>()?),
                 (RowSchema::Stats, RowField::Histogram) => {
-                    histogram = fields.next_value::<Option<HistogramValue>>()?;
+                    histogram = fields.next_value::<Option<Histogram>>()?;
                 }
                 (_, RowField::Revision) => revision = Some(fields.next_value::<u64>()?),
                 _ => {
@@ -319,7 +292,7 @@ impl<'de> serde::de::Visitor<'de> for RowSchema {
                 row.insert("name".to_owned(), Value::String(name));
                 row.insert("labels".to_owned(), strings(labels, "labels")?);
                 row.insert("value".to_owned(), json!(value));
-                row.insert("histogram".to_owned(), json!(histogram));
+                row.insert("histogram".to_owned(), histogram_column(histogram.as_ref()));
                 row.insert("revision".to_owned(), json!(revision));
             }
             RowSchema::Events => {
